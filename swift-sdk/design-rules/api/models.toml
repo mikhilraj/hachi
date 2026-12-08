@@ -1,0 +1,169 @@
+# ============================================================
+# PUBLIC MODELS
+# ============================================================
+# Applies to: every public model of a module api target, `shared/common/api` and the kernel's stream types.
+# swift-sdk.md section 4; the rules of the owning layer file; kotlin-sdk's api/models rule
+# translated to Swift.
+
+[metadata]
+rule_id = "api-models"
+layer = "api"
+category = "models"
+severity = "error"
+applies_to = ["api"]
+version = "1.0.0"
+binds = ["swift-sdk"]
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/swift-sdk/design-rules/api/_api_layer_rules.toml"]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml"]
+
+[rule]
+name = "A Sendable public model that never exposes a generated type"
+description = '''
+A public model is what a surface returns: `AgentEvent`, `PendingApproval`, `ApprovalOutcome`, `LoanSummary`, `Message`, `Recording`, `Transcript`, `PermissionSnapshot`, `ConsentState`, `PlanProgress`, `Usage`, `Handshake`, `DeskItem`, `SdkState`, `SdkVersion`, `CapabilitySnapshot`, `Loadable<Value>` (CommonApi owns shared public models; Kernel owns Capability and pure stream wrappers). It is `Sendable`, `Equatable` where equality is meaningful, never `Codable`, never an `NSObject`, and never exposes a generated bridge type. A model also mirrors the core record without its `Record` suffix, holds `let` properties only, and stays additive inside a MAJOR release. One not-answered-yet read is one `Loadable<Value>`; a second flag is a second source of truth.
+'''
+
+[rules]
+
+[rules.rules]
+rule = '''
+`public struct`/`enum`, `Sendable`
+'''
+detail = [
+  "`Equatable` where two values are meaningfully equal",
+  "no `Codable`, no `NSObject`, no KVO",
+  "no generated type and no closure that captures an internal actor",
+  "`AgentEvent` has one case per core event variant plus `unknown(correlationId: CorrelationId?)`, each with its correlation id when the core supplies one",
+  "every public declaration and property carries a `Since:` note",
+]
+
+[rules.loadable]
+rule = '''
+`Loadable<Value>` is `loading`, `loaded(Value)`, `failed(SdkError)`
+'''
+detail = [
+  "a stream property is `SdkEventStream` or `SdkStateStream`, never `Loadable` directly",
+  "`failed` carries `SdkError`, never a bare `Error`",
+]
+
+[[rules.event_rules]]
+event = "approvalRequested"
+carries = "correlationId, accountId, approval"
+note = "the approval is complete enough to render without a second read"
+
+[[rules.event_rules]]
+event = "unknown"
+carries = "correlationId (optional)"
+note = "absorbs a newer core's variant and never fails the flow; it carries only the correlation id, so `AgentEventRecord.Unknown.account_id` is never surfaced; the shipped code in ios/swift-sdk/Sources/ is the authority"
+
+[[rules.decision_flow]]
+step = 1
+action = "take the application DTO at the surface edge (FFI records are mapped in SharedCoreInfrastructure)"
+result = "no generated record or domain type ever enters `*Api` (S-68)"
+
+[[rules.decision_flow]]
+step = 2
+action = "map an unrecognised event variant to unknown"
+result = "the core's correlation id is kept when it has one"
+
+[[rules.constants]]
+name = "CorrelationId"
+location = "the kernel's identifier types"
+owner = "the contract; every event case and every state-changing result"
+
+[[rules.constants]]
+name = "Loadable"
+location = "Sources/{swift_module_prefix}CommonApi/Models/Loadable.swift"
+owner = "the api layer; one wrapper per not-answered-yet read"
+
+[quick_check]
+check = '''
+✅ Is every public model `Sendable`?
+✅ Is it never `Codable` and never an `NSObject`?
+✅ Does every event case carry its correlation id when the core supplies one?
+✅ Is every public property a `let`, with `Since:` on every declaration?
+✅ Is a not-answered-yet read one `Loadable<Value>` with no second flag?
+✅ Does `unknown` absorb a newer variant without failing the flow?
+'''
+
+[example]
+code = '''
+// {KindEnum} is the product's approval-kind enum of the SDK kernel
+// (product/contracts/vocabularies.toml
+// approval_kind, read by _cross_target shared-vocabularies.toml); the stack never names it.
+public enum AgentEvent: Sendable, Equatable {
+    case dueDateChanged(loanId: LoanId, on: CalendarDay)
+    case stepStarted(runId: RunId, stepIndex: Int, correlationId: CorrelationId)
+    case approvalRequested(
+        approvalId: ApprovalId,
+        kind: {KindEnum},
+        amount: Money?,
+        summary: String,
+        accountId: MemberId?,
+        correlationId: CorrelationId
+    )
+    case runFinished(runId: RunId, status: RunState, correlationId: CorrelationId)
+    case planUpdated(loanId: LoanId, progress: PlanProgress, correlationId: CorrelationId)
+    case unknown(correlationId: CorrelationId?)
+}
+
+public struct PendingApproval: Sendable, Equatable {
+    public let approvalId: ApprovalId
+    // Nil on the event path: the core's approval-requested record carries no run id.
+    public let runId: RunId?
+    public let kind: {KindEnum}
+    public let amount: Money?
+    public let summary: String
+    public let requestedAt: Timestamp
+}
+
+public struct ApprovalOutcome: Sendable, Equatable {
+    public let approvalId: ApprovalId
+    public let decision: ApprovalDecision
+    public let handoff: CheckoutHandoff?
+    public let correlationId: CorrelationId
+}
+
+// The surface maps an application DTO (`CoreEventDto`) at the api edge; FFI `AgentEventRecord`
+// mapping happens exclusively in `SharedCoreInfrastructure/Adapters/UniffiRecordMapper.swift`
+// (S-68).
+package func mapEvent(from dto: CoreEventDto) -> AgentEvent {
+    switch dto {
+    case .dueDateChanged(let loanId, let day):
+        return .dueDateChanged(loanId: loanId, on: day)
+    case .approvalRequested(let approvalId, let kind, let amount, let summary, let accountId,
+        let correlationId):
+        return .approvalRequested(
+            approvalId: approvalId,
+            kind: kind,
+            amount: amount,
+            summary: summary,
+            accountId: accountId,
+            correlationId: correlationId
+        )
+    case .unknown(let correlationId):
+        // `Unknown` carries only the correlation id: the record's account id is not surfaced,
+        // and a newer core may have supplied no correlation id at all.
+        return .unknown(correlationId: correlationId)
+    }
+}
+'''
+
+[agent_instructions]
+write = "Write only the declarations this category owns; the layer file and the code-structures template are the shape."
+never = "Never add a rule of another layer, a third-party package or an expanded project name."
+cite = "The layer file, the code-structures template of this category and the cited _cross_target rule own the detail."

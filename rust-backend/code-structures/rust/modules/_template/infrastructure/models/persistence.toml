@@ -1,0 +1,667 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "persistence"
+layer = "infrastructure"
+description = "Database models for persistence layer (ORM entities)"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Entity}Model"
+mutability = "mutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# Persistence models are sqlx rows, not wire DTOs: no serde derives. sqlx's
+# FromRow derive expands to ::sqlx:: paths and has no crate-redirect
+# attribute, so deriving it would need a direct sqlx dependency the firewall
+# forbids - FromRow is hand-written against shared_persistence_infrastructure::sqlx.
+standard = ["Debug", "Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "from_domain"
+visibility = "pub"
+signature = "pub fn from_domain(entity: &{DomainEntity}) -> Self"
+description = "Converts a domain entity to a persistence model"
+
+[[methods.common]]
+name = "to_domain"
+visibility = "pub"
+signature = "pub fn to_domain(&self) -> Result<{DomainEntity}, RepositoryError>"
+description = "Converts a persistence model to a domain entity; an unreadable row is logged through shared_observability_infrastructure and reported as the technical-free RepositoryError::Unavailable"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: sqlx only through shared_persistence_infrastructure, chrono only
+# through shared_time_infrastructure (DateTime/Utc re-exported for the row-decode seam;
+# convert with shared_time_infrastructure::to_datetime / from_datetime), uuid only through
+# shared_id_infrastructure (Uuid re-exported for the row-decode seam; convert with
+# shared_id_infrastructure::to_uuid / from_uuid), tracing only through shared_observability_infrastructure.
+[imports]
+std = []
+external = [
+    "shared_id_infrastructure::Uuid",
+    "shared_observability_infrastructure::tracing",
+    "shared_persistence_infrastructure::sqlx::{self, postgres::PgRow, FromRow, Row}",
+    "shared_time_infrastructure::{DateTime, Utc}",
+]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/models/persistence/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/infrastructure/src/models/persistence/user_model.rs
+use shared_id_infrastructure::Uuid;
+use shared_kernel_domain::{Timestamp, UserId};
+use shared_observability_infrastructure::tracing;
+use shared_persistence_infrastructure::sqlx::{self, FromRow, Row, postgres::PgRow};
+use user_domain::constants::{
+    USER_STATUS_ACTIVE, USER_STATUS_DEACTIVATED, USER_STATUS_PENDING_VERIFICATION,
+    USER_STATUS_SUSPENDED,
+};
+use user_domain::errors::RepositoryError;
+use user_domain::models::aggregates::User;
+use user_domain::models::types::enums::UserStatus;
+use user_domain::models::value_objects::{PersonName, PhoneHash};
+
+use crate::constants::{
+    LOG_USER_INVARIANT_VIOLATED, LOG_USER_STATUS_UNKNOWN, LOG_USER_VERSION_NEGATIVE,
+    LOG_USER_VERSION_OUT_OF_RANGE,
+};
+
+/*
+Description: Persistence model of the User aggregate: one row of the users table, with flat,
+database-typed fields matching PostgresUserRepository (phone-OTP identity: phone_hash, never raw
+phone, never email or password_hash; L-138 owner_id; unix-millisecond timestamps). It exists
+because the domain User keeps typed ids, value objects and shared_kernel_domain::Timestamp values,
+which do not map directly to columns, and because sqlx decoding must not reach the domain. Column
+types come from the owner crate's decode-seam re-exports (shared_id_infrastructure::Uuid); the
+domain keeps [u8; 16] ids and shared_kernel_domain::Timestamp.
+
+Database Schema:
+Table: users
+Primary Key: id (UUID)
+Constraints: phone_hash is unique among live rows, through the partial unique index
+users_phone_hash_live ON users (phone_hash) WHERE status != 'deleted' (user creation upserts on
+it with ON CONFLICT (phone_hash) WHERE status != 'deleted'); a soft-deleted user frees its phone
+hash, so the same phone can register again. It holds only the canonical encoding, CHECK
+(phone_hash ~ '^[0-9a-f]{64}$') (users_phone_hash_canonical): migration 1114 first resolves
+digests stored uppercase, keeping the oldest live row of each and soft-deleting later case
+variants (design-rules/infrastructure/models/persistence.toml users_phone_hash_migration)
+
+Mapping: Maps to user_domain::models::aggregates::User. The UserId and owner_id bytes become UUIDs
+through shared_id_infrastructure, the UserStatus enum is stored as its as_str string, the u64
+version as BIGINT (i64), and the shared_kernel_domain::Timestamp values as BIGINT unix
+milliseconds (created_at_ms, updated_at_ms); name is stored as text and the 32-byte PhoneHash as
+its canonical text, 64 lowercase hex digits (PhoneHash::to_hex).
+
+Fields: Fields correspond to the columns: `id` (UUID), `owner_id` (UUID), `phone_hash`, `name` and
+`status` (TEXT), `version` (BIGINT, for optimistic locking), `created_at_ms` and `updated_at_ms`
+(BIGINT, unix milliseconds)
+
+Conversions:
+To Domain: UserModel::to_domain - fails with RepositoryError::Unavailable (detail logged)
+From Domain: UserModel::from_domain - fails with RepositoryError::Unavailable when the u64
+version does not fit the BIGINT column, before any statement runs
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct UserModel {
+    /// Primary key
+    pub id: Uuid,
+
+    /// Owning principal id (L-138)
+    pub owner_id: Uuid,
+
+    /// Keyed SHA-256 hash of the phone number (never a raw number, email, or password hash)
+    pub phone_hash: String,
+
+    /// Display name
+    pub name: String,
+
+    /// Account status
+    pub status: String,
+
+    /// Version for optimistic locking
+    pub version: i64,
+
+    /// Creation time in unix milliseconds
+    pub created_at_ms: i64,
+
+    /// Last update time in unix milliseconds
+    pub updated_at_ms: i64,
+}
+
+/*
+Description: Implementation of sqlx's FromRow for UserModel, converting a PostgreSQL row into
+the persistence model (the database → persistence direction). Decoding the UUID columns needs
+sqlx's "uuid" feature, which the workspace dependency enables (version-management.toml). It is
+hand-written, not derived: the sqlx derive expands to ::sqlx:: paths and cannot be redirected, which
+would force a direct sqlx dependency the firewall forbids; written by hand, sqlx stays behind
+shared_persistence_infrastructure.
+
+Mapping Strategy: Each column is read by name with `row.try_get`, whose target type comes from
+the field: UUID into shared_id_infrastructure::Uuid, TEXT into String, and BIGINT into i64 (version
+and unix-millisecond timestamps). Nothing is transformed here; UserModel::to_domain does that.
+
+Error Handling: Returns sqlx::Error, as the trait requires: a missing column or a type mismatch
+fails the row, and the repository's `map_sqlx_error` turns that into
+RepositoryError::Unavailable.
+
+Validation: None beyond the column types that sqlx checks while decoding; the domain invariants
+are enforced later, by UserModel::to_domain.
+
+Generics: None
+Lifetimes: 'r - the borrow of the PgRow being decoded; every field is decoded into an owned value
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl<'r> FromRow<'r, PgRow> for UserModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            owner_id: row.try_get("owner_id")?,
+            phone_hash: row.try_get("phone_hash")?,
+            name: row.try_get("name")?,
+            status: row.try_get("status")?,
+            version: row.try_get("version")?,
+            created_at_ms: row.try_get("created_at_ms")?,
+            updated_at_ms: row.try_get("updated_at_ms")?,
+        })
+    }
+}
+
+/*
+Description: Inherent conversions between UserModel and the domain User aggregate, in both
+directions. `from_domain` (domain → persistence) fails only when the aggregate's u64 version does
+not fit the BIGINT column, while `to_domain` (persistence → domain) can fail, since a stored row
+may hold an unknown status or violate a domain invariant.
+
+Mapping Strategy: `from_domain` turns the UserId and owner_id bytes into UUIDs
+(shared_id_infrastructure::to_uuid), the status into its as_str string, the version into i64
+through i64::try_from (never an `as` cast, which would wrap past i64::MAX) and the Timestamps into
+unix-millisecond i64 values (`as_unix_millis`), and the PhoneHash into its canonical hex text
+(`to_hex`). `to_domain` reverses each step (`shared_id_infrastructure::from_uuid`,
+`Timestamp::from_unix_millis`, `PhoneHash::from_hex`), parses the status string via
+USER_STATUS_* constants into UserStatus and rebuilds the aggregate through
+User::from_persistence.
+
+Error Handling: `to_domain` returns the domain port error directly: an unknown status, or a
+stored phone hash that is not 64 hex digits, is logged through
+shared_observability_infrastructure and reported as the technical-free RepositoryError::Unavailable;
+`from_domain` logs a version beyond i64::MAX and reports the same Unavailable, so save issues no
+statement with a wrapped version.
+
+Validation: `to_domain` decodes the phone hash through PhoneHash::from_hex and accepts only the
+four known status strings; `from_domain` skips validation, because the aggregate is valid by
+construction.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl UserModel {
+    /*
+    Description: Builds the users row of a User aggregate for a save (PostgresUserRepository::save):
+    the UserId and owner_id bytes become UUIDs (shared_id_infrastructure::to_uuid), the status its
+    as_str string, the version an i64 through i64::try_from and both Timestamps unix-millisecond
+    i64 values (`as_unix_millis`); the PhoneHash is written as its canonical 64-hex text and the
+    name as text.
+
+    Parameters:
+    `owner` - the authenticated principal's UserId (L-138)
+    `user` - the aggregate to store, valid by construction
+
+    Returns: Ok(UserModel) holding the row's column values.
+
+    Errors: RepositoryError::Unavailable, logged, when the u64 version exceeds i64::MAX: the
+    version is never wrapped into a negative BIGINT, so save's `version - 1` cannot overflow
+
+    Side Effects: None - builds values only
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn from_domain(owner: UserId, user: &User) -> Result<Self, RepositoryError> {
+        let version = i64::try_from(user.version()).map_err(|_| {
+            tracing::error!("{}", LOG_USER_VERSION_OUT_OF_RANGE);
+            RepositoryError::Unavailable
+        })?;
+
+        Ok(Self {
+            id: shared_id_infrastructure::to_uuid(*user.id().as_bytes()),
+            owner_id: shared_id_infrastructure::to_uuid(*owner.as_bytes()),
+            phone_hash: user.phone_hash().to_hex(),
+            name: user.name().as_str().to_string(),
+            status: user.status().as_str().to_string(),
+            version,
+            created_at_ms: user.created_at().as_unix_millis(),
+            updated_at_ms: user.updated_at().as_unix_millis(),
+        })
+    }
+
+    /*
+    Description: Rebuilds the User aggregate from a stored row for the repository's reads: the UUID
+    becomes the UserId bytes (shared_id_infrastructure::from_uuid), the status string one of the
+    four UserStatus values (matched via USER_STATUS_* constants), the version a u64 and the
+    unix-millisecond times Timestamps (`Timestamp::from_unix_millis`) and the stored hex the
+    32-byte PhoneHash (`PhoneHash::from_hex`), and User::from_persistence rebuilds the aggregate. A
+    row that cannot become a valid aggregate is a technical failure.
+
+    Parameters: None (self only)
+
+    Returns: The rebuilt User aggregate.
+
+    Errors: The technical-free RepositoryError::Unavailable when the status string is unknown or
+    the stored phone hash is not 64 hex digits; the detail is logged here first.
+
+    Side Effects: Logs an unknown status or a violated invariant at error level with the user id,
+    through shared_observability_infrastructure.
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn to_domain(&self) -> Result<User, RepositoryError> {
+        let status = match self.status.as_str() {
+            USER_STATUS_ACTIVE => UserStatus::Active,
+            USER_STATUS_SUSPENDED => UserStatus::Suspended,
+            USER_STATUS_PENDING_VERIFICATION => UserStatus::PendingVerification,
+            USER_STATUS_DEACTIVATED => UserStatus::Deactivated,
+            unknown => {
+                tracing::error!(status = unknown, "{}", LOG_USER_STATUS_UNKNOWN);
+                return Err(RepositoryError::Unavailable);
+            }
+        };
+
+        let version = u64::try_from(self.version).map_err(|_| {
+            tracing::error!(version = self.version, "{}", LOG_USER_VERSION_NEGATIVE);
+            RepositoryError::Unavailable
+        })?;
+
+        let phone_hash = PhoneHash::from_hex(&self.phone_hash).map_err(|_error| {
+            tracing::error!("{}", LOG_USER_INVARIANT_VIOLATED);
+            RepositoryError::Unavailable
+        })?;
+
+        Ok(User::from_persistence(
+            UserId::from_bytes(shared_id_infrastructure::from_uuid(self.id)),
+            phone_hash,
+            PersonName::new(self.name.clone()),
+            status,
+            version,
+            Timestamp::from_unix_millis(self.created_at_ms),
+            Timestamp::from_unix_millis(self.updated_at_ms),
+        ))
+    }
+}
+
+// crates/lending/infrastructure/src/models/persistence/loan_persistence_model.rs
+use lending_domain::errors::RepositoryError;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::entities::LoanItem;
+use shared_id_infrastructure::Uuid;
+use shared_kernel_domain::UserId;
+use shared_persistence_infrastructure::sqlx::{self, FromRow, Row, postgres::PgRow};
+
+use crate::services::factories::LoanPersistenceFactory;
+
+/*
+Description: Persistence model of the Loan aggregate's root: one row of the loans table, with
+exactly the columns PostgresLoanRepository writes and selects
+(design-rules/_cross_cutting/patterns/repository-pattern.toml infrastructure_layer_impl). It exists
+because the domain Loan keeps typed ids, enums and shared_kernel_domain::Timestamp values, which do
+not map directly to columns; the loan's items live in the loan_lines table as LoanLineModel rows.
+
+Database Schema:
+Table: loans
+Primary Key: id (UUID)
+Constraints: account_id is the owner's UserId and every read and write filters by it (L-138);
+loan_lines.loan_id references loans(id) ON DELETE CASCADE
+
+Mapping: Maps to lending_domain::models::aggregates::Loan. The LoanId and owner UserId bytes become
+UUIDs through shared_id_infrastructure, the kind and status are stored as their as_str strings, the
+note and the cancellation reason as nullable text, the u64 version as BIGINT and both Timestamps
+as BIGINT unix milliseconds (created_at_ms, updated_at_ms); the items are stored separately.
+
+Fields: Fields correspond to the columns: `id` and `account_id` (UUID), `kind`, `title` and
+`status` (TEXT), `note` and `cancellation_reason` (TEXT NULL), `version` (BIGINT), `created_at_ms`
+and `updated_at_ms` (BIGINT)
+
+Conversions:
+To Domain: LoanPersistenceModel::to_domain(lines) - through LoanPersistenceFactory, failing with
+RepositoryError::Unavailable (detail logged) on a row the domain cannot read
+From Domain: LoanPersistenceModel::from_domain(owner, loan) - through LoanPersistenceFactory,
+failing with RepositoryError::Unavailable when the u64 version does not fit the BIGINT column
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: 7th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+pub struct LoanPersistenceModel {
+    /// Primary key
+    pub id: Uuid,
+
+    /// The owner's UserId (L-138 ownership filter)
+    pub account_id: Uuid,
+
+    /// LoanKind as_str string
+    pub kind: String,
+
+    /// The loan's title
+    pub title: String,
+
+    /// The member's note, stored as given
+    pub note: Option<String>,
+
+    /// LoanStatus as_str string
+    pub status: String,
+
+    /// The reason recorded when the loan was cancelled
+    pub cancellation_reason: Option<String>,
+
+    /// Version for optimistic locking
+    pub version: i64,
+
+    /// Creation time, unix milliseconds
+    pub created_at_ms: i64,
+
+    /// Last update time, unix milliseconds
+    pub updated_at_ms: i64,
+}
+
+impl<'r> FromRow<'r, PgRow> for LoanPersistenceModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            account_id: row.try_get("account_id")?,
+            kind: row.try_get("kind")?,
+            title: row.try_get("title")?,
+            note: row.try_get("note")?,
+            status: row.try_get("status")?,
+            cancellation_reason: row.try_get("cancellation_reason")?,
+            version: row.try_get("version")?,
+            created_at_ms: row.try_get("created_at_ms")?,
+            updated_at_ms: row.try_get("updated_at_ms")?,
+        })
+    }
+}
+
+/*
+Description: Inherent conversions between the loans row with its loan_lines rows and the domain
+Loan aggregate. Both directions run through LoanPersistenceFactory, the one place that turns rows
+into typed values, so the model and the repository can never disagree on a column.
+
+Mapping Strategy: `from_domain` flattens the root for the loans row under the owner the save is
+scoped to; `to_domain` rebuilds each line as a typed LoanItem (its fine in the currency stored
+beside it), then the aggregate through Loan::reconstitute, which re-derives the total.
+
+Error Handling: Every failure is RepositoryError::Unavailable with its detail logged by the
+factory: a version beyond i64::MAX on the way in, an unknown kind, status or currency, a copies
+value the domain refuses or a version below zero on the way out. Nothing panics.
+
+Validation: `to_domain` rebuilds the aggregate through the domain, so its invariants hold;
+`from_domain` skips validation, because the aggregate is valid by construction.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: 7th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl LoanPersistenceModel {
+    /*
+    Description: Builds the loans row of a Loan aggregate for a save under its owner, through
+    LoanPersistenceFactory::to_persistence.
+
+    Parameters:
+    `owner` - the principal the save is scoped to (L-138)
+    `loan` - the aggregate to store, valid by construction
+
+    Returns: Ok(LoanPersistenceModel) holding the row's column values.
+
+    Errors: RepositoryError::Unavailable, logged, when the u64 version exceeds i64::MAX
+
+    Side Effects: None - builds values only
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn from_domain(owner: UserId, loan: &Loan) -> Result<Self, RepositoryError> {
+        LoanPersistenceFactory::to_persistence(owner, loan)
+    }
+
+    /*
+    Description: Rebuilds the Loan aggregate from this loans row and its loan_lines rows, read
+    from the same snapshot by the repository: each line through
+    LoanPersistenceFactory::item_from_persistence, then the root through
+    LoanPersistenceFactory::from_persistence(root, lines).
+
+    Parameters:
+    `self` - the loans row, moved into the aggregate
+    `lines` - the loan's loan_lines rows in their stored position order
+
+    Returns: Ok(Loan) for a row the domain can read.
+
+    Errors: RepositoryError::Unavailable, logged by the factory, for an unknown kind, status or
+    currency, a copies value the domain refuses, a negative version or an empty or
+    mixed-currency set of lines
+
+    Side Effects: None - builds values only
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn to_domain(self, lines: Vec<LoanLineModel>) -> Result<Loan, RepositoryError> {
+        let items = lines
+            .into_iter()
+            .map(LoanPersistenceFactory::item_from_persistence)
+            .collect::<Result<Vec<LoanItem>, RepositoryError>>()?;
+        LoanPersistenceFactory::from_persistence(self, items)
+    }
+}
+
+/*
+Description: Persistence model of one LoanItem: one row of the loan_lines table, keyed by its own
+id and ordered within its loan by position. The fine is stored as integer minor units beside its
+ISO 4217 currency code, so two fines with the same minor units in different currencies never
+share a stored representation.
+
+Database Schema:
+Table: loan_lines
+Primary Key: id (UUID)
+Constraints: loan_id references loans(id) ON DELETE CASCADE; (loan_id, position) orders the lines
+
+Mapping: Maps to lending_domain::models::entities::LoanItem: the ItemId and BookId bytes become
+UUIDs, the copies a BIGINT and the fine its minor units (BIGINT) and currency code (TEXT).
+
+Fields: Fields correspond to the selected columns: `id` and `book_id` (UUID), `copies` and
+`fine_amount_minor` (BIGINT), `fine_currency` (TEXT, ISO 4217)
+
+Conversions:
+To Domain: LoanPersistenceFactory::item_from_persistence (Unavailable on an unreadable row)
+From Domain: PostgresLoanRepository::save_loan_lines binds the item's values directly
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: 7th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+pub struct LoanLineModel {
+    /// Primary key
+    pub id: Uuid,
+
+    /// The borrowed book
+    pub book_id: Uuid,
+
+    /// Copies borrowed
+    pub copies: i64,
+
+    /// The fine in integer minor units
+    pub fine_amount_minor: i64,
+
+    /// ISO 4217 currency code of fine_amount_minor
+    pub fine_currency: String,
+}
+
+impl<'r> FromRow<'r, PgRow> for LoanLineModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            book_id: row.try_get("book_id")?,
+            copies: row.try_get("copies")?,
+            fine_amount_minor: row.try_get("fine_amount_minor")?,
+            fine_currency: row.try_get("fine_currency")?,
+        })
+    }
+}
+"""

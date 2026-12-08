@@ -1,0 +1,389 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "errors"
+layer = "application"
+description = "Module-level application errors: ApplicationError (wraps each domain {Aggregate}Error, the domain RepositoryError and ValidationError with #[from]) and the single ValidationError shape, shared by the crate's handlers, services, mappers and validators"
+rust_type = "enum"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# Two files per application crate, re-exported from errors/mod.rs:
+#   errors/application_error.rs -> ApplicationError (enum, one per module)
+#   errors/validation_error.rs  -> ValidationError  (struct { field, message })
+# Per-handler error enums are optional; when one is needed it lives in
+# errors/{name}_error.rs (never inside the handler file) and is wrapped into
+# ApplicationError with #[from].
+name_pattern = "ApplicationError"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# thiserror derives Display + std::error::Error (+ From/source() via #[from]).
+standard = ["Debug"]
+serde = []
+custom = ["thiserror::Error"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ValidationError is the ONE validation shape for the whole project.
+[[fields.common]]
+name = "field"
+type = "String"
+description = "ValidationError: path of the rejected input field, e.g. \"email\" or \"lines[2].copies\""
+required = true
+
+[[fields.common]]
+name = "message"
+type = "String"
+description = "ValidationError: human-readable reason the field was rejected"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self"
+description = "Creates a ValidationError for one rejected field"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# thiserror is the one external crate every layer may depend on directly
+# (its derive output names ::thiserror:: paths, so it cannot sit behind an
+# owner crate); it is used by path in the derive. anyhow is not used anywhere.
+[imports]
+std = []
+external = ["shared_api_domain::errors::TransitionError", "shared_llm_domain::models::value_objects::LlmFailure", "{module}_domain::errors::{Aggregate}Error", "{module}_domain::errors::RepositoryError"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/application/errors/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/application/src/errors/application_error.rs
+use shared_api_domain::errors::TransitionError;
+use shared_llm_domain::models::value_objects::LlmFailure;
+use user_domain::errors::{RepositoryError, UserError};
+
+use crate::errors::ValidationError;
+
+/*
+Purpose: Every failure a user use case can report to its caller, as one module-level enum shared by
+the crate's handlers and services. It wraps the User aggregate's UserError, the repository port's
+RepositoryError and the application's ValidationError with #[from], so the ? operator converts each
+of them without hand-written mapping, and the wrapped error stays reachable through source(). It
+carries no technical String: the infrastructure adapter has already logged the cause, and a variant
+names only what went wrong. The one use-case variant, UserNotFound, exists because the repository
+reports a missing user as Ok(None), not as an error. Mapping to HTTP is left to the presentation
+crate; the application crate never does it.
+
+Error Categories:
+- Business: User(UserError), a rule of the User aggregate was broken
+- Transition: Transition(TransitionError), the shared vocabulary refused a state edge
+- Persistence: Repository(RepositoryError), the storage port failed (not found, conflict or
+  unavailable)
+- Model: Llm(LlmFailure), the model port failed after its one repair round
+- Validation: Validation(ValidationError), an input field was rejected before any domain call
+- Use case: UserNotFound, the requested user does not exist
+
+Business Implications:
+- Validation and business errors are the caller's to fix: the input or the requested change is
+  wrong, and the same request fails again
+- A repository Unavailable is transient: the same request can succeed later
+- UserNotFound tells the caller that the id is unknown, so it can stop or correct the id
+- One error type for every use case reports the same failure the same way on every route
+
+Recovery Guidance:
+- Business: show the rule that failed and let the user change the request
+- Persistence: retry Unavailable with backoff; reload and retry after a Conflict; treat NotFound as
+  a missing record
+- Validation: show the field and the message, and let the user correct that field
+- Use case: check the id; do not retry
+
+Usage Context:
+- Returned by every UserApplicationService and UserHandlers method
+- Mapped to an HTTP status and an error body by the presentation layer's ApiError
+
+Variants:
+`User`: a User aggregate rule was broken; produced from UserError by #[from] (one such variant per
+  aggregate error of the module); message "user rule violated"
+`Transition`: the shared transition vocabulary refused a state edge; produced from TransitionError
+  by #[from]; message "invalid transition"
+`Repository`: the repository port failed; produced from RepositoryError by #[from]; the technical
+  detail was logged by infrastructure and is not carried; message "user storage failed"
+`Llm`: the model port failed (Timeout, Upstream, RateLimited or OutputRejected after the one repair
+  round); produced from LlmFailure by #[from]; presentation answers 503 DECISION_UNAVAILABLE
+`Validation`: an input field was rejected; produced from ValidationError by #[from]; message
+  "invalid input"
+`RateLimited`: a use-case limit (the login per-phone limit of LoginAttemptPort) was exceeded;
+  carries the time left in the window rounded up; presentation answers 429 RATE_LIMITED
+`Unauthenticated`: the credential or OTP challenge is invalid, spent or expired; presentation
+  answers 401 UNAUTHENTICATED, so a wrong code and a spent challenge are not disclosed
+`UserNotFound`: no user has the requested id; built by the use cases from find_by_id's None; message
+  "user not found"
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    /// A User aggregate business rule was violated (one variant per
+    /// aggregate error of the module: {Aggregate}(#[from] {Aggregate}Error))
+    #[error("user rule violated")]
+    User(#[from] UserError),
+
+    /// The shared transition vocabulary refused the state edge
+    #[error("invalid transition")]
+    Transition(#[from] TransitionError),
+
+    /// The repository port failed (technical detail already logged by
+    /// infrastructure; the variant carries none)
+    #[error("user storage failed")]
+    Repository(#[from] RepositoryError),
+
+    /// The model port failed; presentation answers DECISION_UNAVAILABLE
+    #[error("model decision unavailable")]
+    Llm(#[from] LlmFailure),
+
+    /// Input failed application validation
+    #[error("invalid input")]
+    Validation(#[from] ValidationError),
+
+    /// A use-case limit was exceeded; presentation answers 429 with Retry-After
+    #[error("too many requests")]
+    RateLimited { retry_after_s: u32 },
+
+    /// A credential or OTP challenge is invalid, spent or expired; presentation answers 401
+    #[error("unauthenticated")]
+    Unauthenticated,
+
+    /// The requested user does not exist (application-specific context)
+    #[error("user not found")]
+    UserNotFound,
+}
+
+// crates/user/application/src/errors/validation_error.rs
+
+/*
+Purpose: One rejected input field, and the one validation error shape of the whole project, shared
+by the application validators, the presentation requests' conversions and the error responses.
+Validators return Result<(), ValidationError> and stop at the first bad field; presentation requests
+that report every field return Vec<ValidationError>. It reaches callers wrapped as
+ApplicationError::Validation through #[from], which presentation maps to 400 Bad Request. It holds
+the field path and a readable reason only, never a technical detail.
+
+Fields Overview: field, the path of the rejected input ("email", "lines[2].copies"), and message,
+the reason a person can read ("must be between 1 and 1000"). There is no error code, parameter list
+or technical string: the two fields are all a client needs to point at the input and explain the
+problem.
+
+Error Model Differences:
+- Input, not state: it describes a request field, while a UserError describes a broken aggregate
+  rule
+- Not a port failure: RepositoryError reports storage outcomes and carries no field
+- A struct, not an enum: one shape for every rejected field, wrapped by ApplicationError::Validation
+- Clone, PartialEq and Eq, so tests compare it directly and requests collect it in a Vec
+
+Serialization Support: ValidationError has no serde derives. The presentation layer's ApiError
+copies field and message into its ErrorResponse body DTO, which serializes through the
+shared_serialization_presentation owner facade.
+
+Validation Rules: field is the input's path as the client sent it (dotted names, and [index] for
+list items); message says what is wrong in plain words and holds no internal detail and no value
+read from storage.
+
+Usage Context:
+- Returned by CreateUserValidator and UpdateUserValidator, and by ListUsersQuery::after_id for a
+  cursor the backend did not mint
+- Collected into a Vec<ValidationError> by presentation requests that report every field
+- Wrapped by ApplicationError::Validation and mapped to 400 by presentation
+
+API Stability: The two fields are a project-wide contract: another field changes every validator and
+every error response, so a new need, such as an error code, is a design decision, not an ad-hoc
+addition.
+
+Documentation: The 400 response of each route documents the field and message pair; the /// docs of
+field and message give an example of each.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{field}: {message}")]
+pub struct ValidationError {
+    /// Path of the rejected field, e.g. "email" or "lines[2].copies"
+    pub field: String,
+
+    /// Human-readable reason, e.g. "must be between 1 and 1000"
+    pub message: String,
+}
+
+/*
+Purpose: Inherent impl of ValidationError holding its constructor, new, which takes the field path
+and the message as anything convertible into a String. thiserror's attributes give the type its
+Display ("{field}: {message}") and its std::error::Error impl, but they cannot give a constructor,
+so new is the one way validators and requests build the error: callers pass string literals or
+formatted Strings without writing .to_string() at every check, and every ValidationError is built
+the same way across validators, handlers and requests. No conversion and no technical detail is
+added here.
+
+Error Context:
+- `field`: the path of the rejected input, required at construction
+- `message`: the readable reason, required at construction
+- Nothing else is captured: no value, stack or cause, so no input or internal detail leaks into a
+  response
+
+Conversion Logic:
+- Into ApplicationError::Validation through the #[from] on that variant, applied by ? in handlers
+- Presentation maps ApplicationError::Validation to 400 and copies field and message into its
+  ErrorResponse
+- No conversion to a String error or to a technical error exists
+
+User Messaging:
+- Messages are short lower-case phrases that complete "field: ...", such as
+  "must be at least 8 characters"
+- Display writes "{field}: {message}", the form that logs and simple clients show
+- A limit in a message can be formatted from the constant that enforces it (CreateUserValidator
+  formats MAX_NAME_LENGTH)
+
+Methods Overview:
+`new()`: converts both arguments with Into<String> and stores them; cannot fail
+
+Generics: None: the impl has no parameters; new itself is generic over impl Into<String> for its two
+arguments.
+
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl ValidationError {
+    /*
+    Description: Builds the ValidationError of one rejected input field from its path and its
+    reason; validators, request conversions and handlers call it at every check with string literals
+    or formatted Strings, and it converts both into owned Strings.
+
+    Parameters:
+    `field` - the path of the rejected input as the client sent it ("email", "lines[2].copies")
+    `message` - the readable reason, a short lower-case phrase ("must be at least 8 characters")
+
+    Returns: The ValidationError holding both Strings.
+
+    Errors: None - infallible
+
+    Side Effects: None - builds values only
+
+    Generics: Two anonymous type parameters from impl Into<String>, one for field and one for
+    message, so &str, String and a formatted String are all accepted.
+
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+}
+
+// crates/user/application/src/errors/mod.rs
+//     pub mod application_error;
+//     pub mod validation_error;
+//
+//     pub use application_error::ApplicationError;
+//     pub use user_domain::errors::{NotFoundResource, RepositoryError, UserError};
+//     pub use validation_error::ValidationError;
+"""

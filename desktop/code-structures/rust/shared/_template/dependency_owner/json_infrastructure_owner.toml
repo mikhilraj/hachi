@@ -1,0 +1,161 @@
+# ============================================================
+# CODE STRUCTURE: shared / dependency_owner / json_infrastructure_owner
+# ============================================================
+# The shared-json-infrastructure owner crate: the desktop workspace's C ABI JSON codec gate for
+# shell-infrastructure (S-65), strictly separated from shared-json-presentation so infrastructure
+# never depends on presentation and presentation never depends on infrastructure. Tier 1.
+# Source: desktop.md section 5 and section 7.3; folder-structures/dependency_owner.toml;
+# design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml.
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+]
+
+[metadata]
+category = "dependency_owner"
+layer = "shared"
+tier = 1
+tier_kind = "reexport-facade"
+rust_type = "crate"
+description = """
+The shared-json-infrastructure capability crate (crates/shared/json/infrastructure). It wraps the
+workspace-pinned serde and serde_json crates for C ABI JSON serialization and decoding inside
+shell-infrastructure (core/adapter.rs and core/json.rs), exporting Serialize, Deserialize, Value,
+from_slice, from_str, to_string and to_vec. Under S-65, presentation IPC DTOs use the sibling
+shared-json-presentation gate so infrastructure and presentation never share a crate. serde and
+serde_json are not re-exported whole.
+"""
+
+[template]
+path = "desktop/crates/shared/json/infrastructure"
+package = "shared-json-infrastructure"
+lib = "shared_json_infrastructure"
+name_pattern = "crates/shared/json/infrastructure"
+owner_of = "serde and serde_json (C ABI JSON codec in shell-infrastructure)"
+consumers = "shell-infrastructure (core), src-tauri and tests"
+
+[owner]
+wraps = ["serde", "serde_json"]
+tier = 1
+facade_kind = "reexport-facade"
+whole_crate_reexport = "none in public API; `#[doc(hidden)] pub use serde as __serde;` is exposed strictly for `#[serde(crate = \"shared_json_infrastructure::__serde\")]` derive expansion so shell-infrastructure never depends on `serde` directly"
+dual_layer_gates = "shared-json-infrastructure (for shell-infrastructure C ABI JSON) and shared-json-presentation (for shell-presentation IPC DTOs) are the two S-65 serde gates sharing one workspace pin"
+no_extra_crate = "no simd-json, serde_yaml, ron or other JSON crate is added behind this facade"
+
+[facade]
+serde = "pub use serde::{Deserialize, Serialize}; #[doc(hidden)] pub use serde as __serde; (for #[serde(crate = \"shared_json_infrastructure::__serde\")] only)"
+value = "pub use serde_json::Value;"
+decode = "from_slice, from_str"
+encode = "to_vec, to_string"
+not_exported = "serde_json::to_writer, a raw Serializer, a Deserializer, an untyped Map and the Error type as a public error"
+error = "core/json.rs and core/adapter.rs map serde_json::Error into shell_domain::port::CoreError before leaving shell-infrastructure"
+
+[consumers]
+allowed = "shell-infrastructure (crates/shell/infrastructure/src/core/), src-tauri and tests"
+forbidden = "shell-domain, shell-application, shell-presentation (uses shared-json-presentation), another Cargo workspace, a build script outside src-tauri"
+rule = "infrastructure consumers import shared_json_infrastructure only; naming serde, serde_json or shared_json_presentation directly fails cargo xtask check"
+
+[structure]
+creates_directory = true
+requires_mod_file = false
+nesting_level = 0
+file_per_owner = true
+files = ["Cargo.toml", "src/lib.rs"]
+crate_root = "one src/lib.rs with the //! header naming the wrapped crates, the tier and the consumers; no mod.rs and no src/{layer}/ tree"
+workspace_pin = "desktop/Cargo.toml [workspace.dependencies] pins serde and serde_json once; this Cargo.toml names them only with .workspace = true"
+
+[imports]
+std = []
+external = [
+    "serde::{Deserialize, Serialize}",
+    "serde_json::{Value, from_slice, from_str, to_string, to_vec}",
+]
+internal = "no dependency on any other capability crate; shared-json-infrastructure does not name shared-json-presentation, shared-tauri-*, shared-platform-* or shared-logging-*"
+
+[documentation]
+rule_ref = "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml"
+registry_ref = "design-rules/_cross_cutting/dependencies/external-dependencies.toml [owners]"
+
+[examples]
+output_example = '''
+// desktop/crates/shared/json/infrastructure/src/lib.rs
+//
+// The desktop workspace's C ABI JSON infrastructure gate (S-65).
+// Wraps: serde, serde_json. Tier 1. Consumers: shell-infrastructure, src-tauri and tests.
+//
+// Private C ABI request/response wire structs inside shell-infrastructure derive Serialize and
+// Deserialize strictly through this gate; presentation IPC DTOs use shared-json-presentation.
+// serde and serde_json are not re-exported whole.
+
+//! The desktop workspace's C ABI JSON infrastructure gate.
+//!
+//! Wraps: `serde`, `serde_json`. Tier 1.
+//! Consumers: `shell-infrastructure`, `src-tauri` and `tests`.
+
+/// Hidden serde module path for `#[serde(crate = "shared_json_infrastructure::__serde")]` derive
+/// expansion.
+#[doc(hidden)]
+pub use serde as __serde;
+
+pub use serde::{Deserialize, Serialize};
+pub use serde_json::Value;
+pub use serde_json::{from_slice, from_str, to_string, to_vec};
+
+/*
+Purpose: shared-json-infrastructure is the dependency firewall's C ABI JSON gate for
+shell-infrastructure. It wraps the workspace-pinned serde and serde_json crates so core/adapter.rs
+and core/json.rs can encode C ABI requests and decode C ABI JSON buffers into pure
+shell_domain::port outcomes without importing shared-json-presentation or leaking serde into
+shell-domain or shell-application (S-65, S-66).
+
+Responsibilities:
+- Name serde and serde_json once for infrastructure, via workspace = true
+- Expose Serialize, Deserialize, Value, from_slice, from_str, to_string and to_vec plus
+  `#[doc(hidden)] pub use serde as __serde;` for derive macro expansion
+- Keep serde_json::Error mapped to CoreError inside core/adapter.rs and core/json.rs
+
+Invariants:
+- Only shared-json-infrastructure and shared-json-presentation name serde or serde_json in desktop/
+- Every consumer `#[derive(Serialize)]` / `#[derive(Deserialize)]` carries `#[serde(crate =
+  "shared_json_infrastructure::__serde")]` and never imports `__serde` directly
+- No shell-domain, shell-application or shell-presentation crate depends on this crate
+- serde_json is never re-exported whole
+
+Thread Safety: stateless and reentrant.
+
+Error Handling: core/json.rs maps decode failures to CoreError::Internal and core/adapter.rs maps
+encode failures to CoreError::InvalidArgument.
+
+Performance Considerations: slice-based decode (from_slice) and Vec-based encode (to_vec) avoid
+intermediate UTF-8 String copies at the C ABI boundary.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+
+// desktop/dependency-owners.toml (excerpt)
+// [owners.json-infrastructure]
+// path = "crates/shared/json/infrastructure"
+// package = "shared-json-infrastructure"
+// wraps = ["serde", "serde_json"]
+// consumers = ["shell-infrastructure", "src-tauri", "tests"]
+'''
+
+[quick_check]
+check = """
+- Are shared-json-infrastructure and shared-json-presentation the only two desktop crates naming serde or serde_json (S-65)?
+- Does shared-json-infrastructure expose `#[doc(hidden)] pub use serde as __serde;` and does every consumer derive carry `#[serde(crate = "shared_json_infrastructure::__serde")]`?
+- Are consumers strictly shell-infrastructure, src-tauri and tests (never shell-presentation, shell-domain or shell-application)?
+- Is the public facade narrow, with no whole serde_json re-export?
+- Does core/json.rs map serde_json::Error to CoreError before leaving shell-infrastructure?
+- Does the owner row match dependency-owners.toml?
+"""

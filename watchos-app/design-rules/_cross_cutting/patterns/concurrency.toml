@@ -1,0 +1,166 @@
+# ============================================================
+# DESIGN RULE: Concurrency: main actor by default, structured tasks only, one send at a time
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 3.2, section 3.3,
+# section 7.2, section 8; D7, D19; S-4, S-20.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "concurrency"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["relay", "presentation", "complications", "shell", "common"]
+version = "1.0.0"
+
+[rule]
+name = "Concurrency: main actor by default, structured tasks only, one send at a time"
+description = """
+DesignSystem, UI, Complications, Shell and Testing are main-actor isolated by default. A .task
+owns the lifetime, async calls are awaited and cancellation propagates. Task.detached,
+DispatchQueue, @unchecked Sendable and @preconcurrency import do not exist. A model sends one
+action at a time, and a value that crosses an isolation boundary is Sendable.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[isolation]
+default = "defaultIsolation(MainActor.self) on UI, Shell, Complications, DesignSystem and Testing; none on Common and Relay"
+explicit_off = "a nonisolated function is an explicit decision with a reason; a @MainActor annotation on a type in a nonisolated target is the explicit decision there"
+sendable = "a value that crosses an isolation boundary conforms to Sendable; @unchecked Sendable is banned"
+no_preconcurrency = "no @preconcurrency import and no @_exported import"
+
+[structured]
+task = ".task owns work started by a view; .task(id:) re-runs and cancels when the id changes"
+await = "an async call is awaited in the caller's task; a fire-and-forget Task is allowed only for the one send whose reply arrives through onReply"
+cancel = "a nonthrowing model clears its pending send and returns on CancellationError"
+no_detached = "Task.detached and DispatchQueue.* are banned; a background need is a nonisolated function or an actor"
+no_timer = "a Timer that outlives its view is banned; a delay is Task.sleep and is cancelled with the task"
+one_send = "a view model allows one relay send in flight; a second confirm while waiting is ignored (D19)"
+actor = "an actor is used only if a shared mutable cache is added; the store is a value and the app has no cache"
+
+[waiting]
+state = "the model's state says waiting; the view disables the confirm and shows the waiting state"
+reply = "the reply arrives through WatchAppState to onReply(_:); the send task completes without assuming a reply"
+timeout = "a reply that misses RelayContract.replyTimeout leaves the waiting state to the mapper's timeout text; no re-send"
+background = "a background task is not a reason for an unstructured Task; the session client completes it on the main actor's queue"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = ".task { await model.load() } and try await relay.send(RelayEnvelope(contractVersion: RelayContract.contractVersion, kind: .action, body: .action(action)))"
+forbidden = '''Task.detached {
+    try await relay.send(
+        RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: .action,
+            body: .action(action),
+        ),
+    )
+} and DispatchQueue.main.asyncAfter'''
+cancel = "catch is CancellationError { pendingActionId = nil; return } in a model's send"
+
+[enforcement]
+compliance_scan = "Read every task, actor, nonisolated declaration and async function. Flag Task.detached, DispatchQueue, a Timer, @unchecked Sendable, @preconcurrency import, an unstructured Task with no owner, a second send in flight and a swallowed CancellationError. Report file:line and the structured form it should use."
+
+[quick_check]
+check = """
+✅ Is every UI target main-actor by default?
+✅ Is work owned by a .task and cancelled with it?
+✅ Is Task.detached/DispatchQueue absent?
+✅ Is every model Sendable and every @unchecked Sendable absent?
+✅ Is one send in flight at a time?
+✅ Does cancellation end the operation?
+"""
+
+[verification]
+architecture_test = "{Project}WatchArchitectureTests PlacementTests and LayerDependenciesTests"
+script = "ios/watchos-app/scripts/check-manifests.sh checks the manifest's isolation settings"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// ✅ structured work owned by the view
+public struct RenewalsRoute: View {
+    @State private var model: RenewalsViewModel
+
+    public var body: some View {
+        RenewalsScreen(
+            state: model.state,
+            onEvent: { event in Task { await model.onEvent(event) } },
+            onNavigate: { _ in },
+        )
+            .task { await model.load() }
+    }
+}
+
+// ✅ one send in flight, with a bounded wait for the matching reply
+func onEvent(_ event: RenewalDetailUiEvent) async {
+    switch event {
+    case .approveConfirmed:
+        await decide(.approved)
+    case .declineConfirmed:
+        await decide(.declined)
+    case .retryTapped:
+        await load()
+    }
+}
+
+private func decide(_ decision: RelayDecision) async {
+    guard pendingActionId == nil else { return }
+    let actionId = UUID()
+    let action = WatchAction(actionId: actionId, approvalId: argument, decision: decision)
+    pendingActionId = actionId
+    state = .waiting
+    do {
+        try await relay.send(
+            RelayEnvelope(
+                contractVersion: RelayContract.contractVersion,
+                kind: .action,
+                body: .action(action),
+            ),
+        )
+        guard pendingActionId == actionId else { return }
+        replyTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: RelayContract.replyTimeout)
+            guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
+            self.clearPendingAction()
+            self.fail(RelayError.unreachable)
+        }
+    } catch is CancellationError {
+        guard pendingActionId == actionId else { return }
+        clearPendingAction()
+    } catch {
+        guard pendingActionId == actionId else { return }
+        clearPendingAction()
+        fail(error)
+    }
+}
+
+private func clearPendingAction() {
+    pendingActionId = nil
+    replyTimeoutTask?.cancel()
+    replyTimeoutTask = nil
+}
+'''
+negative_code = '''
+// ❌ an unstructured task and a queue
+Task.detached {
+    try await relay.send(
+        RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: .action,
+            body: .action(action),
+        ),
+    )
+}
+DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ... }
+'''

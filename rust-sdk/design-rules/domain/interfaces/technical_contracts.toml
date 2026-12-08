@@ -1,0 +1,198 @@
+# ============================================================
+# DESIGN RULE: Technical Contracts
+# ============================================================
+# Path: crates/{module}/domain/src/interfaces/technical_contracts/
+# Shared path: crates/shared/{module}/domain/src/interfaces/technical_contracts/
+# Kernel: Clock is a shared_kernel_domain contract; IdFactory is a shared_kernel_domain factory.
+
+[metadata]
+rule_id = "technical-contracts"
+layer = "domain"
+category = "interfaces"
+subcategory = "technical_contracts"
+applies_to = "domain"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Technical Contracts"
+description = """
+A technical contract is a port to something the domain cannot own: the host's accessibility tree
+and action executor, the backend gateway and its plan stream, the signed-route verifier, the audio
+encoder, the image operations, the event bus. The trait is named after the capability, without a
+Contract suffix; the implementation lives in infrastructure or, for foreign-callback and
+report-only ports, in a composition-root adapter under `sdk/src/wiring/`. The device-step executor adds two ports: `RouteVerifier`, which admits a signed
+route before any action, and `PlanGateway`, which pulls the pending step, reports the redacted
+result and reads plan progress. No second DeviceSigner exists: the client credential is the
+backend-issued device_token (D26); a route signature is verified, never minted on the device.
+"""
+
+[cross_cutting]
+inherit_from = ["../_domain_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/patterns/async-patterns.toml",
+    # A product may narrow or extend this rule with an override under
+    # `product/overrides/<target>/` (see `stack/STACK.md`).
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# CONTRACT-SPECIFIC RULES
+# ============================================================
+
+[contract_rules]
+capability_names = "Name the capability, not the layer: ScreenSource, ActionExecutor, RunObserver, Classifier, ScreenMatcher, RouteVerifier, AudioEncoder, ImageOps, EventBus, TokenForgetter; no Contract suffix"
+technical_services = "The contract set is closed in v1: ScreenSource and ActionExecutor (agent, implemented by the KioskController adapter), RunObserver (report-only), Classifier and ScreenMatcher (decide, backend adapters), RouteVerifier (routes, over shared-signature-infrastructure), AudioEncoder (audio, OpusEncoderAdapter over shared_codec_infrastructure::OpusEncoder), ImageOps (vision), EventBus (events, broadcast adapter), and the gateway ports SessionGateway, DecisionGateway, ReportGateway, LoanGateway, MembersGateway, PlanGateway, InstructionStream and TokenForgetter"
+implemented_in_infrastructure = "An adapter, repository, client or actor implements the trait in infrastructure; foreign-callback and report-only ports (`ScreenSource`, `ActionExecutor`, `RunObserver`) are implemented by composition-root adapters in `sdk/src/wiring/` (never in presentation, S-65)"
+report_only_ports = "A report-only port reports while the use case runs and its failure must never fail the use case: its methods are sync, take the report by value and return nothing (RunObserver::on_step_finished, fn on_step_finished(&self, run_id: RunId, step_index: StepIndex, outcome: StepOutcome);). AgentEventSink is the foreign report-only interface behind it"
+port_error = "Return the module's RepositoryError or the contract's own error (DecisionError, ActionExecutorError, ScannerError, GatewayError); never a second per-port error and never a String-carrying technical variant"
+typed_contract_errors = "ActionExecutorError has exactly the five variants of KioskControllerError; a vanished target is ActionOutcome::TargetMissing, never an error. RouteVerifier fails with RouteRejection, a typed reason with the failed check, never a boolean or a String"
+async_pattern = "An I/O contract is RPITIT async; a report-only port and a sync read are plain sync fn. RouteVerifier::verify(&self, &SignedRoute, &RouteVerificationContext) is sync (it reads the certificates loaded into memory, the compiled roots and the context's now, app and revoked set; it performs no I/O); PlanGateway is RPITIT async"
+no_device_signer = "No DeviceSigner, no key pair, no refresh token, no signer callback: the only client credential is the opaque device_token (D26). A route's Ed25519 signature is verified through shared-signature-infrastructure; the device holds no signing key"
+no_device_provider = "No AudioSource, NotificationSource, ConsentPrompter or key provider: audio frames, notifications, call-screening requests, usage events, connectivity and consent are pushed into exported methods; the database key arrives in CoreConfigRecord"
+kernel_contracts = "Do not redeclare Clock or IdFactory per module: use shared_kernel_domain::Clock (now() -> Timestamp) and shared_kernel_domain::IdFactory (new_id() -> [u8; 16]), implemented by SystemClockAdapter and UuidIdFactory"
+no_wire_types = "A gateway contract speaks domain value objects (HandshakeResult, CheckoutHandoff, LoanView, PlanProgress) and never a shared-api-presentation or shared-api-infrastructure DTO; PlanGateway maps DeviceStepRequestDto and DeviceStepResultDto in shared-gateway-infrastructure"
+route_scope = "RouteService::next_step takes a `RouteScope { loan_id, step_id }` and returns the next verified route step for that step only; the free `(package, version, fingerprint)` recall and the local recording path are removed"
+route_key_certificates = "RouteKeyCertificates is a shared-step-domain value object: an immutable map keyed by SigningKeyId with a sync certificate(key_id) -> Option<&RouteKeyCert> and replace_all(Vec<RouteKeyCert>) -> Self. The verifier reads it synchronously. RouteKeyCertificateStore is the catalogue-infrastructure store used only by RouteKeyCertificatesHandler to persist the rows in the encrypted store (it is not an aggregate repository and has no domain trait), so verification performs no I/O"
+plan_gateway = "PlanGateway has exactly three methods: get_plan(loan_id) -> Result<PlanProgress, GatewayError> over PATH_TASK_PLAN, pending_device_steps() -> Result<Vec<DeviceStepRequest>, GatewayError> over PATH_DEVICE_STEPS_PENDING, and report_device_step(result) -> Result<(), GatewayError> over PATH_DEVICE_STEP_RESULT. `DeviceStepRequest` and `DeviceStepResult` are shared-gateway-domain value objects (the port may not name a business module); circulation-domain re-exports them for the executor. The report is idempotency-keyed and queued; a 409 LOAN_PLAN_STEP_SUPERSEDED is returned as GatewayError::Rejected, not retried"
+no_model = "No contract names a model, a prompt or a provider; DecisionSource is { Rule, Route, Cache, Backend }"
+callback_adapter = "The KioskController adapter implements both ScreenSource and ActionExecutor: it converts records to DTOs to domain values, maps KioskControllerError to ActionExecutorError variant for variant, and sets the IN_CALLBACK thread-local around every foreign call. The product's own callback contract is product/contracts/callback-interfaces.toml [device_controller]"
+
+
+[async_pattern_table]
+rpitit = "fn f(&self, ..) -> impl Future<Output = Result<T, E>> + Send"
+sync_read = "fn now(&self) -> Timestamp; fn is_granted(&self, purpose: SharingPurpose) -> bool"
+report_only = "fn on_step_finished(&self, run_id: RunId, step_index: StepIndex, outcome: StepOutcome);"
+
+[quick_check]
+check = """
+✅ Is the trait named after the capability, with no Contract suffix?
+✅ Is the implementation in infrastructure or (for foreign-callback / report-only ports) in composition-root `sdk/src/wiring/`?
+✅ Does an I/O contract use RPITIT, and a report-only port a sync returning-nothing method?
+✅ Does it return RepositoryError or its own typed contract error?
+✅ No DeviceSigner, no key provider, no AudioSource or NotificationSource?
+✅ Does a gateway contract speak domain values, never a wire DTO?
+✅ Does RouteVerifier answer a typed rejection and run before the first route action?
+✅ Does PlanGateway have exactly the three plan methods and keep wire DTOs in its adapter?
+✅ Does the KioskController adapter map the five error variants one for one?
+"""
+
+[example]
+code = """
+// crates/circulation/domain/src/interfaces/technical_contracts/screen_source_contract.rs
+use shared_screen_domain::models::aggregates::ScreenSnapshot;
+use shared_screen_domain::models::types::collections::PixelBuffer;
+
+use crate::errors::ActionExecutorError;
+
+/// Synchronous at the domain seam; KioskControllerAdapter in sdk/src/wiring/ owns
+/// spawn_blocking + CALLBACK_TIMEOUT_MS around the foreign KioskController call.
+pub trait ScreenSource: Send + Sync {
+    fn read_screen(&self) -> Result<ScreenSnapshot, ActionExecutorError>;
+
+    fn take_screenshot(&self, max_long_edge: u32) -> Result<PixelBuffer, ActionExecutorError>;
+}
+
+// crates/circulation/domain/src/interfaces/technical_contracts/action_executor_contract.rs
+use shared_actions_domain::models::aggregates::ResolvedAction;
+
+use crate::errors::ActionExecutorError;
+use shared_actions_domain::models::types::enums::ActionOutcome;
+
+pub trait ActionExecutor: Send + Sync {
+    fn perform(&self, action: &ResolvedAction) -> Result<ActionOutcome, ActionExecutorError>;
+}
+
+// crates/shared/gateway/domain/src/interfaces/technical_contracts/token_forgetter_contract.rs
+use crate::errors::GatewayError;
+
+/// The wipe handler's narrow port for forgetting the stored device token. The gateway's HTTPS
+/// client implements it; the handler never names that client.
+pub trait TokenForgetter: Send + Sync {
+    fn forget_token(&self) -> impl std::future::Future<Output = Result<(), GatewayError>> + Send;
+}
+
+// crates/catalogue/domain/src/interfaces/technical_contracts/route_verifier_contract.rs
+use shared_api_domain::RouteBody;
+use shared_step_domain::errors::RouteRejection;
+use shared_step_domain::models::value_objects::{RouteVerificationContext, SignedRoute};
+
+/// Admission is all-or-nothing: every certificate, signature, time, binding, app, entry,
+/// limit and revocation check in agent-executor [route_verification] must pass. The gateway
+/// adapter maps SignedRouteDto to SignedRoute, so this port speaks no wire type; the executor
+/// builds the RouteVerificationContext from the current step and screen.
+pub trait RouteVerifier: Send + Sync {
+    fn verify(
+        &self,
+        offered: &SignedRoute,
+        context: &RouteVerificationContext,
+    ) -> Result<RouteBody, RouteRejection>;
+}
+
+// crates/shared/gateway/domain/src/interfaces/technical_contracts/plan_gateway_contract.rs
+use shared_kernel_domain::LoanId;
+use shared_step_domain::models::entities::PlanProgress;
+
+use crate::errors::GatewayError;
+use crate::models::value_objects::{DeviceStepRequest, DeviceStepResult};
+
+pub trait PlanGateway: Send + Sync {
+    fn get_plan(
+        &self,
+        loan_id: LoanId,
+    ) -> impl std::future::Future<Output = Result<PlanProgress, GatewayError>> + Send;
+
+    fn pending_device_steps(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<DeviceStepRequest>, GatewayError>> + Send;
+
+    fn report_device_step(
+        &self,
+        result: DeviceStepResult,
+    ) -> impl std::future::Future<Output = Result<(), GatewayError>> + Send;
+}
+
+// crates/shared/step/domain/src/interfaces/services/route_service.rs
+// The route tier now answers only for the step it was offered for.
+pub trait RouteService: Send + Sync {
+    fn next_step(
+        &self,
+        scope: &crate::models::value_objects::RouteScope,
+        position: u32,
+        observed: &shared_api_domain::ScreenFingerprint,
+    ) -> impl std::future::Future<
+        Output = Result<Option<shared_api_domain::RouteStep>, crate::errors::RepositoryError>,
+    > + Send;
+}
+
+// crates/shared/step/domain/src/interfaces/technical_contracts/run_observer_contract.rs
+use shared_api_domain::{DeviceStepOutcome, StepIndex, StepOutcome};
+use shared_common_domain::models::types::enums::RunStatus;
+use shared_common_domain::models::types::identifiers::RunId;
+use shared_kernel_domain::{PlanStepId, Timestamp};
+
+#[derive(Debug, Clone)]
+pub enum RunEvent {
+    Started { run_id: RunId, at: Timestamp },
+    DeviceStepStarted { run_id: RunId, step_id: PlanStepId, at: Timestamp },
+    DeviceStepFinished {
+        run_id: RunId,
+        step_id: PlanStepId,
+        outcome: DeviceStepOutcome,
+        at: Timestamp,
+    },
+    PlanUpdated { run_id: RunId, at: Timestamp },
+    Finished { run_id: RunId, status: RunStatus, at: Timestamp },
+}
+
+/// Report-only: sync, returns nothing, and its failure never fails the run.
+pub trait RunObserver: Send + Sync {
+    fn on_step_finished(&self, run_id: RunId, step_index: StepIndex, outcome: StepOutcome);
+}
+"""
+
+[anti_patterns]
+signer = "❌ trait DeviceSigner { fn sign(&self, ..) } -> ✅ no signer; the backend issues the device_token (D26)"
+suffix = "❌ EmailContract, PaymentGatewayContract -> ✅ ChatModel-style capability noun; the name is the capability"
+wire = "❌ fn handshake(&self) -> HandshakeResponseDto -> ✅ fn handshake(&self) -> Result<HandshakeResult, GatewayError>"
+string_error = "❌ ActionExecutorError::Transport(String) -> ✅ one of Denied, Unsupported, Interrupted, TimedOut, Unexpected"

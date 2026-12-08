@@ -1,0 +1,718 @@
+# ============================================================
+# CROSS-TARGET RULE: Wire contract (backend <-> rust-sdk)
+# ============================================================
+# Inbound wire DTOs: contracts/crates/shared/api/presentation/src/   (shared-api-presentation)
+# Outbound wire DTOs: contracts/crates/shared/api/infrastructure/src/ (shared-api-infrastructure, parity-checked; S-66)
+# Protocol constants & bridges: contracts/crates/shared/api/application/src/ (shared-api-application; S-66)
+# Vocabulary: contracts/crates/shared/api/domain/src/  (shared-api-domain)
+# Source: _cross_target.md §9.2.1 (with §4.3 for the DTO files, D3, D7-D9, D13, D14,
+#         D31, D35, D37, D39; L-158, L-159, L-162, L-163, L-166); S-51 (the market
+#         profile and the payment rail); S-54 (the Wear sign-in routes).
+# The HTTP + WebSocket contract between the backend and its clients. The device app never
+# speaks it (D3): every device client-side target, swift-sdk and swift-app included, reaches
+# the backend through rust-sdk. The two browser clients are the sanctioned exceptions
+# (react-web, L-149; browser-extension, S-17).
+# Protocol 2 adds the plan, device-step, observation-report and signed-route tables
+# ([plans], [device_steps], [observation_reports], [signed_routes]); protocol 1 stays
+# served through RunRequested for the support window (L-163).
+
+[metadata]
+rule_id = "wire-contract"
+category = "cross-target"
+severity = "error"
+version = "1.0.0"
+binds = ["_cross_target", "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib", "react-web", "swift-sdk", "swift-app", "browser-extension", "desktop", "macos-app", "wear-app"]
+
+[metadata.excludes]
+python-worker = "L-92: the worker speaks only the backend's internal worker contract, never `/api/v1`"
+graphics = "L-150, L-154; D3: graphics holds no owner crate and no network crate in its closure, and the backend is never reached from it; it renders plain numbers the host passes"
+watchos-app = "S-20; §9.2.1, D3, L-07: no HTTP or WebSocket client; the phone's SDK is the device-side client and the watch speaks only the relay"
+
+[rule]
+name = "One wire contract, one device client, one home"
+description = """
+The client wire contract is every route under `/api/v1` outside the staff tree
+`/api/v1/staff/**` (D37), plus the one stack-owned WebSocket route `WS_PATH_TASK_STREAM`
+(`/api/v1/stream`, [paths]). Its paths, headers,
+transport limits, feature flags and protocol version are defined once in
+`contracts/crates/shared/api/application` (`shared-api-application`, re-exported by both wire
+crates), its inbound DTOs, envelope and frames live in
+`contracts/crates/shared/api/presentation` (`shared-api-presentation`) with parity-checked
+outbound counterparts in `contracts/crates/shared/api/infrastructure`
+(`shared-api-infrastructure`; S-66), and its enums, vocabulary/agent-split limits and
+error-code registry live in `shared-api-domain`. The backend serves it from its module
+presentation crates; rust-sdk calls it from `shared-gateway-infrastructure` only, and the
+react-web user web app (`web/apps/web`) and browser-extension call it from
+`web/packages/api-client` only (L-149, S-17).
+No other crate, project or file on either side spells a path, a header name or a wire field.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+]
+
+[data]
+paths = ".code-generation-config/product/contracts/wire-routes.toml"
+market = ".code-generation-config/product/contracts/market.toml"
+inventory = ".code-generation-config/product/contracts/contract-inventory.toml"
+required_market = [
+  "market.payment_rail",
+  "market.payment_handoff_field",
+  "market.payment_handoff_scheme",
+  "login.channel",
+]
+required_inventory = [
+  "api_presentation.handoff.rail_field",
+  "api_presentation.handoff.invariant",
+]
+
+# ============================================================
+# CLIENTS (D3, L-07)
+# ============================================================
+
+[clients]
+permitted = ["rust-sdk", "react-web", "browser-extension"]
+statement = "rust-sdk is the one client of the client wire contract on every device target (`/api/v1` outside the staff tree `/api/v1/staff/**`, D37). react-web's user web app is the second, browser client (L-149), and browser-extension is the third (S-17), with web/packages/api-client as its one transport and no WebSocket; it holds the bearer in `storage.session` and content scripts are untrusted. kotlin-sdk, kotlin-app, swift-sdk, swift-app, c-lib, desktop, macos-app, watchos-app and wear-app reach the backend only through rust-sdk or the phone (desktop through the in-process C ABI, macos-app through swift-sdk, watchos-app through the relay, wear-app through kotlin-sdk); `[banned.single_client_path]` bans any HTTP, WebSocket or gRPC client in them (§5.3)."
+second_client = "L-149 amends L-07: the react-web user web app (`web/apps/web`) is the second, browser client of this contract, and web/packages/api-client is its one HTTP client. It follows every rule a browser can and cannot set `User-Agent` (X5). The `browser-extension` background is the third browser client (S-17); it reaches the contract through web/packages/api-client only and no context opens a stream. rust-sdk stays the one client on every device target. The staff console (`web/apps/staff-console`) is D37's client of the staff tree and is not a client of this contract."
+browser = "The browser clients send `Authorization: Bearer`, `X-Correlation-Id`, `X-Protocol-Version` and `X-App-Version: {project}-web/<version>` for the web apps and `{project}-extension/<version>` for the extension (the tokens are position 10 of project-identity.toml [enforcement]); a browser cannot send a custom `User-Agent`. Neither opens a WebSocket (D9): the user web app reads the user SSE route of the product paths file (product/contracts/wire-routes.toml [paths]) with fetch + ReadableStream, and reconnect is followed by a cursor refetch of the task and message lists (D39). The web app mints `X-Device-Id` once per sign-in in memory (Q9); the extension mints one `X-Device-Id` per install in `storage.local` (S-17). The backend's CORS layer must allow the request headers and expose X-Correlation-Id, Retry-After, Deprecation and X-Protocol-Version (B3). The backend's CORS layer must allow the three extension origins, `chrome-extension://`, `moz-extension://` and `safari-web-extension://`; a host permission never bypasses CORS, and the Firefox origin is matched against the registered extension rather than composed from the gecko id (S-17; S-24 holds the Firefox mechanism open)."
+no_storage = "The web apps' bearer lives in api-client's Session closure in memory only: no cookie, no localStorage, sessionStorage, IndexedDB or Cache API; a reload or a new tab signs in again (L-149). `browser-extension` holds the bearer in `storage.session` with `TRUSTED_CONTEXTS` where supported, never in local or sync storage or a cookie (S-17)."
+outside_this_contract = ["/api/v1/staff/** (the staff takeover console, backend-only, D37)", "/hooks/** (provider webhooks, backend-only)"]
+
+# ============================================================
+# TRANSPORT
+# ============================================================
+
+[transport]
+http = "HTTPS 1.1 only (no h2 on device), TLS 1.2+ through rustls with bundled webpki-roots in rust-sdk's `shared-http-infrastructure` and `shared-websocket-infrastructure` (D25, S-65); the browser uses the platform fetch/TLS stack"
+websocket = "One WebSocket route, stack-owned: [paths.WS_PATH_TASK_STREAM] (`/api/v1/stream`, the `WS_PATH_TASK_STREAM` constant of `shared-api-application` that the backend router and rust-sdk's `InstructionStream` both read), for server-to-device instructions and task events; a product adds no WebSocket route, and a browser opens no WebSocket (D9, L-149)"
+sse = "Two fetch-streamed `text/event-stream` routes, both read with `Authorization: Bearer` and no EventSource: the staff route (a backend constant, D37) and the user route (this contract, L-153). Frame fields: `event`, `data`, `id`, `retry`; comment lines are keep-alives. Reconnect with jittered backoff, then refetch the affected collections by cursor (D39)."
+body = "JSON bodies with snake_case keys; `Option` fields are omitted when absent"
+no_floats = "No floating-point value anywhere on the wire: money in minor units (`MoneyDto`), confidence per mille (`u16`, 0..=1000), time in unix ms (`*_at_ms: i64`)"
+audio_upload = "The audio upload route is `multipart/form-data`: part `metadata` = `UploadAudioRequest` (JSON), part `audio` = `audio/ogg` (Opus in Ogg, §9.2.8). The published stack's neutral constant for this upload is `PATH_COVERS`; `PATH_RECEIPTS` is the separate recordings-list route, not the upload"
+decide_step_media = "The decide route is `application/json` by default and `multipart/form-data` when the sdk attaches the optional `grid_image` part (`image/jpeg`: the `vision` module's gridded, labelled, host-downscaled screenshot, at most `MAX_GRID_IMAGE_BYTES`) beside the `request` JSON part (`DecideStepRequest`) (D35, L-19)"
+grid_image_handling = "The backend treats `grid_image` as a request-scoped decision input: never persisted, never logged (D35)"
+
+# ============================================================
+# PATHS (one constant per route, P3; path_constants.rs)
+# ============================================================
+
+[paths]
+prefix = "/api/v1"
+prefix_rule = "`API_PREFIX + \"/\" + API_VERSION` = `/api/v1`, fixed for the product's life (D31). `API_V1_PREFIX` is the literal `\"/api/v1\"` (a `concat!` takes literals only), kept equal to the two by a unit test (§4.3)"
+one_constant_per_route = "One `PATH_*` constant per HTTP route and one `WS_PATH_*` constant per WebSocket route (`WS_PATH_TASK_STREAM`, the only one), all in `shared-api-application`'s path_constants.rs; revision 2's sessions route split into the login and verify routes"
+template_syntax = "Each `PATH_*` value is the full path with `{name}` segments: the axum 0.8 route syntax and rust-sdk's URL template at once"
+completeness = "The stack-owned tables below (every HTTP `PATH_*` row, the three protocol-2 plan rows `PATH_TASK_PLAN`, `PATH_DEVICE_STEPS_PENDING` and `PATH_DEVICE_STEP_RESULT` included, plus the WebSocket row `WS_PATH_TASK_STREAM`) plus the product HTTP routes of the [data] paths file are the complete client route list; a route in neither is not part of the client wire contract. A product's memory route, when it declares a memory feature, is a row of its paths file"
+decision_routes = "rust-backend's four `decide/{classify,match-screen,constrained,full}` routes collapse onto the three `decision` rows (§9.4); the backend router owns constrained-vs-full behind the decide route (D17)"
+columns = "serves = the backend module whose presentation crate holds the handler; sdk_port = the rust-sdk gateway port that calls it (method names are rust-sdk's)"
+
+[paths.PATH_HANDSHAKE]
+method = "GET"
+path = "/api/v1/handshake"
+request = "none"
+response = "HandshakeResponse"
+serves = "shared/identity"
+sdk_port = "SessionGateway"
+authenticated = false
+notes = "Protocol and app-version gate, supported languages, feature flags, grievance contact, consent notice versions"
+
+[paths.PATH_HEALTH]
+method = "GET"
+path = "/api/v1/health"
+request = "none"
+response = "HealthResponse"
+serves = "shared/identity (health_handler.rs beside handshake_handler.rs)"
+sdk_port = "SessionGateway"
+authenticated = false
+notes = ""
+
+[paths.PATH_SESSION_LOGIN]
+method = "POST"
+path = "/api/v1/sessions/login"
+request = "LoginRequest"
+response = "LoginResponse"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = false
+notes = "Delivers the login code on the product's channel (`product/contracts/market.toml [login] channel`, default `sms`)"
+
+[paths.PATH_SESSION_VERIFY]
+method = "POST"
+path = "/api/v1/sessions/verify"
+request = "VerifyOtpRequest"
+response = "SessionResponse"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = false
+notes = "Issues the opaque `device_token`. A wrong code and a code on a spent or expired challenge both answer 401 `UNAUTHENTICATED` (L-137). On this route a 401 means the code was refused, not that a stored token expired: the sdk answers a typed code-refused error and keeps no token to clear, and the host asks for the code again or starts a new login; it never re-runs login on its own"
+
+[paths.PATH_SESSION_COMPANION_TOKENS]
+method = "POST"
+path = "/api/v1/sessions/companion-tokens"
+request = "none"
+response = "CompanionTokenResponse"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = true
+notes = "The signed-in phone mints one single-use companion-pairing token for the watch: 256-bit opaque, base64url, stored only as its SHA-256 with the user id and the minting session id, TTL `COMPANION_TOKEN_TTL_SECONDS` (5 min). The token is returned once and never logged, and the route is an [idempotency] credential_responses route: a repeat of a successful mint with the same key answers 409 `IDEMPOTENCY_CONFLICT` with no token, and after an indeterminate outcome the phone mints again with a fresh key; the exchange refuses it once the minting session is revoked or expired, and that session's sign-out deletes its unconsumed tokens (S-54, W1; SF-08)"
+
+[paths.PATH_SESSION_COMPANION]
+method = "POST"
+path = "/api/v1/sessions/companion"
+request = "CompanionExchangeRequest"
+response = "SessionResponse"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = false
+notes = "The watch consumes the token atomically (single use) and opens a new device and session for the same user through verify_otp's path (`Device::new`, `SessionCredential::mint` from 32 OS-CSPRNG bytes and failing closed, hash stored) in one repository statement. A wrong, spent or expired token, or one whose minting session is no longer active, answers 401 `UNAUTHENTICATED`; the route carries verify's 20-per-10-min limit under its own route class, so it never shares a bucket with an OTP verify from the same address (S-54, W1; SF-08, NT-08)"
+
+[paths.PATH_DEVICE_AUTHORIZATIONS]
+method = "POST"
+path = "/api/v1/sessions/device-authorizations"
+request = "BeginDeviceAuthorizationRequest"
+response = "DeviceAuthorizationResponse"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = false
+notes = "Starts a device authorization for a signed-out watch: the optional `device_label` (trimmed, at most 64 ASCII graphic characters and spaces) is stored for describe; the answer carries `device_code` (256-bit opaque, stored as SHA-256), `user_code` (8 characters from `USER_CODE_ALPHABET`, shown as the 9-character `XXXX-XXXX`, stored as a keyed hash), `watch_secret` (256-bit opaque, stored as SHA-256; the server returns its plaintext once, in this response, to the Rust core, which exposes it to the host only inside the `qr_payload` it builds), `verification_url`, `expires_at_ms` (10 min) and `interval_seconds` (5). Address-rate-limited as verify; the core keeps `device_code` and `watch_secret` in memory only (S-54, W5; MF-01, amended 13th-Nov-2026). A one-time credential route: [idempotency] credential_responses, never a stored-response replay"
+
+[paths.PATH_DEVICE_AUTHORIZATION_APPROVE]
+method = "POST"
+path = "/api/v1/sessions/device-authorizations/approve"
+request = "ApproveDeviceAuthorizationRequest"
+response = "envelope with no `data`"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = true
+notes = "The signed-in phone approves the scanned QR payload, carrying both the user code and the watch secret, and binds the live authorization to its user. Both hashes must match the same live row, so the user code alone never approves. A malformed code or secret answers 400 `VALIDATION_FAILED` before any budget is spent; an unknown, expired or already-approved pair, or a well-formed wrong secret, answers 404 `NOT_FOUND` (L-138, no hint which); a repeat approval of a row the same user already approved is a 200 no-op; more than 5 wrong approval attempts in 10 min per user answers 429 `RATE_LIMITED`, keyed by the approving `UserId` and never by the code (S-54, W5; MF-01, SF-03, SF-04)"
+
+[paths.PATH_DEVICE_AUTHORIZATION_DESCRIBE]
+method = "POST"
+path = "/api/v1/sessions/device-authorizations/describe"
+request = "DescribeDeviceAuthorizationRequest"
+response = "DescribeDeviceAuthorizationResponse"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = true
+notes = "The signed-in phone reads the watch's `device_label` and `created_at_ms` before it asks for an explicit approval. The request carries the same user code and watch secret as approve; a malformed pair answers 400 `VALIDATION_FAILED`, an unknown, expired or already-approved pair (or a well-formed wrong secret) answers the same 404 `NOT_FOUND` as approve, and the route has its own per-user budget of 10 per 10 min, separate from the wrong-approval budget (S-54, W5; amended 13th-Nov-2026)"
+
+[paths.PATH_DEVICE_AUTHORIZATION_TOKEN]
+method = "POST"
+path = "/api/v1/sessions/device-authorizations/token"
+request = "DeviceTokenRequest"
+response = "DeviceTokenResponse"
+serves = "account"
+sdk_port = "SessionGateway"
+authenticated = false
+notes = "The watch polls with its `device_code` no faster than `interval_seconds`: 200 with `status` pending, or 200 with `status` authorized and the `SessionResponse` (consumed once; a second poll after authorized answers 401). An expired or unknown device code answers 401 `UNAUTHENTICATED`. The route carries a per-device-code bucket of 140 per 10 min (a full 600 s authorization at 5 s is 120) plus a looser 600-per-10-min per-client-IP ceiling (S-54, W5; SF-01). The authorized answer is a one-time credential response: [idempotency] credential_responses, never a stored-response replay"
+
+[paths.PATH_TELEMETRY]
+method = "POST"
+path = "/api/v1/telemetry"
+request = "TelemetryBatchRequest"
+response = "envelope with no `data`"
+serves = "account (gated by the telemetry consent purpose)"
+sdk_port = "ReportGateway (upload_telemetry, rust-sdk `sync`, §9.2.7)"
+authenticated = true
+notes = ""
+
+[paths.PATH_DATA_EXPORT]
+method = "POST"
+path = "/api/v1/data/export"
+request = "empty body (no request DTO)"
+response = "DataRightsResponse"
+serves = "account"
+sdk_port = "AccountGateway"
+authenticated = true
+notes = "The access right of the product's data-protection law as a file (§9.2.6). The stack owns both rights endpoint paths (PATH_DATA_EXPORT and PATH_DATA_ERASURE, these two rows); the product supplies its privacy policy and ERASURE_SLA_DAYS (product/contracts/privacy.toml [data_protection])"
+
+[paths.PATH_DATA_ERASURE]
+method = "POST"
+path = "/api/v1/data/erasure"
+request = "empty body (no request DTO)"
+response = "DataRightsResponse"
+serves = "account"
+sdk_port = "AccountGateway"
+authenticated = true
+notes = "Unlink the data within the product's approved erasure deadline. The product must supply ERASURE_SLA_DAYS as an integer number of days under [data_protection] in product/contracts/privacy.toml."
+
+[paths.PATH_TASK_PLAN]
+method = "GET"
+path = "/api/v1/plans/{task_id}"
+request = "none"
+response = "PlanProgressDto"
+serves = "orchestrator"
+sdk_port = "PlanGateway (get_plan)"
+authenticated = true
+notes = "Protocol 2 (L-158, L-163): the client-visible plan progress of one of the caller's own tasks, owner-scoped (L-138); [plans]. The device's cache refresh and the browser's refetch after a `plan_updated` user event both read it; a task with no plan answers 404 with the app's plan-not-found code, which rust-sdk maps to an empty progress record"
+
+[paths.PATH_DEVICE_STEPS_PENDING]
+method = "GET"
+path = "/api/v1/device-steps/pending"
+request = "none"
+response = "Vec<DeviceStepRequestDto> (the envelope's `data`; empty when no step is pending)"
+serves = "orchestrator"
+sdk_port = "PlanGateway (pending_device_steps)"
+authenticated = true
+notes = "Protocol 2 (L-158, L-162, L-165): the pending pull, the source of truth for device steps because frames have no acknowledgement or redelivery; rust-sdk calls it on every reconnect, after the task-list refresh. Each entry is keyed by (step_id, attempt) like DeviceStepRequested ([device_steps] idempotency); owner-scoped to the caller's user and device (L-138)"
+
+[paths.PATH_DEVICE_STEP_RESULT]
+method = "POST"
+path = "/api/v1/device-steps/{step_id}/result"
+request = "DeviceStepResultRequest"
+response = "envelope with no `data`"
+serves = "orchestrator"
+sdk_port = "PlanGateway (report_device_step)"
+authenticated = true
+notes = "Protocol 2 (L-158, L-139): the per-plan-step observation report of [observation_reports]; the step is the {step_id} segment and the body carries plan_id and attempt. Idempotency-keyed and queued with one key across retries; a result for a replaced attempt answers 409 with the app's superseded-step code and is still recorded as late (L-163)"
+
+[paths.WS_PATH_TASK_STREAM]
+method = "GET (WebSocket upgrade)"
+path = "/api/v1/stream"
+request = "ClientMessage frames"
+response = "ServerMessage frames"
+serves = "shared/realtime"
+sdk_port = "InstructionStream"
+authenticated = true
+notes = "Server-to-device instruction and task event stream; Authorization: Bearer on the upgrade request, no browser client (D9, D39)"
+
+[auth]
+scheme = "`Authorization: Bearer <device_token>` on every request and on the WebSocket upgrade request itself"
+banned_carriers = "No `?token=` query parameter and no cookie, on any route or on the upgrade (D9)"
+token = "Opaque, backend-issued after phone-OTP login (`PATH_SESSION_LOGIN`, `PATH_SESSION_VERIFY`) or S-54 Wear sign-in (`PATH_SESSION_COMPANION`, `PATH_DEVICE_AUTHORIZATION_TOKEN`) through the sdk; stored only in the sdk's encrypted store; never logged; Kotlin and Swift hosts never mint, store or log it (D26, S-54). The two sanctioned browser exceptions are `react-web`'s bearer held only in `api-client`'s in-memory `Session` closure (no cookie or web storage, L-149) and `browser-extension`'s bearer held only in `storage.session` (never in local or sync storage, cookie or content script, S-17)"
+unauthenticated = ["PATH_HANDSHAKE", "PATH_SESSION_LOGIN", "PATH_SESSION_VERIFY", "PATH_HEALTH", "PATH_SESSION_COMPANION", "PATH_DEVICE_AUTHORIZATIONS", "PATH_DEVICE_AUTHORIZATION_TOKEN"]
+
+# ============================================================
+# HEADERS (header_constants.rs)
+# ============================================================
+
+[headers.HEADER_CORRELATION_ID]
+name = "X-Correlation-Id"
+direction = "request and response"
+rule = "Request: minted by the sdk per operation (16-byte id as hyphenated uuid text, §9.2.7). Response: echoed, or minted by the backend when absent"
+
+[headers.HEADER_PROTOCOL_VERSION]
+name = "X-Protocol-Version"
+direction = "request and response"
+rule = "`PROTOCOL_VERSION` (`protocol_constants.rs`), the only moving wire number (D31)"
+
+[headers.HEADER_APP_VERSION]
+name = "X-App-Version"
+direction = "request"
+rule = "One of three encodings, by client: `<semver>` (the host app's semver, which rust-sdk sends from `CoreConfigRecord.host_app_version` on every device target), `{project}-web/<semver>` (react-web's apps) and `{project}-extension/<semver>` (browser-extension; [clients] browser). The backend parses the version component (the whole value, or the text after the `/` of one of the two browser prefixes) and applies the minimum-version comparison (`HandshakeResponse.min_app_version`, 426 `APP_UPDATE_REQUIRED`) to that parsed semver, never to the raw header text; a value in none of the three encodings answers 400 `VALIDATION_FAILED`"
+
+[headers.HEADER_DEVICE_ID]
+name = "X-Device-Id"
+direction = "request"
+rule = "The install's `DeviceId`: minted at random through `IdFactory` at first launch, kept in the encrypted store, sent on every request (login and verify included, because the idempotency tuple needs it); a wipe mints a new one. browser-extension keeps its per-install id in `storage.local` (S-17)"
+
+[headers.HEADER_IDEMPOTENCY_KEY]
+name = "Idempotency-Key"
+direction = "request"
+rule = "On every POST: a uuid minted once per logical operation through `IdFactory` by the sdk handler that issues it, and kept by the offline queue across every retry of that operation (D14)"
+
+[headers.HEADER_DEPRECATION]
+name = "Deprecation"
+direction = "response"
+rule = "RFC 9745 form; announces a deprecated route for the whole support window (§9.2.5)"
+
+[headers.retry_after]
+name = "Retry-After"
+direction = "response"
+rule = "On 429 (the delay in seconds); a standard header with no `HEADER_*` constant of its own in this contract"
+
+[headers.user_agent]
+name = "User-Agent"
+direction = "request"
+rule = "`{project}-android/<app-version> ({project}-core/<sdk-version>)`; a standard header; no custom header name carries the project name (a derived-identifier position of `project-identity.toml [enforcement]`). The restriction is on header names only: the two browser value prefixes of [headers.HEADER_APP_VERSION], `{project}-web/` and `{project}-extension/`, are permitted in the `X-App-Version` value"
+
+# ============================================================
+# ENVELOPE (D7, D8, D13)
+# ============================================================
+
+[envelope]
+type = "The source `ApiResponse<T> { status: ResponseStatus, data: Option<T>, error: Option<ErrorResponse>, metadata: Option<ResponseMetadata> }` (D7)"
+success = '{"status":"success","data":{...},"metadata":{"next_cursor":"..."}}'
+error = '{"status":"error","error":{"code":"INTERNAL","message":"...","details":[]}}'
+error_body = "`ErrorResponse { code: String, message: String, details: Vec<String> }`, the source name and fields; the correlation id is a header, never a body field (D8)"
+details = "Non-empty only for `VALIDATION_FAILED`: `\"<field>: <message>\"` strings (source form)"
+message = "User-safe English; clients render text from `code` through string resources, never from `message` (D13)"
+codes = "Every `code` is a registry code of `error-code-registry.toml` with an `http_status`; a device-only code never appears in an `ErrorResponse`"
+
+# ============================================================
+# STATUS MAPPING (source errors.toml variants plus three additions, §9.3 row 3)
+# ============================================================
+
+[status_mapping]
+rule = "Each registry entry's `http_status` decides its status row: the union of `error-code-registry.toml [[registry]]` entries and `product/contracts/error-codes.toml [[registry]]` entries is grouped by `http_status` at generation time, and a device-only code has `http_status = None` and never appears in an `ErrorResponse`. The `stack_codes` cells below name only the stack rule's own codes; they are examples, never a copy of the product registry."
+"400" = { api_error = "BadRequest / Validation", stack_codes = ["VALIDATION_FAILED"] }
+"401" = { api_error = "Unauthorized", stack_codes = ["UNAUTHENTICATED", "TOKEN_EXPIRED"] }
+"403" = { api_error = "Forbidden", stack_codes = ["CONSENT_REQUIRED"] }
+"404" = { api_error = "NotFound", stack_codes = ["NOT_FOUND"] }
+"409" = { api_error = "Conflict", stack_codes = ["IDEMPOTENCY_CONFLICT"] }
+"413" = { api_error = "PayloadTooLarge (the source's optional variant, now standard)", stack_codes = ["PAYLOAD_TOO_LARGE"] }
+"426" = { api_error = "UpgradeRequired (addition)", stack_codes = ["APP_UPDATE_REQUIRED", "PROTOCOL_UNSUPPORTED"] }
+"429" = { api_error = "TooManyRequests (addition)", stack_codes = ["RATE_LIMITED"] }
+"500" = { api_error = "Internal (opaque)", stack_codes = ["INTERNAL"] }
+"503" = { api_error = "ServiceUnavailable", stack_codes = ["BACKEND_UNAVAILABLE", "DECISION_UNAVAILABLE"] }
+upgrade_required_body = "On 426 the required number lives in `HandshakeResponse.min_app_version` / `min_protocol_version`, never in the error body"
+rate_limited = "429 carries `Retry-After`"
+no_416 = "No 416: nothing serves byte ranges"
+additions = ["PayloadTooLarge (413)", "UpgradeRequired (426)", "TooManyRequests (429)"]
+
+# ============================================================
+# IDEMPOTENCY (D14)
+# ============================================================
+
+[idempotency]
+scope = "Every POST carries `Idempotency-Key`"
+store = "The backend keeps `(device_id, Idempotency-Key, body_hash)` for 24 h"
+window_hours = 24
+same_key_same_body = "Replays the stored response, except on a credential_responses route"
+same_key_different_body = "409 `IDEMPOTENCY_CONFLICT`"
+credential_responses = "A POST whose success response delivers a one-time credential never replays it: PATH_SESSION_COMPANION_TOKENS (`CompanionTokenResponse` carries the single-use companion-pairing token, kept by the backend only as its SHA-256), PATH_DEVICE_AUTHORIZATIONS (`DeviceAuthorizationResponse` carries `device_code` and `watch_secret`) and the consuming authorized poll of PATH_DEVICE_AUTHORIZATION_TOKEN (`DeviceTokenResponse` carries the `SessionResponse`). For these the backend keeps no response body: it retains `(device_id, Idempotency-Key, body_hash)` marked consumed for the 24 h window, and a repeat with the same key and body answers 409 `IDEMPOTENCY_CONFLICT` with no credential, as a different body does; the credential leaves the backend once, in the response that issues or consumes it ([wear_sign_in] token_format). A pending poll issues nothing, and each poll is its own operation with its own key. After an indeterminate outcome (a timeout, a lost connection or a 5xx with no parsed body) rust-sdk never resends the same key: for PATH_SESSION_COMPANION_TOKENS it mints a new companion token with a fresh key (a token the lost answer carried is never delivered and expires unused after `COMPANION_TOKEN_TTL_SECONDS`, or is deleted at the minting session's sign-out); for the device-authorization flow it discards the in-memory `device_code` and `watch_secret` and restarts the flow with a new PATH_DEVICE_AUTHORIZATIONS call and a new key, and a lost authorized answer (consumed, so the next poll answers 401) restarts the flow the same way (S-54, D14)"
+money_moving = "For the approval route with a payment or purchase sign-off and for the top-up route (product/contracts/wire-routes.toml [paths]), the key is also written into the permanent append-only ledger entry; the 24 h window is the de-duplication horizon, the ledger retention is 7 years"
+retries = "rust-sdk retries every idempotency-keyed POST with jittered backoff on 429, 503 and connection loss, always with the same key, except the three credential_responses operations (PATH_SESSION_COMPANION_TOKENS, PATH_DEVICE_AUTHORIZATIONS and the consuming poll of PATH_DEVICE_AUTHORIZATION_TOKEN): a repeated key there answers 409 `IDEMPOTENCY_CONFLICT`, so it mints or restarts with a new key instead"
+
+# ============================================================
+# LIMITS (limit_constants.rs; transport, plan and route limits)
+# ============================================================
+
+[limits]
+MAX_JSON_BODY_BYTES = 1048576              # 1 MiB
+MAX_AUDIO_CHUNK_BYTES = 5242880            # 5 MiB, on the audio route only
+MAX_GRID_IMAGE_BYTES = 524288              # 512 KiB (decided, L-20), on the grid_image part of the decide route only; a 768 px JPEG is 50-150 KiB
+MAX_WS_FRAME_BYTES = 262144                # 256 KiB
+MAX_PAGE_SIZE = 50
+DEFAULT_PAGE_SIZE = 20
+DECISION_TIMEOUT_MS = 8000
+OTP_CODE_LENGTH = 6                        # usize; the login OTP's digit count
+# The plan, device-step and route limits (L-162 decided): defined once in shared-api-domain
+# limit_constants.rs and re-exported via shared-api-application into both shared-api-presentation
+# and shared-api-infrastructure (never redefined; P6, S-66).
+MAX_PLAN_STEPS = 30
+MAX_DEVICE_STEP_ACTIONS = 30
+MAX_EXTRACTED_VALUES = 16
+MAX_STEP_OBJECTIVE_CHARS = 280
+MAX_ROUTE_STEPS = 40
+MAX_ROUTE_PAYLOAD_BYTES = 65536            # 64 KiB; a DeviceStepRequested frame with its route stays under MAX_WS_FRAME_BYTES (L-158)
+MAX_STEP_LABEL_CHARS = 80
+outline_limits = "`MAX_OUTLINE_ENTRIES`, `MAX_OUTLINE_BYTES`, `MAX_OUTLINE_TEXT_CHARS` and the seven L-162 agent-split limits (`MAX_PLAN_STEPS`, `MAX_DEVICE_STEP_ACTIONS`, `MAX_EXTRACTED_VALUES`, `MAX_STEP_OBJECTIVE_CHARS`, `MAX_ROUTE_STEPS`, `MAX_ROUTE_PAYLOAD_BYTES`, `MAX_STEP_LABEL_CHARS`) are defined once in `shared-api-domain` and re-exported via `shared-api-application` (`pub use`) into both `shared-api-presentation` and `shared-api-infrastructure`, never redefined (P6, S-66)"
+over_limit = "A body or part over its limit is answered 413 `PAYLOAD_TOO_LARGE`"
+decision_timeout_both_ends = "The backend answers the decide, classify and match routes (product/contracts/wire-routes.toml [paths]) within `DECISION_TIMEOUT_MS` or with 503 `DECISION_UNAVAILABLE`. rust-sdk's `shared-gateway-infrastructure` uses the re-exported constant (plus its connect margin) as those calls' request timeout instead of `HTTP_TIMEOUT_MS`, with a unit test that it does"
+otp_code_length = "The backend mints and checks `VerifyOtpRequest.otp` against `OTP_CODE_LENGTH`; rust-sdk re-exports it; kotlin-sdk projects it into `CoreConstants.kt` under `just check-drift`, so kotlin-app's `OtpCodeValidator` takes it from the SDK and never as a literal"
+
+# ============================================================
+# WEAR SIGN-IN (S-54; W1 companion pairing, W5 device authorization)
+# ============================================================
+# The watch never speaks the wire contract (D3): the sdk's SessionGateway calls these six routes
+# and the host sees only records. The values are lead defaults the owner may revise (S-54).
+
+[wear_sign_in]
+routes = "The six [paths] rows PATH_SESSION_COMPANION_TOKENS, PATH_SESSION_COMPANION, PATH_DEVICE_AUTHORIZATIONS, PATH_DEVICE_AUTHORIZATION_APPROVE, PATH_DEVICE_AUTHORIZATION_DESCRIBE and PATH_DEVICE_AUTHORIZATION_TOKEN (S-54)"
+COMPANION_TOKEN_TTL_SECONDS = 300          # 5 minutes, single use
+DEVICE_AUTHORIZATION_TTL_SECONDS = 600     # 10 minutes
+DEVICE_AUTHORIZATION_INTERVAL_SECONDS = 5  # the watch polls no faster
+USER_CODE_LENGTH = 8                       # shown XXXX-XXXX
+USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ"
+RATE_LIMIT_DEVICE_APPROVE_WRONG_CODES = 5  # per user, then 429 for the rest of the window
+RATE_LIMIT_DEVICE_APPROVE_WINDOW_SECONDS = 600
+RATE_LIMIT_DEVICE_DESCRIBE_PER_WINDOW = 10  # per user; separate from the wrong-approval budget
+RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_DEVICE_PER_WINDOW = 140  # one 600 s authorization at 5 s is 120, plus headroom
+RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_IP_PER_WINDOW = 600
+DEVICE_LABEL_MAX_CHARS = 64
+token_format = "A 256-bit opaque value drawn from the OS CSPRNG (`getrandom`) and encoded base64url. The companion token, the device code and the watch secret are stored only as their SHA-256; the server returns each plaintext once, in the HTTP response that creates it, and never logs it. The server returns `device_code` and `watch_secret` once in the HTTP `DeviceAuthorizationResponse` to rust-sdk; the core keeps `device_code` in memory only and never returns it to the host, and exposes `watch_secret` to the host only inside the QR payload it builds (`qr_payload`)"
+user_code_format = "USER_CODE_LENGTH characters drawn uniformly from USER_CODE_ALPHABET by rejection sampling over OS CSPRNG bytes (a byte at or above the largest multiple of the alphabet size is redrawn, so no symbol is favoured), displayed XXXX-XXXX and typed or scanned by the user; stored only as a keyed hash (a server-side secret key), never logged. It is not a bearer credential and the user code alone never approves anything: the QR payload also carries the 256-bit watch secret, and approval requires both hashes on the same live row (MF-01)"
+approval = "PATH_DEVICE_AUTHORIZATION_APPROVE binds the live authorization to the approving user and the approving session (user_id, approved_session_id, approved_at) only when the user-code hash and the watch-secret hash match the same live row. A malformed code or secret answers 400 VALIDATION_FAILED before any budget is spent; an unknown, expired or already-approved user code, or a well-formed wrong secret, answers 404 NOT_FOUND (L-138) and never hints which; after five charged wrong attempts in 10 minutes per user, the next attempt answers 429 RATE_LIMITED. A reservation counts its attempt when it begins and a correct approval refunds it only in the same window, so a dropped request stays charged (SF-B), and a correct approval does not clear earlier wrong counts (SF-05); a repeat approval of a row the same user already approved is a 200 no-op (SF-04)"
+polling = "PATH_DEVICE_AUTHORIZATION_TOKEN answers 200 {status: pending} or 200 {status: authorized, session: SessionResponse}; the authorized answer is consumed once, so a second poll answers 401 UNAUTHENTICATED. An expired or unknown device code answers 401 UNAUTHENTICATED. The core skips the network call if the host polls faster than DEVICE_AUTHORIZATION_INTERVAL_SECONDS and checks-and-marks that decision in one critical section. The authorized answer opens a session only while the approving session is still live (not revoked, not expired) and belongs to the approving user; a revoked or expired approving session answers the same 401 UNAUTHENTICATED as an expired code and opens no session (nit 2). The route carries a per-device-code bucket of RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_DEVICE_PER_WINDOW per 10 minutes (a full 600 s authorization at 5 s is 120) plus the looser per-IP ceiling (SF-01, SF-09). The scheduled Wear sweep deletes bounded batches of buckets whose own stored window has elapsed, and its outer DELETE re-checks the expiry on the target row; migration 1113 restores the runtime role's DELETE, so the per-device keys cannot grow `rate_limit_buckets` without bound (VF-06, NEW-03)"
+verification_url = "Read from the backend's {PROJECT}_DEVICE_LINK_URL; default {base_url_production}/link when unset. The phone app opens it as an App Link; kotlin-app work, not part of this batch  [confirm] (S-54)"
+never_logged = "The companion token, the device code, the watch secret and the user code are never a log field, an error detail, a metric label, a telemetry value or a Debug/toString output (observability-correlation.toml [log_field_allowlist] never_logged; security-privacy.toml); the DTOs and persistence models carry a redacting Debug like SessionResponse"
+
+[wear_sign_in.dtos]
+CompanionTokenResponse = "token: String (the 256-bit base64url companion token, returned once; never stored in clear or logged); expires_at_ms: i64"
+BeginDeviceAuthorizationRequest = "device_label: Option<String> (trimmed, at most DEVICE_LABEL_MAX_CHARS ASCII graphic characters and spaces; not a credential)"
+CompanionExchangeRequest = "token: String (the one-time companion token the phone sent over the Data Layer; never logged)"
+DeviceAuthorizationResponse = "device_code: String (256-bit base64url, opaque; kept in the core's memory only and never returned to the host); user_code: String (the 9-character displayed form of the 8 characters from USER_CODE_ALPHABET); watch_secret: String (256-bit base64url, opaque; the server returns its plaintext once, in this HTTP response, to the Rust core, which exposes it to the host only inside the qr_payload it builds); verification_url: String; expires_at_ms: i64; interval_seconds: u32"
+ApproveDeviceAuthorizationRequest = "user_code: String (the code read on the watch; compared as a keyed hash, never logged); watch_secret: String (the 256-bit secret from the scanned QR; compared as its SHA-256, never logged)"
+DeviceTokenRequest = "device_code: String (the opaque code the core kept in memory; never logged)"
+DescribeDeviceAuthorizationRequest = "user_code: String; watch_secret: String (the same two scanned values as approve; both validated and hashed, never logged)"
+DescribeDeviceAuthorizationResponse = "created_at_ms: i64; device_label: Option<String> (the watch's non-secret context)"
+DeviceTokenResponse = "status: DeviceTokenStatusDto (pending or authorized); session: Option<SessionResponse> (present only when status is authorized, and consumed once)"
+DeviceTokenStatusDto = "Pending | Authorized, with #[serde(other)] Unknown on the DTO as every wire enum has"
+
+# ============================================================
+# PAGINATION
+# ============================================================
+
+[pagination]
+style = "Cursor-based: `?cursor=&page_size=`"
+page_size = "Defaults to `DEFAULT_PAGE_SIZE`, capped at `MAX_PAGE_SIZE`"
+next_cursor = "`ResponseMetadata.next_cursor`; absent on the last page"
+cursors = "Opaque strings: the client never parses or builds one"
+query = "`PageQueryDto { cursor: Option<String>, page_size: Option<u32> }` (`dtos/page_query_dto.rs`) is the query string of every paginated route: rust-sdk encodes it, the backend decodes it, and its field names are the parameter names, so neither end spells `cursor` or `page_size` itself"
+out_of_range = "A `page_size` of 0 or above `MAX_PAGE_SIZE` is answered 400 `VALIDATION_FAILED` (a details entry on `page_size`); rust-sdk never sends one, because it reads the same constants"
+paginated_routes = ["the task list (GET)", "the message list (GET)", "the recording list"]
+
+# ============================================================
+# PLANS (protocol 2; L-158, L-163)
+# ============================================================
+# What a client may see of a plan is progress, not strategy (model-opacity.toml
+# [clients_may_not_see]): the plan itself stays on the backend.
+
+[plans]
+progress_dto = "PlanProgressDto { task_id, plan_id, revision: u16, steps: Vec<PlanStepDto>, updated_at_ms: i64 } (at most MAX_PLAN_STEPS)"
+step_dto = "PlanStepDto { step_id, seq: u16, executor: StepExecutorDto, status: PlanStepStatusDto, label: String, error_code: Option<String>, failure_reason: Option<String> }"
+# Added 10th-Nov-2026: the failed-step pair, additive within protocol 2 (an optional response
+# field, omitted when absent; no protocol bump, versioning-compatibility.toml [additive_only]).
+step_failure = "A failed step carries the registry code (error_code) and the user-safe reason (failure_reason) its stored step output holds; both are absent on every other status. The reason is fixed user-safe text or a refusal category label such as secret_request, never the draft, a prompt, a model, a provider or a tool. A safety-check outage carries DECISION_UNAVAILABLE; a refusal carries its label and no code"
+label = "A step's label is user-facing text in the task's language, at most MAX_STEP_LABEL_CHARS; a server step's label (\"Comparing renewal terms\") is the only thing that says what the step does"
+never_on_the_wire = "the tool a server step uses, its provider, its query, its fetched URLs, the prompt, the model, the planner's reasoning, the route's ranking score, and re-plan reasons other than a registry error code"
+revision = "PlanRevision(u16) is the plan's revision; a later revision supersedes earlier steps and a result for a replaced attempt is late, not current (the app's superseded-step code)"
+protocol_1 = "A protocol-1 device sees none of [plans]: its one device step arrives as RunRequested and its progress is the task status (L-163). The task module records the legacy terminal per-action report as timeline data and ignores its terminal status while the plan is Active; the orchestrator maps that report to the step's current attempt and ends the plan only by plan_transitions (versioning-compatibility.toml [support_window].protocol_2)"
+
+# ============================================================
+# DEVICE STEPS (protocol 2; L-158, L-162, L-165)
+# ============================================================
+
+[device_steps]
+frame = "ServerMessage::DeviceStepRequested { correlation_id, task_id, plan_id, step_id, attempt: u8, instruction: DeviceStepInstructionDto, route: Option<SignedRouteDto>, budget: DeviceStepBudgetDto }"
+instruction = "DeviceStepInstructionDto is tagged `kind` and has exactly three variants: OperateApp { app: AppPackage, objective: String, success: Option<SuccessHintDto> }; ExtractFromApp { app: AppPackage, objective: String, slots: Vec<ExtractSlotDto> }; OpenHandoff { handoff: CheckoutHandoffDto, approval_id: String } (the Payment or Purchase approval this hand-off fulfils, bound to task, step and attempt; opened, never fetched, L-07). An unknown tag or a missing required field is refused by the device; an unknown extra field is ignored, because protocol 2 is additive and a newer backend must not break an older device"
+success_hint = "SuccessHintDto { screen_class: ScreenClassDto }: stop when a Detail, Cart or other named screen is reached"
+objective = "Every objective is a StepObjective: an UntrustedText the backend wrote for this step, at most MAX_STEP_OBJECTIVE_CHARS and device-redacted. The device treats it only as context for the decide path, never as an action or an instruction (redaction.toml [untrusted_text])"
+budget = "DeviceStepBudgetDto { max_actions: u16, deadline_at_ms: i64 }: max_actions is at most MAX_DEVICE_STEP_ACTIONS, and the device enforces min(budget.max_actions, its own run budget) and deadline_at_ms; the tighter cap always wins. The deadline pauses while the step waits for the user: the device records the park instant and subtracts the paused interval before comparing deadline_at_ms, and the backend extends the stored deadline_at by the same interval when the step resumes; an approval's own expiry is separate and still runs"
+cancellation = "DeviceStepCancelled { correlation_id, task_id, step_id, attempt } supersedes or cancels a step; the device stops at its next loop iteration"
+idempotency = "Every dispatch is keyed by (step_id, attempt). A repeat delivery (the frame plus the pending pull, or a reconnect) carries the same key, and the device runs a given key at most once, recording it in its run store before the first action"
+one_at_a_time = "At most one device step per task is dispatched or running, because the device runs one run at a time; server steps without mutual dependencies may run in parallel beside it (L-158, L-165)"
+route = "The optional route is a signed payload ([signed_routes]); a device that cannot verify it refuses the route and continues on the decide path (RouteVerdict::Rejected)"
+web_client = "The web client never receives DeviceStepRequested, DeviceStepCancelled or RouteRevoked: the user SSE route (L-153) carries the user event kinds `loan_status_changed`, `approval_requested`, `approval_decided`, `message_received` and `plan_updated` only, owner-scoped (L-138). `plan_updated` carries the task id only, then the client refetches the plan-progress route. The web is a viewer and approver, never an executor"
+
+# ============================================================
+# OBSERVATION REPORTS (protocol 2; L-138, L-139, L-158)
+# ============================================================
+
+[observation_reports]
+route = "[paths.PATH_DEVICE_STEP_RESULT] (POST), idempotency-keyed"
+request = "DeviceStepResultRequest { plan_id, attempt: u8, outcome: DeviceStepOutcomeDto, error_code: Option<String>, extracted: Vec<ExtractedValueDto>, final_screen: Option<ScreenOutlineDto>, observed_app_version: Option<u32>, actions_taken: u16, route: Option<RouteUseDto>, finished_at_ms: i64 }"
+observed_app_version = "The operated app's version code, when the device observed that app's screen. The app is the step instruction's app, never a second package named by the result, so the (step, attempt) pair stays authoritative. It is sent on every accepted result, including Completed and a result whose final_screen is withheld; it is absent when the device read no matching screen (an old client, or a platform that cannot read another app's screen). It is not X-App-Version, which carries the calling client's version ([headers.HEADER_APP_VERSION]), and it is never inferred from final_screen"
+error_code = "A registry code when outcome is not Completed; an error code names no tool, provider or model (error-code-registry.toml [model_codes_banned])"
+extracted = "At most MAX_EXTRACTED_VALUES values; each is ExtractedValueDto { slot: ExtractSlotDto, text: String, money: Option<MoneyDto> }, device-redacted with placeholders only (L-139)"
+final_screen = "The redacted outline of the last screen, only on Failed, TargetMissing or Diverged; withheld when the secret-screen check refused the screen. The report then says PolicyBlocked and nothing more (L-158). It is independent of observed_app_version, which is still sent when the screen is withheld"
+rules = "Every text field is the device-redacted form: placeholders only (L-139). An OTP, card number, CVV, PIN or password never appears; at most <SECRET>. The body stays under MAX_JSON_BODY_BYTES, and a value the report carries is data, never an instruction (redaction.toml [untrusted_text])"
+timeline = "The legacy per-action report route stays the per-action timeline; the step-result route is the per-plan-step result"
+late = "A result for a replaced attempt answers 409 with the app's superseded-step code; the orchestrator still records it as late and passes it to the next advance, because the device may have changed the world (L-163)"
+
+# ============================================================
+# SIGNED ROUTES (L-159; protocol 2)
+# ============================================================
+
+[signed_routes]
+dto = "SignedRouteDto { key_id: String, body: RouteBodyDto, signature: String }; the route id travels only inside the signed body, never as an unauthenticated outer field"
+signature = "Base64url encoding of the Ed25519 signature over exactly `prefix || canonical_bytes()` (L-159)"
+body = "RouteBodyDto { format: u16, route_id, task_id, step_id, device_id, app: AppPackage, app_versions: Vec<AppVersionCode>, entry_fingerprints: Vec<ScreenFingerprint>, steps: Vec<RouteStepDto>, issued_at_ms: i64, expires_at_ms: i64, nonce }"
+format = "format = 1 for this revision, greenfield (no route has shipped), with route_id inside the signed body from the start; a later format needs a new answer"
+step = "RouteStepDto { expect: ScreenFingerprint, action: ActionDto, confidence: u16 }"
+action = "The action is the existing Action vocabulary (L-33), with typed text as device placeholders the device de-tokenises from its own map, never as raw values; a route carries no prompt, no score and no selector the device does not already understand"
+canonical_bytes = "RouteBody::canonical_bytes in shared-api-domain returns only the encoded body. The backend signer and the device verifier prepend the ASCII bytes of `{project}-route-v1` exactly once. The body layout, prefix encoding and fixed hex vectors are defined in api_domain.toml [route_canonical_bytes]."
+certificate_signing = "The root signs a RouteKeyCertDto's fields with the separate `{project}-route-cert-v1` prefix over key_id (length-prefixed), public_key (32 raw bytes), not_before_ms, not_after_ms and root_slot; the certificate's signature field is not part of its own message. The exact layout and vector are api_domain.toml [certificate_signing]"
+keys = "Two tiers: an offline root key whose public half is compiled into the sdk (ROUTE_ROOT_KEYS, two slots, current and next, so a root rotates in one app release); online signing keys held as {PROJECT}_ROUTE_SIGNING_KEY (a SecretStr, never logged), each certified by the root. A RouteKeyCertDto { key_id, public_key, not_before_ms, not_after_ms, root_slot, signature } is valid 90 days; signing keys rotate every 30 days with two live"
+keys_on_the_wire = "HandshakeResponse.route_keys: Vec<RouteKeyCertDto> carries the live certificates. There is no route of its own for route keys; the sdk persists the certificates in its encrypted store, loads them at startup and verifies each against a compiled root, so an offline restart keeps working"
+expiry = "expires_at_ms = issued_at_ms + 24 h by default, never later than the step's deadline + 1 h. A route is signed per dispatch, so expiry is short without re-learning"
+binding = "The body names route_id, task_id, step_id and device_id; the device refuses a route bound to another task, step or device, so replay across devices or tasks fails"
+clock_skew = "issued_at_ms <= now + 5 minutes; now < expires_at_ms (L-159)"
+verification = "The device verifies the certificate against a compiled root slot and its not_before..not_after window, the signature over exactly `prefix || canonical_bytes()`, the expiry and clock skew, the task/step/device binding, the foreground AppPackage and its AppVersionCode in app_versions, the first observed fingerprint in entry_fingerprints, the size and step-count limits, and that the authenticated `body.route_id` (covered by the Ed25519 signature over `prefix || canonical_bytes()`) is not in the locally known revoked set; no unsigned copy of the id is ever looked up. Any failure drops the route with RouteVerdict::Rejected and the app's refused-route code; nothing is surfaced to the user (L-159)"
+revocation = "RouteRevoked { correlation_id, route_id } reaches every device holding a dispatch with it, and the device matches it only against the signed `body.route_id`; the pending pull omits it; short expiry bounds the rest. A signing key is revoked by dropping its certificate from the handshake"
+kotlin = "No route, route key or certificate crosses the UniFFI seam: kotlin-sdk never sees one (uniffi-contract.toml)"
+
+# ============================================================
+# WEBSOCKET FRAMES (task_stream_ws.rs; D9, D39)
+# ============================================================
+
+[websocket_frames]
+client_message = "ClientMessage { Ping, Subscribe { task_id } }"
+server_message = "ServerMessage { Pong, LoanStatusChanged { task_id, status, at_ms }, RunRequested { task_id, goal } (protocol 1 only), DeviceStepRequested { task_id, plan_id, step_id, attempt, instruction, route: Option<SignedRouteDto>, budget }, DeviceStepCancelled { task_id, step_id, attempt }, RouteRevoked { route_id }, PlanUpdated { task_id, progress: PlanProgressDto }, ApprovalRequested { approval_id, task_id, kind, amount: Option<MoneyDto>, summary, expires_at_ms }, MessageReceived { message_id, task_id: Option<String>, author: MessageAuthorDto, text, at_ms }, Error { code, message }, Unknown }"
+tagging = "`#[serde(tag = \"type\", rename_all = \"snake_case\")]`; the tag literal `\"type\"` is the one sanctioned exception to P3 (serde attributes take literals only)"
+envelope = "Each frame is one JSON object: its `type` tag (on every frame), a `correlation_id` field on `Subscribe` and on every `ServerMessage` variant except `Unknown`, then the variant's fields. `Ping` carries no `correlation_id`; `Unknown` is a `#[serde(other)]` unit variant and carries no field (§4.3, §9.2.7)"
+heartbeat = "`WS_PING_INTERVAL_MS` = 30 000 ms; idle close after `WS_IDLE_TIMEOUT_MS` = 90 000 ms (three missed pings); both in `protocol_constants.rs`, re-exported by the backend and rust-sdk, never redefined"
+frame_limit = "`MAX_WS_FRAME_BYTES`; a DeviceStepRequested frame with its route stays under it because the route is capped at MAX_ROUTE_PAYLOAD_BYTES"
+no_ack = "No client acknowledgement and no redelivery: revision 2's `Ack { event_id }` is dropped (no frame carried an event id) (D39)"
+reconnect = "On every connect and reconnect the sdk refreshes from the task list and the message list (cursor), so a frame missed while disconnected costs nothing (D39)"
+pending_pull = "Because there is no acknowledgement and no redelivery, a connecting or reconnecting sdk also calls the pending-steps pull after its usual task-list refresh: the frame is the fast path, the pull is the source of truth (L-158)"
+follow = "A connection receives the frames of the tasks it follows, and only those. It follows each task it subscribes to (`Subscribe { task_id }`, owner-checked; past the backend's per-connection limit the backend answers an `Error` frame, which the sdk logs) and every task its owner creates while it is connected (`TaskCreated` for the connection's owner), so a task the backend creates from a message, a call, a voice note or a passive signal reaches a connected device without a subscribe. Follows last as long as the connection: on every connect and reconnect, including one the stream makes by itself after a drop, the sdk refreshes the task list, pulls the pending steps, then subscribes every non-terminal task it holds, the most recent first (D39, L-158)"
+unknown_frame = "`ServerMessage::Unknown` at the sdk: the frame is dropped and its `type` logged; the stream continues (shared-vocabularies.toml [[unknown_handling]]). A protocol-1 sdk reads every protocol-2 frame this way (L-163)"
+
+[websocket_frames.owners]
+LoanStatusChanged = "backend `task` -> rust-sdk `sync` -> the `tasks` cache"
+RunRequested = "backend `task`, when a task it created from a message on a messaging channel, a call, a voice note or a passive signal needs app control on the device -> rust-sdk `sync`, which hands it to `agent` to start a run for that task under the product's device-control consent purposes (product/contracts/vocabularies.toml [values.consent], when the app defines it; the gate of every run); one run at a time, queued by rust-sdk. **Protocol 1 only** (L-163): kept for the support window, while a protocol-2 device receives `DeviceStepRequested`. With `agent_plans` absent for the account, the task module emits it on a protocol-1 connection only; on a protocol-2 connection plan dispatch is suppressed and no RunRequested is sent (versioning-compatibility.toml [support_window] agent_plans). The device drives the actions inside a device step; the backend drives the steps (D39 amended)"
+DeviceStepRequested = "backend `orchestrator` -> rust-sdk `sync` -> `agent`'s device-step executor; the typed instruction, the optional signed route and the budget of [device_steps]. One device step per task at a time (L-158, L-165)"
+DeviceStepCancelled = "backend `orchestrator` -> rust-sdk `sync` -> `agent`; a superseded or cancelled step stops at the device's next loop iteration and reports its outcome"
+RouteRevoked = "backend `route-library` (a staff revoke or the automatic suspension) -> rust-sdk `sync` -> `routes`, which adds the route id to its revoked set (L-159, L-164)"
+PlanUpdated = "backend `orchestrator` -> rust-sdk `sync` -> the `tasks` plan cache and `AgentEventRecord::PlanUpdated`; the web client receives `plan_updated` with `task_id` on the user SSE route (L-153) and refetches the plan-progress route"
+ApprovalRequested = "backend `task` -> rust-sdk `sync` -> `AgentEventRecord::ApprovalRequested`"
+MessageReceived = "backend `conversation` -> rust-sdk `sync` -> the `tasks` cache and `AgentEventRecord::MessageReceived`; a question a server-side task step asks is one of these messages ([messages])"
+Error = "either backend module -> the sdk logs the code"
+Pong = "backend `shared/realtime` -> rust-sdk `InstructionStream` (heartbeat only)"
+
+# ============================================================
+# MESSAGES (conversation)
+# ============================================================
+
+[messages]
+send = "`SendMessageRequest { text: String, task_id: Option<String>, language_tag: Option<String> }`; `Idempotency-Key` as on every POST; the text is redacted on the device before it leaves (§9.2.6)"
+response = "`MessageResponse { message_id, task_id: Option<String>, author: MessageAuthorDto { User, Agent, Staff, Unknown }, channel: ChannelDto, text: String, at_ms: i64 }`"
+list = "`MessageListResponse { messages: Vec<MessageResponse> }` with `ResponseMetadata.next_cursor`"
+push = "Agent and staff messages reach a connected device as `ServerMessage::MessageReceived`"
+agent_text = "Agent text is user-facing, already localised by the backend (`conversation` phrase tables, or model output after redaction) and carries no model metadata (model-opacity.toml)"
+server_side_question = "A question a server-side task step needs answered is a message, not a frame of its own: `task` asks through `shared_events_domain`; `conversation` posts it as an agent message on the task (`MessageReceived` with `author: Agent`, the task's `task_id`, a `message_id` and `at_ms`) while the task waits for the user; the user answers with a message on that task (`send_message(text, task_id)`, POST on the message route), which `conversation` passes to `task` through `shared_events_domain`"
+device_run_question = "`answer_user` and Kotlin's `Agent.answer(questionId, ...)` answer only a device run's `QuestionAsked` (an ask-user action, uniffi-contract.toml)"
+dropped = "The earlier `UserQuestion { task_id, question }` frame is dropped: it carried no message id, author or time, no route received its answer, and a frame missed while disconnected was lost (D39)"
+
+# ============================================================
+# CHECKOUT HAND-OFF
+# ============================================================
+
+[checkout_handoff]
+principle = "Payments and top-ups end outside the agent, in a payment or publisher app or a Custom Tab, never in a PIN field the agent types into. No payment-provider SDK exists in any client"
+top_up_response = "`TopUpResponse { top_up_id, amount: MoneyDto, handoff: CheckoutHandoffDto }`"
+approval_response = "`ApprovalResponse { approval_id, task_id, plan_id: Option<String>, step_id: Option<String>, attempt: Option<u8>, kind: ApprovalKindDto, decision: ApprovalDecisionDto, handoff: Option<CheckoutHandoffDto> }`: the five binding fields are the grant's (plan_id/step_id/attempt are Some for a protocol-2 step and None for a protocol-1 task-wide grant); the sdk accepts it only when they equal its StepContext. The hand-off is present for the payment and purchase sign-offs the user completes themselves"
+dto = "`CheckoutHandoffDto { url: Option<String>, <the product's hand-off field, product/contracts/market.toml [market] payment_handoff_field>: Option<String>, expected_origin: Option<String>, expected_package: Option<String>, task_id: Option<String> }` (`dtos/checkout_handoff_dto.rs`). The concrete field name, its scheme, its field table and the exactly-one-of expression are product contract data (product/contracts/contract-inventory.toml [api_presentation.handoff])"
+invariant = "Exactly one of `url` | the product's hand-off field; `expected_origin` (the https origin) accompanies `url`; `expected_package` (the payment app's package) accompanies the rail field. The invariant is rail-neutral; only the field name changes with the product's rail"
+validation = "rust-sdk validates the invariant at the edge (P10) and hands the app a typed hand-off; the app opens it (`CheckoutLauncher`) only after verifying the target against the expected value"
+proof = "The launcher's result is never proof of payment: the backend confirms through the task stream"
+chain = "rust-backend builds the billing-domain `CheckoutHandoff` from the payments client and returns it in `TopUpResponse`/`ApprovalResponse`; rust-sdk projects it into `CheckoutHandoffRecord` (same fields and invariant) on `TopUpRecord` and `ApprovalRecord`, its domain value object carrying a distinct name, never the DTO's; kotlin-sdk's `Account.topUp` and `Circulation.approveStep` both return the typed `CheckoutHandoff`"
+same_hand_off = "The phase-2 fine flow and fine payments use the same hand-off with the product's rail field"
+
+# ============================================================
+# PROMOTED TITLES (D30; the carrier is product contract data)
+# ============================================================
+
+[promoted_titles]
+decided = "Where the product serves disclosed promoted titles, one backend-to-app path must exist; no third-party ads SDK in any client (D30)"
+adoption = "Promoted titles are adopted only by a product whose product/contracts/contract-inventory.toml declares the table [api_presentation.promoted_titles]; the shown feature is gated at run time by `FEATURE_PROMOTED_TITLES` in `HandshakeResponse.features`. A product without the table (the worked `examples/library` has no promotions feature) has no carrier field on the plans response, no promoted-title DTO and no promoted-title predicate, and its backend never advertises the flag"
+carrier = "For an adopting product the carrier is one field on the plans response, named by the explicit product key [api_presentation.promoted_titles] carrier_field; the plan tiers it may be non-empty for are the key eligible_tiers (variants of the product's plan-tier enum); [api_presentation.dtos] lists files only and names neither. The stack's PlanResponse shape has no literal promotions row: folder-structures/contracts/api_presentation.toml [wire_shape.conditional_members.promoted_titles] instantiates the field from carrier_field with element type and shape from the product's dto"
+carrier_rule = "The stack rule: the carrier is one field on the plans response, served by the module that owns it, empty for every tier outside eligible_tiers and for every account whose handshake lacks `FEATURE_PROMOTED_TITLES`; no target hardcodes the field name or a tier"
+dto = "The promoted-title DTO and its fields are product contract data (the adopting product's [api_presentation.promoted_titles] dto and its file in [api_presentation.dtos]); `target_url` is opened in a Custom Tab, never fetched"
+chain = "rust-sdk projects it into its own record on the account record; kotlin-sdk's account surface exposes it; kotlin-app renders it behind the product's feature flag. The exact names are product contract data"
+marker_rule = "Every target that builds this path reads carrier_field and eligible_tiers from the adopting product's [api_presentation.promoted_titles], never a name of its own; a target of a non-adopting product builds no part of the path"
+
+# ============================================================
+# SERVER-SENT EVENTS (D37, L-153; B2/B5)
+# ============================================================
+
+[user_events]
+home = "shared-api-presentation (`dtos/user_event_dto.rs`), so the generated TypeScript covers it (L-153, B5)"
+frame = "UserEventDto { event_id: String, sequence: i64, kind: UserEventKindDto, task_id: Option<String>, approval_id: Option<String>, message_id: Option<String>, at_ms: i64 } with kind { loan_status_changed, approval_requested, approval_decided, message_received, plan_updated, unknown }"
+scope = "Only the caller's own tasks, sign-offs, messages and plan progress leave the backend (L-138); the route is the user event route and the backend filters by Principal before the stream is written"
+plan_updates = "`plan_updated` carries `task_id` only: no `PlanProgressDto`, no step, no label, no tool, no provider and no plan revision on the SSE frame. It means 'the plan for this task changed'; the client refetches the plan-progress route for that task (scoped by the same principal) and replaces its cached progress. A client that misses the frame still converges, because the plan-progress route is the source of truth. The web progress view that consumes this is S7 (the product's progress feature and the web progress view are follow-ups of this slice, not generated here)."
+tagging = "`UserEventDto` is a flat struct carrying field `kind: UserEventKindDto`; the unit enum `UserEventKindDto` carries `#[serde(rename_all = \"snake_case\")]` and `#[serde(other)] Unknown` (matching `api_presentation.toml`); the SSE `event:` field carries the same snake_case kind"
+staff = "The staff stream's StaffEvent is a backend DTO, not this type (D37); its route is a backend constant under SCOPE_STAFF_REALTIME and never enters contracts/"
+
+# ============================================================
+# FEATURE FLAGS ON THE WIRE (feature_constants.rs)
+# ============================================================
+
+[feature_flags]
+carrier = "`HandshakeResponse.features: Vec<String>`"
+constants = "One `FEATURE_{NAME}: &str` per phase-1 feature flag of `product/features/feature-scope.toml` plus `FEATURE_PROMOTED_TITLES = \"promoted_titles\"` (D30) and `FEATURE_AGENT_PLANS = \"agent_plans\"` (the per-account plan-dispatch rollout flag, L-158, L-163; it is not a feature); a phase-2 flag joins with its module"
+generated_mirror = "`ALL_FEATURE_FLAGS` is the one enumeration; `just export-feature-flags` renders it into :sdk:kernel's generated `FeatureFlags.kt` (`public object FeatureFlags` with one `public const val ...: String` per name for `explicitApi()`, skipped while `android/` does not exist) and `{Project}SdkKernel`'s generated `FeatureFlags.swift` (`public enum FeatureFlags` with one `public static let ...: String` per name, skipped while `ios/swift-sdk/` does not exist; S-2), and `just check-drift` fails when either committed copy differs"
+semantics = "versioning-compatibility.toml [feature_flags]"
+
+# ============================================================
+# WHO IMPLEMENTS
+# ============================================================
+
+[who_implements]
+contracts = "`shared-api-application` holds the single source of truth for paths, headers, protocol, transport-limit and feature constants plus contract bridges; `shared-api-presentation` holds the inbound requests, responses, DTOs, frames, `ConversionError` and pure constant re-exports; `shared-api-infrastructure` holds the parity-checked outbound wire DTOs, frames, `ConversionError` and pure constant re-exports (verified by `contracts/xtask check-schemas`, S-66); `shared-api-domain` holds the enums, vocabulary/agent-split limits, the plan/step/route value objects, `RouteBody::canonical_bytes` and the error-code registry. Requests are plain `Decode` DTOs with no `into_command`"
+backend = "Handlers in module presentation crates (the route's `serves` field in [paths] or product/contracts/wire-routes.toml [paths]; `decision-presentation` serves all three decision routes, classify included; `orchestrator-presentation` serves the plan-progress, pending-step and step-result routes) return `Json<ApiResponse<WireType>>`; each module's `requests/{name}_request.rs` is a `#[serde(transparent)]` newtype over the wire type that carries `into_command`. `ApiError` gains `PayloadTooLarge`, `UpgradeRequired` and `TooManyRequests`; `correlation_id_middleware` reads or mints `X-Correlation-Id`. The route signer is the backend's `shared-crypto-infrastructure` behind `shared-crypto-domain`; it signs `prefix || canonical_bytes()` with Ed25519 and never returns a private key to a handler (L-159, S-65)"
+rust_sdk = "`shared-gateway-infrastructure` (the HTTPS gateway adapters, the `PlanGateway` calls and the WebSocket `InstructionStream` client; auth, retries with jittered backoff on 429/503 and on connection loss for every idempotency-keyed POST with its same key, except the three [idempotency] credential_responses operations, which it re-mints or restarts with a fresh key, the offline queue's transport) is the ONLY sdk crate that depends on `shared-api-infrastructure` (NO sdk crate ever depends on `shared-api-presentation`; S-66). Its `{Name}WireMapper`s map outbound wire DTOs to and from gateway domain values; application crates (`sync-application`, `tasks-application`, `account-application`, ...) produce and consume application DTOs only; nothing above infrastructure sees a wire type. Route verification is the sdk's `shared-signature-infrastructure` crate behind `shared-signature-domain`: Ed25519 verify only, with the compiled root slots, never a signing key (L-159, S-65, S-66)"
+kotlin_sdk = "Never sees a wire type: it receives UniFFI records (uniffi-contract.toml) and holds no HTTP, WebSocket or gRPC client"
+kotlin_app = "Never sees a wire type and holds no network client; it reaches the backend through kotlin-sdk's public API only (D3)"
+react_web = "The staff console consumes the generated staff types and the backend's staff tree; the user web app consumes the generated contract types and this wire contract through web/packages/api-client only. Neither holds a WebSocket or a cookie; the user web app reads the user event route with fetch + ReadableStream (L-149, L-153)."
+browser_extension = "The background context owns web/packages/api-client: it holds the one ApiClient, the bearer and every request of this contract. The popup and options contexts may import the permitted types from web/packages/generated-types and request each operation from the background through typed runtime messaging; they never import api-client or hold the bearer (browser-extension extension-contexts.toml [contexts]). A content script never sees the bearer. No context holds a WebSocket, an EventSource or a cookie (S-17)"
+client_apps = "desktop reaches the contract through the shell's in-process C ABI only; macos-app through swift-sdk; watchos-app through the phone's relay; wear-app through kotlin-sdk. None of them holds an HTTP, WebSocket or gRPC client"
+c_lib = "Never sees a wire type: C hosts receive the JSON forms of UniFFI records through the C ABI (c-abi-contract.toml) and hold no client of this contract"
+cross_target = "`contracts/` holds no handler, client, runtime or I/O: vocabulary and DTOs only (§1)"
+
+[quick_check]
+check = """
+✅ Every route a handler serves or a gateway calls is a PATH_* constant from [paths] or product/contracts/wire-routes.toml [paths], or the stack-owned WS_PATH_TASK_STREAM (/api/v1/stream) of [paths], under /api/v1?
+✅ Zero sdk crate depends on shared-api-presentation, and ONLY shared-gateway-infrastructure depends on shared-api-infrastructure (sdk side, S-66)?
+✅ Authorization: Bearer on every authenticated request and on the WebSocket upgrade; no ?token=, no cookie?
+✅ Idempotency-Key on every POST, kept across retries except on the three [idempotency] credential_responses routes (PATH_SESSION_COMPANION_TOKENS, PATH_DEVICE_AUTHORIZATIONS, the consuming PATH_DEVICE_AUTHORIZATION_TOKEN poll), which never replay a stored response, answer a repeated key with 409 IDEMPOTENCY_CONFLICT and are retried only with a fresh key; money-moving keys reach the ledger?
+✅ No float on the wire: money in minor units, confidence per mille, time in unix ms?
+✅ Every error body code is a registry code with an http_status; no MODEL_ code?
+✅ Every DTO enum carries #[serde(other)] Unknown; what the receiver does is shared-vocabularies.toml [[unknown_handling]]?
+✅ MAX_GRID_IMAGE_BYTES states 512 KiB (L-20)? When the product adopts promoted titles (product/contracts/contract-inventory.toml [api_presentation.promoted_titles]), is the carrier the field its carrier_field names, non-empty only for its eligible_tiers and behind FEATURE_PROMOTED_TITLES; without the table, is there no carrier field?
+✅ Every plan, step, instruction, observation and route type is a DTO of [plans], [device_steps], [observation_reports] or [signed_routes]; no tool, provider, query, prompt, model or route score is on a client surface?
+✅ The plan-progress, pending-step and step-result routes are the stack rows [paths.PATH_TASK_PLAN], [paths.PATH_DEVICE_STEPS_PENDING] and [paths.PATH_DEVICE_STEP_RESULT], with their method, path, request and response, and PATH_* constants in path_constants.rs? A memory route exists only when the product declares a memory feature (product/features/feature-scope.toml [module_ownership] memory) and carries that feature's phase; `memory = "none"` needs no memory route, and no memory module is generated with phase 1?
+✅ PROTOCOL_VERSION is 2 and MIN_SUPPORTED_PROTOCOL_VERSION is 1; RunRequested is protocol 1 only and the pending pull is the source of truth (L-163)?
+✅ The backend signs and the sdk verifies exactly `prefix || canonical_bytes()` before the sdk uses the route (L-159)?
+✅ No staff-console (/api/v1/staff/**) or webhook (/hooks/**) DTO in contracts/?
+✅ Does the user web app hold no cookie and no token in storage, and open no WebSocket?
+✅ Does browser-extension hold the bearer only in storage.session, keep it out of every content script, load no remote code, and send no WebSocket?
+✅ Do both SSE routes set Authorization: Bearer, expose the four CORS response headers and refetch on reconnect (L-153)?
+✅ Do the CORS rules allow the three extension origins, with the Firefox origin matched at run time (S-17)?
+✅ Do the six Wear sign-in routes use S-54's statuses (404 for an unknown user code, 401 for a token or device code), log no token or code, and carry the 5-minute companion and 10-minute device-authorization TTLs?
+"""
+
+[example]
+code = """
+// contracts/crates/shared/api/application/src/constants/path_constants.rs (excerpt)
+pub const API_PREFIX: &str = "/api";
+pub const API_VERSION: &str = "v1";
+pub const API_V1_PREFIX: &str = "/api/v1";
+
+pub const PATH_HANDSHAKE: &str = "/api/v1/handshake";
+pub const PATH_HEALTH: &str = "/api/v1/health";
+pub const PATH_SESSION_LOGIN: &str = "/api/v1/sessions/login";
+pub const PATH_SESSION_VERIFY: &str = "/api/v1/sessions/verify";
+pub const PATH_SESSION_COMPANION_TOKENS: &str = "/api/v1/sessions/companion-tokens";
+pub const PATH_SESSION_COMPANION: &str = "/api/v1/sessions/companion";
+pub const PATH_DEVICE_AUTHORIZATIONS: &str = "/api/v1/sessions/device-authorizations";
+pub const PATH_DEVICE_AUTHORIZATION_APPROVE: &str =
+    "/api/v1/sessions/device-authorizations/approve";
+pub const PATH_DEVICE_AUTHORIZATION_DESCRIBE: &str =
+    "/api/v1/sessions/device-authorizations/describe";
+pub const PATH_DEVICE_AUTHORIZATION_TOKEN: &str = "/api/v1/sessions/device-authorizations/token";
+pub const PATH_TELEMETRY: &str = "/api/v1/telemetry";
+pub const PATH_DATA_EXPORT: &str = "/api/v1/data/export";
+pub const PATH_DATA_ERASURE: &str = "/api/v1/data/erasure";
+// Protocol 2's three stack-owned plan routes ([paths], L-158).
+pub const PATH_TASK_PLAN: &str = "/api/v1/plans/{task_id}";
+pub const PATH_DEVICE_STEPS_PENDING: &str = "/api/v1/device-steps/pending";
+pub const PATH_DEVICE_STEP_RESULT: &str = "/api/v1/device-steps/{step_id}/result";
+// The product's own routes add one constant each in the same file
+// (product/contracts/wire-routes.toml [paths]).
+
+// A loan created from the app on the worked product's loans route, as it crosses the wire
+// (product/contracts/wire-routes.toml [paths.PATH_LOANS]: POST takes CreateLoanRequest).
+// POST /api/v1/loans
+// Authorization: Bearer <device_token>
+// Idempotency-Key: 0f8e2a64-1b7c-4d1e-9a55-000000000001
+// X-Correlation-Id: 6c1d9e20-5a3b-4f7c-8e11-000000000002
+// X-Protocol-Version: 2
+// {"book_id":"3f6c2a9e-8b14-4d2f-9c3a-000000000004","note":"Hold it at the front desk"}
+//
+// 201 Created
+// {"status":"success","data":{"loan_id":"9b2f4c7e-3d81-4a60-b2c9-000000000003",
+//   "kind":"print_book","status":"requested","title":"Print book",
+//   "created_at_ms":1792627200000,"updated_at_ms":1792627200000}}
+//
+// Protocol 2 delivers the plan's device step on the loan stream:
+// {"type":"device_step_requested","correlation_id":"...","task_id":"...",
+//  "plan_id":"...","step_id":"...","attempt":1,
+//  "instruction":{"kind":"extract_from_app","app":"com.example.library",
+//                 "objective":"Read the due date and the shelf","slots":["due_date","shelf"]},
+//  "budget":{"max_actions":30,"deadline_at_ms":1792627500000}}
+//
+// The same key with a different body:
+// 409 {"status":"error","error":{"code":"IDEMPOTENCY_CONFLICT","message":"...","details":[]}}
+// A result for a replaced attempt:
+// 409 {"status":"error","error":{"code":"LOAN_PLAN_STEP_SUPERSEDED","message":"...","details":[]}}
+"""

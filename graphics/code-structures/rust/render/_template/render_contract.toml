@@ -1,0 +1,608 @@
+# ============================================================
+# Renderer Code Structure
+# ============================================================
+# The Renderer trait: the boundary between the frame model and one GPU API, naming no GPU type.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6 and section 10.3;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "render"
+layer = "core"
+description = """
+The Renderer trait: the boundary between the frame model and one GPU API, naming no GPU type.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "trait"
+file_pattern = "crates/graphics/domain/src/render/{mod,renderer,caps,surface,pipeline_kind,frame_status,vertex,resource,stats}.rs"
+primary_export = "Renderer"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/render/"
+use_comment_structure = true
+elements = ["module", "struct", "trait", "method"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6 and §10.3"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/render-contract.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/work-description.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/domain/src/render/renderer.rs
+/*
+Purpose:
+The boundary between the platform-neutral frame model and one GPU API. graphics-domain produces a
+DrawList of plain vertices, indices and pipeline kinds for each frame; a renderer uploads it and
+draws it with its own API (Vulkan on native, WebGPU on the web, Metal later). The trait names no GPU
+type, so the borrowing heatmap of the borrow-and-return feature renders from the same DrawList on
+both.
+
+Contract:
+- resize is called before the first render and after every surface size or rotation change
+- render never blocks longer than one acquire timeout; a lost surface or device is a FrameStatus
+- upload receives every resource change queued since the last submitted frame: a frame the
+  renderer did not submit is delivered again with the same changes first
+
+Errors:
+- Self::Error carries the backend's own failure; FrameStatus::DeviceLost and SurfaceLost are not
+  errors but states the binding acts on
+
+Thread Safety:
+- No `Send` bound on `Renderer` (`Send` on Android for `VulkanRenderer`, not `Send` on WebAssembly
+  for `WebGpuRenderer`): the binding calls every method from its one render thread
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The one boundary between the frame model and a GPU API; it names no GPU type.
+pub trait Renderer {
+    /// The backend's own failure; a lost surface or device is a FrameStatus instead.
+    type Error: std::error::Error + 'static;
+    /// The limits the core splits work against.
+    fn capabilities(&self) -> RendererCaps;
+    /// Resizes the presentation target to the host's physical pixels and rotation.
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error>;
+    /// Uploads the buffers, textures and pipelines changed since the last submitted frame; after a
+    /// frame it did not submit, the same changes come first again, then any queued since.
+    fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error>;
+    /// Encodes the frame's compute jobs, then its draws, and reports the state the frame reached.
+    fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
+    /// Runs compute jobs with no surface, for headless jobs and tests.
+    fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;
+    /// A readback's bytes once its copy has landed, None before; it never blocks.
+    fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error>;
+    /// The last frame's timings, each None where the backend cannot measure it.
+    fn frame_stats(&self) -> FrameStats;
+}
+
+/// The state a frame reached; a lost surface or device is a state the binding acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStatus {
+    /// The frame's draws were encoded and submitted for presentation.
+    Presented,
+    /// Nothing was drawn: an idle frame, an out-of-date swapchain or a zero-sized surface.
+    Skipped,
+    /// The surface is gone; the binding rebuilds it and keeps the device.
+    SurfaceLost,
+    /// The device is gone; the binding recreates it once.
+    DeviceLost,
+}
+'''
+
+supporting_types_example = '''
+/*
+# Render contract plain data
+The plain-data types around the Renderer trait: the surface size, the renderer caps, the resource
+delta and its change records, the frame statistics, the closed pipeline set with its declared
+layouts, the vertex and the draw list. They name no GPU handle, format, queue, buffer object or
+shader type, so every backend maps a PipelineKind to its own API and the core stays
+platform-neutral.
+
+Architecture Layer: domain
+Bounded Context: render
+
+Properties:
+- `SurfaceSize`: physical pixels and the surface's rotation
+- `RendererCaps`: the limits a backend reports and the core splits a job against
+- `ResourceDelta`: the borrowed buffer, texture and pipeline changes since the last submitted frame
+- `ResourceChanges`: the owned change records queued until a submitted frame uploaded them
+- `FrameStats`: the optional timings and the dropped-frame count
+- `PipelineKind`: the closed Render and Compute families, every variant listed once in `ALL`, each
+  with its file stem, stages, bindings and workgroup size
+- `BindingKind`: a uniform block, a read-only or read-write storage buffer, a sampled texture or a
+  sampler, the five resources a declared binding can be
+- `DrawCommand` / `VertexSource`: one draw's pipeline, vertex source (a DrawList index range or a
+  compute job's vertex buffer), clip, uniform block and Composite texture
+- `Rect`: a clip in physical pixels and the whole-pixel scissor both backends set from it
+
+Invariants:
+A BufferId is an index the core assigns, never a GPU handle; one PipelineKind has one WGSL source
+whose reflected entry points, bindings and workgroup size equal its declaration, and one pipeline
+per backend; an unchanged frame's delta is three empty slices and the first frame's carries every
+change queued before it; a draw list a backend records has passed DrawList::check.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: the binding calls every renderer method from
+its one render thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// Physical pixels and the surface's rotation, as the host reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceSize {
+    /// The width in physical pixels.
+    pub width: u32,
+    /// The height in physical pixels.
+    pub height: u32,
+    /// The surface's rotation, as the host reports it.
+    pub rotation: u32,
+}
+
+/// The limits a backend reports; the core splits a job that exceeds them before dispatch.
+#[derive(Debug, Clone, Copy)]
+pub struct RendererCaps {
+    /// The largest texture edge in pixels.
+    pub max_texture_size: u32,
+    /// The colour attachment's sample count.
+    pub msaa_samples: u32,
+    /// Whether GPU timestamps can fill FrameStats.
+    pub timestamp_support: bool,
+    /// The largest storage buffer in bytes.
+    pub max_storage_buffer_bytes: u64,
+    /// The most invocations one workgroup may hold.
+    pub max_workgroup_invocations: u32,
+    /// The most workgroups one dispatch dimension may hold.
+    pub max_workgroups_per_dimension: u32,
+}
+
+/// The resources changed since the last submitted frame: the first frame is a full delta, a frame
+/// after one the renderer did not submit carries that frame's changes again first, and an
+/// unchanged frame carries three empty slices.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceDelta<'a> {
+    /// The buffers created or rewritten this frame, each with its new bytes.
+    pub buffers: &'a [BufferChange],
+    /// The textures created or rewritten this frame, each with its new pixels.
+    pub textures: &'a [TextureChange],
+    /// The pipeline kinds the frame uses for the first time.
+    pub pipelines: &'a [PipelineKind],
+}
+
+impl ResourceDelta<'_> {
+    /// The delta of an unchanged frame: three empty slices.
+    pub const fn empty() -> Self {
+        Self { buffers: &[], textures: &[], pipelines: &[] }
+    }
+
+    /// Whether the frame changed no buffer, no texture and no pipeline.
+    pub const fn is_empty(&self) -> bool {
+        self.buffers.is_empty() && self.textures.is_empty() && self.pipelines.is_empty()
+    }
+}
+
+/// One buffer's declaration and the bytes the backend writes from `offset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferChange {
+    /// The buffer's id, size and usage.
+    pub desc: BufferDesc,
+    /// The byte offset the new bytes start at.
+    pub offset: u64,
+    /// The new bytes; offset plus their length stays inside desc.size.
+    pub bytes: Vec<u8>,
+}
+
+/// One texture's extent and its premultiplied linear RGBA8 pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextureChange {
+    /// The texture's index in the frame's texture table.
+    pub id: TextureId,
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// Row-major RGBA8 bytes, four per pixel.
+    pub rgba: Vec<u8>,
+}
+
+/// The index of a texture in the frame's texture table; an index the core assigns, never a handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TextureId(pub u32);
+
+/// The owned change records queued since the last submitted frame; each frame's ResourceDelta
+/// borrows all of them, and Engine::retire_submitted drops the ones a submitted frame uploaded.
+#[derive(Debug, Clone, Default)]
+pub struct ResourceChanges {
+    /// The buffers created or rewritten, in queue order.
+    pub buffers: Vec<BufferChange>,
+    /// The textures created or rewritten, in queue order.
+    pub textures: Vec<TextureChange>,
+    /// The pipeline kinds a frame uses for the first time.
+    pub pipelines: Vec<PipelineKind>,
+}
+
+impl ResourceChanges {
+    /// Borrows the queued records as the delta Renderer::upload receives.
+    pub fn delta(&self) -> ResourceDelta<'_> {
+        ResourceDelta {
+            buffers: &self.buffers,
+            textures: &self.textures,
+            pipelines: &self.pipelines,
+        }
+    }
+
+}
+
+/// The CPU, GPU and compute timings when the backend reports them, and the dropped-frame count.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameStats {
+    /// Engine::step plus recording, in nanoseconds.
+    pub cpu_ns: Option<u64>,
+    /// GPU time from timestamps, when supported.
+    pub gpu_ns: Option<u64>,
+    /// The compute share of the GPU time, when supported.
+    pub compute_ns: Option<u64>,
+    /// The frames dropped since the previous report.
+    pub dropped: u32,
+}
+
+/// The closed set of pipelines a renderer creates: one render or compute family per variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineKind {
+    /// A draw pipeline.
+    Render(RenderKind),
+    /// A compute pipeline.
+    Compute(ComputeKind),
+}
+
+impl PipelineKind {
+    /// Every pipeline kind once, in a fixed order; the xtask shader check walks this list.
+    pub const ALL: [Self; 11] = [
+        Self::Render(RenderKind::SolidFill),
+        Self::Render(RenderKind::Gradient),
+        Self::Render(RenderKind::Points),
+        Self::Render(RenderKind::Lines),
+        Self::Render(RenderKind::Mesh),
+        Self::Render(RenderKind::Composite),
+        Self::Compute(ComputeKind::Bin2d),
+        Self::Compute(ComputeKind::MinMaxDecimate),
+        Self::Compute(ComputeKind::PrefixSum),
+        Self::Compute(ComputeKind::ForceStep),
+        Self::Compute(ComputeKind::RingTessellate),
+    ];
+
+    /// The lower snake case stem of the kind's source and outputs: SolidFill -> solid_fill.
+    pub const fn file_stem(self) -> &'static str {
+        match self {
+            Self::Render(RenderKind::SolidFill) => "solid_fill",
+            Self::Render(RenderKind::Gradient) => "gradient",
+            Self::Render(RenderKind::Points) => "points",
+            Self::Render(RenderKind::Lines) => "lines",
+            Self::Render(RenderKind::Mesh) => "mesh",
+            Self::Render(RenderKind::Composite) => "composite",
+            Self::Compute(ComputeKind::Bin2d) => "bin_2d",
+            Self::Compute(ComputeKind::MinMaxDecimate) => "min_max_decimate",
+            Self::Compute(ComputeKind::PrefixSum) => "prefix_sum",
+            Self::Compute(ComputeKind::ForceStep) => "force_step",
+            Self::Compute(ComputeKind::RingTessellate) => "ring_tessellate",
+        }
+    }
+
+    /// The kind's entry points, each with the suffix of its SPIR-V stage file.
+    pub const fn stages(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Render(_) => &[("vs_main", "vert"), ("fs_main", "frag")],
+            Self::Compute(_) => &[("cs_main", "comp")],
+        }
+    }
+
+    /// The bindings the kind's WGSL source declares, in binding order: a render kind's uniform
+    /// block (plus Composite's sampled texture, then its sampler), or a compute job's read
+    /// buffers, written buffers and parameter block.
+    pub fn bindings(self) -> Vec<Binding> {
+        let kinds: Vec<BindingKind> = match self {
+            Self::Render(RenderKind::Composite) => {
+                vec![BindingKind::Uniform, BindingKind::SampledTexture, BindingKind::Sampler]
+            }
+            Self::Render(_) => vec![BindingKind::Uniform],
+            Self::Compute(kind) => {
+                let (reads, writes) = kind.buffer_counts();
+                std::iter::repeat_n(BindingKind::StorageRead, reads)
+                    .chain(std::iter::repeat_n(BindingKind::StorageReadWrite, writes))
+                    .chain(std::iter::once(BindingKind::Uniform))
+                    .collect()
+            }
+        };
+        kinds
+            .into_iter()
+            .zip(0..)
+            .map(|(kind, binding)| Binding { group: 0, binding, kind })
+            .collect()
+    }
+
+    /// The workgroup size a compute kind declares (work/workgroups.rs); None for a render kind.
+    pub const fn workgroup_size(self) -> Option<[u32; 3]> {
+        match self {
+            Self::Render(_) => None,
+            Self::Compute(kind) => Some([kind.workgroup_size(), 1, 1]),
+        }
+    }
+}
+
+/// One binding of a kind's declared layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Binding {
+    /// The bind group, always 0 at launch.
+    pub group: u32,
+    /// The binding number inside the group.
+    pub binding: u32,
+    /// How the shader reaches it.
+    pub kind: BindingKind,
+}
+
+/// How a shader reaches one binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BindingKind {
+    /// A uniform block.
+    Uniform,
+    /// A read-only storage buffer.
+    StorageRead,
+    /// A read-write storage buffer.
+    StorageReadWrite,
+    /// A sampled 2D texture of floats.
+    SampledTexture,
+    /// A filtering sampler.
+    Sampler,
+}
+
+/// The closed set of render pipelines; a new variant adds its WGSL source and its golden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderKind {
+    /// One uniform colour.
+    SolidFill,
+    /// Two to MAX_GRADIENT_STOPS uniform stops mapped by the vertex's uv (Gradient::project): its
+    /// x for a linear gradient and its length for a radial one.
+    Gradient,
+    /// Points sized by the vertex.
+    Points,
+    /// A pre-stroked polyline.
+    Lines,
+    /// An indexed mesh from a compute job or the tessellator.
+    Mesh,
+    /// A second texture, the draw's own, sampled over a mesh.
+    Composite,
+}
+
+/// The closed set of compute pipelines; a new variant adds its WGSL source and CPU reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeKind {
+    /// The 7x24 heatmap binning.
+    Bin2d,
+    /// Bucket minimum and maximum of a long series.
+    MinMaxDecimate,
+    /// An inclusive u32 scan.
+    PrefixSum,
+    /// One force pass over a graph.
+    ForceStep,
+    /// A ring's arc tessellation.
+    RingTessellate,
+}
+
+/// One plain vertex: interleaved position, colour and texture coordinate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Vertex {
+    /// The position in physical pixels.
+    pub position: [f32; 2],
+    /// Premultiplied linear RGBA.
+    pub colour: [f32; 4],
+    /// The texture coordinate.
+    pub uv: [f32; 2],
+}
+
+impl Vertex {
+    /// A fill vertex at `point`; a fill's paint comes from its draw's uniform block.
+    pub const fn from_point(point: [f32; 2]) -> Self {
+        Self { position: point, colour: [0.0; 4], uv: [0.0; 2] }
+    }
+}
+
+/// One frame's plain draw data: the vertices, their indices and the recorded commands.
+#[derive(Debug)]
+pub struct DrawList {
+    /// Every vertex of the frame's draws.
+    pub vertices: Vec<Vertex>,
+    /// Triangle-list indices into `vertices`.
+    pub indices: Vec<u32>,
+    /// The draws in paint order.
+    pub commands: Vec<DrawCommand>,
+}
+
+impl DrawList {
+    /// Checks every command before a backend records it against the frame's work: a render kind;
+    /// a DrawList source whose index range lies inside `indices` and whose every index in that
+    /// range names one of `vertices`; a Buffer source naming a VERTEX buffer the work declares,
+    /// with room for its `count` vertices; and a sampled texture on exactly the Composite draws.
+    pub fn check(&self, work: &WorkList) -> Result<(), CoreError> {
+        let error = |kind| CoreError::Work { at: "DrawList::check", kind };
+        let vertex_count =
+            u32::try_from(self.vertices.len()).map_err(|_| error(WorkError::Range))?;
+        let stride =
+            u64::try_from(size_of::<Vertex>()).map_err(|_| error(WorkError::Range))?;
+        for command in &self.commands {
+            let PipelineKind::Render(kind) = command.pipeline else {
+                return Err(error(WorkError::Bindings));
+            };
+            if (kind == RenderKind::Composite) != command.texture.is_some() {
+                return Err(error(WorkError::Bindings));
+            }
+            match &command.source {
+                VertexSource::DrawList(range) => {
+                    // A reversed range, one past the indices or an index past the vertices would
+                    // draw from outside the frame's vertex buffer.
+                    let drawn = usize::try_from(range.start)
+                        .ok()
+                        .zip(usize::try_from(range.end).ok())
+                        .and_then(|(start, end)| self.indices.get(start..end));
+                    let outside = |drawn: &[u32]| drawn.iter().any(|&index| index >= vertex_count);
+                    if drawn.is_none_or(outside) {
+                        return Err(error(WorkError::Range));
+                    }
+                }
+                VertexSource::Buffer { id, count } => {
+                    let desc = work.buffer_desc(*id).ok_or(error(WorkError::UnknownBuffer))?;
+                    if !desc.usage.contains(BufferUsage::VERTEX) {
+                        return Err(error(WorkError::Usage));
+                    }
+                    let bytes = u64::from(*count).checked_mul(stride);
+                    if bytes.is_none_or(|bytes| bytes > desc.size) {
+                        return Err(error(WorkError::Range));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One recorded draw command: its pipeline, vertex source, clip rectangle, uniform block and, for a
+/// Composite draw, the texture it samples.
+#[derive(Debug)]
+pub struct DrawCommand {
+    /// The render pipeline the draw binds.
+    pub pipeline: PipelineKind,
+    /// Where its vertices come from.
+    pub source: VertexSource,
+    /// The scissor rectangle, or the whole surface.
+    pub clip: Option<Rect>,
+    /// The draw's uniform block.
+    pub uniforms: UniformBlock,
+    /// The texture a Composite draw samples; None for every other kind.
+    pub texture: Option<TextureId>,
+}
+
+/// Where a draw's vertices come from: the frame's own DrawList or a compute job's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VertexSource {
+    /// The DrawList's vertices, drawn through this range of DrawList::indices.
+    DrawList(Range<u32>),
+    /// A buffer a job of the frame's work wrote, drawn as `count` vertices in order, unindexed;
+    /// the backend orders that job's writes before the draw's vertex input.
+    Buffer {
+        /// The VERTEX buffer the job wrote.
+        id: BufferId,
+        /// How many vertices the draw reads from it.
+        count: u32,
+    },
+}
+
+/// A rectangle in physical pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct Rect {
+    /// The left edge.
+    pub x: f32,
+    /// The top edge.
+    pub y: f32,
+    /// The width.
+    pub width: f32,
+    /// The height.
+    pub height: f32,
+}
+
+impl Rect {
+    /// The clip intersected with a `width` by `height` target, in whole pixels (x, y, width,
+    /// height): the near edges round down and the far edges up, and every edge is clamped into the
+    /// target, so a clip partly outside keeps only its inside part, one wholly outside (or a NaN)
+    /// is empty, and neither backend sets a scissor past the target. A clip with no area (a zero,
+    /// negative or NaN width or height) is empty before any edge is rounded, so it never widens
+    /// into a pixel. A far edge is the exact sum of its origin and its extent rounded up
+    /// (far_edge), so no narrow clip's far edge rounds back onto its near one.
+    pub fn scissor(&self, width: u32, height: u32) -> [u32; 4] {
+        let has_area = self.width > 0.0 && self.height > 0.0;
+        if !has_area {
+            return [0; 4];
+        }
+        let edge = |value: f64, limit: u32| value.clamp(0.0, f64::from(limit));
+        let (x, y) = (f64::from(self.x), f64::from(self.y));
+        let left = edge(x, width).floor();
+        let top = edge(y, height).floor();
+        let right = edge(far_edge(x, f64::from(self.width)), width);
+        let bottom = edge(far_edge(y, f64::from(self.height)), height);
+        // Each edge is a whole number clamped into 0..=u32::MAX above (a NaN casts to 0), so every
+        // cast is exact.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let [left, top, right, bottom] = [left, top, right, bottom].map(|edge| edge as u32);
+        [left, top, right.saturating_sub(left), bottom.saturating_sub(top)]
+    }
+}
+
+/// The far edge of an origin and an extent in whole pixels: their exact sum rounded up. The f64 sum
+/// is compensated (TwoSum): its rounding error is recovered, and a sum that rounded onto a whole
+/// number while the exact one lies above it moves one pixel out, so a positive extent far below
+/// the origin's precision (100 plus 1e-15 rounds to 100) still reaches the pixel it starts in.
+fn far_edge(origin: f64, extent: f64) -> f64 {
+    let sum = origin + extent;
+    let kept = sum - origin;
+    let residual = (origin - (sum - kept)) + (extent - kept);
+    if sum == sum.floor() && residual > 0.0 { sum + 1.0 } else { sum.ceil() }
+}
+'''
+
+[quick_check]
+check = """
+Does the trait name no GPU handle, format, queue, buffer object or shader type?
+Are SurfaceLost and DeviceLost FrameStatus states?
+Does poll_readback never block?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6 and §10.3",
+  "design-rules/core/render-contract.toml",
+  "comment-structures/core/_template/render/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

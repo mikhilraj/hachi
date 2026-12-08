@@ -1,0 +1,633 @@
+[metadata]
+rule_id = "domain-errors"
+category = "error-handling"
+description = "Error handling patterns for domain layer"
+
+[core_principles]
+errors_are_domain_concepts = "Domain errors represent business rule violations and domain invariants"
+one_error_enum_per_aggregate = "Each aggregate has exactly ONE {Aggregate}Error enum in crates/{module}/domain/src/errors/{aggregate}_error.rs, re-exported from errors/mod.rs as {Aggregate}Error. Business operations on the aggregate return Result<T, {Aggregate}Error>."
+no_generic_domain_error = "There is no DomainError type. A single catch-all DomainError enum (per module or per project) is an anti-pattern in every layer."
+use_thiserror = "Derive every domain error with #[derive(Debug, thiserror::Error)]. thiserror is the one external crate any crate in any layer (domain included) may depend on directly: its derive output names ::thiserror:: paths, so it cannot be hidden behind an owner crate."
+never_use_anyhow = "anyhow is not used anywhere in the project - always typed errors"
+never_use_string = "Domain layer NEVER uses String as the error type - always enums"
+business_variants_only = "Variants describe business problems only. No technical variants (Database, Infrastructure, Io, Serialization) and no variant that carries a technical message String. Persistence failures are the port error RepositoryError, never a variant of {Aggregate}Error."
+errors_are_value_objects = "Domain errors are value objects - immutable and self-describing"
+
+[domain_error_types]
+
+business_rule_violations = """
+// Errors that represent broken business rules
+// crates/lending/domain/src/errors/loan_error.rs
+
+use crate::models::types::enums::LoanStatus;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoanError {
+    #[error("item is not part of this loan")]
+    ItemNotFound,
+
+    #[error("loan total {total_minor} exceeds the maximum {limit_minor} (minor units)")]
+    TotalExceedsLimit { total_minor: i64, limit_minor: i64 },
+
+    #[error("cannot add more than {0} items to a loan")]
+    TooManyItems(usize),
+
+    #[error("loan item copies must be between 1 and 10000, got {0}")]
+    InvalidCopies(u32),
+
+    #[error("cannot modify loan in {status:?} status")]
+    InvalidStatus { status: LoanStatus },
+}
+
+✅ Descriptive error names
+✅ Include context (actual vs expected values, typed - not pre-formatted Strings)
+✅ thiserror derives Display and std::error::Error
+✅ Each variant represents a specific business rule violation
+✅ Only std types, domain types and shared_kernel_domain types in variants
+"""
+
+invariant_violations = """
+// Aggregate invariant violations are variants of the SAME {Aggregate}Error.
+// Do not create a second enum (e.g. LoanInvariantError) for one aggregate.
+// crates/lending/domain/src/errors/loan_error.rs
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoanError {
+    // ... business rule variants shown above ...
+
+    #[error("member branch is incomplete")]
+    InvalidBranch,
+
+    #[error("Loan total must be non-negative, got {0} (minor units)")]
+    NegativeTotal(i64),
+}
+
+✅ Guard aggregate consistency
+✅ Enforced in aggregate constructor and methods
+✅ One error enum per aggregate
+"""
+
+value_object_errors = """
+// A value object reused by several aggregates may have its own error enum.
+// It lives in the same errors/ category (never inside the value object file):
+// crates/lending/domain/src/errors/email_error.rs
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EmailError {
+    #[error("Email cannot be empty")]
+    Empty,
+
+    #[error("Email is not in a valid format")]
+    InvalidFormat,
+
+    #[error("Email is too long (max {max} chars, got {actual})")]
+    TooLong { max: usize, actual: usize },
+}
+
+// crates/lending/domain/src/models/types/primitives/email.rs
+use crate::errors::EmailError;
+
+impl Email {
+    const MAX_LENGTH: usize = 254;
+
+    pub fn new(value: &str) -> Result<Self, EmailError> {
+        let normalized = value.trim().to_lowercase();
+
+        if normalized.is_empty() {
+            return Err(EmailError::Empty);
+        }
+
+        if normalized.len() > Self::MAX_LENGTH {
+            return Err(EmailError::TooLong { max: Self::MAX_LENGTH, actual: normalized.len() });
+        }
+
+        // Hand-written check: domain crates do not use regex (std only).
+        if !Self::has_valid_shape(&normalized) {
+            return Err(EmailError::InvalidFormat);
+        }
+
+        Ok(Self(normalized))
+    }
+
+    fn has_valid_shape(value: &str) -> bool {
+        match value.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+            }
+            None => false,
+        }
+    }
+}
+
+// Another aggregate's error wraps it with #[from], which also makes it the source():
+// crates/lending/domain/src/errors/hold_error.rs
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HoldError {
+    #[error("hold contact email is invalid")]
+    InvalidContactEmail(#[from] EmailError),
+    // ...
+}
+
+✅ Validation errors of value objects are domain errors
+✅ Rich, typed error context
+✅ #[from] gives From<EmailError> for HoldError and source() chaining for free
+"""
+
+[error_hierarchy]
+
+per_aggregate_errors = """
+Each aggregate has its own error enum, one file per error in errors/:
+
+crates/lending/domain/src/errors/
+├── mod.rs               → pub mod loan_error; pub use loan_error::LoanError; ...
+├── loan_error.rs       → LoanError        (Loan aggregate)
+├── hold_error.rs      → HoldError     (Hold aggregate)
+├── email_error.rs       → EmailError        (value object reused by several aggregates)
+└── repository_error.rs  → RepositoryError   (the port error of repositories and technical contracts/factories; a contract error has its own file: errors.toml contract_errors)
+
+// crates/lending/domain/src/errors/mod.rs
+pub mod email_error;
+pub mod hold_error;
+pub mod loan_error;
+pub mod repository_error;
+
+pub use email_error::EmailError;
+pub use hold_error::HoldError;
+pub use loan_error::LoanError;
+pub use repository_error::{NotFoundResource, RepositoryError};
+
+Other crates import them by lib name:
+use lending_domain::errors::{LoanError, RepositoryError};
+
+✅ Errors scoped to aggregate
+✅ Easy to understand error source
+❌ Don't create a generic DomainError enum
+"""
+
+per_value_object_errors = """
+Only value objects that are reused across aggregates get their own error enum,
+and it lives in errors/ like every other domain error:
+
+crates/lending/domain/src/errors/
+├── email_error.rs         → EmailError
+├── phone_number_error.rs  → PhoneNumberError
+└── branch_error.rs        → BranchError
+
+A value object used by a single aggregate may return that aggregate's error
+instead (e.g. LoanItem::new returns LoanError::InvalidCopies).
+
+Money, Timestamp and other cross-module value types come from shared_kernel_domain
+and bring their own errors from there (use shared_kernel_domain::...).
+
+✅ Errors live in the errors/ category
+✅ Reusable across aggregates, wrapped by aggregate errors with #[from]
+"""
+
+port_errors = """
+Repository traits (crates/{module}/domain/src/interfaces/repositories/) return the domain-owned,
+technical-free port error, NOT the aggregate error:
+
+// crates/lending/domain/src/errors/repository_error.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFoundResource {
+    Loan,
+    Approval,
+    Receipt,
+    ReadingNote,
+    Plan,
+    Step,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    #[error("record not found")]
+    NotFound { resource: NotFoundResource },
+
+    #[error("record was changed or already exists")]
+    Conflict,
+
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+
+✅ Owned by the domain crate (one per module), so traits and callers share it
+✅ Carries no technical text - infrastructure logs the sqlx/redis detail and maps it
+❌ No DomainError::Infrastructure(String), no Database(String) variants anywhere
+See error-propagation.toml and repository-pattern.toml.
+"""
+
+[error_propagation]
+
+result_type = """
+All domain operations that can fail return Result<T, {Aggregate}Error>.
+Time comes in as a shared_kernel_domain::Timestamp (read from a Clock contract by the
+caller); ids come in already minted (IdFactory contract, see newtype-pattern).
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+use shared_kernel_domain::{Timestamp, UserId};
+
+use crate::constants::{MAX_LOAN_ITEMS, PRINT_BOOK_TITLE};
+use crate::errors::LoanError;
+use crate::models::entities::LoanItem;
+use crate::models::types::enums::{LoanKind, LoanStatus};
+use crate::models::types::identifiers::LoanId;
+
+impl Loan {
+    pub fn new(
+        id: LoanId,
+        user_id: UserId,
+        items: Vec<LoanItem>,
+        note: Option<String>,
+        now: Timestamp,
+    ) -> Result<Self, LoanError> {
+        if items.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+        if items.len() > MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
+        }
+        // The item fines share one currency and stay within the total limit
+        let total = Self::checked_total(&items)?;
+
+        Ok(Self {
+            id,
+            user_id,
+            kind: LoanKind::PrintBook,
+            title: PRINT_BOOK_TITLE.to_string(),
+            items,
+            note,
+            status: LoanStatus::Requested,
+            cancellation_reason: None,
+            total,
+            version: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn add_item(&mut self, item: LoanItem) -> Result<(), LoanError> {
+        if self.items.len() >= MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
+        }
+
+        self.items.push(item);
+        Ok(())
+    }
+
+    // One transition for the three open states: a timestamped change that advances the
+    // version once, so the save updates the row the loan was loaded from
+    pub fn cancel(&mut self, reason: Option<String>, now: Timestamp) -> Result<(), LoanError> {
+        if !matches!(
+            self.status,
+            LoanStatus::Requested | LoanStatus::Active | LoanStatus::Overdue
+        ) {
+            return Err(LoanError::InvalidStatus {
+                status: self.status,
+            });
+        }
+
+        self.status = LoanStatus::Cancelled;
+        self.cancellation_reason = reason;
+        self.updated_at = now;
+        self.version += 1;
+        Ok(())
+    }
+}
+
+✅ Explicit error handling with Result
+✅ Caller decides how to handle errors
+✅ Type-safe error propagation
+"""
+
+question_mark_operator = """
+Use ? to propagate errors; an error of the same type needs no conversion:
+
+impl Loan {
+    pub fn place(&mut self, item: LoanItem) -> Result<(), LoanError> {
+        // LoanError from add_item() propagates unchanged
+        self.add_item(item)?;
+        Ok(())
+    }
+}
+
+✅ Concise error propagation
+✅ Early return on error
+✅ No id generation or clock access inside the domain
+"""
+
+[error_conversion]
+
+when_to_convert = """
+Convert errors when crossing layer boundaries. The application crate has ONE
+module-level ApplicationError that wraps domain errors with #[from]:
+
+// crates/lending/application/src/errors/application_error.rs
+use lending_domain::errors::{LoanError, RepositoryError};
+
+use crate::errors::ValidationError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("loan rule violated")]
+    Loan(#[from] LoanError),
+
+    #[error("loan storage failed")]
+    Repository(#[from] RepositoryError),
+
+    #[error("invalid input")]
+    Validation(#[from] ValidationError),
+}
+
+// ? converts automatically
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    // ← ValidationError, LoanError
+    let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+    let id = LoanId::from_bytes(self.ids.new_id());
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?; // LoanError
+    self.loans.save(cmd.owner_id, &loan).await?; // ← RepositoryError
+    Ok(loan.id())
+}
+
+See application-errors.toml for the full ApplicationError rules.
+"""
+
+[testing_errors]
+
+test_error_conditions = """
+#[cfg(test)]
+mod tests {
+    use shared_kernel_domain::{Timestamp, UserId};
+
+    use super::*;
+
+    fn loan_id() -> LoanId {
+        LoanId::from_bytes([1; 16])
+    }
+
+    fn account_id() -> UserId {
+        UserId::from_bytes([2; 16])
+    }
+
+    #[test]
+    fn test_loan_requires_items() {
+        let now = Timestamp::from_unix_millis(0);
+        let result = Loan::new(loan_id(), account_id(), vec![], None, now);
+
+        assert_eq!(result.unwrap_err(), LoanError::ItemNotFound);
+    }
+
+    #[test]
+    fn test_cannot_cancel_closed_loan() {
+        let mut loan = Loan::test_closed();
+
+        let result = loan.cancel(None, Timestamp::from_unix_millis(0));
+
+        assert_eq!(
+            result.unwrap_err(),
+            LoanError::InvalidStatus { status: LoanStatus::Closed }
+        );
+    }
+
+    #[test]
+    fn test_total_limit_carries_both_amounts() {
+        let err = LoanError::TotalExceedsLimit {
+            total_minor: 100_000_001,
+            limit_minor: 100_000_000,
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "loan total 100000001 exceeds the maximum 100000000 (minor units)"
+        );
+    }
+}
+
+✅ Test error paths explicitly
+✅ Verify correct error variant
+✅ Verify error context and payload
+"""
+
+[documentation]
+
+document_errors = """
+Document when and why errors occur:
+
+impl Loan {
+    /// Adds a borrowed item to the loan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoanError::TooManyItems`] if the loan already has the maximum
+    /// number of borrowed items (100, the primary book included).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// let mut loan = Loan::new(id, user_id, vec![first_item], None, created_at)?;
+    /// loan.add_item(item)?;
+    /// ```
+    pub fn add_item(&mut self, item: LoanItem) -> Result<(), LoanError> {
+        // ...
+    }
+}
+
+✅ Document all possible errors
+✅ Explain when each error occurs
+✅ Provide examples
+"""
+
+[best_practices]
+
+specific_over_generic = """
+✅ Specific error types:
+pub enum LoanError {
+    ItemNotFound,
+    TooManyItems(usize),
+    InvalidCopies(u32),
+}
+
+❌ Generic error types:
+pub enum DomainError {
+    ValidationFailed(String),  // ❌ Too generic, and DomainError must not exist
+}
+"""
+
+include_context = """
+✅ Include helpful, typed context:
+#[error("Loan total {total_minor} exceeds the maximum {limit_minor} (minor units)")]
+TotalExceedsLimit { total_minor: i64, limit_minor: i64 },
+
+❌ Missing context:
+#[error("Total exceeds limit")]
+TotalExceedsLimit,
+"""
+
+dont_expose_internals = """
+✅ Domain errors describe business problems:
+#[error("Book is not available")]
+BookNotAvailable { book_id: BookId },
+
+❌ Domain errors expose technical details:
+#[error("Database query failed: {0}")]  // ❌ This is an infrastructure concern!
+DatabaseError(String),
+
+✅ Persistence failures surface as RepositoryError::{NotFound, Conflict, Unavailable};
+   infrastructure logs the technical detail and never stores it in a variant.
+"""
+
+errors_are_values = """
+✅ Errors are values (Clone, PartialEq):
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoanError { /* ... */ }
+
+Benefits:
+- Can compare errors in tests
+- Can store errors in collections
+- Can pass errors around without ownership issues
+"""
+
+thiserror_is_the_mechanism = """
+✅ Use thiserror for every error type, in every layer (domain included):
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoanError { /* ... */ }
+
+The domain crate's Cargo.toml lists thiserror next to shared-kernel-domain:
+# crates/lending/domain/Cargo.toml
+[package]
+name = "lending-domain"
+
+[dependencies]
+thiserror = { workspace = true }
+shared-kernel-domain.workspace = true
+
+❌ Hand-written Display + Error impls for error enums
+❌ A define_error!-style macro as the error mechanism
+❌ anyhow (not used anywhere)
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Using panic! for domain errors
+
+impl Loan {
+    pub fn add_line(&mut self, line: LoanItem) {
+        if self.lines.len() >= MAX_LINES {
+            panic!("Too many lines!");  // ❌ NEVER panic in domain!
+        }
+        self.lines.push(line);
+    }
+}
+
+✅ Return Result instead:
+pub fn add_line(&mut self, line: LoanItem) -> Result<(), LoanError> {
+    if self.lines.len() >= MAX_LINES {
+        return Err(LoanError::TooManyItems(MAX_LINES));
+    }
+    self.lines.push(line);
+    Ok(())
+}
+"""
+
+anti_pattern_2 = """
+❌ Using String for errors
+
+pub fn create_loan(data: LoanData) -> Result<Loan, String> {
+    if data.lines.is_empty() {
+        return Err("No lines".to_string());  // ❌ Not type-safe!
+    }
+    // ...
+}
+
+✅ Use typed errors:
+pub fn create_loan(data: LoanData) -> Result<Loan, LoanError> {
+    if data.lines.is_empty() {
+        return Err(LoanError::ItemNotFound);
+    }
+    // ...
+}
+"""
+
+anti_pattern_3 = """
+❌ God error enum (one DomainError for the whole domain or module)
+
+#[derive(Debug, thiserror::Error)]
+pub enum DomainError {
+    LoanNoLines,
+    LoanInvalidStatus,
+    AccountInvalidEmail,
+    MemberMissingBranch,
+    BookOutOfStock,
+    BookInvalidFine,
+    Infrastructure(String),   // ❌ technical text in a domain error
+    // ... 50 more variants
+}
+
+✅ Error per aggregate, plus the port error:
+pub enum LoanError { /* loan-specific errors */ }
+pub enum HoldError { /* hold-specific errors */ }
+pub enum RepositoryError { NotFound { resource: NotFoundResource }, Conflict, Unavailable }
+"""
+
+anti_pattern_4 = """
+❌ Using Option instead of Result for errors
+
+impl Loan {
+    pub fn add_line(&mut self, line: LoanItem) -> Option<()> {
+        if self.lines.len() >= MAX_LINES {
+            return None;  // ❌ Loses error information!
+        }
+        self.lines.push(line);
+        Some(())
+    }
+}
+
+✅ Use Result to communicate error:
+pub fn add_line(&mut self, line: LoanItem) -> Result<(), LoanError> {
+    if self.lines.len() >= MAX_LINES {
+        return Err(LoanError::TooManyItems(MAX_LINES));
+    }
+    self.lines.push(line);
+    Ok(())
+}
+"""
+
+anti_pattern_5 = """
+❌ Technical variants in a domain error
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoanStorageError {
+    #[error("database error: {0}")]
+    Database(String),           // ❌ infrastructure detail in the domain
+}
+
+impl LoanRepository for PgLoanRepository {
+    async fn save(&self, loan: &Loan) -> Result<(), LoanStorageError> {   // ❌ wrong error type
+        // ... .map_err(|e| LoanStorageError::Database(e.to_string()))
+    }
+}
+
+✅ Repository traits return RepositoryError; infrastructure maps and logs:
+impl LoanRepository for PgLoanRepository {
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+        // ... .map_err(map_sqlx_error)?   (see repository-pattern.toml)
+    }
+}
+"""
+
+[quick_checklist]
+checklist = """
+When creating domain errors:
+□ One {Aggregate}Error per aggregate in crates/{module}/domain/src/errors/{aggregate}_error.rs?
+□ Re-exported from errors/mod.rs (pub use {aggregate}_error::{Aggregate}Error)?
+□ #[derive(Debug, thiserror::Error)] (plus Clone, PartialEq, Eq where possible)?
+□ Descriptive, business-only variants (no Database/Infrastructure/String detail)?
+□ Typed context in variants (domain, std or shared_kernel_domain types)?
+□ Value object errors wrapped with #[from] (source chaining)?
+□ Repository traits return RepositoryError, not the aggregate error?
+□ NO DomainError type anywhere?
+□ NEVER panic! for domain errors?
+□ NEVER String or anyhow?
+□ Documented all error conditions?
+"""

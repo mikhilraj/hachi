@@ -1,0 +1,645 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "business_contracts"
+layer = "domain"
+description = "Business service trait definitions for domain operations"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Service}Service"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "{operation}"
+visibility = "pub"
+signature = "fn {operation}(&self, {params}) -> impl std::future::Future<Output = Result<{ReturnType}, RepositoryError>> + Send"
+description = "Performs business port operation"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# External-provider business contracts implemented in infrastructure (such as
+# FinePaymentService) return Result<T, RepositoryError> (or a dedicated typed
+# contract error — never aggregate errors like LoanError, per error-propagation.toml).
+# Infrastructure adapters map provider/transport failures onto RepositoryError
+# variants and log the technical detail through shared_observability_infrastructure.
+[imports]
+std = []
+external = ["shared_kernel_domain::UserId"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/interfaces/business_contracts/"
+use_comment_structure = true
+
+# ============================================================
+# ASYNC PATTERN
+# ============================================================
+[async_pattern]
+# Use RPITIT (Return Position Impl Trait in Traits) - requires Rust 1.75+
+# The async-trait crate is not used - no heap allocation, no vtable lookup
+style = "rpitit"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/domain/src/interfaces/business_contracts/email_service.rs
+use crate::errors::UserError;
+use crate::models::aggregates::User;
+use crate::models::value_objects::EmailAddress;
+
+/*
+Description: Business service contract for email notification operations. Defines how the user
+domain asks for the emails a user receives (welcome, password reset and email verification) without
+knowing message templates or the mail transport. Implementations render each message and deliver it
+to the user's email address; a delivery failure surfaces as UserError::NotificationNotDelivered (no
+technical text).
+
+Business Rules:
+- Every email goes to the validated recipient EmailAddress passed by the caller
+- A reset or verification token is placed only in the message link and is never logged
+- A message that could not be delivered is reported to the caller, never silently dropped
+- Failures carry no technical text: the implementation logs the cause, and the caller sees
+  UserError::NotificationNotDelivered
+
+Contract Guarantees:
+- Ok(()) means the message was handed to the mail transport for delivery
+- Every failure is UserError::NotificationNotDelivered, free of technical text
+- No state modifications: the User aggregate and stored data stay unchanged
+- A reset or verification token is sent only to the validated recipient email address
+- Thread-safe operations (the trait requires Send + Sync)
+
+Implementation Responsibilities:
+- Implement every method as an async fn in the impl block (RPITIT); the async-trait crate is
+  not used
+- Render each message from its template and deliver it to the user's email address
+- Reach the mail transport only through its owner crate (for example shared_email_infrastructure
+  behind shared_email_domain)
+- Log each delivery failure with its technical detail via shared_observability_infrastructure, then
+  return UserError::NotificationNotDelivered
+- Never log a reset or verification token
+
+Usage Context:
+- Application handlers after a user was registered and saved (welcome and verification
+  emails)
+- Password reset workflows that have issued a reset token
+- Handlers take the service as a generic parameter for compile-time monomorphization: RPITIT
+  traits are not object-safe, so dyn EmailService is not used
+
+Methods:
+- send_welcome_email: Sends a welcome email to a newly registered user
+- send_password_reset_email: Sends a password reset email whose link carries the reset token
+- send_verification_email: Sends an email verification message whose link carries the
+  verification token
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait EmailService: Send + Sync {
+    /*
+    Description: Send a welcome email to a newly registered user. Renders the welcome message for
+    the user and delivers it to the validated recipient EmailAddress `to`. A failed delivery is
+    logged by the implementation and reported as UserError::NotificationNotDelivered, so the caller
+    decides whether registration still succeeds.
+
+    Algorithm: Render, deliver, then map a failed delivery
+    1. Render the welcome message template for the user
+    2. Deliver the message to `to` through the mail transport
+    3. Map a delivery failure to UserError::NotificationNotDelivered after logging it
+
+    Business Rules Applied:
+    - The message goes to the validated recipient EmailAddress `to`
+    - The welcome email is sent once, after the new user was saved
+    - A delivery failure never carries technical text
+
+    Validation Steps:
+    1. Use the validated recipient address `to`
+    2. Check that the welcome template renders for this user
+    3. Check that the mail transport accepted the message
+    4. Report any failure as UserError::NotificationNotDelivered, with the cause logged
+
+    Side Effects:
+    - A welcome email is sent to `to`
+    - A delivery failure is logged with its technical detail
+
+    Domain Errors:
+    - UserError::NotificationNotDelivered - The email could not be rendered or delivered; the
+      implementation logged the technical cause via shared_observability_infrastructure, and the
+      variant carries none of it
+
+    Pre-conditions:
+    - The user was registered and saved before the welcome email is sent
+    - `to` is a validated EmailAddress value object
+    - The mail transport is configured
+
+    Post-conditions:
+    - On Ok(()), the welcome message was handed to the mail transport
+    - On Err, the failure was logged and the user may not have received the message
+    - The User aggregate is unchanged
+
+    Performance: O(1) - one message rendered and handed to the mail transport
+
+    Thread Safety: Thread-safe (can be called concurrently); the implementation keeps no per-call
+    state
+
+    Business Impact: The first message a new user receives; a lost welcome email does not undo the
+    registration but leaves the user without its guidance
+
+    Domain Standards: N/A
+
+    Parameters:
+    - self: Reference to the email service implementation
+    - to: The validated recipient EmailAddress, borrowed
+    - user: The newly registered user, borrowed; supplies the display name for the template
+
+    Returns: Result with Ok(()) once the welcome message was handed to the mail transport, or
+    UserError::NotificationNotDelivered when it could not be delivered
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn send_welcome_email(
+        &self,
+        to: &EmailAddress,
+        user: &User,
+    ) -> impl std::future::Future<Output = Result<(), UserError>> + Send;
+
+    /*
+    Description: Send a password reset email with a link that carries the reset token. The user
+    follows the link to choose a new password, so the token must reach only the user's own email
+    address. A failed delivery is logged by the implementation and reported as
+    UserError::NotificationNotDelivered, without the token.
+
+    Algorithm: Build the reset link, render, deliver, then map a failed delivery
+    1. Build the reset link from the configured base URL and the reset token
+    2. Render the password reset message with the link
+    3. Deliver the message to `to` through the mail transport
+    4. Map a delivery failure to UserError::NotificationNotDelivered after logging it
+
+    Business Rules Applied:
+    - The message goes only to the validated recipient EmailAddress `to`
+    - The reset token appears only in the message link; the service never logs or stores it
+    - A delivery failure never carries technical text or the token
+
+    Validation Steps:
+    1. Use the validated recipient address `to`
+    2. Check that the reset message renders with the link
+    3. Check that the mail transport accepted the message
+    4. Report any failure as UserError::NotificationNotDelivered, with the cause logged
+
+    Side Effects:
+    - A password reset email carrying the reset link is sent to `to`
+    - A delivery failure is logged with its technical detail, never with the token
+
+    Domain Errors:
+    - UserError::NotificationNotDelivered - The email could not be rendered or delivered; the
+      implementation logged the technical cause via shared_observability_infrastructure, and the
+      variant carries none of it
+
+    Pre-conditions:
+    - The caller issued reset_token for this user and keeps what it needs to check it later
+    - `to` is a validated EmailAddress value object
+    - The mail transport and the base URL of the reset link are configured
+
+    Post-conditions:
+    - On Ok(()), the reset message was handed to the mail transport
+    - On Err, the failure was logged and the user may not have received the link
+    - The User aggregate and the token are unchanged
+
+    Performance: O(1) - one message rendered and handed to the mail transport
+
+    Thread Safety: Thread-safe (can be called concurrently); the implementation keeps no per-call
+    state
+
+    Business Impact: Without this email a user who forgot their password cannot recover the account;
+    a leaked token would let someone else take the account over
+
+    Domain Standards: N/A
+
+    Parameters:
+    - self: Reference to the email service implementation
+    - to: The validated recipient EmailAddress, borrowed
+    - user: The user who asked to reset their password
+    - reset_token: The token the reset link carries, issued by the caller
+
+    Returns: Result with Ok(()) once the reset message was handed to the mail transport, or
+    UserError::NotificationNotDelivered when it could not be delivered
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn send_password_reset_email(
+        &self,
+        to: &EmailAddress,
+        user: &User,
+        reset_token: &str,
+    ) -> impl std::future::Future<Output = Result<(), UserError>> + Send;
+
+    /*
+    Description: Send an email verification message with a link that carries the verification token.
+    The user follows the link to prove they own the address; the verification handler then moves the
+    account out of UserStatus::PendingVerification. A failed delivery is logged by the
+    implementation and reported as UserError::NotificationNotDelivered.
+
+    Algorithm: Build the verification link, render, deliver, then map a failed delivery
+    1. Build the verification link from the configured base URL and the verification token
+    2. Render the verification message with the link
+    3. Deliver the message to `to` through the mail transport
+    4. Map a delivery failure to UserError::NotificationNotDelivered after logging it
+
+    Business Rules Applied:
+    - The message goes only to the validated recipient EmailAddress `to`
+    - The verification token appears only in the message link; the service never logs or
+      stores it
+    - A delivery failure never carries technical text or the token
+
+    Validation Steps:
+    1. Use the validated recipient address `to`
+    2. Check that the verification message renders with the link
+    3. Check that the mail transport accepted the message
+    4. Report any failure as UserError::NotificationNotDelivered, with the cause logged
+
+    Side Effects:
+    - A verification email carrying the verification link is sent to `to`
+    - A delivery failure is logged with its technical detail, never with the token
+
+    Domain Errors:
+    - UserError::NotificationNotDelivered - The email could not be rendered or delivered; the
+      implementation logged the technical cause via shared_observability_infrastructure, and the
+      variant carries none of it
+
+    Pre-conditions:
+    - The caller issued verification_token for this user and keeps what it needs to check it
+    - `to` is a validated EmailAddress value object
+    - The mail transport and the base URL of the verification link are configured
+
+    Post-conditions:
+    - On Ok(()), the verification message was handed to the mail transport
+    - On Err, the failure was logged and the user may not have received the link
+    - The User aggregate and the token are unchanged
+
+    Performance: O(1) - one message rendered and handed to the mail transport
+
+    Thread Safety: Thread-safe (can be called concurrently); the implementation keeps no per-call
+    state
+
+    Business Impact: A user who never receives this email cannot confirm their optional contact
+    address until it arrives
+
+    Domain Standards: N/A
+
+    Parameters:
+    - self: Reference to the email service implementation
+    - to: The validated recipient EmailAddress, borrowed
+    - user: The user whose optional contact email address is to be verified
+    - verification_token: The token the verification link carries, issued by the caller
+
+    Returns: Result with Ok(()) once the verification message was handed to the mail transport, or
+    UserError::NotificationNotDelivered when it could not be delivered
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn send_verification_email(
+        &self,
+        to: &EmailAddress,
+        user: &User,
+        verification_token: &str,
+    ) -> impl std::future::Future<Output = Result<(), UserError>> + Send;
+}
+
+// crates/lending/domain/src/interfaces/business_contracts/fine_payment_service.rs
+use shared_kernel_domain::{Money, UserId};
+
+use crate::errors::RepositoryError;
+
+/*
+Description: Business service contract for fine payment processing operations. Defines how the loan
+domain charges a user's fine payment method and refunds a fine payment without knowing the fine
+payment provider. Amounts are strongly-typed shared_kernel_domain::Money values (integer minor units
++ currency). A provider refusal or state conflict maps to RepositoryError::Conflict, an unknown
+payment reference to RepositoryError::NotFound, and transport/timeout failures to
+RepositoryError::Unavailable. Implementations are infrastructure adapters for a fine payment
+provider.
+
+Business Rules:
+- Amounts are shared_kernel_domain::Money (integer minor units + currency), never raw i64 or
+  floating point
+- A refund never exceeds the amount of the fine payment it refunds
+- A declined or conflicting provider response maps to RepositoryError::Conflict and takes no money
+- A transport failure or timeout maps to RepositoryError::Unavailable and has no confirmed outcome
+- Failures carry no technical text: the implementation logs the cause
+
+Contract Guarantees:
+- Ok(reference) means the provider confirmed the charge or the refund
+- The returned reference identifies the fine payment or the refund at the provider
+- Every failure is RepositoryError { NotFound, Conflict, Unavailable }, free of technical text
+- No loan state changes: recording the fine payment on the loan is the caller's job
+- Thread-safe operations (the trait requires Send + Sync)
+
+Implementation Responsibilities:
+- Implement every method as an async fn in the impl block (RPITIT); the async-trait crate is
+  not used
+- Reach the fine payment provider only through the owner crates (shared_http_infrastructure for
+  HTTP, shared_id_infrastructure for ids)
+- Map a provider refusal to RepositoryError::Conflict, an unknown payment reference to
+  RepositoryError::NotFound, and a transport failure or timeout to RepositoryError::Unavailable
+- Log every failure with its technical detail via shared_observability_infrastructure
+- Keep the provider credentials in the adapter's configuration, never in the domain
+
+Usage Context:
+- Fine settlement handlers that collect the assessed fine once a loan is returned
+- Cancellation and return workflows that refund a fine payment in full or in part
+- Handlers take the service as a generic parameter for compile-time monomorphization: RPITIT
+  traits are not object-safe, so dyn FinePaymentService is not used
+
+Methods:
+- collect_fine: Charges a Money amount to a member's fine payment method and returns
+  the fine payment reference
+- refund_fine: Refunds a fine payment in full or in part (Option<Money>) and returns the refund
+  reference from the provider
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait FinePaymentService: Send + Sync {
+    /*
+    Description: Process a fine payment for a loan and return the fine payment reference. Charges
+    amount (shared_kernel_domain::Money) to the given fine payment method of the member through the
+    fine payment provider. A provider refusal maps to RepositoryError::Conflict; a charge that could
+    not be completed (provider unreachable, timeout) maps to RepositoryError::Unavailable.
+
+    Algorithm: Submit the charge, then map the provider's answer
+    1. Submit a charge of amount (amount.minor_units() and amount.currency()) to the fine payment
+      method through the provider
+    2. Return the provider's fine payment reference when the charge is confirmed
+    3. Map a refusal to RepositoryError::Conflict
+    4. Map a transport failure or timeout to RepositoryError::Unavailable after logging it
+
+    Business Rules Applied:
+    - The amount is charged as exact integer minor units + currency via shared_kernel_domain::Money
+    - The fine payment method must belong to the member who owes the fine
+    - A declined fine payment takes no money; a fine payment that could not be completed has no
+      confirmed outcome
+
+    Validation Steps:
+    1. Identify the member's fine payment method at the provider
+    2. Submit the charge of amount and wait for the provider's answer
+    3. Treat a refusal by the provider as RepositoryError::Conflict
+    4. Treat a transport failure or a missing answer as RepositoryError::Unavailable
+
+    Side Effects:
+    - The member's fine payment method is charged amount at the provider
+    - A failure is logged with its technical detail via shared_observability_infrastructure
+
+    Domain Errors:
+    - RepositoryError::Conflict - The provider declined the charge; no money was taken
+    - RepositoryError::Unavailable - The charge could not be completed (provider unreachable,
+      timeout); its outcome is not confirmed and the cause was logged
+
+    Pre-conditions:
+    - amount is the positive assessed fine (shared_kernel_domain::Money)
+    - fine_payment_method_id names a fine payment method the member registered with the provider
+    - The fine payment provider credentials are configured
+
+    Post-conditions:
+    - On Ok(reference), the provider confirmed the charge and reference identifies it
+    - On RepositoryError::Conflict, no money was taken
+    - On RepositoryError::Unavailable, the charge has no confirmed outcome
+
+    Performance: O(1) - one charge request to the fine payment provider
+
+    Thread Safety: Thread-safe (can be called concurrently); calls for different loans do not
+    interfere
+
+    Business Impact: Takes the member's money for the fine; a wrong amount or a double charge
+    directly harms the member and the library
+
+    Domain Standards: Follows ISO 4217 for currency handling (shared_kernel_domain::Money)
+
+    Parameters:
+    - self: Reference to the fine payment service implementation
+    - user_id: The ID of the member who pays
+    - amount: The Money amount to charge (minor units + currency)
+    - fine_payment_method_id: The provider's identifier of the member's fine payment method
+
+    Returns: Result with Ok(reference), the provider's reference of the confirmed fine payment, or
+    RepositoryError::Conflict when the provider refused the charge or
+    RepositoryError::Unavailable when it could not be completed
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn collect_fine(
+        &self,
+        user_id: UserId,
+        amount: Money,
+        fine_payment_method_id: &str,
+    ) -> impl std::future::Future<Output = Result<String, RepositoryError>> + Send;
+
+    /*
+    Description: Refund a fine payment and return the refund reference. Refunds amount
+    (Option<Money>) of the fine payment named by fine_payment_id, or the whole fine payment when
+    amount is None. A provider refusal maps to RepositoryError::Conflict, an unknown payment
+    reference to RepositoryError::NotFound, and a transport/timeout failure to
+    RepositoryError::Unavailable.
+
+    Algorithm: Submit the refund, then map the provider's answer
+    1. Submit a refund of amount, or of the whole fine payment when it is None
+    2. Return the provider's refund reference when the refund is confirmed
+    3. Map an unknown fine payment reference to RepositoryError::NotFound and a refusal to
+      RepositoryError::Conflict
+    4. Map a transport failure or timeout to RepositoryError::Unavailable after logging it
+
+    Business Rules Applied:
+    - A refund never exceeds the amount of the fine payment it refunds
+    - amount None refunds the whole fine payment; Some(money) refunds that exact Money amount
+    - A refused refund returns no money; a refund that could not be completed has no confirmed
+      outcome
+
+    Validation Steps:
+    1. Identify the fine payment named by fine_payment_id at the provider
+    2. Submit the refund and wait for the provider's answer
+    3. Treat an unknown reference as RepositoryError::NotFound and a refusal as
+      RepositoryError::Conflict
+    4. Treat a transport failure or a missing answer as RepositoryError::Unavailable
+
+    Side Effects:
+    - The refunded amount is returned to the member's fine payment method by the provider
+    - A failure is logged with its technical detail via shared_observability_infrastructure
+
+    Domain Errors:
+    - RepositoryError::NotFound - The fine_payment_id does not match a known charge at the provider
+    - RepositoryError::Conflict - The provider refused the refund (for example an amount above
+      the fine payment); no money was returned
+    - RepositoryError::Unavailable - The refund could not be completed (provider unreachable,
+      timeout); its outcome is not confirmed and the cause was logged
+
+    Pre-conditions:
+    - fine_payment_id is a reference collect_fine returned for a confirmed charge
+    - amount, when given, is positive and not above the refundable amount
+    - The fine payment provider credentials are configured
+
+    Post-conditions:
+    - On Ok(reference), the provider confirmed the refund and reference identifies it
+    - On RepositoryError::NotFound or RepositoryError::Conflict, no money was returned
+    - On RepositoryError::Unavailable, the refund has no confirmed outcome
+
+    Performance: O(1) - one refund request to the fine payment provider
+
+    Thread Safety: Thread-safe (can be called concurrently); calls for different fine payments do
+    not interfere
+
+    Business Impact: Returns money to the member on cancellation or return; a missed or doubled
+    refund directly harms the member or the library
+
+    Domain Standards: Follows ISO 4217 for currency handling (shared_kernel_domain::Money)
+
+    Parameters:
+    - self: Reference to the fine payment service implementation
+    - fine_payment_id: The fine payment reference collect_fine returned
+    - amount: The Money amount to refund, or None for the whole fine payment
+
+    Returns: Result with Ok(reference), the provider's reference of the confirmed refund, or
+    RepositoryError on unknown reference, provider refusal, or transport unavailability
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn refund_fine(
+        &self,
+        fine_payment_id: &str,
+        amount: Option<Money>,
+    ) -> impl std::future::Future<Output = Result<String, RepositoryError>> + Send;
+}
+"""

@@ -1,0 +1,137 @@
+# ============================================================
+# DESIGN RULE: Command-Line Arguments
+# ============================================================
+# Path: crates/{module}/presentation/src/commands/args/
+# Shared path: crates/shared/{module}/presentation/src/commands/args/
+# Files: {command_name}_args.rs -> {CommandName}Args
+
+[metadata]
+rule_id = "cli-args"
+layer = "presentation"
+category = "commands"
+subcategory = "args"
+
+[cross_cutting]
+inherit_from = ["../_presentation_layer_rules.toml"]
+
+[args_rules]
+command_line_input = "The command line of ONE command (a binary under src/bin/, or one sub-command of a binary): its flags and positional values, held as raw text and switches exactly as a {Name}Request holds raw JSON fields. It is the command-line twin of requests/"
+one_per_file = "One {CommandName}Args per file: commands/args/{command_name}_args.rs, re-exported from commands/args/mod.rs (pub use list_loans_args::ListLoansArgs;)"
+command_name = "{command_name} is the command as the user types it: the binary name without the workspace prefix (bin lending-list-loans -> list_loans) or the sub-command (loans list -> list_loans). The handler of the same command is {CommandName}CliHandler"
+parse = "One inherent parser: pub fn parse<I: IntoIterator<Item = String>>(arguments: I) -> Result<Self, CliError>, over the arguments AFTER the program name (the binary passes std::env::args().skip(1)). It checks SYNTAX only: every argument is a known flag or an expected positional, a flag that takes a value has one, a switch has none, flags that exclude each other are not combined. Both --flag value and --flag=value are accepted"
+shared_command = "A command shared by several binaries (the same flags, a different mode per binary) takes the binary's mode as a leading plain value: pub fn parse<I: IntoIterator<Item = String>>(mode: {Mode}, arguments: I) -> Result<Self, CliError>. {Mode} is an application boundary type of the module (or re-exported by {module}-application). parse fills the usage text from a USAGE_TEMPLATE constant with the mode's program name and keeps the mode as a field of the args, so the handler reads it from the args; the binary passes its own const MODE (folder-structure-rules bin_folder, Command-line binaries)"
+help_and_usage = "-h/--help returns Err(CliError::Help(usage)) (exit 0, usage on stdout); a syntax failure returns Err(CliError::Usage(message)) (exit 2). parse never prints and never exits the process"
+convert = "One inherent conversion per args type, mirroring requests: pub fn into_command(self) -> Result<{Action}Command, Vec<ValidationError>> (queries: into_query(self) -> Result<{Name}Query, Vec<ValidationError>>). VALUES are checked here: ids with shared_id_application::parse wrapped with {Name}Id::from_bytes (imported from {module}_application::dtos, never *_domain; S-65), numbers with str::parse, ranges, required values. Every rejected value is collected as the single ValidationError { field, message } whose field is the flag spelling (\"--limit\"); the handler propagates it with ? through CliError: From<Vec<ValidationError>> (exit 2). There is no conversion trait"
+terminal_options = "Options that only steer the terminal (--jsonl, --quiet, --yes) are fields of the args but not of the command/query; the handler reads them before it calls into_command(self). Options that steer the process (--config PATH) are fields too: the binary reads them and passes them to {Module}Wiring::for_command as plain values (never the args type)"
+constants = "Flag spellings, the usage text and defaults are constants in constants/{command_name}_command_constants.rs (FLAG_*, USAGE, DEFAULT_*); the flags every command shares (FLAG_HELP, FLAG_HELP_SHORT, FLAG_JSONL, FLAG_YES, FLAG_CONFIG) and the parser's messages are defined once, in constants/cli_constants.rs (presentation constants.toml command_line_constants). parse never spells a flag or builds help text inline"
+parser = "Parsing is hand-written on std, as in the example. No argument-parser crate (clap, argh, pico-args, lexopt, ...) is used in any layer, and none has an owner crate: adding one is a spec change (a registered owner plus an allowed-crates edge for presentation)"
+pure = "parse and into_command are pure: no stdin, no files, no environment variables (configuration reaches the command through the composition root), no printing"
+no_logic = "No business rules and no application calls: presence, length, range and id-syntax checks only, as for requests (pattern checks belong to application validators)"
+placement = "Never define an args struct in a handler, in a binary under src/bin/ or in a src/server/ wiring file"
+
+[quick_check]
+check = """
+✅ Lives in commands/args/{command_name}_args.rs and named {CommandName}Args?
+✅ parse(arguments) (a shared command: parse(mode, arguments)) -> Result<Self, CliError> checks syntax only (Help / Usage), prints nothing?
+✅ into_command / into_query -> Result<_, Vec<ValidationError>> checks values, field = flag spelling?
+✅ Flags, usage text and defaults come from constants/ (shared flags from cli_constants.rs)?
+✅ Hand-written on std (no clap or other parser crate), no I/O, no environment variables?
+"""
+
+[example]
+code = """
+// crates/lending/presentation/src/commands/args/list_loans_args.rs
+use lending_application::dtos::AccountId;
+use lending_application::errors::ValidationError;
+use lending_application::messages::queries::ListLoansQuery;
+
+use crate::commands::errors::CliError;
+use crate::constants::cli_constants::{
+    FLAG_HELP, FLAG_HELP_SHORT, FLAG_JSONL, INLINE_VALUE_SEPARATOR, MSG_EXPECTS_A_VALUE,
+    MSG_INVALID_ID, MSG_UNKNOWN_ARGUMENT,
+};
+use crate::constants::list_loans_command_constants::{
+    DEFAULT_LIMIT, FLAG_ACCOUNT, FLAG_LIMIT, MAX_LIMIT, MSG_ACCOUNT_REQUIRED, MSG_INVALID_LIMIT,
+    USAGE,
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListLoansArgs {
+    pub account: Option<String>,
+    pub limit: Option<String>,
+    pub jsonl: bool,
+}
+
+impl ListLoansArgs {
+    pub fn parse<I: IntoIterator<Item = String>>(arguments: I) -> Result<Self, CliError> {
+        let mut parsed = Self::default();
+        let mut arguments = arguments.into_iter();
+        while let Some(argument) = arguments.next() {
+            // ✅ Syntax only: --flag value and --flag=value
+            let (flag, inline) = match argument.split_once(INLINE_VALUE_SEPARATOR) {
+                Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+                None => (argument, None),
+            };
+            let mut value = |name: &str| {
+                inline
+                    .clone()
+                    .or_else(|| arguments.next())
+                    .ok_or_else(|| CliError::Usage(format!("{name}{MSG_EXPECTS_A_VALUE}")))
+            };
+            match flag.as_str() {
+                FLAG_ACCOUNT => parsed.account = Some(value(FLAG_ACCOUNT)?),
+                FLAG_LIMIT => parsed.limit = Some(value(FLAG_LIMIT)?),
+                FLAG_JSONL if inline.is_none() => parsed.jsonl = true,
+                // ✅ Help is a switch too: --help=x falls through to the usage error
+                FLAG_HELP | FLAG_HELP_SHORT if inline.is_none() => {
+                    return Err(CliError::Help(USAGE.to_owned()));
+                }
+                _ => return Err(CliError::Usage(format!("{MSG_UNKNOWN_ARGUMENT}{flag}"))),
+            }
+        }
+        // The account scopes the listing (L-138): syntax, so a usage error (exit 2) before any
+        // database wiring, as cancel_loans does
+        if parsed.account.is_none() {
+            return Err(CliError::Usage(MSG_ACCOUNT_REQUIRED.to_owned()));
+        }
+        Ok(parsed)
+    }
+
+    pub fn into_query(self) -> Result<ListLoansQuery, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+
+        // ✅ Values: ids through shared_id_application, field = the flag spelling
+        let account_id = match self.account.as_deref().map(shared_id_application::parse) {
+            Some(Ok(bytes)) => Some(AccountId::from_bytes(bytes)),
+            Some(Err(_)) => {
+                errors.push(ValidationError::new(FLAG_ACCOUNT, MSG_INVALID_ID));
+                None
+            }
+            None => None,
+        };
+
+        let limit = match self.limit.as_deref().map(str::parse::<usize>) {
+            None => DEFAULT_LIMIT,
+            Some(Ok(limit)) if (1..=MAX_LIMIT).contains(&limit) => limit,
+            Some(_) => {
+                errors.push(ValidationError::new(FLAG_LIMIT, MSG_INVALID_LIMIT));
+                DEFAULT_LIMIT
+            }
+        };
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(ListLoansQuery::new(account_id, limit))
+    }
+}
+
+// A command shared by several binaries takes the binary's mode first
+// (src/bin/import_loans_csv.rs and src/bin/import_loans_json.rs run the one import_loans command):
+//     pub fn parse<I: IntoIterator<Item = String>>(
+//         format: ImportFormat,
+//         arguments: I,
+//     ) -> Result<Self, CliError>
+// The usage text is USAGE_TEMPLATE filled with the format's program name; format is kept as a
+// field.
+"""

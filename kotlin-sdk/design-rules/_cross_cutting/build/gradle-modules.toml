@@ -1,0 +1,192 @@
+# ============================================================
+# CROSS-CUTTING RULE: Gradle modules
+# ============================================================
+# Applies to: every build.gradle.kts of kotlin-sdk and the seven convention plugins.
+# Authority: stack/_blueprints/kotlin-sdk.md §2.1-§2.2, §3.1, §5.1-§5.3, §10 D23; the source's
+# gradle-modules.toml (the Cargo analogue). A build file is two things: a plugin and a
+# dependency list. Everything else — including the namespace — lives in the convention plugin.
+# ============================================================
+
+[metadata]
+rule_id = "gradle-modules"
+category = "build"
+severity = "error"
+applies_to = ["gradle", "all_projects"]
+version = "1.0.0"
+
+[rule]
+name = "One kind plugin per project, one toolchain, one test runner per kind"
+description = """
+Each project applies one kind plugin: `{project}.sdk.jvm` for a `kotlin("jvm")` project,
+`{project}.sdk.android` for a `com.android.library`, `{project}.sdk.ffi` for
+`:sdk:shared:ffi:infrastructure`, `{project}.sdk.fixture` for `:sdk:fixture`; a published project also applies
+`{project}.sdk.publishing` and every project applies `{project}.sdk.firewall`. The plugin
+carries the shared toolchain (`jvmToolchain`/`jvmTarget` 17 today), `explicitApi()`, the
+`resourcePrefix {project}_sdk_`, the test runner (JUnit 5 on JVM projects; JUnit 4 +
+Robolectric + AndroidX test on Android projects) and the `api/{project.name}.api` dump on the
+public projects of product/product.toml [[modules]]. A build file writes no version and no SDK level.
+"""
+
+# ============================================================
+# THE PROJECT KINDS
+# ============================================================
+
+[kinds]
+jvm = { plugin = "{project}.sdk.jvm", projects = "domain, application, kernel, shared contracts, shared/core/application, shared/common/infrastructure, shared/observability/{domain,application,infrastructure}, testing", test = "JUnit 5", has_android = false }
+android_library = { plugin = "{project}.sdk.android", projects = "infrastructure, api, shared:common:api, shared:ffi:infrastructure (its own plugin), shared:keystore:infrastructure, testing-android", test = "JUnit 4 + Robolectric + AndroidX test", has_android = true }
+ffi = { plugin = "{project}.sdk.ffi", projects = "shared:ffi:infrastructure", test = "JVM unit tests over the bindings where possible", has_android = true }
+fixture = { plugin = "{project}.sdk.fixture", projects = "fixture", test = "AndroidX test and instrumented tests", has_android = true }
+
+[toolchain]
+jvm_toolchain = 17
+jvm_target = 17
+source = "generated/artefacts.toml [android.toolchain] and the shared catalog rows; read by every plugin, never written in a project"
+compile_options = "sourceCompatibility/targetCompatibility = JavaVersion.VERSION_17 by the plugin"
+kotlin_options = "jvmTarget = 17 by the plugin; a project never sets it"
+configuration_cache = "org.gradle.configuration-cache=true in gradle.properties (_cross_target's file)"
+reproducible = "no timestamp in the jar; the publishing plugin sets preserveFileTimestamps = false, reproducibleFileOrder = true"
+
+[android]
+compile_sdk = "the shared compileSdk row (37 today)"
+min_sdk = "the shared minSdk row (30, L-15)"
+target_sdk = "the shared targetSdk row (37 today); the fixture only"
+namespace = "{project_package}.sdk.{module}.{layer} or {project_package}.sdk.{component}, written by the plugin from the project path"
+resource_prefix = "{project}_sdk_ on every res name; the plugin sets it"
+manifest = "a module's own AndroidManifest.xml; the plugin does not generate one"
+consumer_rules = "consumer-rules.pro where a project needs a keep rule (r8-consumer-rules.toml)"
+
+[explicit_api]
+on = "every kind plugin but ffi"
+off = "the ffi plugin: generated code"
+effect = "a public declaration writes its visibility and return type"
+
+[abi]
+dumps = "the publishing plugin enables KGP's abiValidation on the public projects of the manifest only, with @{Project}InternalApi declarations excluded from the dump"
+tasks = "checkKotlinAbi (verify) and updateKotlinAbi (write) in one [gradle] tasks table"
+test_time = "no dump on the two test-time projects"
+
+[tests]
+jvm = "JUnit 5 (junit-jupiter), configured by the jvm plugin; `useJUnitPlatform()` with the catalog's matching junit-platform-launcher on testRuntimeOnly, because Gradle 9 adds none"
+android = "JUnit 4 + Robolectric + AndroidX test, configured by the android plugin"
+fixture = "AndroidX test; androidTest on a device or emulator"
+konsist = "each project runs the shared Konsist assertions in src/test, from :sdk:testing"
+no_mockk = "fakes only; MockK is not a dependency"
+
+[opt_in]
+internal_api = """:sdk:testing-android is the only module whose convention-plugin configuration adds
+the internal-API compiler flag
+(-opt-in={project_package}.sdk.kernel.annotations.{Project}InternalApi), because its fakes build
+SdkError.Conflict, SdkError.NotFound and SdkError.Unavailable for failNextWithConflict,
+failNextWithNotFound and failNextWithUnavailable. The android convention plugin sets the flag
+from the project path. Host tests use the helpers without the flag, and :sdk:testing needs no
+opt-in."""
+never = """
+a project-level `kotlin { compilerOptions { freeCompilerArgs.add(...) } }` for the internal marker
+outside :sdk:testing-android
+"""
+
+[build_checks]
+firewall = "checkDependencyOwners and checkLayerEdges, from {project}.sdk.firewall"
+native = "checkNativeLibraries, from {project}.sdk.ffi"
+bindings = "checkBindingsDrift, from {project}.sdk.ffi"
+fan_out = "just lint's android fan-out runs the four Gradle checks and the Konsist suite; the android CI job runs them again"
+never = "a `just check-sdk` recipe: the fan-out is the entry point (F066)"
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "one-kind-plugin"
+pattern = 'id\("\{project\}\.sdk\.(jvm|android|ffi|fixture)"\)'
+scope = "android/sdk/**/build.gradle.kts"
+command = "grep -rnE 'id\\(\"\\{project\\}\\.sdk\\.(jvm|android|ffi|fixture)\"\\)' android/sdk --include='build.gradle.kts'"
+expectation = "one kind plugin per build file"
+
+[[scan_greps]]
+id = "one-internal-api-opt-in"
+pattern = 'opt-in=.*InternalApi'
+scope = "android/sdk/**/build.gradle.kts, android/build-logic/convention/src/main/kotlin/sdk/**"
+command = """
+grep -rn 'opt-in=.*InternalApi' android/sdk
+android/build-logic/convention/src/main/kotlin/sdk
+"""
+expectation = "one hit, in the android convention plugin's :sdk:testing-android branch"
+
+[[scan_greps]]
+id = "no-version-in-build"
+pattern = 'compileSdk\s*=|minSdk\s*=|targetSdk\s*=|jvmTarget\s*='
+scope = "android/sdk/**/build.gradle.kts"
+command = "grep -rnE 'compileSdk[[:space:]]*=|minSdk[[:space:]]*=|targetSdk[[:space:]]*=|jvmTarget[[:space:]]*=' android/sdk --include='build.gradle.kts'"
+expectation = "only the fixture's targetSdk, and only through the plugin; a module sets none of them"
+
+[[scan_greps]]
+id = "version-catalog-only"
+pattern = 'implementation\("[a-z]+\.[a-z]+'
+scope = "android/sdk/**/build.gradle.kts"
+command = "grep -rnE 'implementation\\(\"[a-z]+\\.[a-z]+' android/sdk --include='build.gradle.kts'"
+expectation = "no coordinate string: libs.* accessors only"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // a project sets its own SDK levels and toolchain
+android { compileSdk = 36; defaultConfig { minSdk = 26; targetSdk = 36 } }
+kotlin { jvmToolchain(11) }
+❌ // two kind plugins
+plugins { id("{project}.sdk.jvm"); id("{project}.sdk.android") }
+❌ // a test runner mismatch
+testImplementation(libs.junit5.jupiter)   // in an Android project
+"""
+
+good = """
+✅ // android/sdk/kiosk/infrastructure/build.gradle.kts
+✅ plugins {
+✅     id("{project}.sdk.android")
+✅     id("{project}.sdk.publishing")
+✅ }
+✅ dependencies {
+✅     implementation(project(":sdk:kiosk:domain"))
+✅     implementation(project(":sdk:kiosk:application"))
+✅     implementation(libs.kotlinx.coroutines.android)
+✅ }
+✅ // nothing else: the plugin owns the levels, the toolchain, explicit API and the runner
+"""
+
+[examples.plugins]
+code = """
+// The seven ids, one file each under build-logic/convention/src/main/kotlin/sdk/:
+//   {project}.sdk.jvm        {Project}SdkJvmPlugin.kt
+//   {project}.sdk.android    {Project}SdkAndroidPlugin.kt
+//   {project}.sdk.ffi        {Project}SdkFfiPlugin.kt
+//   {project}.sdk.publishing {Project}SdkPublishingPlugin.kt
+//   {project}.sdk.firewall   {Project}SdkFirewallPlugin.kt
+//   {project}.sdk.fixture    {Project}SdkFixturePlugin.kt
+// {project}.sdk.resolve    {Project}SdkResolvePlugin.kt (applied by root android/build.gradle.kts)
+// A new kind is a new plugin and a catalog [plugins] row, not a copy-pasted build block.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does each project apply one kind plugin (plus publishing and firewall where they apply)?
+✅ Is the toolchain 17 read from the shared rows, never set in a project?
+✅ Is the namespace and the resourcePrefix written by the plugin?
+✅ Is explicit API on everywhere but the ffi project?
+✅ Is the test runner JUnit 5 on JVM and JUnit 4 + Robolectric + AndroidX on Android?
+✅ Are the ABI dumps on the manifest's public projects only?
+✅ Does the build file name no version and no SDK level?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+]

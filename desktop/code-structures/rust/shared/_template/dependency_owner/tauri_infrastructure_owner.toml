@@ -1,0 +1,228 @@
+# ============================================================
+# CODE STRUCTURE: shared / dependency_owner / tauri_infrastructure_owner
+# ============================================================
+# The shared-tauri-infrastructure owner crate: wraps only the tokio runtime primitives that Tauri
+# already uses (async_runtime, Mutex, oneshot, timeout) for shell-infrastructure so infrastructure
+# never depends on shared-tauri-presentation or tauri UI types (S-65). Tier 1 (re-export facade).
+# Source: desktop.md section 5 and section 7.3; folder-structures/dependency_owner.toml;
+# design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml.
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/dependencies/external-dependencies.toml",
+]
+
+[metadata]
+category = "dependency_owner"
+layer = "shared"
+tier = 1
+tier_kind = "reexport-facade"
+rust_type = "crate"
+description = """
+The shared-tauri-infrastructure capability crate (crates/shared/tauri/infrastructure). It wraps
+tokio (strictly the runtime primitives Tauri's runtime already uses: async_runtime::{install_handle,
+spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, Mutex, oneshot, timeout and Timeout) so
+shell-infrastructure (core/adapter.rs and core/events.rs) can dispatch blocking C ABI verbs and
+await oneshot completions — including from sync startup code via Tauri's installed Handle — without
+importing tauri or shared-tauri-presentation (S-65). It never builds a second tokio Runtime and
+exports zero UI, window, menu or network primitives.
+"""
+
+[template]
+path = "desktop/crates/shared/tauri/infrastructure"
+package = "shared-tauri-infrastructure"
+lib = "shared_tauri_infrastructure"
+name_pattern = "crates/shared/tauri/infrastructure"
+owner_of = "tokio (async_runtime::{install_handle, spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, Mutex, oneshot, timeout, Timeout)"
+consumers = "shell-infrastructure (core), src-tauri and tests"
+
+[owner]
+wraps = ["tokio"]
+tier = 1
+facade_kind = "reexport-facade"
+whole_crate_reexport = "none; tokio is never re-exported whole"
+no_tauri = "tauri is owned strictly by shared-tauri-presentation; this crate carries zero tauri UI types"
+no_second_runtime = "exposes task spawning on Tauri's existing runtime only; never constructs a second tokio::runtime::Runtime"
+no_net = "no tokio::net, tokio::process or HTTP/TLS crate crosses this facade"
+
+[facade]
+async_runtime = "pub mod async_runtime { install_handle(Handle), spawn(...) -> Result<JoinHandle<...>, RuntimeError>, spawn_blocking(...) -> Result<JoinHandle<...>, RuntimeError> }"
+handle = "pub use tokio::runtime::Handle; pub use tokio::task::JoinHandle;"
+runtime_error = "pub enum RuntimeError { NotInitialized } — returned if spawn/spawn_blocking is called with neither an ambient Tokio runtime nor an installed Tauri Handle"
+mutex = "pub use tokio::sync::Mutex;"
+oneshot = "pub use tokio::sync::oneshot;"
+timeout = "pub use tokio::time::{timeout, Timeout};"
+not_exported = "tokio::runtime::Runtime, tokio::net, tokio::process, tauri types"
+
+[consumers]
+allowed = "shell-infrastructure (crates/shell/infrastructure/src/core/), src-tauri and tests"
+forbidden = "shell-domain, shell-application, shell-presentation (commands/ and ipc/), another Cargo workspace, a build script outside src-tauri"
+rule = "infrastructure consumers import shared_tauri_infrastructure only; naming tokio or tauri directly fails cargo xtask check"
+
+[structure]
+creates_directory = true
+requires_mod_file = false
+nesting_level = 0
+file_per_owner = true
+files = ["Cargo.toml", "src/lib.rs"]
+crate_root = "one src/lib.rs with the //! header naming the wrapped crate, the tier and the consumers; no mod.rs and no src/{layer}/ tree"
+workspace_pin = "desktop/Cargo.toml [workspace.dependencies] pins tokio with minimal sync/time/rt features; this Cargo.toml names it only with .workspace = true"
+
+[imports]
+std = [
+    "std::future::Future",
+    "std::sync::OnceLock",
+]
+external = [
+    "thiserror::Error",
+    "tokio::runtime::Handle",
+    "tokio::sync::Mutex",
+    "tokio::sync::oneshot",
+    "tokio::task::JoinHandle",
+    "tokio::time::{timeout, Timeout}",
+]
+internal = "no dependency on any other capability crate; shared-tauri-infrastructure does not name shared-tauri-presentation, shared-json-*, shared-platform-* or shared-logging-*"
+
+[documentation]
+rule_ref = "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml"
+registry_ref = "design-rules/_cross_cutting/dependencies/external-dependencies.toml [owners]"
+
+[examples]
+output_example = '''
+// desktop/crates/shared/tauri/infrastructure/src/lib.rs
+//
+// The desktop workspace's async runtime infrastructure gate (S-65).
+// Wraps: tokio (minimal sync/time/rt primitives Tauri already uses). Tier 1.
+// Consumers: shell-infrastructure, src-tauri and tests.
+//
+// Strictly separated from shared-tauri-presentation so shell-infrastructure can run C ABI verbs on
+// spawn_blocking and await oneshot completions without depending on tauri or presentation.
+
+//! The desktop workspace's async runtime infrastructure gate.
+//!
+//! Wraps: `tokio` (`Handle`, `JoinHandle`, `Mutex`, `oneshot`, `timeout`). Tier 1.
+//! Consumers: `shell-infrastructure`, `src-tauri` and `tests`.
+
+use std::future::Future;
+use std::sync::OnceLock;
+
+pub use tokio::runtime::Handle;
+pub use tokio::sync::Mutex;
+pub use tokio::sync::oneshot;
+pub use tokio::task::JoinHandle;
+pub use tokio::time::{Timeout, timeout};
+
+/// Failure returned when `async_runtime` is called before Tauri's runtime handle is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RuntimeError {
+    /// Neither an ambient Tokio runtime nor an installed Tauri runtime handle is available.
+    #[error("async runtime handle is not installed")]
+    NotInitialized,
+}
+
+/// Task-spawning helpers backed by Tauri's already-running Tokio runtime (never builds a second
+/// runtime).
+///
+/// `composition_root::run()` installs `tauri::async_runtime::handle().inner().clone()` once at
+/// startup so synchronous startup callers (such as `EventPump::start`) spawn onto Tauri's Tokio
+/// blocking pool without panicking; async callers and `#[tokio::test]` transparently resolve the
+/// ambient runtime via `Handle::try_current()`.
+pub mod async_runtime {
+    use super::{Future, Handle, JoinHandle, OnceLock, RuntimeError};
+
+    static RUNTIME: OnceLock<Handle> = OnceLock::new();
+
+    /// Installs Tauri's Tokio runtime handle once during startup before any sync-context spawn.
+    pub fn install_handle(handle: Handle) {
+        let _ = RUNTIME.set(handle);
+    }
+
+    fn resolve_handle() -> Result<Handle, RuntimeError> {
+        Handle::try_current()
+            .ok()
+            .or_else(|| RUNTIME.get().cloned())
+            .ok_or(RuntimeError::NotInitialized)
+    }
+
+    /// Spawns a future onto the ambient Tokio runtime or the installed Tauri runtime handle.
+    pub fn spawn<F>(future: F) -> Result<JoinHandle<F::Output>, RuntimeError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        Ok(resolve_handle()?.spawn(future))
+    }
+
+    /// Spawns a blocking closure onto the ambient Tokio runtime or the installed Tauri runtime
+    /// handle.
+    pub fn spawn_blocking<F, R>(func: F) -> Result<JoinHandle<R>, RuntimeError>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        Ok(resolve_handle()?.spawn_blocking(func))
+    }
+}
+
+/*
+Purpose: shared-tauri-infrastructure is the dependency firewall's one async-runtime infrastructure
+gate. It exposes only the narrow Tokio primitives needed by shell-infrastructure (core/adapter.rs
+and core/events.rs) — async_runtime::{install_handle, spawn, spawn_blocking}, Handle, JoinHandle,
+RuntimeError, Mutex, oneshot and timeout — so infrastructure never depends on
+shared-tauri-presentation or imports tauri directly (S-65), and synchronous startup code never
+panics with "there is no reactor running" when spawning onto Tauri's Tokio runtime.
+
+Responsibilities:
+- Name tokio once, in Cargo.toml and src/lib.rs
+- Store Tauri's existing tokio::runtime::Handle in a process-wide OnceLock installed by src-tauri
+- Resolve ambient Handle::try_current() first (for async tasks and #[tokio::test]) and fall back to
+  the installed Handle
+- Expose async_runtime, Handle, JoinHandle, RuntimeError, Mutex, oneshot and timeout without
+  re-exporting tokio whole
+- Keep Runtime construction, tokio::net and tokio::process out of the workspace
+
+Invariants:
+- No other crate in desktop/ names tokio directly
+- No second tokio Runtime is built
+- Calling spawn or spawn_blocking without an ambient or installed handle returns
+  Err(RuntimeError::NotInitialized) rather than panicking
+- No shell-domain, shell-application or shell-presentation crate depends on this crate
+
+Thread Safety: OnceLock<Handle>, Handle, Mutex, oneshot and spawn_blocking match Tokio's Send + Sync
+guarantees; locks are never held across an await.
+
+Error Handling: RuntimeError, JoinError and Elapsed are mapped to CoreError inside core/adapter.rs
+and core/events.rs; no Tokio error type leaks into shell-domain or shell-application.
+
+Performance Considerations: one OnceLock read on sync-context spawn; zero second-runtime overhead.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+
+// desktop/dependency-owners.toml (excerpt)
+// [owners.tauri-infrastructure]
+// path = "crates/shared/tauri/infrastructure"
+// package = "shared-tauri-infrastructure"
+// wraps = ["tokio"]
+// consumers = ["shell-infrastructure", "src-tauri", "tests"]
+'''
+
+[quick_check]
+check = """
+- Is shared-tauri-infrastructure the only crate in desktop/ that names tokio directly?
+- Does async_runtime resolve Handle::try_current() first and fall back to the installed Tauri Handle without panicking?
+- Does it export only async_runtime::{install_handle, spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, Mutex, oneshot, timeout and Timeout?
+- Is tauri completely absent from this crate?
+- Is no second tokio Runtime constructed and no tokio::net or tokio::process exposed?
+- Are consumers strictly shell-infrastructure, src-tauri and tests?
+- Does the owner row match dependency-owners.toml?
+"""

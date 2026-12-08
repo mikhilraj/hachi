@@ -1,0 +1,625 @@
+# ============================================================
+# CODE STRUCTURE: testing snapshots
+# ============================================================
+# The Swift shape of one category (macos-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example.
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 4.3, section 7.3,
+# section 8; design-rules/testing/snapshots.toml; D11, D12; _cross_target
+# comment-structures/_element_map.toml.
+
+[metadata]
+category = "snapshots"
+layer = "testing"
+description = """
+SnapshotHarness renders a view with ImageRenderer at a fixed scale and fixed color scheme and
+compares the pixels with a stated tolerance. SnapshotMatrix names the cells: light/dark, en/cy,
+regular/small control size and 1280x800 or 1024x768. Reference PNGs live in the test target's
+__Snapshots__/ folder. There is no third-party snapshot package. A reference is regenerated with
+SNAPSHOT_RECORD=1 and reviewed by eye.
+"""
+swift_type = "struct for the harness; struct and enum for the matrix"
+file_pattern = "SnapshotHarness.swift, SnapshotMatrix.swift"
+source_set = "test support"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+The scale and tolerance constants first, then the render function, then the comparison and the
+reference path. The matrix cells are grouped by appearance, then locale, then control size. A
+comment on the tolerance names the review rule.
+"""
+
+[template]
+access = "public"
+name_pattern = "SnapshotHarness, SnapshotMatrix, SnapshotCell, SnapshotResult, SnapshotError"
+mutability = "immutable"
+body = """
+public struct SnapshotResult: Sendable, Equatable {
+    public let matchesReference: Bool
+    public let differingPixels: Int
+
+    public init(matchesReference: Bool, differingPixels: Int) {
+        self.matchesReference = matchesReference
+        self.differingPixels = differingPixels
+    }
+}
+
+public enum SnapshotError: Error, Equatable {
+    case renderFailed(cell: String)
+    case referenceMissing(cell: String)
+}
+
+public struct SnapshotHarness {
+    public let scale: CGFloat
+    public let tolerance: Double
+    public let maximumDifferingPixels: Int
+
+    public init(scale: CGFloat = 2, tolerance: Double = 0.02, maximumDifferingPixels: Int = 12) {
+        self.scale = scale
+        self.tolerance = tolerance
+        self.maximumDifferingPixels = maximumDifferingPixels
+    }
+
+    @MainActor
+    public func render<V: View>(
+        _ view: V,
+        cell: SnapshotCell,
+        named name: String,
+        filePath: StaticString = #filePath,
+    ) throws -> SnapshotResult {
+        let renderer = ImageRenderer(
+            content: view
+                .environment(\\.colorScheme, cell.appearance)
+                .environment(\\.locale, cell.locale)
+                .controlSize(cell.controlSize)
+                .frame(width: cell.size.width, height: cell.size.height)
+        )
+        renderer.scale = scale
+        guard let image = renderer.cgImage else {
+            throw SnapshotError.renderFailed(cell: cell.name)
+        }
+        let reference = referenceURL(for: cell, named: name, filePath: filePath)
+        if ProcessInfo.processInfo.environment["SNAPSHOT_RECORD"] == "1" {
+            try FileManager.default.createDirectory(
+                at: reference.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+            )
+            try record(image, to: reference)
+            return SnapshotResult(matchesReference: true, differingPixels: 0)
+        }
+        return try compare(image, to: reference, tolerance: tolerance)
+    }
+
+    public func referenceURL(
+        for cell: SnapshotCell,
+        named name: String,
+        filePath: StaticString = #filePath,
+    ) -> URL {
+        URL(fileURLWithPath: "\\(filePath)")
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("__Snapshots__")
+            .appendingPathComponent(name)
+            .appendingPathComponent("\\(cell.name)@\\(Int(scale))x.png")
+    }
+
+    public func compare(
+        _ image: CGImage,
+        to reference: URL,
+        tolerance: Double,
+    ) throws -> SnapshotResult {
+        guard let data = try? Data(contentsOf: reference),
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let expected = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+        guard image.width == expected.width, image.height == expected.height else {
+            return SnapshotResult(
+                matchesReference: false,
+                differingPixels: image.width * image.height,
+            )
+        }
+        guard let actualPixels = pixels(of: image), let expectedPixels = pixels(of: expected) else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+        var differing = 0
+        for offset in stride(from: 0, to: actualPixels.count, by: 4) {
+            let rDelta = abs(Int(actualPixels[offset]) - Int(expectedPixels[offset]))
+            let gDelta = abs(Int(actualPixels[offset + 1]) - Int(expectedPixels[offset + 1]))
+            let bDelta = abs(Int(actualPixels[offset + 2]) - Int(expectedPixels[offset + 2]))
+            let aDelta = abs(Int(actualPixels[offset + 3]) - Int(expectedPixels[offset + 3]))
+            let maxChannelDelta = max(max(rDelta, gDelta), max(bDelta, aDelta))
+            if Double(maxChannelDelta) / 255.0 > tolerance {
+                differing += 1
+            }
+        }
+        return SnapshotResult(
+            matchesReference: differing <= maximumDifferingPixels,
+            differingPixels: differing,
+        )
+    }
+
+    public func record(_ image: CGImage, to reference: URL) throws {
+        guard ProcessInfo.processInfo.environment["SNAPSHOT_RECORD"] == "1" else { return }
+        guard let destination = CGImageDestinationCreateWithURL(
+            reference as CFURL,
+            "public.png" as CFString,
+            1,
+            nil,
+        ) else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+    }
+
+    private func pixels(of image: CGImage) -> [UInt8]? {
+        let width = image.width
+        let height = image.height
+        var data = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &data,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
+        ) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return data
+    }
+}
+
+public struct SnapshotCell: Hashable, Sendable {
+    public let name: String
+    public let appearance: ColorScheme
+    public let locale: Locale
+    public let controlSize: ControlSize
+    public let size: CGSize
+
+    public init(
+        name: String,
+        appearance: ColorScheme,
+        locale: Locale,
+        controlSize: ControlSize,
+        size: CGSize,
+    ) {
+        self.name = name
+        self.appearance = appearance
+        self.locale = locale
+        self.controlSize = controlSize
+        self.size = size
+    }
+
+    public static let lightENRegularWide = SnapshotCell(
+        name: "light-en-regular-wide",
+        appearance: .light,
+        locale: Locale(identifier: "en"),
+        controlSize: .regular,
+        size: CGSize(width: 1280, height: 800),
+    )
+
+    public static let darkCYSmallNarrow = SnapshotCell(
+        name: "dark-cy-small-narrow",
+        appearance: .dark,
+        locale: Locale(identifier: "cy"),
+        controlSize: .small,
+        size: CGSize(width: 1024, height: 768),
+    )
+}
+"""
+notes = """
+One harness, one cell type, one matrix. The harness owns the scale, the tolerance, recording when
+`SNAPSHOT_RECORD=1` is set, and computing the reference path from the caller's `#filePath` and
+screen name (`Tests/{Target}Tests/__Snapshots__/{Screen}/{Cell}@{scale}x.png`); the cell owns only
+the four matrix dimensions. `compare` steps 4 bytes per RGBA pixel so each differing pixel is
+counted once. A cell with no reference is recorded with `SNAPSHOT_RECORD=1`, never silently passed.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable on the cell and the result"]
+notes = """
+The cell is `Hashable` and `Sendable`; the harness is a value. `@MainActor` is on `render`, because
+`ImageRenderer` is main-actor only. No property wrapper and no observable state. The harness does
+not hold a renderer between calls.
+"""
+
+[properties]
+visibility = "public"
+renderer = "ImageRenderer at a fixed scale; a snapshot never depends on the host display"
+cell = "one cell per matrix combination; the cell names the appearance, locale, size and window"
+tolerance = "a per-pixel tolerance and a maximum differing-pixel count; a tolerance change is a review item"
+reference = "Tests/{Target}Tests/__Snapshots__/{Screen}/{Cell}@{scale}x.png"
+no_third_party = "no pointfree swift-snapshot-testing, iOSSnapshotTestCase, Quick/Nimble or ViewInspector"
+notes = """
+The reference path is derived from the test target, the cell name and the scale, so a snapshot
+never writes beside the source file by accident. The tolerance is a property of the harness, not of
+one test; a change to it is a review item. The harness compares pixels, never a screenshot's
+metadata.
+"""
+
+[methods]
+constructor = "init(scale:tolerance:maximumDifferingPixels:)"
+
+[[methods.common]]
+name = "render"
+visibility = "public"
+signature = "@MainActor func render<V: View>(_ view: V, cell: SnapshotCell, named name: String, filePath: StaticString = #filePath) throws -> SnapshotResult"
+returns = "the comparison result"
+notes = "One render per cell; applies the four matrix dimensions, resolves the reference under Tests/{Target}Tests/__Snapshots__/{Screen}/, records when SNAPSHOT_RECORD=1, and otherwise compares pixels."
+
+[[methods.common]]
+name = "compare"
+visibility = "public"
+signature = "func compare(_ image: CGImage, to reference: URL, tolerance: Double) throws -> SnapshotResult"
+returns = "whether the image matches"
+notes = "Reads the reference, compares pixel by pixel and returns the number of differing pixels."
+
+[[methods.common]]
+name = "record"
+visibility = "public"
+signature = "func record(_ image: CGImage, to reference: URL) throws"
+returns = "Void"
+notes = "Writes a reference only when SNAPSHOT_RECORD=1; a normal run never writes."
+
+[dependency_injection]
+style = "the harness is constructed by the test; the cell carries the inputs"
+implementations = [
+    "a snapshot test constructs the harness and a cell",
+    "the theme preview renders each token cell",
+    "the record mode writes a new reference for review",
+]
+wiring = "the test passes a value view and a cell; the harness renders and compares"
+notes = """
+The harness has no dependency beyond the view and the cell. It never reads a live model or a store,
+which is why a snapshot is deterministic. The reference path is the cell's, so a test cannot compare
+against another cell's reference.
+"""
+
+[concurrency]
+isolation = "@MainActor: ImageRenderer is main-actor only"
+cancellation = "not applicable: a render is synchronous"
+sendable = "the cell and the result are Sendable"
+notes = """
+A render runs on the main actor and completes synchronously. There is no task and no wait. A test
+that would need to wait for a view to settle records the settled state as a value instead, which is
+the preview's rule.
+"""
+
+[imports]
+ordering = "alphabetical; CoreGraphics, Foundation, ImageIO and SwiftUI, then the first-party modules"
+notes = """
+The harness imports SwiftUI for `ImageRenderer` and CoreGraphics for the pixel buffer. It never
+imports AppKit: the renderer is SwiftUI's. It never imports a third-party snapshot package, because
+the harness is the app's own.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "never: a snapshot renders a value"
+foundation = "Foundation for URL and Data; CoreGraphics for CGImage; ImageIO for the reference PNG"
+first_party = "SwiftUI for ImageRenderer and the environment keys"
+test_only = "import Testing for the snapshot suite's assertions"
+forbidden = "a third-party snapshot package, AppKit, a live model and a network read"
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/testing/snapshots/"
+use_comment_structure = true
+elements = ["file", "struct", "function", "method"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Rendering (the scale, the appearance and the size)",
+    "Comparison (the tolerance and the differing-pixel limit)",
+    "Recording (SNAPSHOT_RECORD=1 and the review rule)",
+    "Never (a third-party package, a live model and a host-display dependency)",
+]
+notes = """
+The harness's DocC names the renderer and the tolerance. `Comparison:` states the per-pixel
+tolerance and the maximum differing pixels, which is the number a reviewer challenges. `Recording:`
+states that a reference is written only in record mode and reviewed by eye. `Never:` keeps the
+suite deterministic.
+"""
+
+[shape]
+responsibility = "the app's own pixel comparison and the matrix"
+collaborators = "a value view, a cell and the reference folder"
+forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
+state = "the scale and the tolerance"
+error_handling = "a render failure or a missing reference is a thrown SnapshotError"
+test_double = "it is the test helper"
+
+[testing]
+self = "SnapshotHarnessTests in {Project}CoreTestingTests"
+negative = "the test asserts the positive and the negative case"
+review = "a missing matrix cell, a third-party package or an unreviewed reference is a finding"
+
+[verification]
+architecture_test = "SnapshotCoverageTests in {Project}ArchitectureTests"
+script = "none: the suite runs in xcodebuild test"
+review = "a live model or a network read in a snapshot is a blocking finding"
+
+[test_expectations]
+files = [
+    "the harness's self-test renders a known view and asserts the comparison",
+    "every Screen and component covers the matrix",
+    "a reference change is reviewed with the diff",
+]
+
+[edge_cases]
+cases = [
+    "a missing reference is written only with SNAPSHOT_RECORD=1",
+    "a render failure throws instead of comparing nil",
+    "a differing-pixel count above the limit fails with the count",
+    "the cy cell renders the translated line height",
+    "the small control size renders the mini metrics",
+    "the harness never reads the host display's scale",
+]
+notes = """
+The most common defect is a snapshot that drives a view model, which makes it a UI test in
+disguise. The second is a tolerance raised to make a real diff pass. Both are review findings.
+"""
+
+[examples]
+output_example = """
+//
+// # Snapshot Harness
+// The app's own pixel comparison for the preview matrix.
+//
+// ## Provides
+// - `SnapshotHarness`: the renderer and the comparison
+// - `SnapshotCell`: one matrix cell's appearance, locale, control size and window size
+// - `SnapshotResult`: the comparison result
+// - `SnapshotError`: a failed render or missing reference image
+//
+// ## Related Files
+// - `../Rules/TestLifetime.swift`: the lifetime helper the unit tests use
+// - `../../../Tests/{Project}Feature{Feature}Tests/Snapshots/RenewalDetailSnapshotTests.swift`:
+//   a suite that renders and compares reference images
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: test support
+// ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: macOS Platform Lead
+// Related_tickets: N/A
+//
+import CoreGraphics
+import Foundation
+import ImageIO
+import SwiftUI
+
+public struct SnapshotResult: Sendable, Equatable {
+    public let matchesReference: Bool
+    public let differingPixels: Int
+
+    public init(matchesReference: Bool, differingPixels: Int) {
+        self.matchesReference = matchesReference
+        self.differingPixels = differingPixels
+    }
+}
+
+public enum SnapshotError: Error, Equatable {
+    case renderFailed(cell: String)
+    case referenceMissing(cell: String)
+}
+
+/// The app's own pixel comparison.
+///
+/// Purpose: Renders a value view at a fixed scale and compares it with a reference PNG. The scale,
+/// the tolerance and the differing-pixel limit are the harness's; the appearance, locale, control
+/// size and window size are the cell's. There is no third-party snapshot package.
+///
+/// Rendering: `ImageRenderer` at scale 2, with the cell's color scheme, locale, control size and
+/// frame.
+///
+/// Comparison: a per-pixel tolerance of 0.02 and at most 12 differing pixels; a change is a review
+/// item.
+///
+/// Recording: `SNAPSHOT_RECORD=1` writes a new reference, which the change reviews by eye.
+///
+/// Never: a live model, a network read, a clock and a host-display dependency.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+public struct SnapshotHarness {
+    public let scale: CGFloat
+    public let tolerance: Double
+    public let maximumDifferingPixels: Int
+
+    public init(scale: CGFloat = 2, tolerance: Double = 0.02, maximumDifferingPixels: Int = 12) {
+        self.scale = scale
+        self.tolerance = tolerance
+        self.maximumDifferingPixels = maximumDifferingPixels
+    }
+
+    /// Renders one cell, records it when SNAPSHOT_RECORD=1, or compares it with its reference.
+    @MainActor
+    public func render<V: View>(
+        _ view: V,
+        cell: SnapshotCell,
+        named name: String,
+        filePath: StaticString = #filePath,
+    ) throws -> SnapshotResult {
+        let renderer = ImageRenderer(
+            content: view
+                .environment(\\.colorScheme, cell.appearance)
+                .environment(\\.locale, cell.locale)
+                .controlSize(cell.controlSize)
+                .frame(width: cell.size.width, height: cell.size.height)
+        )
+        renderer.scale = scale
+        guard let image = renderer.cgImage else {
+            throw SnapshotError.renderFailed(cell: cell.name)
+        }
+        let reference = referenceURL(for: cell, named: name, filePath: filePath)
+        if ProcessInfo.processInfo.environment["SNAPSHOT_RECORD"] == "1" {
+            try FileManager.default.createDirectory(
+                at: reference.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+            )
+            try record(image, to: reference)
+            return SnapshotResult(matchesReference: true, differingPixels: 0)
+        }
+        return try compare(image, to: reference, tolerance: tolerance)
+    }
+
+    /// Resolves `Tests/{Target}Tests/__Snapshots__/{Screen}/{Cell}@{scale}x.png`
+    /// from caller `#filePath`.
+    public func referenceURL(
+        for cell: SnapshotCell,
+        named name: String,
+        filePath: StaticString = #filePath,
+    ) -> URL {
+        URL(fileURLWithPath: "\\(filePath)")
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("__Snapshots__")
+            .appendingPathComponent(name)
+            .appendingPathComponent("\\(cell.name)@\\(Int(scale))x.png")
+    }
+
+    public func compare(
+        _ image: CGImage,
+        to reference: URL,
+        tolerance: Double,
+    ) throws -> SnapshotResult {
+        guard let data = try? Data(contentsOf: reference),
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let expected = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+        guard image.width == expected.width, image.height == expected.height else {
+            return SnapshotResult(
+                matchesReference: false,
+                differingPixels: image.width * image.height,
+            )
+        }
+        guard let actualPixels = pixels(of: image), let expectedPixels = pixels(of: expected) else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+        var differing = 0
+        for offset in stride(from: 0, to: actualPixels.count, by: 4) {
+            let rDelta = abs(Int(actualPixels[offset]) - Int(expectedPixels[offset]))
+            let gDelta = abs(Int(actualPixels[offset + 1]) - Int(expectedPixels[offset + 1]))
+            let bDelta = abs(Int(actualPixels[offset + 2]) - Int(expectedPixels[offset + 2]))
+            let aDelta = abs(Int(actualPixels[offset + 3]) - Int(expectedPixels[offset + 3]))
+            let maxChannelDelta = max(max(rDelta, gDelta), max(bDelta, aDelta))
+            if Double(maxChannelDelta) / 255.0 > tolerance {
+                differing += 1
+            }
+        }
+        return SnapshotResult(
+            matchesReference: differing <= maximumDifferingPixels,
+            differingPixels: differing,
+        )
+    }
+
+    public func record(_ image: CGImage, to reference: URL) throws {
+        guard ProcessInfo.processInfo.environment["SNAPSHOT_RECORD"] == "1" else { return }
+        guard let destination = CGImageDestinationCreateWithURL(
+            reference as CFURL,
+            "public.png" as CFString,
+            1,
+            nil,
+        ) else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw SnapshotError.referenceMissing(cell: reference.lastPathComponent)
+        }
+    }
+
+    private func pixels(of image: CGImage) -> [UInt8]? {
+        let width = image.width
+        let height = image.height
+        var data = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &data,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
+        ) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return data
+    }
+}
+
+public struct SnapshotCell: Hashable, Sendable {
+    public let name: String
+    public let appearance: ColorScheme
+    public let locale: Locale
+    public let controlSize: ControlSize
+    public let size: CGSize
+
+    public init(
+        name: String,
+        appearance: ColorScheme,
+        locale: Locale,
+        controlSize: ControlSize,
+        size: CGSize,
+    ) {
+        self.name = name
+        self.appearance = appearance
+        self.locale = locale
+        self.controlSize = controlSize
+        self.size = size
+    }
+
+    public static let lightENRegularWide = SnapshotCell(
+        name: "light-en-regular-wide",
+        appearance: .light,
+        locale: Locale(identifier: "en"),
+        controlSize: .regular,
+        size: CGSize(width: 1280, height: 800),
+    )
+
+    public static let darkCYSmallNarrow = SnapshotCell(
+        name: "dark-cy-small-narrow",
+        appearance: .dark,
+        locale: Locale(identifier: "cy"),
+        controlSize: .small,
+        size: CGSize(width: 1024, height: 768),
+    )
+}
+"""

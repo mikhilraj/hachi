@@ -1,0 +1,204 @@
+# ============================================================
+# DESIGN RULE: Error handling: RelayError and reply codes become one localised text
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 4.2, section 7.2,
+# section 8, section 9.3; D18, D19; .code-generation-config/stack/_cross_target/design-rules/
+# contracts/error-code-registry.toml and observability/observability-correlation.toml.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "error-handling"
+layer = "cross_cutting"
+category = "error-handling"
+severity = "error"
+applies_to = ["relay", "presentation", "shell", "common"]
+version = "1.0.0"
+
+[rule]
+name = "Error handling: RelayError and reply codes become one localised text"
+description = """
+A RelayError and a reply's code go through ErrorMessageMapper to one localised text. A
+CancellationError ends the operation, never rendered. A retryable error offers Retry; an unknown code
+shows the generic text and the correlation reference. Each failure is logged once with the
+correlation id and the error code, and a terminal sign-off state is the reply's reason, not an
+error code.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+]
+
+[error_sources]
+relay = "RelayError: malformed(kind:), tooLarge(actualBytes:), versionMismatch(found:), unsupportedKind(RelayKind) and unreachable"
+reply = "a reply's code (a registry ErrorCode string) and its reason (expired, alreadyDecided, notPermitted)"
+store = "SnapshotStoreError: containerUnavailable, readFailed, writeFailed and protectionUnavailable"
+transport = "the session's transfer failure, reported with its registry code"
+never = ["a new RENEWAL_* code", "a raw English error string", "a provider, model or prompt word in a message", "a stack trace or a payload in the UI"]
+
+[mapping]
+table = "ErrorMessageMapper, one table from RelayError and code to a catalog key"
+known_code = "a registry code maps explicitly through ErrorMessageMapper to core_error_offline, core_error_session, core_error_rate_limited, core_error_too_large or core_error_generic; there is no error_* key"
+unknown_code = "the generic error text plus the correlation reference; the code is logged, never shown raw"
+reason = "expired, alreadyDecided and notPermitted map to detail_expired, detail_already_decided and detail_not_permitted; they are outcomes, not errors"
+terminal = "a rejected sign-off shows the reason and the correlation reference; it does not retry"
+retryable = "a network, timeout or offline failure offers Retry; a rejected decision does not"
+cancellation = "CancellationError ends the operation and renders nothing: the screen is gone"
+
+[logging]
+once = "one log line per failure, at the boundary that handled it"
+fields = "correlationId and errorCode only; never a label, a payload or a person"
+level = "warn for a retryable failure, error for a terminal one"
+no_double = "a layer that maps an error does not also log it; the handling layer logs once"
+
+[display]
+state = "a failure is a UiState case carrying the mapped text and a retryable flag"
+retry = "a retry re-enters the same event; it does not mint a second action id"
+correlation = "About shows the last correlation id; a failure shows the same one when it is a reply failure"
+no_fatal = "fatalError and try! are banned in a main target; an impossible path returns a typed failure"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = "catch let error as RelayError { state = .failed(message: ErrorMessageMapper.live.text(for: error), retryable: error.isRetryable) }"
+forbidden = "Text(\"Something went wrong: \\(error)\") shows a raw error and a payload."
+cancellation = "catch is CancellationError { pendingActionId = nil; return }"
+
+[enforcement]
+compliance_scan = "Read every catch, every reply mapping and every Text in a failure state. Flag a raw error string, a new error code, a rendered CancellationError, a missing Retry on a retryable failure, a raw code in the UI, a provider word and a double log. Report file:line and the mapping that should own it."
+
+[quick_check]
+check = """
+✅ Does every failure pass through ErrorMessageMapper?
+✅ Does cancellation clear the pending send and return without showing an error?
+✅ Does a retryable failure offer Retry and a rejected decision not?
+✅ Does an unknown code show the generic text and the correlation reference?
+✅ Is each failure logged once with correlationId and errorCode?
+"""
+
+[verification]
+architecture_test = "{Project}WatchArchitectureTests PlacementTests and InlineLiteralTests"
+script = "no script checks error mapping; the view-model tests and the review are the gate"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// Sources/{Project}WatchUI/Models/ErrorMessageMapper.swift: the one table
+nonisolated struct ErrorMessageMapper: Sendable {
+    let correlationId: String
+
+    static let live = ErrorMessageMapper(correlationId: "unknown")
+
+    init(correlationId: String = "unknown") {
+        self.correlationId = correlationId
+    }
+
+    func text(for error: Error) -> LocalizedStringResource {
+        if let relay = error as? RelayError { return text(for: relay) }
+        return text(for: error.code)
+    }
+
+    func text(for error: RelayError) -> LocalizedStringResource {
+        switch error {
+        case .malformed: .coreErrorGeneric
+        case .tooLarge: .coreErrorTooLarge
+        case .versionMismatch: .coreErrorGeneric
+        case .unsupportedKind: .coreErrorGeneric
+        case .unreachable: .coreErrorOffline
+        }
+    }
+
+    func text(for code: String) -> LocalizedStringResource {
+        switch code {
+        case "OFFLINE": .coreErrorOffline
+        case "UNAUTHENTICATED", "TOKEN_EXPIRED": .coreErrorSession
+        case "RATE_LIMITED": .coreErrorRateLimited
+        case "PAYLOAD_TOO_LARGE": .coreErrorTooLarge
+        default: .coreErrorGeneric
+        }
+    }
+
+    func text(for reason: RelayReason, code: String) -> LocalizedStringResource {
+        switch reason {
+        case .expired: .detailExpired
+        case .alreadyDecided: .detailAlreadyDecided
+        case .notPermitted: .detailNotPermitted
+        case .unknown: text(for: code)
+        }
+    }
+
+    func text(for outcome: RelayOutcome) -> LocalizedStringResource {
+        switch outcome {
+        case .applied: .detailOutcomeApplied
+        case .alreadyApplied: .detailAlreadyDecided
+        case .rejected(let reason, let code): text(for: reason, code: code)
+        case .unknown: .coreErrorGeneric
+        }
+    }
+
+    func code(for error: Error) -> String {
+        error.code
+    }
+
+    func correlationId(for error: Error) -> String {
+        correlationId
+    }
+}
+
+// Sources/{Project}WatchUI/ViewModels/RenewalDetailViewModel.swift
+private func decide(_ decision: RelayDecision) async {
+    guard pendingActionId == nil else { return }
+    let actionId = UUID()
+    let action = WatchAction(actionId: actionId, approvalId: argument, decision: decision)
+    pendingActionId = actionId
+    state = .waiting
+    do {
+        try await relay.send(
+            RelayEnvelope(
+                contractVersion: RelayContract.contractVersion,
+                kind: .action,
+                body: .action(action),
+            ),
+        )
+        guard pendingActionId == actionId else { return }
+        replyTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: RelayContract.replyTimeout)
+            guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
+            self.clearPendingAction()
+            self.fail(RelayError.unreachable)
+        }
+    } catch is CancellationError {
+        guard pendingActionId == actionId else { return }
+        clearPendingAction()
+    } catch {
+        guard pendingActionId == actionId else { return }
+        clearPendingAction()
+        fail(error)
+    }
+}
+
+private func clearPendingAction() {
+    pendingActionId = nil
+    replyTimeoutTask?.cancel()
+    replyTimeoutTask = nil
+}
+
+private func fail(_ error: Error) {
+    let message = messages.text(for: error)
+    logger.error(
+        LogEvents.approvalDecisionFailed,
+        [
+            .errorCode(messages.code(for: error)),
+            .correlationId(messages.correlationId(for: error)),
+        ],
+    )
+    state = .failed(message: message, retryable: error.isRetryable)
+}
+'''

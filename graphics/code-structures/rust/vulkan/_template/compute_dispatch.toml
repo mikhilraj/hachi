@@ -1,0 +1,939 @@
+# ============================================================
+# record_frame Code Structure
+# ============================================================
+# The frame's compute dispatches and their derived barriers, before the render pass.
+# Source: stack/_blueprints/graphics.md section 10.3 and section 12.3;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "vulkan"
+layer = "renderer"
+description = """
+The frame's compute dispatches and their derived barriers, before the render pass.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "function"
+file_pattern = "crates/vulkan/infrastructure/src/vk/{compute,commands}.rs"
+primary_export = "record_frame"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/renderer/_template/vulkan/"
+use_comment_structure = true
+elements = ["module", "struct", "impl", "method", "function", "inline-constant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §10.3 and §12.3"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/vulkan/compute.toml",
+  ".code-generation-config/stack/graphics/design-rules/vulkan/synchronisation.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/vulkan/infrastructure/src/vk/commands.rs
+// ash's recording constants this file names.
+type DescriptorType = vk::DescriptorType;
+type IndexType = vk::IndexType;
+type SubpassContents = vk::SubpassContents;
+type ShaderStageFlags = vk::ShaderStageFlags;
+type ImageLayout = vk::ImageLayout;
+
+/// The stride of one UniformBlock slot in the frame's uniform ring: the largest
+/// minUniformBufferOffsetAlignment Vulkan allows, so every slot is a valid dynamic offset; one
+/// UniformBlock (UNIFORM_BLOCK_BYTES) fills it.
+const UNIFORM_SLOT_BYTES: usize = 256;
+
+pub(crate) struct Layouts {
+    pipeline_layouts: Vec<(PipelineKind, vk::PipelineLayout)>,
+    descriptor_set_layouts: Vec<(PipelineKind, vk::DescriptorSetLayout)>,
+}
+
+impl Layouts {
+    /// Creates every kind's descriptor-set layout from its declared bindings
+    /// (PipelineKind::bindings in graphics-domain) and the pipeline layout over it, so a set
+    /// written from the same table always matches the layout its pipeline was built with; a
+    /// failure destroys what was made.
+    pub(crate) fn create(device: &ash::Device) -> Result<Self, VulkanError> {
+        let mut layouts = Self { pipeline_layouts: Vec::new(), descriptor_set_layouts: Vec::new() };
+        for kind in PipelineKind::ALL {
+            if let Err(error) = layouts.create_kind(device, kind) {
+                layouts.destroy(device);
+                return Err(error);
+            }
+        }
+        Ok(layouts)
+    }
+
+    fn create_kind(&mut self, device: &ash::Device, kind: PipelineKind) -> Result<(), VulkanError> {
+        let stages = match kind {
+            PipelineKind::Render(_) => ShaderStageFlags::VERTEX | ShaderStageFlags::FRAGMENT,
+            PipelineKind::Compute(_) => ShaderStageFlags::COMPUTE,
+        };
+        let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = kind
+            .bindings()
+            .iter()
+            .map(|declared| {
+                let binding: vk::DescriptorSetLayoutBinding<'_> = Default::default();
+                binding
+                    .binding(declared.binding)
+                    .descriptor_type(descriptor_type(declared.kind))
+                    .descriptor_count(1)
+                    .stage_flags(stages)
+            })
+            .collect();
+        let info: vk::DescriptorSetLayoutCreateInfo<'_> = Default::default();
+        let info = info.bindings(&bindings);
+        // SAFETY: the device is live and `bindings` outlives the call.
+        let set_layout = unsafe { device.create_descriptor_set_layout(&info, None) }?;
+        self.descriptor_set_layouts.push((kind, set_layout));
+        let set_layouts = [set_layout];
+        let info: vk::PipelineLayoutCreateInfo<'_> = Default::default();
+        let info = info.set_layouts(&set_layouts);
+        // SAFETY: the device and the set layout just created are live.
+        let pipeline_layout = unsafe { device.create_pipeline_layout(&info, None) }?;
+        self.pipeline_layouts.push((kind, pipeline_layout));
+        Ok(())
+    }
+
+    /// Destroys every layout through the one teardown order, after vkDeviceWaitIdle.
+    pub(crate) fn destroy(&mut self, device: &ash::Device) {
+        let pipeline_layouts: Vec<_> = self.pipeline_layouts.drain(..).map(|(_, l)| l).collect();
+        let set_layouts: Vec<_> = self.descriptor_set_layouts.drain(..).map(|(_, l)| l).collect();
+        teardown::layouts(device, &pipeline_layouts, &set_layouts);
+    }
+
+    pub(crate) fn pipeline_layout(
+        &self,
+        kind: PipelineKind
+    ) -> Result<vk::PipelineLayout, VulkanError> {
+        self.pipeline_layouts
+            .iter()
+            .find(|(entry, _)| *entry == kind)
+            .map(|(_, layout)| *layout)
+            .ok_or(VulkanError::Pipeline)
+    }
+
+    pub(crate) fn descriptor_set_layout(
+        &self,
+        kind: PipelineKind,
+    ) -> Result<vk::DescriptorSetLayout, VulkanError> {
+        self.descriptor_set_layouts
+            .iter()
+            .find(|(entry, _)| *entry == kind)
+            .map(|(_, layout)| *layout)
+            .ok_or(VulkanError::Pipeline)
+    }
+}
+
+/// The Vulkan descriptor type of one declared binding: the uniform ring at a dynamic offset, a
+/// storage buffer, a sampled image or a sampler.
+fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
+    match kind {
+        BindingKind::Uniform => DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+        BindingKind::StorageRead | BindingKind::StorageReadWrite => DescriptorType::STORAGE_BUFFER,
+        BindingKind::SampledTexture => DescriptorType::SAMPLED_IMAGE,
+        BindingKind::Sampler => DescriptorType::SAMPLER,
+    }
+}
+
+/// One pipeline per kind, each GraphicsPipeline or compute pipeline created lazily before a frame
+/// first uses its kind.
+pub(crate) struct Pipelines {
+    compute: Vec<(ComputeKind, vk::Pipeline)>,
+    graphics: Vec<GraphicsPipeline>,
+}
+
+impl Pipelines {
+    pub(crate) fn compute(&self, kind: ComputeKind) -> Result<vk::Pipeline, VulkanError> {
+        self.compute
+            .iter()
+            .find(|(entry, _)| *entry == kind)
+            .map(|(_, handle)| *handle)
+            .ok_or(VulkanError::Pipeline)
+    }
+
+    pub(crate) fn graphics(&self, kind: RenderKind) -> Result<vk::Pipeline, VulkanError> {
+        self.graphics
+            .iter()
+            .find(|pipeline| pipeline.kind() == kind)
+            .map(GraphicsPipeline::handle)
+            .ok_or(VulkanError::Pipeline)
+    }
+}
+
+/// What one descriptor set was written with: its kind's layout, the resolved storage buffers in
+/// binding order (a job's reads, then its writes), each with the declared bytes its binding
+/// covers, the uniform ring its dynamic offset indexes, and a Composite draw's image view and
+/// sampler. A storage buffer replaced beneath the same BufferId, a rotated uniform ring or another
+/// texture is another key, so a set is never bound with resources it was not written for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetKey {
+    kind: PipelineKind,
+    buffers: Vec<(vk::Buffer, u64)>,
+    uniforms: vk::Buffer,
+    texture: Option<(vk::ImageView, vk::Sampler)>,
+}
+
+impl SetKey {
+    /// A job's key, its BufferIds resolved to this frame's handles and declared ranges.
+    pub(crate) fn job(job: &ComputeJob, buffers: &FrameBuffers) -> Result<Self, VulkanError> {
+        let ranges = job.reads.iter().chain(&job.writes).map(|id| buffers.range(*id));
+        Ok(Self {
+            kind: PipelineKind::Compute(job.kind),
+            buffers: ranges.collect::<Result<_, _>>()?,
+            uniforms: buffers.uniforms,
+            texture: None,
+        })
+    }
+
+    /// A draw's key: the uniform ring, plus a Composite draw's texture view and the sampler.
+    pub(crate) fn draw(command: &DrawCommand, buffers: &FrameBuffers) -> Result<Self, VulkanError> {
+        let texture = match command.texture {
+            Some(id) => Some((buffers.texture(id)?, buffers.sampler)),
+            None => None,
+        };
+        let uniforms = buffers.uniforms;
+        Ok(Self { kind: command.pipeline, buffers: Vec::new(), uniforms, texture })
+    }
+}
+
+/// The descriptor sets one frame slot's command buffer binds, allocated from that slot's own pool
+/// and keyed by the resources they were written with (SetKey). The slot's sets are retired, and the
+/// pool reset, only after the slot's in_flight fence signalled, so a set is never freed or reused
+/// while a submitted command buffer may still read it.
+pub(crate) struct SlotDescriptors {
+    pool: vk::DescriptorPool,
+    sets: Vec<(SetKey, vk::DescriptorSet)>,
+}
+
+impl SlotDescriptors {
+    /// The sets of one frame slot over the pool the renderer created for that slot.
+    pub(crate) fn new(pool: vk::DescriptorPool) -> Self {
+        Self { pool, sets: Vec::new() }
+    }
+
+    /// Frees every set of the slot's last submission; the caller has waited that submission's
+    /// fence (the slot's in_flight fence, or the headless compute fence).
+    pub(crate) fn retire(&mut self, device: &ash::Device) -> Result<(), VulkanError> {
+        // SAFETY: the pool belongs to this device, and the caller waited the fence of every
+        // submission that bound one of its sets, so none is in use.
+        unsafe { device.reset_descriptor_pool(self.pool, Default::default()) }?;
+        self.sets.clear();
+        Ok(())
+    }
+
+    /// Writes a set for every running job and every draw of the frame whose key has none yet, each
+    /// binding typed from the kind's declared bindings: storage buffers over their declared bytes,
+    /// the uniform ring at a dynamic offset, and a Composite draw's sampled image and sampler. A
+    /// job that runs no invocation (ComputeJob::runs) binds nothing, so it gets no set and its
+    /// buffers are never resolved here (an empty Bin2d input is held by no buffer).
+    pub(crate) fn prepare(
+        &mut self,
+        device: &ash::Device,
+        layouts: &Layouts,
+        buffers: &FrameBuffers,
+        work: &WorkList,
+        draw: &DrawList,
+    ) -> Result<(), VulkanError> {
+        for job in work.jobs.iter().filter(|job| job.runs()) {
+            self.write(device, layouts, SetKey::job(job, buffers)?)?;
+        }
+        for command in &draw.commands {
+            self.write(device, layouts, SetKey::draw(command, buffers)?)?;
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        device: &ash::Device,
+        layouts: &Layouts,
+        key: SetKey,
+    ) -> Result<(), VulkanError> {
+        if self.sets.iter().any(|(entry, _)| *entry == key) {
+            return Ok(());
+        }
+        let set_layouts = [layouts.descriptor_set_layout(key.kind)?];
+        let allocate: vk::DescriptorSetAllocateInfo<'_> = Default::default();
+        let allocate = allocate.descriptor_pool(self.pool).set_layouts(&set_layouts);
+        // SAFETY: the slot's pool and the kind's layout are live objects of this device.
+        let allocated = unsafe { device.allocate_descriptor_sets(&allocate) }?;
+        let set = allocated.into_iter().next().ok_or(VulkanError::Pipeline)?;
+        let declared = key.kind.bindings();
+        let mut storage = key.buffers.iter();
+        let infos = declared
+            .iter()
+            .map(|binding| match binding.kind {
+                BindingKind::Uniform => {
+                    Ok(SetInfo::Buffer(buffer_info(key.uniforms, u64::from(UNIFORM_BLOCK_BYTES))))
+                }
+                BindingKind::StorageRead | BindingKind::StorageReadWrite => storage
+                    .next()
+                    .map(|&(buffer, range)| SetInfo::Buffer(buffer_info(buffer, range)))
+                    .ok_or(VulkanError::Pipeline),
+                BindingKind::SampledTexture => {
+                    let (view, _) = key.texture.ok_or(VulkanError::Pipeline)?;
+                    let info: vk::DescriptorImageInfo = Default::default();
+                    let layout = ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                    Ok(SetInfo::Image([info.image_view(view).image_layout(layout)]))
+                }
+                BindingKind::Sampler => {
+                    let (_, sampler) = key.texture.ok_or(VulkanError::Pipeline)?;
+                    let info: vk::DescriptorImageInfo = Default::default();
+                    Ok(SetInfo::Image([info.sampler(sampler)]))
+                }
+            })
+            .collect::<Result<Vec<_>, VulkanError>>()?;
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = declared
+            .iter()
+            .zip(&infos)
+            .map(|(binding, info)| {
+                let write: vk::WriteDescriptorSet<'_> = Default::default();
+                let write = write
+                    .dst_set(set)
+                    .dst_binding(binding.binding)
+                    .descriptor_type(descriptor_type(binding.kind));
+                match info {
+                    SetInfo::Buffer(buffer) => write.buffer_info(buffer),
+                    SetInfo::Image(image) => write.image_info(image),
+                }
+            })
+            .collect();
+        // SAFETY: every write names the set just allocated, with the descriptor type its layout
+        // declares, and resources that outlive the slot's submission.
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+        self.sets.push((key, set));
+        Ok(())
+    }
+
+    /// The set prepare wrote for `key`; a key prepare never saw is an error.
+    pub(crate) fn set(&self, key: &SetKey) -> Result<vk::DescriptorSet, VulkanError> {
+        self.sets
+            .iter()
+            .find(|(entry, _)| entry == key)
+            .map(|(_, set)| *set)
+            .ok_or(VulkanError::Pipeline)
+    }
+}
+
+/// One descriptor write's info, the one-element array vkUpdateDescriptorSets reads.
+enum SetInfo {
+    Buffer([vk::DescriptorBufferInfo; 1]),
+    Image([vk::DescriptorImageInfo; 1]),
+}
+
+/// One descriptor write's buffer info.
+fn buffer_info(buffer: vk::Buffer, range: u64) -> [vk::DescriptorBufferInfo; 1] {
+    let info: vk::DescriptorBufferInfo = Default::default();
+    [info.buffer(buffer).offset(0).range(range)]
+}
+
+/// The frame's GPU resources: the work list's buffers by BufferId, each with the size and usage its
+/// upload declared (every STORAGE one created with TRANSFER_DST, so a job can zero-fill it, and
+/// VERTEX where declared), the draw list's vertex and index buffers, the uniform ring holding each
+/// job's then each draw's UniformBlock, one UNIFORM_SLOT_BYTES slot apiece, the uploaded textures'
+/// views and the Composite sampler.
+pub(crate) struct FrameBuffers {
+    pub(crate) by_id: Vec<HeldBuffer>,
+    pub(crate) vertices: vk::Buffer,
+    pub(crate) indices: vk::Buffer,
+    pub(crate) uniforms: vk::Buffer,
+    pub(crate) textures: Vec<(TextureId, vk::ImageView)>,
+    pub(crate) sampler: vk::Sampler,
+}
+
+/// One BufferId's buffer with the logical size and usage its upload declared. A binding, zero-fill
+/// or copy of it reaches exactly that size, never the allocation's whole (the allocator may hand
+/// out more), so the bytes past the declaration stay untouched.
+pub(crate) struct HeldBuffer {
+    pub(crate) id: BufferId,
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) size: u64,
+    pub(crate) usage: BufferUsage,
+}
+
+impl FrameBuffers {
+    /// Checks every buffer the work declares against the one held for it, before any descriptor
+    /// is prepared or command recorded (CommandRecorder::prepare): a declaration that holds bytes
+    /// must be held at exactly its size and with every declared usage, or the held buffer is
+    /// stale for it and nothing is recorded. A zero-byte declaration (an empty Bin2d input) is
+    /// held by no buffer, as Vulkan creates none, and nothing reaches it: a job that runs binds no
+    /// zero-byte buffer (WorkList::check), one that does not binds nothing, and a zero-byte clear
+    /// fills nothing.
+    pub(crate) fn check_declared(&self, work: &WorkList) -> Result<(), VulkanError> {
+        for desc in work.buffers.iter().filter(|desc| desc.size > 0) {
+            let held = self.held(desc.id)?;
+            if held.size != desc.size || !held.usage.contains(desc.usage) {
+                return Err(VulkanError::StaleResource);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn buffer(&self, id: BufferId) -> Result<vk::Buffer, VulkanError> {
+        self.held(id).map(|held| held.buffer)
+    }
+
+    /// The buffer a BufferId names and the bytes its binding, zero-fill or copy covers: the
+    /// declared size check_declared proved it holds, never vk::WHOLE_SIZE.
+    pub(crate) fn range(&self, id: BufferId) -> Result<(vk::Buffer, u64), VulkanError> {
+        self.held(id).map(|held| (held.buffer, held.size))
+    }
+
+    fn held(&self, id: BufferId) -> Result<&HeldBuffer, VulkanError> {
+        self.by_id.iter().find(|held| held.id == id).ok_or(VulkanError::OutOfMemory)
+    }
+
+    /// The view of an uploaded texture; a TextureId no delta uploaded is a stale resource.
+    pub(crate) fn texture(&self, id: TextureId) -> Result<vk::ImageView, VulkanError> {
+        self.textures
+            .iter()
+            .find(|(entry, _)| *entry == id)
+            .map(|(_, view)| *view)
+            .ok_or(VulkanError::StaleResource)
+    }
+}
+
+/// The acquired image's render target: its render pass, framebuffer and extent.
+pub(crate) struct PassTarget {
+    pub(crate) render_pass: vk::RenderPass,
+    pub(crate) framebuffer: vk::Framebuffer,
+    pub(crate) extent: vk::Extent2D,
+}
+
+pub(crate) struct CommandRecorder {
+    device: std::sync::Arc<ash::Device>,
+    pipelines: Pipelines,
+    layouts: Layouts,
+}
+
+impl CommandRecorder {
+    /// Checks and resolves the frame before anything is acquired (synchronisation.toml [frames]
+    /// wait), after WorkList::check and DrawList::check: every declared buffer against the one
+    /// held for it (FrameBuffers::check_declared), the slot's descriptor sets
+    /// (SlotDescriptors::prepare, which resolves every bound BufferId and TextureId and each
+    /// kind's layout), then each running job's and each draw's pipeline and each draw's
+    /// VertexSource::Buffer. A frame its recording would reject returns that error here, with
+    /// nothing acquired.
+    pub(crate) fn prepare(
+        &self,
+        sets: &mut SlotDescriptors,
+        buffers: &FrameBuffers,
+        work: &WorkList,
+        draw: &DrawList,
+    ) -> Result<(), VulkanError> {
+        buffers.check_declared(work)?;
+        sets.prepare(&self.device, &self.layouts, buffers, work, draw)?;
+        for job in work.jobs.iter().filter(|job| job.runs()) {
+            self.pipelines.compute(job.kind)?;
+        }
+        for command in &draw.commands {
+            let PipelineKind::Render(kind) = command.pipeline else {
+                return Err(VulkanError::Pipeline);
+            };
+            self.pipelines.graphics(kind)?;
+            if let VertexSource::Buffer { id, .. } = command.source {
+                buffers.buffer(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records one frame with the slot's prepared sets (prepare resolved everything it looks up):
+    /// the draw list is checked against the work (DrawList::check), the frame-entry barrier orders
+    /// the previous submission's access to a retained buffer first, every job runs in WorkList
+    /// order outside the pass (its zero-fills, its dispatch when it runs, its derived barrier),
+    /// then the one render pass.
+    pub(crate) fn record_frame(
+        &self,
+        command: vk::CommandBuffer,
+        target: &PassTarget,
+        buffers: &FrameBuffers,
+        sets: &SlotDescriptors,
+        work: &WorkList,
+        draw: &DrawList,
+    ) -> Result<(), VulkanError> {
+        draw.check(work).map_err(|_| VulkanError::Pipeline)?;
+        self.record_jobs(command, buffers, sets, work, draw)?;
+        self.record_render_pass(command, target, buffers, sets, draw, work.jobs.len())
+    }
+
+    /// Records the jobs alone, with no surface and no render pass: the headless compute() path.
+    pub(crate) fn record_compute(
+        &self,
+        command: vk::CommandBuffer,
+        buffers: &FrameBuffers,
+        sets: &SlotDescriptors,
+        work: &WorkList,
+    ) -> Result<(), VulkanError> {
+        let no_draws = DrawList { vertices: Vec::new(), indices: Vec::new(), commands: Vec::new() };
+        self.record_jobs(command, buffers, sets, work, &no_draws)
+    }
+
+    fn record_jobs(
+        &self,
+        command: vk::CommandBuffer,
+        buffers: &FrameBuffers,
+        sets: &SlotDescriptors,
+        work: &WorkList,
+        draw: &DrawList,
+    ) -> Result<(), VulkanError> {
+        // Before the frame's first zero-fill, dispatch, readback copy or vertex read of a job's
+        // buffer: a retained buffer may still be in use by the previous submission, in a slot
+        // whose fence this one never waited, or written by a job that had no reader there.
+        let draws_buffer =
+            draw.commands.iter().any(|drawn| matches!(drawn.source, VertexSource::Buffer { .. }));
+        if !work.jobs.is_empty() || !work.readbacks.is_empty() || draws_buffer {
+            record_barrier(&self.device, command, frame_entry(), &[]);
+        }
+        for (job_index, job) in work.jobs.iter().enumerate() {
+            self.record_clears(command, buffers, work, job)?;
+            // A job of no workgroups (an empty Bin2d split, [0, 1, 1]) runs no invocation: it
+            // binds nothing and dispatches nothing, and its zero-fills are its only writes.
+            if job.runs() {
+                self.record_dispatch(command, buffers, sets, job, job_index)?;
+            }
+            let after = dependency(job, &work.jobs[job_index + 1..], work, draw);
+            let written: Vec<vk::Buffer> = held_ranges(written_by(job), work, buffers)?
+                .into_iter()
+                .map(|(buffer, _)| buffer)
+                .collect();
+            record_barrier(&self.device, command, after, &written);
+        }
+        Ok(())
+    }
+
+    /// Binds a running job's pipeline, its descriptor set and its uniform slot, and dispatches it.
+    fn record_dispatch(
+        &self,
+        command: vk::CommandBuffer,
+        buffers: &FrameBuffers,
+        sets: &SlotDescriptors,
+        job: &ComputeJob,
+        job_index: usize,
+    ) -> Result<(), VulkanError> {
+        let pipeline = self.pipelines.compute(job.kind)?;
+        let layout = self.layouts.pipeline_layout(PipelineKind::Compute(job.kind))?;
+        let descriptor_set = sets.set(&SetKey::job(job, buffers)?)?;
+        let params = uniform_slot(job_index)?;
+        // SAFETY: the command buffer is recording and the pipeline was created for this kind on
+        // this device.
+        unsafe {
+            self.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline)
+        };
+        // SAFETY: the set was written for exactly this job's resolved buffers and ranges and the
+        // frame's uniform ring with this kind's layout, and `params` is this job's ring slot.
+        unsafe {
+            self.device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                layout,
+                0,
+                &[descriptor_set],
+                &[params],
+            );
+        }
+        // SAFETY: the dispatch reads and writes only the buffers the job declares, and its
+        // parameter block bounds every invocation to its own records.
+        unsafe {
+            self.device.cmd_dispatch(
+                command, job.workgroups[0], job.workgroups[1], job.workgroups[2]
+            )
+        };
+        Ok(())
+    }
+
+    /// Zero-fills the job's cleared buffers over their declared bytes (a zero-byte one fills
+    /// nothing). A running job then gets a TRANSFER-to-COMPUTE_SHADER barrier that makes the fill
+    /// visible to its shader reads and writes; for a job that runs no invocation the fill is its
+    /// only write, which its derived barrier (dependency) makes visible to the next reader. An
+    /// earlier job's access to the same buffers is already ordered before the fill by that job's
+    /// derived barrier.
+    fn record_clears(
+        &self,
+        command: vk::CommandBuffer,
+        buffers: &FrameBuffers,
+        work: &WorkList,
+        job: &ComputeJob,
+    ) -> Result<(), VulkanError> {
+        let cleared = held_ranges(&job.clears, work, buffers)?;
+        if cleared.is_empty() {
+            return Ok(());
+        }
+        for &(buffer, size) in &cleared {
+            // SAFETY: recording outside a render pass; the STORAGE buffer was created with
+            // TRANSFER_DST, and `size` is its declared size (check_declared), which WorkList::check
+            // proved a whole number of words, so no byte past the declaration is filled.
+            unsafe { self.device.cmd_fill_buffer(command, buffer, 0, size, 0) };
+        }
+        if job.runs() {
+            let filled = Dependency {
+                src_stage: vk::PipelineStageFlags::TRANSFER,
+                src_access: vk::AccessFlags::TRANSFER_WRITE,
+                dst_stage: vk::PipelineStageFlags::COMPUTE_SHADER,
+                dst_access: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            };
+            let handles: Vec<vk::Buffer> = cleared.iter().map(|&(buffer, _)| buffer).collect();
+            record_barrier(&self.device, command, filled, &handles);
+        }
+        Ok(())
+    }
+
+    /// Records the one render pass: it clears the target, then binds each draw's pipeline, scissor,
+    /// descriptor set and vertex source and draws it. A compute kind in the draw list or a kind
+    /// with no pipeline is an error before the pass ends.
+    fn record_render_pass(
+        &self,
+        command: vk::CommandBuffer,
+        target: &PassTarget,
+        buffers: &FrameBuffers,
+        sets: &SlotDescriptors,
+        draw: &DrawList,
+        first_draw_slot: usize,
+    ) -> Result<(), VulkanError> {
+        let clear: [vk::ClearValue; 1] = Default::default();
+        let area: vk::Rect2D = Default::default();
+        let area = area.extent(target.extent);
+        let begin: vk::RenderPassBeginInfo<'_> = Default::default();
+        let begin = begin
+            .render_pass(target.render_pass)
+            .framebuffer(target.framebuffer)
+            .render_area(area)
+            .clear_values(&clear);
+        // SAFETY: the command buffer is recording outside a pass, and the render pass and
+        // framebuffer were created for the acquired image.
+        unsafe { self.device.cmd_begin_render_pass(command, &begin, SubpassContents::INLINE) };
+        let recorded = self.record_draws(command, target, buffers, sets, draw, first_draw_slot);
+        // SAFETY: the pass begun above is still open, so it is ended exactly once, on success or
+        // error, before the command buffer is ended.
+        unsafe { self.device.cmd_end_render_pass(command) };
+        recorded
+    }
+
+    fn record_draws(
+        &self,
+        command: vk::CommandBuffer,
+        target: &PassTarget,
+        buffers: &FrameBuffers,
+        sets: &SlotDescriptors,
+        draw: &DrawList,
+        first_draw_slot: usize,
+    ) -> Result<(), VulkanError> {
+        let viewport: vk::Viewport = Default::default();
+        #[allow(clippy::cast_precision_loss)]
+        let viewport = viewport
+            .width(target.extent.width as f32)
+            .height(target.extent.height as f32)
+            .max_depth(1.0);
+        // SAFETY: the pipeline's viewport is dynamic and the pass is recording.
+        unsafe { self.device.cmd_set_viewport(command, 0, &[viewport]) };
+        for (draw_index, recorded) in draw.commands.iter().enumerate() {
+            let PipelineKind::Render(kind) = recorded.pipeline else {
+                return Err(VulkanError::Pipeline);
+            };
+            let pipeline = self.pipelines.graphics(kind)?;
+            let layout = self.layouts.pipeline_layout(recorded.pipeline)?;
+            let descriptor_set = sets.set(&SetKey::draw(recorded, buffers)?)?;
+            let uniforms = uniform_slot(first_draw_slot + draw_index)?;
+            // SAFETY: the pipeline was created for this kind with this render pass.
+            unsafe {
+                self.device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline)
+            };
+            // SAFETY: the scissor is dynamic in every graphics pipeline; every draw sets its own,
+            // so an unclipped draw never inherits an earlier clip.
+            unsafe { self.device.cmd_set_scissor(command, 0, &scissor(recorded.clip, target)) };
+            // SAFETY: the set was written for this kind's layout with the frame's uniform ring
+            // (and a Composite draw's texture), and `uniforms` is this draw's slot in the ring.
+            unsafe {
+                self.device.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[descriptor_set],
+                    &[uniforms],
+                );
+            }
+            self.record_vertices(command, buffers, &recorded.source)?;
+        }
+        Ok(())
+    }
+
+    /// Binds and draws one draw's vertex source: the frame's vertex and index buffers through its
+    /// index range, or a job's VERTEX buffer as `count` unindexed vertices.
+    fn record_vertices(
+        &self,
+        command: vk::CommandBuffer,
+        buffers: &FrameBuffers,
+        source: &VertexSource,
+    ) -> Result<(), VulkanError> {
+        match source {
+            VertexSource::DrawList(range) => {
+                let count = range.end.checked_sub(range.start).ok_or(VulkanError::Pipeline)?;
+                // SAFETY: the vertex buffer holds this frame's DrawList vertices.
+                unsafe {
+                    self.device.cmd_bind_vertex_buffers(command, 0, &[buffers.vertices], &[0])
+                };
+                let index_type = IndexType::UINT32;
+                // SAFETY: the index buffer holds this frame's DrawList indices as u32.
+                unsafe {
+                    self.device.cmd_bind_index_buffer(command, buffers.indices, 0, index_type)
+                };
+                // SAFETY: DrawList::check proved the range lies inside the index buffer.
+                unsafe { self.device.cmd_draw_indexed(command, count, 1, range.start, 0, 0) };
+            }
+            VertexSource::Buffer { id, count } => {
+                let vertices = buffers.buffer(*id)?;
+                // SAFETY: the buffer is a VERTEX buffer of the frame's work, and the job that
+                // wrote it is ordered before this vertex input by its derived barrier.
+                unsafe { self.device.cmd_bind_vertex_buffers(command, 0, &[vertices], &[0]) };
+                // SAFETY: DrawList::check proved the buffer holds `count` whole vertices.
+                unsafe { self.device.cmd_draw(command, *count, 1, 0, 0) };
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The buffers a job writes: a running job's writes, or only the zero-fills of a job that runs no
+/// invocation, whose TRANSFER writes are then its only access.
+fn written_by(job: &ComputeJob) -> &[BufferId] {
+    if job.runs() { &job.writes } else { &job.clears }
+}
+
+/// The handle and declared bytes of each of `ids` that holds any; a zero-byte declaration, which
+/// no buffer holds, is left out.
+fn held_ranges(
+    ids: &[BufferId],
+    work: &WorkList,
+    buffers: &FrameBuffers,
+) -> Result<Vec<(vk::Buffer, u64)>, VulkanError> {
+    ids.iter()
+        .filter(|id| work.buffer_desc(**id).is_some_and(|desc| desc.size > 0))
+        .map(|id| buffers.range(*id))
+        .collect()
+}
+
+/// The dynamic offset of uniform-ring slot `slot`.
+fn uniform_slot(slot: usize) -> Result<u32, VulkanError> {
+    slot.checked_mul(UNIFORM_SLOT_BYTES)
+        .and_then(|offset| u32::try_from(offset).ok())
+        .ok_or(VulkanError::OutOfMemory)
+}
+
+/// The draw's clip intersected with the target (Rect::scissor, the rule WebGPU shares), or the
+/// whole target, as vkCmdSetScissor's one rect.
+fn scissor(clip: Option<Rect>, target: &PassTarget) -> [vk::Rect2D; 1] {
+    let (width, height) = (target.extent.width, target.extent.height);
+    let [x, y, w, h] = clip.map_or([0, 0, width, height], |rect| rect.scissor(width, height));
+    let offset: vk::Offset2D = Default::default();
+    let offset = offset
+        .x(i32::try_from(x).unwrap_or(i32::MAX))
+        .y(i32::try_from(y).unwrap_or(i32::MAX));
+    let extent: vk::Extent2D = Default::default();
+    let extent = extent.width(w).height(h);
+    let rect: vk::Rect2D = Default::default();
+    [rect.offset(offset).extent(extent)]
+}
+
+/// The barrier one job needs before everything recorded after it, derived from both sides' read
+/// and write sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dependency {
+    pub(crate) src_stage: vk::PipelineStageFlags,
+    pub(crate) src_access: vk::AccessFlags,
+    pub(crate) dst_stage: vk::PipelineStageFlags,
+    pub(crate) dst_access: vk::AccessFlags,
+}
+
+/// Derives the job's barrier: a later read of a buffer it wrote (read-after-write), a later write
+/// to it (write-after-write) or a later zero-fill of it makes the job's writes available to that
+/// compute or transfer stage, with the matching access; a later job's write is a StorageReadWrite
+/// binding whose atomics read before they write (a Bin2d split's atomicAdd), so it gets
+/// SHADER_READ and SHADER_WRITE; a later write or zero-fill of a buffer it only read
+/// (write-after-read) orders that stage after this one with no access; a readback reads at
+/// TRANSFER, and a draw whose VertexSource::Buffer names the buffer reads it at VERTEX_INPUT. A
+/// running job wrote from its shader (COMPUTE_SHADER, SHADER_WRITE); a job that runs no invocation
+/// wrote only its zero-fills (TRANSFER, TRANSFER_WRITE) and read nothing. An empty dst_stage means
+/// no barrier; an access the next submission makes is frame_entry's.
+pub(crate) fn dependency(
+    job: &ComputeJob,
+    later: &[ComputeJob],
+    work: &WorkList,
+    draw: &DrawList,
+) -> Dependency {
+    let mut dst_stage = vk::PipelineStageFlags::empty();
+    let mut dst_access = vk::AccessFlags::empty();
+    for write in written_by(job) {
+        if work.readbacks.contains(write) {
+            dst_stage |= vk::PipelineStageFlags::TRANSFER;
+            dst_access |= vk::AccessFlags::TRANSFER_READ;
+        }
+        let drawn = draw.commands.iter().any(|command| {
+            matches!(command.source, VertexSource::Buffer { id, .. } if id == *write)
+        });
+        if drawn {
+            dst_stage |= vk::PipelineStageFlags::VERTEX_INPUT;
+            dst_access |= vk::AccessFlags::VERTEX_ATTRIBUTE_READ;
+        }
+        if later.iter().any(|next| next.reads.contains(write)) {
+            dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            dst_access |= vk::AccessFlags::SHADER_READ;
+        }
+        if later.iter().any(|next| next.writes.contains(write)) {
+            dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+            dst_access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+        }
+        if later.iter().any(|next| next.clears.contains(write)) {
+            dst_stage |= vk::PipelineStageFlags::TRANSFER;
+            dst_access |= vk::AccessFlags::TRANSFER_WRITE;
+        }
+    }
+    let (stage, access) = if job.runs() {
+        (vk::PipelineStageFlags::COMPUTE_SHADER, vk::AccessFlags::SHADER_WRITE)
+    } else {
+        (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
+    };
+    let src_access = if dst_access.is_empty() { vk::AccessFlags::empty() } else { access };
+    let reads: &[BufferId] = if job.runs() { &job.reads } else { &[] };
+    for read in reads {
+        if later.iter().any(|next| next.writes.contains(read)) {
+            dst_stage |= vk::PipelineStageFlags::COMPUTE_SHADER;
+        }
+        if later.iter().any(|next| next.clears.contains(read)) {
+            dst_stage |= vk::PipelineStageFlags::TRANSFER;
+        }
+    }
+    let src_stage = if dst_stage.is_empty() { vk::PipelineStageFlags::empty() } else { stage };
+    Dependency { src_stage, src_access, dst_stage, dst_access }
+}
+
+/// The barrier that opens a frame's compute, transfer and job-buffer vertex work. A work list's
+/// buffers are retained across frames, and the previous submission, in the other frame slot whose
+/// fence this frame never waited, may still write one (a dispatch or a zero-fill) or read one (a
+/// dispatch, a readback copy or a draw's vertex input) when this frame first zero-fills, writes,
+/// reads, copies or draws from it; a job whose last writer had no reader in its own frame left no
+/// barrier at all. A pipeline barrier's first scope is every earlier command in submission order,
+/// the earlier submissions on the queue included, so this one orders all those accesses before the
+/// frame's compute, transfer and vertex-input stages and makes their writes visible there; it
+/// names no buffer, so a buffer replaced since needs no barrier of its own.
+pub(crate) fn frame_entry() -> Dependency {
+    Dependency {
+        src_stage: vk::PipelineStageFlags::COMPUTE_SHADER
+            | vk::PipelineStageFlags::TRANSFER
+            | vk::PipelineStageFlags::VERTEX_INPUT,
+        src_access: vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+        dst_stage: vk::PipelineStageFlags::COMPUTE_SHADER
+            | vk::PipelineStageFlags::TRANSFER
+            | vk::PipelineStageFlags::VERTEX_INPUT,
+        dst_access: vk::AccessFlags::SHADER_READ
+            | vk::AccessFlags::SHADER_WRITE
+            | vk::AccessFlags::TRANSFER_READ
+            | vk::AccessFlags::TRANSFER_WRITE
+            | vk::AccessFlags::VERTEX_ATTRIBUTE_READ,
+    }
+}
+
+/// Records one derived barrier: the stages order all later work, and the access masks ride on a
+/// buffer memory barrier per written buffer, or on one global memory barrier when the dependency
+/// names no buffer (frame_entry, whose earlier writers' handles may be gone); a write-after-read
+/// alone is an execution dependency.
+fn record_barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    after: Dependency,
+    written: &[vk::Buffer],
+) {
+    if after.dst_stage.is_empty() {
+        return;
+    }
+    let (global, barriers): (Vec<vk::MemoryBarrier<'_>>, Vec<vk::BufferMemoryBarrier<'_>>) =
+        if after.src_access.is_empty() {
+            (Vec::new(), Vec::new())
+        } else if written.is_empty() {
+            let barrier: vk::MemoryBarrier<'_> = Default::default();
+            let barrier =
+                barrier.src_access_mask(after.src_access).dst_access_mask(after.dst_access);
+            (vec![barrier], Vec::new())
+        } else {
+            let each = written.iter().map(|&buffer| {
+                let barrier: vk::BufferMemoryBarrier<'_> = Default::default();
+                barrier
+                    .src_access_mask(after.src_access)
+                    .dst_access_mask(after.dst_access)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buffer)
+                    .size(vk::WHOLE_SIZE)
+            });
+            (Vec::new(), each.collect())
+        };
+    // SAFETY: the command buffer is recording outside a render pass, every named buffer is live,
+    // and a global memory barrier names no resource.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command,
+            after.src_stage,
+            after.dst_stage,
+            Default::default(),
+            &global,
+            &barriers,
+            &[],
+        );
+    }
+}
+'''
+
+[quick_check]
+check = """
+Do the frame's jobs run in order before the render pass, each zero-filling its clears first?
+Does prepare check each declared buffer's held size and usage and resolve every running job's and
+draw's pipeline, vertex buffer and set before anything is acquired?
+Does every binding and zero-fill cover the declared bytes, never vk::WHOLE_SIZE?
+Does a job of no workgroups record only its zero-fills, then their TRANSFER_WRITE barrier?
+Is every barrier derived from both jobs' reads/writes in commands.rs, WAW, WAR and fills included,
+with SHADER_READ and SHADER_WRITE before a later read-write binding?
+Does the frame-entry barrier order the previous submission's use of a retained buffer first?
+Is each descriptor set keyed by the resolved handles, ring and texture it was written with, and
+retired only after its slot's fence?
+Does each draw bind its own vertex source, scissor and (Composite) texture and sampler?
+Is a readback copied and fenced in the same submission?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §10.3 and §12.3",
+  "design-rules/vulkan/compute.toml",
+  "comment-structures/renderer/_template/vulkan/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

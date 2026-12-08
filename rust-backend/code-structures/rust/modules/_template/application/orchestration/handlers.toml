@@ -1,0 +1,427 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "handlers"
+layer = "application"
+description = "Command and query handlers implementing CQRS pattern"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{CommandOrQuery}Handler"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({dependencies}) -> Self"
+description = "Creates a new handler instance"
+
+[[methods.common]]
+name = "handle"
+visibility = "pub"
+signature = "pub async fn handle(&self, {message}: {MessageType}) -> Result<{ReturnType}, ApplicationError>"
+description = "Handles the command or query"
+
+# ============================================================
+# THE OTHER TWO HANDLER SHAPES (the agent split)
+# ============================================================
+# `handlers/` also holds the two handlers that are not a command or query: the scheduler job handler
+# and the event handler. Both are one use case per file, both return the module's ApplicationError,
+# and both are handed out ready-built by the module wiring.
+
+[scheduler_job_handlers]
+name_pattern = "{JobName}JobHandler"
+trait = "shared_scheduler_domain::interfaces::technical_contracts::JobHandler (object-safe: fn handle<'a>(&'a self, job: &'a Job) -> BoxFuture<'a, Result<(), RepositoryError>>, so the scheduler registry can hold Arc<dyn JobHandler>)"
+job_kind = "job_kind() -> &'static str returns the constant JOB_KIND, which the scheduler's job row stores; the kind is a module constant (plan_constants.rs), never an inline string."
+idempotent = "A job handler is idempotent: the scheduler may deliver the same job twice after a restart. It loads its aggregate by id, checks that the deadline has really passed and that the step/plan is still in a state that needs the action, and returns Ok(()) when the work was already done."
+example = "crates/circulation/application/src/orchestration/handlers/plan_step_deadline_job_handler.rs: PlanStepDeadlineJobHandler { plans: PlanRepository, clock: Clock } implements JobHandler with job_kind() = JOB_KIND_PLAN_STEP_DEADLINE; handle() loads the plan, marks the step TimedOut when its deadline passed and calls AdvancePlanApplicationService::advance(loan_id). A second delivery of the same job finds the step already TimedOut and does nothing."
+
+[event_handlers]
+name_pattern = "{Event}Handler"
+trait = "the shared-events-domain event handler shape; the handler subscribes by event type at wiring time and holds no bus of its own"
+direction = "An event handler is how a module reacts to another module without importing it (module-communication.toml pattern_1_domain_events): the orchestrator's LoanEventsHandler reacts to LoanCreated, LoanCancelled and ApprovalDecided and calls its own application services. It never calls the publishing module's infrastructure and never writes that module's row."
+idempotent = "An event handler is idempotent for the same reason a job handler is: the in-process bus may deliver an event twice after a restart, so the handler keys its work on the event's id and the aggregate's version."
+example = "crates/circulation/application/src/orchestration/handlers/loan_events_handler.rs: LoanEventsHandler { plans: PlanRepository, create_plan: CreatePlanApplicationService } reacts to LoanCreated by creating the plan when the `agent_plans` flag is on, to LoanCancelled by cancelling the plan, and to ApprovalDecided by moving the waiting step back to Running."
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+# Use generics for compile-time monomorphization (faster than dyn dispatch)
+# Arc<dyn Trait> uses vtable lookup at runtime; generics inline at compile time
+pattern = "generics"
+# Handler struct is generic over repository traits and the shared_kernel_domain
+# contracts it needs (IdFactory to mint id bytes, Clock to read "now").
+# Example: pub struct UserHandlers<R: UserRepository, I: IdFactory, C: Clock>
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Errors: every handler returns the crate's module-level ApplicationError
+# (application/src/errors/application_error.rs); domain {Aggregate}Error,
+# RepositoryError and ValidationError convert into it with ? via #[from].
+# Per-handler error enums are optional (errors/{name}_error.rs, never in the
+# handler file).
+[imports]
+std = []
+external = ["shared_kernel_domain::{Clock, IdFactory}", "{module}_domain::interfaces::repositories::{Aggregate}Repository"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/application/orchestration/handlers/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/application/src/orchestration/handlers/user_handlers.rs
+use shared_kernel_domain::{Clock, IdFactory, UserId};
+use user_domain::errors::RepositoryError;
+use user_domain::interfaces::repositories::UserRepository;
+use user_domain::models::aggregates::User;
+use user_domain::models::value_objects::{PersonName, PhoneHash};
+
+use crate::dtos::UserDto;
+use crate::errors::ApplicationError;
+use crate::messages::commands::{CreateUserCommand, UpdateUserCommand};
+use crate::messages::queries::GetUserQuery;
+use crate::transformation::mappers::UserMapper;
+use crate::transformation::validators::{CreateUserValidator, UpdateUserValidator};
+
+/*
+Purpose: Handles the user module's commands and queries: CreateUserCommand, UpdateUserCommand and
+GetUserQuery, one method each. UserApplicationService delegates its create, update and get use
+cases here. It validates the create command with CreateUserValidator, looks up the caller's own
+account by phone_hash (phone-OTP upsert semantics, scoped to owner_id, L-138), mints the new user's
+id through the shared_kernel_domain IdFactory and reads the current time from the Clock, then
+passes both into the User aggregate, which stays free of I/O. It calls the UserRepository port
+directly, and returns every result as a UserDto built by UserMapper.
+
+Handler Type: Both kinds in one struct: a command handler for CreateUserCommand and
+UpdateUserCommand (each ends in one owner-scoped repository save) and a query handler for
+GetUserQuery (a read only). Grouping them keeps one set of dependencies for the User aggregate.
+
+Service Dependencies:
+- `repository: R` (UserRepository): find_by_phone_hash_for_owner for the phone-OTP lookup,
+  find_by_id to load and save to persist, each scoped to owner (never the owner-free
+  find_by_phone_hash, which only unauthenticated login uses)
+- `ids: I` (IdFactory): mints the id bytes of a new user
+- `clock: C` (Clock): the creation and update times passed into the aggregate
+- `mapper: UserMapper`: turns the User aggregate into the UserDto returned
+- `validator: CreateUserValidator`: checks the create command's fields before any domain call
+
+Handler Workflow: Create: validate the command, return the caller's existing user if this owner
+already has the phone_hash, otherwise mint the id, read the clock, build the User with User::new,
+save it scoped to owner_id and map it; when save reports RepositoryError::Conflict because a live
+user already holds the phone_hash, re-fetch it with find_by_phone_hash_for_owner and return it, so
+a concurrent registration by the same owner converges without Conflict or a phantom id, while a
+live user of another owner answers UserNotFound and none of its data. Update: load the owner's
+user (UserNotFound when absent), apply the new name with the clock's time, save and map. Get: load
+the owner's user (UserNotFound when absent) and map it. Every step returns early through ? on the
+first error.
+
+Event Publishing: N/A - handler does not publish events
+
+Error Handling: Methods return Result<UserDto, ApplicationError>. ValidationError converts to
+ApplicationError::Validation and RepositoryError to ApplicationError::Repository through #[from]
+and the ? operator; an absent or unowned user, and a phone_hash another owner's live user holds,
+is ApplicationError::UserNotFound. Nothing is logged or retried here; presentation maps the error
+to an HTTP status.
+
+Thread Safety: No mutable state: methods take &self, and the mapper and validator are stateless.
+The handler is Send and Sync when R, I and C are, so one instance can be shared across request
+tasks. Concurrent registrations of one owner for the same phone_hash converge: save reports the
+losing insert as Conflict and handle_create_user returns the stored winner.
+
+Testing Support: The repository, id factory and clock are type parameters: tests pass an in-memory
+repository, a sequential IdFactory and a fixed Clock, then check the created user's id and
+timestamps, the idempotent phone_hash path, another owner's phone_hash answering UserNotFound, the
+UserNotFound path and the validation failures, without a database.
+
+Usage Context:
+- UserApplicationService, which delegates create_user, update_user and get_user here, one method
+  per message
+- The composition root, which builds one instance with the concrete adapters
+
+Fields Overview: One port (repository) for the reads and the save; two shared_kernel_domain
+contracts (ids, clock) that keep id minting and time out of the aggregate; two stateless helpers
+(mapper, validator) that new creates itself.
+
+Generics: R: UserRepository (the storage port), I: IdFactory (id minting), C: Clock (the time
+source). Generics instead of Arc<dyn Trait> avoid a heap allocation and a vtable call per
+dependency, let the compiler inline the calls, and let tests substitute in-memory doubles.
+
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Application Architect
+Related_tickets: N/A
+*/
+pub struct UserHandlers<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    repository: R,
+    ids: I,
+    clock: C,
+    mapper: UserMapper,
+    validator: CreateUserValidator,
+}
+
+/*
+Purpose: Inherent impl of UserHandlers: the constructor, which creates the stateless mapper and
+validator itself, and one async method per message: handle_create_user, handle_update_user and
+handle_get_user. It implements no handler trait; callers call the methods directly.
+
+Handler Workflow: Each method runs its message to completion in one call: check (validation or
+existence), change the aggregate through its own methods with the clock's time, persist with the
+repository's one write method save, then map the aggregate to a UserDto. The first failing step ends
+the method with its error.
+
+Created_on: 29th-Sep-2026
+*/
+impl<R, I, C> UserHandlers<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    /*
+    Purpose: Builds the handler from its three injected dependencies and creates the stateless
+    UserMapper and CreateUserValidator itself.
+
+    Parameters:
+    - `repository: R`: the user storage port
+    - `ids: I`: the id factory for new users
+    - `clock: C`: the time source
+
+    Return Value: Self; construction cannot fail.
+
+    Created_on: 29th-Sep-2026
+    */
+    pub fn new(repository: R, ids: I, clock: C) -> Self {
+        Self {
+            repository,
+            ids,
+            clock,
+            mapper: UserMapper::new(),
+            validator: CreateUserValidator::new(),
+        }
+    }
+
+    /*
+    Purpose: Handles CreateUserCommand: validates the command, decodes phone_hash into the 32-byte
+    PhoneHash before the first lookup (a raw phone number never reaches the users table), returns
+    the caller's existing account for it, otherwise mints the new id, reads the clock, creates the
+    User aggregate and saves it scoped to owner_id (L-138). Every phone_hash read is scoped to
+    owner_id, so another owner's account is never returned.
+
+    Parameters:
+    - `command: CreateUserCommand`: the owner id, keyed phone hash and display name
+
+    Return Value: Ok(UserDto) of the caller's existing or newly saved user.
+    Err(ApplicationError::Validation) for a rejected field (a phone_hash that is not 64 hex
+    digits included), Err(ApplicationError::User) when PhoneHash::from_hex refuses the text,
+    Err(ApplicationError::UserNotFound) when another owner's live user holds the phone_hash,
+    Err(ApplicationError::Repository) when a read or the save fails.
+
+    Created_on: 29th-Sep-2026
+    */
+    pub async fn handle_create_user(
+        &self,
+        command: CreateUserCommand,
+    ) -> Result<UserDto, ApplicationError> {
+        // ValidationError -> ApplicationError::Validation
+        self.validator.validate(&command)?;
+
+        // The 64 hex digits become the 32-byte digest before the first lookup, so a raw phone
+        // number never reaches the users table (UserError -> ApplicationError::User)
+        let phone_hash = PhoneHash::from_hex(&command.phone_hash)?;
+
+        // Phone-OTP identity within the caller's own users (L-138): this owner's existing account
+        // is returned; a phone_hash another owner's user holds reads as None here
+        let existing = self
+            .repository
+            .find_by_phone_hash_for_owner(command.owner_id, &phone_hash)
+            .await?;
+        if let Some(existing) = existing {
+            return Ok(self.mapper.to_dto(&existing));
+        }
+
+        // Mint the id and read the clock here; the value objects carry the aggregate invariants
+        let id = UserId::from_bytes(self.ids.new_id());
+        let name = PersonName::new(command.name);
+        let user = User::new(id, phone_hash, name, self.clock.now());
+
+        // RepositoryError -> ApplicationError::Repository (owner-scoped write, L-138). Conflict
+        // means a live user already holds the phone_hash: the caller's own concurrent registration
+        // is re-fetched and returned (no phantom id), while another owner's user is the route's
+        // ordinary not-found answer and none of its data
+        match self.repository.save(command.owner_id, &user).await {
+            Ok(()) => Ok(self.mapper.to_dto(&user)),
+            Err(RepositoryError::Conflict) => {
+                let existing = self
+                    .repository
+                    .find_by_phone_hash_for_owner(command.owner_id, &phone_hash)
+                    .await?
+                    .ok_or(ApplicationError::UserNotFound)?;
+                Ok(self.mapper.to_dto(&existing))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /*
+    Purpose: Handles UpdateUserCommand: validates the command via UpdateUserValidator, loads the
+    owner's user, applies the new name with the clock's time (skipping save if no field changed so
+    optimistic version checks stay consistent), and saves the user (L-138).
+
+    Parameters:
+    - `command: UpdateUserCommand`: the owner id, user id and optional new name
+
+    Return Value: Ok(UserDto) of the saved (or unchanged) user. Err(ApplicationError::Validation)
+    when UpdateUserValidator rejects an empty/invalid update, Err(ApplicationError::UserNotFound)
+    for an unknown or unowned id, Err(ApplicationError::Repository) when the read or save fails.
+
+    Created_on: 29th-Sep-2026
+    */
+    pub async fn handle_update_user(
+        &self,
+        command: UpdateUserCommand,
+    ) -> Result<UserDto, ApplicationError> {
+        // Validate before loading (rejects empty or malformed updates with 400 VALIDATION_FAILED)
+        UpdateUserValidator::new().validate(&command)?;
+
+        // Find the owner's user (L-138)
+        let mut user = self
+            .repository
+            .find_by_id(command.owner_id, command.user_id)
+            .await?
+            .ok_or(ApplicationError::UserNotFound)?;
+
+        // Apply updates; skip save when no field changed so the aggregate version stays consistent
+        let Some(name) = command.name else {
+            return Ok(self.mapper.to_dto(&user));
+        };
+        user.update_name(PersonName::new(name), self.clock.now());
+
+        // Persist (owner-scoped save, L-138)
+        self.repository.save(command.owner_id, &user).await?;
+
+        Ok(self.mapper.to_dto(&user))
+    }
+
+    /*
+    Purpose: Handles GetUserQuery: loads one owner's user by id and maps it to a UserDto; read only.
+
+    Parameters:
+    - `query: GetUserQuery`: the owner id and target user id to read
+
+    Return Value: Ok(UserDto) of the stored user. Err(ApplicationError::UserNotFound) for an unknown
+    or unowned id, Err(ApplicationError::Repository) when the read fails.
+
+    Created_on: 29th-Sep-2026
+    */
+    pub async fn handle_get_user(&self, query: GetUserQuery) -> Result<UserDto, ApplicationError> {
+        let user = self
+            .repository
+            .find_by_id(query.owner_id, query.user_id)
+            .await?
+            .ok_or(ApplicationError::UserNotFound)?;
+
+        Ok(self.mapper.to_dto(&user))
+    }
+}
+"""
+
+
+handler_examples = """
+// The generic create-loan handler of the lending example
+// (design-rules/application/orchestration/handlers.toml [example]).
+pub struct CreateLoanHandler<R, E, F>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+    F: IdFactory,
+{
+    repository: R,
+    event_bus: E,
+    id_factory: F,
+}
+"""

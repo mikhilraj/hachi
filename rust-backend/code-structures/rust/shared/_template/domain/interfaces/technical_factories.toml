@@ -1,0 +1,871 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "technical_factories"
+layer = "domain"
+description = "Technical factory trait definitions for infrastructure component creation"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Component}FactoryPort"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "create"
+visibility = "pub"
+signature = "fn create(&self, {params}) -> Result<Self::{Component}, RepositoryError>"
+description = "Creates a new component instance"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Technical factories return the module's technical-free port error
+# RepositoryError. The produced component is an associated type bounded by
+# the technical contract (RPITIT contracts are not object-safe, so no
+# Arc<dyn Port>). Identifiers are NOT minted by per-aggregate factories:
+# the ONE generic shared_kernel_domain::IdFactory (implemented only in shared_id_infrastructure)
+# returns raw [u8; 16] bytes that callers wrap with {Name}Id::from_bytes.
+[imports]
+std = []
+external = []
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/interfaces/technical_factories/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/domain/src/interfaces/technical_factories/cache_factory_port.rs
+//
+// NOTE: no per-aggregate id factory (no UserIdFactory / LoanIdFactory).
+// Ids are minted through the ONE generic contract in shared_kernel_domain:
+//     pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }
+// implemented only in shared_id_infrastructure (which owns uuid). Callers wrap the bytes:
+//     let id = LoanId::from_bytes(ids.new_id());
+use crate::errors::RepositoryError;
+use crate::interfaces::technical_contracts::{CachePort, EventPublisherPort};
+
+/*
+Description: Technical factory contract for creating cache instances, each scoped to a namespace
+that prefixes its keys. The domain asks for a cache without knowing the backend behind it (Redis
+through shared_cache_infrastructure, or an in-memory cache in tests). The produced cache is the
+associated type Cache, bounded by CachePort, because RPITIT contracts are not object-safe and cannot
+be handed out as Arc<dyn CachePort>.
+
+Technical Requirements:
+- Every created cache prefixes its keys with its namespace, so two namespaces never share an entry
+- The backend is reached through its dependency owner (shared_cache_infrastructure for Redis), never
+  directly
+- A backend failure is RepositoryError::Unavailable; shared_observability_infrastructure logs the
+  cause
+- The produced cache type implements CachePort and is Send + Sync like the factory
+- Creating a cache writes nothing to the backend
+
+Contract Guarantees:
+- A returned cache is ready to use and scoped to the requested namespace
+- Creation fails only with RepositoryError::Unavailable; no technical string reaches the domain
+- Caches created for different namespaces never share keys
+- The factory keeps no per-call state, so one instance serves every thread (Send + Sync)
+
+Implementation Responsibilities:
+- Build each cache on the configured backend's connection pool, shared by the caches it creates
+- Apply the namespace prefix to every key, and the default time-to-live of create_with_ttl to writes
+- Map backend errors to RepositoryError::Unavailable and log their technical cause
+
+Usage Context:
+- Application services that open a cache per namespace at runtime, such as one per feature or tenant
+- Composition code that builds the caches of each module from one configured backend at startup
+
+Methods:
+- create: A cache for a namespace, whose entries expire only when set gives each one a time-to-live
+- create_with_ttl: A namespaced cache with a default expiry of default_ttl seconds per entry
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait CacheFactoryPort: Send + Sync {
+    /// The cache produced by this factory
+    type Cache: CachePort;
+
+    /*
+    Description: Create a cache scoped to a namespace, whose keys are all prefixed with it. Entries
+    written through this cache expire only when set is given a time-to-live, so this is the factory
+    method for data whose lifetime the caller manages itself.
+
+    Algorithm: Take a pooled connection and wrap it with the namespace
+    1. Take a connection to the configured cache backend from the shared pool
+    2. Wrap it in Self::Cache with namespace as the key prefix
+    3. Return the wrapped cache
+
+    Technical Requirements:
+    - The namespace prefixes every key, so caches of two namespaces never read each other's entries
+    - The backend is reached through its dependency owner (shared_cache_infrastructure), never a
+      client crate
+    - The returned value implements CachePort and holds no entries yet
+
+    Validation Steps:
+    1. Check that the cache backend is reachable, else return RepositoryError::Unavailable
+    2. Check that a pooled connection could be taken, else return RepositoryError::Unavailable
+    3. Confirm that the new cache prefixes every key with namespace before returning it
+
+    Side Effects: May open or reuse a pooled connection to the backend; writes nothing to the cache
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The cache backend could not be reached or refused the
+      connection; the cause is logged via shared_observability_infrastructure, never put in the
+      variant
+
+    Pre-conditions:
+    - The cache backend is configured for the module
+    - namespace is a non-empty constant of the calling module, used by one feature only
+
+    Post-conditions:
+    - On Ok, the cache is connected and every key it reads or writes carries the namespace prefix
+    - No entry has been written by this call
+
+    Performance: O(1) - at most one pooled connection checkout
+
+    Thread Safety: Thread-safe (can be called concurrently); each call returns its own cache
+
+    Technical Impact: Every cached read and write of the namespace goes through the returned cache;
+    a wrong prefix would mix the data of different features or tenants
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the cache factory implementation, which holds the backend configuration
+    - namespace: The cache namespace used as the prefix of every key
+
+    Returns: Result with Ok(cache), the created cache of type Self::Cache scoped to namespace, or
+    Err(RepositoryError::Unavailable) if the cache backend is unreachable
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn create(&self, namespace: &str) -> Result<Self::Cache, RepositoryError>;
+
+    /*
+    Description: Create a cache scoped to a namespace whose entries expire after a default
+    time-to-live. A set call that gives its own ttl_seconds overrides the default, so the caller can
+    still keep a particular entry for a shorter or a longer time than the rest.
+
+    Algorithm: Take a pooled connection and wrap it with the namespace and default expiry
+    1. Take a connection to the configured cache backend from the shared pool
+    2. Wrap it in Self::Cache with namespace as the key prefix and default_ttl as the expiry
+    3. Return the wrapped cache
+
+    Technical Requirements:
+    - default_ttl applies to every entry written without its own ttl_seconds
+    - The namespace prefixes every key, as with create
+    - The backend must support per-entry expiry (Redis EXPIRE, or a clock in an in-memory cache)
+
+    Validation Steps:
+    1. Check that the cache backend is reachable, else return RepositoryError::Unavailable
+    2. Check that a pooled connection could be taken, else return RepositoryError::Unavailable
+    3. Confirm that the new cache prefixes keys with namespace and applies default_ttl to writes
+
+    Side Effects: May open or reuse a pooled connection to the backend; writes nothing to the cache
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The cache backend could not be reached or refused the
+      connection; the cause is logged via shared_observability_infrastructure, never put in the
+      variant
+
+    Pre-conditions:
+    - The cache backend is configured for the module and supports expiring entries
+    - default_ttl is greater than zero and counts seconds, as ttl_seconds of set does
+
+    Post-conditions:
+    - On Ok, an entry set without its own ttl_seconds expires default_ttl seconds after it is set
+    - Every key the cache reads or writes carries the namespace prefix
+
+    Performance: O(1) - at most one pooled connection checkout
+
+    Thread Safety: Thread-safe (can be called concurrently); each call returns its own cache
+
+    Technical Impact: Bounds how long cached data can be stale; too long a default serves outdated
+    values, and too short a default sends more reads to the backend
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the cache factory implementation
+    - namespace: The cache namespace used as the prefix of every key
+    - default_ttl: The default time-to-live of an entry, in seconds
+
+    Returns: Result with Ok(cache), the created cache of type Self::Cache applying default_ttl to
+    its writes, or Err(RepositoryError::Unavailable) if the cache backend is unreachable
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn create_with_ttl(
+        &self,
+        namespace: &str,
+        default_ttl: u64,
+    ) -> Result<Self::Cache, RepositoryError>;
+}
+
+/*
+Description: Technical factory contract for creating event publishers, one for each topic or
+exchange of the message broker. The domain asks for a publisher by topic name without knowing the
+broker behind it. The produced publisher is the associated type Publisher, bounded by
+EventPublisherPort, because RPITIT contracts cannot be handed out as Arc<dyn EventPublisherPort>.
+
+Technical Requirements:
+- Every created publisher publishes only to the topic it was created for
+- A persistent publisher waits for the broker to store each event before its publish completes
+- The broker is reached through its dependency owner, never a broker client crate directly
+- A broker failure is RepositoryError::Unavailable; shared_observability_infrastructure logs the
+  cause
+
+Contract Guarantees:
+- A returned publisher is connected and bound to the requested topic
+- A publisher from create_persistent never reports success for an event the broker has not stored
+- Creation fails only with RepositoryError::Unavailable, never with a technical string
+- The factory keeps no per-call state, so one instance serves every thread (Send + Sync)
+
+Implementation Responsibilities:
+- Open or reuse the broker connection and declare the topic when the broker does not have it
+- Enable durable messages and publisher confirms for create_persistent
+- Map broker errors to RepositoryError::Unavailable and log their technical cause
+- Share one broker connection between the publishers it creates, one channel per publisher
+
+Usage Context:
+- Application services that publish a module's domain events to the topic of each event
+- Composition code that builds one publisher per topic when the process starts
+- Outbox relays that need a persistent publisher to forward stored events
+
+Methods:
+- create: A publisher bound to a topic, with the broker's default delivery and no confirms
+- create_persistent: A publisher for a topic whose events are durable and confirmed by the broker
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait EventPublisherFactoryPort: Send + Sync {
+    /// The publisher produced by this factory
+    type Publisher: EventPublisherPort;
+
+    /*
+    Description: Create an event publisher bound to a topic or exchange, with the broker's default
+    delivery. Events published through it may be lost if the broker restarts before delivering them,
+    so it suits notifications that subscribers can miss or rebuild from other data.
+
+    Algorithm: Connect to the broker, bind a channel to the topic, then wrap it
+    1. Take the configured broker connection, opening it when there is none yet
+    2. Bind a channel to topic, declaring the topic when the broker does not have it
+    3. Wrap the channel in Self::Publisher and return it
+
+    Technical Requirements:
+    - The publisher sends events to topic only
+    - The broker is reached through its dependency owner, never a broker client crate directly
+    - The returned value implements EventPublisherPort
+    - No delivery confirmation is required from the broker
+
+    Validation Steps:
+    1. Check that the broker connection is open, else return RepositoryError::Unavailable
+    2. Check that topic exists or could be declared, else return RepositoryError::Unavailable
+    3. Confirm that the channel is bound to topic before returning the publisher
+
+    Side Effects: May open a broker connection, and declares topic on the broker when it is missing
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The broker could not be reached or refused the topic; the cause
+      is logged via shared_observability_infrastructure, never put in the variant
+
+    Pre-conditions:
+    - The message broker is configured for the module
+    - topic is the name of the topic or exchange that the module's events belong to
+
+    Post-conditions:
+    - On Ok, the publisher is connected and publishes to topic only
+    - topic exists on the broker, declared by this call when it was missing
+
+    Performance: O(1) - at most one connection and one topic declaration
+
+    Thread Safety: Thread-safe (can be called concurrently); each call returns its own publisher
+
+    Technical Impact: Decides which subscribers receive the module's events; a publisher bound to
+    the wrong topic silently sends events that nobody consumes
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the publisher factory implementation, which holds the broker configuration
+    - topic: The topic or exchange name the publisher sends every event to
+
+    Returns: Result with Ok(publisher), the created publisher of type Self::Publisher bound to
+    topic, or Err(RepositoryError::Unavailable) if the message broker is unreachable
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn create(&self, topic: &str) -> Result<Self::Publisher, RepositoryError>;
+
+    /*
+    Description: Create an event publisher with guaranteed delivery: the broker stores its events
+    durably, and each publish completes only after the broker confirms it. The events therefore
+    survive a broker restart, at the cost of one extra round trip for every publish.
+
+    Algorithm: Connect to the broker, bind a durable, confirmed channel to the topic, then wrap it
+    1. Take the configured broker connection, opening it when there is none yet
+    2. Bind a channel to topic with durable messages and publisher confirms enabled
+    3. Wrap the channel in Self::Publisher and return it
+
+    Technical Requirements:
+    - Messages are marked durable, and topic is declared durable, so both survive a broker restart
+    - Each publish waits for the broker's confirm before it completes
+    - The returned value implements EventPublisherPort
+    - The broker is reached through its dependency owner
+
+    Validation Steps:
+    1. Check that the broker connection is open, else return RepositoryError::Unavailable
+    2. Check that the channel accepted publisher confirms, else return RepositoryError::Unavailable
+    3. Confirm that topic is declared durable before returning the publisher
+
+    Side Effects: May open a broker connection and declare topic as a durable topic on the broker
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The broker could not be reached or would not enable confirms;
+      the cause is logged via shared_observability_infrastructure, never put in the variant
+
+    Pre-conditions:
+    - The message broker is configured and supports durable messages and publisher confirms
+    - topic is the name of the topic or exchange that the module's events belong to
+
+    Post-conditions:
+    - On Ok, every event sent through the publisher is stored by the broker before publish returns
+    - topic exists on the broker as a durable topic
+
+    Performance: O(1) to create; each later publish adds one broker confirm round trip
+
+    Thread Safety: Thread-safe (can be called concurrently); each call returns its own publisher
+
+    Technical Impact: Carries the events that must not be lost, such as fine payments and loans; a
+    publisher without confirms would drop them on a broker restart
+
+    Technical Standards: At-least-once delivery (durable messages and publisher confirms)
+
+    Parameters:
+    - self: Reference to the publisher factory implementation
+    - topic: The topic or exchange name the publisher sends every event to, declared durable
+
+    Returns: Result with Ok(publisher), the created publisher with persistence (a Self::Publisher
+    bound to topic), or Err(RepositoryError::Unavailable) if the message broker is unreachable
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn create_persistent(&self, topic: &str) -> Result<Self::Publisher, RepositoryError>;
+}
+
+/*
+Description: Technical factory contract for creating HTTP clients, each bound to a base URL and,
+when asked, to an authentication token. The domain asks for a client without knowing the HTTP
+library behind it. The produced client is the associated type Client, bounded by HttpClientPort,
+because RPITIT contracts cannot be handed out as Arc<dyn HttpClientPort>.
+
+Technical Requirements:
+- Every created client resolves request paths against its base URL
+- An authenticated client sends its token with every request and never logs it
+- The HTTP library is reached through its dependency owner, never directly
+- A failed client build is RepositoryError::Unavailable; shared_observability_infrastructure logs
+  the cause
+- Timeouts and TLS settings come from the module's configuration, not from the caller
+
+Contract Guarantees:
+- A returned client is ready to send requests to its base URL
+- The token given to create_with_auth is sent on every request of that client only
+- Creation fails only with RepositoryError::Unavailable, never with a technical string
+- The factory keeps no per-call state, so one instance serves every thread (Send + Sync)
+
+Implementation Responsibilities:
+- Parse base_url and build the client with the configured timeouts and TLS settings
+- Attach auth_token as a bearer Authorization header for create_with_auth
+- Map build errors to RepositoryError::Unavailable and log their cause without the token
+- Share one connection pool between the clients it creates for the same host
+
+Usage Context:
+- Application services that call an outside HTTP API, such as a provider or a partner service
+- Composition code that builds one client per outside service from its configured base URL
+- Tests, which create clients against a local mock server
+
+Methods:
+- create: A client bound to a base URL that sends no credentials with any of its requests
+- create_with_auth: A client for a base URL that adds an authentication token to every request
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait HttpClientFactoryPort: Send + Sync {
+    /// The client produced by this factory
+    type Client: HttpClientPort;
+
+    /*
+    Description: Create an HTTP client bound to a base URL that sends no credentials. Every request
+    path the client is given is resolved against base_url, so callers name only the path of the
+    endpoint they want and never repeat the host.
+
+    Algorithm: Parse the URL, build the client, then wrap it
+    1. Parse base_url as an absolute http or https URL
+    2. Build the client with the configured timeouts and TLS settings
+    3. Wrap it in Self::Client with base_url and return it
+
+    Technical Requirements:
+    - base_url is absolute, with an http or https scheme, and comes from configuration
+    - Requests carry no Authorization header and no other credentials
+    - The returned value implements HttpClientPort and holds the configured timeouts
+
+    Validation Steps:
+    1. Check that base_url parses as an absolute URL, else return RepositoryError::Unavailable
+    2. Check that its scheme is http or https, else return RepositoryError::Unavailable
+    3. Check that the client could be built, else return RepositoryError::Unavailable
+
+    Side Effects: None; no request is sent and no connection is opened until the client is used
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The client could not be built (base_url is not an absolute http
+      or https URL, or the TLS setup failed); the cause is logged via
+      shared_observability_infrastructure
+
+    Pre-conditions:
+    - base_url comes from the module's configuration, never from user input
+    - The HTTP settings (timeouts, TLS roots) are configured for the module
+
+    Post-conditions:
+    - On Ok, the client resolves every path against base_url and sends no credentials
+    - No request has been sent by this call
+
+    Performance: O(1) - builds one client; connections are opened lazily by later requests
+
+    Thread Safety: Thread-safe (can be called concurrently); each call returns its own client
+
+    Technical Impact: Every call to the outside service goes through the returned client; a wrong
+    base URL sends the module's requests to the wrong host
+
+    Technical Standards: URLs follow RFC 3986; requests follow the HTTP semantics of RFC 9110
+
+    Parameters:
+    - self: Reference to the HTTP client factory, which holds the timeouts and TLS settings
+    - base_url: The base URL every request path is resolved against
+
+    Returns: Result with Ok(client), the created HTTP client of type Self::Client bound to base_url,
+    or Err(RepositoryError::Unavailable) if the client could not be built
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn create(&self, base_url: &str) -> Result<Self::Client, RepositoryError>;
+
+    /*
+    Description: Create an HTTP client bound to a base URL that sends an authentication token with
+    every request. The client holds the token, so callers never pass credentials per request and
+    cannot forget them on one of the calls they make.
+
+    Algorithm: Parse the https URL, build the client with its Authorization header, then wrap it
+    1. Parse base_url as an absolute https URL
+    2. Build the client with the configured settings and auth_token as its Authorization header
+    3. Wrap it in Self::Client with base_url and return it
+
+    Technical Requirements:
+    - The token is sent as a bearer Authorization header on every request
+    - The token is never written to logs, error values or traces
+    - A client that carries credentials uses https only
+
+    Validation Steps:
+    1. Check that base_url parses as an absolute https URL, else return RepositoryError::Unavailable
+    2. Check that auth_token is a valid header value, else return RepositoryError::Unavailable
+    3. Check that the client could be built, else return RepositoryError::Unavailable
+
+    Side Effects: None; no request is sent and the token is held only in the client's memory
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The client could not be built (a bad base_url, a token that is
+      not a valid header value, or a TLS failure); the cause is logged without the token
+
+    Pre-conditions:
+    - base_url comes from the module's configuration and uses https
+    - auth_token is a current token issued for the service at base_url
+
+    Post-conditions:
+    - On Ok, every request of the client carries auth_token and resolves its path against base_url
+    - No request has been sent by this call
+
+    Performance: O(1) - builds one client; connections are opened lazily by later requests
+
+    Thread Safety: Thread-safe (can be called concurrently); each call returns its own client
+
+    Technical Impact: Carries the module's credentials for an outside service; a leaked or misrouted
+    token gives another party the module's access to that service
+
+    Technical Standards: Bearer tokens per RFC 6750; HTTP semantics per RFC 9110
+
+    Parameters:
+    - self: Reference to the HTTP client factory implementation
+    - base_url: The base URL every request path is resolved against
+    - auth_token: The authentication token sent with every request, never logged
+
+    Returns: Result with Ok(client), the created HTTP client with auth, bound to base_url, or
+    Err(RepositoryError::Unavailable) if the client could not be built
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn create_with_auth(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+    ) -> Result<Self::Client, RepositoryError>;
+}
+
+/*
+Description: Technical contract for HTTP client operations: GET and POST requests against the base
+URL the client was created with. It is normally declared in technical_contracts and is shown here to
+keep the example self-contained. Its methods use RPITIT for zero-cost async (no async-trait crate)
+and return futures that are Send.
+
+Technical Requirements:
+- Request paths are resolved against the client's base URL
+- A success status gives the response body as text; every other outcome is an error
+- A 404 answer is RepositoryError::NotFound { resource: NotFoundResource::Loan }; a 409 answer to a
+  POST is RepositoryError::Conflict
+- Timeouts, connection failures and every other error status are RepositoryError::Unavailable
+- Every request honours the timeout the client was built with
+
+Contract Guarantees:
+- The returned futures are Send, so they can run on any executor thread
+- No failure is ever returned as Ok, whatever the response body holds
+- Failures are RepositoryError variants only, never technical strings
+- Each call sends exactly one request, with no hidden retries
+
+Implementation Responsibilities:
+- Send requests through the HTTP dependency owner with the client's timeouts
+- Map 404 to NotFound, a POST's 409 to Conflict and every other failure to Unavailable
+- Log the technical cause of each failure through shared_observability_infrastructure
+- Decode the response body as UTF-8 text
+
+Usage Context:
+- Clients from HttpClientFactoryPort, used by application services that call outside HTTP APIs
+- Infrastructure adapters that need one plain text request and response per call
+- Tests, which implement the trait with canned responses instead of a network
+
+Methods:
+- get: Sends a GET request to a path and returns the response body as text
+- post: Sends a POST request with a text body to a path and returns the response body as text
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait HttpClientPort: Send + Sync {
+    /*
+    Description: Send a GET request to a path under the client's base URL and return the response
+    body as text. The request reads a resource and changes nothing on the server, so it is safe to
+    repeat when an earlier attempt failed or timed out.
+
+    Algorithm: Resolve the path, send the GET request, then map the status
+    1. Resolve path against the base URL
+    2. Send the GET request with the client's headers and timeout
+    3. Map the response status to Ok(body) or a RepositoryError and return it
+
+    Technical Requirements:
+    - GET is safe and idempotent: the request has no body and changes nothing on the server
+    - The request honours the timeout the client was built with
+    - The response body is decoded as UTF-8 text
+
+    Validation Steps:
+    1. Check that path resolves to a URL under the base URL
+    2. Check the response status: a 2xx status is success and 404 is RepositoryError::NotFound {
+      resource: NotFoundResource::Loan }
+    3. Return RepositoryError::Unavailable for a timeout, a connection failure or any other status
+
+    Side Effects: Sends one GET request over the network; the server's state is not changed
+
+    Technical Errors:
+    - RepositoryError::NotFound { resource: NotFoundResource::Loan } - The server answered 404 for
+      the path
+    - RepositoryError::Unavailable - The request timed out, the connection failed or the server
+      answered another error status; the cause is logged via shared_observability_infrastructure
+
+    Pre-conditions:
+    - The client was created by HttpClientFactoryPort with a valid base URL
+    - path is relative to the base URL and already percent-encoded
+
+    Post-conditions:
+    - On Ok, the string holds the full response body of a success status
+    - Nothing changes on the server or in the client
+
+    Performance: O(n) in the size of the response body, plus one network round trip
+
+    Thread Safety: Thread-safe (can be called concurrently); the Send future only reads the client
+
+    Technical Impact: Every read from the outside service goes through here; a slow service delays
+    the calling use case up to the client's timeout
+
+    Technical Standards: GET semantics of RFC 9110 (safe and idempotent)
+
+    Parameters:
+    - self: Reference to the HTTP client, which holds the base URL, the headers and the timeout
+    - path: The request path, resolved against the base URL
+
+    Returns: A Send future resolving to Ok(body), the response body as text, or a RepositoryError
+    (NotFound, Unavailable) when the request fails
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn get(
+        &self,
+        path: &str,
+    ) -> impl std::future::Future<Output = Result<String, RepositoryError>> + Send;
+
+    /*
+    Description: Send a POST request with a text body to a path under the client's base URL and
+    return the response body as text. The request may create or change state on the server, so a
+    failed attempt is never repeated blindly by the caller.
+
+    Algorithm: Resolve the path, send the POST request, then map the status
+    1. Resolve path against the base URL
+    2. Send the POST request with body and the client's headers and timeout
+    3. Map the response status to Ok(response body) or a RepositoryError and return it
+
+    Technical Requirements:
+    - POST is neither safe nor idempotent: a retry may repeat the change on the server
+    - The body is sent unchanged, exactly as the caller built it
+    - The request honours the timeout the client was built with
+
+    Validation Steps:
+    1. Check that path resolves to a URL under the base URL
+    2. Check the response status: 2xx is success, 404 is RepositoryError::NotFound { resource:
+      NotFoundResource::Loan }, 409 is Conflict
+    3. Return RepositoryError::Unavailable for a timeout, a connection failure or any other status
+
+    Side Effects: Sends one POST request, which may create or change state on the server
+
+    Technical Errors:
+    - RepositoryError::NotFound { resource: NotFoundResource::Loan } - The server answered 404 for
+      the path
+    - RepositoryError::Conflict - The server answered 409: the change clashes with its state
+    - RepositoryError::Unavailable - The request timed out, the connection failed or the server
+      answered another error status; the cause is logged via shared_observability_infrastructure
+
+    Pre-conditions:
+    - The client was created by HttpClientFactoryPort with a valid base URL
+    - body is the complete request body the endpoint expects
+
+    Post-conditions:
+    - On Ok, the server accepted the request and the string holds its response body
+    - After a timeout (Unavailable), the server may or may not have applied the change
+
+    Performance: O(n + m) in the request and response body sizes, plus one network round trip
+
+    Thread Safety: Thread-safe (can be called concurrently); the Send future only reads the client
+
+    Technical Impact: Every change the module asks of the outside service goes through here; an
+    unclear outcome after a timeout must be reconciled by the caller
+
+    Technical Standards: POST semantics of RFC 9110 (not idempotent)
+
+    Parameters:
+    - self: Reference to the HTTP client
+    - path: The request path, resolved against the base URL
+    - body: The request body, sent unchanged
+
+    Returns: A Send future resolving to Ok(body), the response body as text, or a RepositoryError
+    (NotFound, Conflict, Unavailable) when the request fails
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn post(
+        &self,
+        path: &str,
+        body: &str,
+    ) -> impl std::future::Future<Output = Result<String, RepositoryError>> + Send;
+}
+"""
+
+
+repository_factory_example = """
+// The factory port that builds a loan repository
+// (design-rules/domain/interfaces/technical_factories.toml [example]).
+pub trait RepositoryFactory {
+    fn create_loan_repository(&self) -> impl LoanRepository;
+}
+"""

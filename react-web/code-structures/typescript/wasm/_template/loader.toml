@@ -1,0 +1,1183 @@
+# ============================================================
+# WASM Loader Code Structure
+# ============================================================
+# The main-thread client of one wasm worker: lazy creation, the API-version check and the typed
+# calls.
+# Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
+# _cross_target design-rules and the comment structures of this folder.
+
+[metadata]
+category = "loader"
+layer = "wasm"
+description = '''
+The main-thread client of one wasm worker: lazy creation, the API-version check and the typed
+calls.
+'''
+typescript_type = "class"
+file_pattern = "{Name}Client.ts"
+primary_export = "RedactorClient"
+owner = "web/packages/wasm-redactor/src/client"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import type { RedactorRequest } from "../protocol/RedactorRequest";
+import type { RedactResult, RedactorResponse } from "../protocol/RedactorResponse";
+import { WasmLoadError } from "../protocol/WasmLoadError";
+import redactorWorkerUrl from "../worker/redactor.worker.ts?worker&url";
+import { createWorkerScriptUrl } from "./createWorkerScriptUrl";
+
+const SIGN_OUT_TIMEOUT_MS = 1_000;
+const SIGNED_OUT_MESSAGE = "The redactor client was signed out";
+const ABORT_ERROR_NAME = "AbortError";
+
+function isWorkerCrash(error: unknown): boolean {
+  return (
+    error instanceof WasmLoadError &&
+    (error.code === "WASM_LOAD_FAILED" || error.code === "MESSAGE_ERROR")
+  );
+}
+
+function signedOutError(): DOMException {
+  return new DOMException(SIGNED_OUT_MESSAGE, ABORT_ERROR_NAME);
+}
+
+export type RedactorClientOptions = {
+  readonly workerUrl?: string | URL;
+  readonly expectedApiVersion: number;
+  readonly createScriptUrl?: (url: string | URL) => string;
+};
+
+export class RedactorClient {
+  private worker: Worker | null = null;
+  private ready: Promise<Worker> | null = null;
+  private restarting = false;
+  private generation = new AbortController();
+  private loanQueues = new Map<string, Promise<void>>();
+
+  public constructor(private readonly options: RedactorClientOptions) {}
+
+  public async redact(text: string, loanId?: string): Promise<RedactResult> {
+    const response = await this.request({
+      kind: "redact",
+      id: crypto.randomUUID(),
+      text,
+      ...(loanId === undefined ? {} : { loanId }),
+    });
+    return this.resultOf(response);
+  }
+
+  public async detokenise(text: string, loanId: string): Promise<string> {
+    const response = await this.request({
+      kind: "detokenise",
+      id: crypto.randomUUID(),
+      text,
+      loanId,
+    });
+    return this.resultOf(response).text;
+  }
+
+  public async clear(loanId: string): Promise<void> {
+    if (this.worker === null) {
+      return;
+    }
+    const response = await this.request({ kind: "clear", id: crypto.randomUUID(), loanId });
+    if (response.kind !== "cleared") {
+      throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
+    }
+  }
+
+  public async signOut(): Promise<void> {
+    const worker = this.worker;
+    const ended = this.generation;
+    this.generation = new AbortController();
+    this.worker = null;
+    this.ready = null;
+    this.restarting = false;
+    this.loanQueues = new Map<string, Promise<void>>();
+    ended.abort();
+    if (worker === null) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.send(worker, { kind: "signOut", id: crypto.randomUUID() }).catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, SIGN_OUT_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      worker.terminate();
+    }
+  }
+
+  private request(request: RedactorRequest): Promise<RedactorResponse> {
+    const signal = this.generation.signal;
+    const loanId = "loanId" in request ? request.loanId : undefined;
+    if (loanId === undefined) {
+      return this.run(request, signal);
+    }
+    const queues = this.loanQueues;
+    const previous = queues.get(loanId) ?? Promise.resolve();
+    const response = previous.then(() => this.run(request, signal));
+    const settled = response.then(
+      () => undefined,
+      () => undefined,
+    );
+    queues.set(loanId, settled);
+    void settled.then(() => {
+      if (queues.get(loanId) === settled) {
+        queues.delete(loanId);
+      }
+    });
+    return response;
+  }
+
+  private async run(request: RedactorRequest, signal: AbortSignal): Promise<RedactorResponse> {
+    try {
+      return await this.attempt(request, signal);
+    } catch (error: unknown) {
+      if (signal.aborted) {
+        throw signedOutError();
+      }
+      if (this.restarting || !isWorkerCrash(error)) {
+        throw error;
+      }
+      this.restarting = true;
+      try {
+        this.resetWorker();
+        return await this.attempt(request, signal);
+      } finally {
+        this.restarting = false;
+      }
+    }
+  }
+
+  private async attempt(request: RedactorRequest, signal: AbortSignal): Promise<RedactorResponse> {
+    if (signal.aborted) {
+      throw signedOutError();
+    }
+    const worker = await this.ensureReady();
+    if (signal.aborted) {
+      throw signedOutError();
+    }
+    return this.send(worker, request, signal);
+  }
+
+  private resetWorker(): void {
+    this.worker?.terminate();
+    this.worker = null;
+    this.ready = null;
+  }
+
+  private resultOf(response: RedactorResponse): RedactResult {
+    if (response.kind === "result") {
+      return response.result;
+    }
+    throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
+  }
+
+  private createWorker(): Worker {
+    try {
+      const toScriptUrl = this.options.createScriptUrl ?? createWorkerScriptUrl;
+      const workerUrl = this.options.workerUrl ?? new URL(redactorWorkerUrl, import.meta.url);
+      return new Worker(toScriptUrl(workerUrl), { type: "module" });
+    } catch {
+      throw new WasmLoadError("WASM_LOAD_FAILED");
+    }
+  }
+
+  private ensureReady(): Promise<Worker> {
+    if (this.ready === null) {
+      const worker = this.createWorker();
+      this.worker = worker;
+      const ready = this.handshake(worker, this.generation.signal).then(() => worker);
+      this.ready = ready;
+      void ready.catch(() => {
+        if (this.ready === ready) {
+          this.resetWorker();
+        }
+      });
+    }
+    return this.ready;
+  }
+
+  private async handshake(worker: Worker, signal: AbortSignal): Promise<void> {
+    const response = await this.send(
+      worker,
+      {
+        kind: "init",
+        id: crypto.randomUUID(),
+        expectedApiVersion: this.options.expectedApiVersion,
+      },
+      signal,
+    );
+    if (response.kind === "error") {
+      throw new WasmLoadError(response.code);
+    }
+    if (response.kind !== "ready") {
+      throw new WasmLoadError("WORKER_ERROR");
+    }
+    if (response.apiVersion !== this.options.expectedApiVersion) {
+      throw new WasmLoadError("SDK_API_MISMATCH");
+    }
+  }
+
+  private send(
+    worker: Worker,
+    request: RedactorRequest,
+    signal?: AbortSignal,
+  ): Promise<RedactorResponse> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(signedOutError());
+        return;
+      }
+      const onMessage = (event: MessageEvent<RedactorResponse>): void => {
+        if (event.data.id !== request.id) {
+          return;
+        }
+        cleanup();
+        resolve(event.data);
+      };
+      const onError = (): void => {
+        cleanup();
+        reject(new WasmLoadError("WASM_LOAD_FAILED"));
+      };
+      const onMessageError = (): void => {
+        cleanup();
+        reject(new WasmLoadError("MESSAGE_ERROR"));
+      };
+      const onAbort = (): void => {
+        cleanup();
+        reject(signedOutError());
+      };
+      function cleanup(): void {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        worker.removeEventListener("messageerror", onMessageError);
+        signal?.removeEventListener("abort", onAbort);
+      }
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      worker.addEventListener("messageerror", onMessageError);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      worker.postMessage(request);
+    });
+  }
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = [
+  "RedactorClientOptions",
+]
+barrel = '''
+export { RedactorClient } from "./client/RedactorClient";
+export type { RedactorClientOptions } from "./client/RedactorClient";
+export { createWorkerScriptUrl } from "./client/createWorkerScriptUrl";
+export { WasmLoadError } from "./protocol/WasmLoadError";
+export type { RedactorErrorCode, RedactResult } from "./protocol/RedactorResponse";
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+relative = "the typed protocol, the error class, the Trusted Types helper and the worker entry as a Vite `?worker&url` import only"
+
+bundled_worker = "The worker entry is imported as `../worker/redactor.worker.ts?worker&url`, so Vite builds it as its own JS bundle and returns that bundle's URL; the client resolves the URL against import.meta.url and passes it through the Trusted Types helper. A bare new URL(\"…worker.ts\", import.meta.url) outside new Worker(...) would ship the raw TypeScript file as an asset. The package tsconfig's types include vite/client, which declares the `?worker&url` module."
+
+[imports.forbidden]
+paths = [
+  "importing the wasm glue on the main thread",
+  "a shared placeholder map",
+  "a token or PII log",
+]
+reason = '''
+The layer, package and owner rules of this target forbid the entry.
+'''
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/wasm/_template/loader/"
+use_comment_structure = true
+elements = [
+  "file",
+  "type",
+  "method",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Bounded Context",
+  "Team",
+  "Properties",
+  "Invariants",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
+design_rules = [
+  ".code-generation-config/stack/react-web/design-rules/wasm/redactor.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/errors.toml",
+]
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Redactor Worker Client
+Declares the main-thread client of the redactor worker. It creates the worker lazily on the
+first call from the bundled `?worker&url` entry, performs the `expectedApiVersion` handshake
+before any text, forwards redact, detokenise, clear and sign-out requests, and rejects with
+`WasmLoadError` on a worker or module failure; it never loads the wasm on the main thread and
+never holds the placeholder map. Every request is bound to the sign-in generation and the
+handshaken worker it started with, so a sign-out rejects outstanding work and never spawns a
+second, uninitialised worker for it. Requests for one loan run one at a time in call order: a later
+one waits until the earlier one settles either way, and a sign-out invalidates the queued ones.
+
+## Provides
+- `RedactorClient`: the lazy worker client, one worker per tab and one request per loan at a time,
+- `RedactorClientOptions`: its options type, the worker URL, the expected version and the script-URL
+  helper.
+
+## Architecture Layer: WASM (package)
+## Bounded Context: redaction
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import type { RedactorRequest } from "../protocol/RedactorRequest";
+import type { RedactResult, RedactorResponse } from "../protocol/RedactorResponse";
+import { WasmLoadError } from "../protocol/WasmLoadError";
+import redactorWorkerUrl from "../worker/redactor.worker.ts?worker&url";
+import { createWorkerScriptUrl } from "./createWorkerScriptUrl";
+
+/**
+ * The worker's sign-out acknowledgement deadline, 1_000 ms - then it is terminated.
+ * Used by: RedactorClient.signOut, which terminates a worker that does not answer
+ */
+const SIGN_OUT_TIMEOUT_MS = 1_000;
+
+/**
+ * The signed-out rejection's message - a pending call learns that its sign-in ended.
+ * Used by: signedOutError, which builds the AbortError for pending calls
+ */
+const SIGNED_OUT_MESSAGE = "The redactor client was signed out";
+
+/**
+ * The DOMException name, "AbortError" - a call pending at sign-out rejects like an abort.
+ * Used by: signedOutError, for every call still pending at sign-out
+ */
+const ABORT_ERROR_NAME = "AbortError";
+
+/** Reports whether a failure means the worker died and may be replaced once for the request. */
+function isWorkerCrash(error: unknown): boolean {
+  return (
+    error instanceof WasmLoadError &&
+    (error.code === "WASM_LOAD_FAILED" || error.code === "MESSAGE_ERROR")
+  );
+}
+
+/** The cancellation a request of an ended sign-in generation rejects with. */
+function signedOutError(): DOMException {
+  return new DOMException(SIGNED_OUT_MESSAGE, ABORT_ERROR_NAME);
+}
+
+/**
+ * Purpose:
+ * The construction options of the redactor client: an optional worker URL that overrides the
+ * bundled `?worker&url` entry, the committed wasm API version the handshake compares and the
+ * optional Trusted Types helper every worker URL passes through.
+ *
+ * Properties:
+ * - `workerUrl`: an explicit built worker module URL (the extension's packaged copy or a test
+ *   stub); omitted, the client resolves the bundled `?worker&url` entry,
+ * - `expectedApiVersion`: the committed version the worker compares with `wasm_api_version()`
+ *   before any text,
+ * - `createScriptUrl`: optional Trusted Types script-URL helper; defaults to the shared
+ *   `createWorkerScriptUrl` factory.
+ *
+ * Invariants:
+ * `expectedApiVersion` equals the version the build recorded; a mismatch rejects before any text
+ * is sent.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RedactorClientOptions = {
+  /** An explicit built worker module URL (the extension's packaged copy or a test stub). */
+  readonly workerUrl?: string | URL;
+  /** The committed version the worker compares with `wasm_api_version()` before any text. */
+  readonly expectedApiVersion: number;
+  /** The optional Trusted Types script-URL helper, the shared `createWorkerScriptUrl` if absent. */
+  readonly createScriptUrl?: (url: string | URL) => string;
+};
+
+/**
+ * Purpose:
+ * Main-thread client for the redactor worker: lazily creates one module worker through the
+ * `wasm-worker` Trusted Types policy, runs the `expectedApiVersion` handshake before any text,
+ * and replaces a crashed worker once per request while never retrying `SDK_API_MISMATCH`.
+ *
+ * Properties:
+ * - `options`: the worker URL and expected wasm API version passed to the constructor,
+ * - `worker`: the current worker, null before the first call and after sign-out,
+ * - `ready`: the handshake of the current worker, resolving to that initialised worker,
+ * - `restarting`: true while a crashed worker is being replaced for one request,
+ * - `generation`: the sign-in generation; `signOut` aborts it and starts the next one,
+ * - `loanQueues`: each loan's settled request tail, so one request per loan is in flight; a
+ *   sign-out replaces the map, so a new sign-in never waits behind the previous one's queue.
+ *
+ * Invariants:
+ * One worker per instance; a rejected handshake is never cached; a request sends only to the
+ * worker its own handshake initialised and only while its generation is current; one request per
+ * loan is in flight, the next starting once it settles; `signOut()` rejects outstanding and queued
+ * work and terminates the worker even if the sign-out message fails; no unredacted text falls
+ * back on error.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export class RedactorClient {
+  private worker: Worker | null = null;
+  private ready: Promise<Worker> | null = null;
+  private restarting = false;
+  private generation = new AbortController();
+  private loanQueues = new Map<string, Promise<void>>();
+
+  /**
+   * Purpose:
+   * Creates a lazy redactor client bound to one worker URL and expected wasm API version without
+   * spawning the worker until the first call, so a page that never redacts never downloads the
+   * worker or the wasm module.
+   *
+   * Parameters:
+   * - `options`: the worker URL override, the expected wasm API version and the script helper.
+   *
+   * Returns:
+   * A `RedactorClient` with no worker yet and a fresh sign-in generation.
+   *
+   * Errors:
+   * The constructor does not throw; every method rejects with `WasmLoadError` when the worker, the
+   * module or the version check fails, and a rejected `ready` is never cached. A crash
+   * (WASM_LOAD_FAILED or MESSAGE_ERROR) recreates the worker exactly once for that request.
+   *
+   * Side Effects:
+   * None in the constructor; the first request creates the worker and `signOut` terminates it.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread; redaction runs in the worker.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public constructor(private readonly options: RedactorClientOptions) {}
+
+  /**
+   * Purpose:
+   * Sends one redact request and resolves with the `RedactResult` the worker posts; the
+   * placeholder map stays in the worker, and the request runs only on the worker its own
+   * handshake initialised in the current sign-in generation.
+   *
+   * Parameters:
+   * - `text`: the text to redact, sent to the worker and never kept on the page,
+   * - `loanId`: the optional loan the placeholders belong to, which also queues the request per
+   *   loan.
+   *
+   * Returns:
+   * A promise of the redacted result the worker computed for this text.
+   *
+   * Errors:
+   * `WasmLoadError` when the worker, the module, the version handshake or the message fails; an
+   * `AbortError` `DOMException` when `signOut` ends its generation first.
+   *
+   * Side Effects:
+   * Creates and initialises the worker once and transfers the request.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread; the redaction runs in the worker.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async redact(text: string, loanId?: string): Promise<RedactResult> {
+    const response = await this.request({
+      kind: "redact",
+      id: crypto.randomUUID(),
+      text,
+      ...(loanId === undefined ? {} : { loanId }),
+    });
+    return this.resultOf(response);
+  }
+
+  /**
+   * Purpose:
+   * Sends one detokenise request for a loan and resolves with the restored text; an unknown
+   * placeholder stays as it is, and the map never leaves the worker that holds it.
+   *
+   * Parameters:
+   * - `text`: the text whose placeholders are restored from the loan's map inside the worker,
+   * - `loanId`: the loan that produced the placeholders, whose map the worker restores them from.
+   *
+   * Returns:
+   * A promise of the detokenised text with every known placeholder restored.
+   *
+   * Errors:
+   * `WasmLoadError` on a worker, module, version or message failure; an `AbortError`
+   * `DOMException` when `signOut` ends its generation first.
+   *
+   * Side Effects:
+   * Reads the worker's map; it never leaves the worker.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread; the wasm call runs in the worker.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async detokenise(text: string, loanId: string): Promise<string> {
+    const response = await this.request({
+      kind: "detokenise",
+      id: crypto.randomUUID(),
+      text,
+      loanId,
+    });
+    return this.resultOf(response).text;
+  }
+
+  /**
+   * Purpose:
+   * Drops one loan's placeholders after its work completes, so a finished loan leaves no mapping
+   * in the worker; without a worker there is no map and the call resolves at once.
+   *
+   * Parameters:
+   * - `loanId`: the loan whose placeholder map the worker drops from its memory.
+   *
+   * Returns:
+   * A promise that resolves when the worker has cleared the map.
+   *
+   * Errors:
+   * `WasmLoadError` on a worker, module, version or message failure; an `AbortError`
+   * `DOMException` when `signOut` ends its generation first.
+   *
+   * Side Effects:
+   * Removes the loan's entries from the worker's in-memory map.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread; the map lives in the worker.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async clear(loanId: string): Promise<void> {
+    if (this.worker === null) {
+      return;
+    }
+    const response = await this.request({ kind: "clear", id: crypto.randomUUID(), loanId });
+    if (response.kind !== "cleared") {
+      throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
+    }
+  }
+
+  /**
+   * Purpose:
+   * Drops every placeholder map and terminates the worker on sign-out. It ends the sign-in
+   * generation first, so every outstanding request of that generation rejects at once and none of
+   * them can resume on a new, uninitialised worker.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * A promise that settles after the worker is terminated.
+   *
+   * Errors:
+   * None - worker send failures or timeout are swallowed before terminating the worker in
+   * `finally`; a later call creates a new one.
+   *
+   * Side Effects:
+   * Rejects outstanding requests with an `AbortError`, invalidates every queued request, which
+   * rejects the same way without reaching a worker, clears every map and terminates the worker;
+   * the next call creates and initialises a new one.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, from the app's `signOutNow` flow.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async signOut(): Promise<void> {
+    const worker = this.worker;
+    const ended = this.generation;
+    this.generation = new AbortController();
+    this.worker = null;
+    this.ready = null;
+    this.restarting = false;
+    this.loanQueues = new Map<string, Promise<void>>();
+    ended.abort();
+    if (worker === null) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.send(worker, { kind: "signOut", id: crypto.randomUUID() }).catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, SIGN_OUT_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      worker.terminate();
+    }
+  }
+
+  /** Runs a request after every earlier request for its loan has settled, either way. */
+  private request(request: RedactorRequest): Promise<RedactorResponse> {
+    const signal = this.generation.signal;
+    const loanId = "loanId" in request ? request.loanId : undefined;
+    if (loanId === undefined) {
+      return this.run(request, signal);
+    }
+    const queues = this.loanQueues;
+    const previous = queues.get(loanId) ?? Promise.resolve();
+    const response = previous.then(() => this.run(request, signal));
+    const settled = response.then(
+      () => undefined,
+      () => undefined,
+    );
+    queues.set(loanId, settled);
+    void settled.then(() => {
+      if (queues.get(loanId) === settled) {
+        queues.delete(loanId);
+      }
+    });
+    return response;
+  }
+
+  /** Sends one request in its sign-in generation and replaces a crashed worker once for it. */
+  private async run(request: RedactorRequest, signal: AbortSignal): Promise<RedactorResponse> {
+    try {
+      return await this.attempt(request, signal);
+    } catch (error: unknown) {
+      if (signal.aborted) {
+        throw signedOutError();
+      }
+      if (this.restarting || !isWorkerCrash(error)) {
+        throw error;
+      }
+      this.restarting = true;
+      try {
+        this.resetWorker();
+        return await this.attempt(request, signal);
+      } finally {
+        this.restarting = false;
+      }
+    }
+  }
+
+  /** Sends one request to the handshaken worker only while its sign-in generation is current. */
+  private async attempt(request: RedactorRequest, signal: AbortSignal): Promise<RedactorResponse> {
+    if (signal.aborted) {
+      throw signedOutError();
+    }
+    const worker = await this.ensureReady();
+    if (signal.aborted) {
+      throw signedOutError();
+    }
+    return this.send(worker, request, signal);
+  }
+
+  /** Terminates the current worker and forgets its handshake, so the next call starts a new one. */
+  private resetWorker(): void {
+    this.worker?.terminate();
+    this.worker = null;
+    this.ready = null;
+  }
+
+  /** Returns a result response's payload, or throws the worker's error code as a WasmLoadError. */
+  private resultOf(response: RedactorResponse): RedactResult {
+    if (response.kind === "result") {
+      return response.result;
+    }
+    throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
+  }
+
+  /** Creates the module worker through the Trusted Types helper; a failure is WASM_LOAD_FAILED. */
+  private createWorker(): Worker {
+    try {
+      const toScriptUrl = this.options.createScriptUrl ?? createWorkerScriptUrl;
+      const workerUrl = this.options.workerUrl ?? new URL(redactorWorkerUrl, import.meta.url);
+      return new Worker(toScriptUrl(workerUrl), { type: "module" });
+    } catch {
+      throw new WasmLoadError("WASM_LOAD_FAILED");
+    }
+  }
+
+  /** Returns the one handshaken worker, creating it and running the handshake when needed. */
+  private ensureReady(): Promise<Worker> {
+    if (this.ready === null) {
+      const worker = this.createWorker();
+      this.worker = worker;
+      const ready = this.handshake(worker, this.generation.signal).then(() => worker);
+      this.ready = ready;
+      void ready.catch(() => {
+        if (this.ready === ready) {
+          this.resetWorker();
+        }
+      });
+    }
+    return this.ready;
+  }
+
+  /** Runs the version handshake on a new worker and rejects on an error or a version mismatch. */
+  private async handshake(worker: Worker, signal: AbortSignal): Promise<void> {
+    const response = await this.send(
+      worker,
+      {
+        kind: "init",
+        id: crypto.randomUUID(),
+        expectedApiVersion: this.options.expectedApiVersion,
+      },
+      signal,
+    );
+    if (response.kind === "error") {
+      throw new WasmLoadError(response.code);
+    }
+    if (response.kind !== "ready") {
+      throw new WasmLoadError("WORKER_ERROR");
+    }
+    if (response.apiVersion !== this.options.expectedApiVersion) {
+      throw new WasmLoadError("SDK_API_MISMATCH");
+    }
+  }
+
+  /** Posts one request and settles with its matching response, a worker error or an abort. */
+  private send(
+    worker: Worker,
+    request: RedactorRequest,
+    signal?: AbortSignal,
+  ): Promise<RedactorResponse> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(signedOutError());
+        return;
+      }
+      const onMessage = (event: MessageEvent<RedactorResponse>): void => {
+        if (event.data.id !== request.id) {
+          return;
+        }
+        cleanup();
+        resolve(event.data);
+      };
+      const onError = (): void => {
+        cleanup();
+        reject(new WasmLoadError("WASM_LOAD_FAILED"));
+      };
+      const onMessageError = (): void => {
+        cleanup();
+        reject(new WasmLoadError("MESSAGE_ERROR"));
+      };
+      const onAbort = (): void => {
+        cleanup();
+        reject(signedOutError());
+      };
+      function cleanup(): void {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        worker.removeEventListener("messageerror", onMessageError);
+        signal?.removeEventListener("abort", onAbort);
+      }
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      worker.addEventListener("messageerror", onMessageError);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      worker.postMessage(request);
+    });
+  }
+}
+'''
+
+private_method_example = '''
+  private createWorker(): Worker {
+    try {
+      const toScriptUrl = this.options.createScriptUrl ?? createWorkerScriptUrl;
+      const workerUrl = this.options.workerUrl ?? new URL(redactorWorkerUrl, import.meta.url);
+      return new Worker(toScriptUrl(workerUrl), { type: "module" });
+    } catch {
+      throw new WasmLoadError("WASM_LOAD_FAILED");
+    }
+  }
+
+  private ensureReady(): Promise<Worker> {
+    if (this.ready === null) {
+      const worker = this.createWorker();
+      this.worker = worker;
+      const ready = this.handshake(worker, this.generation.signal).then(() => worker);
+      this.ready = ready;
+      void ready.catch(() => {
+        if (this.ready === ready) {
+          this.resetWorker();
+        }
+      });
+    }
+    return this.ready;
+  }
+
+  private async handshake(worker: Worker, signal: AbortSignal): Promise<void> {
+    const response = await this.send(
+      worker,
+      {
+        kind: "init",
+        id: crypto.randomUUID(),
+        expectedApiVersion: this.options.expectedApiVersion,
+      },
+      signal,
+    );
+    if (response.kind === "error") {
+      throw new WasmLoadError(response.code);
+    }
+    if (response.kind !== "ready") {
+      throw new WasmLoadError("WORKER_ERROR");
+    }
+    if (response.apiVersion !== this.options.expectedApiVersion) {
+      throw new WasmLoadError("SDK_API_MISMATCH");
+    }
+  }
+'''
+
+output_example_script_url = '''
+/*
+# Create Worker Script Url
+Owns the single `"wasm-worker"` Trusted Types `createScriptURL` policy for the entire document,
+memoised once per realm so `wasm-redactor`, `audio` and `wasm-graphics` never call
+`trustedTypes.createPolicy("wasm-worker", ...)` a second time. `apps/web` passes this function to
+`VoiceRecorder` and `GraphicsClient.create`; `RedactorClient` uses it by default. It accepts only a
+same-origin URL with an allowed scheme, so no worker or worklet script can ever come from another
+origin.
+
+## Provides
+- `createWorkerScriptUrl`: the single same-origin Trusted Types script-URL factory of the document.
+
+## Architecture Layer: WASM (package)
+## Bounded Context: redaction
+## Team: AI Developer
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { WORKER_SCRIPT_POLICY_NAME } from "../protocol/trustedTypes";
+
+/** The Trusted Types policy surface the helper uses: one script-URL creation function. */
+type ScriptUrlPolicy = {
+  createScriptURL(input: string): string;
+};
+
+/** The `trustedTypes` factory surface, present only in browsers that implement Trusted Types. */
+type TrustedTypesFactory = {
+  createPolicy(
+    name: string,
+    rules: { createScriptURL(input: string): string },
+  ): ScriptUrlPolicy;
+};
+
+/**
+ * Worker script protocols, http(s) and the three extension schemes - nothing remote.
+ * Used by: sameOriginScriptUrl, which also requires this page's own origin
+ */
+const ALLOWED_WORKER_PROTOCOLS = new Set([
+  "https:",
+  "http:",
+  "chrome-extension:",
+  "moz-extension:",
+  "safari-web-extension:",
+]);
+
+/**
+ * The one Trusted Types policy this module creates, cached - a second create throws.
+ * Used by: createWorkerScriptUrl, which creates it on first use
+ */
+let workerPolicy: ScriptUrlPolicy | undefined;
+
+/** Accepts only a script URL on this page's own origin and returns it as the policy's output. */
+function sameOriginScriptUrl(input: string): string {
+  const baseOrigin = self.location.origin;
+  if (baseOrigin === "null") {
+    throw new TypeError("Refusing a worker script from an opaque origin");
+  }
+  const base = new URL(baseOrigin);
+  const url = new URL(input, base);
+  const sameOrigin =
+    url.origin !== "null"
+      ? url.origin === base.origin
+      : url.protocol === base.protocol && url.host !== "" && url.host === base.host;
+  if (!ALLOWED_WORKER_PROTOCOLS.has(url.protocol) || !sameOrigin) {
+    throw new TypeError("Refusing a worker script from another origin or scheme");
+  }
+  return url.href;
+}
+
+/**
+ * Purpose:
+ * Converts a worker or AudioWorklet module URL into a TrustedScriptURL through the document's
+ * single `"wasm-worker"` Trusted Types policy, rejecting cross-origin or unsupported-scheme URLs,
+ * so every worker the user app starts comes from its own origin.
+ *
+ * Parameters:
+ * - `workerUrl`: the same-origin worker or worklet module URL, usually a bundled `?worker&url`
+ *   entry.
+ *
+ * Returns:
+ * The TrustedScriptURL string value (or the validated same-origin URL string when Trusted Types is
+ * unsupported).
+ *
+ * Errors:
+ * Throws `TypeError` when the URL's origin does not match `self.location.origin` or its protocol
+ * is outside the allowed web and browser-extension schemes.
+ *
+ * Side Effects:
+ * Creates and memoises the single `"wasm-worker"` Trusted Types policy on first call.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread, or the extension's offscreen or background document, before a worker starts.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function createWorkerScriptUrl(workerUrl: string | URL): string {
+  const safeUrl = sameOriginScriptUrl(workerUrl.toString());
+  const factory = (globalThis as { trustedTypes?: TrustedTypesFactory }).trustedTypes;
+  if (factory === undefined) {
+    return safeUrl;
+  }
+  workerPolicy ??= factory.createPolicy(WORKER_SCRIPT_POLICY_NAME, {
+    createScriptURL: sameOriginScriptUrl,
+  });
+  return workerPolicy.createScriptURL(safeUrl);
+}
+'''
+
+output_example_test = '''
+/*
+# Redactor Client Tests
+Pins Trusted Types script-URL validation for web and browser-extension hosts: accepts same-origin
+`https:`, `http:`, `chrome-extension:`, `moz-extension:` and `safari-web-extension:` worker URLs
+matching `self.location.origin` and rejects cross-origin extension URLs with `WASM_LOAD_FAILED`.
+A stub Worker answers the version handshake, so the test checks only which script URL the client
+creates and whether the request settles, and it never loads the real wasm module or a real worker
+thread; an opaque origin refuses every worker script.
+*/
+
+import { describe, expect, it, vi } from "vitest";
+
+import { WasmLoadError } from "../protocol/WasmLoadError";
+import { RedactorClient } from "./RedactorClient";
+
+describe("RedactorClient sameOriginScriptUrl", () => {
+  it("accepts same-origin extension URLs and rejects foreign extension origins", async () => {
+    const extensionOrigin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+    const createdUrls: string[] = [];
+    class StubWorker extends EventTarget {
+      public constructor(url: string | URL) {
+        super();
+        createdUrls.push(String(url));
+      }
+      public postMessage(msg: { kind: string; id: string; text?: string }): void {
+        const data =
+          msg.kind === "init"
+            ? { kind: "ready", id: msg.id, apiVersion: 1 }
+            : { kind: "result", id: msg.id, result: { text: msg.text ?? "" } };
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data })));
+      }
+      public terminate(): void {}
+    }
+    vi.stubGlobal("location", { origin: extensionOrigin });
+    vi.stubGlobal("Worker", StubWorker);
+    vi.stubGlobal("trustedTypes", {
+      createPolicy: (_name: string, rules: { createScriptURL(input: string): string }) => rules,
+    });
+    try {
+      const sameOriginClient = new RedactorClient({
+        workerUrl: `${extensionOrigin}/wasm/redactor.worker.js`,
+        expectedApiVersion: 1,
+      });
+      const crossOriginClient = new RedactorClient({
+        workerUrl: "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/wasm/redactor.worker.js",
+        expectedApiVersion: 1,
+      });
+
+      await expect(sameOriginClient.redact("hello")).resolves.toEqual({ text: "hello" });
+      expect(createdUrls).toEqual([`${extensionOrigin}/wasm/redactor.worker.js`]);
+      await expect(crossOriginClient.redact("hello")).rejects.toThrow(WasmLoadError);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refuses worker scripts from an opaque origin", async () => {
+    vi.stubGlobal("location", { origin: "null" });
+    try {
+      const opaqueOriginClient = new RedactorClient({
+        workerUrl: "https://example.invalid/wasm/redactor.worker.js",
+        expectedApiVersion: 1,
+      });
+      await expect(opaqueOriginClient.redact("hello")).rejects.toThrow(WasmLoadError);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
+✅ One primary export, named; a barrel only re-exports by name?
+✅ The TSDoc sections of the element templates present, stakeholder include last?
+✅ Imports in the order React, TanStack, @{project}/*, relative, types?
+✅ Does a crashed worker get replaced once for the failed request?
+✅ Is the worker entry a `?worker&url` import, resolved and passed through the Trusted Types helper?
+✅ Does a request send only to the worker its own handshake initialised, and does signOut reject
+   outstanding work with an AbortError instead of letting it resume on a new worker?
+✅ Is a version mismatch not retried and a raw-text fallback absent?
+'''

@@ -1,0 +1,83 @@
+# ============================================================
+# FOLDER STRUCTURE: core / adapter
+# ============================================================
+# CabiCore, the one extern "C" block, the lifecycle calls, the verb map and the pending-completion
+# map. Source: desktop.md section 3 rules 2 and 10, section 4 row 6, section 7.1.
+
+[category]
+name = "adapter"
+layer = "core"
+description = """
+The one C host in the repo. adapter.rs holds the one extern "C" block that declares the
+{c_prefix}_* functions, the CabiCore that implements CorePort over the opaque core handle,
+the lifecycle calls _new, _set_callbacks, _shutdown and _free, the JSON decode of every record,
+and the pending-completion map that matches a correlation id to its oneshot. It is the only layer
+that names an ABI symbol; no second handle, no background thread of its own and no tauri type.
+"""
+
+[paths]
+folder = "crates/shell/infrastructure/src/core/"
+files = ["adapter.rs", "json.rs"]
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+header = "c/include/{project}_core.h (committed; c-lib's generated header)"
+core_crate = "desktop/Cargo.toml [workspace.dependencies]: {project}-core = { path = \"../sdk\", features = [\"cabi\"] }, consumed strictly by crates/shell/infrastructure/Cargo.toml (S-66)"
+
+[files]
+main_file = "adapter.rs"
+json_file = "json.rs"
+structs = [
+    "CabiCore (handle: Arc<CoreHandle>, pending: PendingMap (built over the app's EventSink), sink: Mutex<Option<Arc<CallbackSink>>>, shutdown_outcome: OnceLock<DrainOutcome> (the one shutdown owner's outcome), mint_local_id: fn() -> Option<[u8; 16]>)",
+    "CabiConfig (key: KeyBytes, data_dir: PathBuf, language_tag: String, log_level: LogLevel, event_sink: Arc<dyn EventSink>, mint_local_id: fn() -> Option<[u8; 16]>)",
+]
+functions = ["CabiCore::new(config) -> Result<Self, CoreError>", "CabiCore::handle(&self) -> &Arc<CoreHandle>", "CabiCore::install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError>", "CabiCore::shutdown(&self)", "impl CorePort for CabiCore"]
+extern_block = "one extern \"C\" block declares every {c_prefix}_* function used here: _core_new, _core_set_callbacks, _core_shutdown, _core_free, _abi_version, _last_error_detail, _buf_free and one _core_{verb} per CorePort method"
+verb_map = "one private fn per verb: build the request JSON, call the symbol on a spawn_blocking thread, decode the out buffer, release it with _buf_free, map the status"
+pending = "a network-backed verb returns OK with an out_correlation_id at once; the adapter stores id -> oneshot in pending and events.rs completes it on OPERATION_COMPLETED"
+
+[structure]
+creates_directory = true
+requires_mod_file = false
+nesting_level = 1
+one_extern_block = "adapter.rs is the only extern \"C\" block in the workspace; another block fails cargo xtask check"
+one_handle = "CabiCore owns exactly one CoreHandle; a second _core_new in the process is CORE_ALREADY_CREATED and is refused at startup"
+lifecycle = "new -> set_callbacks -> first verb; shutdown -> drop the handle -> _free; the order is fixed"
+thread_rule = "every verb runs on shared_tauri_infrastructure::async_runtime::spawn_blocking; the result is awaited on a oneshot with COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25)"
+no_callback_into_abi = "the adapter never calls a verb from a callback; a re-entrant call is refused by the core (CONFLICT)"
+abi_version = "CabiCore::new compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new. A mismatch is CORE_INCOMPATIBLE. hello returns state.expected_abi_version()."
+error_detail = "read {c_prefix}_last_error_detail on the same spawn_blocking thread before it returns; the status name is a fallback only"
+json = "json.rs is the one record codec over shared_json_infrastructure; an unknown enum value becomes INVALID_ARGUMENT for a command and a dropped event for an event, never a panic"
+unsafe = "#![deny(unsafe_code)] outside core/{adapter,callbacks,handle,json}.rs; every unsafe block carries // SAFETY:"
+
+[rules]
+declarations = "the extern block is hand-written and drift-checked by cargo xtask check-header against c/include/{project}_core.h; no bindgen"
+no_private_api = "the adapter calls the C ABI, never a Rust function of {project}-core; no private Rust API and no UniFFI binding"
+no_second_core = "no second core copy and no second database; the shell hands the key to _new once"
+no_tls = "no TLS crate and no certificate handling here; the core owns TLS (L-12)"
+no_network = "no HTTP, WebSocket or gRPC call is made in this file; the core is the only client (L-07)"
+
+[tests]
+header = "cargo xtask check-header compares the extern block's declarations, the ABI version constant and the header's {C_PREFIX}_ABI_VERSION"
+unit = "an inline test drives a HandleAbi table: a status, a JSON record, an unknown enum, a NULL out buffer and a mismatched ABI version"
+contract = "tests/main.rs runs every CorePort method through the real CabiCore on the host triple and asserts the pending map is empty after OPERATION_COMPLETED"
+timeout = "one test asserts a late result is discarded and the pending entry is removed"
+
+[examples]
+extern = '''
+unsafe extern "C" {
+    fn {c_prefix}_core_new(
+        config: *const {c_prefix}_core_config_t,
+        out: *mut *mut {c_prefix}_core_t,
+    ) -> {c_prefix}_status_t;
+}'''
+call = '''
+let request = {c_prefix}_str_t {
+    ptr: request_json.as_ptr(),
+    len: request_json.len(),
+};
+let status = unsafe { {c_prefix}_core_list_tasks(handle.as_ptr(), request, &mut out) };'''
+decode = '''
+if status == {C_PREFIX}_STATUS_OK && !buf.ptr.is_null() {
+    let bytes = unsafe { std::slice::from_raw_parts(buf.ptr, buf.len) };
+    let outcome = json::decode_loan_list(bytes)?;
+}'''
+rule = "design-rules/core/port-and-adapter.toml"

@@ -1,0 +1,1429 @@
+# ============================================================
+# Audio Capture Code Structure
+# ============================================================
+# Browser-native voice notes: getUserMedia, the AudioWorklet, WebCodecs Opus and the Ogg writer.
+# Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
+# _cross_target design-rules and the comment structures of this folder.
+
+[metadata]
+category = "audio"
+layer = "audio"
+description = '''
+Browser-native voice notes: getUserMedia, the AudioWorklet, WebCodecs Opus and the Ogg writer.
+'''
+typescript_type = "class"
+file_pattern = "VoiceRecorder.ts, OggWriter.ts, isOpusCaptureSupported.ts, opus-frames.worklet.ts"
+primary_export = "VoiceRecorder"
+owner = "web/packages/audio/src/capture"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import { MAX_AUDIO_CHUNK_BYTES } from "@{project}/generated-types";
+
+import { OggWriter } from "../ogg/OggWriter";
+import opusFramesWorkletUrl from "../worklet/opus-frames.worklet.ts?worker&url";
+
+const CANCELLED_START_MESSAGE = "The capture was stopped before it started";
+
+const ABORT_ERROR_NAME = "AbortError";
+
+const ALREADY_CAPTURING_MESSAGE = "The recorder is already starting or capturing";
+
+const INVALID_STATE_ERROR_NAME = "InvalidStateError";
+
+const SAMPLE_RATE = 48_000;
+
+const MICROSECONDS_PER_SECOND = 1_000_000;
+
+const OPUS_FRAME_DURATION_US = 20_000;
+
+const PAGE_HIDE_EVENT = "pagehide";
+
+const PROCESSOR_ERROR_EVENT = "processorerror";
+
+type StartResources = {
+  stream: MediaStream | null;
+  context: AudioContext | null;
+  closed: Promise<void>;
+};
+
+type FrameMessage = {
+  readonly level: number;
+  readonly samples: Float32Array<ArrayBuffer>;
+};
+
+type Capture = {
+  readonly stream: MediaStream;
+  readonly context: AudioContext;
+  readonly node: AudioWorkletNode;
+  readonly encoder: AudioEncoder;
+  readonly ogg: OggWriter;
+  readonly timer: ReturnType<typeof setTimeout>;
+  timestampUs: number;
+};
+
+export type RecorderState =
+  | "idle"
+  | "starting"
+  | "recording";
+
+export type VoiceRecorderOptions = {
+  readonly maxDurationMs: number;
+  readonly createScriptUrl?: (url: URL) => string;
+  readonly onLevel?: (level: number) => void;
+  readonly onMaxDurationReached?: () => void;
+  readonly onMaxSizeReached?: () => void;
+};
+
+export class VoiceRecorder {
+  private starting: StartResources | null = null;
+  private capture: Capture | null = null;
+  private recording: Promise<Blob> | null = null;
+  private startGeneration = 0;
+  private closing: Promise<void> = Promise.resolve();
+
+  public constructor(private readonly options: VoiceRecorderOptions) {}
+
+  public get state(): RecorderState {
+    if (this.capture !== null) {
+      return "recording";
+    }
+    return this.starting === null ? "idle" : "starting";
+  }
+
+  public async start(): Promise<void> {
+    if (this.capture !== null || this.starting !== null) {
+      throw new DOMException(ALREADY_CAPTURING_MESSAGE, INVALID_STATE_ERROR_NAME);
+    }
+    this.startGeneration += 1;
+    const generation = this.startGeneration;
+    const starting: StartResources = { stream: null, context: null, closed: Promise.resolve() };
+    this.starting = starting;
+    this.recording = null;
+    window.addEventListener(PAGE_HIDE_EVENT, this.abandon);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      starting.stream = stream;
+      this.ensureCurrent(generation);
+      const context = new AudioContext({ sampleRate: SAMPLE_RATE });
+      starting.context = context;
+      const rawUrl = new URL(opusFramesWorkletUrl, import.meta.url);
+      const workletUrl = this.options.createScriptUrl?.(rawUrl) ?? rawUrl.toString();
+      await context.audioWorklet.addModule(workletUrl);
+      this.ensureCurrent(generation);
+      const source = context.createMediaStreamSource(stream);
+      const workletCtor = globalThis.AudioWorkletNode;
+      const node = new workletCtor(context, "opus-frames");
+      const ogg = new OggWriter();
+      let full = false;
+      const encoder = new AudioEncoder({
+        output: (chunk) => {
+          const packet = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(packet);
+          full ||= ogg.byteLengthWith(packet) > MAX_AUDIO_CHUNK_BYTES;
+          if (full) {
+            this.reachLimit(ogg, this.options.onMaxSizeReached);
+            return;
+          }
+          ogg.pushPacket(packet);
+        },
+        error: this.abandon,
+      });
+      encoder.configure({
+        codec: "opus",
+        sampleRate: SAMPLE_RATE,
+        numberOfChannels: 1,
+        opus: { frameDuration: OPUS_FRAME_DURATION_US },
+      });
+      const timer = setTimeout(() => {
+        this.reachLimit(ogg, this.options.onMaxDurationReached);
+      }, this.options.maxDurationMs);
+      const capture: Capture = { stream, context, node, encoder, ogg, timer, timestampUs: 0 };
+      node.addEventListener(PROCESSOR_ERROR_EVENT, this.abandon);
+      node.port.onmessage = (event: MessageEvent<FrameMessage>) => {
+        this.acceptFrame(capture, event.data);
+      };
+      source.connect(node);
+      this.starting = null;
+      this.capture = capture;
+    } catch (error: unknown) {
+      const cancelled = this.starting !== starting;
+      if (!cancelled) {
+        this.joinShutdown(this.release(starting));
+        this.starting = null;
+        window.removeEventListener(PAGE_HIDE_EVENT, this.abandon);
+      }
+      await this.release(starting);
+      if (cancelled) {
+        this.ensureCurrent(generation);
+      }
+      throw error;
+    }
+  }
+
+  public async stop(): Promise<Blob> {
+    this.startGeneration += 1;
+    const starting = this.starting;
+    if (starting !== null) {
+      this.joinShutdown(this.release(starting));
+      this.starting = null;
+      window.removeEventListener(PAGE_HIDE_EVENT, this.abandon);
+    }
+    const recording = this.endCapture() ?? this.recording ?? emptyRecording();
+    await this.closing;
+    return recording;
+  }
+
+  private readonly abandon = (): void => {
+    void this.stop();
+  };
+
+  private ensureCurrent(generation: number): void {
+    if (generation !== this.startGeneration) {
+      throw new DOMException(CANCELLED_START_MESSAGE, ABORT_ERROR_NAME);
+    }
+  }
+
+  private release(starting: StartResources): Promise<void> {
+    starting.stream?.getTracks().forEach((track) => track.stop());
+    starting.stream = null;
+    const context = starting.context;
+    starting.context = null;
+    if (context !== null) {
+      starting.closed = context.close().catch(() => undefined);
+    }
+    return starting.closed;
+  }
+
+  private joinShutdown(closed: Promise<void>): void {
+    this.closing = Promise.all([this.closing, closed]).then(() => undefined);
+  }
+
+  private acceptFrame(capture: Capture, frame: FrameMessage): void {
+    if (this.capture !== capture) {
+      return;
+    }
+    this.options.onLevel?.(frame.level);
+    const audioDataCtor = globalThis.AudioData;
+    const data = new audioDataCtor({
+      format: "f32",
+      sampleRate: SAMPLE_RATE,
+      numberOfChannels: 1,
+      numberOfFrames: frame.samples.length,
+      timestamp: capture.timestampUs,
+      data: frame.samples,
+    });
+    const durationUs = (frame.samples.length * MICROSECONDS_PER_SECOND) / SAMPLE_RATE;
+    capture.timestampUs += Math.round(durationUs);
+    capture.encoder.encode(data);
+    data.close();
+  }
+
+  private reachLimit(ogg: OggWriter, notify: (() => void) | undefined): void {
+    if (this.capture?.ogg !== ogg) {
+      return;
+    }
+    void this.endCapture();
+    notify?.();
+  }
+
+  private endCapture(): Promise<Blob> | undefined {
+    const capture = this.capture;
+    if (capture === null) {
+      return undefined;
+    }
+    this.capture = null;
+    clearTimeout(capture.timer);
+    window.removeEventListener(PAGE_HIDE_EVENT, this.abandon);
+    capture.node.removeEventListener(PROCESSOR_ERROR_EVENT, this.abandon);
+    capture.node.port.onmessage = null;
+    capture.node.disconnect();
+    capture.stream.getTracks().forEach((track) => track.stop());
+    this.joinShutdown(capture.context.close().catch(() => undefined));
+    this.recording = finishRecording(capture);
+    return this.recording;
+  }
+}
+
+async function finishRecording(capture: Capture): Promise<Blob> {
+  try {
+    await capture.encoder.flush();
+  } catch {
+  }
+  if (capture.encoder.state !== "closed") {
+    capture.encoder.close();
+  }
+  return capture.ogg.finish();
+}
+
+function emptyRecording(): Promise<Blob> {
+  return Promise.resolve(new OggWriter().finish());
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = [
+  "VoiceRecorderOptions",
+  "RecorderState",
+]
+barrel = '''
+export { VoiceRecorder } from "./capture/VoiceRecorder";
+export type { RecorderState, VoiceRecorderOptions } from "./capture/VoiceRecorder";
+export { isOpusCaptureSupported } from "./encoder/isOpusCaptureSupported";
+export { OggWriter } from "./ogg/OggWriter";
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["@{project}/*", "relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+first_party = "the generated MAX_AUDIO_CHUNK_BYTES limit only"
+
+relative = "the in-repo Ogg writer and the worklet entry as a Vite `?worker&url` import only; opus-frames.worklet.ts imports nothing and declares the two AudioWorkletGlobalScope names it uses"
+
+bundled_worklet = "The worklet entry is imported as `../worklet/opus-frames.worklet.ts?worker&url`, so Vite emits it as its own JS bundle; the recorder resolves the URL against import.meta.url and passes it through the injected Trusted Types createScriptUrl callback before audioWorklet.addModule. The package tsconfig's types include vite/client, which declares the `?worker&url` module."
+
+[imports.forbidden]
+paths = [
+  "a wasm codec",
+  "a MediaRecorder path when Opus capture is supported",
+  "a recording stored in browser storage",
+]
+reason = '''
+The layer, package and owner rules of this target forbid the entry.
+'''
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/audio/_template/audio/"
+use_comment_structure = true
+elements = [
+  "file",
+  "type",
+  "union",
+  "method",
+  "function",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Bounded Context",
+  "Team",
+  "Properties",
+  "Invariants",
+  "Variants",
+  "Unknown Handling",
+  "Rendering",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
+design_rules = [
+  ".code-generation-config/stack/react-web/design-rules/_cross_cutting/layer-dependencies.toml",
+  ".code-generation-config/stack/react-web/design-rules/_cross_cutting/security-headers.toml",
+]
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Voice Note Recorder
+Declares the voice recorder: it captures mono audio, takes 20 ms frames from the opus-frames
+AudioWorklet, encodes them as Opus through WebCodecs, writes Ogg pages and returns one `audio/ogg`
+blob matching the wire format. It enforces both generated limits itself: the duration timer and
+the Ogg size check end the capture, release the microphone and keep the finished recording for
+`stop()` before the optional callbacks run, so no capture outlives its cap and no blob exceeds
+MAX_AUDIO_CHUNK_BYTES. A `start()` reserves its place, and listens for `pagehide`, before the
+permission prompt, so an overlapping `start()` rejects at once and a hidden page cancels the start
+or ends the capture; a `processorerror` from the worklet ends it too. A `stop()` during the prompt
+or while the worklet module loads releases what the start acquired; a failed start joins its
+context close into the shutdown promise before it gives up its reservation; and every concurrent
+`stop()` receives the one in-flight recording of its capture after every pending close settled.
+
+## Provides
+- `VoiceRecorder`: the capture pipeline with its start, stop and limit handling,
+- `RecorderState`: the recorder's idle, starting or recording state the record control renders,
+- `VoiceRecorderOptions`: its options type, the duration cap, the script-URL helper and the
+  callbacks.
+
+## Architecture Layer: Audio (package)
+## Bounded Context: voice-note
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { MAX_AUDIO_CHUNK_BYTES } from "@{project}/generated-types";
+
+import { OggWriter } from "../ogg/OggWriter";
+import opusFramesWorkletUrl from "../worklet/opus-frames.worklet.ts?worker&url";
+
+/**
+ * The cancelled start's message - a stop() during setup rejects the start with it.
+ * Used by: ensureCurrent, inside the AbortError it throws
+ */
+const CANCELLED_START_MESSAGE = "The capture was stopped before it started";
+
+/**
+ * The DOMException name, "AbortError" - a cancelled start rejects like an aborted fetch.
+ * Used by: ensureCurrent, for a start that stop() superseded
+ */
+const ABORT_ERROR_NAME = "AbortError";
+
+/**
+ * The overlapping start's message - a second start() is refused before it prompts.
+ * Used by: start(), inside the InvalidStateError it throws
+ */
+const ALREADY_CAPTURING_MESSAGE = "The recorder is already starting or capturing";
+
+/**
+ * The DOMException name, "InvalidStateError" - the platform name for a busy object.
+ * Used by: start(), for a start while one is pending or a capture runs
+ */
+const INVALID_STATE_ERROR_NAME = "InvalidStateError";
+
+/**
+ * The capture's sample rate, 48_000 Hz - the rate of Opus and of the Ogg stream's OpusHead.
+ * Used by: start(), for the AudioContext and the encoder, and acceptFrame's timestamps
+ */
+const SAMPLE_RATE = 48_000;
+
+/**
+ * Microseconds per second, 1_000_000 - WebCodecs timestamps are microseconds.
+ * Used by: acceptFrame, which advances each frame's timestamp by its duration
+ */
+const MICROSECONDS_PER_SECOND = 1_000_000;
+
+/**
+ * The Opus frame duration, 20_000 microseconds - the worklet posts 20 ms frames.
+ * Used by: start(), in the AudioEncoder's opus configuration
+ */
+const OPUS_FRAME_DURATION_US = 20_000;
+
+/**
+ * The page lifecycle event, "pagehide" - a hidden or unloading page ends the capture.
+ * Used by: start(), which listens from its reservation, and stop() and endCapture, which detach
+ */
+const PAGE_HIDE_EVENT = "pagehide";
+
+/**
+ * The worklet failure event, "processorerror" - a throwing processor ends the capture.
+ * Used by: start(), which listens on the node, and endCapture, which detaches
+ */
+const PROCESSOR_ERROR_EVENT = "processorerror";
+
+/** One pending start, reserved before the permission prompt until its capture graph runs. */
+type StartResources = {
+  /** The microphone stream once permission is granted; null before then and once released. */
+  stream: MediaStream | null;
+  /** The audio context the start created; null before it exists and once its close has begun. */
+  context: AudioContext | null;
+  /** Settles when the close of the start's context has finished, at once when it has none. */
+  closed: Promise<void>;
+};
+
+/** One message of the opus-frames worklet: a 20 ms frame of mono samples and its peak level. */
+type FrameMessage = {
+  /** The frame's peak absolute sample, from 0 to 1, for the live input meter. */
+  readonly level: number;
+  /** The frame's 960 mono samples at 48 kHz, transferred by the worklet. */
+  readonly samples: Float32Array<ArrayBuffer>;
+};
+
+/** The one live capture: its graph, its encoder, its own Ogg writer, its timer and timestamp. */
+type Capture = {
+  /** The microphone stream whose tracks the capture stops when it ends. */
+  readonly stream: MediaStream;
+  /** The audio context the capture closes, joined into the shutdown promise, when it ends. */
+  readonly context: AudioContext;
+  /** The opus-frames worklet node that posts the frames and may raise processorerror. */
+  readonly node: AudioWorkletNode;
+  /** The WebCodecs Opus encoder the frames go to; flushed and closed when the capture ends. */
+  readonly encoder: AudioEncoder;
+  /** This capture's own Ogg writer, so a later capture never writes into its recording. */
+  readonly ogg: OggWriter;
+  /** The duration-cap timer that ends the capture at maxDurationMs, cleared when it ends. */
+  readonly timer: ReturnType<typeof setTimeout>;
+  /** The next frame's timestamp in microseconds, advanced by every encoded frame. */
+  timestampUs: number;
+};
+
+/**
+ * Purpose:
+ * The recorder's observable state, a closed union of three literals, so the record control shows
+ * its start, busy or stop action without reading the capture graph: idle, starting while a
+ * reserved start waits for permission or its worklet module, or recording.
+ *
+ * Variants:
+ * - `"idle"`: no capture runs and none is starting, so the next `start()` may begin one,
+ * - `"starting"`: a start is reserved and waits for permission or its worklet module, so another
+ *   `start()` rejects,
+ * - `"recording"`: the capture graph runs and its frames are encoded into the Ogg stream.
+ *
+ * Unknown Handling:
+ * No value comes from the wire: the getter derives it from the reserved start and the live
+ * capture on every read, so no fourth state can occur and an exhaustive `switch` covers it.
+ *
+ * Rendering:
+ * The record control offers start on `idle`, a busy indicator on `starting` and stop on
+ * `recording`.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RecorderState =
+  /** No capture runs and none is starting, so the next `start()` may begin one. */
+  | "idle"
+  /** A start is reserved and waits for permission or its worklet module; `start()` rejects. */
+  | "starting"
+  /** The capture graph runs and its frames are encoded into the Ogg stream until a stop. */
+  | "recording";
+
+/**
+ * Purpose:
+ * The construction options of the voice recorder: the duration cap the recorder enforces on its
+ * own, the injected Trusted Types helper for the worklet URL and the optional callbacks that report
+ * the input level and each limit after the capture has already stopped.
+ *
+ * Properties:
+ * - `maxDurationMs`: the generated audio duration cap in ms, enforced by the recorder's own timer,
+ * - `createScriptUrl`: injected Trusted Types script-URL helper (`apps/web` passes
+ *   `createWorkerScriptUrl` from `@{project}/wasm-redactor` so only one `"wasm-worker"` policy
+ *   is ever created per document),
+ * - `onLevel`: the optional live input-level callback, called with each worklet frame's level,
+ * - `onMaxDurationReached`: optional callback run after the duration cap stopped the capture,
+ * - `onMaxSizeReached`: optional callback run after the next packet would have made the Ogg blob
+ *   exceed MAX_AUDIO_CHUNK_BYTES and the capture stopped.
+ *
+ * Invariants:
+ * The recorder never runs longer than `maxDurationMs` or past MAX_AUDIO_CHUNK_BYTES with or
+ * without a callback, creates no Trusted Types policy of its own and stops every track on
+ * `stop()`, a limit, an error, `processorerror` or `pagehide`.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type VoiceRecorderOptions = {
+  /** The generated audio duration cap in ms, enforced by the recorder's own timer. */
+  readonly maxDurationMs: number;
+  /** The injected Trusted Types script-URL helper, so the app creates one worker policy only. */
+  readonly createScriptUrl?: (url: URL) => string;
+  /** The optional live input-level callback, called with each worklet frame's peak level. */
+  readonly onLevel?: (level: number) => void;
+  /** Optional callback run after the duration cap stopped the capture. */
+  readonly onMaxDurationReached?: () => void;
+  /** The optional callback run after the size limit stopped the capture before the next packet. */
+  readonly onMaxSizeReached?: () => void;
+};
+
+/**
+ * Purpose:
+ * Captures mono audio through the opus-frames AudioWorklet and the WebCodecs Opus encoder, muxing
+ * the packets into the capture's own `OggWriter` and stopping every media track and `AudioContext`
+ * on `stop()`, a limit, an encoder error, a `processorerror`, a `pagehide` or a failed or cancelled
+ * start.
+ *
+ * Properties:
+ * - `options`: the duration cap, the injected `createScriptUrl` helper and the optional level and
+ *   limit callbacks,
+ * - `starting`: the one pending start, reserved before the permission prompt, with the stream and
+ *   context it acquired, which `stop()` releases at once,
+ * - `capture`: the live capture's graph, encoder, Ogg writer and timer; null while none runs,
+ * - `recording`: the one in-flight or finished recording of the last capture, which every
+ *   `stop()` returns until the next `start()`,
+ * - `startGeneration`: bumped by every `start()` and `stop()`, so a superseded start gives up,
+ * - `closing`: the one shutdown promise joining every pending `AudioContext.close()`, which every
+ *   concurrent `stop()` awaits before it resolves with the recording.
+ *
+ * Invariants:
+ * No media track, timer, listener, encoder or AudioContext remains open after `stop()`, a limit,
+ * an error, `pagehide`, unmount or sign-out; a cancelled or failed start releases what it acquired
+ * and joins its close before it gives up its reservation; one capture finishes one recording,
+ * which every concurrent `stop()` shares; no audio is persisted to browser storage.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export class VoiceRecorder {
+  private starting: StartResources | null = null;
+  private capture: Capture | null = null;
+  private recording: Promise<Blob> | null = null;
+  private startGeneration = 0;
+  private closing: Promise<void> = Promise.resolve();
+
+  /**
+   * Purpose:
+   * Creates an idle recorder with its duration cap, optional script URL helper and callbacks; it
+   * opens nothing until `start()`, so constructing a recorder never prompts for the microphone or
+   * creates an audio context.
+   *
+   * Parameters:
+   * - `options`: the capture settings, the injected script-URL helper and the optional level and
+   *   limit callbacks.
+   *
+   * Returns:
+   * A `VoiceRecorder` ready for `start()`, with no capture and no recording.
+   *
+   * Errors:
+   * None - capture setup errors are raised by `start()`.
+   *
+   * Side Effects:
+   * None - each capture creates its own Ogg writer when `start()` runs.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The browser's main thread, before starting audio capture.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public constructor(private readonly options: VoiceRecorderOptions) {}
+
+  /**
+   * Purpose:
+   * The recorder's current state, read by the record control on each render: `recording` while
+   * the capture graph runs, `starting` while a reserved start waits for permission or its worklet
+   * module, and `idle` otherwise, so the control never offers a second start.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * The `RecorderState` derived from the live capture and the reserved start at this moment.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * None - it reads two private fields and changes nothing.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, from the record control's render or event handler.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public get state(): RecorderState {
+    if (this.capture !== null) {
+      return "recording";
+    }
+    return this.starting === null ? "idle" : "starting";
+  }
+
+  /**
+   * Purpose:
+   * Starts one capture: reserves it and listens for `pagehide` before the permission prompt,
+   * requests mono audio with the browser's echo and noise processing, loads the bundled worklet
+   * module through the injected Trusted Types `createScriptUrl` callback, then wires the worklet's
+   * frames to a WebCodecs Opus encoder and the encoder's packets to the capture's own Ogg writer.
+   *
+   * Parameters:
+   * None - it reads the options the constructor received.
+   *
+   * Returns:
+   * A promise that settles when the capture graph is running.
+   *
+   * Errors:
+   * `NotAllowedError` when microphone permission is refused; an `AbortError` when `stop()` or a
+   * `pagehide` cancelled it during setup; an `InvalidStateError`, before any prompt, while another
+   * start is pending or a capture is running; any worklet, context or encoder failure stops all
+   * tracks and joins the `AudioContext` close into the shutdown promise before it rethrows that
+   * failure, even when a `stop()` arrives while the close is still pending.
+   *
+   * Side Effects:
+   * Reserves the start, adds the `pagehide` listener, then opens the microphone, an AudioContext,
+   * an AudioWorkletNode with its `processorerror` listener, an AudioEncoder and a max-duration
+   * timer; releases all of them and both listeners on failure, cancellation, a limit or `stop()`.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread; the frames come from the audio rendering thread and the encoder's queue.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async start(): Promise<void> {
+    if (this.capture !== null || this.starting !== null) {
+      throw new DOMException(ALREADY_CAPTURING_MESSAGE, INVALID_STATE_ERROR_NAME);
+    }
+    this.startGeneration += 1;
+    const generation = this.startGeneration;
+    const starting: StartResources = { stream: null, context: null, closed: Promise.resolve() };
+    this.starting = starting;
+    this.recording = null;
+    window.addEventListener(PAGE_HIDE_EVENT, this.abandon);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+      });
+      starting.stream = stream;
+      this.ensureCurrent(generation);
+      const context = new AudioContext({ sampleRate: SAMPLE_RATE });
+      starting.context = context;
+      const rawUrl = new URL(opusFramesWorkletUrl, import.meta.url);
+      const workletUrl = this.options.createScriptUrl?.(rawUrl) ?? rawUrl.toString();
+      await context.audioWorklet.addModule(workletUrl);
+      this.ensureCurrent(generation);
+      const source = context.createMediaStreamSource(stream);
+      const workletCtor = globalThis.AudioWorkletNode;
+      const node = new workletCtor(context, "opus-frames");
+      const ogg = new OggWriter();
+      let full = false;
+      const encoder = new AudioEncoder({
+        output: (chunk) => {
+          const packet = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(packet);
+          full ||= ogg.byteLengthWith(packet) > MAX_AUDIO_CHUNK_BYTES;
+          if (full) {
+            this.reachLimit(ogg, this.options.onMaxSizeReached);
+            return;
+          }
+          ogg.pushPacket(packet);
+        },
+        error: this.abandon,
+      });
+      encoder.configure({
+        codec: "opus",
+        sampleRate: SAMPLE_RATE,
+        numberOfChannels: 1,
+        opus: { frameDuration: OPUS_FRAME_DURATION_US },
+      });
+      const timer = setTimeout(() => {
+        this.reachLimit(ogg, this.options.onMaxDurationReached);
+      }, this.options.maxDurationMs);
+      const capture: Capture = { stream, context, node, encoder, ogg, timer, timestampUs: 0 };
+      node.addEventListener(PROCESSOR_ERROR_EVENT, this.abandon);
+      node.port.onmessage = (event: MessageEvent<FrameMessage>) => {
+        this.acceptFrame(capture, event.data);
+      };
+      source.connect(node);
+      this.starting = null;
+      this.capture = capture;
+    } catch (error: unknown) {
+      const cancelled = this.starting !== starting;
+      if (!cancelled) {
+        this.joinShutdown(this.release(starting));
+        this.starting = null;
+        window.removeEventListener(PAGE_HIDE_EVENT, this.abandon);
+      }
+      await this.release(starting);
+      if (cancelled) {
+        this.ensureCurrent(generation);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Purpose:
+   * Ends the capture and resolves with the finished `audio/ogg` Blob: it cancels a start still
+   * waiting for permission or for its worklet module, ends a running capture, or returns the
+   * recording a limit, a `pagehide` or a worklet failure already finished, so every caller,
+   * concurrent ones included, receives the same recording and no microphone track or audio context
+   * outlives the returned promise.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * A promise resolving to the capture's encoded `audio/ogg` Blob, the same one for every
+   * concurrent `stop()`, or an empty stream when nothing was recorded.
+   *
+   * Errors:
+   * None - a failed encoder flush keeps the packets already written, and `AudioContext.close()`
+   * teardown errors are swallowed only after every track is stopped.
+   *
+   * Side Effects:
+   * Cancels a pending start and releases the stream and context it already acquired, removes the
+   * `pagehide` and `processorerror` listeners, clears the timer, disconnects the worklet node,
+   * stops every MediaStreamTrack, flushes and closes the encoder and closes the AudioContext,
+   * joining each close into the one shutdown promise that every concurrent `stop()` awaits.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, from the recorder control, unmount, the sign-out flow or a page lifecycle or
+   * worklet failure event.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async stop(): Promise<Blob> {
+    this.startGeneration += 1;
+    const starting = this.starting;
+    if (starting !== null) {
+      this.joinShutdown(this.release(starting));
+      this.starting = null;
+      window.removeEventListener(PAGE_HIDE_EVENT, this.abandon);
+    }
+    const recording = this.endCapture() ?? this.recording ?? emptyRecording();
+    await this.closing;
+    return recording;
+  }
+
+  /** Cancels the pending start or ends the capture when the page hides or the worklet fails. */
+  private readonly abandon = (): void => {
+    void this.stop();
+  };
+
+  /** Throws an AbortError when `stop()` or a newer `start()` superseded this start. */
+  private ensureCurrent(generation: number): void {
+    if (generation !== this.startGeneration) {
+      throw new DOMException(CANCELLED_START_MESSAGE, ABORT_ERROR_NAME);
+    }
+  }
+
+  /** Stops a start's tracks and closes its context, each once; settles when that close does. */
+  private release(starting: StartResources): Promise<void> {
+    starting.stream?.getTracks().forEach((track) => track.stop());
+    starting.stream = null;
+    const context = starting.context;
+    starting.context = null;
+    if (context !== null) {
+      starting.closed = context.close().catch(() => undefined);
+    }
+    return starting.closed;
+  }
+
+  /** Joins one context close into the shutdown promise that every concurrent stop() awaits. */
+  private joinShutdown(closed: Promise<void>): void {
+    this.closing = Promise.all([this.closing, closed]).then(() => undefined);
+  }
+
+  /** Meters one worklet frame and encodes it, unless its capture has already ended. */
+  private acceptFrame(capture: Capture, frame: FrameMessage): void {
+    if (this.capture !== capture) {
+      return;
+    }
+    this.options.onLevel?.(frame.level);
+    const audioDataCtor = globalThis.AudioData;
+    const data = new audioDataCtor({
+      format: "f32",
+      sampleRate: SAMPLE_RATE,
+      numberOfChannels: 1,
+      numberOfFrames: frame.samples.length,
+      timestamp: capture.timestampUs,
+      data: frame.samples,
+    });
+    const durationUs = (frame.samples.length * MICROSECONDS_PER_SECOND) / SAMPLE_RATE;
+    capture.timestampUs += Math.round(durationUs);
+    capture.encoder.encode(data);
+    data.close();
+  }
+
+  /** Ends the capture that writes into `ogg` at a limit, keeps its recording and notifies. */
+  private reachLimit(ogg: OggWriter, notify: (() => void) | undefined): void {
+    if (this.capture?.ogg !== ogg) {
+      return;
+    }
+    void this.endCapture();
+    notify?.();
+  }
+
+  /** Ends the live capture once, detaching every listener, and keeps its one recording promise. */
+  private endCapture(): Promise<Blob> | undefined {
+    const capture = this.capture;
+    if (capture === null) {
+      return undefined;
+    }
+    this.capture = null;
+    clearTimeout(capture.timer);
+    window.removeEventListener(PAGE_HIDE_EVENT, this.abandon);
+    capture.node.removeEventListener(PROCESSOR_ERROR_EVENT, this.abandon);
+    capture.node.port.onmessage = null;
+    capture.node.disconnect();
+    capture.stream.getTracks().forEach((track) => track.stop());
+    this.joinShutdown(capture.context.close().catch(() => undefined));
+    this.recording = finishRecording(capture);
+    return this.recording;
+  }
+}
+
+/** Flushes a capture's encoder into its Ogg writer, closes the encoder and finishes the Blob. */
+async function finishRecording(capture: Capture): Promise<Blob> {
+  try {
+    await capture.encoder.flush();
+  } catch {
+    // A failed or already-closed encoder keeps every packet it wrote before the failure.
+  }
+  if (capture.encoder.state !== "closed") {
+    capture.encoder.close();
+  }
+  return capture.ogg.finish();
+}
+
+/** The recording of a stop() with no capture: an empty Ogg stream with one silence packet. */
+function emptyRecording(): Promise<Blob> {
+  return Promise.resolve(new OggWriter().finish());
+}
+'''
+
+output_example_worklet = '''
+/*
+# Opus Frames Worklet
+The voice recorder's AudioWorklet processor, registered as `opus-frames`. It runs on the audio
+rendering thread, gathers the mono input into 20 ms frames of 960 samples at 48 kHz and posts each
+frame with its peak level to the recorder through the node's port, transferring the frame's
+buffer. The recorder meters the level and encodes the frame with WebCodecs on the main thread,
+because the worklet scope has no encoder. It uses no DOM API and no codec, declares the two
+worklet-scope names it needs because TypeScript ships no AudioWorklet library, and Vite emits it as
+its own JS bundle through the recorder's `?worker&url` import.
+
+## Provides
+- the `opus-frames` AudioWorkletProcessor (the module exports nothing and is loaded only by
+  `audioWorklet.addModule`).
+
+## Architecture Layer: Audio (package)
+## Bounded Context: voice-note
+## Team: AI Developer
+
+Created_on: 8th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+/**
+ * The worklet scope's processor base class - TypeScript ships no AudioWorklet library to name it.
+ * Used by: OpusFramesProcessor, which extends it for the node's message port
+ */
+declare const AudioWorkletProcessor: new () => { readonly port: MessagePort };
+
+/** The AudioWorkletGlobalScope's registration call, which binds a processor class to a name. */
+declare function registerProcessor(
+  name: string,
+  processor: new () => { process(inputs: Float32Array[][]): boolean },
+): void;
+
+/**
+ * The samples in one 20 ms frame at 48 kHz, 960 - the frame the Opus encoder takes whole.
+ * Used by: OpusFramesProcessor, which fills and posts frames of exactly this length
+ */
+const FRAME_SAMPLES = 960;
+
+/**
+ * The processor name, "opus-frames" - VoiceRecorder creates its AudioWorkletNode with it.
+ * Used by: the registerProcessor call at the end of this module
+ */
+const PROCESSOR_NAME = "opus-frames";
+
+/** Gathers the mono input into 960-sample frames and posts each one with its peak level. */
+class OpusFramesProcessor extends AudioWorkletProcessor {
+  private frame = new Float32Array(FRAME_SAMPLES);
+  private filled = 0;
+
+  /** Copies one render quantum into the current frame, posting each frame it completes. */
+  public process(inputs: Float32Array[][]): boolean {
+    const channel = inputs[0]?.[0];
+    if (channel === undefined) {
+      return true;
+    }
+    let offset = 0;
+    while (offset < channel.length) {
+      const count = Math.min(channel.length - offset, FRAME_SAMPLES - this.filled);
+      this.frame.set(channel.subarray(offset, offset + count), this.filled);
+      this.filled += count;
+      offset += count;
+      if (this.filled === FRAME_SAMPLES) {
+        this.post();
+      }
+    }
+    return true;
+  }
+
+  /** Posts the full frame with its peak level, transferring its buffer, and starts a new one. */
+  private post(): void {
+    const samples = this.frame;
+    let level = 0;
+    for (const sample of samples) {
+      level = Math.max(level, Math.abs(sample));
+    }
+    this.port.postMessage({ level, samples }, [samples.buffer]);
+    this.frame = new Float32Array(FRAME_SAMPLES);
+    this.filled = 0;
+  }
+}
+
+registerProcessor(PROCESSOR_NAME, OpusFramesProcessor);
+
+export {};
+'''
+
+output_example_ogg_writer = '''
+/*
+# Ogg Opus Writer
+In-repo Ogg page writer that frames encoded Opus packets into an `audio/ogg` Blob matching the
+wire contract's audio format without shipping a WASM or JS codec library. Every packet gets its
+own page or pages with exact lacing, the OpusTags page always clears end of stream, an empty
+recording still ends with one silence packet on an end-of-stream page at granule 0, and the writer
+reports the exact finished size a further packet would produce, so the recorder can stop before
+the generated MAX_AUDIO_CHUNK_BYTES limit.
+
+## Provides
+- `OggWriter`: the in-memory Ogg page accumulator, size projection and Blob builder.
+
+## Architecture Layer: Audio (package)
+## Bounded Context: voice-note
+## Team: AI Developer
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+/**
+ * The mono OpusHead packet's size, 19 bytes - RFC 7845's identification header.
+ * Used by: OggWriter, which writes the head page and counts its bytes
+ */
+const OPUS_HEAD_BYTES = 19;
+
+/**
+ * The minimal OpusTags packet's size, 16 bytes - an empty vendor and no comments.
+ * Used by: OggWriter, which writes the tags page and counts its bytes
+ */
+const OPUS_TAGS_BYTES = 16;
+
+/**
+ * Purpose:
+ * Frames mono 20 ms Opus packets as one Ogg logical stream per call to `finish()`, and keeps a
+ * running count of the page bytes those packets need, so the finished size of the stream is
+ * known before a packet is accepted.
+ *
+ * Properties:
+ * - `packets`: the copied packets of the current recording, in capture order,
+ * - `packetPageBytes`: the page headers, lacing values and payload bytes they will occupy.
+ *
+ * Invariants:
+ * Buffers packets strictly in memory (never IndexedDB or Cache API), resets both fields on
+ * `finish()`, and `byteLengthWith` always equals the size `finish()` would then produce.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export class OggWriter {
+  private readonly packets: Uint8Array<ArrayBuffer>[] = [];
+  private packetPageBytes = 0;
+
+  /**
+   * Purpose:
+   * Copies one encoded 20 ms Opus packet so the encoder can reuse its buffer, and adds the page
+   * bytes the packet will occupy to the running size, so the next size projection stays exact.
+   *
+   * Parameters:
+   * - `packet`: the encoded 20 ms Opus packet bytes, starting with its TOC byte.
+   *
+   * Returns:
+   * Nothing; the copied packet joins the current recording in order.
+   *
+   * Errors:
+   * Throws RangeError if the packet is empty and has no Opus TOC byte.
+   *
+   * Side Effects:
+   * Appends a copy of the packet and grows the running page-byte count.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, from the recorder's worklet message handler.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public pushPacket(packet: Uint8Array): void {
+    if (packet.length === 0) {
+      throw new RangeError("An Opus packet must contain a TOC byte");
+    }
+    this.packets.push(new Uint8Array(packet));
+    this.packetPageBytes += oggPacketBytes(packet.length);
+  }
+
+  /**
+   * Purpose:
+   * Projects the exact size of the blob `finish()` would return if `packet` were pushed next: the
+   * OpusHead and OpusTags pages, every buffered packet's pages and this packet's page headers,
+   * lacing values and payload, so the recorder can refuse it before the limit is crossed.
+   *
+   * Parameters:
+   * - `packet`: the encoded Opus packet the recorder is about to accept.
+   *
+   * Returns:
+   * The finished stream's byte length including this packet, as a whole number of bytes.
+   *
+   * Errors:
+   * None - the projection is pure arithmetic over the packet lengths.
+   *
+   * Side Effects:
+   * None - nothing is buffered and the running count is unchanged.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, before every `pushPacket` call of the recorder.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public byteLengthWith(packet: Uint8Array): number {
+    return (
+      oggPacketBytes(OPUS_HEAD_BYTES) +
+      oggPacketBytes(OPUS_TAGS_BYTES) +
+      this.packetPageBytes +
+      oggPacketBytes(packet.length)
+    );
+  }
+
+  /**
+   * Purpose:
+   * Writes OpusHead, OpusTags and the buffered audio, marking the final page as end of stream; an
+   * empty recording gets one silence packet on an end-of-stream page at granule 0, so every
+   * result is a stream a decoder accepts.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * The finished `audio/ogg` Blob holding one complete Ogg Opus logical stream.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * Clears the buffered packets and the running page-byte count after constructing the Blob.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, when the recorder ends a capture.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public finish(): Blob {
+    const serial = new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0);
+    const pages: Uint8Array<ArrayBuffer>[] = [];
+    const text = new TextEncoder();
+    const head = new Uint8Array(OPUS_HEAD_BYTES);
+    head.set(text.encode("OpusHead"));
+    head[8] = 1; // Opus identification header version.
+    head[9] = 1; // Mono, with mapping family 0, zero pre-skip and zero output gain.
+    new DataView(head.buffer).setUint32(12, 48_000, true);
+    appendOggPacket(pages, serial, head, 0n, 0x02);
+
+    const tags = new Uint8Array(OPUS_TAGS_BYTES); // Empty vendor string and zero user comments.
+    tags.set(text.encode("OpusTags"));
+    appendOggPacket(pages, serial, tags, 0n, 0);
+    if (this.packets.length === 0) {
+      // RFC 7845 requires an audio page. Trim a 20 ms silence frame to granule 0.
+      appendOggPacket(pages, serial, new Uint8Array([0xf8, 0xff, 0xfe]), 0n, 0x04);
+    } else {
+      this.packets.forEach((packet, index) => {
+        const granule = BigInt(index + 1) * 960n;
+        const flags = index === this.packets.length - 1 ? 0x04 : 0;
+        appendOggPacket(pages, serial, packet, granule, flags);
+      });
+    }
+    const blob = new Blob(pages, { type: "audio/ogg" });
+    this.packets.length = 0;
+    this.packetPageBytes = 0;
+    return blob;
+  }
+}
+
+/** Counts one packet's bytes once laced: 27 per page header, one per lacing value, the payload. */
+function oggPacketBytes(length: number): number {
+  const laces = Math.floor(length / 255) + 1;
+  return Math.ceil(laces / 255) * 27 + laces + length;
+}
+
+/** Laces one packet across pages, recording its granule only on the page where it ends. */
+function appendOggPacket(
+  pages: Uint8Array<ArrayBuffer>[],
+  serial: number,
+  packet: Uint8Array,
+  granule: bigint,
+  flags: number,
+): void {
+  // Even an exact multiple of 255 needs a final lace shorter than 255.
+  const totalLaces = Math.floor(packet.length / 255) + 1;
+  for (let first = 0; first < totalLaces; first += 255) {
+    const count = Math.min(255, totalLaces - first);
+    const last = first + count === totalLaces;
+    const payload = packet.subarray(first * 255, (first + count) * 255);
+    const page = new Uint8Array(27 + count + payload.length);
+    const header = new DataView(page.buffer);
+    page.set([0x4f, 0x67, 0x67, 0x53]); // OggS, followed by version 0.
+    page[5] = (first === 0 ? flags & 0x02 : 0x01) | (last ? flags & 0x04 : 0);
+    header.setBigInt64(6, last ? granule : -1n, true);
+    header.setUint32(14, serial, true);
+    header.setUint32(18, pages.length, true);
+    page[26] = count;
+    page.fill(255, 27, 27 + count);
+    if (last) {
+      page[26 + count] = packet.length % 255;
+    }
+    page.set(payload, 27 + count);
+    header.setUint32(22, oggChecksum(page), true);
+    pages.push(page);
+  }
+}
+
+/** Computes the non-reflected Ogg CRC with the page checksum field still zeroed. */
+function oggChecksum(page: Uint8Array): number {
+  let crc = 0;
+  for (const byte of page) {
+    crc ^= byte << 24;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc & 0x80000000) === 0 ? crc << 1 : (crc << 1) ^ 0x04c11db7;
+    }
+  }
+  return crc >>> 0;
+}
+'''
+
+output_example_support = '''
+/*
+# Is Opus Capture Supported
+Reports whether the browser can encode Opus through WebCodecs, so the recorder can choose its path:
+the WebCodecs encoder when `AudioEncoder` accepts mono 48 kHz Opus, the MediaRecorder Ogg fallback
+when only that is available, or a hidden recorder with an explanation. It asks the browser once
+per call, keeps no cache and never opens the microphone, so checking support cannot prompt for a
+permission or start a capture.
+
+## Provides
+- `isOpusCaptureSupported`: the WebCodecs Opus capability predicate the recorder control reads
+  before it renders.
+
+## Architecture Layer: Audio
+## Bounded Context: voice-note
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+/**
+ * Purpose:
+ * Reports whether the browser can encode Opus through WebCodecs, so the recorder chooses the
+ * WebCodecs path, the MediaRecorder fallback, or hides the control with an explanation before
+ * any permission prompt.
+ *
+ * Parameters:
+ * None - it reads the browser's codec support.
+ *
+ * Returns: A promise resolving to true when `AudioEncoder` supports Opus, false otherwise.
+ *
+ * Errors: None - an unsupported browser or rejected codec check returns false.
+ *
+ * Side Effects: None.
+ *
+ * Type Parameters: None
+ *
+ * Execution Context: The main thread, before the recorder is created.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function isOpusCaptureSupported(): Promise<boolean> {
+  if (typeof AudioEncoder === "undefined") {
+    return false;
+  }
+  try {
+    const support = await AudioEncoder.isConfigSupported({
+      codec: "opus",
+      sampleRate: 48_000,
+      numberOfChannels: 1,
+    });
+    return support.supported === true;
+  } catch {
+    return false;
+  }
+}
+'''
+
+[quick_check]
+check = '''
+✅ Is src/worklet/opus-frames.worklet.ts the real processor: 960-sample frames with a peak level,
+   posted with a transferred buffer, and no DOM API or codec?
+✅ Does the recorder encode the worklet's frames with WebCodecs into the capture's own Ogg writer?
+✅ Does a failed start join its context close before it gives up the reservation, so every
+   concurrent stop() waits for that close?
+✅ Do concurrent stop() calls receive one recording promise per capture, never a reset writer?
+✅ Do pagehide and processorerror end the capture or cancel the start, with both listeners
+   removed on every teardown?
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
+✅ One primary export, named; a barrel only re-exports by name?
+✅ The TSDoc sections of the element templates present, stakeholder include last?
+✅ Imports in the order React, TanStack, @{project}/*, relative, types?
+✅ No inline colour, size, duration, breakpoint or user-visible string?
+✅ Test file or story carries the file header only?
+✅ Is the worklet entry a `?worker&url` import passed through the injected createScriptUrl?
+✅ Does stop() cancel a start still waiting for permission, which then releases its stream and
+   context after each setup await?
+✅ Does a start record its stream and context before awaiting addModule(), so stop() releases
+   them before it resolves and the resumed start's cleanup is idempotent?
+✅ Does start() reserve itself before getUserMedia() and reject an overlapping start with an
+   InvalidStateError before it prompts?
+✅ Does every concurrent stop() await the one shutdown promise that joins every context close?
+✅ Does the duration timer stop the capture itself and keep the recording for stop(), with the
+   callback optional?
+✅ Is each packet refused when the projected Ogg size would exceed MAX_AUDIO_CHUNK_BYTES?
+'''

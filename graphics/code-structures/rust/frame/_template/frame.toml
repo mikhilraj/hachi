@@ -1,0 +1,420 @@
+# ============================================================
+# Engine::step Code Structure
+# ============================================================
+# Engine::step: the one deterministic frame function from a host FrameTime to a FrameOutput.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6 and section 10.2;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "frame"
+layer = "core"
+description = """
+Engine::step: the one deterministic frame function from a host FrameTime to a FrameOutput.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "method"
+file_pattern = "crates/graphics/domain/src/frame/{mod,engine,frame_time,frame_output,draw_list,dirty,idle}.rs"
+primary_export = "Engine::step"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/frame/"
+use_comment_structure = true
+elements = ["module", "struct", "impl", "method"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6 and §10.2"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/frame.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/timeline.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/domain/src/frame/engine.rs
+impl Engine {
+    /// An engine over a built scene; the first step is a full frame.
+    pub fn new(scene: Scene, motion: MotionPreference) -> Self {
+        Self {
+            scene,
+            timeline: None,
+            queued: None,
+            motion,
+            work: WorkList {
+                buffers: Vec::new(),
+                uploads: Vec::new(),
+                jobs: Vec::new(),
+                readbacks: Vec::new()
+            },
+            draw_list: DrawList { vertices: Vec::new(), indices: Vec::new(), commands: Vec::new() },
+            changes: ResourceChanges::default(),
+            created: Vec::new(),
+            dirty: DirtyRegion::full(),
+            pending: DirtyRegion::full(),
+            unpresented: DirtyRegion::EMPTY,
+            last: None,
+            presented: None,
+            delivered: Delivered::default(),
+        }
+    }
+
+    /// Steps one frame at the host's time: starts a queued timeline, applies the running one, lays
+    /// the scene out and adds the pipelines first used this frame to the queued changes. The
+    /// frame's delta is every change queued since the last submitted frame, so a buffer or texture
+    /// queued before the first step reaches the first delta. Its dirty region is everything changed
+    /// since the last presented frame: a scene update, a running timeline or a surface other than
+    /// the one last presented, reported again by every step until retire_submitted retires a
+    /// presented frame, so a skipped frame never turns idle. A frame is idle only when no timeline
+    /// runs, nothing is unpresented and no change, job, upload or readback waits.
+    pub fn step(
+        &mut self,
+        now: FrameTime,
+        surface: SurfaceSize
+    ) -> Result<FrameOutput<'_>, CoreError> {
+        if let Some(prev) = self.last && now < prev {
+            return Err(CoreError::FrameTime);
+        }
+        if let Some(timeline) = self.queued.take() {
+            self.play(timeline, now);
+        }
+        if let Some(running) = &mut self.timeline {
+            running.apply(now, self.motion, &mut self.scene);
+            if running.finished(now) { self.timeline = None; }
+            self.pending = DirtyRegion::full();
+        }
+        if self.presented != Some(surface) {
+            self.pending = DirtyRegion::full();
+        }
+        self.scene.layout_into(surface, &mut self.draw_list);
+        let used = self.draw_list.commands.iter().map(|command| command.pipeline);
+        let computed = self.work.jobs.iter().map(|job| PipelineKind::Compute(job.kind));
+        for kind in used.chain(computed) {
+            if !self.created.contains(&kind) {
+                self.created.push(kind);
+                self.changes.pipelines.push(kind);
+            }
+        }
+        // Only a presented frame retires what is unpresented; the step time is the monotonic
+        // baseline alone.
+        self.unpresented = self.unpresented.union(self.pending);
+        self.pending = DirtyRegion::EMPTY;
+        self.dirty = self.unpresented;
+        let work = &self.work;
+        let quiet = work.jobs.is_empty() && work.uploads.is_empty() && work.readbacks.is_empty();
+        let waiting = !quiet;
+        let unchanged = self.dirty.is_empty() && self.changes.delta().is_empty() && !waiting;
+        let idle = self.timeline.is_none() && unchanged;
+        self.delivered = Delivered::of(&self.changes, &self.work, surface);
+        self.last = Some(now);
+        Ok(FrameOutput {
+            work: &self.work,
+            draw_list: &self.draw_list,
+            resources: self.changes.delta(),
+            dirty: self.dirty,
+            idle,
+        })
+    }
+
+    /// Retires what the last FrameOutput delivered once the renderer submitted it (render returned
+    /// Presented): its uploaded buffer, texture and pipeline changes, its one-shot jobs, uploads
+    /// and readbacks, and the dirty region it drew, whose surface the next step compares against.
+    /// Buffer declarations stay, and a change, job or scene update queued after that step waits
+    /// for the next frame; a frame the renderer did not submit is not retired, so the next step
+    /// delivers its delta, its work and its dirty region again.
+    pub fn retire_submitted(&mut self) {
+        let Delivered { changes, work, surface } = std::mem::take(&mut self.delivered);
+        let [buffers, textures, pipelines] = changes;
+        drain_front(&mut self.changes.buffers, buffers);
+        drain_front(&mut self.changes.textures, textures);
+        drain_front(&mut self.changes.pipelines, pipelines);
+        let [jobs, uploads, readbacks] = work;
+        drain_front(&mut self.work.jobs, jobs);
+        drain_front(&mut self.work.uploads, uploads);
+        drain_front(&mut self.work.readbacks, readbacks);
+        if surface.is_some() {
+            self.presented = surface;
+            self.unpresented = DirtyRegion::EMPTY;
+        }
+    }
+
+    /// Applies a pure-domain update all or nothing: every operation runs in order on a staged copy
+    /// of the scene, each id is generation-checked (a stale one is CoreError::StaleNode) and each
+    /// replacement's own geometry checked, and the node and post-tessellation vertex caps are
+    /// checked once on the finished staged scene, so an update is judged by its result and never
+    /// by an intermediate state; only then does the staged scene replace the live one, so a failed
+    /// update changes nothing. A PlayTimeline starts at the next step's FrameTime.
+    pub fn apply(&mut self, update: SceneUpdate) -> Result<(), CoreError> {
+        let mut staged = self.scene.clone();
+        let mut timeline = None;
+        for operation in update.operations {
+            match operation {
+                SceneOperation::AddNode { parent, kind, paint, transform } => {
+                    staged.stage_insert(parent, kind, paint, transform)?;
+                }
+                SceneOperation::SetPaint { id, paint } => staged.set_paint(id, paint)?,
+                SceneOperation::SetTransform { id, transform } => {
+                    staged.set_transform(id, transform)?;
+                }
+                SceneOperation::SetPoints { id, points } => staged.stage_points(id, &points)?,
+                SceneOperation::Remove { id } => staged.remove(id)?,
+                SceneOperation::PlayTimeline { timeline: next } => timeline = Some(next),
+            }
+        }
+        staged.check_caps()?;
+        self.scene = staged;
+        if timeline.is_some() {
+            self.queued = timeline;
+        }
+        self.pending = DirtyRegion::full();
+        Ok(())
+    }
+}
+
+/// Drops the first `count` entries a submitted frame delivered, keeping any queued after them.
+fn drain_front<T>(queue: &mut Vec<T>, count: usize) {
+    queue.drain(..count.min(queue.len()));
+}
+
+#[test]
+fn step_is_deterministic() {
+    let mut engine = fixture_engine();
+    let first = engine
+        .step(FrameTime::from_nanos(16_666_667), surface())
+        .expect("monotonic frame time");
+    let dump = format!("{:?}", first.draw_list);
+    let mut again = fixture_engine();
+    let second = again
+        .step(FrameTime::from_nanos(16_666_667), surface())
+        .expect("monotonic frame time");
+    assert_eq!(dump, format!("{:?}", second.draw_list));
+}
+'''
+
+supporting_types_example = '''
+/*
+# Frame stepping plain data
+The types Engine::step returns and the time it steps at: FrameTime, the host's monotonic
+nanoseconds; DirtyRegion, the physical-pixel region the frame changed; FrameOutput, the borrowed
+frame result; and Engine, which owns the scene, its timelines, the motion preference, the frame's
+resource changes and the frame state. None reads a clock or holds a thread: the host supplies the
+time and the core stays deterministic.
+
+Architecture Layer: domain
+Bounded Context: frame
+
+Properties:
+- `FrameTime`: the host's monotonic nanosecond count, with a zero value and two constructors
+- `DirtyRegion`: the changed rectangle in physical pixels
+- `FrameOutput`: borrowed work, draw list, resource delta, dirty region and idle flag
+- `Engine`: the scene, the running and queued timelines, the motion preference, the queued
+  resource changes and compute work, the pipelines already created, the last step's time, the
+  dirty region not yet presented and the surface last presented
+- `Delivered`: how much of each queue the last FrameOutput delivered and the surface it was laid
+  out for, for retire_submitted
+
+Invariants:
+The same scene, timelines and FrameTime give the same bytes; an earlier FrameTime is
+CoreError::FrameTime; an update applies all or nothing; a queued change or job stays queued, and a
+changed region or surface stays dirty, until a presented frame delivered it; idle is true only
+when no timeline runs, nothing is unpresented and no change, job, upload or readback waits.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: the binding calls step from its one render
+thread and the core holds no lock.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The host's monotonic nanosecond count; the core reads no clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FrameTime(u64);
+
+impl FrameTime {
+    /// The zero time.
+    pub const ZERO: Self = Self(0);
+
+    /// A time of `nanos` host nanoseconds.
+    pub const fn from_nanos(nanos: u64) -> Self {
+        Self(nanos)
+    }
+
+    /// A time from the page's milliseconds; a negative, non-finite or too large value is
+    /// CoreError::FrameTime.
+    pub fn try_from_millis(milliseconds: f64) -> Result<Self, CoreError> {
+        let nanos = milliseconds * 1_000_000.0;
+        if !nanos.is_finite() || !(0.0..(u64::MAX as f64)).contains(&nanos) {
+            return Err(CoreError::FrameTime);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        // Validated above: `nanos` is finite, non-negative, and strictly below 2^64.
+        Ok(Self(nanos as u64))
+    }
+}
+
+/// The physical-pixel rectangle a frame changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRegion {
+    /// The left edge.
+    pub x: u32,
+    /// The top edge.
+    pub y: u32,
+    /// The width; zero for an unchanged frame.
+    pub width: u32,
+    /// The height; zero for an unchanged frame.
+    pub height: u32,
+}
+
+impl DirtyRegion {
+    /// The region that covers nothing.
+    pub const EMPTY: Self = Self { x: 0, y: 0, width: 0, height: 0 };
+
+    /// The whole surface.
+    pub const fn full() -> Self {
+        Self { x: 0, y: 0, width: u32::MAX, height: u32::MAX }
+    }
+
+    /// Whether the region covers nothing.
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// The smallest region covering both; an empty side adds nothing.
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let right = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
+        let bottom = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self { x, y, width: right - x, height: bottom - y }
+    }
+}
+
+/// One frame's borrowed result: the work list, the draw list, the resource delta and the idle flag.
+pub struct FrameOutput<'a> {
+    /// The compute work, run before the draws.
+    pub work: &'a WorkList,
+    /// The draws.
+    pub draw_list: &'a DrawList,
+    /// The resources changed since the last submitted frame, a skipped frame's again first.
+    pub resources: ResourceDelta<'a>,
+    /// Everything changed since the last presented frame, reported again until a presented frame
+    /// covered it.
+    pub dirty: DirtyRegion,
+    /// True when no timeline runs, nothing changed since the last presented frame (on this
+    /// surface) and no change, job, upload or readback waits; the host stops requesting frames.
+    pub idle: bool,
+}
+
+/// Owns the scene, its timelines, the motion preference and the last frame's state.
+pub struct Engine {
+    /// The live scene.
+    pub scene: Scene,
+    /// The running timeline.
+    pub timeline: Option<Running>,
+    /// A timeline an update queued for the next step.
+    pub queued: Option<Timeline>,
+    /// The host's motion preference.
+    pub motion: MotionPreference,
+    /// The compute work queued for the next submitted frame: its jobs, uploads and readbacks run
+    /// once and retire with that frame, and its buffer declarations stay.
+    pub work: WorkList,
+    /// The frame's draws.
+    pub draw_list: DrawList,
+    /// The resource changes queued until a submitted frame uploaded them; every FrameOutput
+    /// borrows all of them.
+    pub changes: ResourceChanges,
+    /// Every pipeline kind a delta has already announced.
+    pub created: Vec<PipelineKind>,
+    /// The region the last step reported: everything changed since the last presented frame.
+    pub dirty: DirtyRegion,
+    /// The region changed since the last step (a scene update, a Reduced jump), which the next
+    /// step folds into `unpresented`.
+    pub(crate) pending: DirtyRegion,
+    /// The region steps reported that no presented frame has covered yet; retire_submitted clears
+    /// it, so a skipped frame's region is reported again.
+    pub(crate) unpresented: DirtyRegion,
+    /// The last step's time: the monotonic baseline a backward FrameTime is checked against,
+    /// never what decides a dirty region.
+    pub last: Option<FrameTime>,
+    /// The surface of the last presented frame; a step on any other surface redraws it whole.
+    pub(crate) presented: Option<SurfaceSize>,
+    /// How much of each queue the last FrameOutput delivered.
+    pub(crate) delivered: Delivered,
+}
+
+/// How many leading buffer, texture and pipeline changes and jobs, uploads and readbacks the last
+/// FrameOutput delivered, and the surface it was laid out for (None once retired); retire_submitted
+/// drops exactly those.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delivered {
+    pub(crate) changes: [usize; 3],
+    pub(crate) work: [usize; 3],
+    pub(crate) surface: Option<SurfaceSize>,
+}
+
+impl Delivered {
+    /// The queue lengths a frame on `surface` delivers.
+    pub(crate) fn of(changes: &ResourceChanges, work: &WorkList, surface: SurfaceSize) -> Self {
+        Self {
+            changes: [changes.buffers.len(), changes.textures.len(), changes.pipelines.len()],
+            work: [work.jobs.len(), work.uploads.len(), work.readbacks.len()],
+            surface: Some(surface),
+        }
+    }
+}
+'''
+
+[quick_check]
+check = """
+Is step a pure function of the scene, timelines and FrameTime?
+Does apply check every id and cap and commit all or nothing?
+Does an equal FrameTime give equal bytes?
+Is idle true only when nothing runs and nothing changed?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6 and §10.2",
+  "design-rules/core/frame.toml",
+  "comment-structures/core/_template/frame/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

@@ -1,0 +1,136 @@
+# ============================================================
+# CROSS-CUTTING RULE: UTF-8 Strings and Byte Views
+# ============================================================
+# Applies to: abi (every string and byte parameter), verification
+# Source: c-lib §4.1 buffers, §7.2 utf8-strings, §9 shared vocabularies; _cross_target
+# c-abi-contract [strings_and_buffers].
+
+[metadata]
+rule_id = "utf8-strings"
+category = "validation"
+severity = "error"
+applies_to = ["abi", "verification"]
+version = "1.0.0"
+
+[rule]
+name = "{c_prefix}_str_t is UTF-8, {c_prefix}_bytes_t is raw, and neither is NUL-terminated"
+description = """
+A `{c_prefix}_str_t` is `{ const uint8_t *ptr; size_t len; }`: a borrowed UTF-8 view with an
+explicit length. Rust validates it at the export and returns
+`{C_PREFIX}_STATUS_INVALID_UTF8` with the offending field named in
+`{c_prefix}_last_error_detail`. A `{c_prefix}_bytes_t` has the same layout and carries raw
+bytes; it is never UTF-8-checked. Neither type is NUL-terminated and neither is read with
+`strlen`. The only NUL-terminated text is the static, immutable `const char *` that
+`status_message` returns.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# THE TWO VIEWS
+# ============================================================
+
+[str_t]
+shape = "typedef struct {c_prefix}_str_t { const uint8_t *ptr; size_t len; } {c_prefix}_str_t;"
+meaning = "a borrowed UTF-8 view; `ptr` is not NUL-terminated and may point at a buffer that is not owned by the host"
+validity = "valid for the call only; the library copies what it keeps and retains no pointer"
+validation = "Rust checks the bytes as UTF-8; a malformed view answers {C_PREFIX}_STATUS_INVALID_UTF8"
+field = "the offending field is named in {c_prefix}_last_error_detail's field buffer"
+empty = "`len == 0` is the empty string; `ptr` may be NULL only when `len == 0` (a view with `ptr == NULL && len != 0` answers {C_PREFIX}_STATUS_NULL_POINTER before UTF-8 validation)"
+no_strlen = "the library never calls strlen on it; the length is the only bound"
+encoding = "UTF-8; a JSON record parameter is UTF-8 JSON text, and a language tag is BCP-47 text in the same view"
+
+[bytes_t]
+shape = "typedef struct {c_prefix}_bytes_t { const uint8_t *ptr; size_t len; } {c_prefix}_bytes_t;"
+meaning = "a borrowed raw-byte view: the database key in the config, audio frames for push_frames, pixel buffers, the read_screen tree"
+validation = "never UTF-8-checked; any byte value is valid"
+empty = "`len == 0` is the empty view; `ptr` may be NULL only when `len == 0` (a view with `ptr == NULL && len != 0` answers {C_PREFIX}_STATUS_NULL_POINTER)"
+no_text = "a bytes_t is never printed, compared as text or parsed as JSON unless the field's contract says it holds UTF-8 JSON (the read_screen tree)"
+
+[static_text]
+only = "{C_PREFIX}_API const char *{C_PREFIX}_CALL {c_prefix}_status_message({c_prefix}_status_t status);"
+properties = "static, immutable, NUL-terminated library text, valid for the program's lifetime; it carries no request data"
+why = "a host needs one text accessor without a length; every other string is a view"
+
+[buf_t]
+shape = "{c_prefix}_buf_t { uint8_t *ptr; size_t len; }"
+meaning = "Rust-owned output; released with {c_prefix}_buf_free"
+difference = "a buf_t is owned and released; a str_t or bytes_t is borrowed and never freed by the host"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+no_nul = "no NUL termination is assumed on an input or an output; a length is always carried"
+no_host_strlen = "a host uses len, not strlen, to read a view or a buffer"
+utf8_only_str = "only a {c_prefix}_str_t is UTF-8; a bytes_t is not"
+field_detail = "a UTF-8 failure names the field; the caller reads last_error_detail before the next call"
+no_reencoding = "the library does not re-encode, normalise or trim a view; the bytes are the contract"
+no_c_string_concat = "a view is not passed to strcat or sprintf; the length is explicit and the buffer may not be NUL-terminated"
+json = "a record parameter is UTF-8 JSON in a {c_prefix}_str_t; a malformed JSON is INVALID_ARGUMENT, a malformed UTF-8 is INVALID_UTF8 (the UTF-8 check runs first)"
+language = "a language tag is BCP-47 text in a {c_prefix}_str_t; the supported set is server-owned (shared-vocabularies [localisation])"
+pii = "a view may carry user content; it is never logged, never copied into status text and only released through the zeroing buf_free when it is an output"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this a UTF-8 view, a raw view or static text?"
+check = """
+✅ text in is a {c_prefix}_str_t with an explicit len, valid for the call only
+✅ every {c_prefix}_str_t is validated as UTF-8; a failure is INVALID_UTF8 with the field in the detail
+✅ raw bytes are a {c_prefix}_bytes_t and are never UTF-8-checked
+✅ neither view is NUL-terminated and neither is read with strlen
+✅ the only const char * is status_message's static text
+✅ a Rust-owned output is a {c_prefix}_buf_t released with {c_prefix}_buf_free
+✅ a JSON record parameter is UTF-8 JSON in a {c_prefix}_str_t; UTF-8 is checked before JSON
+❌ a char * for data, or strlen on a view
+❌ a bytes_t validated as UTF-8, or a str_t used for raw bytes
+❌ a NUL terminator assumed or written past len
+❌ a view logged, or copied into status text or an event without the contract's rule
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ text in: the view plus its explicit length; no NUL assumption. */
+{c_prefix}_str_t goal = { .ptr = (const uint8_t *)text, .len = text_len };
+{c_prefix}_id_t correlation = {0};
+{c_prefix}_status_t status = {c_prefix}_core_start_run(core, goal, &correlation);
+if (status == {C_PREFIX}_STATUS_INVALID_UTF8) {
+    // the field is in last_error_detail.field
+}
+
+/* ✅ raw bytes: the same layout, never UTF-8-checked. */
+{c_prefix}_bytes_t frame = { .ptr = pcm, .len = pcm_len };
+status = {c_prefix}_core_push_frames(core, frame, frame_count);
+
+/* ✅ the output is Rust-owned and has its own length. */
+{c_prefix}_buf_t json = {0};
+{c_prefix}_id_t run_id = {0};
+status = {c_prefix}_core_run_status(core, &run_id, &json);
+if (status == {C_PREFIX}_STATUS_OK) {
+    (void)fwrite(json.ptr, 1, json.len, stdout);   // the length is the bound
+}
+{c_prefix}_buf_free(&json);
+
+/* ❌ strlen on a view, and a char * for data. */
+size_t n = strlen((const char *)goal.ptr);     /* goal is not NUL-terminated */
+{c_prefix}_status_t {c_prefix}_core_set_goal({c_prefix}_core_t *core, const char *goal);
+
+/* ❌ a bytes_t treated as UTF-8 and a NUL written past len. The library has no C
+   UTF-8 validator free function; Rust validates a str_t at the export. */
+goal.ptr[goal.len] = '\0';                   /* out of bounds: the view is borrowed and exact */
+
+/* ❌ a view logged as text. */
+log_info("goal=%s", (const char *)goal.ptr);
+'''

@@ -1,0 +1,221 @@
+# Infrastructure Repository Inline Field Comment Structure
+# Structure for repository struct field inline documentation
+
+[metadata]
+layer = "infrastructure"
+category = "repositories"
+element_type = "inline-field"
+comment_format = "doc_comment"  # ///
+description = "Inline documentation for repository struct fields (connection pools, transaction managers, query builders, cache clients, and database access infrastructure for persisting and retrieving aggregates)"
+
+# Section 1: Field Purpose
+line_prefix = ""  # No asterisk on each line - clean format
+placement = "above_declaration"  # Where to place the comment relative to code element
+[[sections]]
+order = 1
+name = "Field Purpose"
+required = true
+type = "text"
+description = "What this infrastructure field provides to the repository. Explain what database capability it enables and its role in data access operations."
+validation = "min_length:20"
+example = "PostgreSQL connection pool for executing database queries and commands. Provides pooled database connections enabling efficient concurrent data access without connection overhead, supporting aggregate persistence and retrieval operations across loan management workflows."
+
+# Section 2: Field Type
+[[sections]]
+order = 2
+name = "Field Type"
+required = true
+type = "text"
+description = "Rust type of this field. Explain pool types, Arc wrapping, client types, and why this type is chosen for repository infrastructure."
+common_values = [
+    "Arc<shared_persistence_infrastructure::sqlx::PgPool> - PostgreSQL connection pool from sqlx via the shared_persistence_infrastructure owner facade, Arc for thread-safe sharing across repository instances",
+    "Arc<mongodb::Client> - MongoDB client with connection pooling for document database access",
+    "Arc<shared_cache_infrastructure::redis::Client> - Redis client (via the shared_cache_infrastructure owner facade) for cache operations with connection multiplexing",
+    "T: TransactionManager - generic transaction coordinator for ACID guarantees (compile-time monomorphization)",
+    "Q: QueryBuilder - generic SQL query builder for dynamic query construction with type safety",
+    "C: CacheClient - generic distributed cache client for read-through/write-through caching",
+    "Arc<ConnectionPool<T>> - generic connection pool for various database backends"
+]
+example = "Arc<shared_persistence_infrastructure::sqlx::PgPool> - sqlx PostgreSQL connection pool (reached only through the shared_persistence_infrastructure owner facade) managing 20 concurrent database connections (configurable via pool size). Pool maintains persistent connections to database (no connect overhead per query), automatically handles connection acquisition/release, validates connection health via keep-alive, reconnects on failure. Arc enables sharing expensive pool across multiple repository instances (LoanRepository, AccountRepository) without cloning underlying connections. PgPool implements Clone cheaply (increments Arc refcount), thread-safe (internal Mutex for connection allocation), Send + Sync (safe to share across async tasks). Type chosen over individual connections: connection pooling amortizes TCP + TLS handshake overhead (~100ms) across queries (per-query ~0.1ms), prevents connection exhaustion (bounded concurrency), enables fair connection allocation across concurrent requests."
+
+# Section 3: Field Data Source
+[[sections]]
+order = 3
+name = "Field Data Source"
+required = true
+type = "text"
+description = "Where this field's data or configuration originates. Explain connection pool creation, configuration loading, and initialization source."
+example = "Initialized from database configuration at application startup: (1) Connection string loaded from DATABASE_URL environment variable (prod: postgres://app_user:<SECRET>@rds.amazonaws.com:5432/app_prod?sslmode=verify-full, dev: postgres://dev:dev@localhost:5432/app_dev), (2) Pool configuration from config/database.toml [pool] section: max_connections=20, min_connections=5, acquire_timeout=30s, idle_timeout=10min, max_lifetime=30min, (3) Connection pool created via PgPoolOptions::new().max_connections(config.max_connections).acquire_timeout(config.acquire_timeout).connect(&database_url).await? establishing initial connections, validating database reachability, (4) Pool wrapped in Arc: Arc::new(pool) before storing in AppState, (5) Pool Arc-cloned into repository constructors: LoanRepository::new(Arc::clone(&app_state.db_pool)) sharing pool across repositories. Configuration precedence: env vars > config file > defaults. Secrets: database password loaded from AWS Secrets Manager (prod), .env file (dev), never hardcoded. Validation: startup fails if database unreachable, pool creation times out, credentials invalid - fail-fast principle ensuring no partial initialization."
+
+# Section 4: Field Initialization
+[[sections]]
+order = 4
+name = "Field Initialization"
+required = true
+type = "text"
+description = "How and when this field is initialized. Explain pool creation, connection establishment, warmup, and readiness verification."
+example = "Initialized during application startup infrastructure bootstrap phase: (1) Configuration loading: DatabaseConfig::from_env() loads connection string and pool settings, (2) Pool creation: PgPoolOptions::new().max_connections(20).min_connections(5).acquire_timeout(Duration::from_secs(30)).idle_timeout(Duration::from_secs(600)).max_lifetime(Duration::from_secs(1800)).connect(&config.database_url).await? establishing connection pool, (3) Connection establishment: pool eagerly connects min_connections (5) to database during initialization, validates credentials and database existence, (4) Connection warmup: pool.acquire().await for each min connection verifying connectivity, then releases back to pool, (5) Schema validation: pool.execute(\"SELECT 1\") health check confirming database accessible, (6) Migration check: shared_persistence_infrastructure::sqlx::migrate::Migrator::new(std::path::Path::new(\"./migrations\")).await?.run(&pool).await applies pending migrations ensuring schema up-to-date before application starts (the runtime Migrator - the migrate! macro is not used because it expands to ::sqlx:: paths), (7) Arc wrapping: Arc::new(pool) for shared ownership, (8) Repository construction: repositories created with Arc-cloned pool. Initialization order critical: pool before repositories, migrations before health checks. Startup failure modes: if database unreachable returns connection timeout error with connection string (sanitized, no password), if migrations fail returns migration error with failed version, application startup aborts (no partial state). Background tasks: pool spawns async tasks (tokio, via the shared_async_infrastructure owner facade) for connection keep-alive, idle connection cleanup, connection health checks - tasks terminated on pool drop during shutdown."
+
+# Section 5: Usage Context
+[[sections]]
+order = 5
+name = "Usage Context"
+required = true
+type = "text"
+description = "Which repository methods use this field and in what execution flow. Explain query execution, transaction management, and connection lifecycle."
+example = "Used in all repository data access methods: (1) Query execution (owner-scoped per L-138): fn find_by_id(&self, owner: UserId, id: LoanId) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send { async move { let row = shared_persistence_infrastructure::sqlx::query_as::<_, LoanModel>(\"SELECT id, account_id, status, version, created_at_ms FROM loans WHERE id = $1 AND account_id = $2\").bind(shared_id_infrastructure::to_uuid(*id.as_bytes())).bind(shared_id_infrastructure::to_uuid(*owner.as_bytes())).fetch_optional(&self.pool).await.map_err(map_sqlx_error)?; ... } } - pool.fetch_optional() acquires connection from pool, executes query, returns connection to pool automatically (RAII via Drop), (2) Insert operations: shared_persistence_infrastructure::sqlx::query(\"INSERT INTO loans (id, account_id, status) VALUES ($1, $2, $3)\").bind(shared_id_infrastructure::to_uuid(*loan.id().as_bytes())).bind(shared_id_infrastructure::to_uuid(*owner.as_bytes())).bind(loan.status().as_str()).execute(&self.pool).await.map_err(map_sqlx_error)? (function form with bind - the query! macro is not used because it expands to ::sqlx:: paths) - single query execution, connection acquired and released, (3) Batch operations: for item in items { query.execute(&self.pool).await?; } - connection acquired per iteration (inefficient), better: use transaction for batch, (4) Transaction support: let mut tx = self.pool.begin().await?; query.execute(&mut *tx).await?; tx.commit().await? - explicit transaction borrows connection until commit/rollback. Connection lifecycle: repository method starts -> pool.acquire() acquires connection (blocks if pool exhausted, timeout after 30s) -> query execution -> connection returns to pool (Drop on query completion) -> next method invocation reuses pooled connection. Pool never accessed directly outside repository layer (encapsulation) - application services depend on repository abstractions, don't know about database implementation."
+
+# Section 6: Connection Pooling
+[[sections]]
+order = 6
+name = "Connection Pooling"
+required = true
+type = "text"
+description = "How this field implements connection pooling. Explain pool sizing, connection lifecycle, health checks, and pool exhaustion handling."
+example = "Connection pool configuration balancing concurrency and resource usage: (1) Pool size: max_connections=20 (limit concurrent database connections, prevents database overload), min_connections=5 (warm pool for instant query execution), sizing formula: 2 * CPU_cores for I/O-bound workload (database queries), (2) Connection lifecycle: new connection established when pool empty and below max, connection acquired via pool.acquire() (RAII guard, returns to pool on drop), idle connection kept alive via periodic SELECT 1 every 30s, idle connection closed after idle_timeout (10 min) if pool above min_connections, connection closed after max_lifetime (30 min) regardless of activity (prevent server-side resource leaks, credential rotation), (3) Connection validation: pool verifies connection healthy before returning from acquire() (executes validation query if connection idle > validation_interval), broken connections removed from pool and new connection established, (4) Pool exhaustion: if 20 connections all in use, acquire() blocks waiting for available connection (queues request FIFO), timeout after acquire_timeout (30s) returns PoolExhausted error, application returns 503 Service Unavailable to client (backpressure). Pool monitoring: pool.size() returns total connections, pool.num_idle() returns available connections, metrics exported for observability. Optimization: connection reuse eliminates handshake overhead (TCP 3-way + TLS ~100ms) improving per-query latency from ~100ms to ~1ms, connection pooling enables O(pool_size) concurrency instead of O(1) single connection."
+
+# Section 7: Transaction Management
+[[sections]]
+order = 7
+name = "Transaction Management"
+required = true
+type = "text"
+description = "How this field supports transactions. Explain transaction creation, isolation levels, ACID guarantees, nested transactions, and rollback handling."
+example = "Pool supports explicit transactions for ACID guarantees: (1) Transaction creation: let mut tx = self.pool.begin().await? acquires dedicated connection from pool, begins database transaction (BEGIN), connection held exclusively until commit/rollback, (2) Transaction operations: queries executed on transaction: query.execute(&mut *tx).await? instead of &self.pool, all operations within transaction see consistent snapshot (isolation), (3) Transaction commit: tx.commit().await? commits transaction (COMMIT), releases connection back to pool, makes changes visible to other transactions, (4) Transaction rollback: on error, tx.rollback().await? or automatic rollback via Drop (if tx dropped without explicit commit, rollback executed), reverts all changes, (5) Isolation level: PostgreSQL default READ COMMITTED (each query sees committed data), configurable via SET TRANSACTION ISOLATION LEVEL SERIALIZABLE for stronger guarantees, (6) Nested transactions: PostgreSQL supports savepoints for nested transactions: SAVEPOINT sp1; ... ROLLBACK TO sp1 for partial rollback, sqlx (via shared_persistence_infrastructure) doesn't expose a savepoint API (manual raw SQL required). Transaction patterns: (1) Repository method (owner-scoped per L-138): async fn save_loan_with_items(&self, owner: UserId, loan: &Loan, items: &[Item]) { let mut tx = self.pool.begin().await?; insert_loan(&mut *tx, owner, loan).await?; insert_items(&mut *tx, loan.id(), items).await?; tx.commit().await?; } ensures atomicity (both succeed or both fail), (2) Service coordination: service manages transaction across multiple repository calls ensuring aggregate consistency. Transaction failure: deadlock detected by PostgreSQL (after 1s), the repository retries with exponential backoff (up to 3 retries) and then returns RepositoryError::Conflict. Long-running transactions: avoid (blocks other transactions via locks), timeout after 30s, use optimistic locking (version field) instead of pessimistic locking (SELECT FOR UPDATE) where possible."
+
+# Section 8: Thread Safety
+[[sections]]
+order = 8
+name = "Thread Safety"
+required = true
+type = "text"
+description = "Thread safety guarantees for this field. Explain if it can be safely used concurrently from multiple repository instances."
+common_values = [
+    "Thread-safe via Arc - connection pool internally synchronized, concurrent access safe",
+    "Thread-safe - pool implements Send + Sync, no mutable shared state without synchronization",
+    "Thread-safe via internal locking - pool uses Mutex/RwLock for connection allocation"
+]
+example = "Thread-safe via Arc<PgPool> - connection pool fully thread-safe enabling concurrent repository operations: (1) Pool sharing: Arc enables cloning pool reference (cheap, increments refcount) into multiple repository instances (LoanRepository, AccountRepository) across threads, (2) Connection allocation: pool.acquire() internally synchronized via an async semaphore (tokio, inside sqlx) limiting concurrent connections to max_connections (20), multiple threads can call acquire() simultaneously - semaphore ensures only 20 connections active, additional requests queued, (3) Connection state: individual connections not thread-safe (can't share single Connection across threads), but pool safely allocates different connections to different threads, (4) Transaction isolation: database ensures transaction isolation (READ COMMITTED), concurrent transactions don't interfere, MVCC (Multi-Version Concurrency Control) enables lock-free reads, (5) Repository methods: repository methods accept &self (not &mut self) enabling concurrent invocations: multiple threads call repo.find_by_id() simultaneously, each gets independent connection from pool, no coordination required. Concurrency guarantees: (1) Connection pool prevents connection leaks (Drop returns connection), (2) Transaction isolation prevents dirty reads (database ACID), (3) Pool exhaustion prevents database overload (bounded concurrency), (4) Deadlock detection prevents infinite blocks (PostgreSQL kills deadlocked transaction after timeout). Testing: concurrent_repository_access_test() spawns 100 threads each executing 10 queries (1000 total), verifies all queries succeed, no connection leaks, pool size never exceeds max_connections."
+
+# Section 9: Testing Support
+[[sections]]
+order = 9
+name = "Testing Support"
+required = true
+type = "text"
+description = "How this field is mocked or stubbed in repository tests. Explain test fixtures, in-memory databases, test containers, and transaction rollback patterns."
+example = "Test database strategies for different test types: (1) Unit tests: mock pool via MockPgPool implementing same interface, returns predefined query results: mock.expect_fetch_one().returning(|| Ok(test_loan_model)), tests verify repository logic without database, (2) Integration tests with SQLite: in-memory SQLite database (sqlite::memory:) for fast tests (~10ms per test), similar SQL syntax to PostgreSQL (minor differences), schema created via migrations, reset per test via DROP TABLE, (3) Integration tests with PostgreSQL: testcontainers-rs spins up PostgreSQL container (Docker), real database for SQL-specific testing (UUID types, JSONB, specific constraints), slower (~100ms per test) but production-accurate, (4) Transaction rollback pattern: each test runs in transaction rolled back at end: TestDatabase::with_transaction(|txn| async { let repo = LoanRepository::new_with_transaction(txn); // test code }), ensures test isolation (no data leakage), faster than database reset, works with both SQLite and PostgreSQL. Test fixtures: LoanRepositoryFixture::new() creates repository with test pool, factory methods: fixture.create_loan_in_db(loan) populates test data. Test helpers: assert_loan_count(pool, expected_count) verifies data state, wait_for_pool_ready(pool) waits for pool initialization in async tests. Property tests: generate random queries via proptest, execute against in-memory database, verify no panics or deadlocks. Performance tests: create pool with small max_connections (5), spawn 20 concurrent queries, verify pool exhaustion handling and connection queueing. CI optimization: parallel test execution with separate database per test file, connection pooling within test file for speed."
+
+# Section 10: Error Handling
+[[sections]]
+order = 10
+name = "Error Handling"
+required = true
+type = "text"
+description = "How repository processes errors from this field. Explain error classification, retry decisions, transaction rollback, and error propagation."
+example = "Database errors are mapped to the domain-owned, technical-free RepositoryError { NotFound, Conflict, Unavailable } (crates/{module}/domain/src/errors/repository_error.rs): (1) Connection errors: PoolExhausted (all 20 connections in use after acquire_timeout 30s), ConnectionRefused (database unreachable) and QueryTimeout - return RepositoryError::Unavailable (presentation maps it to 503; caller may retry after backoff), (2) Constraint violations: UniqueViolation (duplicate primary key), ForeignKeyViolation and NotNullViolation - return RepositoryError::Conflict (409), not retriable without changing input, (3) DeadlockDetected (transaction conflict) - repository retries up to 3 times with exponential backoff (100ms->200ms->400ms), then returns RepositoryError::Conflict, (4) RowNotFound (entity missing) - returns RepositoryError::NotFound { resource: NotFoundResource::Loan } (404); DecodeError (database type mismatch) - returns RepositoryError::Unavailable and is logged as a schema/code mismatch requiring investigation. Error handling patterns: (1) Transaction rollback: on error, transaction automatically rolled back via Drop (or explicit rollback()), ensures atomicity, (2) No technical payloads: the variant never carries sqlx text or ids; the repository logs the shared_persistence_infrastructure::sqlx::Error with loan_id via shared_observability_infrastructure::tracing before returning the variant, (3) Error logging: repository logs errors with context (query, parameters sanitized, duration, trace_id) for investigation, (4) Metrics: error_count by error_type (connection, constraint, timeout) for monitoring and alerting. Critical errors: database unavailable logged as error with page to on-call, constraint violations logged as warning (expected operational errors)."
+
+# Section 11: Performance Considerations
+[[sections]]
+order = 11
+name = "Performance Considerations"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No specific performance concerns - standard connection pool usage patterns"
+description = "Performance implications of using this field in repository operations. Explain query optimization, connection reuse, batch operations, caching, and monitoring."
+example = "Connection pool performance characteristics and optimizations: (1) Connection reuse: pool eliminates connection overhead (TCP handshake ~30ms + TLS handshake ~70ms = ~100ms) by maintaining persistent connections, per-query latency: ~1ms (reused connection) vs ~100ms (new connection) = 100x improvement, (2) Pool sizing: max_connections=20 chosen to balance concurrency and database load, too small causes pool exhaustion (requests queued, latency spike to acquire_timeout 30s), too large overwhelms database (PostgreSQL max_connections=100, leave headroom for admin and other services), optimal: 2-3x CPU cores for I/O-bound queries, (3) Query optimization: repository uses prepared statements (function-form sqlx::query(..).bind(..) through shared_persistence_infrastructure, which sqlx prepares and caches per connection) enabling query plan caching, reduces parse/plan overhead from ~2ms to ~0.1ms (20x improvement), bind parameters prevent SQL injection and enable plan reuse, (4) Batch operations: repository batches INSERTs via single query: INSERT INTO loans VALUES ($1, $2), ($3, $4), ... reducing round-trips from N queries to 1 query, improves throughput from ~1000 inserts/sec (individual) to ~10,000 inserts/sec (batched) = 10x improvement, (5) Connection caching: pool maintains min_connections (5) idle connections for instant query execution (no connection establishment delay), warm pool reduces p50 latency from ~2ms (cold pool) to ~1ms (warm pool), (6) Read replicas: for read-heavy workloads, split reads to replica pool (PgPool to replica connection string) and writes to primary pool, reduces primary load, scales read throughput linearly with replicas. Performance monitoring: connection_pool_size gauge (total connections), connection_pool_idle gauge (available), connection_pool_wait_duration histogram (time waiting for connection), query_duration histogram (per query execution time), alerts: p99 query_duration > 100ms (slow queries), connection_pool_idle < 2 for 5min (pool near exhaustion). Optimization: cache frequent queries (find_by_id) in Redis (TTL 1min) reducing database load, cache hit rate ~80% improving p95 latency from 10ms (database) to 2ms (cache)."
+
+# Section 12: Lifecycle and Initialization
+[[sections]]
+order = 12
+name = "Lifecycle and Initialization"
+required = true
+type = "text"
+description = "When and how this field is initialized and its lifetime scope. Explain startup, connection establishment, health checks, graceful shutdown, and resource cleanup."
+common_values = [
+    "Initialized at application startup with connection pool, lives entire program lifetime, graceful shutdown",
+    "Lazy initialization on first repository operation with pool warmup",
+    "Per-request scope with connection acquisition from shared pool (not recommended - prefer shared pool)"
+]
+example = "Lifecycle: initialized at startup, lives entire application runtime, cleaned up at shutdown: (1) Startup initialization: the root binary's src/bootstrap/ wiring creates the connection pool early in startup: let pool = shared_persistence_infrastructure::sqlx::postgres::PgPoolOptions::new().max_connections(20).connect(&database_url).await? establishing initial min_connections (5) and validating database connectivity, pool wrapped in Arc and stored in AppState: app_state.db_pool = Arc::new(pool), (2) Health check: startup executes pool.execute(\"SELECT 1\") confirming database accessible before starting HTTP server, ensures fail-fast if database unavailable (no accepting requests that will fail), (3) Migration application: shared_persistence_infrastructure::sqlx::migrate::Migrator::new(std::path::Path::new(\"./migrations\")).await?.run(&pool).await applies pending schema migrations ensuring database schema matches application code, migrations run transactionally (all or nothing), startup fails if migration fails preventing version mismatch, (4) Repository registration: repositories constructed with Arc-cloned pool: let loan_repo = Arc::new(LoanRepository::new(Arc::clone(&app_state.db_pool))), stored in DI container for handler injection, (5) Runtime: pool maintains connections (keep-alive, health checks, idle timeout enforcement) via background async tasks (tokio through shared_async_infrastructure/sqlx) spawned during pool creation, (6) Graceful shutdown: on SIGTERM signal, application stops accepting new requests (HTTP server shutdown), awaits in-flight requests to complete (timeout 30s), closes pool: pool.close().await waits for all acquired connections returned then closes all connections gracefully (sends PostgreSQL termination protocol), background tasks terminated, (7) Cleanup: pool Drop implementation ensures resources released (connections closed, background tasks stopped, memory freed). Lifetime: pool lifetime tied to application lifetime (created in src/bootstrap/, dropped at main() exit), repositories reference pool via Arc (no ownership transfer), pool stays alive until all Arc references dropped. Startup failures: if database unreachable, startup aborts immediately with error (no partial initialization, no requests accepted), if migrations fail, returns detailed migration error with failed version. Connection lifecycle independent of application lifecycle: connections recycled (max_lifetime 30min), credentials rotated gracefully (new connections use new credentials, old connections drained)."
+
+# Stakeholder Metadata Sections
+
+[[sections]]
+order = 13
+name = "Created_on"
+required = true
+type = "stakeholder_metadata"
+source = "system_datetime"
+format = "DD-MMM-YYYY"
+
+[[sections]]
+order = 14
+name = "Created_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/developer.toml:developer.name"
+mode_dependency = "development"
+
+[[sections]]
+order = 15
+name = "Updated_on"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: system_datetime"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 16
+name = "Updated_by"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: config:config/developer.toml:developer.name"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 17
+name = "Reviewed_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/reviewer.toml:reviewer.name+reviewer.title"
+format = "{name} ({title})"
+mode_dependency = "review"
+
+[[sections]]
+order = 18
+name = "Review_date"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "not_reviewed: N/A",
+    "review_mode: system_datetime"
+]
+mode_dependency = "review"
+
+[[sections]]
+order = 19
+name = "Domain_expert"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+default_placeholder = "Data Access Architect"
+
+[[sections]]
+order = 20
+name = "Related_tickets"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+allow_na = true
+format = "TICKET-123 or N/A"

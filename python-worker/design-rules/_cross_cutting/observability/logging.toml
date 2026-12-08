@@ -1,0 +1,326 @@
+# ============================================================
+# CROSS-CUTTING RULE: Logging (the media worker)
+# ============================================================
+# Applies to: ALL LAYERS
+
+[metadata]
+rule_id = "worker-logging"
+category = "observability"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "One structured logger, the allow-listed fields only, nothing about the call"
+description = """
+The worker handles raw call audio and transcripts for one live session. Both are the most sensitive
+data the product touches, and neither ever reaches a log line, a metric label, an exception message
+or a trace. What a log line carries is fixed by the product's allow-list, the
+product/contracts/observability.toml [log_field_allowlist] fields that _cross_target §9.2.7
+delegates to, and the worker logs nothing outside it.
+
+The correlation id is the join key: the backend mints or forwards it on the control call, the worker
+carries it on every log line for that session and on every webhook it signs, so one id follows the
+call end to end (§9.2.7, observability-correlation.toml).
+"""
+
+# ============================================================
+# THE ALLOW-LIST — the only log fields the worker may emit
+# ============================================================
+
+[allowlist]
+source = "The product's .code-generation-config/product/contracts/observability.toml [log_field_allowlist] fields: the file .code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml [data] log_values names, whose [log_field_allowlist] table defines no field name of its own (X-6). Any product that adopts python-worker lists the nine fields below in that product file first; LOG_FIELD_ALLOW_LIST in src/{worker_package}/observability/constants.py (one LOG_FIELD_* constant per name) is the worker's verified subset of the product list, and tests/contract/test_log_field_allowlist.py fails, never skips, when one of them is missing from it."
+fields = [
+  "correlation_id",
+  "run_id",
+  "step_index",
+  "action_kind",
+  "status",
+  "error_code",
+  "duration_ms",
+  "language",
+  "dropped_segments",
+]
+worker_usage = """
+correlation_id — required on every line of an event that carries a valid correlation id: every
+                 in-session line, and a request line whose HEADER_CORRELATION_ID passes the
+                 token check; the id the backend sent on the control call. Omitted, never
+                 fabricated, outside any request and when the id is missing or invalid
+                 ([line_shape] correlation).
+run_id          — the media session's backend-issued run identifier, when the contract carries one.
+step_index      — the ordinal of a pipeline step within the session, when one line reports a step.
+action_kind     — the control action (a start or a stop), never call content.
+status          — one of the fixed values "running", "completed", "failed", "cancelled";
+                  map MediaSessionState onto them (LIVE -> running, CLOSED -> completed,
+                  FAILED -> failed, a cancelled task -> cancelled) and never log state.value.
+error_code      — a WORKER_* code from constants/errors.py.
+duration_ms     — a measured elapsed time; never a timestamp of the call.
+language        — the language tag the backend supplied for the session.
+dropped_segments — the count of segments still queued or in flight when a stop's
+                  RELAY_DRAIN_SECONDS expired (L-136); a count, never a segment, its text
+                  or any call content.
+"""
+not_used_here = "task_id, app_package, amount_bucket and device_class are on the list for other targets and have no meaning in the worker; a field with no meaning is not emitted to fill space."
+new_field = "A field the worker needs is added to the product's product/contracts/observability.toml [log_field_allowlist] fields first, with its reason (observability-correlation.toml [log_field_allowlist] new_field), and only then here and in constants.py; the contract test enforces that order. L-136 is a decided row that requires dropped_segments in the closed log line, so a product that adopts the worker lists it with the other eight. A worker field is never invented locally."
+
+# ============================================================
+# WHAT IS NEVER LOGGED
+# ============================================================
+
+[never_logged]
+call_data = "Audio, an audio frame, a byte count of a frame's content, a transcript segment, a partial transcript, a confidence score of a transcript, a redaction marker."
+identifiers = "A phone number (caller or callee, in any form, including a masked or hashed one), a name, an address, an account or card number, an OTP, a payment handle."
+secrets = "The webhook signing secret, any provider key, a bearer token, the full environment, a settings object, a connection string."
+provider_payloads = "A provider response body, a provider request body, a model name, a provider host with credentials, a raw provider error string (it can quote the audio or the transcript back)."
+free_text = "A user-supplied string of any kind, a prompt body, a summary of what the caller said."
+metrics_and_traces = "The same prohibition covers a metric label, a span attribute and a span name built from data: only the allow-listed fields, and a counter or histogram is named by an allow-listed value."
+
+# ============================================================
+# HOW A LINE IS WRITTEN
+# ============================================================
+
+[line_shape]
+setup = "src/{worker_package}/observability/logging_setup.py configures the root logger once, at start-up, from a level string: one JSON formatter emitting allow-listed fields as keys in every branch, and the same handler on uvicorn, uvicorn.error and uvicorn.access with propagate = False, so no server line is printed as plain text. Any record whose logger name is not _EVENT_LOGGER_NAME is fail-closed: uvicorn* records use the fixed event server_log and any other third-party logger uses the fixed event library_log, with allow-listed fields only and never its formatted message or args. The launch command adds --no-access-log. The module imports stdlib plus application/errors.py only."
+call_site = "`log_event(\"media_session_opened\", correlation_id=session.correlation_id, status=\"running\")` — the one call form (with optional keyword-only `level=logging.WARNING` / `level=logging.ERROR`, defaulting to `logging.INFO`). The formatter reads the keyword fields; no caller builds a Logger or passes extra=."
+message = "The event name is a lower-case snake_case constant token identifying the event (`media_session_opened`, `transcript_segment_forwarded`, `webhook_refused`), never a formatted sentence or space-separated phrase with data in it."
+exceptions = "A caught exception is logged via `log_event(..., level=logging.WARNING, error_code=..., status=\"failed\")` (or `logging.ERROR`). `logger.exception` and `exc_info=True` are not used with a call-data exception in scope: the rendered traceback shows local values, which may be audio or a transcript."
+level = "`debug` is off by default and carries no call data either; `log_event` defaults to `logging.INFO` for lifecycle and takes `level=logging.WARNING` for a refused or retried port call and `level=logging.ERROR` for a failed session. A per-frame debug line does not exist."
+correlation = "correlation_id is required only on a line whose event carries a valid correlation id. A line written outside any request (start-up, settings validation) carries none. A request line, main.py's control_request_failed for every failed answer (a 401, a 503, a 422 or a 500, an unsigned call's and a health call's included), carries the id exactly when HEADER_CORRELATION_ID passes the token check verify_control_call applies, and none rather than a fabricated or unchecked one when it is missing or fails that check; it carries status and, on failure, error_code."
+no_print = "`print`, `sys.stdout.write` and an f-string log message are rejected. The one logger is the observability module."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Grep workers/{worker_package}/src/ and workers/{worker_package}/tests/ for `log_event(...)`
+   calls and list each call's keyword names. `log_event(event, **fields)` is the one call form:
+   the event name positional, then an optional keyword-only `level` and the keyword fields, each
+   written as an ordinary keyword (`correlation_id=...`, `status="failed"`). `level` is the call's
+   own argument, not a field: leave it out. Every other keyword name must equal a value of
+   LOG_FIELD_ALLOW_LIST (the LOG_FIELD_* constants' values, the [allowlist] fields), and so be on
+   the product's [log_field_allowlist] fields. A test that passes a name outside the list on
+   purpose, inside `pytest.raises(LogFieldRejectedError)`, is the refusal under test and is not
+   a finding. A Logger built by a caller or an `extra=` argument is a finding.
+2. Grep for a transcript, audio, frame, phone or secret variable appearing in a logging call, a
+   metric label or a span attribute.
+3. Grep for `logger.exception`, `exc_info=True`, `print(`, and for an f-string as a log message.
+4. Grep for a second logging configuration (a second basicConfig, a handler added in a module).
+5. Check that every line in a session carries correlation_id, and that a startup or health line
+   carries none rather than a sentinel.
+6. Report file:line for each finding, with the offending field or variable named.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this line carry anything but the allow-listed fields?"
+check = """
+✅ log_event("transcript_segment_forwarded", correlation_id=cid, step_index=index)
+✅ log_event("speech_call_retried", error_code=error.CODE, duration_ms=elapsed)
+✅ log_event("session_failed", correlation_id=cid, status="failed", error_code=codes.WORKER_INTERNAL)
+✅ a route maps session.state through the status table, never `session.state.value`
+✅ one configuration in observability/logging_setup.py, from a level string, once
+❌ log_event("media_session_stop_answered", status=session.state.value)
+❌ logger.info(f"transcript: {segment.text}")
+❌ log_event("segment", extra={"transcript": segment.text})  # extra= is not the one call form
+❌ extra={"phone_number": ...} / extra={"transcript": ...} / extra={"audio_bytes": ...}
+❌ logger.exception inside the transcription path — the traceback renders the audio buffer
+❌ extra={"model_name": ...} / a provider host in the message
+❌ logging.basicConfig(...) in a module other than observability/logging_setup.py
+❌ print("session started", session_id)
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+"""The worker's structured logging surface, with the field allow-list enforced in code.
+
+Created_on: 24th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 24th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 24th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-111, D15
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import math
+import re
+import sys
+from collections.abc import Mapping
+from enum import Enum
+from typing import Final
+
+from {worker_package}.application.errors import LogFieldRejectedError
+from {worker_package}.observability.constants import LOG_FIELD_ALLOW_LIST
+
+__all__ = [
+    "LOG_FIELD_ALLOW_LIST",
+    "JsonFormatter",
+    "LogFieldRejectedError",
+    "configure_logging",
+    "log_event",
+]
+
+_EVENT_NAME_PATTERN: Final = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
+# The cross-target cap on one log-field string: max_string_chars in
+# observability-correlation.toml [log_field_allowlist].
+_MAX_FIELD_STRING_CHARS: Final[int] = 64
+_EVENT_LOGGER_NAME: Final = "{worker_package}"
+_LIBRARY_LOGGERS: Final[tuple[str, ...]] = ("httpx", "httpcore")
+_UVICORN_LOGGERS: Final[tuple[str, ...]] = ("uvicorn", "uvicorn.error", "uvicorn.access")
+
+
+def _coerce_scalar(value: object) -> str | int | float | bool | None:
+    """Validates one log field value as a JSON scalar or raises LogFieldRejectedError.
+
+    A NaN or an infinity has no JSON form (a strict reader refuses the NaN token), so a
+    non-finite float is refused like a non-scalar value, and so is a string longer than the
+    cross-target cap of _MAX_FIELD_STRING_CHARS characters.
+    """
+    candidate: object = value.value if isinstance(value, Enum) else value
+    if isinstance(candidate, float) and not math.isfinite(candidate):
+        msg = "a float log field value must be finite"
+        raise LogFieldRejectedError(msg)
+    if isinstance(candidate, str) and len(candidate) > _MAX_FIELD_STRING_CHARS:
+        msg = "a string log field value is at most 64 characters"
+        raise LogFieldRejectedError(msg)
+    if candidate is None or isinstance(candidate, str | int | float | bool):
+        return candidate
+    msg = "log field values must be scalar (str, int, float, bool or None)"
+    raise LogFieldRejectedError(msg)
+
+
+class JsonFormatter(logging.Formatter):
+    """Renders one log record as one JSON object."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Serialises the record and its allow-listed scalar fields.
+
+        Args:
+            record: The record the logging module built.
+
+        Returns:
+            One JSON object with level, event, time_ms and the allow-listed scalar fields; any
+            record whose logger name is not _EVENT_LOGGER_NAME uses the fixed event server_log
+            (for uvicorn*) or library_log (for any other third-party logger) and never its
+            message or args.
+        """
+        if record.name != _EVENT_LOGGER_NAME:
+            event = "server_log" if record.name.startswith("uvicorn") else "library_log"
+        else:
+            event = record.getMessage()
+        payload: dict[str, object] = {
+            "level": record.levelname,
+            "event": event,
+            "time_ms": int(record.created * 1000),
+        }
+        fields = getattr(record, "fields", None)
+        if isinstance(fields, Mapping):
+            for name, value in fields.items():
+                if name not in LOG_FIELD_ALLOW_LIST:
+                    continue
+                with contextlib.suppress(LogFieldRejectedError):
+                    payload[str(name)] = _coerce_scalar(value)
+        # Strict JSON: every field was coerced to a finite scalar, so no NaN token is ever written.
+        return json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
+
+
+def configure_logging(*, level: str) -> None:
+    """Installs the JSON handler on the root logger, replacing any other.
+
+    Args:
+        level: The minimum level to emit, taken from the settings.
+    """
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(level.upper())
+    for name in _LIBRARY_LOGGERS:
+        # A library record is not an allow-listed worker event: silence it with NullHandler so
+        # Python's lastResort stderr handler never prints raw URLs either.
+        library = logging.getLogger(name)
+        library.handlers.clear()
+        library.addHandler(logging.NullHandler())
+        library.propagate = False
+    for name in _UVICORN_LOGGERS:
+        # uvicorn's own handlers print plain text that can carry a request path or a client
+        # address; the one JSON handler owns every server record, writes only the fixed event
+        # server_log with allow-listed fields, and --no-access-log stops the access line.
+        server = logging.getLogger(name)
+        server.handlers.clear()
+        server.addHandler(handler)
+        server.propagate = False
+        server.setLevel(level.upper())
+
+
+def log_event(event: str, /, *, level: int = logging.INFO, **fields: object) -> None:
+    """Emits one structured event and refuses any unlisted field or non-scalar value.
+
+    Args:
+        event: A lower-case snake_case event name, such as media_session_opened.
+        level: The stdlib logging level for the record; defaults to logging.INFO.
+        **fields: Allow-listed scalar values only (a str of at most 64 characters, int, a finite
+            float, bool, None, or a scalar Enum).
+
+    Raises:
+        LogFieldRejectedError: The event name is not snake_case, a field is not allow-listed,
+            or a field value is not a scalar, is a non-finite float or is a string longer than
+            64 characters.
+    """
+    if _EVENT_NAME_PATTERN.fullmatch(event) is None:
+        msg = "an event name is lower-case snake_case and 3 to 64 characters"
+        raise LogFieldRejectedError(msg)
+    rejected = sorted(name for name in fields if name not in LOG_FIELD_ALLOW_LIST)
+    if rejected:
+        msg = "log fields outside the allow-list: " + repr(rejected)
+        raise LogFieldRejectedError(msg)
+    coerced = {name: _coerce_scalar(value) for name, value in fields.items()}
+    logging.getLogger(_EVENT_LOGGER_NAME).log(level, event, extra={"fields": coerced})
+'''
+incorrect = '''
+❌ call data, a phone number and a provider answer, all in the message
+logger.info(f"caller {phone} said: {segment.text}")
+logger.error("speech provider answered " + response.text)
+
+❌ a forbidden field smuggled in as an extra key
+logger.info("segment", extra={"transcript": segment.text, "audio": frame_bytes})
+
+❌ a traceback that renders the audio buffer
+try:
+    await self._transcribe(audio)
+except PortError:
+    logger.exception("transcribe failed")
+
+❌ a second configuration and a print
+logging.basicConfig(level=logging.DEBUG)
+print("webhook delivered", payload)
+'''
+
+[cross_cutting]
+inherit_from = [
+  "../constants-placement.toml",
+  "../layer-dependencies.toml",
+]
+must_read = [
+  "../error-handling/errors.toml",
+  "../security/redaction-handoff.toml",
+  "../organization/worker-contract.toml",
+  "../../../../_cross_target/design-rules/observability/observability-correlation.toml",
+  "../../../../_cross_target/design-rules/security/redaction.toml",
+]

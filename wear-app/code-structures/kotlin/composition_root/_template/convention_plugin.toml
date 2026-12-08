@@ -1,0 +1,979 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "composition_root"
+role = "convention_plugin"
+layer = "composition_root"
+description = """
+The watch's six Gradle convention plugins under
+`android/build-logic/convention/src/main/kotlin/wear/`: `{Project}WearApplicationPlugin`,
+`{Project}WearFeaturePlugin`, `{Project}WearLibraryPlugin`, `{Project}WearLibraryComposePlugin`,
+`{Project}WearJvmPlugin` and `{Project}WearHiltPlugin`, plus `WearPackages.kt`. Each plugin writes
+the namespace, the application id, the SDK levels, the toolchain, Compose, Hilt and the standard
+dependencies for its module kind, so a module's `build.gradle.kts` names plugins and dependencies
+only. The shared settings, root build, catalog and wrapper stay `_cross_target`'s (L-40).
+"""
+kotlin_type = "Plugin<Project> classes + object"
+file_pattern = "{Project}WearApplicationPlugin.kt, {Project}WearFeaturePlugin.kt, {Project}WearLibraryPlugin.kt, {Project}WearLibraryComposePlugin.kt, {Project}WearJvmPlugin.kt, {Project}WearHiltPlugin.kt, WearPackages.kt"
+source_set = "main"                # build-logic/convention/src/main/kotlin
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+ktlint_style = "official"
+editorconfig = "android/.editorconfig: ktlint_code_style = ktlint_official, max_line_length = 100 and ktlint_function_naming_ignore_when_annotated_with = Composable, so a PascalCase @Composable passes standard:function-naming"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+comment_style = "kdoc"
+comment_before_each_plugin = true
+one_plugin_per_file = true
+no_magic_value = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "public"             # a plugin id is resolved by Gradle
+name_pattern = "{Project}WearApplicationPlugin, {Project}WearFeaturePlugin, {Project}WearLibraryPlugin, {Project}WearLibraryComposePlugin, {Project}WearJvmPlugin, {Project}WearHiltPlugin, WearPackages"
+mutability = "immutable"
+body = """
+private val WEAR_UI_LOCALES: List<String> = listOf("en", "cy")
+
+private const val VERIFICATION_GROUP: String = "verification"
+
+private const val ARCHITECTURE_TESTS: String = "*.architecture.*"
+
+private const val CORE_LIBRARY: String = "lib{project}_core.so"
+
+private const val PAGE_ALIGNMENT_BYTES: Long = 16_384L
+
+private const val ELF_CLASS_INDEX: Int = 4
+
+private const val ELF_CLASS_64: Byte = 2
+
+private const val ELF64_PHOFF: Int = 32
+
+private const val ELF64_PHENTSIZE: Int = 54
+
+private const val ELF64_PHNUM: Int = 56
+
+private const val ELF64_P_ALIGN: Int = 48
+
+private const val PT_LOAD: Int = 1
+
+public class {Project}WearApplicationPlugin : Plugin<Project> {
+    override fun apply(target: Project) {
+        with(target) {
+            pluginManager.apply("com.android.application")
+            pluginManager.apply("org.jetbrains.kotlin.plugin.compose")
+            pluginManager.apply("{project}.wear.hilt")
+            pluginManager.apply("com.android.compose.screenshot")
+            pluginManager.apply("org.jlleitschuh.gradle.ktlint")
+
+            val catalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
+            val compileSdkVersion = catalog.findVersion("compileSdk").get().requiredVersion
+            val minSdkVersion = catalog.findVersion("minSdk").get().requiredVersion
+            val targetSdkVersion = catalog.findVersion("targetSdk").get().requiredVersion
+            val jvmToolchainVersion = catalog.findVersion("jvmToolchain").get().requiredVersion
+            val appVersionCode = catalog.findVersion("appVersionCode").get().requiredVersion
+            val appVersionName = catalog.findVersion("appVersionName").get().requiredVersion
+
+            extensions.configure<ApplicationExtension> {
+                namespace = WearPackages.app(target)
+                compileSdk = compileSdkVersion.toInt()
+                defaultConfig {
+                    applicationId = WearPackages.BASE_PACKAGE
+                    minSdk = minSdkVersion.toInt()
+                    targetSdk = targetSdkVersion.toInt()
+                    versionCode = appVersionCode.toInt()
+                    versionName = appVersionName
+                }
+                androidResources {
+                    generateLocaleConfig = true
+                    localeFilters += WEAR_UI_LOCALES
+                }
+                buildFeatures {
+                    compose = true
+                    buildConfig = true
+                }
+                buildTypes {
+                    release {
+                        isMinifyEnabled = true
+                        isShrinkResources = true
+                    }
+                }
+                testOptions {
+                    unitTests.isIncludeAndroidResources = true
+                }
+            }
+            extensions.configure<KotlinAndroidProjectExtension> {
+                jvmToolchain(jvmToolchainVersion.toInt())
+            }
+            registerVerificationTasks()
+        }
+    }
+}
+
+private fun Project.registerVerificationTasks() {
+    tasks.register("wearCheck", Test::class.java) {
+        group = VERIFICATION_GROUP
+        description = "Runs the watch's architecture tests from the debug unit tests."
+        val unitTests = tasks.named("testDebugUnitTest", Test::class.java)
+        dependsOn(unitTests.map { it.dependsOn })
+        testClassesDirs = files(unitTests.map { it.testClassesDirs })
+        classpath = files(unitTests.map { it.classpath })
+        filter.includeTestsMatching(ARCHITECTURE_TESTS)
+    }
+    tasks.register("wearScreenshotCheck") {
+        group = VERIFICATION_GROUP
+        description = "Validates this module's reviewed screenshot references."
+        dependsOn("validateDebugScreenshotTest")
+    }
+    tasks.register("tileCheck") {
+        group = VERIFICATION_GROUP
+        description = "Runs the tile module's layout and state-mapper unit tests."
+        dependsOn(":wear:tile:testDebugUnitTest")
+    }
+    tasks.register("ongoingCheck") {
+        group = VERIFICATION_GROUP
+        description = "Runs the instrumented ongoing-service tests on the Wear emulator lane."
+        dependsOn("connectedDebugAndroidTest")
+    }
+    registerLocaleParityCheck()
+    registerCheck16KbAlignment()
+}
+
+private fun Project.registerLocaleParityCheck() {
+    val resources = layout.projectDirectory.dir("src/main/res")
+    tasks.register("localeParityCheck") {
+        group = VERIFICATION_GROUP
+        description = "Compares every translated strings file's keys with values/strings.xml."
+        doLast {
+            val root = resources.asFile
+            val defaults = stringKeys(File(root, "values/strings.xml"))
+            root
+                .listFiles { folder -> folder.isDirectory && folder.name.startsWith("values-") }
+                .orEmpty()
+                .map { folder -> File(folder, "strings.xml") }
+                .filter { file -> file.isFile }
+                .forEach { translated ->
+                    val keys = stringKeys(translated)
+                    if (keys != defaults) {
+                        val missing = defaults - keys
+                        val extra = keys - defaults
+                        throw GradleException("${translated.path}: missing $missing, extra $extra")
+                    }
+                }
+        }
+    }
+}
+
+private fun Project.registerCheck16KbAlignment() {
+    val apks = layout.buildDirectory.dir("outputs/apk/release")
+    tasks.register("check16KbAlignment") {
+        group = VERIFICATION_GROUP
+        description = "Checks the LOAD segment alignment of every packaged core library."
+        dependsOn("assembleRelease")
+        doLast {
+            val packages =
+                apks
+                    .get()
+                    .asFile
+                    .listFiles { file -> file.extension == "apk" }
+                    .orEmpty()
+            if (packages.isEmpty()) throw GradleException("no release APK under ${apks.get()}")
+            packages.forEach { apk ->
+                ZipFile(apk).use { zip ->
+                    zip
+                        .entries()
+                        .asSequence()
+                        .filter { entry -> entry.name.endsWith(CORE_LIBRARY) }
+                        .forEach { entry ->
+                            val image = zip.getInputStream(entry).use { it.readBytes() }
+                            val wrong = loadAlignments(image).filter { it != PAGE_ALIGNMENT_BYTES }
+                            if (wrong.isNotEmpty()) {
+                                val library = "${apk.name}!${entry.name}"
+                                throw GradleException("$library: LOAD alignment $wrong")
+                            }
+                        }
+                }
+            }
+        }
+    }
+}
+
+private fun stringKeys(file: File): Set<String> {
+    if (!file.isFile) return emptySet()
+    val factory = DocumentBuilderFactory.newInstance()
+    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+    val document = factory.newDocumentBuilder().parse(file)
+    return listOf("string", "plurals")
+        .flatMap { tag ->
+            val nodes = document.getElementsByTagName(tag)
+            (0 until nodes.length).map { index ->
+                (nodes.item(index) as Element).getAttribute("name")
+            }
+        }.toSet()
+}
+
+private fun loadAlignments(image: ByteArray): List<Long> {
+    if (image.size <= ELF_CLASS_INDEX || image[ELF_CLASS_INDEX] != ELF_CLASS_64) return emptyList()
+    val elf = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN)
+    val tableOffset = elf.getLong(ELF64_PHOFF).toInt()
+    val entrySize = elf.getShort(ELF64_PHENTSIZE).toInt()
+    val entryCount = elf.getShort(ELF64_PHNUM).toInt()
+    return (0 until entryCount)
+        .map { index -> tableOffset + index * entrySize }
+        .filter { header -> elf.getInt(header) == PT_LOAD }
+        .map { header -> elf.getLong(header + ELF64_P_ALIGN) }
+}
+
+public object WearPackages {
+    public const val BASE_PACKAGE: String = "{project_package}"
+    public fun app(target: Project): String = "$BASE_PACKAGE.wear"
+    public fun feature(target: Project): String = "$BASE_PACKAGE.wear.feature.${target.name}"
+    public fun core(target: Project): String = "$BASE_PACKAGE.wear.core.${target.name}"
+    public fun tile(target: Project): String = "$BASE_PACKAGE.wear.tile"
+}
+"""
+notes = """
+Each plugin applies the shared plugins its module kind needs and writes the one `android {}` block;
+the module's build file never repeats a namespace, an SDK level or a version. `WearPackages` is the
+one place the base package is read (from `config/project.toml` at convention-script generation, not
+from a module), so a rename edits one constant. The six ids are registered in
+`build-logic/convention/build.gradle.kts`; the shared build files are `_cross_target`'s. Only the
+application plugin turns on `buildConfig`, so `:wear:app` alone has
+`{project_package}.wear.BuildConfig` (its `DEBUG` flag picks the logger in `di_module.toml`); a
+library module never reads it. The application plugin sets `versionCode` and `versionName` from the
+catalog's `appVersionCode` and `appVersionName` rows (the kotlin-app catalog contract), so
+`BuildConfig.VERSION_NAME`, which `MainActivity` passes to `SdkConfig.hostAppVersion`, is never empty
+and the SDK's validator never refuses the start. It sets `androidResources { generateLocaleConfig =
+true; localeFilters += WEAR_UI_LOCALES }`, and `src/main/res/resources.properties` supplies
+`unqualifiedResLocale=en-GB`, the default-locale input AGP 9.4.1's generation needs. It applies
+`org.jlleitschuh.gradle.ktlint` (the `.wear.library` and `.wear.jvm` plugins apply it to every other
+watch module), turns on `testOptions.unitTests.isIncludeAndroidResources` for the Robolectric tests,
+and registers the six verification tasks on `:wear:app`: `wearCheck` is a `Test` task over the
+debug unit tests filtered to `*.architecture.*`; `wearScreenshotCheck` delegates to
+`validateDebugScreenshotTest` (the `.wear.library.compose` plugin registers the same name in every
+Compose module, so a root invocation fans out); `tileCheck` delegates to
+`:wear:tile:testDebugUnitTest`; `ongoingCheck` delegates to `connectedDebugAndroidTest`, the
+instrumented ongoing tests on the Wear emulator lane; `localeParityCheck` compares every translated
+strings file's keys with `values/strings.xml`; and `check16KbAlignment` reads the PT_LOAD program
+headers of every packaged 64-bit `lib{project}_core.so` in the release APK.
+"""
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+[annotations]
+standard = []
+compose = []
+hilt = []
+serialization = []
+opt_in = [
+    "@OptIn(ExperimentalKotlinGradlePluginApi::class) only while a Kotlin DSL API used here is experimental", ]
+notes = """
+No Hilt annotation and no Compose annotation: a convention plugin is Gradle code. It may use the
+Gradle and Kotlin Gradle plugin APIs, which are imported normally.
+"""
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+[properties]
+visibility = "public for the plugin class and WearPackages; private for the local constants"
+mutability = "val"
+base_package = "WearPackages.BASE_PACKAGE = \"{project_package}\" - the one base package read"
+namespace = "WearPackages.app(target) / feature(target) / core(target) / tile(target) - derived from the module path, never written in a module"
+sdk_levels = "minSdk (30), compileSdk/targetSdk (37), and jvmToolchain (17) read from the shared libs version catalog (L-15, L-107), never hardcoded in Kotlin"
+app_version = "versionCode and versionName from the catalog's appVersionCode and appVersionName rows (the kotlin-app contract); BuildConfig.VERSION_NAME is SdkConfig.hostAppVersion and is never empty"
+locales = "WEAR_UI_LOCALES (en, cy) as androidResources.localeFilters with generateLocaleConfig = true; resources.properties sets unqualifiedResLocale=en-GB"
+task_names = "wearCheck, wearScreenshotCheck, tileCheck, ongoingCheck, localeParityCheck and check16KbAlignment are registered on :wear:app by the application plugin, each running its check or delegating to the owning task (validateDebugScreenshotTest, :wear:tile:testDebugUnitTest, connectedDebugAndroidTest)"
+notes = """
+The constants are the build's policy: an SDK level, a task name and a base package. A plugin never
+reads a product value from a module; the base package is the one value it reads, and a rename edits
+it once through the token.
+"""
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "Gradle constructs each plugin; no constructor parameter"
+
+[[methods.common]]
+name = "apply"
+visibility = "public"
+signature = "override fun apply(target: Project)"
+description = "Applies the shared plugins, writes the android block and the toolchain, and registers the verification tasks for the module kind"
+
+[[methods.common]]
+name = "app"
+visibility = "public"
+signature = "fun WearPackages.app(target: Project): String"
+description = "The :wear:app namespace: BASE_PACKAGE.wear"
+
+[[methods.common]]
+name = "feature"
+visibility = "public"
+signature = "fun WearPackages.feature(target: Project): String"
+description = "A feature's namespace: BASE_PACKAGE.wear.feature.{feature}, derived from the project path"
+
+[[methods.common]]
+name = "core"
+visibility = "public"
+signature = "fun WearPackages.core(target: Project): String"
+description = "A core module's namespace: BASE_PACKAGE.wear.core.{core_module}"
+
+[[methods.common]]
+name = "tile"
+visibility = "public"
+signature = "fun WearPackages.tile(target: Project): String"
+description = "The :wear:tile namespace: BASE_PACKAGE.wear.tile"
+
+# ============================================================
+# WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
+# ============================================================
+[params]
+compose = "the library.compose and application plugins enable Compose and the stability configuration"
+screenshot = "the compose plugins register the screenshotTest source set and wearScreenshotCheck"
+hilt = "the hilt plugin applies KSP and the Hilt compiler; no @Module is generated"
+toolchain = "jvmToolchain 17 from the shared row; a module never overrides it"
+verification = "the application plugin registers or delegates the six verification tasks (wearScreenshotCheck and localeParityCheck are also registered per Compose module by .wear.library.compose) and applies ktlint, which .wear.library and .wear.jvm apply to the other modules; the plugins wire testImplementation/screenshotTestImplementation/androidTestImplementation of :wear:core:testing and :sdk:testing-android (never in :wear:core:testing main); the android fan-out runs them"
+notes = """
+The six parameters are what a module gets by applying one id. A module that writes an `android {}`
+block, a namespace, a version or a second plugin of the same kind fails review; the convention
+plugin is the only place the build shape is decided.
+"""
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "Gradle plugin resolution and the shared version catalog"
+notes = """
+A plugin resolves its dependencies from the catalog and the shared build-logic classpath. It does
+not inject anything at run time and does not read a `local.properties`.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = []
+compose = []
+first_party = []
+external = [
+    "com.android.build.api.dsl.ApplicationExtension",
+    "com.android.build.api.dsl.LibraryExtension",
+    "org.gradle.api.Plugin",
+    "org.gradle.api.Project",
+    "org.gradle.api.artifacts.VersionCatalogsExtension",
+    "org.gradle.kotlin.dsl.configure",
+    "org.gradle.kotlin.dsl.getByType",
+    "org.gradle.api.GradleException",
+    "org.gradle.api.tasks.testing.Test",
+    "org.w3c.dom.Element",
+    "java.io.File",
+    "java.nio.ByteBuffer",
+    "java.nio.ByteOrder",
+    "java.util.zip.ZipFile",
+    "javax.xml.XMLConstants",
+    "javax.xml.parsers.DocumentBuilderFactory",
+    "org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension",
+]
+forbidden = [
+    "a version string in a plugin",
+    "a namespace written in a module build file",
+    "a second plugin that writes the same android block",
+    "a read of a product preference or an environment value",
+]
+notes = """
+The plugin imports Gradle's `Plugin`, `Project` and the Android/Kotlin DSL extensions. It imports no
+app code and no SDK type: build logic never depends on a product module.
+"""
+
+[imports.rules]
+ids = "the six ids are {project}.wear.application, .feature, .library, .library.compose, .jvm and .hilt"
+namespace = "the plugin derives the namespace from WearPackages and the project path"
+no_version = "a plugin names a catalog accessor or a project, never a version string"
+shared = "settings.gradle.kts, the root build, gradle.properties, the wrapper and libs.versions.toml are _cross_target's"
+
+[imports.ordering]
+groups = ["all"]
+grouping = "one lexicographic block"
+sort = "lexicographic"
+java_last = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/organization/gradle-conventions.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/organization/new-project-setup.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/dependencies/version-management.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+    ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["file", "class", "method", "function", "inline-constant"]
+file_roles = ["convention_plugin"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Plugin Id (the id this class is registered under and the module kind it applies to)",
+    "Applies (the shared plugins and the standard dependencies)",
+    "Configures (the namespace, the SDK levels, the toolchain, Compose, Hilt and the tasks)",
+]
+notes = """
+`Plugin Id:` is the exact string a module writes in its `plugins {}` block. `Applies:` and
+`Configures:` are the audit trail that lets a reviewer see why a module file is three lines. A
+plugin's header names its one id; the shared `WearPackages` object's header names the base package
+and its four derivations (`app`, `feature`, `core`, `tile`).
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// android/build-logic/convention/src/main/kotlin/wear/{Project}WearApplicationPlugin.kt
+/*
+# {Project} Wear Application Plugin
+The convention plugin the :wear:app module applies. It writes the application namespace and id,
+reads the SDK levels, the toolchain and the app's version code and name from the shared catalog,
+turns on the generated locale config for the product's UI locales, configures Compose, Hilt, ktlint
+and resource-aware unit tests, and registers the six Wear verification tasks, so the module's build
+file is only a plugin line and its dependencies.
+
+## Plugin Id
+`{project}.wear.application`, applied to `:wear:app` only, through the plugins block.
+
+## Applies
+- `com.android.application` with AGP 9's built-in Kotlin support (L-146)
+- `org.jetbrains.kotlin.plugin.compose` and `com.android.compose.screenshot` for previews
+- `{project}.wear.hilt` and `org.jlleitschuh.gradle.ktlint` for injection and style
+
+## Configures
+- Namespace, applicationId, SDK levels, toolchain, versionCode and versionName from libs
+- `androidResources.generateLocaleConfig` with `localeFilters` from the product's UI locales
+- R8 and resource shrinking, and `unitTests.isIncludeAndroidResources` for Robolectric
+- The six verification tasks, each registered here or delegated to its owning task
+
+## Architecture Layer: Composition root
+Composition root: build logic for the app module.
+
+## Bounded Context: build logic
+build logic
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package wear
+
+import com.android.build.api.dsl.ApplicationExtension
+import org.gradle.api.GradleException
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.api.artifacts.VersionCatalogsExtension
+import org.gradle.api.tasks.testing.Test
+import org.gradle.kotlin.dsl.configure
+import org.gradle.kotlin.dsl.getByType
+import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
+import org.w3c.dom.Element
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipFile
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+
+/** The product's UI locales: values/ holds the default en-GB copy and values-cy/ the Welsh. */
+private val WEAR_UI_LOCALES: List<String> = listOf("en", "cy")
+
+/** The Gradle task group that lists the six Wear verification tasks in the task report. */
+private const val VERIFICATION_GROUP: String = "verification"
+
+/** The test-name filter that selects the watch's architecture tests from the unit tests. */
+private const val ARCHITECTURE_TESTS: String = "*.architecture.*"
+
+/** The packaged core library whose LOAD segments must be aligned to sixteen kilobyte pages. */
+private const val CORE_LIBRARY: String = "lib{project}_core.so"
+
+/** The page alignment every LOAD segment of a sixty-four bit core library must declare (L-13). */
+private const val PAGE_ALIGNMENT_BYTES: Long = 16_384L
+
+/** The ELF identification byte that holds the file class, thirty-two or sixty-four bit. */
+private const val ELF_CLASS_INDEX: Int = 4
+
+/** The ELF file class value that marks a sixty-four bit image, the only class checked here. */
+private const val ELF_CLASS_64: Byte = 2
+
+/** The byte offset of e_phoff, the program header table's offset, in a 64-bit ELF header. */
+private const val ELF64_PHOFF: Int = 32
+
+/** The byte offset of e_phentsize, one program header's size, in a 64-bit ELF header. */
+private const val ELF64_PHENTSIZE: Int = 54
+
+/** The byte offset of e_phnum, the number of program headers, in a 64-bit ELF header. */
+private const val ELF64_PHNUM: Int = 56
+
+/** The byte offset of p_align inside one 64-bit ELF program header entry of the table. */
+private const val ELF64_P_ALIGN: Int = 48
+
+/** The ELF program header type value PT_LOAD, the loadable segments the platform maps. */
+private const val PT_LOAD: Int = 1
+
+/**
+ * The application convention plugin.
+ *
+ * Purpose: A module's build file cannot drift from the shared build if it never writes the build
+ * shape. This plugin applies the Android application plugin, Compose, Hilt and ktlint, writes the
+ * namespace and the one applicationId, reads `minSdk`, `compileSdk`, `targetSdk`, `jvmToolchain`,
+ * `appVersionCode` and `appVersionName` from the shared `libs` catalog, so
+ * `BuildConfig.VERSION_NAME` is never empty when `MainActivity` passes it to `SdkConfig`,
+ * generates the locale config for the product's UI locales, turns on R8 and resource shrinking
+ * and resource-aware unit tests, and registers the six verification tasks.
+ *
+ * Wiring:
+ * - The shared `libs` catalog: SDK levels, toolchain and the app's version code and name
+ * - `WearPackages`: the base package for the namespace and the applicationId
+ *
+ * Provides:
+ * - The `{project}.wear.application` plugin id that `:wear:app` applies
+ * - `wearCheck`, `wearScreenshotCheck`, `tileCheck`, `ongoingCheck`, `localeParityCheck` and
+ *   `check16KbAlignment` on `:wear:app`
+ *
+ * State Held:
+ * - None: every value is read from the catalog or the project when the plugin is applied
+ *
+ * Lifecycle: Gradle instantiates the plugin once per project that applies it and calls `apply`
+ * during configuration; the tasks it registers run only when requested.
+ *
+ * Threading: Configuration runs on Gradle's configuration thread; each task action runs on a worker
+ * thread and reads only its own captured directories.
+ *
+ * Implements: `Plugin<Project>`, the Gradle plugin contract the convention build registers by id.
+ * Gradle instantiates it once per project that applies the id.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+public class {Project}WearApplicationPlugin : Plugin<Project> {
+    /** Applies the shared plugins, writes the android block and registers the six tasks. */
+    override fun apply(target: Project) {
+        with(target) {
+            pluginManager.apply("com.android.application")
+            pluginManager.apply("org.jetbrains.kotlin.plugin.compose")
+            pluginManager.apply("{project}.wear.hilt")
+            pluginManager.apply("com.android.compose.screenshot")
+            pluginManager.apply("org.jlleitschuh.gradle.ktlint")
+
+            val catalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
+            val compileSdkVersion = catalog.findVersion("compileSdk").get().requiredVersion
+            val minSdkVersion = catalog.findVersion("minSdk").get().requiredVersion
+            val targetSdkVersion = catalog.findVersion("targetSdk").get().requiredVersion
+            val jvmToolchainVersion = catalog.findVersion("jvmToolchain").get().requiredVersion
+            val appVersionCode = catalog.findVersion("appVersionCode").get().requiredVersion
+            val appVersionName = catalog.findVersion("appVersionName").get().requiredVersion
+
+            extensions.configure<ApplicationExtension> {
+                namespace = WearPackages.app(target)
+                compileSdk = compileSdkVersion.toInt()
+                defaultConfig {
+                    applicationId = WearPackages.BASE_PACKAGE
+                    minSdk = minSdkVersion.toInt()
+                    targetSdk = targetSdkVersion.toInt()
+                    versionCode = appVersionCode.toInt()
+                    versionName = appVersionName
+                }
+                androidResources {
+                    generateLocaleConfig = true
+                    localeFilters += WEAR_UI_LOCALES
+                }
+                buildFeatures {
+                    compose = true
+                    buildConfig = true
+                }
+                buildTypes {
+                    release {
+                        isMinifyEnabled = true
+                        isShrinkResources = true
+                    }
+                }
+                testOptions {
+                    unitTests.isIncludeAndroidResources = true
+                }
+            }
+            extensions.configure<KotlinAndroidProjectExtension> {
+                jvmToolchain(jvmToolchainVersion.toInt())
+            }
+            registerVerificationTasks()
+        }
+    }
+}
+
+/** Registers the six Wear verification tasks on :wear:app, delegating where a task owns the run. */
+private fun Project.registerVerificationTasks() {
+    tasks.register("wearCheck", Test::class.java) {
+        group = VERIFICATION_GROUP
+        description = "Runs the watch's architecture tests from the debug unit tests."
+        val unitTests = tasks.named("testDebugUnitTest", Test::class.java)
+        dependsOn(unitTests.map { it.dependsOn })
+        testClassesDirs = files(unitTests.map { it.testClassesDirs })
+        classpath = files(unitTests.map { it.classpath })
+        filter.includeTestsMatching(ARCHITECTURE_TESTS)
+    }
+    tasks.register("wearScreenshotCheck") {
+        group = VERIFICATION_GROUP
+        description = "Validates this module's reviewed screenshot references."
+        dependsOn("validateDebugScreenshotTest")
+    }
+    tasks.register("tileCheck") {
+        group = VERIFICATION_GROUP
+        description = "Runs the tile module's layout and state-mapper unit tests."
+        dependsOn(":wear:tile:testDebugUnitTest")
+    }
+    tasks.register("ongoingCheck") {
+        group = VERIFICATION_GROUP
+        description = "Runs the instrumented ongoing-service tests on the Wear emulator lane."
+        dependsOn("connectedDebugAndroidTest")
+    }
+    registerLocaleParityCheck()
+    registerCheck16KbAlignment()
+}
+
+/** Fails when a translated values-* strings file misses or adds a key against values/. */
+private fun Project.registerLocaleParityCheck() {
+    val resources = layout.projectDirectory.dir("src/main/res")
+    tasks.register("localeParityCheck") {
+        group = VERIFICATION_GROUP
+        description = "Compares every translated strings file's keys with values/strings.xml."
+        doLast {
+            val root = resources.asFile
+            val defaults = stringKeys(File(root, "values/strings.xml"))
+            root
+                .listFiles { folder -> folder.isDirectory && folder.name.startsWith("values-") }
+                .orEmpty()
+                .map { folder -> File(folder, "strings.xml") }
+                .filter { file -> file.isFile }
+                .forEach { translated ->
+                    val keys = stringKeys(translated)
+                    if (keys != defaults) {
+                        val missing = defaults - keys
+                        val extra = keys - defaults
+                        throw GradleException("${translated.path}: missing $missing, extra $extra")
+                    }
+                }
+        }
+    }
+}
+
+/** Fails when a packaged 64-bit core library declares a LOAD alignment other than 16 KB. */
+private fun Project.registerCheck16KbAlignment() {
+    val apks = layout.buildDirectory.dir("outputs/apk/release")
+    tasks.register("check16KbAlignment") {
+        group = VERIFICATION_GROUP
+        description = "Checks the LOAD segment alignment of every packaged core library."
+        dependsOn("assembleRelease")
+        doLast {
+            val packages =
+                apks
+                    .get()
+                    .asFile
+                    .listFiles { file -> file.extension == "apk" }
+                    .orEmpty()
+            if (packages.isEmpty()) throw GradleException("no release APK under ${apks.get()}")
+            packages.forEach { apk ->
+                ZipFile(apk).use { zip ->
+                    zip
+                        .entries()
+                        .asSequence()
+                        .filter { entry -> entry.name.endsWith(CORE_LIBRARY) }
+                        .forEach { entry ->
+                            val image = zip.getInputStream(entry).use { it.readBytes() }
+                            val wrong = loadAlignments(image).filter { it != PAGE_ALIGNMENT_BYTES }
+                            if (wrong.isNotEmpty()) {
+                                val library = "${apk.name}!${entry.name}"
+                                throw GradleException("$library: LOAD alignment $wrong")
+                            }
+                        }
+                }
+            }
+        }
+    }
+}
+
+/** The string and plural keys one strings file declares, read without external entities. */
+private fun stringKeys(file: File): Set<String> {
+    if (!file.isFile) return emptySet()
+    val factory = DocumentBuilderFactory.newInstance()
+    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+    val document = factory.newDocumentBuilder().parse(file)
+    return listOf("string", "plurals")
+        .flatMap { tag ->
+            val nodes = document.getElementsByTagName(tag)
+            (0 until nodes.length).map { index ->
+                (nodes.item(index) as Element).getAttribute("name")
+            }
+        }.toSet()
+}
+
+/** The p_align of each PT_LOAD program header of a 64-bit ELF image; none for 32-bit ones. */
+private fun loadAlignments(image: ByteArray): List<Long> {
+    if (image.size <= ELF_CLASS_INDEX || image[ELF_CLASS_INDEX] != ELF_CLASS_64) return emptyList()
+    val elf = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN)
+    val tableOffset = elf.getLong(ELF64_PHOFF).toInt()
+    val entrySize = elf.getShort(ELF64_PHENTSIZE).toInt()
+    val entryCount = elf.getShort(ELF64_PHNUM).toInt()
+    return (0 until entryCount)
+        .map { index -> tableOffset + index * entrySize }
+        .filter { header -> elf.getInt(header) == PT_LOAD }
+        .map { header -> elf.getLong(header + ELF64_P_ALIGN) }
+}
+
+// android/build-logic/convention/src/main/kotlin/wear/WearPackages.kt
+/*
+# Wear Packages
+The one base package of the watch and its four derivations, so a rename edits BASE_PACKAGE once and
+every module's namespace follows. A namespace is derived from the module kind and the Gradle project
+name, never written in a module's build file, and the application plugin also uses the base package
+as the applicationId. The object is shared by the convention plugins and holds no state.
+
+## Plugin Id
+None; this helper registers no plugin id and is called by the convention plugins.
+
+## Applies
+- Nothing: a helper object that applies no plugin to any project
+
+## Configures
+- Nothing directly; the plugins set each namespace from its answers
+
+## Architecture Layer: Build logic
+Build logic: Gradle, AGP and Kotlin plugin APIs only; no app, SDK or feature import.
+
+## Bounded Context: Wear build conventions
+Wear build conventions, package wear; this file's own declarations only.
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package wear
+
+import org.gradle.api.Project
+
+/**
+ * The watch's package roots.
+ *
+ * Purpose: A namespace is derived from the module path, never written in a module's build file.
+ * `BASE_PACKAGE` is the applicationId and the root of every package; `app`, `feature`, `core` and
+ * `tile` append the module kind, and `feature` and `core` append the Gradle project's own name as
+ * well. A product that renames the base package edits one constant, and every namespace, the
+ * generated `R` and `BuildConfig` packages and the applicationId follow without touching a module's
+ * build file. The object holds no state and reads nothing but the project name.
+ *
+ * Wiring:
+ * - None: a Kotlin object the convention plugins call directly, never injected
+ *
+ * Provides:
+ * - `BASE_PACKAGE`: the applicationId and the root of every namespace
+ * - `app`, `tile`: the fixed namespaces of `:wear:app` and `:wear:tile`
+ * - `feature`, `core`: a namespace ending in the Gradle project's own name
+ *
+ * State Held:
+ * - None: one compile-time constant and four pure functions
+ *
+ * Lifecycle: Loaded with the build-logic classes when Gradle configures a project, and discarded
+ * with the build's class loader.
+ *
+ * Threading: Pure functions over a constant, safe from any Gradle configuration thread without
+ * locking.
+ *
+ * Implements: N/A
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+public object WearPackages {
+    /** The shared base package; a watch-only product may use its own, which is product data */
+    public const val BASE_PACKAGE: String = "{project_package}"
+
+    /**
+     * The :wear:app namespace, the base package plus `.wear`.
+     *
+     * Purpose: Answers the namespace of the `:wear:app` module, the base package followed by
+     * `.wear`, which is also where the application plugin puts the generated `R` and `BuildConfig`
+     * classes. The answer does not depend on the project, because the app module is unique, but the
+     * parameter keeps all four derivations callable the same way. Only the application plugin calls
+     * it.
+     *
+     * Parameters:
+     * - `target`: the project being configured; unused, kept for a uniform call
+     *
+     * Returns: The `:wear:app` namespace as one dotted package name.
+     *
+     * State Changes: None; a pure string template over the base package constant.
+     *
+     * Threading: Pure; safe from any Gradle configuration thread.
+     *
+     * Errors: None; building a string from a constant cannot fail at configuration time.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    public fun app(target: Project): String = "$BASE_PACKAGE.wear"
+
+    /**
+     * A feature module's namespace, ending in its Gradle project name.
+     *
+     * Purpose: Answers the namespace of a feature module, the base package followed by
+     * `.wear.feature.` and the Gradle project's own name, so the loans module becomes
+     * `wear.feature.loans` under the base package without its build file naming a package. Two
+     * features can never collide, because Gradle project names under one parent are unique. It
+     * reads nothing but the project's name.
+     *
+     * Parameters:
+     * - `target`: the feature project; its name becomes the last segment
+     *
+     * Returns: The feature's namespace as one dotted package name.
+     *
+     * State Changes: None; a pure string template over the base package constant.
+     *
+     * Threading: Pure; safe from any Gradle configuration thread.
+     *
+     * Errors: None; building a string from a constant cannot fail at configuration time.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    public fun feature(target: Project): String = "$BASE_PACKAGE.wear.feature.${target.name}"
+
+    /**
+     * A core module's namespace, ending in its Gradle project name.
+     *
+     * Purpose: Answers the namespace of a core module, the base package followed by `.wear.core.`
+     * and the Gradle project's own name, so the preferences module becomes `wear.core.preferences`
+     * under the base package without its build file naming a package. Two core modules can never
+     * collide, because Gradle project names under one parent are unique. It reads nothing but the
+     * project's name.
+     *
+     * Parameters:
+     * - `target`: the core project; its name becomes the last segment
+     *
+     * Returns: The core module's namespace as one dotted package name.
+     *
+     * State Changes: None; a pure string template over the base package constant.
+     *
+     * Threading: Pure; safe from any Gradle configuration thread.
+     *
+     * Errors: None; building a string from a constant cannot fail at configuration time.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    public fun core(target: Project): String = "$BASE_PACKAGE.wear.core.${target.name}"
+
+    /**
+     * The :wear:tile namespace, the base package plus `.wear.tile`.
+     *
+     * Purpose: Answers the namespace of the `:wear:tile` module, the base package followed by
+     * `.wear.tile`, where the tile's generated `R` class lives and the tile's layout and state
+     * packages sit beneath it. The answer does not depend on the project, because the tile module
+     * is unique, but the parameter keeps all four derivations callable the same way. It reads
+     * nothing at all from the project.
+     *
+     * Parameters:
+     * - `target`: the project being configured; unused, kept for a uniform call
+     *
+     * Returns: The `:wear:tile` namespace as one dotted package name.
+     *
+     * State Changes: None; a pure string template over the base package constant.
+     *
+     * Threading: Pure; safe from any Gradle configuration thread.
+     *
+     * Errors: None; building a string from a constant cannot fail at configuration time.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    public fun tile(target: Project): String = "$BASE_PACKAGE.wear.tile"
+}
+"""

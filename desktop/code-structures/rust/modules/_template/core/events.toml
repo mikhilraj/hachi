@@ -1,0 +1,1158 @@
+# ============================================================
+# CODE STRUCTURE: core / events
+# ============================================================
+# The event pump: decode AgentEventRecord JSON, map to shell_domain::port::CoreEvent, keep order,
+# bound the queues, resolve OPERATION_COMPLETED by correlation id, emit through the EventSink port
+# and hand on_log lines to LogSink off the core's thread.
+# Source: desktop.md section 3 rule 5, section 4 row 9, section 7.3;
+# folder-structures/core/events.toml; design-rules/core/callbacks-and-events.toml.
+# Depth reference: stack/c-lib/code-structures/c/modules/_template/abi/functions.toml (section 8).
+
+[metadata]
+category = "events"
+layer = "core"
+description = """
+on_event copies {c_prefix}_agent_event_t into AgentEventRecord. EventPump::submit enqueues the
+raw record in PumpQueues.priority or PumpQueues.ui without decoding JSON or mapping an event on
+the callback thread. Both queues hold VecDeque<AgentEventRecord>. EventPump::submit_log enqueues
+ShellLogLine in PumpQueues.logs, a VecDeque<ShellLogLine> bounded by LOG_QUEUE_CAPACITY.
+PumpTask::run dequeues on Tauri's Tokio blocking pool in FIFO order within each queue: priority
+first, then UI, then logs. It decodes and maps records after dequeue. Completions go to
+PendingMap::complete and every other mapped event, a UI progress record or notice included, to
+PendingMap::emit_in_order, so every event leaves in the order the pump took it. A completion
+resolves its waiter before the same result is emitted. An early completion is buffered unemitted
+in its place, holding every event behind it, progress and notices included, until its waiter
+registers on the blocking dispatch worker or the last dispatch ends without it. Registration hands the verb an
+owning guard that removes its waiter when the verb's future ends or is dropped. At shutdown
+PendingMap::close_admission refuses later verbs before the C ABI and waits for the admitted ones
+to register, and PendingMap::close resolves every outstanding waiter with SHUT_DOWN. The
+composition root maps CoreEvent to ipc::events::Event on ipc::events::EVENT_NAME. The task also
+hands log lines to LogSink and, after close, flushes it once behind the last accepted line; close
+reports the DrainOutcome.
+"""
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+line_length = 100
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # the struct and impls take /* */; fields and private helpers take /// (comment-conventions/formatting.toml [usage])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+file = "crates/shell/infrastructure/src/core/events.rs"
+name_pattern = "EventPump"
+companion = "InboundEvent, PendingMap, Outbound, Resolution, DispatchGuard, Registration, EventPumpError, EVENT_QUEUE_CAPACITY and LOG_QUEUE_CAPACITY (EVENT_NAME lives in ipc/events.rs)"
+mutability = "immutable"
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+mod_rule = "mod.rs declares events with the other core modules; events.rs declares no module"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+note = "EventPump derives nothing and is not Clone: exactly one pump task consumes the queue. InboundEvent and EventPumpError derive Debug for dropped-event logging and diagnostics"
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "pub(crate) accessor"
+
+[[fields.common]]
+name = "pending"
+type = "PendingMap"
+description = "The adapter's race-safe correlation id -> waiter map and the one outbound order of every mapped event, built over the app's EventSink; each waiter records its verb's CompletionKind, a completion is decoded once and its waiter resolved before the same result is emitted, and an early completion is buffered unemitted in its place during FFI dispatch, holding every event behind it"
+
+[[fields.common]]
+name = "log"
+type = "Arc<dyn LogSink>"
+description = "The shell's log sink: receives every queued on_log line and one allow-listed ShellLogLine per malformed/unknown record or unmatched completion"
+
+[[fields.common]]
+name = "queues"
+type = "Arc<(Mutex<PumpQueues>, Condvar)>"
+description = "Priority unbounded completion/failure FIFO, bounded UI FIFO (EVENT_QUEUE_CAPACITY) and bounded log FIFO (LOG_QUEUE_CAPACITY) drained by the one pump task"
+
+[[fields.common]]
+name = "capacity"
+type = "usize"
+description = "EVENT_QUEUE_CAPACITY bounds the UI queue; a full UI queue drops the incoming UI record, while completions and terminal failures use the priority FIFO"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "start"
+constructor_pattern = "fallible spawn one task"
+constructor_returns = "Result<Self, CoreError>"
+
+[[methods.common]]
+name = "start"
+visibility = "pub"
+signature = "pub fn start(pending: PendingMap, log: Arc<dyn LogSink>) -> Result<Self, CoreError>"
+description = "Creates the bounded queue and spawns the one pump task on Tauri's Tokio blocking pool via the installed runtime handle"
+
+[[methods.common]]
+name = "submit"
+visibility = "pub"
+signature = "pub fn submit(&self, record: AgentEventRecord) -> Result<(), EventPumpError>"
+description = "Routes OPERATION_COMPLETED, terminal failure (AgentEventKind::Failed) and UPDATE_REQUIRED records onto the priority queue (never dropped) and bounds UI notices/progress at EVENT_QUEUE_CAPACITY; never blocks the callback thread"
+
+[[methods.common]]
+name = "submit_log"
+visibility = "pub"
+signature = "pub fn submit_log(&self, line: ShellLogLine) -> Result<(), EventPumpError>"
+description = "Queues one copied on_log line for the pump task, which hands it to LogSink; never blocks the callback thread and drops the line when LOG_QUEUE_CAPACITY is reached"
+
+[[methods.common]]
+name = "close"
+visibility = "pub(super)"
+signature = "pub(super) fn close(&self) -> DrainOutcome"
+description = "Closes admission to the queues, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT for it to hand on what is queued and flush the LogSink; returns Drained or DeadlineExpired instead of discarding the wait, and a second call waits no longer"
+
+[[methods.common]]
+name = "run"
+visibility = "private"
+signature = "fn run(self)"
+description = "The single consumer: drains priority completions, terminal failures (AgentEventKind::Failed) and UPDATE_REQUIRED, then UI events, then log lines, each queue FIFO; a completion goes to PendingMap::complete, which resolves its waiter before the same result is emitted, and every other mapped event, UI progress and notices included, goes to PendingMap::emit_in_order, so events leave in dequeue order and queued progress never overtakes a held completion"
+
+[[methods.common]]
+name = "complete"
+visibility = "pub"
+signature = "PendingMap::complete(&self, record: AgentEventRecord) -> Resolution"
+description = "Resolved: the waiter received the result decoded against its CompletionKind, and the same result leaves in dequeue order; Buffered: held unemitted in its place during FFI dispatch until DispatchGuard::register, holding later priority events; Unmatched: duplicate, late, unknown or after close, logged and dropped"
+
+[[methods.common]]
+name = "register"
+visibility = "pub"
+signature = "DispatchGuard::register(self, id: CoreCorrelationId, expected: CompletionKind, sender: oneshot::Sender<Result<CoreOutcome, CoreError>>) -> Registration"
+description = "Hands the waiter to the map and returns the owning Registration the verb's future holds; dropping it (completion, timeout or a cancelled caller) removes the entry, a buffered completion is resolved at once and leaves in its place, and a registration after close resolves at once with SHUT_DOWN"
+
+[[methods.common]]
+name = "begin_dispatch"
+visibility = "pub"
+signature = "PendingMap::begin_dispatch(&self) -> Result<DispatchGuard, CoreError>"
+description = "Admits one network-backed verb call before it reaches the C ABI; once close_admission() has run it answers SHUT_DOWN (no correlation id) and the verb makes no C call"
+
+[[methods.common]]
+name = "close_admission"
+visibility = "pub"
+signature = "PendingMap::close_admission(&self) -> DrainOutcome"
+description = "The first step of CabiCore::shutdown: refuses every later begin_dispatch() with SHUT_DOWN and waits at most PUMP_DRAIN_TIMEOUT until each admitted dispatch has registered its waiter or ended, so the callbacks detach only after every accepted operation holds its waiter"
+
+[[methods.common]]
+name = "emit_in_order"
+visibility = "pub"
+signature = "PendingMap::emit_in_order(&self, event: CoreEvent)"
+description = "Queues one mapped event (a terminal failure, UPDATE_REQUIRED, a progress record or a notice) behind every event the pump took before it and emits what is ready, one emitting thread at a time and outside the lock"
+
+[[methods.common]]
+name = "close_pending"
+visibility = "pub"
+signature = "PendingMap::close(&self)"
+description = "Called by CabiCore::shutdown after close_admission() and the callback detach: resolves every outstanding waiter with SHUT_DOWN (its OperationFailed leaves after the events already in the order), drops buffered completions and refuses later registrations, so no caller waits for the command timeout"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "constructor injection of the adapter's pending map (built over the EventSink) and LogSink"
+note = """
+composition_root::run() constructs EventPump::start(core.pending(), Arc::clone(&log_sink)) once,
+right before core.install_callbacks(...) (which calls _set_callbacks). The pump holds an Arc to the
+same pending map the adapter fills, built over the app's EventSink, so a completion resolves the
+waiting oneshot before its UI event leaves and every event leaves through the map's one order, and
+a LogSink that writes the queued on_log lines and logs malformed/unknown records and unmatched
+completions. A test injects a PendingMap over a recording EventSink and a recording LogSink; no
+tauri runtime is needed.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# events.rs names the pump, the ports and shared_tauri_infrastructure's runtime and channel primitives. It never
+# names a tauri app or window type and never emits an untyped event.
+[imports]
+std = [
+    "std::collections::{HashMap, HashSet, VecDeque}",
+    "std::sync::{Arc, Condvar, Mutex}",
+    "std::time::Duration",
+]
+external = [
+    "shared_logging_domain::{LogLevel, ShellLogLine}",
+    "shared_tauri_infrastructure::async_runtime",
+    "shared_tauri_infrastructure::oneshot",
+    "shell_domain::port::{CoreCorrelationId, CoreError, CoreEvent, CoreOutcome, DrainOutcome, EventSink, LogSink}",
+]
+crate = [
+    "crate::core::json::{AgentEventKind, AgentEventRecord, CompletionKind}",
+]
+
+[imports.rules]
+scope = "crates/shell/infrastructure/src/core/events.rs (package shell-infrastructure); ZERO ipc imports (S-66)"
+cross_layer = "shell_domain::port only; never shell_presentation or ipc"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+no_tauri = "no tauri app or window type; the app's EventSink implementation is the adapter"
+no_abi = "no {c_prefix}_* symbol; the callback in callbacks.rs copies the record and calls submit"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/core/events/"
+use_comment_structure = true
+rule_ref = "design-rules/core/callbacks-and-events.toml"
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/desktop/design-rules/core/_core_layer_rules.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/observability/logging-and-correlation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''
+// crates/shell/infrastructure/src/core/events.rs
+//
+// The one pump between the core's callback and the EventSink port. Decodes AgentEventRecord into
+// shell_domain::CoreEvent (ZERO ipc imports; the composition root maps CoreEvent -> ipc::Event;
+// S-66).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use shared_logging_domain::{LogLevel, ShellLogLine};
+use shared_tauri_infrastructure::async_runtime;
+use shared_tauri_infrastructure::oneshot;
+use shell_domain::port::{
+    CoreCorrelationId, CoreError, CoreEvent, CoreOutcome, DrainOutcome, EventSink, LogSink,
+};
+
+use crate::core::json::{AgentEventKind, AgentEventRecord, CompletionKind};
+
+/// The one bound on the pump's UI notice/progress queue; completions use a dedicated priority FIFO
+/// so a full UI queue can never drop an OPERATION_COMPLETED record.
+pub const EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// The bound on the pump's log-line queue: on_log enqueues without blocking, the pump task does
+/// the file I/O and a full queue drops the incoming line.
+pub const LOG_QUEUE_CAPACITY: usize = 256;
+
+/// The longest close() waits for the pump task to hand on what is queued, so shutdown flushes a
+/// complete log without hanging on a stalled sink; PendingMap::close_admission() waits as long at
+/// most for the dispatches still inside the C ABI.
+const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded history of recently completed/cancelled correlation ids so duplicate completions are
+/// rejected even while another unrelated FFI dispatch is in flight (`dispatching > 0`).
+const COMPLETED_HISTORY_CAPACITY: usize = 256;
+
+/// The registry code of a verb refused after close_admission() (it made no C ABI call and has no
+/// correlation id) and of an outstanding waiter PendingMap::close resolves (it keeps its id).
+const SHUT_DOWN_CODE: &str = "SHUT_DOWN";
+
+/// The adapter's race-safe correlation id -> completion waiter map, shared with the pump.
+///
+/// Each waiter records the CompletionKind its verb expects, so a completion is decoded once and
+/// the same `Result<CoreOutcome, CoreError>` reaches the waiter first and then, through the
+/// EventSink, the UI. Every event the pump maps leaves through one outbound order, the order the
+/// pump took it in: a fast `OPERATION_COMPLETED` that arrives during an FFI dispatch, before the
+/// verb registers its `out_correlation_id`, is buffered unemitted in its place and holds every
+/// later event, queued progress and notices included, until `DispatchGuard::register`
+/// resolves it or the last dispatch ends without it. Duplicate completions for already completed
+/// or timed-out ids are rejected. The returned Registration removes its waiter when the verb's
+/// future ends or is dropped. At shutdown close_admission() refuses every later dispatch before it
+/// reaches the C ABI and waits for the admitted ones to register, and close() resolves every
+/// outstanding waiter with SHUT_DOWN.
+#[derive(Clone)]
+pub struct PendingMap {
+    inner: Arc<Mutex<PendingState>>,
+    idle: Arc<Condvar>,
+    sink: Arc<dyn EventSink>,
+}
+
+/// One registered network-backed verb: the result it expects and the oneshot it awaits.
+struct Waiter {
+    expected: CompletionKind,
+    sender: oneshot::Sender<Result<CoreOutcome, CoreError>>,
+}
+
+/// One priority event in the pump's dequeue order; it leaves only after every entry ahead of it.
+enum Outbound {
+    /// A completion that arrived during an FFI dispatch before its waiter registered.
+    Early(AgentEventRecord),
+
+    /// A completion its waiter is resolving outside the lock; it keeps its place.
+    Resolving(CoreCorrelationId),
+
+    /// An event ready for the EventSink once every entry ahead of it has left.
+    Ready(CoreEvent),
+}
+
+#[derive(Default)]
+struct PendingState {
+    waiters: HashMap<CoreCorrelationId, Waiter>,
+    outbound: VecDeque<Outbound>,
+    completed: VecDeque<CoreCorrelationId>,
+    completed_set: HashSet<CoreCorrelationId>,
+    dispatching: usize,
+    emitting: bool,
+    admission_closed: bool,
+    closed: bool,
+}
+
+impl PendingState {
+    fn record_completed(&mut self, id: CoreCorrelationId) {
+        if self.completed_set.insert(id.clone()) {
+            self.completed.push_back(id);
+            while self.completed.len() > COMPLETED_HISTORY_CAPACITY {
+                let Some(oldest) = self.completed.pop_front() else {
+                    break;
+                };
+                self.completed_set.remove(&oldest);
+            }
+        }
+    }
+
+    /// True when an early completion for `id` is already buffered.
+    fn has_early(&self, id: &CoreCorrelationId) -> bool {
+        self.outbound
+            .iter()
+            .any(|entry| matches!(entry, Outbound::Early(record) if record.correlation_id == *id))
+    }
+
+    /// Takes the early completion for `id` and leaves its Resolving place in the order.
+    fn take_early(&mut self, id: &CoreCorrelationId) -> Option<AgentEventRecord> {
+        let index = self.outbound.iter().position(
+            |entry| matches!(entry, Outbound::Early(record) if record.correlation_id == *id),
+        )?;
+        let entry = self.outbound.remove(index)?;
+        self.outbound.insert(index, Outbound::Resolving(id.clone()));
+        if let Outbound::Early(record) = entry {
+            Some(record)
+        } else {
+            None
+        }
+    }
+
+    /// Drops the early completion for `id`, or every early completion for None; the entries held
+    /// behind them may leave now.
+    fn drop_early(&mut self, id: Option<&CoreCorrelationId>) {
+        self.outbound.retain(|entry| match (entry, id) {
+            (Outbound::Early(record), Some(id)) => record.correlation_id != *id,
+            (Outbound::Early(_), None) => false,
+            _ => true,
+        });
+    }
+
+    /// Fills the Resolving place of `id` with its event, or frees it when nothing is emitted.
+    fn settle(&mut self, id: &CoreCorrelationId, event: Option<CoreEvent>) {
+        let held = |entry: &Outbound| matches!(entry, Outbound::Resolving(held) if held == id);
+        let Some(index) = self.outbound.iter().position(held) else {
+            return;
+        };
+        match event {
+            Some(event) => self.outbound[index] = Outbound::Ready(event),
+            None => {
+                self.outbound.remove(index);
+            }
+        }
+    }
+
+    /// Takes the ready events at the front of the order, stopping at the first held entry.
+    fn take_ready(&mut self) -> Vec<CoreEvent> {
+        let mut ready = Vec::new();
+        while matches!(self.outbound.front(), Some(Outbound::Ready(_))) {
+            if let Some(Outbound::Ready(event)) = self.outbound.pop_front() {
+                ready.push(event);
+            }
+        }
+        ready
+    }
+
+    /// Ends one admitted dispatch; the last one drops the early completions no waiter claimed and
+    /// wakes close_admission().
+    fn end_dispatch(&mut self, idle: &Condvar) {
+        self.dispatching = self.dispatching.saturating_sub(1);
+        if self.dispatching == 0 {
+            self.drop_early(None);
+            idle.notify_all();
+        }
+    }
+}
+
+/// What PendingMap::complete did with one OPERATION_COMPLETED record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// The waiter received the decoded result; the same result leaves in dequeue order.
+    Resolved,
+
+    /// The record arrived during an FFI dispatch before its waiter; it waits unemitted in its
+    /// place for DispatchGuard::register and is dropped if the last dispatch ends without it.
+    Buffered,
+
+    /// A duplicate, late or unknown completion; nothing was resolved or emitted.
+    Unmatched,
+}
+
+/// RAII guard for one admitted FFI verb dispatch. Calling `register` hands the correlation id and
+/// waiter to `PendingMap`; dropping the guard on synchronous FFI error or panic ends the dispatch,
+/// so neither an early completion nor close_admission() waits for it.
+pub struct DispatchGuard {
+    pending: PendingMap,
+    armed: bool,
+}
+
+/// The owning registration of one verb's waiter, returned by `DispatchGuard::register`. The verb's
+/// future holds it while it awaits the completion; dropping it (after the completion, on timeout,
+/// or when the caller drops the future) removes the waiter, so no entry outlives its future.
+pub struct Registration {
+    pending: PendingMap,
+    id: CoreCorrelationId,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.pending.cancel(&self.id);
+    }
+}
+
+impl PendingMap {
+    /// Creates an empty pending map shared between `CabiCore` and `EventPump`; it emits each
+    /// priority event through `sink`, the EventSink the pump also uses.
+    pub fn new(sink: Arc<dyn EventSink>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PendingState::default())),
+            idle: Arc::new(Condvar::new()),
+            sink,
+        }
+    }
+
+    /// Admits one network-backed FFI verb call so its early completion is buffered. Once
+    /// close_admission() has run it refuses the verb with SHUT_DOWN instead, before the verb
+    /// reaches the C ABI, so an operation the core accepted is never reported as refused.
+    pub fn begin_dispatch(&self) -> Result<DispatchGuard, CoreError> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.admission_closed {
+            return Err(CoreError::internal(SHUT_DOWN_CODE));
+        }
+        state.dispatching += 1;
+        Ok(DispatchGuard {
+            pending: self.clone(),
+            armed: true,
+        })
+    }
+
+    /*
+    Purpose: close_admission() is the first step of CabiCore::shutdown. Every later
+    begin_dispatch() answers SHUT_DOWN without a C ABI call, and it waits at most
+    PUMP_DRAIN_TIMEOUT until each dispatch it already admitted has registered its waiter or ended,
+    so the callbacks detach only after every operation the C ABI accepted holds its waiter.
+
+    Returns: Drained, or DeadlineExpired when a dispatch is still inside the C ABI at the bound; it
+    registers later and answers SHUT_DOWN with its correlation id.
+
+    Thread Safety: waits on the idle Condvar, which the last ending dispatch signals.
+
+    Created_on: 8th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn close_admission(&self) -> DrainOutcome {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.admission_closed = true;
+        let waited = self
+            .idle
+            .wait_timeout_while(state, PUMP_DRAIN_TIMEOUT, |state| state.dispatching > 0);
+        let state = match waited {
+            Ok((state, _)) => state,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        if state.dispatching == 0 {
+            DrainOutcome::Drained
+        } else {
+            DrainOutcome::DeadlineExpired
+        }
+    }
+
+    fn abort_dispatch(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end_dispatch(&self.idle);
+        self.drain();
+    }
+
+    fn register_after_dispatch(&self, id: CoreCorrelationId, waiter: Waiter) -> Registration {
+        let registration = Registration {
+            pending: self.clone(),
+            id: id.clone(),
+        };
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let early = state.take_early(&id);
+        if early.is_none() && !state.closed {
+            state.waiters.insert(id, waiter);
+            state.end_dispatch(&self.idle);
+            drop(state);
+            self.drain();
+            return registration;
+        }
+        // A buffered completion is decoded and resolved only now, and a registration after close
+        // answers SHUT_DOWN; either keeps its place in the order while the waiter receives it.
+        state.record_completed(id.clone());
+        if early.is_none() {
+            state.outbound.push_back(Outbound::Resolving(id.clone()));
+        }
+        state.end_dispatch(&self.idle);
+        drop(state);
+        let event = match early {
+            Some(record) => resolve(waiter, record),
+            None => refuse_shut_down(waiter, id.clone()),
+        };
+        self.settle(&id, event);
+        registration
+    }
+
+    /*
+    Purpose: complete() takes one OPERATION_COMPLETED record from the pump. A registered waiter
+    receives the result decoded against its CompletionKind, and the same result then leaves as the
+    UI event in the order the pump took the record. During an FFI dispatch an unregistered id is
+    buffered in that order without emitting anything.
+
+    Returns: Resolved, Buffered, or Unmatched for a duplicate, late or unknown id, which the pump
+    logs.
+
+    Thread Safety: decoding, the oneshot send and the emit run after the state lock is released.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn complete(&self, record: AgentEventRecord) -> Resolution {
+        let id = record.correlation_id.clone();
+        let waiter = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed || state.completed_set.contains(&id) {
+                return Resolution::Unmatched;
+            }
+            let Some(waiter) = state.waiters.remove(&id) else {
+                if state.dispatching > 0 && !state.has_early(&id) {
+                    state.outbound.push_back(Outbound::Early(record));
+                    return Resolution::Buffered;
+                }
+                return Resolution::Unmatched;
+            };
+            state.record_completed(id.clone());
+            state.outbound.push_back(Outbound::Resolving(id.clone()));
+            waiter
+        };
+        let event = resolve(waiter, record);
+        let resolution = if event.is_some() {
+            Resolution::Resolved
+        } else {
+            Resolution::Unmatched
+        };
+        self.settle(&id, event);
+        resolution
+    }
+
+    /// Queues one mapped event (a terminal failure, UPDATE_REQUIRED, a progress record or a notice)
+    /// behind every event the pump took before it, so it never overtakes a held completion, and
+    /// emits what is ready.
+    pub fn emit_in_order(&self, event: CoreEvent) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbound
+            .push_back(Outbound::Ready(event));
+        self.drain();
+    }
+
+    /// Removes any pending waiter or buffered completion for `id` on timeout and records `id`
+    /// so a late duplicate completion cannot enter the order during another dispatch; events
+    /// held behind a dropped completion leave now.
+    pub fn cancel(&self, id: &CoreCorrelationId) {
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.waiters.remove(id);
+            state.drop_early(Some(id));
+            state.record_completed(id.clone());
+        }
+        self.drain();
+    }
+
+    /// Returns `true` when no waiter, buffered completion or held event remains.
+    pub fn is_empty(&self) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters.is_empty() && state.outbound.is_empty()
+    }
+
+    /*
+    Purpose: close() runs once at shutdown, after CabiCore has detached the callbacks, so no
+    completion can arrive any more. Every outstanding waiter resolves with SHUT_DOWN and its
+    OperationFailed event leaves after the events already in the order; buffered completions are
+    dropped, and a verb that registers later answers SHUT_DOWN at once, so no caller waits for
+    COMMAND_TIMEOUT_MS.
+
+    Thread Safety: the waiters are taken under the lock; each send and emit runs after its release.
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn close(&self) {
+        let waiters: Vec<(CoreCorrelationId, Waiter)> = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.admission_closed = true;
+            state.closed = true;
+            state.drop_early(None);
+            let waiters: Vec<_> = state.waiters.drain().collect();
+            for (id, _) in &waiters {
+                state.record_completed(id.clone());
+            }
+            waiters
+        };
+        let refusals: Vec<Outbound> = waiters
+            .into_iter()
+            .filter_map(|(id, waiter)| refuse_shut_down(waiter, id))
+            .map(Outbound::Ready)
+            .collect();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbound
+            .extend(refusals);
+        self.drain();
+    }
+
+    /// Fills the place `id` holds in the order with its event (or frees it) and emits what is
+    /// ready.
+    fn settle(&self, id: &CoreCorrelationId, event: Option<CoreEvent>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settle(id, event);
+        self.drain();
+    }
+
+    /// Emits the ready events at the front of the order outside the lock. One thread emits at a
+    /// time, so events leave in dequeue order even when the pump and a dispatch worker release
+    /// events at once; a thread that finds another one emitting leaves its events to it.
+    fn drain(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.emitting {
+            return;
+        }
+        loop {
+            let ready = state.take_ready();
+            if ready.is_empty() {
+                state.emitting = false;
+                return;
+            }
+            state.emitting = true;
+            drop(state);
+            for event in ready {
+                self.sink.emit(event);
+            }
+            state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Resolves one waiter with SHUT_DOWN and returns its OperationFailed event; None when the waiter
+/// is gone, so nothing is emitted.
+fn refuse_shut_down(waiter: Waiter, id: CoreCorrelationId) -> Option<CoreEvent> {
+    let error = CoreError::internal(SHUT_DOWN_CODE).with_correlation(id.clone());
+    let event = CoreEvent::OperationFailed {
+        correlation_id: id,
+        error: error.clone(),
+    };
+    waiter.sender.send(Err(error)).is_ok().then_some(event)
+}
+
+/// Decodes one completion against its waiter's CompletionKind, completes the waiter and returns the
+/// UI event built from the same result; None when the waiter is gone, so nothing is emitted.
+fn resolve(waiter: Waiter, record: AgentEventRecord) -> Option<CoreEvent> {
+    let result = record.decode_completion(waiter.expected);
+    let correlation_id = record.correlation_id;
+    let event = match &result {
+        Ok(outcome) => CoreEvent::OperationCompleted {
+            correlation_id,
+            outcome: outcome.clone(),
+        },
+        Err(error) => CoreEvent::OperationFailed {
+            correlation_id,
+            error: error.clone(),
+        },
+    };
+    waiter.sender.send(result).is_ok().then_some(event)
+}
+
+impl DispatchGuard {
+    /// Registers the returned `correlation_id` with the CompletionKind its verb expects; a
+    /// completion the core already delivered during the call is decoded and resolved now, and its
+    /// event leaves in the order the pump took it. The returned Registration must live as long as
+    /// the verb's wait: dropping it removes the waiter.
+    pub fn register(
+        mut self,
+        id: CoreCorrelationId,
+        expected: CompletionKind,
+        sender: oneshot::Sender<Result<CoreOutcome, CoreError>>,
+    ) -> Registration {
+        self.armed = false;
+        self.pending
+            .register_after_dispatch(id, Waiter { expected, sender })
+    }
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pending.abort_dispatch();
+        }
+    }
+}
+
+/// One record waiting for the pump; completions and terminal failures drain ahead of UI notices.
+#[derive(Debug)]
+enum InboundEvent {
+    /// A completion that resolves the adapter's pending entry before it leaves in dequeue order.
+    Completion(AgentEventRecord),
+
+    /// A terminal failure or UPDATE_REQUIRED; it leaves after every earlier priority event.
+    Priority(AgentEventRecord),
+
+    /// A progress record or notice; it leaves after every earlier event, a held completion
+    /// included.
+    Event(AgentEventRecord),
+
+    /// One copied on_log line; the pump task hands it to LogSink off the core's thread.
+    Log(ShellLogLine),
+}
+
+/// Shared queues between the callbacks' `submit()`/`submit_log()` and the single `PumpTask`.
+#[derive(Default)]
+struct PumpQueues {
+    /// Dedicated unbounded priority FIFO for OPERATION_COMPLETED and terminal Failure records;
+    /// a full UI notice queue never drops a completion or a failure.
+    priority: VecDeque<AgentEventRecord>,
+
+    /// Bounded FIFO (EVENT_QUEUE_CAPACITY) for UI progress, notices and malformed records.
+    ui: VecDeque<AgentEventRecord>,
+
+    /// Bounded FIFO (LOG_QUEUE_CAPACITY) of copied on_log lines.
+    logs: VecDeque<ShellLogLine>,
+
+    /// Set on close so PumpTask drains queued records and exits even when the sink is retained.
+    closed: bool,
+
+    /// Set by PumpTask once it has handed on every queued item after close and flushed LogSink.
+    drained: bool,
+}
+
+/*
+Purpose: EventPump connects the core's callbacks to one PumpTask. on_event copies the C event and
+submit() enqueues the owned AgentEventRecord by kind, without decoding or mapping. Completions,
+terminal failures and UPDATE_REQUIRED use the priority FIFO. Other records use the UI FIFO, bounded
+by EVENT_QUEUE_CAPACITY. submit_log() enqueues ShellLogLine in the log FIFO, bounded by
+LOG_QUEUE_CAPACITY. PumpTask::run drains priority records first, then UI records, then log lines;
+every mapped event leaves through the pending map in the order it took them. After close it flushes
+LogSink once behind the last accepted line, and close() returns whether that happened before
+PUMP_DRAIN_TIMEOUT.
+
+Responsibilities:
+- Decode and map raw AgentEventRecord values after dequeue on the Tokio blocking pool
+- Keep the core's order within each queue; never duplicate; completions and terminal failures
+  overtake queued UI events, and a priority event never overtakes an earlier one, a buffered
+  completion included
+- Bound the UI and log queues; reject incoming Notice, Progress or log lines when full, never an
+  OPERATION_COMPLETED, terminal failure or UPDATE_REQUIRED record
+- Flush LogSink once after the last accepted line at shutdown and report the DrainOutcome
+- Resolve one completion per correlation id via PendingMap::complete
+- Hand every mapped CoreEvent to the pending map's one outbound order, so queued progress and
+  notices never overtake a held completion
+- Hand on_log lines to LogSink on the pump task, never on the core's thread
+
+Collaborators:
+- core/callbacks.rs, which calls submit from on_event
+- core/adapter.rs, which shares the pending map
+- The composition root's EventSink, which maps CoreEvent -> ipc::events::Event and emits on
+  ipc::events::EVENT_NAME
+
+Invariants:
+- Exactly one pump task per core
+- A completion is resolved before its UI event is emitted
+- Every event leaves in the order the pump took it
+- A full UI queue never drops a completion or a failure
+- The pump names no tauri app or window type
+
+Thread Safety: submit and submit_log take a brief queue lock on the core's delivering thread.
+PumpTask::run decodes and emits events, resolves registered waiters and writes logs on Tauri's
+Tokio blocking pool. The blocking FFI worker resolves a buffered early completion at registration.
+The pending map's lock is never held across an await, a decode or an emit.
+
+Error Handling: A malformed or unknown record emits one warn ShellLogLine through LogSink and the
+pump keeps running. A duplicate, late or unknown completion emits one debug ShellLogLine through
+LogSink and is dropped without emitting a second event.
+
+Performance Considerations: One priority completion/failure queue, one bounded UI queue, one
+bounded log queue and one consumer; emit is synchronous and non-blocking, so a slow UI or a slow
+log file never stalls the callback thread.
+
+Fields:
+pending: the adapter's map and the one outbound order over the app's EventSink; log: the shell's
+LogSink; queues: priority completions/failures + bounded UI and log FIFOs; capacity:
+EVENT_QUEUE_CAPACITY.
+
+IPC Contract:
+CoreEvent emitted to EventSink through the pending map; src-tauri/src/app/composition_root.rs maps
+it to Envelope<Event> on ipc::events::EVENT_NAME.
+
+Examples:
+pump.submit(record)?; // routes completions and failures with priority and bounds UI notices
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct EventPump {
+    /// The adapter's map, built over the app's EventSink; a completion removes the matching
+    /// sender, and every mapped event leaves through its one order.
+    pending: PendingMap,
+
+    /// The shell's log sink; writes queued on_log lines and records malformed/unknown events and
+    /// unmatched completions.
+    log: Arc<dyn LogSink>,
+
+    /// Shared priority completion/failure FIFO and bounded UI and log FIFOs drained by PumpTask.
+    queues: Arc<(Mutex<PumpQueues>, Condvar)>,
+
+    /// The one named bound on the UI notice/progress queue.
+    capacity: usize,
+}
+
+impl EventPump {
+    /*
+    Purpose: start() creates the shared queues and spawns the one pump task. It is called once by
+    composition_root::run() right before core.install_callbacks(...); a second pump would reorder
+    the stream.
+
+    Parameters:
+    - `pending: PendingMap`: the adapter's correlation id map and outbound order, built over the
+      app's EventSink
+    - `log: Arc<dyn LogSink>`: the shell's log sink for malformed records and duplicate completions
+
+    Returns: the pump handle the adapter keeps for the process lifetime.
+
+    Side Effects: Spawns one task on the Tauri runtime.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn start(pending: PendingMap, log: Arc<dyn LogSink>) -> Result<Self, CoreError> {
+        let queues = Arc::new((Mutex::new(PumpQueues::default()), Condvar::new()));
+        let pump = Self {
+            pending,
+            log,
+            queues,
+            capacity: EVENT_QUEUE_CAPACITY,
+        };
+        let consumer = pump.clone_for_task();
+        // The pump is a blocking loop over the Condvar queues, so it runs on Tauri's Tokio
+        // blocking pool via the installed runtime handle and never occupies an async worker.
+        async_runtime::spawn_blocking(move || consumer.run())
+            .map_err(|_| CoreError::unavailable())?;
+        Ok(pump)
+    }
+
+    /// Shares the pending map, log sink and queue handle with the single PumpTask consumer.
+    fn clone_for_task(&self) -> PumpTask {
+        PumpTask {
+            pending: self.pending.clone(),
+            log: Arc::clone(&self.log),
+            queues: Arc::clone(&self.queues),
+        }
+    }
+
+    /*
+    Purpose: submit() routes one AgentEventRecord without blocking the core's callback thread:
+    OPERATION_COMPLETED, terminal Failure and UPDATE_REQUIRED records enter the priority FIFO (never
+    dropped by UI queue pressure), while every other record enters the bounded UI FIFO and rejects
+    incoming records with EventPumpError::Dropped when full.
+
+    Error Handling: The pump logs malformed records after dequeue. A stopped pump returns
+    EventPumpError::Stopped.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn submit(&self, record: AgentEventRecord) -> Result<(), EventPumpError> {
+        let (lock, cvar) = &*self.queues;
+        let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if queues.closed {
+            return Err(EventPumpError::Stopped);
+        }
+        if matches!(
+            record.kind,
+            AgentEventKind::Completed | AgentEventKind::Failed | AgentEventKind::UpdateRequired
+        ) {
+            queues.priority.push_back(record);
+            cvar.notify_one();
+            return Ok(());
+        }
+        if queues.ui.len() >= self.capacity {
+            return Err(EventPumpError::Dropped);
+        }
+        queues.ui.push_back(record);
+        cvar.notify_one();
+        Ok(())
+    }
+
+    /// Queues one copied on_log line; the pump task hands it to LogSink, so the core's thread never
+    /// waits on file I/O or rotation. A full log queue drops the incoming line.
+    pub fn submit_log(&self, line: ShellLogLine) -> Result<(), EventPumpError> {
+        let (lock, cvar) = &*self.queues;
+        let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if queues.closed {
+            return Err(EventPumpError::Stopped);
+        }
+        if queues.logs.len() >= LOG_QUEUE_CAPACITY {
+            return Err(EventPumpError::Dropped);
+        }
+        queues.logs.push_back(line);
+        cvar.notify_one();
+        Ok(())
+    }
+
+    /// Rejects new submissions, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT until it
+    /// has handed every queued record and log line on and flushed LogSink. Returns Drained, or
+    /// DeadlineExpired when a stalled sink outlasted the bound; a second call waits no longer.
+    pub(super) fn close(&self) -> DrainOutcome {
+        let (lock, cvar) = &*self.queues;
+        let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !queues.closed {
+            queues.closed = true;
+            cvar.notify_all();
+            let waited = cvar.wait_timeout_while(queues, PUMP_DRAIN_TIMEOUT, |q| !q.drained);
+            queues = match waited {
+                Ok((queues, _)) => queues,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        if queues.drained {
+            DrainOutcome::Drained
+        } else {
+            DrainOutcome::DeadlineExpired
+        }
+    }
+}
+
+impl Drop for EventPump {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The pump task's private state; one consumer per core.
+struct PumpTask {
+    pending: PendingMap,
+    log: Arc<dyn LogSink>,
+    queues: Arc<(Mutex<PumpQueues>, Condvar)>,
+}
+
+impl PumpTask {
+    /*
+    Purpose: run() drains priority, UI and log records in that order on Tauri's Tokio blocking
+    pool. After dequeue, it hands completions to PendingMap::complete, which resolves the waiter
+    before emitting the result, and maps every other record into PendingMap::emit_in_order, UI
+    progress and notices included, so nothing overtakes a held completion. Invalid records and
+    queued on_log lines go to LogSink. Once closed and empty, it flushes LogSink after the last
+    accepted line and only then reports drained to close().
+
+    Ordering: FIFO within each queue; completions and terminal failures overtake queued UI events,
+    every event leaves in dequeue order (a buffered completion holds the ones behind it, UI events
+    included), and UI events overtake queued log lines; one consumer.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn run(self) {
+        let (lock, cvar) = &*self.queues;
+        loop {
+            let next = {
+                let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(record) = queues.priority.pop_front() {
+                        break Some(if record.kind == AgentEventKind::Completed {
+                            InboundEvent::Completion(record)
+                        } else {
+                            InboundEvent::Priority(record)
+                        });
+                    }
+                    if let Some(event) = queues.ui.pop_front() {
+                        break Some(InboundEvent::Event(event));
+                    }
+                    if let Some(line) = queues.logs.pop_front() {
+                        break Some(InboundEvent::Log(line));
+                    }
+                    if queues.closed {
+                        break None;
+                    }
+                    queues = cvar.wait(queues).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(event) = next else {
+                // Every accepted record and line has been handed on: flush the log behind the
+                // last one, then let close() report Drained.
+                self.log.flush();
+                let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
+                queues.drained = true;
+                cvar.notify_all();
+                break;
+            };
+            match event {
+                InboundEvent::Completion(record) => {
+                    let correlation_id = record.correlation_id.clone();
+                    if self.pending.complete(record) == Resolution::Unmatched {
+                        // A duplicate, late or unknown completion is logged once with its
+                        // correlation id and dropped; it is never emitted.
+                        self.log.log(ShellLogLine {
+                            level: LogLevel::Debug,
+                            correlation_id: Some(correlation_id.into_string()),
+                            action_kind: Some("event_pump".to_owned()),
+                            status: Some("duplicate_completion".to_owned()),
+                            ..ShellLogLine::empty()
+                        });
+                    }
+                }
+                InboundEvent::Priority(record) => {
+                    self.map(record, |event| self.pending.emit_in_order(event));
+                }
+                InboundEvent::Event(record) => {
+                    self.map(record, |event| self.pending.emit_in_order(event));
+                }
+                InboundEvent::Log(line) => self.log.log(line),
+            }
+        }
+    }
+
+    /// Maps one record and hands the event to `emit`; a malformed or unknown record is one warn
+    /// line through LogSink instead.
+    fn map(&self, record: AgentEventRecord, emit: impl FnOnce(CoreEvent)) {
+        let correlation_id = record.correlation_id.clone();
+        match record.into_core_event() {
+            Ok(event) => emit(event),
+            Err(reason) => self.log.log(ShellLogLine {
+                level: LogLevel::Warn,
+                correlation_id: Some(correlation_id.into_string()),
+                action_kind: Some("event_pump".to_owned()),
+                status: Some(reason),
+                ..ShellLogLine::empty()
+            }),
+        }
+    }
+}
+
+/// The pump's non-fatal failure; a dropped Notice or Log is not a command error.
+#[derive(Debug)]
+pub enum EventPumpError {
+    /// A bounded UI or log queue was full and the dropped item was not a completion or terminal
+    /// failure.
+    Dropped,
+
+    /// The pump task is gone; the core is shutting down.
+    Stopped,
+}
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+- Is there exactly one pump task per core, consuming FIFO queues in the order completions, UI events, log lines?
+- Is a completion decoded once against its CompletionKind, resolving the waiter before the same result is emitted?
+- Is an early completion buffered unemitted in its place until its waiter registers, and dropped if none does?
+- Do completions, terminal failures and UPDATE_REQUIRED leave in the order the pump took them, with a buffered completion holding the ones behind it?
+- Is a duplicate completion logged instead of emitted or resolved twice?
+- Does on_log only enqueue, with the pump task doing the file I/O?
+- Does a full queue drop a Notice or Log, never a completion, a failure or UPDATE_REQUIRED?
+- Does a dropped verb future remove its waiter through Registration, and does close() resolve every outstanding waiter with SHUT_DOWN?
+- Does a verb dispatched after close_admission() answer SHUT_DOWN with no C ABI call, and does close_admission() wait for the admitted dispatches to register?
+- Does close() return the DrainOutcome, with LogSink flushed after the last accepted line?
+- Is malformed JSON one log line, with the pump still running?
+- Does the pump name no tauri type and never emit an untyped event?
+"""

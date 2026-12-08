@@ -1,0 +1,263 @@
+# ============================================================
+# DESIGN RULE: Native Units
+# ============================================================
+# Path: c/src/{feature}/{c_prefix}_native_{feature}_{unit}.c
+# Source: c-lib §4.2 (units), §6.2 (block layout), §7.2 (native), §7.8; L-82 (amended
+#         5th-Nov-2026): the rule and this config file exist now, the C code is deferred.
+
+[metadata]
+rule_id = "native-units"
+layer = "native"
+category = "units"
+severity = "error"
+applies_to = "native"
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["_native_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/layer-dependencies.toml",
+    "../_cross_cutting/no-inline-literals.toml",
+    "../_cross_cutting/validation/bounds-checking.toml",
+    "../_cross_cutting/organization/module-communication.toml",
+    "../_cross_cutting/naming/file-naming.toml",
+    "../_cross_cutting/naming/function-naming.toml",
+]
+
+[rule]
+name = "One unit, one concern, one declaration set, no shared mutable state"
+description = """
+A feature is split into units of one concern each: state, frame, tables, process. A unit
+includes its own feature header first, defines exactly the prototypes that header declares,
+keeps every helper file-scope static, keeps every table static const and holds no mutable
+file-scope state. The caller's state block is byte storage: only the state unit knows its layout,
+it moves the state in and out of the block with memcpy, and a sibling unit reaches it through the
+state unit's two accessors. Its definitions carry `@copydoc` plus `@par Algorithm`, `@par Bounds` and
+`@par Performance`. Every loop runs over a length that has already been validated, every size
+goes through the checked helpers and no unit includes or calls another feature.
+"""
+
+[status]
+config = "This rule exists now (L-82 amended 5th-Nov-2026)."
+code = "The units it governs, c/src/, shared-native-infrastructure, the actual .clang-tidy files and cflags_fuzz.txt are still deferred to the first hot-path admission (../_cross_cutting/organization/hot-path-admission.toml)."
+
+# ============================================================
+# UNIT RULES
+# ============================================================
+
+[unit_rules]
+one_concern = "One file, one concern: state, frame, tables, process or a comparable single responsibility. A unit that validates, processes and formats is split. The filename repeats the concern: {c_prefix}_native_{feature}_{unit}.c."
+own_header_first = "The first `#include` is the feature's FFI header: `#include \"{feature}/{c_prefix}_native_{feature}.h\"`. A unit that includes a system header or a support header first hides a missing prototype and is a violation."
+include_order = "Own feature header; the feature's internal header and constants header when needed; the common support headers; the allowed C standard headers. One blank line between groups; `.clang-format`'s IncludeCategories enforces the order."
+static_helpers = "Every helper that is not a prototype of the FFI header is `static` and lives in the unit that uses it. A helper two units need moves to the feature's internal header; a helper a second feature needs moves to common/."
+static_tables = "Tables are file-scope `static const` arrays or structs. No non-const table, no table that a function writes, no table split across two units."
+no_mutable_file_scope = "No non-const file-scope or static variable, no scratch buffer and no memoization. Caller-owned state is the only state, so every unit is reentrant."
+definitions = "A unit defines exactly the FFI prototypes it owns, with the signature of the header, plus its static helpers. Every prototype of the FFI header has exactly one definition in exactly one unit, so the feature links without an undefined symbol; a prototype no unit defines is a violation as much as a second definition. The one other external-linkage definition a feature may hold is the pair of state accessors ([state_access]), declared in the feature's internal header. A unit never defines a symbol another unit defines and never exports any other `{c_prefix}_native_` symbol."
+no_cross_feature = "No unit includes, calls or names another feature's header or symbol. Composition of two features happens in Rust, in shared-native-infrastructure's safe wrappers (module-communication.toml)."
+no_public_header = "No unit includes `c/include/{project}_core.h` or a test header. The native status is the unit's whole failure vocabulary; the Rust wrapper maps it."
+include_rule = "Only the common support headers and `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`, `<float.h>`, the documented `<string.h>` mem* calls and the allowed `<math.h>` set. No third-party header and no `.c` file."
+
+[state_access]
+byte_storage = "The caller's state block is storage the caller declared as bytes: an aligned byte allocation in Rust, a `uint8_t` array in the unit tests and the fuzz harness. Its effective type is never the feature's private struct, and correct alignment does not change that (C11 6.5p7). No unit therefore reads or writes the block through a pointer to the struct."
+copy_boundary = "The state unit copies the block into a typed local with memcpy, works on the local and copies it back with memcpy. The interface stays `void *state`; the copies are the whole cost and compile to the same loads and stores."
+accessors = "A sibling unit that needs state calls the two accessors the state unit defines, `{c_prefix}_native_{feature}_state_load(const void *state, {c_prefix}_native_{feature}_progress_t *out)` and `{c_prefix}_native_{feature}_state_store(void *state, const {c_prefix}_native_{feature}_progress_t *progress)`. They exchange a private record by value, are declared only in the feature's internal header, are compiled with hidden visibility and are never declared to Rust."
+layout_private = "The struct definition stays in the state unit. Neither the FFI header, the internal header nor a sibling unit ever sees it."
+generic_frame = "The code template renders a generic frame unit that defines the process prototype of the FFI header with the same signature (code-structures/c/modules/_template/native/units.toml frame_unit_example). The production computation of an admitted feature replaces its body after the admission record is approved; the signature, the validation order and the accessor boundary stay."
+
+[definition_contract]
+copydoc = "Every definition that implements an FFI prototype starts its Doxygen block with `@copydoc {c_prefix}_native_{feature}_{verb}` and then adds the three native sections below. A definition without `@copydoc` duplicates the contract or loses it."
+algorithm = "`@par Algorithm` names the computation in two or three sentences: the transform, the state it carries and any table it reads. It is prose a reviewer can compare with the loop."
+bounds = "`@par Bounds` states the arithmetic that keeps every index and length in range: the validated length, the checked size, the maximum index and the bound constant. It is at least 25 words when the arithmetic is not obvious."
+performance = "`@par Performance` states the cost class, the allocation (none) and any table locality or cache assumption. A tolerance used by a test is documented here or in `@par Algorithm`."
+file_block = "The file block carries `@par Algorithm`, `@par Bounds` and `@par Performance`. Its `@note Admission-reference:` points to the `@par Admission` record in `{c_prefix}_native_{feature}.h` per ../_cross_cutting/organization/hot-path-admission.toml. The units' stakeholder lines close the block."
+comments = "Body comments are `//` above the code, at most two lines, with `// Bounds:` where the arithmetic is not obvious and `// ABI:` only where a shape exists for compatibility. No policy comment: C holds no policy."
+
+[loops_and_bounds]
+validated_len = "Every loop bound is a length that a prior check established: `frame.len` after the frame check, `out->len` after the buffer check, a table length from the constants header. A loop over an unvalidated number is a violation."
+checked_sizes = "Every addition and multiplication that produces an index or a byte count goes through `{c_prefix}_native_checked_add_size` / `_checked_mul_size`; a failure returns `{C_PREFIX}_NATIVE_STATUS_OVERFLOW` before any write."
+span_arithmetic = "Pointer arithmetic stays inside the span it walks: `ptr + i` with `i < len`. No `uintptr_t`, no cast between pointer and integer and no pointer that outlives the call."
+out_on_ok = "An out parameter is written only after every check has passed; on failure the caller's bytes are untouched. A partial write followed by an error is a violation."
+no_vla = "No variable-length array and no `alloca`: a size is a validated length or a constant from the constants header."
+no_recursion = "No direct or mutual recursion. A tree or graph walk becomes an explicit bounded loop with the depth checked against a constant."
+
+[quick_check]
+check = """
+✅ One concern per unit, and the filename repeats it?
+✅ Own feature FFI header included first, then internal/constants, common and system headers?
+✅ Every helper static, every table static const, no mutable file-scope object?
+✅ Every FFI definition carries @copydoc and @par Algorithm/@par Bounds/@par Performance?
+✅ File block has Algorithm, Bounds, Performance and @note Admission-reference: to the header?
+✅ Every loop bound is a validated length; sizes go through the checked helpers?
+✅ Out parameters written only on OK, and no pointer retained after return?
+✅ Every FFI prototype has exactly one definition with the header's signature (the generic frame unit defines process)?
+✅ The state block is only copied with memcpy; a sibling unit uses state_load and state_store, never the layout?
+✅ No other feature, no public header and no test header included?
+❌ a unit that validates, processes and formats; a helper copied into two units
+❌ a bare number, a #define threshold or a table written at run time
+❌ a loop over an unvalidated input length or pointer arithmetic past the span
+❌ `({c_prefix}_native_{feature}_state_t *)state`: the block is bytes, not a struct object
+"""
+
+[example]
+code = '''
+/* ✅ c/src/{feature}/{c_prefix}_native_{feature}_frame.c (deferred until first admission) */
+/**
+ * @file {c_prefix}_native_{feature}_frame.c
+ *
+ * @brief The per-frame computation of the {feature} hot path.
+ *
+ * The unit owns one concern: validating one frame and measuring its mean energy. It defines the
+ * process prototype of the FFI header, reaches the state through the state unit's accessors and
+ * keeps no mutable state and no allocation.
+ *
+ * @par Algorithm
+ * Validate the views, the frame length and the rate; for an enabled frame, sum the squares and
+ * divide by the frame length. A disabled frame is consumed without being measured.
+ *
+ * @par Bounds
+ * The frame length is a supported constant and no greater than the input span length.
+ *
+ * @par Performance
+ * One pass over the frame with constant scratch space and no allocation.
+ *
+ * @note Admission-reference: See the Admission section in {c_prefix}_native_{feature}.h.
+ *
+ * @note Layer: native
+ * @note Module: {feature}
+ * @note Team: {team_name}
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+#include "{feature}/{c_prefix}_native_{feature}.h"
+
+#include "{feature}/{c_prefix}_native_{feature}_constants.h"
+#include "{feature}/{c_prefix}_native_{feature}_internal.h"
+
+#include "common/{c_prefix}_native_checked.h"
+#include "common/{c_prefix}_native_status.h"
+
+/**
+ * @brief Reports whether the feature's table holds a frame size and a capture rate.
+ * @param[in] frame_size      The frame length in samples.
+ * @param[in] sample_rate_hz  The capture rate in hertz.
+ * @return true when both values are constants of the feature's constants header.
+ *
+ * @par Performance
+ * Three compares; no table lookup.
+ */
+static bool {c_prefix}_native_{feature}_is_supported(size_t frame_size, uint32_t sample_rate_hz) {
+    if (sample_rate_hz != (uint32_t){C_PREFIX}_NATIVE_{FEATURE}_RATE_8KHZ) {
+        return false;
+    }
+    return frame_size == (size_t){C_PREFIX}_NATIVE_{FEATURE}_FRAME_10MS ||
+           frame_size == (size_t){C_PREFIX}_NATIVE_{FEATURE}_FRAME_20MS;
+}
+
+/**
+ * @copydoc {c_prefix}_native_{feature}_process
+ *
+ * @par Algorithm
+ * Validate the pointers, load the progress through the state accessor, check both views, the table,
+ * the checked byte count and the checked frame increment. Only an enabled frame is read: a sample
+ * outside [-1, 1] or a NaN is refused before any write, the squares of the rest are summed, and a
+ * mean below the silence floor becomes 0.0f. A disabled frame is consumed without being measured.
+ * The progress counters are stored and *out written last.
+ *
+ * @par Bounds
+ * frame_size <= sample_count is checked before the loop, so the index i stays inside the borrowed
+ * frame. The byte count goes through the checked multiply and the frame index through the checked
+ * add before any write, so a frame index at SIZE_MAX returns OVERFLOW instead of wrapping to zero.
+ *
+ * @par Performance
+ * One pass over an enabled frame, one range check and one multiply-add per sample, no allocation
+ * and no scratch buffer.
+ */
+{c_prefix}_native_status_t
+{c_prefix}_native_{feature}_process(void *state, const {c_prefix}_native_{feature}_params_t *params,
+                                   {c_prefix}_native_{feature}_result_t *out) {
+    {c_prefix}_native_{feature}_progress_t progress;
+    {c_prefix}_native_status_t status;
+    size_t byte_count = 0U;
+    size_t next_index = 0U;
+    float energy = 0.0f;
+    float mean = 0.0f;
+
+    if (state == NULL || params == NULL || out == NULL) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    // The state is reached through the state unit's accessor, never through a struct pointer.
+    if (!{c_prefix}_native_{feature}_state_load(state, &progress)) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if ((params->samples == NULL && params->sample_count != 0U) ||
+        (params->pcm.ptr == NULL && params->pcm.len != 0U)) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (!{c_prefix}_native_{feature}_is_supported(params->frame_size, params->sample_rate_hz)) {
+        return {C_PREFIX}_NATIVE_STATUS_UNSUPPORTED;
+    }
+    status = {c_prefix}_native_checked_mul_size(params->sample_count, sizeof(float), &byte_count);
+    if (status != {C_PREFIX}_NATIVE_STATUS_OK) {
+        return status;
+    }
+    if (params->sample_count < params->frame_size) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    // A frame index at SIZE_MAX is refused with OVERFLOW instead of wrapping to zero.
+    status = {c_prefix}_native_checked_add_size(progress.frame_index, 1U, &next_index);
+    if (status != {C_PREFIX}_NATIVE_STATUS_OK) {
+        return status;
+    }
+    if (params->enabled) {
+        // Bounds: i < frame_size <= sample_count, the validated length of params->samples.
+        for (size_t i = 0U; i < params->frame_size; ++i) {
+            const float sample = params->samples[i];
+
+            // A NaN fails both comparisons, so it is refused like any sample outside [-1, 1].
+            if (!(sample >= -{c_prefix}_native_{feature}_sample_limit &&
+                  sample <= {c_prefix}_native_{feature}_sample_limit)) {
+                return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+            }
+            energy += sample * sample;
+        }
+        mean = energy / (float)params->frame_size;
+        if (mean < {c_prefix}_native_{feature}_silence_energy) {
+            mean = 0.0f;
+        }
+    }
+    progress.frame_index = next_index;
+    progress.energy_sum += mean;
+    if (progress.frames_seen != UINT32_MAX) {
+        progress.frames_seen += 1U;
+    }
+    {c_prefix}_native_{feature}_state_store(state, &progress);
+    out->frames = 1U;
+    out->mean_energy = mean;
+    return {C_PREFIX}_NATIVE_STATUS_OK;
+}
+
+/* ❌ the caller's byte block read through a struct pointer: its effective type is not the struct. */
+{c_prefix}_native_{feature}_state_t *typed = state;
+typed->frame_index += 1U;
+
+/* ❌ mutable file-scope state and a second concern in the same unit. */
+static int32_t {c_prefix}_native_{feature}_scratch[1024];
+void {c_prefix}_native_{feature}_format_and_log(void *state);
+
+/* ❌ the public header and a test header are never included from a unit. */
+#include <{project}_core.h>
+#include "{c_prefix}_test.h"
+
+/* ❌ another feature is composed in Rust, never included here. */
+#include "denoise/{c_prefix}_native_denoise.h"
+
+/* ❌ a bare number instead of the constants header. */
+if (frame.len > 320U) { return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT; }
+'''

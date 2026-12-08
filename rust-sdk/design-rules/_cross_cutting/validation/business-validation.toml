@@ -1,0 +1,377 @@
+# ============================================================
+# VALIDATION: BUSINESS RULES
+# ============================================================
+# Invariants live in the domain and the aggregate validates itself. Two [api]
+# specifications are applied, never redefined; the device adds its own two.
+
+[metadata]
+rule_id = "business-validation"
+category = "validation"
+severity = "error"
+applies_to = "sdk/crates/**/domain/ (aggregates, specifications, policy)"
+version = "1.0.0"
+description = "Business rule validation in the sdk domain layer"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]
+
+[rule]
+name = "Business Validation"
+description = """
+Business rules and invariants are enforced in the domain. An aggregate validates itself in its
+constructor and in every method that changes state; an invalid aggregate cannot be constructed
+or reached through the public API. The money-safety specifications are [api] types imported
+from shared-api-domain and applied, never redefined: ActionPermittedSpecification and
+ApprovalRequiredSpecification. The device adds two local specifications,
+NoCaptureOnSecretScreenSpecification and UntrustedTextIsNotInstructionSpecification, plus the verdict precedence
+Block > RequireApproval > Allow. {Aggregate}Error carries the typed failure; a String or a
+generic DomainError does not.
+"""
+
+[core_principles]
+invariants_in_domain = "Business rules and invariants are enforced in the domain layer"
+domain_validates_itself = "An aggregate validates its own rules; no caller validates for it"
+fail_on_invariant_violation = "Return {Aggregate}Error when a rule would be violated"
+no_invalid_state = "An invalid aggregate cannot be constructed, or reached through the API"
+typed_errors = "Every failure is a named variant of the aggregate's typed error, never a String"
+
+# ============================================================
+# BUSINESS VS INPUT
+# ============================================================
+[business_vs_input_validation]
+difference = """
+- Where: input validates in presentation into_dto and application validators; business
+  validates in the domain constructor and its mutating methods.
+- What: input checks shape, type, range, an enum's Unknown and id syntax; business checks
+  invariants, state transitions and policy.
+- Error: input returns ValidationError { field, message }; business returns {Aggregate}Error.
+- Protects: input protects the domain from malformed data; business protects it from an
+  illegal state.
+- Example: input - a run goal is non-empty and bounded; business - a run cannot start
+  without a granted LoanHistory consent.
+"""
+
+example = """
+Input validation: "the run goal is non-empty and at most the device text cap".
+Business validation: "a run cannot start without a granted LoanHistory consent, and a
+SendDueNotice cannot be performed before the app's outbound-message approval is granted".
+"""
+
+# ============================================================
+# WHERE RULES LIVE
+# ============================================================
+[where_business_validation_lives]
+in_aggregate_constructor = """
+// crates/catalogue/domain/src/models/aggregates/route.rs
+use shared_common_domain::RouteKey;
+use shared_kernel_domain::Timestamp;
+
+use crate::errors::RouteError;
+use crate::models::entities::RouteStep;
+use crate::models::types::collections::RouteSteps;
+
+impl Route {
+    /// Creates a route from its key and steps.
+    pub fn new(
+        key: RouteKey,
+        steps: Vec<RouteStep>,
+        recorded_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        if steps.is_empty() {
+            return Err(RouteError::NoSteps);
+        }
+        let steps = RouteSteps::new(steps)?;      // the cap lives in the collection
+        Ok(Self { key, steps, recorded_at })
+    }
+}
+
+✅ Impossible to create an empty or over-cap Route.
+✅ Time is passed in; the domain never reads a clock.
+✅ The constructor returns the aggregate's typed error.
+"""
+
+in_aggregate_methods = """
+impl CirculationRun {
+    /// Records one completed step and advances the loop.
+    pub fn record_step(&mut self, step: Step, now: Timestamp) -> Result<(), CirculationRunError> {
+        if self.status != RunStatus::Running {
+            return Err(CirculationRunError::NotRunning { status: self.status });
+        }
+        if self.budget.remaining_steps() == 0 {
+            return Err(CirculationRunError::BudgetExhausted);
+        }
+        if step.index() != self.next_step_index() {
+            return Err(CirculationRunError::OutOfSequence {
+                expected: self.next_step_index(),
+                actual: step.index(),
+            });
+        }
+        self.steps.push(step);
+        self.budget = self.budget.consume_one()?;
+        self.updated_at = now;
+        Ok(())
+    }
+}
+
+✅ State transitions checked.
+✅ Budget checked on every mutation.
+✅ A failed check leaves the aggregate unchanged.
+"""
+
+invariant_maintenance = """
+An invariant that must always hold is re-checked after every mutation, and a failed check
+rolls the mutation back:
+
+if self.calculate_remaining().is_negative() {
+    self.steps.pop();
+    return Err(CirculationRunError::NegativeRemaining);
+}
+
+✅ The public API cannot leave the aggregate invalid.
+"""
+
+# ============================================================
+# SPECIFICATIONS
+# ============================================================
+[specifications]
+imported_never_redefined = """
+The two money-safety specifications are defined ONCE, in shared-api-domain, and imported:
+
+- ActionPermittedSpecification: never type into a secret field class (the app's
+  [values.field_class] secret entries); never tap the final-confirmation class without a granted
+  approval.
+- ApprovalRequiredSpecification: a payment, a purchase, an outbound message or a call returns
+  RequireApproval { kind: ApprovalKind }.
+
+They are APPLIED by policy's EvaluateActionApplicationService over the FieldClass that
+shared-screen-domain's FieldClassifier derives (UiNode flags first, per-language word tables
+second; _cross_target D22). The sdk never writes a local copy:
+
+❌ pub struct NeverTypeIntoPinSpec;      (a local copy of the imported rule)
+❌ pub struct StopBeforePaymentSpec;     (a second copy, under another name)
+✅ shared_api_domain::ActionPermittedSpecification
+✅ shared_api_domain::ApprovalRequiredSpecification
+"""
+
+local_specifications = """
+The device-specific specifications, the only local ones:
+
+- NoCaptureOnSecretScreenSpecification: blocks take_screenshot and label sets while a secret field or a
+  payment confirmation is on screen.
+- UntrustedTextIsNotInstructionSpecification: UntrustedText never converts to GoalText.
+
+The rule key set on the interface: every specification has an inherent is_satisfied_by and,
+where a reason is needed, why_not_satisfied; a policy specification also returns the
+PolicyReason code from shared-step-domain.
+
+// crates/rules/domain/src/specifications/no_capture_on_secret_screen_specification.rs
+pub struct NoCaptureOnSecretScreenSpecification;
+
+impl NoCaptureOnSecretScreenSpecification {
+    pub fn is_satisfied_by(&self, screen: &ScreenSnapshot) -> bool {
+        self.why_not_satisfied(screen).is_none()
+    }
+
+    pub fn why_not_satisfied(&self, screen: &ScreenSnapshot) -> Option<PolicyReason> {
+        for node in screen.tree().iter_in_tree_order() {
+            if screen.field_class(node.id()).is_secret() {
+                return Some(PolicyReason::SecretFieldOnScreen);
+            }
+            if screen.is_payment_confirmation(node.id()) {
+                return Some(PolicyReason::PaymentConfirmationOnScreen);
+            }
+        }
+        None
+    }
+}
+"""
+
+verdict_precedence = """
+PolicyVerdict is ordered: Block wins over RequireApproval, which wins over Allow.
+
+Block > RequireApproval > Allow
+
+A Block is returned as soon as any rule blocks; a RequireApproval is returned only when no
+rule blocks; Allow only when every rule allows. The Redactor runs BEFORE any outline, label
+set, transcript or telemetry leaves the device, and it is pure, sync and infallible over the
+task's PlaceholderMap:
+
+secrets (PiiClass::Secret) -> <SECRET>, irreversibly
+task identifiers -> numbered Placeholders, recorded in the task's PlaceholderMap
+de-tokenisation -> applied to an incoming Action before execution
+
+The policy verdict is computed over the redacted values the caller passes in, so a secret can
+never influence an outbound payload.
+"""
+
+# ============================================================
+# ERRORS
+# ============================================================
+[errors]
+aggregate_error = """
+One {Aggregate}Error per aggregate, in crates/{module}/domain/src/errors/. Variants are named
+and carry what the caller needs, never a String:
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CirculationRunError {
+    #[error("run is not Running (it is {status:?})")]
+    NotRunning { status: RunStatus },
+    #[error("a run cannot move from {from:?} to {to:?}")]
+    InvalidTransition { from: RunStatus, to: RunStatus },
+    #[error("the step budget is exhausted")]
+    BudgetExhausted,
+    #[error("the policy blocked the action")]
+    PolicyBlocked,
+    #[error("the run goal is invalid")]
+    InvalidGoal(#[from] GoalTextError),
+}
+"""
+
+error_code = """
+Every variant maps to one registry constant through pub fn error_code(&self) -> ErrorCode. The
+constants are shared_api_domain::ERR_* (the one registry); NO ERR_* constant is defined under
+sdk/. A code the sdk needs is added to the registry in contracts/ first.
+"""
+
+no_generic_error = """
+❌ pub enum DomainError { Invalid(String) }
+❌ return Err(anyhow!("..."))
+✅ pub enum RouteError { NoSteps, TooManySteps { max: usize } }
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+[anti_patterns]
+rules_in_application = """
+❌ The handler checks the business rule:
+
+if cmd.steps.is_empty() {
+    return Err(ValidationError::new("steps", "at least one step").into());   // ❌
+}
+let route = Route::new_unchecked(cmd.key, cmd.steps, now);                    // ❌
+
+✅ Route::new returns RouteError::NoSteps; the handler propagates it.
+"""
+
+public_mutable_state = """
+❌ pub struct CirculationRun { pub steps: Vec<Step>, pub status: RunStatus }
+
+✅ Private fields plus methods that check the transition, and read-only accessors.
+"""
+
+validate_after = """
+❌ let run = CirculationRun { status: RunStatus::Done, steps: vec![] };
+   if !run.is_valid() { .. }                       // too late: the invalid value exists
+
+✅ CirculationRun::new(..) -> Result<Self, CirculationRunError>; no unchecked constructor outside #[cfg(test)]
+   and the persistence reconstitution path.
+"""
+
+local_copy_of_api_rule = """
+❌ pub struct StopBeforePaymentSpec;                  // a redefinition of the imported rule
+❌ if action.target_is("pin") { return Block }        // the rule, hand-rolled
+
+✅ Apply shared_api_domain::ActionPermittedSpecification; the backend enforces the same rule
+   before emission, so the two can never drift.
+"""
+
+untrusted_as_instruction = """
+❌ let goal = GoalText::from(untrusted_screen_text);  // a screen text becomes an instruction
+
+✅ UntrustedText stays UntrustedText; the reply draft quotes it only as message text, and
+   UntrustedTextIsNotInstructionSpecification rejects every conversion.
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ Is every business rule in the domain, not in a handler or a validator?
+✅ Does every aggregate validate itself in its constructor and its mutating methods?
+✅ Can an invalid aggregate be constructed or reached through the public API? (It must not.)
+✅ Are the two [api] specifications imported and applied, with no local copy?
+✅ Are NoCaptureOnSecretScreenSpecification and UntrustedTextIsNotInstructionSpecification the only local ones?
+✅ Is the verdict precedence Block > RequireApproval > Allow?
+✅ Does the Redactor run before any outbound payload, over the task's PlaceholderMap?
+✅ Does every {Aggregate}Error variant map to a registry code, with no ERR_* defined under sdk/?
+✅ Is there no String error and no generic DomainError?
+"""
+
+[examples]
+correct = """
+✅ A constructor that cannot be bypassed:
+
+// crates/lending/domain/src/models/aggregates/lending_item.rs (constructor excerpt)
+// Domain receives UntrustedText and domain identifiers, never NotificationRecord.
+// Presentation creates PushNotificationCommand; application constructs NotificationObservedEvent.
+// LendingItem::classify checks text.expose_for_projection().trim().is_empty() and rejects
+// EmptyNotificationText before it stores the validated text and classification. The complete
+// constructor, including item id and notification key, is in the aggregates code template.
+
+✅ Applying the imported specification:
+
+// crates/rules/application/src/orchestration/services/evaluate_action_application_service.rs
+use shared_api_domain::ActionPermittedSpecification;
+
+if !ActionPermittedSpecification::new().is_satisfied_by(action.action(), field_class) {
+    let reason = if field_class.is_secret() {
+        PolicyReason::SecretFieldOnScreen
+    } else if field_class.is_final_confirmation() {
+        PolicyReason::PaymentConfirmationOnScreen
+    } else {
+        PolicyReason::MissingSendMessageApproval
+    };
+    return PolicyVerdict::Block { reason };
+}
+// The complete EvaluateActionApplicationService in the application service template applies
+// the imported approval policy and returns RequireApproval with the required product kind.
+// Never add a local money-safety copy or invent an extra imported-specification method.
+
+✅ The SendDueNotice waits for the app's outbound-message approval:
+
+The two-argument permission check has no granted approvals. It refuses SendDueNotice with
+PolicyReason::MissingSendMessageApproval before the approval-kind lookup. The contract's
+outline-based check takes the task's granted approvals when those are available.
+"""
+
+wrong = """
+❌ A business rule in the handler:
+
+if cmd.items.is_empty() {
+    return Err(ValidationError::new("items", "required").into());   // ❌ input rule, not the rule
+}
+
+❌ Re-deciding the imported money-safety rule locally:
+
+if action.field_class.is_secret() {
+    return PolicyVerdict::Block { reason: PolicyReason::SecretField };   // ❌
+}
+
+❌ A String error:
+
+return Err(CirculationRunError::Other("budget gone".to_string()));         // ❌ no typed variant
+
+❌ An unchecked constructor used in production:
+
+let run = CirculationRun::new_unchecked(id, steps);                        // ❌ invalid state escapes
+
+❌ A secret influencing an outbound payload:
+
+let outline = build_outline(screen);        // before Redactor::redact                ❌
+"""
+
+[local_notes]
+sdk_use = """
+The source model's business-validation rule is kept: invariants in the aggregate, typed errors,
+no unchecked constructor. The sdk adds the two imported [api] money-safety specifications
+(applied over FieldClass, enforced here and by the backend, D22), the two device-local
+specifications, the Block > RequireApproval > Allow precedence and the Redactor's position
+before any outbound payload. Nothing in this file restates the [api] specification tables:
+their shapes are shared-vocabularies' and wire-contract's.
+"""

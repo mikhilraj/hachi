@@ -1,0 +1,113 @@
+# ============================================================
+# DESIGN RULE: The session handle table
+# ============================================================
+# Applies to: android-presentation src/session/ (graphics.md §4.2, §5.4, §11.1; D5). A jlong is an index
+# plus generation into SessionTable, never a pointer.
+# Source: graphics.md §5.4, §10.5, §11.1; design-rules/android/jni-boundary.toml.
+
+[metadata]
+rule_id = "session-table"
+layer = "android"
+category = "session"
+severity = "error"
+applies_to = ["binding"]
+version = "1.0.0"
+
+[rule]
+name = "A handle is an index plus generation; a stale, forged, destroyed or poisoned handle is INVALID_HANDLE"
+description = """
+SessionTable maps a jlong handle to a Session without ever exposing a pointer. A handle packs an
+index into the table's slots and that slot's generation; a lookup checks both and returns
+INVALID_HANDLE when the generation differs, the slot is empty, the session is destroyed or the
+generation has been poisoned by a panic. A destroyed slot's generation increments, so an old handle
+can never resurrect a new session. The table is initialised once and shared across the process; it
+holds no data beyond the sessions and their state.
+"""
+
+[handle]
+encoding = "a jlong: the slot index in the low 32 bits and a non-zero generation (starting at 1, wrapping u32::MAX -> 1) in the high 32 so no valid handle ever encodes to 0L; the exact split is a constant, not a literal at a call site"
+lookup = "checkout(handle) validates the non-zero generation, index bounds, slot generation and poisoned state under the table lock, clones the slot's Arc<Mutex<Session>>, and drops the table lock before mutable GPU calls run"
+invalid = "any failed check returns GraphicsStatus::INVALID_HANDLE and touches nothing"
+destroyed = "nativeDestroy removes the session from its slot, increments the generation and invalidates every outstanding handle"
+poisoned = "a PANIC poisons the session; the next call returns INVALID_HANDLE and the Kotlin host falls back (L-155)"
+
+[table]
+init = "the table is initialised by graphics/android-cdylib/'s JNI_OnLoad calling android_presentation::exports::jni_onload::on_load and lives for the process; it holds at most one session per slot and no unbounded growth"
+locks = "the table's one lock guards slot state only; no GPU call is made while it is held, so a long frame never blocks nativeApiVersion"
+slots = "a freed slot is reused only with a new generation; the index is never handed out twice with the same generation"
+no_pointer = "No raw pointer, no Arc leaked across JNI and no mem::transmute of a handle; the session is owned by the table"
+
+[session]
+owns = "an Android session port (Box<dyn AndroidSessionPort>, extending graphics-application's platform-neutral SessionPort with non-forgeable AcquiredWindow surface attachment and wired with VulkanRenderer by graphics/android-cdylib/), the surface lifecycle state, the render thread assertion state and the cacheDir; android-presentation never names VulkanRenderer or graphics-domain directly (S-65)"
+create = "nativeCreate builds the table entry and returns its handle; the instance and device are built lazily on the first surface, so a screen that never draws costs nothing"
+destroy = "nativeDestroy drops the session, waits idle, writes the pipeline cache and invalidates the handle"
+frame = "nativeFrame reads the session, steps and renders, and returns the status with bit 16 set when idle"
+stats = "nativeFrameStats fills a LongArray with cpu, gpu, compute and dropped; a missing timestamp reports 0, never a guess"
+
+[enforcement]
+tests = "a JVM test and the emulator suite cover a stale handle, a forged index, a double destroy, a poisoned session and a second create (§15.3)"
+xtask = "cargo xtask check greps for a raw pointer cast to or from jlong and for unsafe outside exports/ and window/"
+review = "a second handle type, a pointer-sized handle or an unbounded session count is a violation"
+
+[quick_check]
+check = """
+- Does a handle pack an index and a generation, with no pointer?
+- Does a lookup check bounds, generation and state before use?
+- Does destroy increment the generation and invalidate every handle?
+- Does a panic poison the session, with INVALID_HANDLE on the next call?
+- Is no GPU call made while the table's lock is held?
+- Is the session owned by the table, never an Arc across JNI?
+"""
+
+[example]
+code = '''
+pub(crate) struct SessionTable { slots: Vec<Slot> }
+
+impl SessionTable {
+    pub(crate) fn checkout(
+        &self,
+        handle: jlong,
+    ) -> Result<std::sync::Arc<std::sync::Mutex<Session>>, GraphicsStatus> {
+        let (index, generation) = split_handle(handle).ok_or(GraphicsStatus::INVALID_HANDLE)?;
+        let slot = self.slots.get(index).ok_or(GraphicsStatus::INVALID_HANDLE)?;
+        if slot.generation != generation || slot.poisoned {
+            return Err(GraphicsStatus::INVALID_HANDLE);
+        }
+        slot.session
+            .as_ref()
+            .map(std::sync::Arc::clone)
+            .ok_or(GraphicsStatus::INVALID_HANDLE)
+    }
+}
+
+// Acquire mutable session access after dropping the table lock so GPU calls never block the table.
+pub(crate) fn with_session_mut<R>(
+    table: &std::sync::Mutex<SessionTable>,
+    handle: jlong,
+    f: impl FnOnce(&mut Session) -> R,
+) -> Result<R, GraphicsStatus> {
+    let entry = {
+        let guard = table.lock().map_err(|_| GraphicsStatus::PANIC)?;
+        guard.checkout(handle)?
+    };
+    let mut session = entry.lock().map_err(|_| GraphicsStatus::PANIC)?;
+    Ok(f(&mut session))
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §5.4, §10.5 and §11.1",
+  "design-rules/android/jni-boundary.toml",
+  "design-rules/android/surface-lifecycle.toml",
+]
+do = [
+  "pack an index and a generation and check both on every lookup",
+  "invalidate every handle on destroy and on a panic",
+  "hold the table's lock for slot state only",
+]
+never = [
+  "hand a pointer out as a jlong",
+  "reuse a generation or resurrect a destroyed session",
+  "call the GPU while the table's lock is held",
+]

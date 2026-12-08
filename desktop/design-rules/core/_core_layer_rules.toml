@@ -1,0 +1,150 @@
+# ============================================================
+# LAYER RULE: core
+# ============================================================
+# Applies to: crates/shell/domain/src/port.rs (ports) and crates/shell/infrastructure/src/core/ (C ABI adapter). Source: desktop.md section 3, section 4 rows 5-9, section 7.2.
+
+[metadata]
+rule_id = "core-layer-rules"
+layer = "core"
+category = "layer-rules"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+
+[rule]
+name = "The core layer owns CorePort and the one C ABI adapter"
+description = """
+core is the shell's Tauri-free edge to the Rust core. It declares CorePort, CoreEvent, EventSink
+and LogSink, owns the one extern "C" block in adapter.rs, the RAII handle, the five callback
+trampolines and the event pump. It names no tauri type and no OS crate, and it is the only folder
+where a {c_prefix}_* symbol appears. Every call runs on a blocking thread and returns through a
+oneshot; a network-backed verb returns a correlation id and completes on OPERATION_COMPLETED.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  "../_cross_cutting/error-handling/core-errors-and-propagation.toml",
+  "../_cross_cutting/observability/logging-and-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+[allowed_imports]
+layers = ["shell-domain (NEVER shell-application, ipc or shell-presentation; S-66)"]
+owners = ["shared_json_infrastructure", "shared_tauri_infrastructure (async_runtime, oneshot, timeout and Mutex only)", "shared_logging_domain (LogLevel, ShellLogLine)", "{project}_core::cabi (the public C ABI re-export)"]
+modules = ["core::{adapter,handle,callbacks,events,json} (port lives in shell-domain)"]
+
+[forbidden_imports]
+tauri = "a tauri type, AppHandle or WebviewWindow; the ports are the edge"
+os_crate = "windows, zbus, keyring, zeroize, getrandom or std::fs"
+platform = "an OS adapter or platform trait implementation; the only permitted same-crate import from platform/ is KeyBytes passed into CabiConfig::new so the key zeroizes on drop"
+business = "a policy, a price, a permission or a status decision"
+wire = "a shared_api_presentation DTO or a backend type"
+second_block = "a second extern \"C\" block outside adapter.rs"
+second_handle = "a second CoreHandle or a second _core_new"
+second_thread = "a background thread of its own; spawn_blocking on the Tauri runtime is the one worker"
+
+[allowed_crates]
+items = ["shared_json_infrastructure", "shared_tauri_infrastructure::async_runtime", "shared_tauri_infrastructure::oneshot", "shared_tauri_infrastructure::timeout", "shared_tauri_infrastructure::Mutex", "shared_logging_domain (LogLevel, ShellLogLine)", "{project}_core::cabi (the opaque C types and the status/kind constants)"]
+rule = "a core file imports the capability facade or domain port, never a wrapped third-party crate directly"
+
+[layer_edge]
+out = "shell-infrastructure (core) -> shell-domain, shared-json-infrastructure, shared-tauri-infrastructure, shared-logging-domain and {project}-core::cabi (NEVER ipc or shell-presentation; S-66)"
+in = "app -> shell-infrastructure (wiring only); shell-presentation never imports shell-infrastructure"
+enforcer = "cargo xtask check plus the architecture test in tests/main.rs"
+
+[dependency_firewall]
+owners_only = "every external crate is reached through its owner"
+tauri = "only the runtime handle, oneshot and Mutex come from shared-tauri-infrastructure; no app or window type"
+no_http = "no HTTP, WebSocket, gRPC or TLS crate; the core crate is the one client (L-07)"
+
+[responsibilities]
+port = "CorePort, CoreEvent, EventSink, LogSink, CoreError and BoxFuture"
+adapter = "CabiCore, the one extern block, the lifecycle, the verb map and the pending map"
+handle = "CoreHandle: NonNull, Send + Sync, Drop (_shutdown then _free)"
+callbacks = "the five trampolines, the CallbackSink and the panic guard"
+events = "the one pump: parse, map, order, bound, resolve the completion and emit"
+json = "the one record codec over shared-json-infrastructure; an unknown value maps to a typed error, never a panic"
+
+[quick_check]
+check = """
+- Does core name no tauri type and no OS crate?
+- Is there exactly one extern "C" block, in adapter.rs?
+- Is every verb on spawn_blocking and awaited on a oneshot?
+- Are the five callbacks the exactly-five of the contract, each inside catch_unwind?
+- Does the pump resolve one completion per correlation id and stay bounded?
+- Does core import neither app, commands, ipc nor platform OS adapters (only KeyBytes for CabiConfig)?
+"""
+
+[import_table]
+allowed = [
+  "shell_domain::port::{CorePort, CoreError, CoreEvent, CoreOutcome, EventSink, LogSink}",
+  "shared_json_infrastructure::{Deserialize, Serialize, from_slice, from_str, to_string, to_vec, Value}",
+  "shared_tauri_infrastructure::{async_runtime, oneshot, timeout, Mutex}",
+  "shared_logging_domain::{LogLevel, ShellLogLine} — pure logging domain types; never a second subscriber",
+  "{project}_core::cabi::{...} — the public C ABI re-export, never a private Rust API",
+]
+forbidden = [
+  "tauri::{AppHandle, Manager, WebviewWindow, Emitter}",
+  "windows, zbus, keyring, zeroize, getrandom, std::fs",
+  "shell-presentation (ipc/, commands/), shell-application, src-tauri (app/), and sibling shell-infrastructure::platform (except KeyBytes passed to CabiConfig)",
+  "a second extern \"C\" block or a second _core_new",
+  "a business rule or a wire DTO",
+]
+
+[allowed_examples]
+code = '''
+// ✅ shell-infrastructure (core) -> shell-domain, shared-json-infrastructure and the runtime handle
+// (NEVER ipc).
+use crate::core::json::CompletionKind;
+use shared_tauri_infrastructure::oneshot;
+
+let (tx, rx) = oneshot::channel();
+let guard = self.pending.begin_dispatch();
+// ... invoke the place-hold verb on spawn_blocking to obtain correlation_id ...
+guard.register(correlation_id, CompletionKind::PlaceHold, tx);
+// The caller awaits rx for the typed completion.
+'''
+
+[forbidden_examples]
+code = '''
+// ❌ core names a tauri AppHandle.
+use tauri::AppHandle;
+
+// ❌ core names an OS crate.
+use keyring::Entry;
+
+// ❌ a second extern block.
+unsafe extern "C" {
+    fn {c_prefix}_core_extra();
+}
+
+// ❌ core decides whether a renewal is allowed.
+if loan.days_overdue() > GRACE_DAYS {
+    return Err(CoreError::conflict());
+}
+'''
+
+[review]
+tauri = "a tauri type outside the async_runtime/oneshot/Mutex re-export is the finding"
+os = "an OS crate or a std::fs call is the finding"
+abi = "an extern \"C\" block or callback trampoline outside core/adapter.rs and core/callbacks.rs, or any {c_prefix}_* opaque type/constant outside crates/shell/infrastructure/src/core/, is the finding"
+second = "a second extern block, handle, runtime or pump is the finding"
+business = "a policy or a status computation is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 rules 2, 5 and 10, section 4 rows 5-9",
+  "folder-structures/core/{port,adapter,handle,callbacks,events}.toml",
+  "c-abi-contract.toml [host_obligations] and [hosts.desktop]",
+]
+do = [
+  "add the CorePort method and the adapter verb together",
+  "run every verb on spawn_blocking and return through a oneshot",
+  "keep the one pump, the five callbacks and the one handle",
+]
+never = [
+  "name tauri or an OS crate",
+  "add a second extern block or handle",
+  "decide a business rule",
+]

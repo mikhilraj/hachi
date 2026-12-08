@@ -1,0 +1,177 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "bootstrap"
+layer = "composition_root"
+description = "The serve start-up phase: bind, serve with connect info and shut down gracefully"
+rust_type = "function"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+function_name = "run"
+mutability = "immutable"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+std = ["std::net::SocketAddr"]
+external = ["shared_async_infrastructure::CancellationToken", "shared_web_presentation::axum::Router"]
+
+[imports.rules]
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// src/bootstrap/serve.rs
+use std::net::SocketAddr;
+
+use shared_async_infrastructure::CancellationToken;
+use shared_web_presentation::axum::Router;
+
+use crate::bootstrap::BootstrapError;
+use crate::bootstrap::config::AppConfig;
+
+/*
+Description: Binds the configured address and serves the one router until Ctrl-C or SIGTERM. The
+router is served with into_make_service_with_connect_info::<SocketAddr>(), so every request carries
+the socket peer address the rate limiter and logging use; there is no LOCALHOST fallback. The
+shutdown token is the same one cancel_on_signal returns to the binaries, so the server and the
+command-line tools stop on the same signal.
+
+Parameters:
+`router` - the router bootstrap/router.rs built
+`config` - the loaded configuration that carries the bind address
+
+Returns: Ok(()) after a clean shutdown; Err(BootstrapError::Bind) when the listener cannot bind or
+Err(BootstrapError::Serve) when the server stops with an I/O failure.
+
+Errors: BootstrapError::Bind and BootstrapError::Serve, each wrapping std::io::Error.
+
+Side Effects: Binds and closes the TCP listener; installs the Ctrl-C / SIGTERM watcher.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 26th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn run(router: Router, config: &AppConfig) -> Result<(), BootstrapError> {
+    let listener =
+        shared_async_infrastructure::tokio::net::TcpListener::bind(config.server.bind_addr)
+            .await
+            .map_err(BootstrapError::Bind)?;
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    shared_web_presentation::axum::serve(listener, service)
+        .with_graceful_shutdown(cancel_on_signal().cancelled_owned())
+        .await
+        .map_err(BootstrapError::Serve)
+}
+
+/*
+Description: Arms the one shutdown token: Ctrl-C or SIGTERM cancels it. The server hands its clone
+to with_graceful_shutdown; a command-line binary passes the token to {Module}Wiring::for_command, so
+its long-running command stops on the same signal. The watcher is a background task that ends after
+it cancels the token.
+
+Returns: The CancellationToken the signal cancels.
+
+Errors: None - a signal that cannot be watched leaves that branch pending; the token still cancels
+on the other signal.
+
+Side Effects: Spawns one background signal watcher.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 26th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub fn cancel_on_signal() -> CancellationToken {
+    let shutdown = CancellationToken::new();
+    let signal = shutdown.clone();
+    shared_async_infrastructure::tokio::spawn(async move {
+        // A watcher that cannot be installed leaves its branch pending, never completes it: only a
+        // delivered signal cancels the token
+        let ctrl_c = async {
+            if shared_async_infrastructure::tokio::signal::ctrl_c()
+                .await
+                .is_err()
+            {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            match shared_async_infrastructure::tokio::signal::unix::signal(
+                shared_async_infrastructure::tokio::signal::unix::SignalKind::terminate(),
+            ) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        shared_async_infrastructure::tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate => {}
+        }
+        signal.cancel();
+    });
+    shutdown
+}
+"""

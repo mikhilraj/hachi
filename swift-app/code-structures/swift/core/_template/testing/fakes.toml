@@ -1,0 +1,1195 @@
+# ============================================================
+# CODE STRUCTURE: fakes
+# ============================================================
+# The Swift shape of one category (swift-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example. Depth reference: rust-backend's matching category template
+# (section 8) translated to Swift.
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 2.3, section 3.2,
+# section 4, section 7.3, section 8; _cross_target comment-structures/_element_map.toml.
+
+[metadata]
+category = "fakes"
+layer = "testing"
+description = """
+A fake implements one of the app's ports or the app-owned `ApprovalsSurface`, is backed by an
+AsyncStream where it observes, records its calls and exposes failNextWith where a call can fail. It
+holds no product logic; the SDK's surface fakes are re-exported, never declared here (L-50). The
+set is small on purpose: FakePreferencesRepository for the preferences port, FakeAppGroupStore for
+the extension snapshot store, FakeClock for the kernel clock, RecordingLogger for the logging port
+and FakeApprovalsSurface for the app-owned approval surface. They all use the SDK's one call
+shape: `pendingApprovals()`, `listApprovals()`, `approveStep(_:)`, `denyStep(_:)`. Each fake answers
+what the test told it to answer, deterministically: no delay, no random value and no real I/O, so
+a test never waits or flakes. A member the test does not exercise still behaves predictably (a
+no-op or a recorded call), and the switches are the only mutable surface beyond the port.
+"""
+swift_type = "final class"
+file_pattern = "FakePreferencesRepository.swift, FakeAppGroupStore.swift, FakeClock.swift, FakeApprovalsSurface.swift, RecordingLogger.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+One fake per file. The header states the port, the switch and the recorded calls; each method
+takes one DocC line. Members are ordered: the port's stream, the private storage, the switch
+methods, then the protocol conformance. A fake that needs a lock states so in the header; one
+that is main-actor isolated says so on the class.
+"""
+
+[template]
+access = "public"
+name_pattern = "Fake{Name}, RecordingLogger"
+mutability = "observable state behind private(set)"
+body = """
+@MainActor
+public final class FakePreferencesRepository: PreferencesRepository {
+    public private(set) var stored: AppPreferences
+    public let preferences: AsyncStream<AppPreferences>
+    public var onboardingCompleted: Bool { stored.onboardingCompleted }
+
+    private var continuation: AsyncStream<AppPreferences>.Continuation
+    private var failure: Error?
+    private(set) var writeCount: Int = 0
+
+    public init(stored: AppPreferences = .init()) {
+        self.stored = stored
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        self.preferences = stream
+        self.continuation = continuation
+        continuation.yield(stored)
+    }
+
+    public func failNextWith(_ error: Error) { failure = error }
+
+    public func setThemeMode(_ mode: ThemeMode) async {
+        guard !Task.isCancelled else { return }
+        writeCount += 1
+        if failure != nil {
+            self.failure = nil
+            return
+        }
+        stored = AppPreferences(
+            themeMode: mode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination
+        )
+        continuation.yield(stored)
+    }
+}
+"""
+notes = """
+A fake implements the port in full; a member the test does not exercise still behaves
+deterministically. `failNextWith` arms one failure and clears it on use, so a test can assert the
+failure path and then the recovery with the same instance. The stream is created in `init` with an
+explicit `.bufferingNewest(1)` policy: a fake must not grow an unbounded buffer in a long test.
+The initial value is yielded immediately, so a consumer never waits for a first element. The class
+is `@MainActor` because the app's ports are consumed on the main actor and a test asserts `stored`
+without hopping. `writeCount` is the one extra observable beyond the port, and it exists to assert
+that a setter was called at all.
+"""
+
+[surface_fake]
+name = "FakeApprovalsSurface"
+conformance = "ApprovalsSurface"
+file = "FakeApprovalsSurface.swift"
+records = ["approvedApprovals", "deniedApprovals", "approveCalls", "denyCalls", "pendingApprovalsCalls", "listApprovalsCalls"]
+switches = ["failNext(with:)", "succeedNext(with:)"]
+call_shape = "Conforms to all four SDK requirements; review(_:) scripts the fields consumed by the detail model."
+body = """
+nonisolated public final class FakeApprovalsSurface: ApprovalsSurface {
+    private let suspendUntilCancelled: Bool
+    private let storage = OSAllocatedUnfairLock(initialState: LockedState())
+
+    private struct LockedState: Sendable {
+        var fixture: RenewalFixture?
+        var nextApprovals: [PendingApproval] = []
+        var nextOutcome: ApprovalOutcome?
+        var approvedApprovals: [ApprovalId] = []
+        var deniedApprovals: [ApprovalId] = []
+        var approveCalls: Int = 0
+        var denyCalls: Int = 0
+        var pendingApprovalsCalls: Int = 0
+        var listApprovalsCalls: Int = 0
+        var failure: Error?
+    }
+
+    public var nextApprovals: [PendingApproval] {
+        get { storage.withLock { $0.nextApprovals } }
+        set {
+            storage.withLock {
+                $0.fixture = nil
+                $0.nextApprovals = newValue
+            }
+        }
+    }
+
+    public var nextOutcome: ApprovalOutcome? {
+        get { storage.withLock { $0.nextOutcome } }
+        set { storage.withLock { $0.nextOutcome = newValue } }
+    }
+
+    public var approvedApprovals: [ApprovalId] { storage.withLock { $0.approvedApprovals } }
+    public var deniedApprovals: [ApprovalId] { storage.withLock { $0.deniedApprovals } }
+    public var approveCalls: Int { storage.withLock { $0.approveCalls } }
+    public var denyCalls: Int { storage.withLock { $0.denyCalls } }
+    public var pendingApprovalsCalls: Int { storage.withLock { $0.pendingApprovalsCalls } }
+    public var listApprovalsCalls: Int { storage.withLock { $0.listApprovalsCalls } }
+
+    public init(suspendUntilCancelled: Bool = false) {
+        self.suspendUntilCancelled = suspendUntilCancelled
+    }
+
+    public func failNext(with error: Error) {
+        storage.withLock { $0.failure = error }
+    }
+
+    public func succeedNext(with fixture: RenewalFixture) {
+        storage.withLock { $0.fixture = fixture }
+    }
+
+    public func review(_ id: ApprovalId) async throws -> (
+        kind: ApprovalKind, amount: Money?, requestedAt: Timestamp
+    )? {
+        try await read { state in
+            if let fixture = state.fixture, fixture.approvalId == id {
+                return (fixture.kind, fixture.amount, fixture.requestedAt)
+            }
+            return state.nextApprovals.first { $0.approvalId == id }.map {
+                ($0.kind, $0.amount, $0.requestedAt)
+            }
+        }
+    }
+
+    public func succeedNext(with approval: PendingApproval) {
+        storage.withLock {
+            $0.fixture = nil
+            $0.nextApprovals = [approval]
+        }
+    }
+
+    public func pendingApprovals() -> AsyncStream<Loadable<[PendingApproval]>> {
+        let approvals = storage.withLock { state -> [PendingApproval] in
+            state.pendingApprovalsCalls += 1
+            return state.nextApprovals
+        }
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            continuation.yield(.loaded(approvals))
+            continuation.finish()
+        }
+    }
+
+    public func listApprovals() async throws -> [PendingApproval] {
+        try await read { $0.nextApprovals }
+    }
+
+    private func read<T: Sendable>(_ select: @Sendable (LockedState) -> T) async throws -> T {
+        try await waitForCancellationIfConfigured()
+        return try storage.withLock { state in
+            state.listApprovalsCalls += 1
+            if let failure = state.failure {
+                state.failure = nil
+                throw failure
+            }
+            return select(state)
+        }
+    }
+
+    public func approveStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome {
+        try await waitForCancellationIfConfigured()
+        let scripted = try storage.withLock { state -> ApprovalOutcome? in
+            state.approveCalls += 1
+            state.approvedApprovals.append(approvalId)
+            if let failure = state.failure {
+                state.failure = nil
+                throw failure
+            }
+            return state.nextOutcome
+        }
+        if let scripted { return scripted }
+        let sdkFake = FakeApprovals()
+        await sdkFake.scriptDecision(.approved)
+        return try await sdkFake.approveStep(approvalId)
+    }
+
+    public func denyStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome {
+        try await waitForCancellationIfConfigured()
+        let scripted = try storage.withLock { state -> ApprovalOutcome? in
+            state.denyCalls += 1
+            state.deniedApprovals.append(approvalId)
+            if let failure = state.failure {
+                state.failure = nil
+                throw failure
+            }
+            return state.nextOutcome
+        }
+        if let scripted { return scripted }
+        let sdkFake = FakeApprovals()
+        await sdkFake.scriptDecision(.denied)
+        return try await sdkFake.denyStep(approvalId)
+    }
+
+    private func waitForCancellationIfConfigured() async throws {
+        guard suspendUntilCancelled else { return }
+        try Task.checkCancellation()
+        struct WaitState: Sendable {
+            var cancelled = false
+            var continuation: CheckedContinuation<Void, Error>?
+        }
+        let gate = OSAllocatedUnfairLock(initialState: WaitState())
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let alreadyCancelled = gate.withLock { state -> Bool in
+                    if state.cancelled { return true }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let pending = gate.withLock { state -> CheckedContinuation<Void, Error>? in
+                state.cancelled = true
+                let continuation = state.continuation
+                state.continuation = nil
+                return continuation
+            }
+            pending?.resume(throwing: CancellationError())
+        }
+    }
+}
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable"]
+notes = """
+The class is main-actor isolated and therefore implicitly `Sendable`; the attribute is written on
+the class, not on every member. No `@Observable`: a fake is read by a test, not rendered, and an
+observation registrar would add a dependency to `{Project}CoreTesting` for no gain. No `@unchecked
+Sendable`: if a fake ever needs concurrent access it takes a lock and says so, rather than
+silencing the checker.
+"""
+
+[properties]
+visibility = "public"
+state = "private(set) var stored: AppPreferences; readable by a test, writable only through the port"
+stream = "let preferences: AsyncStream<AppPreferences>, created once with .bufferingNewest(1)"
+failure = "private var failure: Error?; armed by failNextWith and cleared by the next call"
+calls = "private(set) var writeCount: Int, the one extra assertion surface"
+mock = "no property returns a canned model that the port does not expose; a test uses a fixture for that"
+notes = """
+A fake exposes only what the port exposes, plus the switches (`failNextWith`, and for the clock
+`advanceBy`, for the logger `entries`). It never exposes its continuation or an internal list of
+every call: a test asserts through the port's stream or a named query, so the fake's shape does not
+become a second API. `stored` is readable because a test's most common assertion is the value after
+a write; it is `private(set)` so the only way to change it is the port's setter.
+"""
+
+switch = "failNextWith clears itself"
+[methods]
+constructor = "init(stored:) with the launch defaults; the stream and continuation are built once"
+constructor_pattern = "one optional initial model, defaulted; a test that needs a seeded value passes it"
+
+[[methods.common]]
+name = "failNextWith"
+visibility = "public"
+signature = "public func failNextWith(_ error: Error)"
+returns = "Void"
+description = "Arms one failure for the next member call, then clears itself"
+edge_cases = "two calls in a row arm only the first; the second succeeds"
+notes = "one-shot failure switch"
+
+[[methods.common]]
+name = "setThemeMode"
+visibility = "public"
+signature = "public func setThemeMode(_ mode: ThemeMode) async"
+returns = "Void"
+description = "Stores the mode and yields the new model; a failure is armed only once"
+edge_cases = "a cancelled task leaves stored unchanged and does not consume the armed failure"
+
+[[methods.common]]
+name = "advanceBy"
+visibility = "public"
+signature = "public mutating func advanceBy(_ duration: Duration)"
+returns = "Void"
+description = "FakeClock only: moves the fixed instant forward so a relative formatter is deterministic"
+edge_cases = "a negative duration is ignored; the clock never moves backwards"
+
+[[methods.common]]
+name = "entries"
+visibility = "public"
+signature = "public var entries: [LogEntry]"
+returns = "the recorded level, event and fields"
+description = "RecordingLogger only: the records a test asserts against"
+edge_cases = "an empty logger returns an empty array, never nil"
+
+[[methods.common]]
+name = "reset"
+visibility = "public"
+signature = "public func reset()"
+returns = "Void"
+description = "Clears recorded calls, the armed failure and the stored model to its initial value"
+edge_cases = "a stream consumer keeps its stream; reset yields the initial value, it does not finish"
+
+[dependency_injection]
+style = "none; a test constructs the fake and passes it by hand"
+implementations = [
+    "FakePreferencesRepository: the preferences port, seeded with AppPreferences",
+    "FakeAppGroupStore: the extension snapshot store, an in-memory dictionary",
+    "FakeClock: the kernel clock, a fixed instant plus advanceBy",
+    "RecordingLogger: the logging port, an in-memory record array",
+    "FakeApprovalsSurface: the app-owned ApprovalsSurface, over the SDK fakes and the one call shape",
+]
+wiring = "a Swift Testing suite builds the fake, passes it to the class under test and asserts through the port; a #Preview passes a UiState straight to its Screen (S-9)"
+notes = """
+There is no container and no install step: `{Project}CoreTesting` is a library a test imports, and
+the fake is a value it constructs. The SDK's surface fakes are `{Project}SdkTestingSurfaces` in the
+SDK's testing product, re-exported by `{Project}CoreTesting` with `@_exported import`, so a test in
+any feature gets `FakeApprovals` and `FakeLoans` from the same dependency (L-50). A fake never
+replaces a production binding globally: a parallel test would see the replacement.
+"""
+
+[concurrency]
+isolation = "@MainActor by default; FakeClock is a nonisolated value because a kernel clock is"
+cancellation = "a protocol method that is cancelled writes nothing and does not consume the armed failure"
+sendable = "main-actor isolated or explicitly locked; no @unchecked conformance"
+notes = """
+Every fake that holds mutable state is main-actor isolated, matching the app's ports and making
+`stored` safe to read from a test. `FakeClock` is a value type with a lock-free fixed instant, so
+it can be read from a nonisolated formatter. A fake never spawns a task, so there is nothing to
+cancel inside it; cancellation is observed at the port boundary, where a cancelled setter returns
+without writing.
+"""
+
+[imports]
+ordering = "alphabetical; @testable imports last in a test; no import groups"
+ordering_rules = ["one lexicographic block", "the @_exported SDK testing import first among the SDK imports", "no import of SwiftUI"]
+notes = """
+The module imports the ports it fakes and the kernel types those ports mention. It does not import
+SwiftUI: a fake is not a view, and a preview imports the fake through its feature. `Foundation` is
+allowed for `Error`, `Duration` and `Date`; `UIKit` is not. A fake never touches a real
+`UserDefaults` suite or a real file, so the import list is the mechanical check that it stays
+in-memory.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "@_exported import {Project}SdkTestingSurfaces, so the SDK's fakes come with this module; import {Project}Sdk for the surface protocols and models ApprovalsSurface names"
+foundation = "import Foundation for Error, Duration and Date; no UIKit"
+first_party = "{Project}CorePreferences, {Project}CoreCommon, {Project}Sdk and {Project}SdkKernel"
+test_only = "no test import in main: {Project}CoreTesting is a library, not a test target"
+forbidden = "{Project}Sdk.runtime, a real UserDefaults suite, a real file write, Task.sleep"
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/testing/fakes/"
+use_comment_structure = true
+elements = ["file", "class", "method", "property"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Provides",
+    "Conformances (the port it implements)",
+    "Switches (failNextWith, advanceBy, reset)",
+    "Parameters",
+    "Return Value",
+    "Architecture Layer: Testing",
+    "Bounded Context: test support",
+]
+notes = """
+The class DocC names the port, the switch and what is recorded. `Conformances:` is one line: the
+port and its stream. `Switches:` lists each control and when it clears. The file header states that
+the fake holds no product logic and that the SDK's surface fakes are re-exported, so a reviewer does
+not ask for a second copy. A method that only exists on one fake says so in its own DocC.
+"""
+
+[shape]
+responsibility = "an in-memory implementation of one app port, with deterministic switches"
+collaborators = "the port it implements, the model it stores and the test or preview that constructs it"
+forbidden = "product logic, a delay, a random value, real I/O, a second copy of an SDK surface fake"
+state = "the stored model, one AsyncStream continuation and at most one armed failure"
+error_handling = "failNextWith throws the armed error on the next call and clears it; no other path throws"
+test_double = "itself: a fake is the double, and a test never mocks a fake"
+
+[testing]
+unit = "a Swift Testing suite exercises each fake through its port and asserts the switch clears"
+snapshot = "not applicable: a fake renders nothing"
+architecture = "the placement, name and imports are scanned by {Project}ArchitectureTests"
+review = "a fake with logic, a sleep or an SDK runtime import is a blocking finding"
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests (imports, naming, placement, firewall or templates)"
+script = "ios/swift-app/scripts/check-manifests.sh for a manifest; check-boundaries.sh for an import edge"
+review = "a file outside the category, a missing declared section or an inline literal is a blocking review finding"
+
+[test_expectations]
+files = ["Tests/{Project}CoreTestingTests/FakesTests.swift covers each fake and its switches", "the architecture test asserts no real UserDefaults or file access in CoreTesting"]
+unit = "setThemeMode twice with one armed failure writes once, then writes again; writeCount is 2"
+architecture = "a fake declared outside CoreTesting duplicates the SDK's surface fake and fails the scan"
+review = "the header names the port and the switch; the initial value is yielded before the test awaits"
+
+[edge_cases]
+armed_failure = "one armed failure is consumed by the next call; the following call succeeds"
+cancellation = "a cancelled setter returns before writing and leaves the armed failure in place"
+stream_buffer = "bufferingNewest(1) keeps the latest model and never grows without bound"
+reset = "reset yields the initial model rather than finishing the stream, so a consumer stays subscribed"
+clock = "advanceBy moves forward only; a negative duration is ignored"
+seed = "an initial model passed to init is yielded immediately, before the first await"
+
+[examples]
+output_example = """
+//
+// # Fake Preferences Repository
+// The in-memory preferences double every test and preview builds from.
+//
+// ## Provides
+// - `FakePreferencesRepository`: the preferences port, its stream and the failure switch
+//
+// ## Conformances
+// - `PreferencesRepository`: the app's preference port
+//
+// ## Switches
+// - `failNextWith(_:)`: arms one error for the next setter and clears it
+// - `reset()`: returns the model to its initial value and clears the records
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import {Project}CorePreferences
+
+/// The preferences port's in-memory double.
+///
+/// Purpose: gives a test a real `PreferencesRepository` it can inspect and steer. The stream is
+/// created once with a one-element buffer, the initial model is yielded immediately, and
+/// `failNextWith(_:)` arms exactly one error for the next setter. The fake holds no product
+/// logic: it stores what it is told and yields what it stored.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+@MainActor
+public final class FakePreferencesRepository: PreferencesRepository {
+    /// The model after the last successful setter.
+    public private(set) var stored: AppPreferences
+
+    /// The port's stream; the initial model is already buffered.
+    public let preferences: AsyncStream<AppPreferences>
+
+    /// The synchronous launch-time read of whether onboarding has finished.
+    public var onboardingCompleted: Bool { stored.onboardingCompleted }
+
+    /// The number of setter calls, including the ones that failed.
+    public private(set) var writeCount = 0
+
+    private var continuation: AsyncStream<AppPreferences>.Continuation
+    private var failure: Error?
+    private let initial: AppPreferences
+
+    /// Builds a fake over an optional seed model.
+    ///
+    /// Parameters:
+    /// - `stored`: the model to start from; the launch defaults otherwise.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public init(stored: AppPreferences = .init()) {
+        self.stored = stored
+        self.initial = stored
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        self.preferences = stream
+        self.continuation = continuation
+        continuation.yield(stored)
+    }
+
+    /// Arms one error for the next setter call, then clears itself.
+    ///
+    /// Parameters:
+    /// - `error`: the error the next call should arm.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func failNextWith(_ error: Error) {
+        failure = error
+    }
+
+    /// Stores the theme mode and yields the new model.
+    ///
+    /// Parameters:
+    /// - `mode`: the mode the preferences screen chose.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setThemeMode(_ mode: ThemeMode) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: mode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Stores whether onboarding completed and yields the new model.
+    ///
+    /// Parameters:
+    /// - `completed`: the value the Done screen wrote.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setOnboardingCompleted(_ completed: Bool) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: stored.themeMode,
+            onboardingCompleted: completed,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Stores the haptics preference and yields the new model.
+    ///
+    /// Parameters:
+    /// - `enabled`: the value the preferences toggle chose.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setHapticsEnabled(_ enabled: Bool) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: stored.themeMode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: enabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Stores the last top-level destination and yields the new model.
+    ///
+    /// Parameters:
+    /// - `destination`: the tab the shell was last on.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setLastTopLevelDestination(_ destination: TopLevelDestination) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: stored.themeMode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: destination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Clears the records and returns the model to the value passed to `init`.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func reset() {
+        stored = initial
+        writeCount = 0
+        failure = nil
+        continuation.yield(stored)
+    }
+
+    /// Counts the call and consumes an armed failure.
+    ///
+    /// Returns: `true` when the caller should write, `false` when the armed error fired.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func apply() -> Bool {
+        writeCount += 1
+        guard failure != nil else { return true }
+        self.failure = nil
+        return false
+    }
+}
+
+// {Project}CoreTesting/Sources/{Project}CoreTesting/Fakes/FakeClock.swift
+// # FakeClock.swift
+//
+// ## Swift Package: {Project}CoreTesting
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import {Project}SdkKernel
+
+/// A fixed clock a test moves by hand.
+///
+/// Purpose: makes a relative formatter's output deterministic without sleeping. The clock starts
+/// at a fixed instant and moves forward only; a negative advance is ignored. It is a value, so the
+/// mutation is the test's own variable and the instance it handed to the system under test keeps
+/// the instant it was given.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+public nonisolated struct FakeClock: Clock {
+    /// The documented test instant.
+    public static let fixedInstant = Timestamp(unixMillis: 1_767_225_600_000)
+
+    private var instant: Timestamp
+
+    /// Builds a clock at a fixed instant.
+    ///
+    /// Parameters:
+    /// - `instant`: the starting instant; the documented test instant by default.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public init(instant: Timestamp = FakeClock.fixedInstant) {
+        self.instant = instant
+    }
+
+    /// The current fixed instant.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func now() -> Timestamp {
+        instant
+    }
+
+    /// Jumps to an exact instant.
+    ///
+    /// Parameters:
+    /// - `value`: the instant to hold.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public mutating func setTo(_ value: Timestamp) {
+        instant = value
+    }
+
+    /// Moves the clock forward.
+    ///
+    /// Parameters:
+    /// - `duration`: a non-negative interval; a negative one is ignored.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public mutating func advanceBy(_ duration: Duration) {
+        guard duration >= .zero else { return }
+        let millis = duration.components.seconds * 1_000
+            + duration.components.attoseconds / 1_000_000_000_000_000
+        instant = Timestamp(unixMillis: instant.unixMillis + millis)
+    }
+}
+"""
+[surface_example]
+code = """
+//
+// # Fake Approvals Surface
+// The app-owned ApprovalsSurface over the SDK's fakes, recording the four approval calls.
+//
+// ## Provides
+// - `FakeApprovalsSurface`: the app surface fake
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: test support
+// ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
+//
+// Created_on: 19th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import struct os.OSAllocatedUnfairLock
+import {Project}CoreCommon
+import {Project}Sdk
+import {Project}SdkKernel
+@_exported import {Project}SdkTestingSurfaces
+
+/// The app-owned approval surface over the SDK's fakes.
+///
+/// Purpose: implements `ApprovalsSurface` with lock-protected
+/// state and the SDK's four call shapes, recording every decision without `Task.sleep` or shared
+/// mutable static doubles.
+///
+/// Conformances: `ApprovalsSurface`.
+///
+/// Switches: `failNext(with:)` arms one failure; `succeedNext(with:)` sets the next read;
+/// `suspendUntilCancelled` parks async calls until cancelled without sleeping.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public final class FakeApprovalsSurface: ApprovalsSurface {
+
+    private let suspendUntilCancelled: Bool
+    private let storage = OSAllocatedUnfairLock(initialState: LockedState())
+
+    private struct LockedState: Sendable {
+        var fixture: RenewalFixture?
+        var nextApprovals: [PendingApproval] = []
+        var nextOutcome: ApprovalOutcome?
+        var approvedApprovals: [ApprovalId] = []
+        var deniedApprovals: [ApprovalId] = []
+        var approveCalls: Int = 0
+        var denyCalls: Int = 0
+        var pendingApprovalsCalls: Int = 0
+        var listApprovalsCalls: Int = 0
+        var failure: Error?
+    }
+
+    /// The next read the fake returns.
+    public var nextApprovals: [PendingApproval] {
+        get { storage.withLock { $0.nextApprovals } }
+        set {
+            storage.withLock {
+                $0.fixture = nil
+                $0.nextApprovals = newValue
+            }
+        }
+    }
+
+    /// The next outcome the fake returns, or a default per decision.
+    public var nextOutcome: ApprovalOutcome? {
+        get { storage.withLock { $0.nextOutcome } }
+        set { storage.withLock { $0.nextOutcome = newValue } }
+    }
+
+    /// The approved approval ids, in call order.
+    public var approvedApprovals: [ApprovalId] { storage.withLock { $0.approvedApprovals } }
+
+    /// The denied approval ids, in call order.
+    public var deniedApprovals: [ApprovalId] { storage.withLock { $0.deniedApprovals } }
+
+    /// The number of approve calls.
+    public var approveCalls: Int { storage.withLock { $0.approveCalls } }
+
+    /// The number of deny calls.
+    public var denyCalls: Int { storage.withLock { $0.denyCalls } }
+
+    /// The number of pending-stream calls.
+    public var pendingApprovalsCalls: Int { storage.withLock { $0.pendingApprovalsCalls } }
+
+    /// The number of list calls.
+    public var listApprovalsCalls: Int { storage.withLock { $0.listApprovalsCalls } }
+
+    /// Builds the fake with independent scripted approvals.
+    ///
+    /// Parameters:
+    /// - `suspendUntilCancelled`: when `true`, async methods suspend until cancelled (no sleep).
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public init(suspendUntilCancelled: Bool = false) {
+        self.suspendUntilCancelled = suspendUntilCancelled
+    }
+
+    /// Arms one failure for the next call, then clears itself.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func failNext(with error: Error) {
+        storage.withLock { $0.failure = error }
+    }
+
+    /// Sets the next approval the read returns.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func succeedNext(with fixture: RenewalFixture) {
+        storage.withLock { $0.fixture = fixture }
+    }
+
+    public func review(_ id: ApprovalId) async throws -> (
+        kind: ApprovalKind, amount: Money?, requestedAt: Timestamp
+    )? {
+        try await read { state in
+            if let fixture = state.fixture, fixture.approvalId == id {
+                return (fixture.kind, fixture.amount, fixture.requestedAt)
+            }
+            return state.nextApprovals.first { $0.approvalId == id }.map {
+                ($0.kind, $0.amount, $0.requestedAt)
+            }
+        }
+    }
+
+    public func succeedNext(with approval: PendingApproval) {
+        storage.withLock {
+            $0.fixture = nil
+            $0.nextApprovals = [approval]
+        }
+    }
+
+    public func pendingApprovals() -> AsyncStream<Loadable<[PendingApproval]>> {
+        let approvals = storage.withLock { state -> [PendingApproval] in
+            state.pendingApprovalsCalls += 1
+            return state.nextApprovals
+        }
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            continuation.yield(.loaded(approvals))
+            continuation.finish()
+        }
+    }
+
+    public func listApprovals() async throws -> [PendingApproval] {
+        try await read { $0.nextApprovals }
+    }
+
+    private func read<T: Sendable>(_ select: @Sendable (LockedState) -> T) async throws -> T {
+        try await waitForCancellationIfConfigured()
+        return try storage.withLock { state in
+            state.listApprovalsCalls += 1
+            if let failure = state.failure {
+                state.failure = nil
+                throw failure
+            }
+            return select(state)
+        }
+    }
+
+    public func approveStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome {
+        try await waitForCancellationIfConfigured()
+        let scripted = try storage.withLock { state -> ApprovalOutcome? in
+            state.approveCalls += 1
+            state.approvedApprovals.append(approvalId)
+            if let failure = state.failure {
+                state.failure = nil
+                throw failure
+            }
+            return state.nextOutcome
+        }
+        if let scripted { return scripted }
+        let sdkFake = FakeApprovals()
+        await sdkFake.scriptDecision(.approved)
+        return try await sdkFake.approveStep(approvalId)
+    }
+
+    public func denyStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome {
+        try await waitForCancellationIfConfigured()
+        let scripted = try storage.withLock { state -> ApprovalOutcome? in
+            state.denyCalls += 1
+            state.deniedApprovals.append(approvalId)
+            if let failure = state.failure {
+                state.failure = nil
+                throw failure
+            }
+            return state.nextOutcome
+        }
+        if let scripted { return scripted }
+        let sdkFake = FakeApprovals()
+        await sdkFake.scriptDecision(.denied)
+        return try await sdkFake.denyStep(approvalId)
+    }
+
+    private func waitForCancellationIfConfigured() async throws {
+        guard suspendUntilCancelled else { return }
+        try Task.checkCancellation()
+        struct WaitState: Sendable {
+            var cancelled = false
+            var continuation: CheckedContinuation<Void, Error>?
+        }
+        let gate = OSAllocatedUnfairLock(initialState: WaitState())
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let alreadyCancelled = gate.withLock { state -> Bool in
+                    if state.cancelled { return true }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let pending = gate.withLock { state -> CheckedContinuation<Void, Error>? in
+                state.cancelled = true
+                let continuation = state.continuation
+                state.continuation = nil
+                return continuation
+            }
+            pending?.resume(throwing: CancellationError())
+        }
+    }
+}
+
+
+/// Records each log event with its level and typed fields.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public final class RecordingLogger: Logger {
+    private let storage = OSAllocatedUnfairLock(initialState: [LogEntry]())
+
+    public init() {}
+
+    public var entries: [LogEntry] { storage.withLock { $0 } }
+
+    public func debug(_ event: String, _ fields: [AppLogField]) {
+        storage.withLock { $0.append(LogEntry(level: "debug", event: event, fields: fields)) }
+    }
+
+    public func info(_ event: String, _ fields: [AppLogField]) {
+        storage.withLock { $0.append(LogEntry(level: "info", event: event, fields: fields)) }
+    }
+
+    public func warn(_ event: String, _ fields: [AppLogField]) {
+        storage.withLock { $0.append(LogEntry(level: "warn", event: event, fields: fields)) }
+    }
+
+    public func error(_ event: String, _ fields: [AppLogField]) {
+        storage.withLock { $0.append(LogEntry(level: "error", event: event, fields: fields)) }
+    }
+}
+
+/// One recorded logger line: the level, the event and its typed fields.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct LogEntry: Sendable, Equatable {
+    public let level: String
+    public let event: String
+    public let fields: [AppLogField]
+
+    public init(level: String, event: String, fields: [AppLogField]) {
+        self.level = level
+        self.event = event
+        self.fields = fields
+    }
+}
+
+/// Collects an effect stream into the values a test asserts against.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+public actor EffectRecorder<Element: Sendable> {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Element?, Never>
+    }
+
+    private var buffered: [Element] = []
+    private var waiters: [Waiter] = []
+    private var finished = false
+    private var received = false
+    private var consumer: Task<Void, Never>?
+
+    public init(_ stream: AsyncStream<Element>) {
+        Task { await start(stream) }
+    }
+
+    private func start(_ stream: AsyncStream<Element>) {
+        consumer = Task { [weak self] in
+            for await element in stream {
+                guard let self else { return }
+                await self.receive(element)
+            }
+            await self?.finish()
+        }
+    }
+
+    public func next() async -> Element? {
+        guard !Task.isCancelled else { return nil }
+        if !buffered.isEmpty { return buffered.removeFirst() }
+        if finished { return nil }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { waiters.append(Waiter(id: id, continuation: $0)) }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+    }
+
+    private func cancel(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume(returning: nil)
+    }
+
+    private func receive(_ element: Element) {
+        received = true
+        if waiters.isEmpty {
+            buffered.append(element)
+        } else {
+            waiters.removeFirst().continuation.resume(returning: element)
+        }
+    }
+
+    private func finish() {
+        finished = true
+        for waiter in waiters { waiter.continuation.resume(returning: nil) }
+        waiters.removeAll()
+    }
+
+    public var isEmpty: Bool { !received }
+
+    deinit { consumer?.cancel() }
+}
+"""

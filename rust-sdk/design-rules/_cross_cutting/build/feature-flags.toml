@@ -1,0 +1,334 @@
+# ============================================================
+# CROSS-CUTTING RULE: Cargo feature flags
+# ============================================================
+# Applies to: the sdk/ Cargo workspace, the root package {project}-core and every member crate.
+# Source: rust-sdk.md section 7.2 (feature-flags); section 10 decisions 12, 14, 17 and 23.
+# This rule covers CARGO features only; server feature flags are a wire concept, not a cargo one.
+
+[metadata]
+rule_id = "feature-flags"
+category = "build"
+severity = "error"
+applies_to = "sdk_workspace"
+version = "1.0.0"
+
+[rule]
+name = "Exactly one cargo feature: the root package's cabi, default off"
+description = """
+The whole sdk/ workspace has exactly ONE cargo feature: the root package's
+`cabi = ["dep:shared-cabi-presentation"]`, default off. It gates the one optional dependency and,
+with it, the C ABI facade, so an Android `jniLibs` build that leaves it off links no C export and
+pays nothing on a 2-3 GB phone. No member crate has a `[features]` table, no crate other than the
+root has an optional dependency reached by a feature, and `cfg(feature = "cabi")` appears in
+three root files: `sdk/src/lib.rs`, `sdk/src/wiring/mod.rs` and
+`sdk/src/wiring/cabi_wiring.rs`; `sdk/tests/` may gate C ABI smoke scenarios.
+
+A second feature (a model-runtime feature, a serialization feature, a test-only feature) is a
+blueprint change recorded in the decisions ledger first, never a local Cargo edit.
+"""
+
+# ============================================================
+# THE FEATURE TABLE - one row, ever
+# ============================================================
+
+[feature_table]
+count = 1
+home = """
+sdk/Cargo.toml, the root package `{project}-core` (the workspace manifest and the package table
+are one file)
+"""
+changing_the_count = """
+A second feature is a blueprint change, not a local decision: it edits rust-sdk.md and the
+decisions ledger, then regenerates this table. A local `[features]` key in any manifest is a
+violation even when it is never enabled.
+"""
+absent = """
+No model-runtime feature, no serialization feature (the contracts owner owns serde), no
+test-only feature (tests use plain cargo dev-dependencies), no `std`/`alloc` feature and no
+`default` feature list.
+"""
+
+[feature_table.cabi]
+name = "cabi"
+definition = 'cabi = ["dep:shared-cabi-presentation"]'
+default = false
+optional_dependency = "shared-cabi-presentation"
+dependency_table = """
+[dependencies]
+shared-cabi-presentation = { workspace = true, optional = true }
+"""
+gates = """
+The C ABI facade of `shared-cabi-presentation`: its `{c_prefix}_core_*` exports, its `{c_prefix}_*`
+records and status type, and the `#[cfg(feature = "cabi")] pub use shared_cabi_presentation::*;` in
+`sdk/src/lib.rs`.
+"""
+enabled_by = [
+  "`just build-sdk-c` (the host-triple build)",
+  "a partner build that needs both the UniFFI facade and the C facade in one library",
+  "the cabi scenarios under `cargo test --features cabi` on the host triple",
+]
+disabled_by = [
+  "`just build-sdk-android` (the `jniLibs` build): the Android app uses UniFFI only",
+  "a plain `cargo build`, `cargo test` or `cargo clippy` on any target",
+]
+why_off_on_android = """
+The Android host loads the library through UniFFI; the C exports would cost code size on the
+2-3 GB phones the size budgets exist for, and nothing on Android calls them. The per-ABI budgets in
+`artefacts.toml [android] so_size_budget_bytes` therefore measure a build with `cabi` off
+(L-14 amended on 28th-Oct-2026).
+"""
+
+# ============================================================
+# WHERE cfg(feature = "cabi") MAY APPEAR
+# ============================================================
+
+[cfg_gate_sites]
+lib_rs = """
+`sdk/src/lib.rs`: the re-export of the C ABI crate, and nothing else.
+`#[cfg(feature = "cabi")] pub use shared_cabi_presentation::*;`
+"""
+cabi_wiring = """
+`sdk/src/wiring/cabi_wiring.rs`: the whole file is behind the feature. It defines the one
+Rust-ABI core-factory hook over `bootstrap` + `wiring` that `shared-cabi-presentation` declares.
+`#[cfg(feature = "cabi")] unsafe extern "Rust" fn {c_prefix}_cabi_core_factory()`
+"""
+allowed = "sdk/src/lib.rs, sdk/src/wiring/mod.rs, sdk/src/wiring/cabi_wiring.rs and the C ABI smoke scenarios in sdk/tests/ only"
+wiring_mod = "sdk/src/wiring/mod.rs gates pub mod cabi_wiring; so builds without the cabi dependency never resolve that module"
+forbidden = """
+No crate under `sdk/crates/` may contain `cfg(feature`, including `shared-cabi-presentation` itself:
+the crate is compiled only when the root enables the feature, so it needs no internal gate. A
+`cfg(feature = "cabi")` in a module crate would split the build surface and is a violation.
+"""
+module_crates = """
+A module crate that needs C-facing behaviour exports it through its application facade; only
+`shared-cabi-presentation` (the one presentation layer that fronts the whole core) names the C types. No
+module crate ever depends on `shared-cabi-presentation`.
+"""
+
+# ============================================================
+# WHO TURNS IT ON
+# ============================================================
+
+[builds]
+android = """
+OFF. `just build-sdk-android` runs `cargo ndk ... build --release -p {project}-core` with no
+`--features`; the packaged `.so` carries the UniFFI surface only.
+"""
+c_host = """
+ON. `just build-sdk-c` builds for the host triple with `--features cabi` and copies the
+library into `c/lib/`.
+"""
+partner = """
+ON. A partner-embedded build that needs both facades enables `cabi` explicitly; it does not flip
+the default and does not add a second feature.
+"""
+plain = """
+OFF. `cargo build`, `cargo test` and `cargo clippy` with no `--features` build the UniFFI facade;
+the test suite adds `--features cabi` only for the C ABI scenarios.
+"""
+default_rule = """
+`default` stays empty: an explicit `default = ["cabi"]` would turn the C ABI on everywhere and is
+forbidden
+"""
+
+# ============================================================
+# PLATFORM IS A TARGET TRIPLE, NOT A FEATURE
+# ============================================================
+
+[platform]
+unit = """
+The platform switch is the target triple (`aarch64-linux-android`, `armv7-linux-androideabi`,
+`x86_64-linux-android`, the host triple, the active iOS and macOS triples, and
+`wasm32-unknown-unknown`), never a cargo feature. One library build per triple, one feature set.
+"""
+target_os = """
+`cfg(target_os = ...)` is allowed only in the owner crates that wrap a platform-specific external
+crate and in `sdk/src/bootstrap/`. Everywhere else the code branches on a capability, not on the
+OS, so a new host (iOS) needs no new `cfg` in a module.
+"""
+why = """
+A `cfg(target_os)` in a business module is unreachable code on one platform and a silent
+behaviour difference on the other. Owners isolate the difference once; `bootstrap` picks the
+concrete owner for the triple.
+"""
+
+[platform.allowed_target_os_sites]
+owners = [
+  "sdk/crates/shared/async/infrastructure/",
+  "sdk/crates/shared/http/infrastructure/",
+  "sdk/crates/shared/websocket/infrastructure/",
+  "sdk/crates/shared/observability/infrastructure/",
+  "sdk/crates/shared/sqlite/infrastructure/",
+  "sdk/crates/shared/codec/infrastructure/",
+  "sdk/crates/shared/image/infrastructure/",
+]
+bootstrap = "sdk/src/bootstrap/"
+everywhere_else = "a violation"
+
+# ============================================================
+# MEMBER CRATES
+# ============================================================
+
+[member_crates]
+no_features_table = """
+No `[features]` table in any member crate: not in `sdk/crates/**`, not in `sdk/xtask/`, not in
+`sdk/fuzz/`. The only table is the root package's.
+"""
+no_optional_dependency = """
+A member crate declares no `optional = true` dependency, because an optional dependency with no
+feature to enable it is dead weight and one with a feature is a second feature.
+"""
+cargo_workspace = """
+Feature resolution is workspace-wide by default. The root package names the feature; the member
+crates are built with whatever the root selected, and none of them branches on it.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this change add, enable or gate a cargo feature?"
+check = """
+□ Is `[features]` still only in `sdk/Cargo.toml`, and does it still hold only
+  `cabi = ["dep:shared-cabi-presentation"]`?
+□ Is `cabi` still default off (no `default = [...]` key that names it)?
+□ Is `shared-cabi-presentation` still the one optional dependency?
+□ Does `cfg(feature = "cabi")` appear only in `src/lib.rs`, `src/wiring/mod.rs`, `src/wiring/cabi_wiring.rs` and `sdk/tests/`?
+□ Is there a `cfg(feature` in any crate under `sdk/crates/`? -> violation.
+□ Is `cfg(target_os` outside an owner crate or `src/bootstrap/`? -> violation.
+□ Is `--features cabi` used only by `just build-sdk-c`, the partner build and the cabi tests?
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing_code = """
+Before editing any Cargo.toml or adding a `cfg(feature)`:
+1. Read `sdk/Cargo.toml` `[features]`; if the change is not `cabi`, stop: it is a blueprint change.
+2. Gate the root re-export in `src/lib.rs`, the module declaration in `src/wiring/mod.rs`,
+   the hook in `src/wiring/cabi_wiring.rs`, and the C ABI smoke scenarios under `sdk/tests/`.
+3. Keep the optional dependency inside the root package's `[dependencies]` with `optional = true`.
+4. If a new platform differs, add or extend an owner crate, not a `cfg(target_os)` in a module.
+"""
+when_reviewing = """
+When reviewing a manifest change:
+1. Diff `[features]` in every Cargo.toml under sdk/; any hit outside the root is a finding.
+2. Check each Cargo feature attribute against the path and feature spelling in [scan_greps].
+3. Grep `--features` in the Justfile and CI; only `cabi` may appear, and only for the C build.
+4. Grep `cfg(target_os`; only owner crates and `src/bootstrap/` may hit.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+member_table_wrong = """
+❌ sdk/crates/shared/cabi/presentation/Cargo.toml: a second [features] table
+[features]
+default = ["cabi"]                 # wrong twice: a member table and a default-on feature
+cabi = []
+"""
+root_table_right = """
+✅ sdk/Cargo.toml: the one feature, default off
+[features]
+cabi = ["dep:shared-cabi-presentation"]
+
+[dependencies]
+shared-cabi-presentation = { workspace = true, optional = true }
+"""
+second_feature_wrong = """
+❌ sdk/Cargo.toml: a second feature invented locally
+[features]
+cabi = ["dep:shared-cabi-presentation"]
+model-runtime = ["dep:model-runtime"]   # wrong: a blueprint change, not a local edit
+"""
+cfg_in_module_wrong = """
+❌ sdk/crates/shared/cabi/presentation/src/lib.rs: the crate gates itself
+#[cfg(feature = "cabi")]           # wrong: shared-cabi-presentation is built only under the feature
+pub unsafe extern "C" fn {c_prefix}_core_new() {}
+"""
+cfg_in_root_right = """
+✅ sdk/src/lib.rs: the one re-export gate
+#[cfg(feature = "cabi")]
+pub use shared_cabi_presentation::*;
+"""
+build_c_right = """
+✅ the host-triple C build turns it on explicitly
+cd sdk && TRIPLE=$(rustc -vV | sed -n 's|host: ||p') && CARGO_TARGET_DIR=target \\
+    cargo build -p {project}-core --release --features cabi --target "$TRIPLE"
+"""
+
+# ============================================================
+# SCAN GREPS (new rule: the mechanical check behind the rule)
+# ============================================================
+
+[scan_greps]
+command = "grep -rn '^\\[features\\]' sdk --include=Cargo.toml"
+must_match = [
+  "grep -n '^\\[features\\]$' sdk/Cargo.toml",
+  "grep -n 'cabi = \\[\"dep:shared-cabi-presentation\"\\]' sdk/Cargo.toml",
+  "grep -n 'optional = true' sdk/Cargo.toml",
+  """rg -l -U '#\\s*!?\\[\\s*cfg\\s*\\(\\s*feature\\s*=\\s*"cabi"\\s*\\)\\s*\\]' sdk/src/lib.rs""",
+  """rg -l -U '#\\s*!?\\[\\s*cfg\\s*\\(\\s*feature\\s*=\\s*"cabi"\\s*\\)\\s*\\]' sdk/src/wiring/mod.rs""",
+  """rg -l -U '#\\s*!?\\[\\s*cfg\\s*\\(\\s*feature\\s*=\\s*"cabi"\\s*\\)\\s*\\]' sdk/src/wiring/cabi_wiring.rs""",
+]
+must_not_match = [
+  "grep -rn '^\\[features\\]' sdk/crates sdk/xtask sdk/fuzz --include=Cargo.toml",
+  """find sdk -type d \\( -name target -o -name .git \\) -prune -o -type f -name '*.rs' -exec perl -0777 -ne '
+    while (/^[ \\t]*(\\#!?\\[\\s*cfg(?:_attr)?\\s*\\([^\\]]*\\)\\s*\\])/mg) {
+        my $attribute = $1;
+        next unless $attribute =~ /\\bfeature\\s*=/;
+        my $allowed_path = $ARGV =~ m{^sdk/(?:src/(?:lib|wiring/(?:mod|cabi_wiring))|tests/(?:main|cabi_smoke))\\.rs$};
+        my $allowed_gate = $attribute =~ /^\\#!?\\[\\s*cfg\\s*\\(\\s*feature\\s*=\\s*"cabi"\\s*\\)\\s*\\]$/;
+        print "$ARGV: $attribute\\n" unless $allowed_path && $allowed_gate;
+    }' {} +""",
+  "grep -rn 'cfg(target_os' sdk/src | grep -v 'sdk/src/bootstrap/'",
+  "grep -rn 'default = \\[' sdk/Cargo.toml",
+]
+scope = "every `Cargo.toml` and every `.rs` file under `sdk/`"
+exclusions = """
+`sdk/fuzz/` is its own workspace and may name `libfuzzer-sys`, but it still has no
+`[features]` table; `sdk/tests/` may use `#[cfg(feature = "cabi")]` for the C ABI smoke scenarios;
+test code may use `#[cfg(test)]`, which is not a feature.
+"""
+why = """
+One stray `[features]` table or one `cfg(feature)` in a module crate is invisible until a
+partner build or a size measurement differs; these greps make the one-feature rule mechanical.
+"""
+
+# ============================================================
+# LOCAL NOTES
+# ============================================================
+
+[local_notes]
+server_flags = """
+`HandshakeResponse.features` is the server-owned list of phase-1 feature names (`FEATURE_*` of
+`shared-api-application`). It is not a cargo feature. Its client rule is
+`versioning-compatibility [feature_flags]`, cited through `must_read`.
+"""
+sibling = """
+The exact `cargo ndk` line, the C build's output folder and the toolchain file are
+`build/platform-targets.toml`'s rule; it is not cited in `must_read`, which carries _cross_target
+paths only.
+"""
+feature_vs_target = """
+`cabi` is the ONE cargo feature; the target triple is the platform. Neither substitutes for the
+other: an Android build can be arm64 or x86_64 with `cabi` off, and the C build is the host
+triple with `cabi` on.
+"""
+
+# ============================================================
+# CROSS-CUTTING CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+]

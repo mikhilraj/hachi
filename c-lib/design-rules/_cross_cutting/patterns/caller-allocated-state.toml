@@ -1,0 +1,245 @@
+# ============================================================
+# CROSS-CUTTING RULE: Caller-Allocated State and Caller Buffers
+# ============================================================
+# Applies to: native (c/src/, deferred behind the admission gate)
+# Source: c-lib §4.2 headers/support, §7.2 caller-allocated-state, §7.8, §10 L-82.
+# Status: the config exists NOW (L-82 amended 5th-Nov-2026). Native CODE (c/src,
+# shared-native-infrastructure,
+#         the actual .clang-tidy, the actual cflags_fuzz.txt) is still deferred to the first
+#         hot-path admission.
+# Rule: Rust owns every byte of state and every output buffer; C owns no storage at all.
+
+[metadata]
+rule_id = "caller-allocated-state"
+category = "patterns"
+severity = "error"
+applies_to = ["native"]
+version = "1.0.0"
+
+[rule]
+name = "The state trio and the two-call protocol: C allocates nothing, Rust owns the storage"
+description = """
+A feature that keeps state declares `{c_prefix}_native_{feature}_state_size(void)`,
+`{c_prefix}_native_{feature}_state_align(void)`, `{c_prefix}_native_{feature}_state_init(void *)`
+and `{c_prefix}_native_{feature}_state_reset(void *)`. shared-native-infrastructure's wrapper allocates a
+buffer of `state_size()` bytes aligned to `state_align()`, passes the pointer to `state_init`
+once and to `state_reset` before reuse, and frees it after the last call. The layout of that
+buffer is private to the feature: it is defined in one `.c` unit, never in the FFI header, and
+C never retains a pointer to caller storage after the call returns. The buffer is byte storage,
+not a struct object: that one unit copies its typed state in and out of it with memcpy and never
+reads it through a struct pointer. A variable-length output
+uses the native two-call sizing protocol: the caller passes a pointer to a typed span with
+`out->ptr = NULL` and `out->len = 0`, receives `BUFFER_TOO_SMALL` and the required length in
+`out->len`, then calls again with a span at least that large. Neither the state nor the
+protocol exists in the ABI.
+"""
+
+[cross_cutting]
+must_read = [
+    "../memory-ownership.toml",
+    "../validation/bounds-checking.toml",
+    "../organization/hot-path-admission.toml",
+    "../error-handling/native-status.toml",
+]
+
+[status]
+config = "exists NOW: L-82 was amended on 5th-Nov-2026, so this rule is part of the generated config"
+code = "still deferred to the first hot-path admission: c/src/, shared-native-infrastructure, the actual .clang-tidy and the actual cflags_fuzz.txt are created then (organization/hot-path-admission.toml)"
+
+# ============================================================
+# THE STATE TRIO
+# ============================================================
+
+[state_protocol]
+size = "size_t {c_prefix}_native_{feature}_state_size(void): the bytes Rust allocates, a compile-time constant from sizeof() of the private struct, never dependent on runtime input"
+align = "size_t {c_prefix}_native_{feature}_state_align(void): a power of two, the struct's own _Alignof and at least _Alignof(max_align_t) when it holds a max_align_t member; a state needing more than max_align_t is refused at admission, and Rust passes a pointer aligned to it"
+init = "void {c_prefix}_native_{feature}_state_init(void *state): writes every field; called once before the first use; a NULL state returns without touching memory (the wrapper never passes one)"
+reset = "void {c_prefix}_native_{feature}_state_reset(void *state): leaves exactly the values init writes, so the buffer is reusable; the same NULL rule"
+layout = "the struct is defined in one .c unit, never in the FFI header, a common header or the public header; a {C_PREFIX}_NATIVE_STATIC_ASSERT pins its size in that unit, and no static instance exists"
+byte_storage = "the caller declares the block as bytes (an aligned allocation in Rust, a uint8_t array in a test or a fuzz harness), so its effective type is never the private struct, whatever its alignment (C11 6.5p7). The state unit therefore copies the block into a typed local with memcpy, works on the local and copies it back; no unit casts the block to a struct pointer and dereferences it"
+accessors = "a sibling unit reaches the state through the two accessors the state unit defines and the feature's internal header declares (state_load, state_store), which exchange a private record by value (native/units.toml [state_access])"
+
+# ============================================================
+# OWNERSHIP
+# ============================================================
+
+[ownership]
+storage = "Rust owns the aligned buffer; C borrows it for the call and writes only inside state_size() bytes"
+caller_buffers = "every input span and every output buffer is caller storage; C copies out what it writes and retains no pointer to any of them after the call"
+no_allocation = "no malloc, calloc, realloc, free, alloca or VLA; a size is state_size(), a compile-time constant or a validated length"
+no_retain = "a feature never stores a caller pointer in its state: a state that needs input later copies the values it needs, and the copy is bounded by a constant"
+lifetime = "the state is valid from state_init until the wrapper frees it; it is not shared between threads, and the wrapper never passes one buffer to two calls at once"
+
+# ============================================================
+# THE TWO-CALL SIZING PROTOCOL (native only)
+# ============================================================
+
+[two_call_protocol]
+name = "the native caller-buffer sizing protocol; it is not in the ABI (patterns/out-parameter.toml)"
+shape = "@param[out] out a pointer to one of the writable common typed spans ({c_prefix}_native_f32_span_t or {c_prefix}_native_mut_span_t): out->len is the capacity on entry, the required length after BUFFER_TOO_SMALL and the written length on OK; there is no separate out_len parameter"
+call_1 = "pass out->ptr = NULL and out->len = 0: the function writes the required length to out->len and returns {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL"
+call_2 = "pass out->ptr and out->len >= the required length: the function writes the values, sets out->len to the written length and returns {C_PREFIX}_NATIVE_STATUS_OK"
+too_small = "a call whose out->len is smaller than the required length returns BUFFER_TOO_SMALL, writes the required length to out->len and changes nothing else: no value at out->ptr is written and the state does not advance"
+null_handle = "out == NULL is INVALID_ARGUMENT; out->ptr == NULL with out->len != 0 is INVALID_ARGUMENT; out->ptr == NULL with out->len == 0 is call 1"
+required_length = "the required length is the same value on both calls and is computed from validated inputs before any write"
+no_partial = "there is no partial write and no 'written so far' out: the second call either fits or refuses"
+abi = "the public ABI never uses this protocol: a Rust-owned {c_prefix}_buf_t carries variable-length output there (patterns/out-parameter.toml)"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does Rust own the storage, and does the protocol refuse before it writes?"
+check = """
+✅ the feature declares state_size, state_align, state_init and state_reset, all {c_prefix}_native_{feature}_*
+✅ state_align returns the required power-of-two alignment, at least the state struct's own
+✅ the private struct is defined in one .c unit and never in the header
+✅ the caller's block is copied with memcpy, never dereferenced as the struct
+✅ Rust allocates state_size() bytes aligned to state_align(), calls init, resets before reuse and frees after
+✅ C retains no pointer to caller storage after the call and allocates nothing
+✅ the two-call protocol returns BUFFER_TOO_SMALL with out->len = required on out->ptr == NULL / out->len == 0
+✅ the second call writes the values and sets out->len to the written length on OK
+✅ an out->len that is too small writes the required length and changes nothing
+✅ out == NULL and out->ptr == NULL with out->len != 0 are INVALID_ARGUMENT
+❌ malloc, calloc, realloc, free, alloca or a VLA in a native unit
+❌ a static state instance or a cached caller pointer
+❌ `(state_t *)state` followed by a field access: the block is bytes, whatever its alignment
+❌ the two-call protocol in the public ABI, or a partial write when the buffer is too small
+"""
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ c/src/{feature}/{c_prefix}_native_{feature}.h: the trio and the caller-buffer shape. */
+/**
+ * @file {c_prefix}_native_{feature}.h
+ *
+ * @brief The narrow FFI of the {feature} hot path: private state, the sizing protocol and one
+ *        pure transform.
+ *
+ * Rust owns every byte: it allocates state_size() bytes aligned to state_align(), calls
+ * state_init once, state_reset before reuse, and frees the buffer after the last call. The
+ * layout of the state is private to the feature and never appears in this header.
+ *
+ * @note Layer: native
+ * @note Module: {feature}
+ * @note Team: {team_name}
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+#ifndef {C_PREFIX}_NATIVE_{FEATURE}_H
+#define {C_PREFIX}_NATIVE_{FEATURE}_H
+
+#include "common/{c_prefix}_native_compiler.h"
+#include "common/{c_prefix}_native_span.h"
+#include "common/{c_prefix}_native_status.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+size_t {c_prefix}_native_{feature}_state_size(void);
+size_t {c_prefix}_native_{feature}_state_align(void);
+void {c_prefix}_native_{feature}_state_init(void *state);
+void {c_prefix}_native_{feature}_state_reset(void *state);
+
+/** @brief Writes frame_len floats into out; two-call sizing, see the rule. */
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_spectrum(
+    void *state, const float *frame, size_t frame_len,
+    {c_prefix}_native_f32_span_t *out);
+
+#endif /* {C_PREFIX}_NATIVE_{FEATURE}_H */
+
+/* ✅ c/src/{feature}/{c_prefix}_native_{feature}_state.c: layout private to the feature. */
+#include "{feature}/{c_prefix}_native_{feature}.h"
+
+#include "common/{c_prefix}_native_checked.h"
+#include "common/{c_prefix}_native_status.h"
+
+#include <string.h>
+
+typedef struct {c_prefix}_native_{feature}_state_t {
+    uint32_t frames;
+    float energy;
+} {c_prefix}_native_{feature}_state_t;
+
+size_t {c_prefix}_native_{feature}_state_size(void) {
+    return sizeof({c_prefix}_native_{feature}_state_t);
+}
+
+size_t {c_prefix}_native_{feature}_state_align(void) {
+    return _Alignof({c_prefix}_native_{feature}_state_t);
+}
+
+void {c_prefix}_native_{feature}_state_init(void *state) {
+    {c_prefix}_native_{feature}_state_t fresh = {0U, 0.0f};
+    if (state == NULL) {
+        return;
+    }
+    // Bounds: the caller's block holds state_size() == sizeof fresh bytes; it is copied, never
+    // read through a struct pointer.
+    memcpy(state, &fresh, sizeof fresh);
+}
+
+void {c_prefix}_native_{feature}_state_reset(void *state) {
+    {c_prefix}_native_{feature}_state_init(state);
+}
+
+/* ✅ call 1 asks, call 2 writes; a too-small span changes nothing. */
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_spectrum(
+    void *state, const float *frame, size_t frame_len,
+    {c_prefix}_native_f32_span_t *out) {
+    {c_prefix}_native_{feature}_state_t typed;
+
+    if (state == NULL || out == NULL) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (frame == NULL && frame_len != 0U) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (out->ptr == NULL && out->len != 0U) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (out->ptr == NULL || out->len < frame_len) {
+        out->len = frame_len;
+        return {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL;
+    }
+
+    // The capacity is proven above, so the write starts here; the state advances only now.
+    for (size_t i = 0U; i < frame_len; ++i) {
+        out->ptr[i] = frame[i];
+    }
+    // The state is copied out of the caller's bytes, advanced and copied back.
+    memcpy(&typed, state, sizeof typed);
+    typed.frames += 1U;
+    memcpy(state, &typed, sizeof typed);
+    out->len = frame_len;
+    return {C_PREFIX}_NATIVE_STATUS_OK;
+}
+
+/* ✅ Rust owns the storage (shared-native-infrastructure, the only caller):
+ *   let layout = Layout::from_size_align(state_size(), state_align())?;
+ *   let state = unsafe { alloc(layout) };
+ *   state_init(state.cast());
+ *   let mut out = f32_span_t { ptr: null_mut(), len: 0 };
+ *   let first = spectrum(state.cast(), frame.as_ptr(), frame.len(), &mut out);
+ *   ...
+ */
+
+/* ❌ a static state instance and a cached caller pointer. */
+static {c_prefix}_native_{feature}_state_t g_state;
+static const float *g_last_frame;
+
+/* ❌ allocation and a VLA in a native unit. */
+void *state = malloc({c_prefix}_native_{feature}_state_size());
+float scratch[frame_len];
+'''

@@ -1,0 +1,86 @@
+# ============================================================
+# CROSS-CUTTING RULE: Error Propagation
+# ============================================================
+# Applies to every SDK call and every failure a screen can show. Outcome<T, SdkError> travels from
+# the surface to the ViewModel, becomes a UiText through ErrorMessageMapper and never a raw string;
+# CancellationException is rethrown and the retryable flag is preserved.
+# Source: wear-app.md §3.1, §4.1, §7.2, §9.4; _cross_target contracts/error-code-registry.toml and
+# contracts/shared-vocabularies.toml; kotlin-app error-handling/error-propagation.toml.
+
+[metadata]
+rule_id = "error-propagation"
+layer = "cross_cutting"
+category = "error-handling"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Outcome -> UiText, exhaustively; the backend's message is never shown and cancellation is rethrown"
+description = """
+An SDK call returns Outcome<T, SdkError>. The ViewModel folds it: a success becomes state, an Err
+becomes a UiText through ErrorMessageMapper and, where it applies, a Retry affordance from
+SdkError.retryable. No layer catches a failure and shows the exception's message, no code invents a
+second error type, and a CancellationException is never swallowed as a user-visible error.
+"""
+
+[flow]
+surface = "the SDK surface returns Outcome<T, SdkError>; the app never sees an exception for an expected failure"
+viewmodel = "onEvent folds the Outcome; an Err maps to {Screen}UiState.Failed(UiText, retryable) or a message effect, never to a throw"
+mapper = ":wear:core:ui's ErrorMessageMapper turns SdkError/ErrorCode into UiText; a feature override adds only the codes it owns"
+screen = "the Screen renders the UiText and, when retryable, a Retry action that re-raises the same event"
+tile = "the tile maps a snapshot's absence or staleness to its own state; it never shows an SDK error string"
+
+[rules]
+exhaustive = "when (outcome) { is Outcome.Ok -> ...; is Outcome.Err -> ... } with no else; a new variant is a compile error"
+no_exception_messages = "e.message, a stack trace, a server message and an HTTP status are never shown; the code becomes a resource"
+cancellation = "catch (e: CancellationException) { throw e } before any catch that would turn it into a UiText"
+retryable = "SdkError.retryable drives the Retry action; a non-retryable error offers no retry"
+correlation = "A result's CorrelationId is the reference id when the result model carries one; SdkError carries only code and retryable, so an error path logs the code and never invents an id"
+one_result_type = "kotlin.Result and a second app error type are banned; Outcome<T, SdkError> is the one result"
+no_swallow = "an Err is never logged and dropped silently; it becomes state or an effect, and a write failure is a visible stale state"
+
+[quick_check]
+question = "Does this failure reach the screen as a typed text?"
+check = """
+✅ The call returns Outcome<T, SdkError> and is folded exhaustively
+✅ An Err becomes a UiText through ErrorMessageMapper, with the retryable flag
+✅ CancellationException is rethrown, never shown
+✅ A result's correlation id is the reference id; an SdkError never invents one
+✅ No exception message, server message or HTTP status is displayed
+❌ Never: kotlin.Result, a second error type, a swallowed Err, a raw exception string in the UI
+"""
+
+[example]
+code = '''
+internal fun onDecision(outcome: SdkResult<ApprovalOutcome>) {
+    when (outcome) {
+        is Outcome.Ok -> _effects.trySend(RenewalDetailUiEffect.NavigateBack)
+        is Outcome.Err -> _contentState.value = RenewalDetailUiState.Failed(
+            message = errorMessages.map(outcome.error),
+            retryable = outcome.error.retryable,
+        )
+    }
+}
+
+// A suspend call that must not turn cancellation into a message.
+try {
+    agent.refreshPlan(loanId)
+} catch (cancellation: CancellationException) {
+    throw cancellation
+} catch (unexpected: Exception) {
+    logger.error(
+        LogEvents.LOANS_REFRESH_UNEXPECTED,
+        WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+    )
+}
+'''
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  "../../_cross_cutting/error-handling/error-messages.toml",
+  "../../_cross_cutting/patterns/sdk-access.toml",
+]

@@ -1,0 +1,431 @@
+# ============================================================
+# WorkList Code Structure
+# ============================================================
+# The plain-data compute description: ComputeJob, BufferDesc, WorkList and Readback.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6 and section 10.3;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "work"
+layer = "core"
+description = """
+The plain-data compute description: ComputeJob, BufferDesc, WorkList and Readback.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "struct"
+file_pattern = "crates/graphics/domain/src/work/{mod,kind,job,buffer,work_list,readback,workgroups}.rs"
+primary_export = "WorkList"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/work/"
+use_comment_structure = true
+elements = ["module", "struct", "enum"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6 and §10.3"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/work-description.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/render-contract.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/domain/src/work/buffer.rs
+/// One buffer the frame's work declares: its id, its size in bytes and its usage flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferDesc {
+    /// The core's index for the buffer.
+    pub id: BufferId,
+    /// The size in bytes.
+    pub size: u64,
+    /// Every way the frame uses the buffer.
+    pub usage: BufferUsage,
+}
+
+/// The ways a buffer is used: storage, uniform, vertex, index and readback flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferUsage(u8);
+
+impl BufferUsage {
+    /// Bound as a storage buffer: a job may read it and write it.
+    pub const STORAGE: Self = Self(1);
+    /// Bound as a uniform block: a job may read it, never write it.
+    pub const UNIFORM: Self = Self(2);
+    /// Read by a draw as vertices.
+    pub const VERTEX: Self = Self(4);
+    /// Read by a draw as indices.
+    pub const INDEX: Self = Self(8);
+    /// Copied back to the host.
+    pub const READBACK: Self = Self(16);
+
+    /// Whether every flag of `other` is set.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl std::ops::BitOr for BufferUsage {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+// graphics/crates/graphics/domain/src/work/job.rs
+/// One compute dispatch: its kind, the buffers it reads, writes and zero-fills, its workgroups and
+/// parameters.
+pub struct ComputeJob {
+    /// The kernel.
+    pub kind: ComputeKind,
+    /// The buffers the kernel only reads, in binding order.
+    pub reads: Vec<BufferId>,
+    /// The buffers the kernel writes, in binding order after the reads.
+    pub writes: Vec<BufferId>,
+    /// The written buffers zero-filled before the dispatch: the first job of an accumulating
+    /// operation (a Bin2d binning) names its output, so a retained buffer never carries an earlier
+    /// operation's sums, and every later split of that operation names none.
+    pub clears: Vec<BufferId>,
+    /// The workgroup counts per dimension, computed by the core's preparation.
+    pub workgroups: [u32; 3],
+    /// The kernel's parameter block.
+    pub params: UniformBlock,
+}
+
+impl ComputeJob {
+    /// Whether the dispatch runs any invocation: none of its workgroup counts is zero. A job that
+    /// runs none (an empty Bin2d split, [0, 1, 1]) binds no buffer on either backend and only
+    /// zero-fills its clears.
+    pub const fn runs(&self) -> bool {
+        self.workgroups[0] != 0 && self.workgroups[1] != 0 && self.workgroups[2] != 0
+    }
+}
+
+// graphics/crates/graphics/domain/src/work/work_list.rs
+/// One frame's compute work: the buffers, the uploads into them, the jobs and the readbacks.
+pub struct WorkList {
+    /// Every buffer the frame's work names.
+    pub buffers: Vec<BufferDesc>,
+    /// The byte ranges uploaded into each buffer this frame.
+    pub uploads: Vec<(BufferId, Range<u64>)>,
+    /// The jobs, run in this order before the draws.
+    pub jobs: Vec<ComputeJob>,
+    /// The buffers copied back to the host.
+    pub readbacks: Vec<BufferId>,
+}
+
+impl WorkList {
+    /// Checks the list before any backend sees it: every named buffer is declared and every
+    /// declared one holds whole u32 words (both backends write, zero-fill and copy words, and
+    /// WebGPU rejects a partial one, so a readback's copy is always whole words); every upload lies
+    /// inside its buffer and their total stays within MAX_FRAME_UPLOAD_BYTES (summed with checked
+    /// arithmetic); every job fits the backend's dispatch limits, dispatches exactly the workgroups
+    /// its parameter block fixes (ComputeKind::dispatch), binds exactly its kind's buffer_counts()
+    /// reads and writes, each a STORAGE buffer (both backends bind every one at its whole declared
+    /// size, as a storage buffer), binds no buffer it writes at a second slot, fits each bound
+    /// buffer the bytes its parameter block reaches (ComputeKind::bound_bytes) and, when it runs
+    /// (ComputeJob::runs), its slot's minimum binding size (ComputeKind::min_binding_bytes), and
+    /// zero-fills only buffers it writes; and every readback names a READBACK buffer. A job that
+    /// runs no invocation binds nothing, so its zero-byte input stays valid.
+    pub fn check(&self, caps: RendererCaps) -> Result<(), CoreError> {
+        let mut uploaded: u64 = 0;
+        for (id, range) in &self.uploads {
+            let desc = self.buffer(*id)?;
+            if range.start > range.end || range.end > desc.size {
+                return Err(work_error(WorkError::Range));
+            }
+            uploaded = uploaded
+                .checked_add(range.end - range.start)
+                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
+        }
+        if uploaded > MAX_FRAME_UPLOAD_BYTES {
+            return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
+        }
+        for desc in &self.buffers {
+            if !desc.size.is_multiple_of(WORD_BYTES) {
+                return Err(work_error(WorkError::Range));
+            }
+            let storage = desc.usage.contains(BufferUsage::STORAGE);
+            if storage && desc.size > caps.max_storage_buffer_bytes {
+                return Err(CoreError::LimitExceeded { cap: "max_storage_buffer_bytes" });
+            }
+        }
+        for job in &self.jobs {
+            if job.workgroups.iter().any(|&dim| dim > caps.max_workgroups_per_dimension) {
+                return Err(CoreError::LimitExceeded { cap: "max_workgroups_per_dimension" });
+            }
+            if job.kind.workgroup_size() > caps.max_workgroup_invocations {
+                return Err(CoreError::LimitExceeded { cap: "max_workgroup_invocations" });
+            }
+            // Fewer invocations than the block's elements would skip some, and a second row or
+            // layer of a kernel that indexes by global_invocation_id.x alone would run them twice.
+            if job.kind.dispatch(&job.params).is_some_and(|exact| exact != job.workgroups) {
+                return Err(work_error(WorkError::Range));
+            }
+            let (reads, writes) = job.kind.buffer_counts();
+            if job.reads.len() != reads || job.writes.len() != writes {
+                return Err(work_error(WorkError::Bindings));
+            }
+            let bound: Vec<BufferId> = job.reads.iter().chain(&job.writes).copied().collect();
+            // Every binding is the whole declared buffer, so a written buffer at a second slot
+            // would be a writable storage binding aliasing another binding of the same dispatch.
+            if job.writes.iter().any(|write| bound.iter().filter(|id| *id == write).count() > 1) {
+                return Err(work_error(WorkError::Bindings));
+            }
+            let reached = job.kind.bound_bytes(&job.params)?;
+            // A job that runs binds every buffer, and a binding holds at least one element of its
+            // array: a zero-byte binding is no WebGPU binding and no Vulkan descriptor range.
+            let least = if job.runs() { job.kind.min_binding_bytes() } else { Vec::new() };
+            for (slot, id) in bound.iter().enumerate() {
+                let desc = self.buffer(*id)?;
+                if !desc.usage.contains(BufferUsage::STORAGE) {
+                    return Err(work_error(WorkError::Usage));
+                }
+                let reach = reached.get(slot).copied().unwrap_or(0);
+                if reach.max(least.get(slot).copied().unwrap_or(0)) > desc.size {
+                    return Err(work_error(WorkError::Range));
+                }
+            }
+            if job.clears.iter().any(|id| !job.writes.contains(id)) {
+                return Err(work_error(WorkError::Bindings));
+            }
+        }
+        for id in &self.readbacks {
+            if !self.buffer(*id)?.usage.contains(BufferUsage::READBACK) {
+                return Err(work_error(WorkError::Usage));
+            }
+        }
+        Ok(())
+    }
+
+    /// The declaration of a buffer the list names, if it declares one.
+    pub fn buffer_desc(&self, id: BufferId) -> Option<&BufferDesc> {
+        self.buffers.iter().find(|desc| desc.id == id)
+    }
+
+    fn buffer(&self, id: BufferId) -> Result<&BufferDesc, CoreError> {
+        self.buffers
+            .iter()
+            .find(|desc| desc.id == id)
+            .ok_or_else(|| work_error(WorkError::UnknownBuffer))
+    }
+}
+
+fn work_error(kind: WorkError) -> CoreError {
+    CoreError::Work { at: "WorkList::check", kind }
+}
+
+// graphics/crates/graphics/domain/src/work/workgroups.rs
+/// The one workgroup size every ComputeKind declares; each WGSL @workgroup_size repeats it.
+pub const WORKGROUP_SIZE: u32 = 64;
+/// The bytes of one u32 word: every declared buffer holds whole words, and one is the least
+/// element a storage binding's array holds.
+pub const WORD_BYTES: u64 = 4;
+/// The bytes of one Bin2d input record, the WGSL BinInput of bin_2d.wgsl: its day, hour and value,
+/// three u32 words. compute::reference's BinInput asserts the same size, and cargo xtask check
+/// that bin_2d.wgsl lays the record out as those words.
+pub const BIN_2D_RECORD_BYTES: u64 = 12;
+
+impl ComputeKind {
+    /// The kind's workgroup size, equal to its WGSL @workgroup_size (cargo xtask check).
+    pub const fn workgroup_size(self) -> u32 {
+        WORKGROUP_SIZE
+    }
+
+    /// The exact workgroup counts a job of this kind dispatches when its parameter block fixes
+    /// them, and None when it does not. A Bin2d split's kernel bins one record per invocation and
+    /// indexes them by global_invocation_id.x alone (bin_2d.wgsl), so its count (the fourth word,
+    /// UniformBlock::bin_2d) fixes ceil(count / WORKGROUP_SIZE) by 1 by 1: an empty split is
+    /// [0, 1, 1] and runs no invocation. A kind whose parameter block declares no extent has none.
+    pub const fn dispatch(self, params: &UniformBlock) -> Option<[u32; 3]> {
+        match self {
+            Self::Bin2d => Some([params.data[3].div_ceil(WORKGROUP_SIZE), 1, 1]),
+            Self::MinMaxDecimate | Self::PrefixSum | Self::ForceStep | Self::RingTessellate => None,
+        }
+    }
+
+    /// The read-only and the written storage buffers a job of this kind binds, in that order,
+    /// before its parameter block.
+    pub const fn buffer_counts(self) -> (usize, usize) {
+        match self {
+            Self::Bin2d | Self::MinMaxDecimate | Self::PrefixSum => (1, 1),
+            Self::ForceStep => (2, 1),
+            Self::RingTessellate => (0, 1),
+        }
+    }
+
+    /// The least bytes each buffer a job of this kind binds holds when the job runs, in binding
+    /// order (its reads, then its writes): one element of the binding's WGSL array, WebGPU's
+    /// minimum binding size of a runtime-sized array. A Bin2d split binds whole BIN_2D_RECORD_BYTES
+    /// records and atomic u32 bins of one word (cargo xtask check reflects both from bin_2d.wgsl);
+    /// a kind whose parameter block declares no extent binds arrays of at least one word.
+    pub fn min_binding_bytes(self) -> Vec<u64> {
+        let (reads, writes) = self.buffer_counts();
+        match self {
+            Self::Bin2d => vec![BIN_2D_RECORD_BYTES, WORD_BYTES],
+            Self::MinMaxDecimate | Self::PrefixSum | Self::ForceStep | Self::RingTessellate => {
+                vec![WORD_BYTES; reads + writes]
+            }
+        }
+    }
+
+    /// The bytes a job of this kind reaches in each buffer it binds, in binding order (its reads,
+    /// then its writes), from its parameter block with checked arithmetic: a Bin2d split reads
+    /// records [base, base + count) of BIN_2D_RECORD_BYTES each and adds into rows by columns u32
+    /// cells (UniformBlock::bin_2d). A kind whose parameter block declares no extent reaches no
+    /// stated size, and its kernel bounds every access by arrayLength.
+    pub fn bound_bytes(self, params: &UniformBlock) -> Result<Vec<u64>, CoreError> {
+        match self {
+            Self::Bin2d => {
+                let [rows, columns, base, count, ..] = params.data.map(u64::from);
+                let records = base
+                    .checked_add(count)
+                    .and_then(|end| end.checked_mul(BIN_2D_RECORD_BYTES))
+                    .ok_or(CoreError::Overflow)?;
+                let cells = rows
+                    .checked_mul(columns)
+                    .and_then(|cells| cells.checked_mul(WORD_BYTES))
+                    .ok_or(CoreError::Overflow)?;
+                Ok(vec![records, cells])
+            }
+            Self::MinMaxDecimate | Self::PrefixSum | Self::ForceStep | Self::RingTessellate => {
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+'''
+
+supporting_types_example = '''
+/*
+# Work description parameter block
+The small parameter block a compute job or a draw uploads: UniformBlock, a fixed-size set of plain
+32-bit parameter words, one uniform-ring slot. It is not a GPU handle and not a typed parameter
+struct; the host and the core fill its words before the frame in the WGSL uniform layout of the
+kind's shader, and the backend uploads them little-endian through the uniform ring.
+
+Architecture Layer: domain
+Bounded Context: work
+
+Properties:
+- `data`: the UNIFORM_BLOCK_WORDS words the upload ring carries, each a u32 field's value or an
+  f32 field's bit pattern
+- `bin_2d`: a Bin2d dispatch's rows, columns, first record and record count as WGSL u32 fields
+
+Invariants:
+A UniformBlock carries only plain numbers the host or the core supplied; its size does not vary
+with a job; a u32 field is stored as the word itself, so the shader reads its exact bit pattern.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: the core builds the WorkList on the frame's
+one render thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The bytes of one UniformBlock: one whole uniform-ring slot, the range each backend binds at a
+/// job's or a draw's dynamic offset.
+pub const UNIFORM_BLOCK_BYTES: u32 = 256;
+/// The 32-bit words of one UniformBlock.
+pub const UNIFORM_BLOCK_WORDS: usize = UNIFORM_BLOCK_BYTES as usize / size_of::<u32>();
+
+/// The small parameter block a compute job or a draw uploads through the uniform ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UniformBlock {
+    /// The plain 32-bit words in the shader's uniform layout: a u32 field is the word itself and
+    /// an f32 field its bit pattern (f32::to_bits).
+    pub data: [u32; UNIFORM_BLOCK_WORDS],
+}
+
+impl UniformBlock {
+    /// The block with every word zero.
+    pub const ZERO: Self = Self { data: [0; UNIFORM_BLOCK_WORDS] };
+
+    /// A Bin2d dispatch's parameters in the WGSL Bin2dParams layout of bin_2d.wgsl: the grid's
+    /// rows and columns, then the split's first record and record count, each a u32 word the
+    /// kernel reads unchanged.
+    pub const fn bin_2d(rows: u32, columns: u32, base: u32, count: u32) -> Self {
+        let mut block = Self::ZERO;
+        block.data[0] = rows;
+        block.data[1] = columns;
+        block.data[2] = base;
+        block.data[3] = count;
+        block
+    }
+}
+'''
+
+buffer_id_example = """
+// graphics/crates/graphics/domain/src/work/buffer.rs
+// BufferId is the core's own index into the frame's buffer table: never a pointer, a GPU handle
+// or a mapped address, so the GPU-free core can name a buffer without a backend type.
+/// The core's index of one buffer in the frame's buffer table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BufferId(u32);
+
+impl BufferId {
+    /// The id of table entry `index`; only the core assigns one.
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// The table index.
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+"""
+
+[quick_check]
+check = """
+Is every buffer a BufferId index and never a GPU handle?
+Does a job declare reads, writes, clears, workgroups and params?
+Is the workgroup size 64 and equal in the WGSL?
+Does check reject an unknown buffer, a binding count other than the kind's, a non-STORAGE read or
+write, a running job's binding below its minimum binding size, a clear of a buffer the job does
+not write, an upload over the cap and a Bin2d dispatch other than ceil(count / 64) by 1 by 1?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6 and §10.3",
+  "design-rules/core/work-description.toml",
+  "comment-structures/core/_template/work/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

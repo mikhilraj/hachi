@@ -1,0 +1,187 @@
+# ============================================================
+# CROSS-CUTTING RULE: Dependency Injection
+# ============================================================
+# Applies to: every injectable class, every Hilt module and every test that replaces one.
+# Source: kotlin-app.md §2.5, §3.3 (Hilt placement), §4.1 (viewmodels), §4.3
+# (preferences/di), §7.2 (dependency-injection); DECISIONS D4, D41.
+
+[metadata]
+rule_id = "dependency-injection"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Constructor injection everywhere; @Provides and @Binds only where §3.3 puts them"
+description = """
+Hilt builds the graph. A class that needs a dependency takes it as a constructor parameter with
+@Inject; a ViewModel adds @HiltViewModel. A module exists only where a framework object must be
+constructed or an interface bound: @Provides in :app/di (process-wide technical singletons and the
+SDK surfaces) and in :core:preferences/di/PreferencesProvidesModule (the DataStore instance that
+module owns); @Binds in :core:preferences/di/PreferencesBindsModule (the port to its
+implementation). There is no service locator, no component registry and no manual factory. A test
+replaces a module with @TestInstallIn, never a global.
+"""
+
+# ============================================================
+# CONSTRUCTOR INJECTION
+# ============================================================
+
+[constructor]
+rule = "Every injectable class takes its dependencies as @Inject constructor parameters; the graph resolves them."
+examples = ["@Inject constructor(private val agent: Circulation, private val mapper: RenewalUiMapper)", "class {Project}Application : Application() with the field @Inject the one form Hilt gives an Application", "@HiltViewModel on every ViewModel", "@Inject constructor on JvmClock, LogcatLogger, SdkForwardingLogger, DataStorePreferencesRepository"]
+no_locator = "No EntryPointAccessors, no a static injector, no ServiceLoader, no object that holds the graph."
+no_factory = "No hand-written factory: Hilt constructs the object; a variant is a binding, not a factory."
+qualifier = "A second instance of a type takes a @Qualifier (@Dispatcher({Project}Dispatchers.IO)); a qualifier is declared once, in :core:common/dispatchers."
+assisted = "Assisted injection (`@AssistedInject` + `@AssistedFactory`) is allowed strictly for passing Navigation 3 `NavKey` arguments from a Route into a `@HiltViewModel`; other caller-supplied runtime values stay function parameters."
+scope = "@Singleton only for a process-wide object (a dispatcher set, Clock, Logger, an SDK surface); a ViewModel is @HiltViewModel and needs no scope annotation."
+
+# ============================================================
+# THE MODULES
+# ============================================================
+
+[modules]
+rule = "A @Module exists only at these sites; constructor injection is everywhere else."
+app_module = ":app/di/AppModule.kt: @Provides the dispatchers (Dispatchers.IO/Default/Main are named here and in :core:testing only), Clock (JvmClock), Logger (LogcatLogger in debug, SdkForwardingLogger in release)."
+sdk_module = ":app/di/SdkModule.kt: @Provides every entry-object surface the features inject and {Project}Sdk.state (StateFlow<SdkState>) for the shell gate, read from the {Project}Sdk object; a surface the entry object does not expose yet is an SDK follow-up."
+preferences_provides = ":core:preferences/di/PreferencesProvidesModule.kt: an object module @Provides the DataStore<Preferences> instance, created with PreferenceDataStoreFactory and @ApplicationContext."
+preferences_binds = ":core:preferences/di/PreferencesBindsModule.kt: an abstract class module @Binds PreferencesRepository to DataStorePreferencesRepository."
+why_two = "@Binds methods are abstract and @Provides methods concrete, so one module holding both would need a companion object; two files avoid it."
+nothing_else = "No @Module in a feature, in :core:designsystem, :core:ui, :core:common or :core:testing."
+install_in = "Every module is @InstallIn(SingletonComponent::class); no ActivityComponent or ViewModelComponent module."
+application_context = "The @ApplicationContext Context is injected only into a ViewModel that calls Access.settingsIntent (D41), into the DataStore provider, and into the :app platform adapters; nowhere else."
+
+# ============================================================
+# THE VIEWMODEL'S DEPENDENCIES
+# ============================================================
+
+[viewmodel]
+surfaces = "an SDK surface is a constructor parameter typed as the surface interface (Circulation, Tasks, Notices, Receipts, Diagnostics, Access, Account, Overlay, Desk, Fines, Holds, ReadingLog)."
+preferences = "PreferencesRepository only in a feature that reads or writes a preference."
+formatters = "a formatter is injected (MoneyFormatter, RelativeTimeFormatter), not constructed in the ViewModel, so a test fixes the locale."
+dispatcher = "an @Dispatcher qualifier only for the app's own CPU work; a surface call is main-safe and takes none (sdk-access.toml)."
+saved_state = "SavedStateHandle is a constructor parameter; the keys are constants."
+context = "the @ApplicationContext Context only where D41 allows it, used only as Access.settingsIntent(context, kind)'s argument."
+no_android = "no Activity, Fragment, View, NavController or Resources in a ViewModel; the two D41 exceptions are the Context above and the SDK-supplied Intent the ViewModel passes into a UiEffect."
+
+# ============================================================
+# TESTS
+# ============================================================
+
+[testing]
+rule = "A test replaces the graph with @TestInstallIn; it never starts a real SDK and never uses a service locator."
+sdk_module = "app/src/test/.../navigation/TestSdkModule.kt: @TestInstallIn(components = [SingletonComponent::class], replaces = [SdkModule::class]) binding the :sdk:testing-android fakes and a test-set StateFlow<SdkState> (Ready for the smoke paths), because SdkModule also provides {Project}Sdk.state."
+fakes = "the surface fakes are kotlin-sdk's Fake{Surface}; the app's own doubles (FakePreferencesRepository, FakeClock, RecordingLogger) come from :core:testing (L-50)."
+runner = "no Hilt test runner: NavigationSmokeTest uses HiltAndroidRule with HiltTestApplication (D12)."
+viewmodel_test = "a ViewModel test constructs the ViewModel directly with fakes; only the NavigationSmokeTest needs Hilt."
+robolectric = "a ViewModel that injects the application context under D41 is tested under Robolectric with RuntimeEnvironment.getApplication(), which reaches FakeAccess.settingsIntent."
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+
+[anti_patterns]
+service_locator = "an object Graph { fun agent(): Circulation } or EntryPointAccessors in a feature: Hilt already resolved it at the constructor."
+module_in_feature = "a @Module in a feature to provide its ViewModel's dependency: constructor injection or :app/di."
+context_everywhere = "an @ApplicationContext Context in a repository, a mapper or a Screen: it is not needed and breaks previews."
+new_in_viewmodel = "constructing a formatter, a mapper with state or an SDK object inside a ViewModel: inject it."
+static_singleton = "a companion object holding a dependency: the process's lifetime is not the graph's."
+test_override_global = "a mutable static to swap a dependency in a test: @TestInstallIn or a constructor parameter."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+konsist = "the PlacementTest checks @Module only at the two sites, @HiltViewModel only in viewmodels/, @Inject constructor elsewhere, and no Context outside the D41 sites."
+hilt = "a missing binding fails the build; a second binding for the same type without a qualifier fails it too."
+ui_tests = "NavigationSmokeTest proves TestSdkModule replaces SdkModule and that the shell renders with the fakes."
+review = "a new module or a new qualifier is a graph change: it names its site and its reason in the change."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this dependency injected the app's way?"
+check = """
+✅ Constructor @Inject everywhere; @HiltViewModel on a ViewModel
+✅ @Provides only in :app/di (technical singletons, SDK surfaces, SdkModule's state) and :core:preferences/di
+✅ @Binds only in PreferencesBindsModule; @Singleton only for a process-wide object
+✅ A surface is a constructor parameter typed as the interface; a formatter is injected
+✅ @ApplicationContext only for D41's settingsIntent, the DataStore provider and the platform adapters
+✅ A test replaces SdkModule with @TestInstallIn and uses the surface fakes from :core:testing
+❌ Never: a service locator, a @Module in a feature, a Context in a mapper or Screen, new inside a ViewModel
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// The graph's one SDK module: it provides the surfaces and the state the shell gates read.
+@Module
+@InstallIn(SingletonComponent::class)
+internal object SdkModule {
+
+    @Provides
+    @Singleton
+    fun providesAgent(): Circulation = {Project}Sdk.agent
+
+    @Provides
+    @Singleton
+    fun providesSdkState(): StateFlow<SdkState> = {Project}Sdk.state
+
+    // A surface the entry object does not expose yet is an SDK follow-up, never a provider that
+    // invents the call.
+}
+
+// The app's technical singletons, and the only place Dispatchers.* is named.
+@Module
+@InstallIn(SingletonComponent::class)
+internal object AppModule {
+
+    @Provides
+    @Singleton
+    @Dispatcher({Project}Dispatchers.IO)
+    fun providesIoDispatcher(): CoroutineDispatcher = Dispatchers.IO
+
+    @Provides
+    @Singleton
+    fun providesClock(): Clock = JvmClock()
+}
+
+// Constructor injection everywhere else.
+@HiltViewModel
+internal class LoansViewModel @Inject constructor(
+    tasks: Tasks,
+    private val formatter: MoneyFormatter,
+    @Dispatcher({Project}Dispatchers.DEFAULT) private val cpu: CoroutineDispatcher,
+) : ViewModel()
+
+// A test replaces the module, never the graph.
+@TestInstallIn(components = [SingletonComponent::class], replaces = [SdkModule::class])
+@Module
+internal object TestSdkModule {
+    @Provides
+    @Singleton
+    fun providesAgent(): Circulation = FakeCirculation()
+
+    @Provides
+    @Singleton
+    fun providesSdkState(): StateFlow<SdkState> = MutableStateFlow(SdkState.Ready)
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]

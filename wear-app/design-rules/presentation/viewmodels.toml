@@ -1,0 +1,160 @@
+# ============================================================
+# DESIGN RULE: ViewModels
+# ============================================================
+# Path: presentation/viewmodels/{Screen}ViewModel.kt.
+# Source: wear-app.md §3.1, §3.2, §4.1, §5.4, §7.2; kotlin-app presentation/viewmodels.toml.
+
+[metadata]
+rule_id = "viewmodels"
+layer = "presentation"
+category = "viewmodels"
+severity = "error"
+applies_to = ["presentation"]
+version = "1.0.0"
+
+[rule]
+name = "ViewModels"
+description = """
+The one stateful object of a screen. It receives the SDK's surfaces and the app's ports as
+interfaces, turns events into surface calls, folds the results into {Screen}UiState and emits
+{Screen}UiEffect for one-off work. It holds no Android type, no Context and no Composable, and it
+never caches SDK data: the SDK is the source of truth and the ViewModel re-reads through it.
+"""
+
+[cross_cutting]
+inherit_from = ["_presentation_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  "../_cross_cutting/patterns/unidirectional-data-flow.toml",
+  "../_cross_cutting/patterns/sdk-access.toml",
+  "../_cross_cutting/error-handling/error-propagation.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  "../_cross_cutting/security-and-privacy.toml",
+]
+
+[viewmodel_rules]
+stateful = "@HiltViewModel with @Inject constructor; surfaces are interface-typed constructor parameters; the SDK object is never imported here"
+no_android_types = "No Context, Activity, Intent, Snackbar, resource id or Composable type appears in a ViewModel, its constructor, its UiState or its events; text is UiText, never R.string at call time"
+no_dispatchers_literals = "The ViewModel uses viewModelScope and injected @Dispatcher qualifiers; Dispatchers.* literals live only in :wear:app/di/AppModule and :wear:core:testing"
+state = "Exposes one StateFlow<{Screen}UiState>, built with stateIn(viewModelScope, WhileSubscribed(5_000), Initial); collections are ImmutableList; no mutable state leaks"
+events = "onEvent(event: {Screen}UiEvent) handles every sealed event exhaustively; validation happens before a surface call and becomes a field error, not a thrown exception"
+effects_are_one_off = "One-off work is a Channel(BUFFERED).receiveAsFlow() of {Screen}UiEffect; the Route collects it once; a message is never put in UiState"
+results = "An SDK call returns Outcome<T, SdkError>; the ViewModel folds it exhaustively, maps an Err through ErrorMessageMapper and keeps the retryable flag"
+saved_state = "SavedStateHandle carries a route id or a flag; after process death the ViewModel re-reads the model from the SDK with the id"
+surfaces = "Surfaces are called directly, one call per user intent; no repository, use-case wrapper or local cache sits between the ViewModel and the SDK"
+surfaces_used = "The KDoc's Surfaces Used: section names each injected surface and each port; a new surface is a reviewed dependency"
+testability = "Every dependency is an interface or a fake from :wear:core:testing; the test builds the ViewModel with fakes, FakeClock and a TestDispatcher"
+
+[surfaces]
+rule = "A surface is an interface-typed constructor parameter and is called directly; a port is injected only when the screen uses it"
+allowed = [":sdk:runtime public surfaces", ":wear:core:preferences/PreferencesRepository (only when a preference is read)", ":wear:core:data/WearAuth and WearSnapshotStore (only when the screen needs them)"]
+never = ["the {Project}Sdk object", "a ViewModel created by another ViewModel", "a surface captured in a UiState or an effect", "a Context or an Activity"]
+
+[lifecycle]
+scope = "the ViewModel's work runs in viewModelScope; a surface Flow becomes a StateFlow with WhileSubscribed(5_000)"
+process_death = "SavedStateHandle restores an id or a flag; the ViewModel re-reads the model from the surface and never restores a model"
+one_shot = "an effect is a Channel(BUFFERED); a message is not replayed after rotation"
+cancel = "leaving the screen cancels the scope; a CancellationException is rethrown, never turned into a UiText"
+
+[errors]
+mapping = "an Err becomes {Screen}UiState.Failed(UiText, retryable) or a message effect; the mapper is ErrorMessageMapper"
+unknown = "an unknown code uses the generic text; a correlation id is read only from a result model that carries one"
+no_throw = "an expected failure is returned, not thrown; a thrown exception is a defect the ViewModel logs and maps"
+
+[tests]
+file = "{Screen}ViewModelTest.kt in src/test (the testing/viewmodel_tests category)"
+setup = "fakes from :wear:core:testing, a TestDispatcher through MainDispatcherRule and FakeClock"
+asserts = "uiState transitions, each effect once (Turbine), both Err paths and a SavedStateHandle restore"
+
+[enforcement]
+konsist = "WearSdkAccessTest fails a surface type outside a constructor parameter; WearLayerDependenciesTest fails the {Project}Sdk object; WearPlacementTest fails a ViewModel outside viewmodels/"
+gradle = "the feature plugin provides :sdk:runtime and :wear:core:testing; a feature cannot declare an :sdk:* project directly"
+review = "a new injected surface or port is reviewed against [surfaces]; a repository wrapper is a finding"
+
+[quick_check]
+check = """
+✅ @HiltViewModel with constructor-injected surfaces and ports?
+✅ No Android type in the ViewModel, its state or its events?
+✅ One StateFlow<UiState> and one onEvent(UiEvent), both exhaustive?
+✅ Effects through a Channel, collected once by the Route?
+✅ Outcome folded; Err -> UiText + retryable; cancellation rethrown?
+✅ Saved state carries an id, not a model?
+✅ No dispatcher literal and no repository wrapper?
+❌ Never: a Context, a surface in a UiState, a second state flow, a cached SDK model
+"""
+
+[example]
+code = '''
+@HiltViewModel
+internal class RenewalDetailViewModel @Inject constructor(
+    private val agent: Circulation,
+    private val mapper: RenewalUiMapper,
+    private val errorMessages: ErrorMessageMapper,
+    private val logger: Logger,
+    savedStateHandle: SavedStateHandle,
+) : ViewModel() {
+
+    private val approvalId: ApprovalId = ApprovalId(checkNotNull(savedStateHandle[ARG_RENEWAL_ID]))
+    private val _contentState = MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+    val uiState: StateFlow<RenewalDetailUiState> = _contentState.asStateFlow()
+    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+    private var observeJob: Job? = null
+
+    init { observe() }
+
+    fun onEvent(event: RenewalDetailUiEvent) {
+        when (event) {
+            RenewalDetailUiEvent.ReviewCompleted -> _contentState.update { it.withReviewed() }
+            RenewalDetailUiEvent.HoldConfirmed -> confirm()
+            RenewalDetailUiEvent.DenyClicked -> deny()
+            RenewalDetailUiEvent.RetryClicked -> observe()
+        }
+    }
+
+    private fun observe() {
+        observeJob?.cancel()
+        _contentState.value = RenewalDetailUiState.Loading
+        observeJob = viewModelScope.launch {
+            agent.pendingApprovals.collect { renewals ->
+                _contentState.value = mapper.toState(renewals, approvalId)
+            }
+        }
+    }
+
+    private fun confirm() = viewModelScope.launch {
+        when (val outcome = agent.approveStep(approvalId)) {
+            is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+            is Outcome.Err -> {
+                logger.warn(
+                    event = LogEvents.APPROVAL_DECISION_FAILED,
+                    WearLogField.ErrorCode(outcome.error.code),
+                )
+                _contentState.value = RenewalDetailUiState.Failed(
+                    message = RenewalErrorMessages.map(outcome.error)
+                        ?: errorMessages.map(outcome.error),
+                    retryable = outcome.error.retryable,
+                )
+            }
+        }
+    }
+
+    private fun deny() = viewModelScope.launch {
+        when (val outcome = agent.denyStep(approvalId)) {
+            is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+            is Outcome.Err -> {
+                logger.warn(
+                    event = LogEvents.APPROVAL_DECISION_FAILED,
+                    WearLogField.ErrorCode(outcome.error.code),
+                )
+                _contentState.value = RenewalDetailUiState.Failed(
+                    message = RenewalErrorMessages.map(outcome.error)
+                        ?: errorMessages.map(outcome.error),
+                    retryable = outcome.error.retryable,
+                )
+            }
+        }
+    }
+}
+'''

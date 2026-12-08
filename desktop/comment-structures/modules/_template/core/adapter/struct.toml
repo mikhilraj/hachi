@@ -1,0 +1,346 @@
+# Desktop CabiCore Struct Comment Structure
+# Structure for the /* */ block above `pub struct CabiCore`.
+# Source: desktop.md section 6, section 7.4 and section 4 (the adapter row);
+# _cross_target comment-structures/_element_map.toml (`struct`) and _rendering.toml.
+
+[metadata]
+layer = "core"
+category = "adapter"
+element_type = "struct"
+comment_format = "multi_line_block"  # /* */
+line_prefix = ""
+placement = "above_declaration"
+description = "The CorePort implementation over the C ABI: an Arc<CoreHandle>, the pending-completion map, the callback sink and the app event sink. It owns the handle lifecycle, decodes local replies and maps statuses."
+stakeholder_block = "include"
+
+[format]
+comment_style = "/* */"
+placement = "above_declaration"
+line_prefix = ""
+wrap_column = 100
+blank_line_after = true
+blank_line_between_sections = true
+max_lines = 0
+no_asterisk_column = true
+section_heading = "## {Name}"
+
+# Section 1: Purpose
+[[sections]]
+order = 1
+name = "Purpose"
+required = true
+type = "text"
+description = "What the struct is, what it owns and why it is the only implementation of CorePort. At least 60 words."
+validation = "min_length:60"
+example = '''The production `CorePort` over the C ABI. One `CabiCore` owns the `CoreHandle` that owns the
+core's `{c_prefix}_core_t`, the pending map for network-backed completions, the one callback sink
+and the app event sink shared by the pump and pending map. The adapter calls core verbs, decodes
+local replies and maps statuses. It owns no policy: a loan, hold or fine decision is made
+inside the core, and the adapter only transports the request and the answer.'''
+
+# Section 2: Lifecycle
+[[sections]]
+order = 2
+name = "Lifecycle"
+required = true
+type = "text"
+description = "The construction and destruction order, with the ABI check and the callback installation."
+validation = "min_length:35"
+example = '''Construction returns `Result<Self, CoreError>`: read `{c_prefix}_abi_version()`, compare it with
+`{C_PREFIX}_ABI_VERSION` from the header, call `{c_prefix}_core_new` with `CabiConfig` (holding
+`KeyBytes`, dropped immediately after `_new`), check `Self::map_status(status)?` BEFORE adopting
+the handle once with `unsafe { CoreHandle::new(...) }?`, then call
+`{c_prefix}_core_set_callbacks` with the five trampolines and this adapter's `user_data`. A second
+construction in one process fails with `CORE_ALREADY_CREATED`. Destruction is `shutdown()` then
+the handle's `Drop`: `_shutdown` once, `_free` once, pending entries dropped with their senders. No
+constructor exists outside the composition root.'''
+
+# Section 3: Fields
+[[sections]]
+order = 3
+name = "Fields"
+required = true
+type = "list"
+item_format = "- `{name}` (`{type}`): {meaning}"
+description = "Every field, its role and its drop order."
+validation = "min_items:3"
+example = '''- `handle` (`Arc<CoreHandle>`): the shared RAII owner of the raw core handle; drops after
+  `_shutdown`
+- `pending` (`PendingMap`): the race-safe network-backed waiter map keyed by correlation id
+- `sink` (`Mutex<Option<Arc<CallbackSink>>>`): the active CallbackSink installed by
+  `_set_callbacks`, detached via NULL before drop
+- `shutdown_outcome` (`OnceLock<DrainOutcome>`): the one shutdown's outcome; its first caller
+  runs the order and every overlapping or later call returns it
+- `mint_local_id` (`fn() -> Option<[u8; 16]>`): the platform randomness source injected through
+  `CabiConfig::mint_local_id` to mint a fresh correlation ID for each bounded local read'''
+
+# Section 4: Responsibilities
+[[sections]]
+order = 4
+name = "Responsibilities"
+required = true
+type = "heading_with_list"
+format = "## Responsibilities\n- {item}"
+description = "What the struct does for every call."
+validation = "min_items:4"
+example = '''## Responsibilities
+- Implement every `CorePort` method with one verb call
+- Encode the request as UTF-8 JSON through `shared-json-infrastructure`
+- Decode the returned record once and free the out buffer
+- Insert and remove pending senders around a network-backed verb
+- Map every status to `CoreError` with the registry code
+- Make `shutdown()` idempotent and map the core's post-shutdown `{C_PREFIX}_STATUS_SHUT_DOWN` /
+  `"SHUT_DOWN"` refusal via `map_status` / `last_error_detail`'''
+
+# Section 5: Collaborators
+[[sections]]
+order = 5
+name = "Collaborators"
+required = true
+type = "heading_with_list"
+format = "## Collaborators\n- `{name}`: {role}"
+description = "The values and modules the struct uses."
+validation = "min_items:3"
+example = '''## Collaborators
+- `CoreHandle`: the raw handle owner and the drop order
+- `CallbackSink`: the `EventPump` and `LogSink` pair behind `user_data`
+- `EventPump`: resolves a pending entry from `OPERATION_COMPLETED`;
+  `{C_PREFIX}_AGENT_EVENT_KIND_POLICY_BLOCKED` and `_BUDGET_EXHAUSTED` are terminal failures, and
+  `{C_PREFIX}_LOAN_STATUS_CANCELLED` is a task status
+- `shared_json_infrastructure::to_vec` (with `core::json` calling `from_slice`): the C ABI JSON
+  codec gate
+- `shell_application::ShellError` -> `commands::error`: maps `CoreError` to `IpcError`; the adapter
+  never formats a UI error'''
+
+# Section 6: Invariants
+[[sections]]
+order = 6
+name = "Invariants"
+required = true
+type = "heading_with_list"
+format = "## Invariants\n- {rule}"
+description = "What is always true of a CabiCore value."
+validation = "min_items:4"
+example = '''## Invariants
+- One live handle; no method clones the raw pointer
+- `pending` has an entry only between a successful network-backed call and its completion,
+  timeout or shutdown
+- No lock is held across a verb, an await or a callback
+- Every out buffer is freed exactly once, on the thread that received it
+- Between `_core_shutdown` and `_core_free` the C ABI core itself remains live and refuses any
+  post-shutdown verb with `{C_PREFIX}_STATUS_SHUT_DOWN` / `"SHUT_DOWN"` (mapped via `map_status` /
+  `last_error_detail`), rather than local refusal in `CabiCore`
+- The adapter never calls a verb from a callback'''
+
+# Section 7: Thread Safety
+[[sections]]
+order = 7
+name = "Thread Safety"
+required = true
+type = "text"
+description = "The synchronization of the fields and the callback-thread rule."
+validation = "min_length:30"
+example = '''`CabiCore` is `Send + Sync`. The handle is internally synchronised by the core; `pending` is a
+`PendingMap` locked only for O(1) map operations; `sink` is a `Mutex<Option<Arc<CallbackSink>>>`
+detached via `_core_set_callbacks(NULL)` before drop. A verb runs on `spawn_blocking` and its
+completion is copied and enqueued by the installed callback on the delivering thread.
+`PumpTask::run` resolves a registered waiter on Tauri's Tokio blocking pool. If the pump buffered
+an early completion, the blocking FFI worker resolves it when it registers the waiter.'''
+
+# Section 8: Error Handling
+[[sections]]
+order = 8
+name = "Error Handling"
+required = true
+type = "text"
+description = "Every failure source and its CoreError variant."
+validation = "min_length:30"
+example = '''A non-OK status becomes `CoreError` with the code from `last_error_detail`, read on the calling
+thread; the status is the fallback. An encode failure is `CoreError::InvalidArgument`; a decode
+failure is
+`CoreError::internal("INTERNAL")`. A timeout is `CoreError::Unavailable { correlation_id }`. A
+shutdown
+race is `CoreError::internal("SHUT_DOWN")` from the status detail. A missing pending entry is
+logged at debug and
+dropped. No path panics or unwraps.'''
+
+# Section 9: Performance Considerations
+[[sections]]
+order = 9
+name = "Performance Considerations"
+required = true
+type = "text"
+description = "The allocations per call and the bound on the pending map."
+validation = "min_length:25"
+example = '''A local call allocates its JSON request, its out buffer and its record; the buffer is freed at
+once. A network-backed call allocates one pending entry and one `oneshot`. The pump decodes
+a completion on the Tokio blocking pool, or the blocking FFI worker decodes a buffered early
+completion at registration. Completing or canceling a waiter removes it from the pending map.'''
+
+# Section 10: Platform Support
+[[sections]]
+order = 10
+name = "Platform Support"
+required = true
+type = "heading_with_list"
+format = "## Platform Support\n- {platform}: {behaviour}"
+validation = "min_items:2"
+description = "The per-platform link and handle facts, and what is shared."
+example = '''## Platform Support
+- Windows 11 22H2+: the core is linked as an rlib; the handle is a C ABI handle and the symbols
+  resolve at link time
+- Linux x64: the same link and the same calls; no `std::os` and no platform branch here
+- macOS later: the same adapter; a new platform adapter is a separate concern'''
+
+# Section 11: Examples
+[[sections]]
+order = 11
+name = "Examples"
+required = true
+type = "list"
+format = "## Examples\n- {example}"
+description = "A succeeded local call and a completed network-backed call."
+validation = "min_items:2"
+example = '''## Examples
+- `list_loans` calls `_core_list_tasks`, decodes the rows, frees the buffer and mints the read id
+- `decide_approval` inserts a sender, calls `_core_approve_step` or `_core_deny_step` by the
+  decision, awaits the sender; the pump resolves
+  it with the outcome from `OPERATION_COMPLETED`
+- `shutdown()` calls `_shutdown`; a later call is refused by the core with `SHUT_DOWN`'''
+
+# Stakeholder Metadata Sections
+[[sections]]
+order = 12
+type = "include"
+path = ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml"
+
+[examples]
+complete = '''/*
+CabiCore: the production CorePort over the C ABI.
+
+The production `CorePort` over the C ABI. One `CabiCore` owns the `CoreHandle` that owns the
+core's `{c_prefix}_core_t`, the pending map for network-backed completions, the one callback sink
+and the app event sink shared by the pump and pending map. The adapter calls core verbs, decodes
+local replies and maps statuses. It owns no policy: a loan, hold or fine decision is made
+inside the core, and the adapter only transports the request and the answer.
+
+## Lifecycle
+Construction returns `Result<Self, CoreError>`: read `{c_prefix}_abi_version()`, compare it with
+`{C_PREFIX}_ABI_VERSION` from the header, call `{c_prefix}_core_new` with `CabiConfig` (holding
+`KeyBytes`, dropped immediately after `_new`), check `Self::map_status(status)?` BEFORE adopting
+the handle once with `unsafe { CoreHandle::new(...) }?`, then call
+`{c_prefix}_core_set_callbacks` with the five trampolines and this adapter's `user_data`. A second
+construction in one process fails with `CORE_ALREADY_CREATED`. Destruction is `shutdown()` then
+the handle's `Drop`: `_shutdown` once, `_free` once, pending entries dropped with their senders. No
+constructor exists outside the composition root.
+
+## Fields
+- `handle` (`Arc<CoreHandle>`): the shared RAII owner of the raw core handle; drops after
+  `_shutdown`
+- `pending` (`PendingMap`): the race-safe network-backed waiter map keyed by correlation id
+- `sink` (`Mutex<Option<Arc<CallbackSink>>>`): the active CallbackSink installed by
+  `_set_callbacks`, detached via NULL before drop
+- `shutdown_outcome` (`OnceLock<DrainOutcome>`): the one shutdown's outcome; its first caller
+  runs the order and every overlapping or later call returns it
+- `mint_local_id` (`fn() -> Option<[u8; 16]>`): the platform randomness source injected through
+  `CabiConfig::mint_local_id` to mint a fresh correlation ID for each bounded local read
+
+## Responsibilities
+- Implement every `CorePort` method with one verb call
+- Encode the request as UTF-8 JSON through `shared-json-infrastructure`
+- Decode the returned record once and free the out buffer
+- Insert and remove pending senders around a network-backed verb
+- Map every status to `CoreError` with the registry code
+- Make `shutdown()` idempotent and map the core's post-shutdown `{C_PREFIX}_STATUS_SHUT_DOWN` /
+  `"SHUT_DOWN"` refusal via `map_status` / `last_error_detail`
+
+## Collaborators
+- `CoreHandle`: the raw handle owner and the drop order
+- `CallbackSink`: the `EventPump` and `LogSink` pair behind `user_data`
+- `EventPump`: resolves a pending entry from `OPERATION_COMPLETED`;
+  `{C_PREFIX}_AGENT_EVENT_KIND_POLICY_BLOCKED` and `_BUDGET_EXHAUSTED` are terminal failures, and
+  `{C_PREFIX}_LOAN_STATUS_CANCELLED` is a task status
+- `shared_json_infrastructure::to_vec` (with `core::json` calling `from_slice`): the C ABI JSON
+  codec gate
+- `shell_application::ShellError` -> `commands::error`: maps `CoreError` to `IpcError`; the adapter
+  never formats a UI error
+
+## Invariants
+- One live handle; no method clones the raw pointer
+- `pending` has an entry only between a successful network-backed call and its completion,
+  timeout or shutdown
+- No lock is held across a verb, an await or a callback
+- Every out buffer is freed exactly once, on the thread that received it
+- Between `_core_shutdown` and `_core_free` the C ABI core itself remains live and refuses any
+  post-shutdown verb with `{C_PREFIX}_STATUS_SHUT_DOWN` / `"SHUT_DOWN"` (mapped via `map_status` /
+  `last_error_detail`), rather than local refusal in `CabiCore`
+- The adapter never calls a verb from a callback
+
+## Thread Safety
+`CabiCore` is `Send + Sync`. The handle is internally synchronised by the core; `pending` is a
+`PendingMap` locked only for O(1) map operations; `sink` is a `Mutex<Option<Arc<CallbackSink>>>`
+detached via `_core_set_callbacks(NULL)` before drop. A verb runs on `spawn_blocking` and its
+completion is copied and enqueued by the installed callback on the delivering thread.
+`PumpTask::run` resolves a registered waiter on Tauri's Tokio blocking pool. If the pump buffered
+an early completion, the blocking FFI worker resolves it when it registers the waiter.
+
+## Error Handling
+A non-OK status becomes `CoreError` with the code from `last_error_detail`, read on the calling
+thread; the status is the fallback. An encode failure is `CoreError::InvalidArgument`; a decode
+failure is
+`CoreError::internal("INTERNAL")`. A timeout is `CoreError::Unavailable { correlation_id }`. A
+shutdown
+race is `CoreError::internal("SHUT_DOWN")` from the status detail. A missing pending entry is
+logged at debug and
+dropped. No path panics or unwraps.
+
+## Performance Considerations
+A local call allocates its JSON request, its out buffer and its record; the buffer is freed at
+once. A network-backed call allocates one pending entry and one `oneshot`. The pump decodes
+a completion on the Tokio blocking pool, or the blocking FFI worker decodes a buffered early
+completion at registration. Completing or canceling a waiter removes it from the pending map.
+
+## Platform Support
+- Windows 11 22H2+: the core is linked as an rlib; the handle is a C ABI handle and the symbols
+  resolve at link time
+- Linux x64: the same link and the same calls; no `std::os` and no platform branch here
+- macOS later: the same adapter; a new platform adapter is a separate concern
+
+## Examples
+- `list_loans` calls `_core_list_tasks`, decodes the rows, frees the buffer and mints the read id
+- `decide_approval` inserts a sender, calls `_core_approve_step` or `_core_deny_step` by the
+  decision, awaits the sender; the pump resolves
+  it with the outcome from `OPERATION_COMPLETED`
+- `shutdown()` runs the order once, `_shutdown` included; an overlapping or later call returns
+  the owner's `DrainOutcome`, and a later verb is refused with `SHUT_DOWN`
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct CabiCore {
+    handle: Arc<CoreHandle>,
+    pending: PendingMap,
+    sink: Mutex<Option<Arc<CallbackSink>>>,
+    shutdown_outcome: OnceLock<DrainOutcome>,
+    mint_local_id: fn() -> Option<[u8; 16]>,
+}
+'''
+
+[quick_check]
+check = '''- Purpose at least 60 words and says transport only?
+- Lifecycle names the ABI check, _new, _set_callbacks, _shutdown, _free?
+- Every field appears with its role and the drop order?
+- The pending map and the no-lock rule are stated?
+- Exactly one include entry, last?
+'''
+
+[guidelines]
+one_handle = "Never clone the raw pointer; CoreHandle is the only owner."
+same_thread = "Encode, call, read last_error_detail and free on the same thread."
+no_business = "The adapter transports; the core decides."

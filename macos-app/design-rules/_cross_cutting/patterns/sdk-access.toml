@@ -1,0 +1,181 @@
+# ============================================================
+# DESIGN RULE: Surfaces in init, one call per intent, the facade object only in the shell
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.6, section 3.2,
+# section 7.2, section 8; D4, D5; the blueprint's section 7.2 rule keys.
+# The scope: binds = ["macos-app"]; the cross-target SDK rules are cited by path.
+
+[metadata]
+rule_id = "sdk-access"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+binds = ["macos-app"]
+
+[rule]
+name = "Surfaces in init, one call per intent, the facade object only in the shell"
+description = """
+A feature declares {Project}Sdk for its surface types and receives the surfaces it needs in its
+{Feature}Dependencies init parameters. A view model stores a surface, calls it once per user
+intent and awaits it in the model's task. The {Project}Sdk object is touched only by the shell's
+four sanctioned uses; a feature never imports the object, never calls initialize, and never holds
+a factory. The shell passes SDK surfaces through each feature's public Dependencies initializer. The app mirrors no
+kernel type and declares no surface fake.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]
+
+[surface_use]
+declaration = "a feature declares the {Project}Sdk product; a core target that needs the SDK declares it too, and CoreCommon declares the kernel and CommonApi for the lifecycle state"
+surface = "a surface is named only as an init parameter type of a view model or a {Feature}Dependencies field"
+call = "one user intent produces at most one surface call; a second call is a second intent"
+await = "the call is awaited in the model's task; the result becomes the next state or a UiEffect"
+no_factory = "a feature never constructs a surface and never stores a surface factory"
+no_repository = "no repository, use case or data tier over the SDK (D4); the model calls the surface directly"
+
+[facade_object]
+owner = "only {Project}AppShell holds the {Project}Sdk object"
+uses = ["initialize in AppDelegate", "AppDependencies reading the surfaces, state and capabilities", "AppState observing state and the event stream", "SDKForwardingLogger calling Diagnostics.log"]
+no_feature = "a feature never imports or names the object; it sees only the surface it receives"
+no_initialize = "initialize is called once, in the delegate, never in a view or a model"
+no_capabilities = "a feature reads the capability snapshot the shell passes, not {Project}Sdk.shared.capabilities directly"
+
+[types]
+kernel = "kernel types come from {Project}SdkKernel through the facade; the app declares no Money, Timestamp, id or status of its own"
+read_models = "an SDK public model is the app's read model; there is no app-side copy (D5)"
+errors = "SdkError and ErrorCodes are the one error vocabulary; the app declares no error enum"
+fakes = "an SDK surface fake is the SDK's {Project}SdkTestingSurfaces, re-exported by CoreTesting; the app declares none"
+
+[public_signature]
+rule = "a public main signature names a model or a value type, never an SdkError, the {Project}Sdk object or a factory; the one allowlisted surface exception is each feature's public `{Feature}Dependencies` entry struct (and its `public init`) constructed by `{Project}AppShell`"
+test_only = "tests may also name an SDK surface fake"
+
+[invariant]
+statement = """
+A feature that holds the {Project}Sdk object, a second surface call per intent, a mirrored kernel
+type, a repository over the SDK or an app-declared surface fake is a defect.
+"""
+
+[enforcement]
+compliance_scan = "Read every import and every surface use. Report the object imported in a feature, initialize outside the delegate, a second call per intent, a mirrored type, a repository over a surface and an app surface fake. Report the file and line."
+architecture_tests = "SdkAccessTests reads the four sanctioned uses, the surface-in-init rule and the public signatures; FirewallTests maps the products"
+script = "check-boundaries.sh re-checks the product declarations without Xcode"
+
+[quick_check]
+check = """
+✅ Is every surface an init parameter type?
+✅ Does one intent make at most one surface call?
+✅ Is the {Project}Sdk object only in the shell, in its four uses?
+✅ Is no kernel type mirrored?
+✅ Is no surface fake declared by the app?
+"""
+
+[example]
+code = '''
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
+
+@Observable @MainActor
+final class RenewalDetailViewModel {
+    private(set) var state: RenewalDetailUiState = .loading
+    private(set) var banner: UiText?
+
+    private let renewal: Approvals
+    private let id: ApprovalId
+    private let mapper: RenewalReviewUiMapper
+    private let messages: ErrorMessageMapper
+    private let logger: Logger
+
+    init(
+        id: ApprovalId,
+        renewal: Approvals,
+        mapper: RenewalReviewUiMapper,
+        messages: ErrorMessageMapper,
+        logger: Logger,
+    ) {
+        self.renewal = renewal
+        self.id = id
+        self.mapper = mapper
+        self.messages = messages
+        self.logger = logger
+    }
+
+    func onEvent(_ event: RenewalDetailUiEvent) async {
+        switch event {
+        case .appeared, .retryClicked:
+            await load()
+        case .reviewAcknowledged:
+            guard case .review(let model, _) = state else { return }
+            state = .review(model, acknowledged: true)
+        case .approveConfirmed:
+            await approve()
+        case .denyClicked:
+            await deny()
+        case .closeClicked:
+            return
+        case .bannerShown(let message):
+            banner = message
+        }
+    }
+
+    private func load() async {
+        do {
+            try Task.checkCancellation()
+            let approvals = try await renewal.listApprovals()
+            try Task.checkCancellation()
+            guard let approval = approvals.first(where: { $0.approvalId == id }) else {
+                state = .empty
+                return
+            }
+            state = .review(mapper.map(approval), acknowledged: false)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error, event: .featureActionFailed)
+        }
+    }
+
+    private func approve() async {
+        guard case .review(_, let acknowledged) = state, acknowledged else { return }
+        await decide { try await renewal.approveStep(id) }
+    }
+
+    private func deny() async {
+        guard case .review = state else { return }
+        await decide { try await renewal.denyStep(id) }
+    }
+
+    private func decide(_ call: () async throws -> ApprovalOutcome) async {
+        do {
+            state = .submitting
+            let outcome = try await call()
+            state = .decided(outcome)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error, event: .signOffSubmitted)
+        }
+    }
+
+    private func fail(_ error: Error, event: LogEvents) {
+        guard let sdkError = error as? SdkError else {
+            state = .failed(message: CoreUIStrings.genericError, retryable: false)
+            return
+        }
+        logger.log(event, [.errorCode(sdkError.code)])
+        state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)
+    }
+}
+'''

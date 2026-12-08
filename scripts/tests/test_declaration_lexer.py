@@ -1,0 +1,998 @@
+"""Regression tests for declaration masking and boundary-checker lexing."""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    from scripts import check_config
+except ModuleNotFoundError as exc:
+    if exc.name != "scripts":
+        raise
+    import check_config
+
+scan = check_config._decl_scan_strings_and_comments
+
+
+OBJECT_SIGNATURES = ("type Fn = () => { a: number }", "type Fn = () => {}",
+                     "type Fn = (x: number) => { a: number }")
+
+
+def method_regex_cases():
+    for container, method, prefix, labeled in (
+        ("class C", "m()", "const x = 1; ", "{ break lbl; }"),
+        ("class C", "m()", "", "{ break lbl; }"),
+        ("class C", "m(): void", "const x = 1; ", "{ break lbl; }"),
+        ("class C", "get x()", "const y = 1; ", "{ break lbl; }"),
+        ("class C", "constructor()", "const y = 1; ", "{ break lbl; }"),
+        ("class C", "static", "const x = 1; ", "{ break lbl; }"),
+        ("class C", "static", "", "{ break lbl; }"),
+        ("const o =", "m()", "const x = 1; ", "{ break lbl; }"),
+        ("const o =", "m()", "const x = 1; ", "function f() {}"),
+    ):
+        yield (f"{container} {{ {method} {{ {prefix}lbl: {labeled} /const z: FakeRegexType = 1/.source }} }}"
+               "\nconst y: RealType = 1;")
+
+
+def lexer_cases(*sections):
+    selected = False
+    path = Path(__file__).with_name("boundary_lexer.cases")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if header := re.fullmatch(r"\[([a-z][a-z0-9-]*)\]", line):
+            selected = header.group(1) in sections
+        elif selected and line and not line.startswith("#"):
+            yield line.replace(r"\n", "\n")
+
+
+def after_prefix(prefix, statement):
+    return prefix + (" " if prefix.endswith(";") else "\n") + statement
+
+
+def statement_regex_cases(regex_statement):
+    for prefix in (
+        "type Handler = () => void\ntype Alias = number",
+        "type A = Record<string, number>\ntype B = number",
+        "declare function f(): void\ntype Alias = number",
+        "type Handler = () => void\n{ const b = 2 }",
+        "type A = Record<string, number>\n{ const b = 2 }",
+        "declare const x: void\n{ const b = 2 }",
+        "type Handler = () => void\nloop: { break loop; }",
+        "type A = Record<string, number>\nloop: { break loop; }",
+        "debugger",
+    ):
+        yield f"{prefix}\n{regex_statement}"
+    for prefix in ("for (;;) { if (ok) break", "outer: for (;;) { if (ok) break outer",
+                   "for (;;) { if (ok) continue", "outer: for (;;) { if (ok) continue outer"):
+        yield f"{prefix}\n{regex_statement} }}"
+
+
+class DeclarationLexerTests(unittest.TestCase):
+    def assert_masked(self, lang, hidden):
+        prefix, suffix = "Before() + ", " + RealType()"
+        source = prefix + hidden + suffix
+        expected = prefix + "".join("\n" if c == "\n" else " " for c in hidden) + suffix
+        # Check the single pass and the two passes used by the declaration checker.
+        self.assertEqual(scan(source, lang, mask_strings=True, strip_comments=True), expected)
+        stripped = scan(source, lang, strip_comments=True)
+        self.assertEqual(scan(stripped, lang, mask_strings=True), expected)
+
+    def test_nested_comments(self):
+        for lang in ("rust", "kotlin", "swift"):
+            with self.subTest(lang=lang):
+                self.assert_masked(lang, "/* outer /* inner */\n FakeType() */")
+
+    def test_non_nesting_comments(self):
+        for lang in ("typescript", "c"):
+            with self.subTest(lang=lang):
+                self.assert_masked(lang, "/* outer /* inner */")
+
+    def test_interpolations(self):
+        cases = [
+            ("swift", r'"hi \( /* /* */ ) */ Foo("bar") ) tail"'),
+            ("swift", r'##"hi \##( /* /* */ ) */ Foo(#"FakeType()"#) ) tail"##'),
+            ("kotlin", '"hi ${Foo("FakeType() /*")} tail"'),
+            ("kotlin", '"""hi ${Foo("""FakeType()""", "${nested("}")}") /* } */ } tail"""'),
+            ("kotlin", '"hi ${run { /* outer /* inner */ } */ "FakeType()" } // }\n} tail"'),
+            ("typescript", '`hi ${Foo("`", `nested ${"}"} FakeType()`) /* } */ } tail`'),
+            ("typescript", '`hi ${{ value: "FakeType()" } // } `\n} tail`'),
+            ("kotlin", r'"\${FakeType()}"'),
+            ("typescript", r'`\${FakeType()}`'),
+        ]
+        for lang, source in cases:
+            with self.subTest(lang=lang, source=source):
+                self.assert_masked(lang, source)
+
+    def test_typescript_regex_literals(self):
+        for regex in ('/"/g', "/'/", '/`/', r'/\/*/g', r'/[/*"`}\]]+\/x/gi'):
+            with self.subTest(regex=regex):
+                self.assert_masked("typescript", regex)
+                self.assertEqual(scan(regex, "typescript", strip_comments=True), regex)
+
+    def test_regex_in_template_interpolation(self):
+        for template in (
+            '`hi ${x.replace(/}/g, "`")} tail`',
+            r'`${/["`}]/.test(value) ? `nested ${/\//}` : ""}`',
+            '`${/* } ` */ /}/.test(x) // } `\n}`',
+        ):
+            with self.subTest(template=template):
+                self.assert_masked("typescript", template)
+
+    def test_typescript_regex_context(self):
+        for prefix in ("", "return ", "case ", "throw ", "typeof ", "x => ", "if (ok()) ",
+                       "if (ok) {} ", "function f() {}\n", "class C {}\n"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(scan(prefix + '/"/g', "typescript", mask_strings=True),
+                                 prefix + "    ")
+        for lhs in ("value", "2", "n++", "n--", "obj.return", "f(x)", "xs[0]", "({})",
+                    "const v = {}", "const v = function() {}", "const v = class {}", '"x"'):
+            with self.subTest(lhs=lhs):
+                source = lhs + " / VisibleType.size / divisor"
+                expected = ("   " if lhs == '"x"' else lhs) + " / VisibleType.size / divisor"
+                self.assertEqual(scan(source, "typescript", mask_strings=True), expected)
+
+    def test_check_19_sees_type_after_regex(self):
+        for literal in ('/"/g', r'/\/*/g', '`hi ${x.replace(/}/g, "`")} tail`'):
+            with self.subTest(literal=literal):
+                code = f"const re = {literal};\nconst x: UndeclaredBogusType = 1;"
+                self.assertEqual(check_config._decl_type_uses(code, "typescript"),
+                                 [("UndeclaredBogusType", 1, "type")])
+
+    def test_check_19_sees_type_after_statement_regex(self):
+        reference = "const x: UndeclaredBogusType = 1;"
+        for prefix in (
+            "type Config = { a: number }",
+            'import { a } from "./ok"',
+            'import "./ok" /* line\nbreak */',
+            'export * from "./ok"',
+            "const a = 1; export { a }",
+            "export function f<T>(): T extends { a: number } ? { b: number } : { c: number } { return {} as any; }",
+            "const a = 1\n{ const b = 2 }",
+            "loop: { break loop; }",
+            "declare global { interface Window {} }",
+            'declare module "foo" { export const x: number }',
+            "declare function f(): { a: number }",
+            "async function g(items: AsyncIterable<string>) { for await (const item of items)",
+        ):
+            with self.subTest(prefix=prefix):
+                code = f'{prefix}\n/"/.test("s");\n{reference}'
+                if prefix.startswith("async function"):
+                    code += " }"
+                self.assertIn(("UndeclaredBogusType", code.count("\n"), "type"),
+                              check_config._decl_type_uses(code, "typescript"))
+
+    def test_newline_division_after_expression(self):
+        division = "\n / VisibleType.size / divisor"
+        for prefix in (
+            'import("./ok")', 'export default {}', 'const obj =\n{}',
+            'type Alias = number\nconst size = value',
+            'declare function f(): number\nconst size = value',
+            'const type = value', 'const value = obj.for',
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(scan(prefix + division, "typescript", mask_strings=True).endswith(division))
+
+    def assert_ts_division(self, prefix):
+        division = "\n/ UndeclaredBogusType.size / 2"
+        self.assertTrue(check_config._decl_clean(prefix + division, "typescript").endswith(division))
+        # Check 19 counts static calls as type uses. Check the same operand in that position.
+        code = prefix + division.replace(".size", ".size()")
+        self.assertIn(("UndeclaredBogusType", prefix.count("\n") + 1, "receiver"),
+                      check_config._decl_type_uses(code, "typescript"))
+
+    def test_division_after_void_signatures(self):
+        for declaration in ("type Handler = () => void", "declare function f(): void",
+                            "declare function f(): number | void"):
+            with self.subTest(declaration=declaration):
+                self.assert_ts_division(declaration + "\nconst ratio = total")
+
+    def test_parenthesized_return_types_inside_arrow_bodies(self):
+        for result in ("number | string", "T & U", "typeof x", "keyof T", "readonly number[]", "a[0]",
+                       "T extends U ? A : B", 'A["k"]', "A<B>", 'import("./x")', "new () => A", "void"):
+            with self.subTest(result=result):
+                prefix = f"const v = a < (() => {{ (x: number): ({result}) => x }}) > "
+                for regex in ('/`/.test("x")', "/FakeRegexType.size()/.source"):
+                    code = prefix + regex + ";\nconst x: UndeclaredBogusType = 1;"
+                    uses = check_config._decl_type_uses(code, "typescript")
+                    self.assertIn(("UndeclaredBogusType", 1, "type"), uses)
+                    self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_valid_function_type_parameters_preserve_division(self):
+        for parameters in ("this", "enum", "this: Context, arg?: Pair<A, B>, ...tail: T[]",
+                           "{x}?: Point", "[x]: [T]", "...[x]: [T]", "callback: (x: T) => U"):
+            with self.subTest(parameters=parameters):
+                self.assert_ts_division(f"const v = fn<({parameters}) => void>")
+
+    def test_predicate_return_types_preserve_slash_context(self):
+        for keyword in ("void", "await", "yield"):
+            for subject in ("a", "asserts a"):
+                predicate = f"{subject} is {keyword}"
+                for head in ("const v = getData() as (a: any) => ",
+                             "type Fn = (a: any) => ", "declare function isOk(a: any): "):
+                    with self.subTest(head=head, predicate=predicate):
+                        prefix = head + predicate
+                        if not head.startswith("const"):
+                            prefix += "\nconst ratio = total\n"
+                        code = prefix + " / 2; const sep = `/`;\nconst x: UndeclaredBogusType = 1;"
+                        self.assertIn(("UndeclaredBogusType", code.count("\n"), "type"),
+                                      check_config._decl_type_uses(code, "typescript"))
+            with self.subTest(keyword=keyword):
+                code = (f"class C {{ x: (a: any) => a is {keyword}\n"
+                        "m(): void { lbl: { break lbl; } /FakeRegexType.size()/.source; } }")
+                self.assertNotIn("FakeRegexType", [n for n, _, _ in check_config._decl_type_uses(code, "typescript")])
+        for prefix in ("type T = is", "const x = value as is"):
+            with self.subTest(prefix=prefix):
+                code = prefix + "\nvoid /FakeRegexType.size()/.source;"
+                self.assertNotIn("FakeRegexType", [n for n, _, _ in check_config._decl_type_uses(code, "typescript")])
+
+    def test_class_field_initializer_after_bodyless_signature(self):
+        for result in ("number", "void"):
+            for expr in ("+{ a: 1 }", "1 + { a: 1 }", "!{ a: 1 }", "void { a: 1 }"):
+                with self.subTest(result=result, expr=expr):
+                    code = (f"abstract class C {{\nabstract m(): {result}\nx = {expr} / 2; y = `/`\n}}"
+                            "\nconst x: UndeclaredBogusType = 1;")
+                    self.assertIn(("UndeclaredBogusType", 4, "type"),
+                                  check_config._decl_type_uses(code, "typescript"))
+        for signature in ("m<T = { ok: boolean }>(x: T): T", "m(): <T = { ok: boolean }>(x: T) => T",
+                          "m(x: unknown): x is { ok: boolean }"):
+            with self.subTest(signature=signature):
+                code = (f"class C {{ {signature} {{ lbl: {{ break lbl; }} /FakeRegexType.size()/.source; }} }}"
+                        "\nconst x: UndeclaredBogusType = 1;")
+                self.assertEqual(check_config._decl_type_uses(code, "typescript"),
+                                 [("UndeclaredBogusType", 1, "type")])
+
+    def test_division_after_object_signatures_and_jump_members(self):
+        for declaration in OBJECT_SIGNATURES:
+            for operand in ("total", "obj.debugger", "obj.break", "obj.continue", "jump"):
+                with self.subTest(declaration=declaration, operand=operand):
+                    self.assert_ts_division(f"{declaration}\nconst ratio = {operand}")
+        self.assert_ts_division("class C { #break = 1; ratio() { return this.#break")
+
+    def test_check_19_after_asi_declarations_and_jumps(self):
+        for prefix in statement_regex_cases('/"/.test("s");'):
+            with self.subTest(prefix=prefix):
+                code = f"{prefix}\nconst x: UndeclaredBogusType = 1;"
+                self.assertEqual(check_config._decl_type_uses(code, "typescript"),
+                                 [("UndeclaredBogusType", code.count("\n"), "type")])
+
+    def test_division_after_nonword_statement_starts(self):
+        for expression in ("+x", "-x", "!x", "~x", "++x", "--x", "10", ".5", "[1][0]", "(x)",
+                           '"hi".length', "'hi'.length", "`hi`.length", "`hi ${x}`.length"):
+            with self.subTest(expression=expression):
+                self.assert_ts_division("type A = number\n" + expression)
+
+    def test_regex_after_module_attributes(self):
+        for keyword in ("with", "assert"):
+            for declaration in ('import data from "./ok.json"', 'import "./ok.css"',
+                                'export { data } from "./ok.json"', 'export type { A } from "./ok.json"',
+                                'export * from "./ok.json"'):
+                with self.subTest(keyword=keyword, declaration=declaration):
+                    code = (f'{declaration} {keyword} {{ type: "json" }}\n'
+                            '/"/.test("s");\nconst x: UndeclaredBogusType = 1;')
+                    self.assertEqual(check_config._decl_type_uses(code, "typescript"),
+                                     [("UndeclaredBogusType", 2, "type")])
+
+    def test_regex_after_ambient_module_or_namespace(self):
+        for declaration in ('declare module "*.svg"', 'declare module "*.svg"\n{ export const x: string }',
+                            "export as namespace Foo", "export as namespace\nFoo"):
+            with self.subTest(declaration=declaration):
+                code = declaration + '\n/"/.test("s");\nconst x: UndeclaredBogusType = 1;'
+                self.assertEqual(check_config._decl_type_uses(code, "typescript"),
+                                 [("UndeclaredBogusType", code.count("\n"), "type")])
+
+    def test_regex_after_multiline_conditional_type(self):
+        prefix = "type Choice<T> = T extends { a: number }\n  ? Record<string, T>\n  : T"
+        self.assertEqual(scan(prefix + '\n/"/', "typescript", mask_strings=True), prefix + "\n   ")
+
+    def test_generic_signature_continues_into_its_parameters(self):
+        for prefix in ("type Fn = <T extends Record<string, number>>\n  (x: T) => T",
+                       "declare function f<T extends Record<string, number>>\n  (x: T): void"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(scan(prefix + '\n/"/', "typescript", mask_strings=True), prefix + "\n   ")
+        self.assert_ts_division("type Dict = Record<string, number>\n(value)")
+
+    def test_static_receiver_across_comment(self):
+        code = "VisibleType /* dotted call */\n .size()"
+        self.assertEqual(check_config._decl_type_uses(code, "typescript"), [("VisibleType", 0, "receiver")])
+
+    def test_check_19_after_assertions_bindings_and_for_headers(self):
+        for prefix in lexer_cases("import-prefix", "js-import-prefix"):
+            with self.subTest(prefix=prefix):
+                code = after_prefix(prefix, "const y: UndeclaredBogusType = 1")
+                self.assertIn(("UndeclaredBogusType", code.count("\n"), "type"),
+                              check_config._decl_type_uses(code, "typescript"))
+                if "/ 2;" in prefix:
+                    code = prefix.replace("/ 2;", "/ UndeclaredBogusType.size() / 2;")
+                    line = code[:code.index("UndeclaredBogusType")].count("\n")
+                    self.assertIn(("UndeclaredBogusType", line, "receiver"),
+                                  check_config._decl_type_uses(code, "typescript"))
+
+    def test_check_19_hides_receivers_in_typescript_regexes(self):
+        import_marker = r'import("..\/..\/..\/..\/backend\/src")'
+        for source in lexer_cases("ts-local"):
+            with self.subTest(source=source):
+                self.assertIn(import_marker, source)
+                code = source.replace(import_marker, "FakeRegexType.size()")
+                uses = check_config._decl_type_uses(code, "typescript")
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_typescript_regex_masks_fake_declarations_only(self):
+        marker = r'import("..\/..\/..\/..\/backend\/src")'
+        for source in lexer_cases("ts-local"):
+            with self.subTest(source=source):
+                code = source.replace(marker, "const z: FakeRegexType = 1") + "\nconst y: RealType = 1;"
+                uses = check_config._decl_type_uses(code, "typescript")
+                self.assertIn(("RealType", code.count("\n"), "type"), uses)
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_regex_after_case_label_and_restricted_line_break(self):
+        marker = r'import("..\/..\/..\/..\/backend\/src")'
+        cases = list(lexer_cases("js-ts-local"))
+        for declaration in ("async function f() {}", "class C {}"):
+            cases.append("function* g() { yield\n" + declaration + " /" + marker + "/.source }")
+        for source in cases:
+            with self.subTest(source=source):
+                code = source.replace(marker, "const z: FakeRegexType = 1")
+                code += "\nconst y: RealType = 1;"
+                uses = check_config._decl_type_uses(code, "typescript")
+                self.assertIn(("RealType", code.count("\n"), "type"), uses)
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_regex_in_methods_and_static_initializers(self):
+        for code in method_regex_cases():
+            with self.subTest(code=code):
+                uses = check_config._decl_type_uses(code, "typescript")
+                self.assertIn(("RealType", 1, "type"), uses)
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_async_arrow_keeps_await_regex_operand(self):
+        for head in ("async () =>", "async (n: number): Promise<number> =>"):
+            with self.subTest(head=head):
+                code = f"const f = {head} await /const z: FakeRegexType = 1/.source;\nconst y: RealType = 1;"
+                uses = check_config._decl_type_uses(code, "typescript")
+                self.assertIn(("RealType", 1, "type"), uses)
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_numeric_literal_type_keeps_division_operands(self):
+        for literal in ("1.5", "-1.5", "1e-5", "1e+5", "1.5e-2", ".25e+3",
+                        "1_000.5_1e-1_2", "0xff_ffn", "0b1_0n", "0o7_7n"):
+            for value in (f"makeFn<{literal}, string>", f"data as Box<{literal}>"):
+                with self.subTest(value=value):
+                    code = (f'const x = {value} / UndeclaredBogusType.size() / 2; '
+                            'const sep = "/"; const y: UndeclaredBogusType = 1;')
+                    uses = check_config._decl_type_uses(code, "typescript")
+                    self.assertIn(("UndeclaredBogusType", 0, "receiver"), uses)
+                    self.assertIn(("UndeclaredBogusType", 0, "type"), uses)
+
+    def test_check_19_accepts_ecmascript_numeric_globals(self):
+        stack = Path(check_config.__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in (check_config.REGISTRY_FILE, check_config.DECLARATIONS_ALLOW_FILE):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(stack / rel, root / rel)
+            sample = root / "react-web/code-structures/typescript/globals.toml"
+            sample.parent.mkdir(parents=True)
+            sample.write_text('body = """\nlet x = Infinity; let y = NaN;\n"""\n', encoding="utf-8")
+            findings, stats = check_config._decl_scan(check_config.Context(root, stack_root=root))
+            self.assertEqual(findings, [])
+            for name in ("Infinity", "NaN"):
+                source = ("react-web", name, "typescript", "allow", "language.typescript.typescript-stdlib")
+                self.assertEqual(stats["accepted"].get(source), 1)
+
+
+class DeclarationVisibilityTests(unittest.TestCase):
+    def scan_targets(self, lang, sdk, apps, sdk_examples, app_example, allow=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def write(relative, content):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+
+            write(check_config.REGISTRY_FILE, "".join(
+                f'[targets.{target}]\nstatus = "active"\nlanguages = ["{lang}"]\n'
+                for target in (sdk, *apps)
+            ))
+            write("_cross_target/design-rules/dependencies.toml", "[dependency_flow.edges]\n"
+                  + "".join(f'{target} = ["{sdk}"]\n' for target in apps))
+            write(check_config.DECLARATIONS_ALLOW_FILE, allow)
+            examples = {sdk: sdk_examples, **dict.fromkeys(apps, (app_example,))}
+            for target, snippets in examples.items():
+                for index, code in enumerate(snippets):
+                    write(f"{target}/code-structures/{lang}/example-{index}.toml",
+                          f'example = """\n{code}\n"""\n')
+            return check_config._decl_scan(check_config.Context(root, stack_root=root))
+
+    def test_swift_private_state_is_local_and_does_not_shadow_swiftui(self):
+        apps = ("swift-app", "macos-app", "watchos-app")
+        allow = "".join(
+            f'[target.{target}.swiftui]\nreason = "SwiftUI property wrappers"\nnames = ["State"]\n'
+            for target in apps
+        )
+        # Deliberately reference the SDK's qualified type to exercise K3's receiver lookup.
+        app_example = """import SwiftUI
+let local = State(initialValue: 0)
+func readState(_ state: SdkStateSource.State) { _ = state.wrappedValue }
+"""
+        for modifier in ("private", "fileprivate"):
+            with self.subTest(modifier=modifier):
+                sdk_example = f"""package final class SdkStateSource {{
+    {modifier} struct State: Sendable {{
+        let value: Int
+    }}
+    private func makeState() -> State {{
+        State(value: 1)
+    }}
+    private func readState(_ state: SdkStateSource.State) -> Int {{
+        state.value
+    }}
+}}
+"""
+                findings, stats = self.scan_targets(
+                    "swift", "swift-sdk", apps, (sdk_example,), app_example, allow
+                )
+                self.assertEqual(findings, [])
+                self.assertTrue(any(key[:4] == ("swift-sdk", "State", "swift", "template")
+                                    for key in stats["accepted"]))
+                for target in apps:
+                    source = (target, "State", "swift", "allow", f"target.{target}.swiftui")
+                    self.assertEqual(stats["accepted"].get(source), 1)
+                self.assertEqual(stats["k3_ctor_checked"], 1)
+                self.assertEqual(stats["k3_member_checked"], 1)
+
+    def test_kotlin_private_helper_resolves_only_in_its_target(self):
+        apps = ("kotlin-app", "wear-app")
+        sdk_example = """private class Helper(val value: Int)
+fun readHelper(): Int {
+    val helper = Helper(value = 1)
+    return helper.value
+}
+"""
+        findings, stats = self.scan_targets(
+            "kotlin", "kotlin-sdk", apps, (sdk_example,), "val helper = Helper(value = 1)"
+        )
+        self.assertEqual([(item["target"], item["kind"], item["name"]) for item in findings],
+                         [(target, "K1", "Helper") for target in apps])
+        self.assertEqual(stats["k3_ctor_checked"], 1)
+        self.assertEqual(stats["k3_member_checked"], 1)
+
+    def test_exported_types_remain_visible_in_dependencies(self):
+        cases = (
+            ("swift", "swift-sdk", "swift-app", "struct", ("public", "package", "internal", ""),
+             "{ let value: Int }", "(value: 1)"),
+            ("kotlin", "kotlin-sdk", "kotlin-app", "class", ("public", "internal", ""),
+             "(val value: Int)", "(value = 1)"),
+        )
+        for lang, sdk, app, kind, modifiers, body, init in cases:
+            with self.subTest(lang=lang):
+                names = [f"{modifier.title()}Model" if modifier else "DefaultModel"
+                         for modifier in modifiers]
+                exported = "\n".join(f"{modifier} {kind} {name} {body}".lstrip()
+                                     for modifier, name in zip(modifiers, names))
+                # The same name can be declared by several templates in either order.
+                sdk_examples = (f"private {kind} {names[1]} {body}", exported,
+                                f"private {kind} {names[0]} {body}")
+                binding = "let" if lang == "swift" else "val"
+                app_example = "\n".join(f"{binding} model{index} = {name}{init}"
+                                        for index, name in enumerate(names))
+                findings, stats = self.scan_targets(lang, sdk, (app,), sdk_examples, app_example)
+                self.assertEqual(findings, [])
+                self.assertEqual(stats["k3_ctor_checked"], len(names))
+
+    def test_kotlin_private_declarations_and_import_alias_are_target_local(self):
+        sdk = '''import foo.Bar as LocalAlias
+class Bar
+private @Suppress("UNUSED") class Hidden(val x: Int)
+@Composable private fun HiddenComp(x: Int) {}
+private fun HiddenPlain(x: Int) {}
+private @Composable fun HiddenAnnotated(x: Int) {}
+val local: LocalAlias = Bar()
+val hidden = Hidden(1)
+fun draw() { HiddenComp(1); HiddenPlain(1); HiddenAnnotated(1) }
+'''
+        app = """val hidden = Hidden(1)
+val local: LocalAlias = Bar()
+fun draw() { HiddenComp(1); HiddenPlain(1); HiddenAnnotated(1) }"""
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",), (sdk,), app)
+        self.assertCountEqual([(f["target"], f["kind"], f["name"]) for f in findings],
+                              [("android-app", "K1", name) for name in
+                               ("Hidden", "LocalAlias", "HiddenComp", "HiddenPlain", "HiddenAnnotated")])
+
+    def test_rust_use_aliases_resolve_with_their_visibility(self):
+        sdk = """pub struct Inner;
+pub use crate::application::Inner as PublicAlias;
+pub use crate::application::Inner
+    as MultilineAlias;
+use crate::application::Inner as LocalAlias;
+pub use crate::{Inner as BracedAlias, nested::{Inner as NestedAlias}};
+pub(crate) use crate::{Inner as RestrictedAlias};
+fn local(_: LocalAlias, _: RestrictedAlias) {}
+"""
+        aliases = ("PublicAlias", "MultilineAlias", "BracedAlias", "NestedAlias", "LocalAlias", "RestrictedAlias")
+        uses = check_config._decl_type_uses(sdk, "rust")
+        self.assertEqual([name for name, _, context in uses if context == "import"], ["Inner"] * 6)
+        self.assertFalse(any(context == "cast" for _, _, context in uses))
+        app = "fn read(" + ", ".join("_: " + name for name in aliases) + ") {}"
+        findings, _ = self.scan_targets("rust", "rust-sdk", ("rust-app",), (sdk,), app)
+        self.assertCountEqual([(f["target"], f["kind"], f["name"]) for f in findings],
+                              [("rust-app", "K1", name) for name in ("LocalAlias", "RestrictedAlias")])
+
+    def test_rust_use_keeps_original_names_and_real_casts_visible(self):
+        code = """use crate::{MissingSource as BoundAlias, OtherMissing};
+use crate::utility as ModuleAlias;
+fn read(x: BoundAlias, _: ModuleAlias) { let _ = x as MissingCast; }
+"""
+        self.assertCountEqual(check_config._decl_type_uses(code, "rust"), [
+            ("MissingSource", 0, "import"), ("OtherMissing", 0, "import"),
+            ("BoundAlias", 2, "type"), ("ModuleAlias", 2, "type"), ("MissingCast", 2, "cast"),
+        ])
+        self.assertEqual([decl.name for decl in check_config._decl_parse(code, "rust")], ["BoundAlias"])
+
+    def test_rust_use_aliases_preserve_uniffi_declaration_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            producer = "rust-sdk/code-structures/rust/presentation/"
+            files = {
+                check_config.REGISTRY_FILE: ('[targets.rust-sdk]\nstatus = "active"\nlanguages = ["rust"]\n'
+                                             '[targets.kotlin-sdk]\nstatus = "active"\nlanguages = ["kotlin"]\n'),
+                "_cross_target/design-rules/dependencies.toml": '[dependency_flow.edges]\nkotlin-sdk = ["rust-sdk"]',
+                check_config.DECLARATIONS_ALLOW_FILE: "",
+                producer + "cabi.toml": 'body = """\nstruct InternalError;\nuse crate::InternalError as BeforeError;\n"""',
+                producer + "errors.toml": ('body = """\npub enum BeforeError { Closed }\npub enum AfterError { Busy }\n'
+                                           'pub use crate::InternalError as AliasOnlyError;\n"""'),
+                producer + "helpers.toml": 'body = """\nuse crate::InternalError as AfterError;\n"""',
+                "kotlin-sdk/code-structures/kotlin/api.toml": ('body = """\nval a: BeforeException = TODO()\n'
+                                                               'val b: AfterException = TODO()\n'
+                                                               'val c: AliasOnlyException = TODO()\n"""'),
+            }
+            for rel, content in files.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            findings, stats = check_config._decl_scan(check_config.Context(root, stack_root=root))
+            self.assertEqual([(f["target"], f["kind"], f["name"]) for f in findings],
+                             [("kotlin-sdk", "K1", "AliasOnlyException")])
+            for name in ("BeforeException", "AfterException"):
+                self.assertTrue(any(key[:4] == ("kotlin-sdk", name, "kotlin", "template")
+                                    and producer + "errors.toml:" in key[4] for key in stats["accepted"]))
+
+    def test_public_callable_overloads_remain_visible_in_either_order(self):
+        declarations = ("@Composable private fun Draw(x: Int) {}",
+                        "@Composable public fun Draw() {}")
+        for sdk in (declarations, declarations[::-1]):
+            with self.subTest(sdk=sdk):
+                findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",), sdk, "fun ui() { Draw() }")
+                self.assertEqual(findings, [])
+
+    def test_kotlin_annotations_preserve_private_visibility(self):
+        declarations = (
+            'private @Deprecated(message = "x", replaceWith = ReplaceWith("Y")) class Hidden(val x: Int)',
+            'private @[Suppress("UNUSED")] class Hidden(val x: Int)',
+            'private @Suppress("UNUSED")class Hidden(val x: Int)',
+            'private @MyAnn<String> class Hidden(val x: Int)',
+            'private @Deprecated(message = "x", replaceWith = ReplaceWith("Y")) fun Hidden(x: Int) {}',
+            'private @[Composable Suppress("UNUSED")] fun Hidden(x: Int) {}',
+            'private @Composable()fun Hidden(x: Int) {}',
+            'private inner class Hidden(val x: Int)',
+            'private @Suppress("UNUSED") inner class Hidden(val x: Int)',
+            'private @`MyAnn` class Hidden(val x: Int)',
+            'private @`MyAnn` fun Hidden(x: Int) {}',
+            'private @pkg.`My Ann`<String>() fun Hidden(x: Int) {}',
+            'private @receiver:MyAnn fun String.Hidden() {}',
+            'private @ MyAnn fun Hidden() {}',
+            'private @ MyAnn class Hidden',
+            'private @ pkg . MyAnn class Hidden',
+            'private @ [MyAnn] class Hidden',
+            'private @ MyAnn class `Hidden`',
+        )
+        for declaration in declarations:
+            with self.subTest(declaration=declaration):
+                use = "val example = Hidden(1)"
+                findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",),
+                                                (declaration + "\n" + use,), use)
+                self.assertEqual([(f["target"], f["kind"]) for f in findings if f["name"] == "Hidden"],
+                                 [("android-app", "K1")])
+
+    def test_kotlin_callable_with_nested_generic_bound(self):
+        declaration = "public fun <T : List<String>> PublicGen(x: T) {}"
+        use = "fun call(x: List<String>) { PublicGen(x) }"
+        allow = '[language.kotlin.stdlib]\nreason = "Kotlin collections"\nnames = ["List"]\n'
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",), (declaration, use), use, allow)
+        self.assertEqual(findings, [])
+
+    def test_kotlin_extension_receivers_export_the_callable(self):
+        for receiver in ('((Int) -> Unit)', '((Int) -> Unit)?', '<T> ((T) -> Unit)',
+                         '@Suppress("UNUSED") String', '<T : List<String>> (@Suppress("UNUSED") T)',
+                         '@`My Ann`<String>() String', '@[Suppress("UNUSED")] String', 'String',
+                         '@MyAnn ("x") String', '@MyAnn <Int> String', '@MyAnn ((Int) -> Unit)',
+                         '@ MyAnn String', '@ [MyAnn] String', '@pkg . MyAnn String',
+                         '@receiver:MyAnn String', '@receiver : [MyAnn] String',
+                         '`MyReceiver`', 'pkg.`MyReceiver`'):
+            with self.subTest(receiver=receiver):
+                findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",),
+                                                (f'public fun {receiver}.PublicGen() {{}}',),
+                                                'fun call() { PublicGen(); MissingGen() }')
+                self.assertEqual([(f["kind"], f["name"]) for f in findings if f["target"] == "android-app"],
+                                 [("K1", "MissingGen")])
+
+    def test_kotlin_backticked_callable_name_resolves_only_as_a_callable(self):
+        declarations = ("fun String.`PublicGen`() {}", "private fun String.`PrivateGen`() {}")
+        use = "fun call() { PublicGen(); PrivateGen() }\nval value: PublicGen = TODO()"
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",), declarations, use)
+        self.assertCountEqual([(f["kind"], f["name"]) for f in findings if f["target"] == "android-app"],
+                              [("K1", "PrivateGen"), ("K1", "PublicGen")])
+
+    def test_kotlin_annotated_primary_constructor_checks_call_labels(self):
+        for prefix in ('@Deprecated(message = "x", replaceWith = ReplaceWith("Y")) ',
+                       '@[Suppress("UNUSED")] ', '@MyAnn<String> ', '@Suppress("UNUSED")',
+                       '@`Some Ann`<List<String>>() internal ', '@MyAnn ("x") ', '@MyAnn<String> ("x") ',
+                       '@MyAnn\n("x") ', '@MyAnn <String>("x") ', '@ MyAnn ',
+                       '@ [MyAnn] ', '@pkg . MyAnn '):
+            with self.subTest(prefix=prefix):
+                findings, stats = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",),
+                                                    (f'class MyBox {prefix}constructor(val value: Int)',),
+                                                    'val a = MyBox(value = 1)\nval b = MyBox(bogusArg = 1)')
+                app = [f for f in findings if f["target"] == "android-app"]
+                self.assertEqual([(f["kind"], f["name"]) for f in app], [("K3", "bogusArg")])
+                self.assertEqual(stats["k3_ctor_checked"], 1)
+
+    def test_kotlin_backticked_types_keep_visibility_and_constructor_labels(self):
+        sdk = """class `MyBox`(val value: Int)
+private @ MyAnn class `Hidden`
+interface `MyInterface`
+object `MyObject`
+typealias `MyAlias` = MyBox
+private class `when`(val value: Int)
+interface `lower interface`
+object `companion object`
+typealias `odd name` = MyBox"""
+        declarations = {d.name: d for d in check_config._decl_parse(sdk, "kotlin")}
+        self.assertEqual({name: (d.kind, d.exported) for name, d in declarations.items()}, {
+            "MyBox": ("class", True), "Hidden": ("class", False),
+            "MyInterface": ("interface", True), "MyObject": ("object", True), "MyAlias": ("typealias", True),
+            "when": ("class", False), "lower interface": ("interface", True),
+            "companion object": ("object", True), "odd name": ("typealias", True),
+        })
+        self.assertEqual(declarations["MyBox"].inits, [(["value"], {"value"})])
+        self.assertEqual(declarations["when"].inits, [(["value"], {"value"})])
+        self.assertEqual(declarations["odd name"].bases, {"MyBox"})
+        for rhs in ("UnknownType", "`UnknownType`"):
+            with self.subTest(rhs=rhs):
+                self.assertEqual(check_config._decl_type_uses(f"typealias `AliasType` = {rhs}", "kotlin"),
+                                 [("UnknownType", 0, "typealias")])
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("android-app",), (sdk,),
+                                        "val a = MyBox(value = 1)\nval b = MyBox(wrong = 2)\nval h: Hidden = TODO()")
+        self.assertCountEqual([(f["kind"], f["name"]) for f in findings if f["target"] == "android-app"],
+                              [("K3", "wrong"), ("K1", "Hidden")])
+
+    def test_kotlin_import_alias_is_local_and_real_casts_remain_visible(self):
+        for statement in ("import a.b.Orig as LocalAlias", "import a.b.Orig\n as LocalAlias",
+                          "import a.b.Orig as\n LocalAlias", "import a.b.`Orig` as `LocalAlias`",
+                          "import a . b .\n`Orig`\n as\n `LocalAlias`"):
+            with self.subTest(statement=statement):
+                declarations = check_config._decl_parse(statement, "kotlin")
+                self.assertEqual([(d.name, d.kind, d.exported) for d in declarations],
+                                 [("LocalAlias", "typealias", False)])
+                code = statement + "\nval x = other as LocalAlias\nval y = other is RealType"
+                import_line = statement[:statement.index("Orig")].count("\n")
+                cast_line = statement.count("\n") + 1
+                self.assertCountEqual(check_config._decl_type_uses(code, "kotlin"),
+                                      [("Orig", import_line, "import"), ("LocalAlias", cast_line, "cast"),
+                                       ("RealType", cast_line + 1, "cast")])
+        code = """import a.b.KnownType.member
+import a.b.`OwnerType`.*
+import a.OuterType.InnerType.member as memberAlias
+import a.b.lowercase as LocalAlias
+import a.b.CONSTANT"""
+        self.assertCountEqual(check_config._decl_type_uses(code, "kotlin"),
+                              [("KnownType", 0, "import"), ("OwnerType", 1, "import"), ("InnerType", 2, "import")])
+        for path in ("a.b.MyBox", "a.b.`when`"):
+            with self.subTest(path=path):
+                declarations = check_config._decl_parse(f"import {path} as `odd name`", "kotlin")
+                self.assertEqual([(d.name, d.kind, d.exported) for d in declarations],
+                                 [("odd name", "typealias", False)])
+        self.assertEqual(check_config._decl_parse("import a.b.lowercase as `odd name`", "kotlin"), [])
+
+    def test_kotlin_import_members_and_same_line_aliases(self):
+        code = ("import a.b.MyType.MY_CONST\nimport a.b.Orig as LocalAlias; import c.d.Other as SecondAlias\n"
+                "import TopLevelType as TopAlias\nimport a.b.`OuterType`.InnerType.`OTHER_CONST`\n"
+                "val v = other as SecondAlias")
+        self.assertCountEqual([(d.name, d.exported) for d in check_config._decl_parse(code, "kotlin")],
+                              [("LocalAlias", False), ("SecondAlias", False), ("TopAlias", False)])
+        self.assertCountEqual(check_config._decl_type_uses(code, "kotlin"),
+                              [("MyType", 0, "import"), ("Orig", 1, "import"), ("Other", 1, "import"),
+                               ("TopLevelType", 2, "import"), ("InnerType", 3, "import"), ("SecondAlias", 4, "cast")])
+
+    def test_kotlin_backticked_type_use_positions(self):
+        code = ("val x: `MyType` = `MyType`(1)\nval y: List<`MyElement`> = `MyType`.create()\n"
+                "val k = `MyType`::class\nclass Child : `MyBase`()\n"
+                "class `DeclaredOnly`(val x: Int)\nval z = obj.`MemberCall`()")
+        self.assertCountEqual(check_config._decl_type_uses(code, "kotlin"),
+                              [("MyType", 0, "type"), ("MyType", 0, "ctor"), ("List", 1, "type"),
+                               ("MyElement", 1, "generic"), ("MyType", 1, "receiver"), ("MyType", 2, "metatype"),
+                               ("MyBase", 3, "type"), ("MyBase", 3, "ctor")])
+
+    def test_example_notes_keep_only_fenced_code(self):
+        content = '''[examples]
+notes = """
+The registry exposes its constants: `RegistryValues.SAMPLE` is generated.
+"""
+sample_file = """val x: `SampleType` = create()"""
+[examples.more]
+notes = """
+A note about the sample: `IgnoredType`.
+```kotlin
+val f: `FencedType` = create()
+```
+"""
+[examples.short]
+notes = "A note about a call: `IgnoredType`.create()"
+sample_file = "val s: `SingleLineType` = create()"
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "examples.toml"
+            path.write_text(content, encoding="utf-8")
+            snippets = check_config._decl_snippets(path, path.name, "kotlin-app", ["kotlin"])
+        uses = [(name, snippet.line + offset) for snippet in snippets if snippet.lang
+                for name, offset, _ in check_config._decl_type_uses(snippet.text, snippet.lang)]
+        self.assertCountEqual(uses, [("SampleType", 5), ("FencedType", 10), ("SingleLineType", 15)])
+
+    def test_swift_attributes_and_modifiers_preserve_private_visibility(self):
+        for declaration in ('private @available(iOS 17, *) struct Hidden { let x: Int }',
+                            'fileprivate @objc(HiddenObj) class Hidden {}',
+                            'private distributed actor Hidden {}', 'private nonisolated class Hidden {}'):
+            with self.subTest(declaration=declaration):
+                use = "func read(_ x: Hidden) {}"
+                findings, _ = self.scan_targets("swift", "swift-sdk", ("swift-app",), (declaration, use), use)
+                self.assertEqual([(f["target"], f["kind"]) for f in findings if f["name"] == "Hidden"],
+                                 [("swift-app", "K1")])
+
+
+class BoundaryLexerTests(unittest.TestCase):
+    def assert_boundary_cases(self, path, cases, diagnostic=None):
+        stack = Path(check_config.__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / path
+            fixture.parent.mkdir(parents=True)
+            fixture.touch()
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            subprocess.run(["git", "add", path], cwd=tmp, check=True)
+            for code in cases:
+                with self.subTest(path=path, code=code):
+                    fixture.write_text(code + "\n", encoding="utf-8")
+                    result = subprocess.run(
+                        ["bash", stack / "repo-scripts/check_boundaries.sh"], cwd=tmp,
+                        env={**os.environ, "HACHI_STACK_ROOT": str(stack)}, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(result.returncode, int(diagnostic is not None), result.stdout)
+                    if diagnostic is None:
+                        self.assertEqual(result.stdout.strip(), "check-boundaries: OK")
+                    else:
+                        self.assertIn(diagnostic, result.stdout)
+                        self.assertIn("check-boundaries: 1 violation(s)", result.stdout)
+
+    def test_import_and_alias_slash_contexts(self):
+        for path, statement, diagnostic in (
+            ("web/apps/portal/src/a.ts", 'import { Secret } from "../../../../backend/src"',
+             "import specifier '../../../../backend/src'"),
+            ("web/apps/portal/vite.config.ts",
+             'export default { resolve: { alias: { "@evil": "../../../backend/src" } } }',
+             "Vite alias '../../../backend/src'"),
+        ):
+            prefixes = lexer_cases("import-prefix", "js-import-prefix")
+            self.assert_boundary_cases(path, (after_prefix(p, statement) for p in prefixes), diagnostic)
+        self.assert_boundary_cases("web/apps/portal/src/a.js", lexer_cases("js-local", "js-ts-local"))
+        self.assert_boundary_cases("web/apps/portal/src/a.ts", lexer_cases("ts-local", "js-ts-local"))
+
+    def test_javascript_function_and_class_expression_division(self):
+        statement = 'import { Secret } from "../../../../backend/src"'
+        self.assert_boundary_cases("web/apps/portal/src/a.js",
+                                   (after_prefix(p, statement) for p in lexer_cases("js-import-prefix")),
+                                   "import specifier '../../../../backend/src'")
+
+    def test_vite_assertions_and_runtime_comparisons(self):
+        self.assert_boundary_cases("web/apps/portal/vite.config.ts", lexer_cases("vite-source"),
+                                   "Vite alias '../../../backend/src'")
+        for group, diagnostic in (("vite", "Vite alias '../../../backend/src'"), ("vite-local", None)):
+            cases = (f'export default {{ resolve: {{ alias: {expr}, customRoot: "../../../outside" }} }};'
+                     for expr in lexer_cases(group))
+            self.assert_boundary_cases("web/apps/portal/vite.config.ts", cases, diagnostic)
+        cases = (f"export default {{ resolve: {{ alias: {expr} }} }};" for expr in lexer_cases("vite-type-import"))
+        self.assert_boundary_cases("web/apps/portal/vite.config.ts", cases, "import specifier '../../../backend/src'")
+
+    def test_gradle_grouped_branch_and_infix_receivers(self):
+        for group, diagnostic in (("gradle", ":sdk:testing is a test-only sdk project"), ("gradle-local", None)):
+            cases = (f"dependencies {{ testImplementation({expr}) }}" for expr in lexer_cases(group))
+            self.assert_boundary_cases("android/app/build.gradle.kts", cases, diagnostic)
+
+    def test_imports_and_aliases_after_statement_boundaries(self):
+        division = '\nconst ratio = total\n  / 2; const sep = "/"; '
+        prefixes = [decl + division for decl in OBJECT_SIGNATURES]
+        prefixes.extend(code + "\n" for code in statement_regex_cases('/`/.test("x")'))
+        self.assert_boundary_cases("web/apps/portal/src/a.ts",
+                                   (p + 'import { Secret } from "../../../../backend/src"' for p in prefixes),
+                                   "import specifier '../../../../backend/src'")
+        alias = 'export default { resolve: { alias: { "@evil": "../../../backend/src" } } }'
+        self.assert_boundary_cases("web/apps/portal/vite.config.ts",
+                                   (OBJECT_SIGNATURES[0] + division + alias,
+                                    'type Handler = () => void\ntype Alias = number\n/`/.test("x")\n' + alias),
+                                   "Vite alias '../../../backend/src'")
+
+    def test_vite_generic_calls_and_comparisons(self):
+        target = '{ "@evil": "../../../backend/src" }'
+        expressions = [f"{callee}<string, string>({target})" for callee in
+                       ("getBuilder()", "builders[0]", "buildAliases!", "buildAliases?.", "(buildAliases)")]
+        expressions.extend((
+            f"buildAliases<-1, string>({target})", f"buildAliases<<T = string>(x: T) => T, string>({target})",
+            f"isProd ? {{}} as Record<string, -1> : {target}",
+            f"a < [buildAliases({target})].length | b > (0) ? {{}} : {{}}",
+            f'a < {target}["@evil"].length & b > (0) ? {{}} : {{}}',
+            'a < [{ find: "@evil", replacement: "../../../backend/src" }].length * 1 > (0) ? {} : {}',
+        ))
+        self.assert_boundary_cases("web/apps/portal/vite.config.ts",
+                                   (f"export default {{ resolve: {{ alias: {expr} }} }};" for expr in expressions),
+                                   "Vite alias '../../../backend/src'")
+        self.assert_boundary_cases("web/apps/portal/vite.config.ts", (
+            'export default { alias: getBuilder()<"../../../backend/src", -1>({}) }',
+            'export default { alias: a < [buildAliases({ x: "./local" })].length * 2 > (0), other: "../../../outside" }',
+        ))
+
+    def test_gradle_nonnull_and_grouped_configuration_calls(self):
+        project = '(project(":sdk:testing"))'
+        expressions = [receiver + project for receiver in (
+            "implementation!!", '"implementation"!!', '\n  "implementation"!!\n    ',
+            '("implementation"!!).invoke', '("implementation"!!)', '(("implementation")!!).invoke',
+            '"implementation"!!!!.invoke',
+        )]
+        expressions.extend((
+            f'if (true) ("implementation"){project} else project(":sdk:kernel")',
+            f'if (false) project(":sdk:kernel") else ("implementation"){project}',
+            f'if (true) (implementation).invoke{project} else project(":sdk:kernel")',
+        ))
+        self.assert_boundary_cases("android/app/build.gradle.kts",
+                                   (f"dependencies {{ testImplementation({expr}) }}" for expr in expressions),
+                                   ":sdk:testing is a test-only sdk project")
+        self.assert_boundary_cases("android/app/build.gradle.kts", (
+            f'dependencies {{ testImplementation({factory}("implementation"!!)!!{project}) }}'
+            for factory in ("factory", "getFactory()", "factory!!")
+        ))
+
+
+class RepositoryScriptTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+
+    def check_script(self, name, expected, *args):
+        stack = Path(check_config.__file__).resolve().parent.parent
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        result = subprocess.run(["bash", stack / "repo-scripts" / name, *args], cwd=self.root,
+                                env={**os.environ, "HACHI_STACK_ROOT": str(stack)}, text=True,
+                                capture_output=True)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result.stdout.splitlines()
+
+    def test_kotlin_annotations_preserve_top_level_type_counts(self):
+        directory = self.root / "android/app/src/main/kotlin"
+        directory.mkdir(parents=True)
+        annotations = ('@MyAnn<String>', '@[Suppress("UNUSED")]', '@`MyAnn`',
+                       '@field:pkg.`My Ann`<List<String>>("v")', '@[Suppress("v")\n Other([1, 2])]',
+                       '@MyAnn<\nList<String>>\n("v")')
+        expected = []
+        for private in (True, False):
+            for index, annotation in enumerate(annotations):
+                path = directory / f"Example{index}.kt"
+                code = ("private " if private else "") + annotation + " class A\nclass B\n"
+                path.write_text(code, encoding="utf-8")
+                if not private:
+                    expected.append(f"{path.relative_to(self.root)}:{len(code.splitlines())}: "
+                                    "more than one top-level non-private type declaration")
+            lines = self.check_script("check_module_files.sh", 0 if private else 1)
+            self.assertCountEqual(lines, ["check_module_files: no violations"] if private else expected)
+
+    def test_module_files_with_crlf(self):
+        files = {
+            "src/mod.rs": "pub mod a;\npub use a::Foo;",
+            "src/lib.rs": "pub mod a;\nuniffi::setup_scaffolding!();",
+            "pkg/__init__.py": '"""Doc."""\nfrom .a import b\n__all__ = ["b"]',
+            "subpkg/__init__.py": "from .a import b, \\\n    c",
+            "Private.kt": "private\nclass A {}\nclass B {}",
+        }
+        for name, source in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source + "\n", encoding="utf-8", newline="\r\n")
+        self.assertEqual(self.check_script("check_module_files.sh", 0), ["check_module_files: no violations"])
+
+        expected = []
+        for i, head in enumerate(("class\nA", "@field:\nMyAnn class A", "@\nMyAnn class A", "@pkg.\nMyAnn class A")):
+            name = f"Public{i}.kt"
+            (self.root / name).write_text(head + " {}\nclass B {}\n", encoding="utf-8", newline="\r\n")
+            expected.append(f"{name}:3: more than one top-level non-private type declaration")
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1), expected)
+
+    def test_kotlin_backticked_names_mask_structural_characters(self):
+        expected = []
+        for i, symbol in enumerate(("{", "}", ";", "//", "/*")):
+            name = f"Names{i}.kt"
+            (self.root / name).write_text(f"fun `a {symbol} b`() {{}}\nclass A {{}}\nclass B {{}}\n", encoding="utf-8")
+            expected.append(f"{name}:3: more than one top-level non-private type declaration")
+        (self.root / "Interpolation.kt").write_text(
+            'val s = "${`unclosed { brace`}"\nclass A {}\nclass B {}\n', encoding="utf-8")
+        expected.append("Interpolation.kt:3: more than one top-level non-private type declaration")
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1), expected)
+
+    def test_apple_release_names_in_build_files(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        (cfg / "project.toml").write_text('name = "acme"\ndisplay_name = "Acme"\nenv_prefix = "ACME"\n'
+                                         'c_prefix = "acme"\n', encoding="utf-8")
+        forms = ["Acme-DeveloperID.entitlements", "Acme-MAS.entitlements", "Acme.xcarchive", "Acme.app", "Acme.zip"]
+        forms += [name + suffix for name in ("Acme", "AcmeWatch")
+                  for suffix in (".xcodeproj", ".xcworkspace", ".xctestplan", ".entitlements")]
+        build = self.root / "Justfile"
+        allowed = forms + ["acme.app.android", "acme.app.feature", "acme.app.feature.debug",
+                           "acme.xcscheme", "acme-watch.xcscheme", "acme-watch", "Watch/AcmeWatch.app",
+                           "xcodebuild -scheme acme-watch -testPlan AcmeWatch", "AcmeWatchShell",
+                           "acme.sdk", "acme.sdk.android", "acme.wear", "acme.wear.feature.debug",
+                           "acme.desktop", "acme.graphics.library", "acme.sdk.bakery"]
+        build.write_text("\n".join(allowed) + "\n", encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+        rejected = [form + ".bak" for form in forms] + [
+            "acme.app.bak", "acme.app", "acme.xcscheme.bak", "acme-watch.xcscheme.bak",
+            "MyAcme.app", "foo-Acme.zip", "foo-acme.app.android",
+            "foo-AcmeWatch.xcodeproj", "xcodebuild -testPlan AcmeWatch.bak", "acmeWatch", "ACMEWATCH",
+            "acme.zip", "acme.xcarchive", "acme.xcodeproj", "ACME.ZIP", "Acme.xcscheme", "Acme-watch.xcscheme",
+            "acme.app.android.bak", "acme.app.bak.android", "foo-acme.sdk", "acme.sdk.bak",
+            "acme.wear.bak", "acme.desktop.bak", "acme.graphics.library.bak", "acme.sdk.debug.bak",
+            "acme.sdk.bak.debug", "foo-acme.wear", "foo-acme.desktop", "foo-acme.graphics.library",
+        ]
+        prose = forms + ["The Acme release.", "acme.app", "acme-watch", "xcodebuild -scheme acme-watch"]
+        build.write_text("\n".join(rejected) + "\n", encoding="utf-8")
+        (self.root / "notes.md").write_text("\n".join(prose) + "\n", encoding="utf-8")
+        lines = self.check_script("rename.sh", 1, "--check")
+        self.assertCountEqual(lines[:-1], [f"{file}:{line}:{value}" for file, values in
+                              (("Justfile", rejected), ("notes.md", prose)) for line, value in enumerate(values, 1)])
+
+    def test_kotlin_annotation_and_newline_token_boundaries(self):
+        declarations = (
+            "data@MyAnn class A(val x: Int)\nclass B {}",
+            "public@MyAnn class A {}\nclass B {}",
+            "data@MyAnn()class A(val x: Int)\nclass B {}",
+            "public@MyAnn<Int>class A {}\nclass B {}",
+            "internal@MyAnn object A\nobject B",
+            "class\nA {}\nclass\nB {}",
+            "@ MyAnn class A {}\nclass B {}",
+            "@field: [MyAnn] class A {}\nclass B {}",
+            "@field :MyAnn class A {}\nclass B {}",
+            "@field : [MyAnn] class A {}\nclass B {}",
+            "@pkg . MyAnn class A {}\nclass B {}",
+            "@field:\nMyAnn class A {}\nclass B {}",
+            "@\nMyAnn class A {}\nclass B {}",
+            "@field\n : pkg\n .\n MyAnn class A {}\nclass B {}",
+            "interface\nA {}\nobject\nB {}",
+        )
+        expected = []
+        for private in (True, False):
+            for i, declaration in enumerate(declarations):
+                if private:
+                    declaration = "private " + re.sub(r"^(?:public|internal)", "", declaration)
+                name = f"Types{i}.kt"
+                (self.root / name).write_text(declaration + "\n", encoding="utf-8")
+                if not private:
+                    expected.append(f"{name}:{len(declaration.splitlines())}: "
+                                    "more than one top-level non-private type declaration")
+            lines = self.check_script("check_module_files.sh", 0 if private else 1)
+            self.assertCountEqual(lines, ["check_module_files: no violations"] if private else expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

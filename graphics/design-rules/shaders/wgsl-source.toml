@@ -1,0 +1,124 @@
+# ============================================================
+# DESIGN RULE: The WGSL source
+# ============================================================
+# Applies to: graphics/shaders/ and every WGSL file (graphics.md §4.4, §6.1, §12.6; L-154). One
+# source language, one file per kind, a // header and a binding layout that equals the kind's.
+# Source: graphics.md §4.4, §6.4, §12.6; design-rules/shaders/naga-translation.toml.
+
+[metadata]
+rule_id = "wgsl-source"
+layer = "shaders"
+category = "source"
+severity = "error"
+applies_to = ["renderer", "binding"]
+version = "1.0.0"
+
+[rule]
+name = "One WGSL source per PipelineKind, portable across the three back ends"
+description = """
+WGSL is the only shader language of this target. A render kind has
+graphics/shaders/render/{render_kind}.wgsl with vs_main and fs_main; a compute kind has
+graphics/shaders/compute/{compute_kind}.wgsl with cs_main. Each file carries a // header block (the
+wgsl-module comment structure), a // line above each entry point and each binding, and no
+stakeholder block in its generated output. The source avoids the features a back end cannot
+translate: no float atomics, no subgroup operations, f16 only behind a capability. Every binding
+matches the layout the kind declares in graphics-domain.
+"""
+
+[layout]
+render = "graphics/shaders/render/{render_kind}.wgsl, entry points vs_main and fs_main"
+compute = "graphics/shaders/compute/{compute_kind}.wgsl, entry point cs_main, @workgroup_size(64)"
+header = "// Pipeline, // Entry Points, // Bindings, // Inputs & Outputs, // Portability and, for compute, // Reference"
+binding_lines = "one // line per binding above its declaration, naming group, binding, type and read or read-write"
+no_block_comment = "No /* */ block comment: a // header survives every preprocessor and minifier the build uses (§6.2)"
+one_kind = "A file declares exactly one kind's pipeline; two kinds never share a source"
+
+[portability]
+no_float_atomics = "No float atomics anywhere; a reduction is a fixed-order CPU reference and a GPU pass with the same order"
+no_subgroups = "No subgroup operations: not every back end can translate them"
+f16 = "f16 only behind a capability the device reports; at launch the shaders use f32"
+no_backend_intrinsic = "No back end's extension or intrinsic; the source is plain WGSL"
+no_texture = "No text or font sampling; label anchors are returned to the host (L-154, D7)"
+limits = "A storage buffer's size stays within the device's max_storage_buffer_bytes; the core splits a job first (§10.3)"
+
+[bindings]
+layout_source = "graphics-domain's kind declaration is the one layout; the WGSL repeats its group and binding numbers, kept equal by cargo xtask check (D10), and its entry points use every binding it declares, since WebGPU's automatic layout leaves an unused one out; a storage array whose element the host lays out (Bin2d's BinInput records and atomic u32 bins) repeats that layout member for member"
+uniform = "the job's UniformBlock or the draw's uniforms, at the group and binding the kind declares; its WGSL type needs at most UNIFORM_BLOCK_BYTES (256), the slot both backends bind"
+storage = "a compute job's reads and writes are storage buffers with the access its reads/writes list declares"
+no_dynamic = "no bind group is created on the fly by the shader; the renderer owns the layout"
+
+[enforcement]
+xtask = "cargo xtask build-shaders parses and validates every file; cargo xtask check fails a kind with no source, a source with no kind, a binding-layout mismatch (any bound binding no entry point uses included, declared or surplus), a Bin2d storage element unlike the host's record or atomic bin, a uniform over UNIFORM_BLOCK_BYTES and a workgroup-size mismatch"
+drift = "just check-drift regenerates the SPIR-V and the normalised WGSL and diffs them (§2.4)"
+goldens = "the cross-backend golden proves the WGSL behaves the same through both translations (§15.2)"
+
+[quick_check]
+check = """
+- Is every source WGSL, with one file per PipelineKind and the right entry points?
+- Does each file carry the // header and a // line per entry point and binding?
+- Are the binding numbers equal to the kind's layout in graphics-domain?
+- Is there no float atomic, subgroup operation or unconditional f16?
+- Is there no /* */ block comment and no text sampling?
+- Does a source change come with regenerated, committed outputs?
+"""
+
+[example]
+code = '''
+// graphics/shaders/compute/bin_2d.wgsl
+// Pipeline: Compute(ComputeKind::Bin2d)
+// Entry Points: cs_main
+// Bindings: group 0, binding 0, storage array<BinInput>, read; group 0, binding 1, storage
+// array<atomic<u32>>, read-write; group 0, binding 2, uniform Bin2dParams
+// Inputs & Outputs: grid rows and columns, and the dispatch's split [base, base + count), in the
+// uniform block; 7x24 atomic u32 bins, zero-filled by the operation's first job
+// Portability: no float atomics, no subgroups, f16 behind a capability
+// Reference: graphics_application::compute::reference::bin_2d
+struct BinInput {
+    day: u32,
+    hour: u32,
+    value: u32,
+}
+
+struct Bin2dParams {
+    rows: u32,
+    columns: u32,
+    base: u32,
+    count: u32,
+}
+
+// Binding: group 0, binding 0, storage array<BinInput>, read.
+@group(0) @binding(0) var<storage, read> input: array<BinInput>;
+// Binding: group 0, binding 1, storage array<atomic<u32>>, read-write.
+@group(0) @binding(1) var<storage, read_write> bins: array<atomic<u32>>;
+// Binding: group 0, binding 2, uniform Bin2dParams, read.
+@group(0) @binding(2) var<uniform> params: Bin2dParams;
+
+// Compute entry point: bins one record of this dispatch's split per invocation into its cell.
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params.count) { return; }   // the split's own records, never a stale tail
+    let index = params.base + id.x;
+    if (index >= arrayLength(&input)) { return; }   // WorkList::check proved the split fits
+    let element = input[index];
+    if (element.day >= params.rows || element.hour >= params.columns) { return; }
+    let cell = element.day * params.columns + element.hour;
+    atomicAdd(&bins[cell], element.value);   // integer atomics only; no float atomic exists
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.4, §6.4 and §12.6",
+  "comment-structures/shaders/wgsl-module.toml",
+  "design-rules/shaders/naga-translation.toml",
+]
+do = [
+  "write one WGSL file per kind with the // header and per-binding lines",
+  "keep the bindings equal to the kind's declared layout",
+  "avoid float atomics, subgroups and unconditional f16",
+]
+never = [
+  "write a second shader language or a second source per backend",
+  "use a back end's intrinsic or sample text",
+  "let a binding number disagree with graphics-domain",
+]

@@ -1,0 +1,516 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "entry_actor"
+layer = "composition_root"
+description = '''
+The public entry: a `public actor {swift_module_prefix}` in `Sources/{swift_module_prefix}/`, the only global the SDK allows (`public static let shared`). `initialize(config:) async throws` awaits the seven phases, `state` is read through `SdkStateStream`, `shutdown()` is idempotent, and one `nonisolated let` per public surface exposes a `Sendable` surface object. It stores no `UIApplication`; the only platform object is the Application Support directory URL.
+
+The actor is the one type a host names. It owns no domain rule: it starts the tree, hands out the surfaces the tree built and stops the tree. A surface call never re-enters the actor, because each surface is `nonisolated` and holds its own dependencies; that keeps a loan read off the actor's executor and off the main thread.
+
+A second `initialize` while the SDK is running, starting, failed or shutting down is a programming error, not a mode: it throws `conflict(code: ErrorCodes.coreAlreadyCreated)` and leaves the first tree running. `shutdown()` is safe from any task and after a failed start, so a host recovers by calling `shutdown()` once and starting again: `initialize` after `shutdown()` starts a new generation with a fresh task tree, and nothing of the previous generation runs in it.
+
+`state` is a stream, not a stored enum, so a host that starts late still reads the current value first. The actor writes `.starting` before phase one, `.ready` after `SurfaceGates` opens, `.failed` with the mapped error and `.shutDown` once; no other type writes it.
+
+The actor stores no `UIApplication` and no view. The only platform object it holds is the Application Support directory URL, which `CorePhase` passes to the core for the store; a test can replace it with a temporary directory.
+'''
+swift_type = "actor"
+file_pattern = "{swift_module_prefix}.swift"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "public"
+declaration = "actor"
+name_pattern = "{swift_module_prefix}"
+body = '''
+public actor {swift_module_prefix} {
+    public nonisolated let loans: Loans
+    public nonisolated let holds: Holds
+    public nonisolated let fines: Fines
+    public nonisolated let receipts: Receipts
+    public nonisolated let approvals: Approvals
+
+    /// The product's account operations.
+    public nonisolated let members: any Members
+
+    /// The product's redacted diagnostic log.
+    public nonisolated let diagnostics: any Diagnostics
+
+    private nonisolated let snapshots = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
+
+    package init() {
+        let gates = SurfaceGates.makeInitial(snapshots)
+        self.loans = gates.loans
+        self.holds = gates.holds
+        self.fines = gates.fines
+        self.receipts = gates.receipts
+        self.approvals = gates.approvals
+        self.members = gates.members
+        self.diagnostics = gates.diagnostics
+    }
+
+    public nonisolated var state: SdkStateStream<SdkState> { ... }
+    public func initialize(config: SdkConfig) async throws { ... }
+    public func shutdown() async { ... }
+    public nonisolated var isInitialized: Bool { ... }
+    public nonisolated var version: SdkVersion { ... }
+    public nonisolated var coreVersion: String { ... }
+    public nonisolated var capabilities: Set<Capability> { ... }
+
+    public static let shared = {swift_module_prefix}()
+}
+'''
+notes = '''
+The app binds its product facade accessors from the emitted public properties. For the library product, `{members_surface}` resolves to `members` (Members) and `{diagnostics_surface}` to `diagnostics` (Diagnostics). The host dependency named `account` receives `sdk.members`.
+
+One actor, one `static let shared`, one `nonisolated let` per surface and two lifecycle methods. `initialize` is `async throws` and awaits every phase; a second call throws `conflict(code: ErrorCodes.coreAlreadyCreated)`. The surfaces are created by `SurfaceGates` before `initialize` returns.
+
+`shared` is the only global the SDK allows. It is a `let`, so a test cannot swap it; a test builds its own `{swift_module_prefix}()` and injects an `SdkConfig` with a temporary Application Support directory.
+
+The surfaces are `nonisolated let` because they are `Sendable` values with their own locks. Reading `sdk.loans` does not hop to the actor; only `initialize` and `shutdown` are isolated; the five read-only members are `nonisolated` so a host can read them outside the actor.
+
+The five read-only members are computed over the actor's `nonisolated let` fields, so they need no lock. `version` is the package version, `coreVersion` is the native library's, and `capabilities` is the frozen set `CorePhase` reads once; all three are stable after `.ready` and return a neutral value before it.
+'''
+
+# ============================================================
+# CONFORMANCES
+# ============================================================
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+The actor is `Sendable` by construction; every surface is `Sendable`.
+
+No `@unchecked Sendable` is allowed: a surface that holds a lock is still checked, and the compiler must see the lock wrapper as `Sendable`. The actor is never `@MainActor`; a main-actor facade would put start-up on the main thread and every phase awaits the disk.
+
+`SdkStateStream` is `Sendable` and its element `SdkState` is a `Sendable` enum, so a host may read the stream from any task. The facade does not conform to `ObservableObject`: the stream is the one observation path and a second path would race it.
+'''
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+
+[annotations]
+standard = []
+opt_in = []
+notes = '''
+None. The actor carries no attribute: no `@MainActor`, no `@available`, no `@objc`. The type is public from the package's first version; version gating lives on the members that need it, not on the facade.
+
+`@unchecked Sendable` is never used. A type that needs it is a wrapper with a lock, and the lock type is already `Sendable`; the attribute would hide a real race from the checker.
+
+The package's strict-concurrency setting is a build flag, not an annotation on this file. `nonisolated` on a surface is a keyword, not an attribute, and it is written on every surface property.
+'''
+
+# ============================================================
+# LIFECYCLE
+# ============================================================
+
+[lifecycle]
+initialize = "async throws; awaits Config, Observability, Scope, Components, Keychain, NativeLibrary and Core in order"
+state = "`SdkStateStream<SdkState>`; `.idle`, `.starting`, `.ready`, `.failed(SdkError)`, `.shutDown`"
+shutdown = "idempotent; cancels the tree, stops capture, removes observers, closes the core"
+second_call = "throws `conflict(code: ErrorCodes.coreAlreadyCreated)` while the SDK is running, starting, failed or shutting down"
+failed_start = "`.failed(SdkError)`; the host calls `shutdown()` before it retries, and a new instance may start"
+restart = "`initialize` after `shutdown()` starts a new generation with a fresh task tree"
+phases = "Config reads `SdkConfig` first; Observability opens the log; Scope creates the tree; Components builds the surfaces; Keychain, NativeLibrary and Core open the native store last"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+no_business = "no business condition and no switch over domain state"
+no_adapter = "the only adapter is `SettingsOpener`"
+no_task = "no `Task` outside `ScopePhase`'s tree"
+storage = "no `UIApplication`, no `UIViewController`; only the Application Support URL"
+no_global = "`shared` is the only `static`; every other member is an instance member"
+no_forwarding = "a surface is returned as built; the actor never wraps or re-implements a surface call"
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+
+[properties]
+default_visibility = "public"
+val_only = "true"
+static_lets = "`shared` only, the one sanctioned global"
+notes = '''
+Each `nonisolated let` is written once in `init` and never replaced. It is a `let`, not a `var`, because a host may cache it; a `var` would be a second way to publish a surface and the actor would have to guard it.
+
+The computed members are `var` with a getter only: `state`, `isInitialized`, `version`, `coreVersion` and `capabilities`. There is no setter, so a host cannot write `.ready`; the only writer is `initialize` through the stream.
+
+`state` is a stream. It replays its current value to a new reader and then forwards, so a host that subscribes after `.ready` is not stuck on `.idle`. `isInitialized` is `state == .ready`; it is a convenience, not a second flag.
+
+`capabilities` is the set `CorePhase` reads from the native library, filtered by the package's build flags. It is empty before `.ready` and frozen after, so two reads return the same set.
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+
+notes = '''
+Two lifecycle methods and five read-only members; a surface is a `nonisolated let`. A method that forwards to a surface is not added here, because a host holds the surface directly and a forwarding method would be a second path with its own isolation.
+
+`initialize` and `shutdown` are the only isolated members that mutate. Both are `async`; `initialize` also throws, while `shutdown` never does, because a failed close is logged and swallowed as the process leaves.
+
+The methods are called by the host's start-up task and its teardown task. Nothing in the SDK calls `initialize` or `shutdown`; a surface never reaches back to the facade.
+
+An `initialize` that throws leaves the facade in `.failed` and keeps the lifecycle held; a host may start again on a new instance or after `shutdown()`, which releases it. The second-call rule covers the running tree, an in-flight start, a failed start that was not shut down and a shutdown that has not returned; a start after `shutdown()` is a new generation, not a second call.
+'''
+
+[[methods.common]]
+name = "initialize"
+signature = "public func initialize(config: SdkConfig) async throws"
+returns = "Void"
+throws = "`SdkError` mapped from the failing phase; `conflict(code: ErrorCodes.coreAlreadyCreated)` on a second call while the SDK is running, starting, failed or shutting down"
+description = '''
+Awaits the seven start-up phases; a failure throws its mapped `SdkError` and leaves state failed. The actor publishes `.starting` before the first phase, so a host that reads state in the same task sees the start.
+
+The order is fixed. `ConfigPhase` runs first because every later phase reads `CoreConfigInput`; `ObservabilityPhase` runs before any phase that can log; `ScopePhase` creates the tree; `ComponentsPhase` binds the product graph assembler; `KeychainPhase`, `NativeLibraryPhase` and `CorePhase` run last because they are slow and may fail on the device.
+
+`SurfaceGates` opens only after `CorePhase` returns. The surfaces are stored before the gate opens, so a host that observes `.ready` and then reads `sdk.loans` cannot see a missing surface.
+
+The method runs its phases in the task the runtime owns, so cancellation reaches a phase that observes it and is checked again between phases: a cancelled start stops the partially started tree and rethrows `CancellationError` untouched (never mapping it to `SdkError`; a non-cancellation start failure maps via `BootstrapError.toSdkError()` to `.failed(SdkError)`, such as `.unavailable(code: ErrorCodes.deviceUnavailable)`). A `shutdown()` during the start cancels that task the same way: no later phase runs, and `shutdown()` returns only after the clean-up.
+'''
+
+[[methods.common]]
+name = "shutdown"
+signature = "public func shutdown() async"
+returns = "Void"
+throws = "never; a failed close is logged with its correlation id"
+description = '''
+Cancels the tree and closes the core; a second call is a no-op. The order is the reverse of start: stop capture, remove observers, cancel `ScopePhase`'s task tree, close the native library, then publish `.shutDown`.
+
+`shutdown` is safe before `initialize`, where it is a no-op, and after a failed start, where it publishes `.shutDown` and releases the lifecycle for a retry. While a phase runs it cancels the start, waits until the start has stopped what it built, transitions to `.shutDown`, and returns (`CancellationError` propagates untouched to the cancelled `initialize` caller). It never throws: a close that fails is logged and the surface is dropped anyway.
+
+A host calls it from the teardown task, not from `deinit`; an actor's `deinit` cannot await. A test calls it in `tearDown`, so the next test starts from `.idle` in a fresh instance.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = ["Foundation"]
+first_party = ["{swift_module_prefix}Kernel", "{swift_module_prefix}CommonApi", "the module api targets"]
+
+[imports.rules]
+# The facade imports Foundation for the Application Support URL only; everything else is a
+# first-party module. It must not import a platform UI module, and it imports a module api
+# target only for a surface type the actor declares.
+first_party_root = "{swift_module_prefix}"
+no_wildcards = true
+no_uikit = true
+no_combine = true
+notes = '''
+The facade imports `Foundation` for `URL` and `FileManager`, and the kernel and common api modules for `SdkConfig`, `SdkError` and `SdkState`. A module api target is imported only for a surface type the actor declares; the surface's own file imports its dependencies.
+
+No `UIKit`, no `SwiftUI` and no `Combine` in this file. A UI import would make the facade unusable in a test target that has no host app, and `Combine` would add a second observation path beside `SdkStateStream`.
+
+The umbrella root `{swift_module_prefix}` re-exports the six public contract targets (`{swift_module_prefix}Kernel`, `{swift_module_prefix}CommonApi`, and the module `*Api` targets) via `@_exported import` in its `Exports.swift` (matching `package_targets.toml` and `layer-dependencies.toml`), so a host importing `{swift_module_prefix}` sees the facade and every public surface without naming internal targets. `@_exported` is never used on any implementation or FFI target.
+'''
+
+[imports.ordering]
+groups = ["foundation", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "actor", "enum", "extension", "protocol", "method", "function", "property", "case", "static-let"]
+notes = '''
+`actor.toml` for the facade, `property.toml` for the surfaces and the state, `method.toml` for `initialize` and `shutdown`, and `file.toml` for the header. The surface list comes from the product companion.
+
+Each surface property carries a one-line summary that says when it is usable, not what the surface does; the surface's own type documents its methods. `state` documents the five cases and the replay rule in one sentence.
+
+`initialize` documents the phase order, the cancellation rule and the second-call error; `shutdown` documents idempotence and the no-throw rule. Neither repeats the other's text.
+
+The file header uses the `entry_actor` role: the role table names the file, the actor and the one global. The stakeholder lines are the standard block; `Related_tickets` stays `N/A`.
+'''
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}/{swift_module_prefix}.swift
+//
+// ## Provides
+// The public facade actor, its one shared instance and the surface handles.
+//
+// ## Architecture Layer: composition root
+// ## SwiftPM Target: {swift_module_prefix}
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import Foundation
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}KioskApi
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}MembersApi
+
+/// The face the host app holds.
+///
+/// Purpose:
+/// Starts and stops the SDK and hands out the public surfaces. `initialize` awaits the
+/// seven phases and is the only entry; a host caches a surface from `nonisolated let` and
+/// uses it once `state` is `.ready`.
+///
+/// Responsibilities:
+/// - Publishes `.starting`, `.ready`, `.failed` and `.shutDown` on `state`
+/// - Opens `SurfaceGates` after `CorePhase`, so a surface read after `.ready` is present
+/// - Stops the tree in reverse order; a second `shutdown` is a no-op
+///
+/// Isolation:
+/// An actor; every surface is `Sendable` and `nonisolated`, so a call does not hop first.
+public actor {swift_module_prefix} {
+    /// The loan ledger; usable once `state` is `.ready`.
+    public nonisolated let loans: Loans
+
+    /// The hold queue; a ready hold becomes a loan at the desk.
+    public nonisolated let holds: Holds
+
+    /// The fine ledger; every amount is in minor units.
+    public nonisolated let fines: Fines
+
+    /// The receipt store; one receipt per settled loan.
+    public nonisolated let receipts: Receipts
+
+    /// The agent's pending approvals and their two decisions; usable once `state` is `.ready`.
+    public nonisolated let approvals: Approvals
+
+    /// The product's account operations.
+    public nonisolated let members: any Members
+
+    /// The product's redacted diagnostic log.
+    public nonisolated let diagnostics: any Diagnostics
+
+    private nonisolated let snapshots = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
+
+    /// The active start-up context, held only between `initialize` and `shutdown`.
+    private var activeContext: BootstrapContext?
+
+    /// Excerpt: the state-stream backing publishes this value at each assignment below.
+    /// SurfaceGates reads that same backing; it never owns a second lifecycle state.
+    /// One lifecycle transition owner; assigned before the first suspension.
+    private var lifecycle: SdkState {
+        get { snapshots.value.phase }
+        set {
+            guard lifecycle != newValue else { return }
+            let graph = newValue == .ready ? activeContext?.graph : nil
+            snapshots.send(GateSnapshot(phase: newValue, graph: graph))
+        }
+    }
+
+    public nonisolated var state: SdkStateStream<SdkState> {
+        SdkStateStream(value: { self.snapshots.value.phase }, changes: SdkEventStream {
+            let updates = await self.snapshots.stream.changes().subscribe()
+            return AsyncStream { continuation in
+                let task = Task {
+                    for await snapshot in updates { continuation.yield(snapshot.phase) }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+        })
+    }
+    private var startup: Task<BootstrapContext, Error>?
+    private var isStopping = false
+    private var startID: UUID?
+
+    /// Creates an isolated facade instance with gated surfaces ready to bind on
+    /// `initialize(config:)`.
+    package init() {
+        let gates = SurfaceGates.makeInitial(snapshots)
+        self.loans = gates.loans
+        self.holds = gates.holds
+        self.fines = gates.fines
+        self.receipts = gates.receipts
+        self.approvals = gates.approvals
+        self.members = gates.members
+        self.diagnostics = gates.diagnostics
+    }
+
+    /// Starts the SDK; a second call throws `coreAlreadyCreated`.
+    public func initialize(config: SdkConfig) async throws {
+        guard !isStopping, startup == nil, activeContext == nil else {
+            throw SdkError.conflict(code: ErrorCodes.coreAlreadyCreated)
+        }
+        switch lifecycle {
+        case .idle, .shutDown: break
+        case .starting, .ready, .failed:
+            throw SdkError.conflict(code: ErrorCodes.coreAlreadyCreated)
+        }
+        lifecycle = .starting
+        let id = UUID()
+        startID = id
+        let task = Task { try await Bootstrap().run(config: config) }
+        startup = task
+        do {
+            let context = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard startID == id, !isStopping else { throw CancellationError() }
+            guard !task.isCancelled, !Task.isCancelled else {
+                await Bootstrap().stop(context)
+                throw CancellationError()
+            }
+            guard context.graph != nil else {
+                await Bootstrap().stop(context)
+                throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
+            }
+            activeContext = context
+            startup = nil
+            lifecycle = .ready
+        } catch is CancellationError {
+            if startID == id, !isStopping {
+                startup = nil
+                lifecycle = .shutDown
+            }
+            throw CancellationError()
+        } catch let error as BootstrapError {
+            let mapped = error.toSdkError()
+            if startID == id, !isStopping {
+                startup = nil
+                lifecycle = .failed(mapped)
+            }
+            throw mapped
+        } catch {
+            let mapped = SdkError.codeRefused(code: ErrorCodes.internal)
+            if startID == id, !isStopping {
+                startup = nil
+                lifecycle = .failed(mapped)
+            }
+            throw mapped
+        }
+    }
+
+    /// Stops the SDK and waits for in-flight bootstrap rollback; safe to call twice.
+    public func shutdown() async {
+        guard !isStopping else { return }
+        isStopping = true
+        lifecycle = .shutDown
+        defer { isStopping = false }
+        if let task = startup {
+            task.cancel()
+            // Bootstrap owns cleanup of its partial context before this task completes.
+            if let started = try? await task.value { await Bootstrap().stop(started) }
+        }
+        if let context = activeContext {
+            await Bootstrap().stop(context)
+            activeContext = nil
+        }
+        startup = nil
+        startID = nil
+    }
+
+    /// The one sanctioned global of the SDK.
+    public static let shared = {swift_module_prefix}()
+}
+
+// Tests/{swift_module_prefix}Tests/FacadeTests.swift
+//
+// ## Provides
+// The second-start expectation and the shutdown teardown.
+
+import {swift_module_prefix}Kernel
+import Testing
+@testable import {swift_module_prefix}
+
+@Suite("Facade lifecycle")
+struct FacadeTests {
+    /// A second start on the same instance is a conflict, not a restart.
+    @Test
+    func secondInitializeThrowsConflict() async throws {
+        let sdk = {swift_module_prefix}()
+        try await sdk.initialize(config: deskConfig())
+        defer { Task { await sdk.shutdown() } }
+
+        do {
+            try await sdk.initialize(config: deskConfig())
+            Issue.record("expected a conflict on the second start")
+        } catch let error as SdkError {
+            guard case .conflict(let code) = error else {
+                Issue.record("wrong error: \(error)")
+                return
+            }
+            #expect(code == ErrorCodes.coreAlreadyCreated)
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+    }
+}
+
+// A worked call once `state` is `.ready`:
+//
+// let sdk = {swift_module_prefix}.shared
+// let loan = try await sdk.loans.borrow(isbn: "978-0-00-000000-0", memberId: try MemberId(
+//     validating: "M-1042"))
+// let fine = try await sdk.fines.assess(loanId: loan.id, daysLate: 3)  // 3 x 500 minor units
+// #expect(fine.amount.minorUnits == 1_500)
+// #expect(fine.amount.currency.rawValue == "GBP")
+// let receipt = try await sdk.receipts.forLoan(loan.id)
+// #expect(receipt.total.minorUnits == loan.deposit.minorUnits + fine.amount.minorUnits)
+//
+// Error path: a renewal on a loan that already has a hold behind it fails, and the hold
+// queue is unchanged:
+//
+// do {
+//     _ = try await sdk.loans.renew(loan.id, days: 14)
+// } catch let error as SdkError {
+//     guard case .conflict(let code) = error else {
+//         Issue.record("wrong error: \(error)")
+//         return
+//     }
+//     #expect(code == ErrorCodes.itemNotAvailable)
+// }
+'''

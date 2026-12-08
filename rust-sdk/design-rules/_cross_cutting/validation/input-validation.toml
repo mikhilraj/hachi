@@ -1,0 +1,356 @@
+# ============================================================
+# VALIDATION: INPUT
+# ============================================================
+# Records are validated by into_dto, DTOs by validators, and the FFI boundary
+# collects every field error into one Validation { code, field }.
+
+[metadata]
+rule_id = "input-validation"
+category = "validation"
+severity = "error"
+applies_to = "sdk/crates/**/presentation/ (records) and application/ (validators)"
+version = "1.0.0"
+description = "Input validation for records, DTOs and commands at the sdk boundaries"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+[rule]
+name = "Input Validation"
+description = """
+Input validation protects the domain from malformed data. A UniFFI record is validated by its
+own into_dto and presentation never builds a domain type directly; an application DTO is
+validated by its {Name}Validator; the domain then enforces business rules. One error shape
+exists: ValidationError { field, message }. Application validators collect every failing field in declaration order.
+The FFI boundary maps Vec<ValidationError> to one
+Validation { code, field } for the host. Inputs checked include id syntax, numeric ranges, an
+enum's Unknown, and an absent optional money value. Nothing panics on bad input.
+"""
+
+[core_principles]
+validate_at_boundaries = "Validate every input at the FFI record and the application command"
+collect_in_application = "Application validators return all rejected fields in Vec<ValidationError>"
+collect_at_ffi = "The FFI boundary collects Vec<ValidationError> and reports one Validation"
+single_error_shape = "ValidationError { field, message } is the only validation error type"
+no_domain_build = "A presentation crate never constructs a domain type directly; into_dto does it"
+no_panics = "Bad input returns an error; no unwrap, expect, panic or slice index on input"
+unknown_is_data = """An enum's Unknown is handled by the per-enum rule; it is not a
+validation error unless the field is required"""
+
+# ============================================================
+# WHERE TO VALIDATE
+# ============================================================
+[where_to_validate]
+records = """
+The presentation layer owns record validation. An inbound record implements
+into_dto(self) -> Result<{Name}Dto, Vec<ValidationError>> and checks:
+
+- id syntax: every id field is hyphenated uuid text, parsed with shared_id_application::parse;
+- ranges: a u32 that must fit MAX_WAIT_MS, a step index, a per-mille confidence;
+- enum Unknown: a record enum that mirrors a wire enum carries Unknown; the field becomes
+  None per _cross_target §9.2.8, and a required field with Unknown is one ValidationError;
+- optional money: an absent MoneyRecord is None, a present one must have a non-empty currency
+  and an i64 minor_units (no float anywhere);
+- cross-field shape: exactly one of url | payment_uri in CheckoutHandoffRecord, expected_origin
+  with url and expected_package with payment_uri.
+
+// crates/circulation/presentation/src/records/start_run_record.rs
+// The record passes its raw inputs to StartRunCommand::from_input. The application validates
+// the ID, goal and budget together and returns all field errors in declaration order.
+"""
+
+dtos = """
+The application layer validates a DTO or a command before it touches the domain, with a
+{Name}Validator that checks all fields in declaration order. For example, the goal validator
+checks the goal and the step budget independently. The CoreConfigValidator checks the key,
+data directory, language, environment, host version and optional token in the same pass.
+Each public validate method returns Result<(), Vec<ValidationError>>. The handler propagates
+the collected list through From<Vec<ValidationError>> for ApplicationError.
+"""
+
+domain = """
+The domain does NOT validate input shape: it receives typed values and enforces business
+rules. A domain constructor that parses a raw String is a violation; a constructor that
+rejects an empty step list is business validation and belongs there.
+"""
+
+# ============================================================
+# THE ONE ERROR SHAPE
+# ============================================================
+[validation_error]
+shape = """
+// crates/{module}/application/src/errors/validation_error.rs
+/// One rejected field and why; the only validation error shape in the sdk.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{field}: {message}")]
+pub struct ValidationError {
+    /// Path of the rejected field, e.g. "steps[2].step_index".
+    pub field: String,
+    /// A stable, host-renderable reason, never a formatted user sentence.
+    pub message: String,
+}
+
+impl ValidationError {
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { field: field.into(), message: message.into() }
+    }
+}
+"""
+
+rules = """
+- There is no enum of Required/InvalidFormat/OutOfRange/TooLong variants: one shape, two fields.
+- Several errors are a Vec<ValidationError>, never a Multiple variant and never a second type.
+- ApplicationError carries it as Validation(Vec<ValidationError>).
+- The field is a stable path, not a sentence; the host renders the message from the code and
+  field (_cross_target D13).
+"""
+
+at_the_ffi = """
+The presentation layer maps the Vec to ONE host-visible error:
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum CirculationError {
+    #[error("invalid input")]
+    Validation { code: String, field: String },
+    // ...
+}
+
+impl From<Vec<ValidationError>> for CirculationError {
+    fn from(errors: Vec<ValidationError>) -> Self {
+        // One host-visible error: the first field is the primary one, and the code is stable.
+        CirculationError::Validation {
+            code: shared_api_application::constants::ERR_VALIDATION_FAILED.as_str().to_owned(),
+            field: errors.first().map(|e| e.field.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+On the C seam the same failure is {C_PREFIX}_STATUS_INVALID_ARGUMENT with the field in
+{c_prefix}_last_error_detail (c-abi-contract.toml [error_detail]).
+"""
+
+validation_boundaries = """
+| Boundary         | Strategy                   | Returns                        |
+|------------------|----------------------------|--------------------------------|
+| into_dto         | collect every field error  | Result<Dto, Vec<ValidationError>> |
+| {Name}Validator  | collect every field error  | Result<(), Vec<ValidationError>>    |
+| {Object}Error    | one host-visible error     | Validation { code, field }     |
+| C ABI            | one status + detail        | INVALID_ARGUMENT + field       |
+
+The application preserves all rejected fields for its callers. The fixed UniFFI and C error
+shapes project the first field from that ordered list.
+"""
+
+# ============================================================
+# WHAT IS CHECKED
+# ============================================================
+[common_validations]
+ids = """
+let bytes = shared_id_application::parse(&raw)
+    .map_err(|_| ValidationError::new("loan_id", "must be a valid id"))?;
+let loan_id = LoanId::from_bytes(bytes);
+
+✅ parsed through shared_id_application (in presentation), shared_id_domain (in application) or shared_id_infrastructure (ONLY in infrastructure), never through uuid directly and never through a hand-rolled parser
+✅ the nil id is rejected where the domain does not assign it (a nil id is a client bug)
+"""
+
+ranges = """
+if !(1..=MAX_WAIT_MS).contains(&record.wait_ms) {
+    errors.push(ValidationError::new("wait_ms", "is out of range"));
+}
+if record.confidence_per_mille > 1_000 {
+    errors.push(ValidationError::new("confidence", "must be at most 1000 per mille"));
+}
+if record.step_index > DEVICE_MAX_STEPS_PER_RUN {
+    errors.push(ValidationError::new("step_index", "is out of range"));
+}
+
+✅ integer ranges, no floats in any record (f32/f64 are banned by uniffi-contract)
+"""
+
+enum_unknown = """
+// A record enum mirroring a wire enum carries Unknown; the DTO field becomes Option.
+let status = match record.status {
+    LoanStatusRecord::Unknown => None,
+    LoanStatusRecord::Requested => Some(LoanStatus::Requested),
+    // ...
+};
+
+A REQUIRED field with Unknown is an input error:
+
+let Some(kind) = kind else {
+    return Err(vec![ValidationError::new("kind", "is required")]);
+};
+
+✅ Unknown is data, handled by the per-enum rule (_cross_target §9.2.8).
+❌ Unknown as PROTOCOL_UNSUPPORTED, or a panic in the match.
+"""
+
+optional_money = """
+let amount = match record.amount {
+    None => None,
+    Some(money) => {
+        if !is_product_currency(money.currency) || money.minor_units < 0 {
+            errors.push(ValidationError::new("amount", "must be non-negative minor units of the product's currency"));
+            None
+        } else {
+            Some(Money { minor_units: money.minor_units, currency: money.currency })
+        }
+    }
+};
+
+✅ `is_product_currency` matches the generated `Currency` variants of product/contracts/market.toml [market] currency_variants, so a second product edits no rule.
+✅ An absent optional money is None, not zero.
+❌ Defaulting an absent amount to zero: the host then sees a payment that was never quoted.
+"""
+
+strings = """
+A bounded string is validated by its own constructor, not by a length check in the record:
+
+let goal = match GoalText::new(&record.goal) {
+    Ok(goal) => Some(goal),
+    Err(_) => { errors.push(ValidationError::new("goal", "is invalid")); None }
+};
+
+A pattern check that needs more than std is hand-written (regex is not an sdk dependency), and an
+untrusted string stays UntrustedText until the domain decides what it may become.
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+[anti_patterns]
+building_domain_in_presentation = """
+❌ let run_id = RunId::from_bytes(uuid::Uuid::new_v4().into_bytes());
+   let run = CirculationRun::new(run_id, ..)?;                  // ❌ presentation built a domain type
+
+✅ record.into_dto()? builds the DTO; the application handler builds the aggregate.
+"""
+
+panic_on_input = """
+❌ let wait_ms: u32 = record.wait_ms.parse().unwrap();
+❌ let bytes: [u8; 16] = record.id.as_bytes().try_into().expect("16 bytes");
+❌ let first = record.items[0];                          // slice index on host data
+
+✅ match on the parse, push a ValidationError, return Err.
+"""
+
+second_error_type = """
+❌ pub enum InputError { Required(String), InvalidFormat(String), TooLong(usize) }
+❌ pub fn validate(cmd: &Cmd) -> Result<(), String>
+
+✅ ValidationError { field, message }, and Vec<ValidationError> for several.
+"""
+
+validate_in_domain = """
+❌ impl Route { pub fn new(key: &str, steps: Vec<RouteStep>) -> Result<Self, RouteError> {
+       if !key.contains('-') { return Err(RouteError::BadKey); }   // ❌ input shape in domain
+   } }
+
+✅ The key arrives as an already-parsed RouteKey; the domain checks steps.is_empty().
+"""
+
+collapsing_errors = """
+❌ if errors.is_empty() { .. } else { return Err(CirculationError::Internal { code: "BAD_INPUT".into() }) }
+
+✅ CirculationError::Validation { code: "VALIDATION_FAILED", field }, so the host can mark the field.
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ Does every inbound record validate in into_dto and return Vec<ValidationError>?
+✅ Does presentation never construct a domain type directly?
+✅ Does every application command or DTO have a {Name}Validator that collects all rejected fields?
+✅ Is ValidationError { field, message } the only validation error shape?
+✅ Does the FFI boundary collapse a Vec into one Validation { code, field }?
+✅ Are ids parsed through shared_id_application (presentation) / shared_id_domain (application), ranges checked, Unknown handled per enum, optional money
+   kept optional?
+✅ Is there no unwrap/expect/panic/slice index on host data?
+✅ Is no input-shape rule in the domain and no business rule in a validator?
+"""
+
+[examples]
+correct = """
+✅ A record that collects every field error (DraftReplyDto, its re-exported id/text wrappers,
+   and ValidationError come from the module's application crate, never directly from *-domain):
+
+impl DraftReplyRecord {
+    pub fn into_dto(self) -> Result<DraftReplyDto, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+        let item_id = match shared_id_application::parse(&self.lending_item_id) {
+            Ok(bytes) => Some(ItemId::from_bytes(bytes)),
+            Err(_) => {
+                errors.push(ValidationError::new("lending_item_id", "must be a valid id"));
+                None
+            }
+        };
+        let text = match GoalText::new(&self.quote) {
+            Ok(text) => Some(text),
+            Err(_) => { errors.push(ValidationError::new("quote", "is invalid")); None }
+        };
+        match (item_id, text) {
+            (Some(item_id), Some(quote)) => Ok(DraftReplyDto { item_id, quote }),
+            _ => Err(errors),
+        }
+    }
+}
+
+✅ A validator collecting independent field failures:
+
+StartRunValidator::validate(&cmd)?;   // Vec<ValidationError> -> ApplicationError::Validation
+
+✅ The one host-visible shape:
+
+CirculationError::Validation {
+    code: shared_api_application::constants::ERR_VALIDATION_FAILED.as_str().to_owned(),
+    field: "loan_id".to_string(),
+}
+
+✅ A command that needs no record at all:
+
+DismissLendingItemCommand { item_id: ItemId }   // the id was parsed in into_dto
+"""
+
+wrong = """
+❌ A presentation crate building the aggregate:
+
+let run = CirculationRun::new(RunId::from_bytes(bytes), loan_id, goal, step, budget, now)?;   // ❌
+
+❌ An unwrap on a host field:
+
+let wait_ms: u32 = record.wait_ms.parse().unwrap();                                     // ❌
+
+❌ A second error enum:
+
+pub enum RecordError { BadId, BadText }                                                  // ❌
+
+❌ Several errors collapsed to a string:
+
+return Err(CirculationError::Internal { code: format!("{:?}", errors) });                       // ❌
+
+❌ An input check in the domain:
+
+if record.goal.trim().is_empty() { return Err(RouteError::NoGoal); }                      // ❌
+
+❌ A required enum silently defaulted:
+
+let kind = kind.unwrap_or(ApprovalKind::Renew);                                         // ❌
+"""
+
+[local_notes]
+sdk_use = """
+The source model's input rule maps one-to-one onto the sdk's two inbound boundaries. The FFI
+record takes the place of the HTTP request: it collects every field error and presentation maps
+the Vec to one {Object}Error::Validation { code, field }, exactly as the C ABI turns it into
+INVALID_ARGUMENT plus last_error_detail. Application validators preserve the whole list. The sdk adds
+the record-specific checks: hyphenated id syntax through shared_id_application, integer ranges with no
+floats, an enum's Unknown handled by the per-enum rule, and an absent optional money value kept
+absent rather than defaulted to zero.
+"""

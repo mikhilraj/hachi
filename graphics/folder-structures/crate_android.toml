@@ -1,0 +1,214 @@
+# ============================================================
+# FOLDER STRUCTURE: android-presentation (crates/android/presentation/) + android-cdylib (android-cdylib/)
+# ============================================================
+# The Android JNI presentation crate (crates/android/presentation/, rlib, graphics.md §2.3, §4.2,
+# §11; S-65): JNI_OnLoad registration logic, the registered natives, the session handle table,
+# ANativeWindow acquisition and panic containment (L-155). Depends strictly on graphics-application
+# ONLY (never graphics-domain and never vulkan-infrastructure). The platform composition root
+# graphics/android-cdylib/ (outside crates/, cdylib lib{project}_graphics.so) wires
+# android-presentation with vulkan-infrastructure and exports the single JNI_OnLoad symbol.
+# Depth reference: rust-sdk's presentation/cabi crate (the FFI boundary shape) and rust-sdk's
+# ffi-error-mapping rule (the status mapping), adapted to RegisterNatives.
+
+name = "android"
+description = """
+android-presentation (crates/android/presentation/, rlib) owns the JNI boundary and depends
+strictly on graphics-application ONLY (never graphics-domain or vulkan-infrastructure; S-65).
+The composition root graphics/android-cdylib/ (outside crates/, cdylib lib name {project}_graphics)
+wires android-presentation with vulkan-infrastructure, so JNI_OnLoad is the only exported symbol
+and a wrong signature fails at load, not at first call. A handle crossing JNI is a jlong index plus
+generation into SessionTable, not a raw pointer; every native body runs inside panic containment,
+and the seven session calls return a GraphicsStatus code (nativeApiVersion returns the version,
+nativeCreate the handle and nativeDestroy nothing).
+"""
+
+[crate]
+package = "android-presentation"
+lib = "android_presentation"
+crate_type = ["rlib"]
+composition_root_cdylib = "graphics/android-cdylib/ (package android-cdylib, crate_type = [\"cdylib\"], lib_name = \"{project}_graphics\", wires android-presentation + vulkan-infrastructure + graphics-application)"
+path = "graphics/crates/android/presentation/"
+publish = false
+unsafe_scope = "android-presentation src/exports/ (including pub unsafe fn jni_onload::on_load) and src/window/ (AcquiredWindow), plus graphics/android-cdylib/src/{jni_onload,factory}.rs (JNI_OnLoad #[unsafe(no_mangle)] calling on_load and NativeWindowHandle::from_raw hand-off from AcquiredWindow); every block has its // SAFETY: line (§5.4)"
+dependencies = "graphics-application, thiserror, jni, ndk (default features off); log (shared with vulkan-infrastructure) and android_logger behind the debug-validation feature only (NEVER graphics-domain or vulkan-infrastructure; S-65)"
+target = "cfg(target_os = \"android\"); the crate does not build for the host"
+exported_symbols = "exactly JNI_OnLoad: llvm-nm -D --defined-only lists nothing else (§5.5)"
+
+# ============================================================
+# CATEGORIES
+# ============================================================
+
+[[categories]]
+name = "exports"
+path = "src/exports/"
+files = ["mod.rs", "jni_onload.rs", "api_version.rs", "create.rs", "surface_created.rs", "surface_changed.rs", "surface_destroyed.rs", "apply_scene.rs", "frame.rs", "frame_stats.rs", "trim_memory.rs", "destroy.rs"]
+owns = "android_presentation::exports::jni_onload::on_load (the RegisterNatives table, the injected SessionFactory hook and the recorded API version, called by graphics/android-cdylib/src/jni_onload.rs's exported JNI_OnLoad exposed via pub mod jni_onload in src/lib.rs per L-148) and one file per registered native, each naming its JNI signature, calling thread, panic rule and status codes"
+doc_file = "design-rules/android/jni-boundary.toml"
+
+[[categories]]
+name = "session"
+path = "src/session/"
+files = ["mod.rs", "session_table.rs", "session.rs", "handle.rs", "lifecycle.rs"]
+module_inception = "src/session/mod.rs declares session.rs as #[allow(clippy::module_inception)] pub mod session; - the one lint, on that declaration only, never crate-wide - so the file named after its folder keeps cargo clippy -D warnings clean"
+owns = "SessionTable (index plus generation, with a poisoned flag), AndroidSessionPort (extending graphics-application's SessionPort with AcquiredWindow attach_surface/detach_surface), Session (holding Box<dyn AndroidSessionPort> wired by graphics/android-cdylib/, plus the surface lifecycle state; never naming VulkanRenderer or graphics-domain directly) and the lifecycle state machine"
+doc_file = "design-rules/android/session-table.toml"
+
+[[categories]]
+name = "window"
+path = "src/window/"
+files = ["mod.rs", "native_window.rs", "acquire.rs", "release.rs"]
+owns = "AcquiredWindow: non-forgeable RAII ANativeWindow acquisition from a live android.view.Surface (via ndk::native_window::NativeWindow::from_surface) exposing as_ptr() so android-cdylib/src/factory.rs keeps the window ref-count alive alongside VulkanRenderer for the lifetime of VkSurfaceKHR; the one place the ndk crate is named beside exports/"
+doc_file = "design-rules/android/surface-lifecycle.toml"
+
+[[categories]]
+name = "status"
+path = "src/status/"
+files = ["mod.rs", "graphics_status.rs", "mapping.rs"]
+owns = "GraphicsStatus (OK, SURFACE_LOST, DEVICE_LOST, UNSUPPORTED, INVALID_HANDLE, CODEC_MISMATCH, LIMIT_EXCEEDED, PANIC) and the mapping strictly from graphics_application::errors::GraphicsApplicationError (never importing CoreError from graphics-domain or VulkanError from vulkan-infrastructure; S-65)"
+doc_file = "design-rules/android/jni-boundary.toml"
+
+[[categories]]
+name = "panic"
+path = "src/panic/"
+files = ["mod.rs", "contain.rs"]
+owns = "contain: std::panic::catch_unwind around every native body; it returns GraphicsStatus::PANIC and poisons the session, so the next call is INVALID_HANDLE (D12)"
+doc_file = "design-rules/android/jni-boundary.toml"
+
+# ============================================================
+# REGISTERED NATIVES (the closed surface, graphics.md §11.1)
+# ============================================================
+
+[natives]
+table = [
+  "nativeApiVersion(): Int — any thread; returns GRAPHICS_API_VERSION",
+  "nativeCreate(cacheDir: String, debug: Boolean): Long — render thread; builds instance and device lazily on first surface and returns a handle",
+  "nativeSurfaceCreated(h: Long, surface: Surface): Int — render; acquires the ANativeWindow and creates the surface and swapchain",
+  "nativeSurfaceChanged(h: Long, width: Int, height: Int): Int — render; recreates the swapchain at the new size and transform",
+  "nativeSurfaceDestroyed(h: Long): Int — render; waits idle, destroys swapchain and surface, releases the window, then returns",
+  "nativeApplyScene(h: Long, update: ByteBuffer, length: Int): Int — render; decodes and applies a SceneUpdate",
+  "nativeFrame(h: Long, frameTimeNanos: Long): Int — render; Engine::step plus Renderer::render; bit 16 is set when idle",
+  "nativeFrameStats(h: Long, out: LongArray): Int — render; cpu, gpu, compute and dropped",
+  "nativeTrimMemory(h: Long, level: Int): Int — render; frees staging memory and the pipeline cache's in-memory copy",
+  "nativeDestroy(h: Long) — render; drops the session and invalidates the handle",
+]
+signatures = "each RegisterNatives entry spells its JNI descriptor in jni_onload.rs and repeats it in the element's JNI Signature section; a mismatch fails at load"
+threading = "every native but nativeApiVersion is called on the session's one render thread, and the Rust side holds no thread and no lock beyond the table's (§11.5)"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+one_export = "JNI_OnLoad is the only exported symbol; RegisterNatives holds the ten names, so no Java_… mangling and no package token appears in the binary (§11.1)"
+handle = "A jlong handle is an index plus generation; a stale, forged, destroyed or poisoned handle returns INVALID_HANDLE, never dereferences freed memory (D5)"
+panic = "Every native body runs inside panic::contain; the release profile keeps panic = \"unwind\" so catch_unwind works (D12)"
+status = "Four return classes: the seven session calls return a GraphicsStatus Int, which the Kotlin side maps and falls back on for DEVICE_LOST twice or any PANIC; nativeApiVersion returns GRAPHICS_API_VERSION; nativeCreate returns the handle Long, 0L on failure; nativeDestroy returns nothing. Panic containment covers all ten (jni-boundary.toml [body])"
+codec = "nativeApplyScene rejects an unknown version, an unknown tag, a length over MAX_SCENE_UPDATE_BYTES or a truncated operation with CODEC_MISMATCH, never a panic; the Kotlin session reads the same cap from GraphicsAbi.MAX_SCENE_UPDATE_BYTES and reports an over-cap update as CODEC_MISMATCH before it allocates the direct copy, so no oversized buffer is ever allocated"
+debug_feature = "android_logger (android-presentation only) and log (shared with vulkan-infrastructure for VK_EXT_debug_utils callbacks) exist behind the debug-validation feature only and are absent from release; the validation layer is packaged by the debug variant (§12.5)"
+no_thread = "The crate spawns no thread and starts no runtime; the Kotlin DefaultGraphicsSession owns the render thread"
+
+[enforcement]
+xtask = "cargo xtask check runs llvm-nm -D --defined-only on the built .so and fails any symbol but JNI_OnLoad; it also greps for unsafe outside android-presentation src/exports/, android-presentation src/window/ and android-cdylib/src/"
+check_graphics_libraries = "the Gradle task repeats the one-export check on the packaged .so"
+android_test = "the emulator suite drives the surface lifecycle, a forced DEVICE_LOST and validation-layer silence (§15.3)"
+
+[quick_check]
+check = """
+- Is JNI_OnLoad the only exported symbol?
+- Does RegisterNatives register exactly the ten natives with their signatures?
+- Is a handle an index plus generation, with INVALID_HANDLE on a stale or poisoned one?
+- Does every native body run inside panic::contain?
+- Is unsafe confined to android-presentation src/exports/ and src/window/, plus android-cdylib/src/{jni_onload,factory}.rs?
+- Is the release profile panic = "unwind"?
+- Are log and android_logger behind debug-validation only?
+"""
+
+[example]
+code = '''
+// graphics/crates/android/presentation/src/exports/frame.rs: the body of one registered native.
+// No #[no_mangle]: the function's pointer goes into RegisterNatives, so it stays a private symbol.
+/// The registered `nativeFrame`: one contained step and render.
+pub extern "system" fn native_frame(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    frame_time_nanos: jlong,
+) -> jint {
+    panic::contain(Some(handle), || match session::frame(handle, frame_time_nanos) {
+        Ok(outcome) => i32::try_from(outcome.encoded_status())
+            .unwrap_or(GraphicsStatus::PANIC.code()),
+        Err(status) => status.code(),
+    })
+}
+
+// graphics/android-cdylib/src/lib.rs: crate root declares child modules only (L-148).
+//! The Android composition root: wires vulkan-infrastructure into android-presentation and
+//! exports JNI_OnLoad, the library's one symbol.
+mod factory;
+/// The JNI_OnLoad export.
+pub mod jni_onload;
+
+// graphics/android-cdylib/src/jni_onload.rs: the one exported symbol in lib{project}_graphics.so.
+// android-presentation stays a pure rlib (sole owner of jni); android-cdylib uses pure std C-ABI
+// types at the extern "system" boundary, wires vulkan-infrastructure in src/factory.rs, and
+// forwards JNI_OnLoad to android-presentation.
+/// JNI entry point invoked by ART when `lib{project}_graphics.so` is loaded.
+///
+/// # Safety
+/// `vm` must be a valid non-null `JavaVM*` provided by ART for the duration of `JNI_OnLoad`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn JNI_OnLoad(
+    vm: *mut std::ffi::c_void,
+    _reserved: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: ART invokes JNI_OnLoad with a valid non-null JavaVM* for the duration of this call.
+    unsafe {
+        android_presentation::exports::jni_onload::on_load(vm, crate::factory::vulkan_factory)
+    }
+}
+
+// graphics/crates/android/presentation/src/exports/jni_onload.rs: pure rlib registration logic,
+// the same body as code-structures/rust/android/_template/jni_onload.toml (the canonical load).
+const CLASS: &str = "{project_package_path}/graphics/internal/NativeGraphics";
+
+/// Registers the ten Android natives and installs the session factory.
+///
+/// # Safety
+/// `vm` must be a valid non-null `JavaVM*` provided by ART for the duration of `JNI_OnLoad`.
+pub unsafe fn on_load(vm: *mut std::ffi::c_void, factory: SessionFactory) -> i32 {
+    let loaded: Result<Result<i32, ()>, Box<dyn std::any::Any + Send>> =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: caller upholds that `vm` is a valid non-null JavaVM* from ART for this call.
+            let vm = unsafe { jni::JavaVM::from_raw(vm.cast::<jni::sys::JavaVM>()) }
+                .map_err(|_| ())?;
+            install_factory(factory);
+            let mut env = vm.get_env().map_err(|_| ())?;
+            // The one ten-entry table (nativeApiVersion ... nativeDestroy) with exact descriptors.
+            register_natives(&mut env, CLASS).map_err(|_| ())?;
+            API_VERSION.store(GRAPHICS_API_VERSION, Ordering::Relaxed);
+            Ok(JNI_VERSION_1_6)
+        }));
+    match loaded {
+        Ok(Ok(version)) => version,
+        Ok(Err(())) | Err(_) => JNI_ERR,
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §5.4, §11.1, §11.5 and §11.6",
+  "design-rules/android/jni-boundary.toml",
+  "design-rules/android/session-table.toml",
+  "code-structures/rust/android/_template/native_fn.toml",
+]
+do = [
+  "register each native in jni_onload.rs with its exact signature",
+  "route every body through panic containment and return its class: status, version, handle or nothing",
+  "keep unsafe in exports/ and window/ with a SAFETY line",
+]
+never = [
+  "export a symbol other than JNI_OnLoad",
+  "pass a raw pointer as a handle",
+  "unwrap, panic or spawn a thread across JNI",
+]

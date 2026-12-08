@@ -1,0 +1,200 @@
+# ============================================================
+# DESIGN RULE: Port and adapter
+# ============================================================
+# Applies to: crates/shell/domain/src/port.rs and crates/shell/infrastructure/src/core/{adapter,handle,json}.rs.
+# Source: desktop.md section 3 rules 2, 5, 8-10, section 4 rows 5-7, section 7.2; section 9a item 9.
+
+[metadata]
+rule_id = "port-and-adapter"
+layer = "core"
+category = "port"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "CorePort is the edge; CabiCore is the one adapter over the C ABI"
+description = """
+CorePort declares one async method per command (plus expected_abi_version and shutdown) in
+shell-domain; shell-application wraps Arc<dyn CorePort> behind private fields on AppState so
+commands call AppState methods rather than touching CorePort directly (S-66). CabiCore implements
+CorePort in shell-infrastructure: the one extern "C" block, the lifecycle
+_new/_set_callbacks/_shutdown/_free, one private verb function per method, the JSON codec and the
+pending map keyed by CoreCorrelationId. Every verb runs on
+shared_tauri_infrastructure::async_runtime::spawn_blocking and returns through a oneshot. The
+adapter compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new, checks
+status before adopting the handle through the pub(super) unsafe CoreHandle::new, and mints each
+local read's correlation id from the platform's id source at entry. A record argument crosses as
+UTF-8 JSON in a by-value {c_prefix}_str_t (approve_step and deny_step take DecideApprovalRecord),
+a declared operation no SDK verb backs answers CAPABILITY_UNSUPPORTED without a C call, and
+IncompatibleCore stands in when the ABI check refuses the library.
+"""
+
+[cross_cutting]
+inherit_from = ["_core_layer_rules.toml"]
+must_read = [
+  "../_cross_cutting/error-handling/core-errors-and-propagation.toml",
+  "../_cross_cutting/constants-placement.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]
+
+[port]
+shape = "pub trait CorePort: Send + Sync, one method per command returning BoxFuture<'_, Result<Outcome, CoreError>>"
+implementor = "CabiCore is the production implementor and IncompatibleCore (adapter.rs) stands in for it after an ABI refusal, answering every operation with CORE_INCOMPATIBLE and reporting it through compatibility(); tests/support/FakeCore is the only test one"
+method_rule = "a method is added only with its command; no generic execute(verb, json)"
+no_tauri = "the port names no tauri type; EventSink and LogSink carry the outbound direction"
+no_os = "the port names no OS type"
+no_wire = "a request and a response are shell types, not a shared_api_presentation DTO"
+
+[adapter]
+struct = "CabiCore { handle: Arc<CoreHandle>, pending: PendingMap, sink: Mutex<Option<Arc<CallbackSink>>>, shutdown_outcome: OnceLock<DrainOutcome>, mint_local_id: fn() -> Option<[u8; 16]> }, its PendingMap built over CabiConfig's event sink; pub fn handle(&self) -> &Arc<CoreHandle> shares the RAII handle with composition_root ProcessGuards"
+extern = "the one extern \"C\" block declares every used {c_prefix}_* function; no bindgen and no second block"
+lifecycle = "new -> set_callbacks -> first verb; clear_callbacks(NULL) -> shutdown -> drop the handle -> _free (Drop also detaches callbacks)"
+new = "compare {c_prefix}_abi_version() with EXPECTED_ABI_VERSION; a mismatch is CORE_INCOMPATIBLE and _core_new is not called; after a successful _core_new the handle is adopted once, inside an unsafe block with a SAFETY comment, and an OK status with a null handle is CoreError::Internal (propagated with ?, never remapped)"
+set_callbacks = "install the five trampolines; a replacement keeps the previous Arc alive across _core_set_callbacks and drops it only after draining; shutdown() and Drop both call _core_set_callbacks(NULL) before dropping the Arc; a failed clear hands the installed user_data to CoreHandle, which releases it once _core_free has returned"
+verb = "encode the request (a record as UTF-8 JSON in a by-value {c_prefix}_str_t whose bytes the call owns until it returns, ids, scalars and text views typed, per the C ABI header), call the symbol on spawn_blocking, NULL-check out.ptr before decoding, release out with _buf_free, map the status"
+records = "approve_step and deny_step take DecideApprovalRecord as JSON `{\"approval_id\":\"...\"}` in a {c_prefix}_str_t (never a const {c_prefix}_id_t *); the approval id's shape is checked first and re-rendered as the canonical hyphenated text"
+unbound = "a declared operation the linked core exports no verb for (place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today) answers CAPABILITY_UNSUPPORTED and calls nothing; it is never mapped onto another verb such as create_task, whose kind is a loan kind"
+pending = "arm PendingMap::begin_dispatch() before a network-backed FFI call (once shutdown closed admission it answers SHUT_DOWN and the C call never happens) and register id -> (CompletionKind, oneshot) inside spawn_blocking; the completion is decoded once, strictly, into the verb's declared return record (SessionRecord for verify_otp, LoginRecord with its string correlation_id for login, an approval with a decision that is one exact lowercase name, an empty result for sign_out) from result bytes copied unchanged, and the same result reaches the waiter and then the UI event, a shape mismatch (bytes that are not UTF-8, a positional array where a record is due) being INTERNAL for both; an early completion is buffered unemitted in its place, holding every later event, progress and notices included, until registration and dropped if no waiter registers before the last dispatch ends; a failed OPERATION_COMPLETED preserves its registry error code; the verb's future holds the returned Registration, so a dropped future removes its waiter, and shutdown first closes dispatch admission and waits for the admitted dispatches to register, then closes the map, resolving every outstanding waiter with SHUT_DOWN"
+timeout = "await the oneshot with COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25); on timeout the Registration removes the entry and the verb returns Unavailable"
+error_detail = "read {c_prefix}_last_error_detail once, on the same spawn_blocking thread, before it returns; INVALID_ARGUMENT keeps both its registry code (for example INVALID_CONFIG) and its field"
+local_id = "a bounded local read mints its correlation id at entry from CabiConfig's id source (platform::keyring::random_correlation_id, a random version-4 UUID per read) and attaches it to every failure and its log line; a process-local counter would repeat ids across restarts"
+free = "release every {c_prefix}_buf_t with _buf_free on the same thread; a leaked buffer is a test failure"
+
+[json]
+home = "core/json.rs is the one codec over shared-json-infrastructure"
+decode = "decode a C ABI JSON record via private wire mirrors into shell_domain::port outcome types (ZERO ipc imports; S-66); an unknown enum value maps to INVALID_ARGUMENT for a command and to a dropped event for an event"
+strict = "serde's derive alone also reads a struct from a positional array and a unit enum from a variant object, so json.rs first reads the bytes as a Value and requires a JSON object at every record position, then decodes the same bytes with serde's field, type and duplicate-key checks, and reads an approval decision or an exported log level as one exact lowercase string; result bytes are copied unchanged, so a byte that is not UTF-8 is INTERNAL, never replaced"
+no_panic = "a decode error returns CoreError; a malformed record never panics"
+no_serde = "json.rs names shared_json_infrastructure, never serde or serde_json directly"
+
+[handle]
+type = "CoreHandle { ptr: NonNull<{c_prefix}_core_t>, shutdown: AtomicBool, abi: HandleAbi, retained: Mutex<Vec<Arc<CallbackSink>>> }"
+traits = "Send + Sync; not Clone; as_ptr is pub(crate)"
+drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Option<{c_prefix}_status_t> so CabiCore::shutdown logs a non-OK status via LogSink before state.log().flush(), while Drop calls let _ = self.shutdown() without logging and always runs _core_free"
+null = "a null pointer is CoreError::Internal at construction"
+
+[threading]
+spawn_blocking = "every verb runs on the Tauri runtime's blocking pool; no verb on the UI thread"
+one_runtime = "the Tauri runtime is the only one; no tokio Runtime is built"
+no_callback_call = "a callback never calls a verb; a re-entrant call is refused with CONFLICT"
+lock = "the pending map's lock is never held across an await"
+shutdown = "shutdown closes dispatch admission and waits (bounded) for the verbs already inside the C ABI to register before it detaches the callbacks, then joins the callbacks before _free; one caller owns the run (OnceLock), an overlapping call waits for it and returns the same DrainOutcome, and a later call returns that outcome again, so no second caller answers a waiter with SHUT_DOWN while the pump still drains and a drain that expired is never reported Drained"
+
+[tests]
+unit = "a HandleAbi table drives a status, a JSON record, an unknown enum, a NULL out buffer and a mismatched version"
+header = "cargo xtask check-header compares the extern block, EXPECTED_ABI_VERSION and {C_PREFIX}_ABI_VERSION"
+contract = "tests/main.rs runs every CorePort method through the real CabiCore on the host triple"
+timeout = "a test asserts a late completion is discarded and the pending entry removed"
+records = "a test asserts approve_step and deny_step receive `{\"approval_id\":\"...\"}` as a {c_prefix}_str_t and that an unbound operation makes no C call"
+cancellation = "a test drops an accepted verb's future and asserts the pending map is empty, and shuts the core down with a live waiter and asserts SHUT_DOWN at once"
+
+[quick_check]
+check = """
+- Is CorePort one method per command, with no generic execute?
+- Is there exactly one extern "C" block, in adapter.rs?
+- Does every verb run on spawn_blocking and return through a oneshot?
+- Is the ABI version compared before _core_new, with CORE_INCOMPATIBLE on a mismatch?
+- Is every buffer released with _buf_free and every pending entry removed, a dropped future and shutdown included?
+- Does a record cross as JSON in a {c_prefix}_str_t, and does an unbound operation answer CAPABILITY_UNSUPPORTED without a C call?
+- Does the adapter name no tauri app type and no OS crate?
+"""
+
+[anti_patterns]
+second_block = "❌ a second extern block in events.rs -> ✅ the one block in adapter.rs"
+bindgen = "❌ a bindgen build step -> ✅ the hand-written block, checked by check-header"
+blocking_ui = "❌ a verb called on the UI thread -> ✅ spawn_blocking and a oneshot"
+leak = "❌ a {c_prefix}_buf_t returned without _buf_free -> ✅ the adapter frees it on the same thread"
+second_handle = "❌ a second _core_new -> ✅ one CoreHandle per process"
+unwrap_status = "❌ status.assume_ok() -> ✅ every status maps to a CoreError arm"
+private_api = "❌ the adapter calls a Rust fn of {project}-core -> ✅ it calls the C ABI"
+
+[example]
+code = '''
+// crates/shell/infrastructure/src/core/adapter.rs (excerpt)
+fn list_loans(&self, input: LoanListInput) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>> {
+    Box::pin(async move {
+        // Minted at entry: every failure below carries the read's id, not only the success.
+        let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
+        let read = async {
+            let request = shared_json_infrastructure::to_vec(&ListTasksRecord {
+                limit: input.limit,
+            })
+            .map_err(|_| CoreError::invalid_argument("request"))?;
+            let handle = Arc::clone(&self.handle);
+            // read_buffer runs the call on spawn_blocking, NULL-checks out.ptr, decodes and
+            // releases the buffer with _buf_free on the same thread, then maps the status.
+            Self::read_buffer(
+                move |out| {
+                    // SAFETY: handle is live, the view borrows request for the call and out is a
+                    // valid slot.
+                    unsafe { {c_prefix}_core_list_tasks(handle.as_ptr(), str_view(&request), out) }
+                },
+                json::decode_loan_list,
+            )
+            .await
+        };
+        let loans = self.attach("list_loans", &correlation_id, read.await)?;
+        Ok(LoanListOutcome::LoanList {
+            loans,
+            correlation_id,
+        })
+    })
+}
+
+fn decide_approval(
+    &self,
+    input: DecideApprovalInput,
+) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>> {
+    Box::pin(async move {
+        let approval_id = Self::parse_ffi_id(&input.approval_id, "approval_id")?;
+        let approve = match input.decision.as_str() {
+            FFI_DECISION_APPROVED => true,
+            FFI_DECISION_DENIED => false,
+            _ => return Err(CoreError::invalid_argument("decision")),
+        };
+        // DecideApprovalRecord crosses as UTF-8 JSON in a by-value {c_prefix}_str_t.
+        let record = DecideApprovalRecord {
+            approval_id: CoreCorrelationId::from_ffi(approval_id.bytes).into_string(),
+        };
+        let request = shared_json_infrastructure::to_vec(&record)
+            .map_err(|_| CoreError::invalid_argument("approval_id"))?;
+        let handle = Arc::clone(&self.handle);
+        let (id, outcome) = self
+            .dispatch(CompletionKind::DecideApproval, move |out| {
+                let record = str_view(&request);
+                // SAFETY: handle is live; record borrows request, owned by this closure until the
+                // call returns; out is a valid slot.
+                if approve {
+                    unsafe { {c_prefix}_core_approve_step(handle.as_ptr(), record, out) }
+                } else {
+                    unsafe { {c_prefix}_core_deny_step(handle.as_ptr(), record, out) }
+                }
+            })
+            .await?;
+        match outcome {
+            CoreOutcome::DecideApproval(outcome) => Ok(*outcome),
+            _ => Err(CoreError::internal("INTERNAL").with_correlation(id)),
+        }
+    })
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 rules 2 and 10, section 4 rows 5-7",
+  "folder-structures/core/port.toml and adapter.toml",
+  "design-rules/_cross_cutting/error-handling/core-errors-and-propagation.toml",
+]
+do = [
+  "add the CorePort method, the adapter verb and the header declaration together",
+  "run every verb on spawn_blocking and return through a oneshot",
+  "free every buffer and remove every pending entry",
+]
+never = [
+  "call a verb on the UI thread",
+  "add a second extern block or a bindgen step",
+  "unwrap a status or leak a buffer",
+]

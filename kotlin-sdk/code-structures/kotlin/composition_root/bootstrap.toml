@@ -1,0 +1,974 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "bootstrap"
+layer = "composition_root"
+description = """
+`Bootstrap` is the ordered phase list and its outcome: `Bootstrap.start` runs the four
+synchronous phases and launches the three asynchronous ones, each phase declares the values it
+builds, `BootstrapOutcome<T>` is the alias for `Outcome<T, BootstrapError>`, and the sealed
+`BootstrapError` is the root's own failure vocabulary with one `toSdkError()` mapping (F205). A
+phase maps a `CoreError` from a failed `create` to the right `BootstrapError`; no other file
+builds one. The `SdkGraph` is built by `CorePhase` only after the core exists.
+"""
+kotlin_type = "internal object"
+file_pattern = "Bootstrap.kt"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+companion_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "internal"
+declaration = "object"
+name_pattern = "Bootstrap"
+body = """
+internal object Bootstrap {
+    public val phases: List<BootstrapPhase> = listOf(
+        ConfigPhase, ObservabilityPhase, ScopePhase, ComponentsPhase,
+        KeystorePhase, NativeLibraryPhase, CorePhase,
+    )
+
+    public var graph: SdkGraph? = null
+        private set
+
+    public fun start(context: Context, config: SdkConfig): SdkResult<Unit> { ... }
+    public fun shutdown() { ... }
+}
+"""
+# One file: `bootstrap/Bootstrap.kt` in `:sdk:runtime`. Each phase is its own file
+# (`bootstrap/{Name}Phase.kt`); the list is the one ordered place that names them.
+notes = """
+Generate each phase in bootstrap/{Name}Phase.kt using phase.toml. Its methods table gives the seven run signatures.
+The four synchronous phases run before `start` returns and may fail it (`InvalidConfig`); the three
+asynchronous phases run on the SDK scope and report through the one `BootstrapOutcome` alias into
+`state`. `ConfigPhase` returns the `BootstrapConfig` (the `CoreConfig`, the
+`NotificationChannelConfig`, `OverlayConfig` and `isWear`); `ScopePhase` returns the `ScopeComponents`; `KeystorePhase`,
+`NativeLibraryPhase` and `CorePhase` return their own values, and `CorePhase` builds the
+`SdkGraph` only after `UniffiCoreFactory.create` returned a core. `CorePhase` builds
+`BootstrapError.CoreStartFailed(code)` from a failed `create`'s `CoreError`: `InvalidConfig` ->
+`InvalidConfig(field)`, `Conflict` (`CORE_ALREADY_CREATED`) -> `AlreadyInitialised`,
+`Incompatible` -> `CoreIncompatible`, and `StoreLocked`, `StoreSchemaTooNew` and every other
+variant -> `CoreStartFailed(code)` with the code kept. `toSdkError()` is the one mapping:
+`InvalidConfig` -> `SdkError.InvalidInput` with `INVALID_CONFIG`, `AlreadyInitialised` ->
+`SdkError.Conflict` with `CORE_ALREADY_CREATED`, `KeystoreUnavailable` -> `SdkError.Internal`
+with the registry's `INTERNAL` (the registry has no keystore-specific code), `CoreIncompatible` ->
+`SdkError.CoreIncompatible` with `SDK_API_MISMATCH`, and `CoreStartFailed` ->
+`SdkError.Internal(code)`. `start` passes `context.applicationContext` and the config's channels to
+`CorePhase`. The graph passes the channels to the lending factory and the context and wear flag
+to DeviceFactory, which ORs the flag with FEATURE_WATCH. Before `Ready` the graph is `null` and no surface reads it; after `shutdown`
+`graph` is `null` and `state` is `SdkState.Failed(SdkError.ShutDown)`.
+"""
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+[annotations]
+standard = []
+opt_in = ["@{Project}InternalApi on the object the root calls, if it is not public API"]
+notes = """
+`Bootstrap` is `internal`: the root object is public, the bootstrap is not. The sealed error and
+the outcome alias are `internal` too, so a host never sees a phase name or a phase result. No
+`@JvmInline` (two properties at least), no `@RequiresApi` (the phases are platform-free except
+`ComponentsPhase` and `ConfigPhase`, which handle their own level).
+"""
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+[properties]
+default_visibility = "internal"
+val_only = true
+constructor_properties = false
+mutable_state = [
+    "`graph: SdkGraph?`, `state: MutableStateFlow<SdkState>`, `started: Boolean` (written under the lifecycle monitor, read through `hasStarted`)",
+    "`initialized: Boolean` and `coreVersionValue: String`",
+]
+notes = """
+Start, shutdown and asynchronous publication synchronize on the same monitor. Start reserves its
+one attempt before creating a scope. The graph, version and initialization flag have volatile
+backing fields. Publication records the version and starts events before Ready. If shutdown wins,
+publication closes the unpublished core. If reading the core version or starting the events
+throws, publication releases the candidate once and fails Starting with CoreStartFailed(INTERNAL);
+an unexpected exception from an asynchronous phase fails it the same way, once, while a
+cancellation is rethrown and a shutdown that already won keeps its state. CorePhase owns the new
+core until it returns a graph
+and closes it if graph construction fails or is cancelled. Bind a single CoreEventRelayService
+with the SDK scope and injected kernel clock before create. The bridge factory adapts that relay,
+the component controller and the log sink to the three Rust callbacks. Pass that same relay to
+SdkGraph.build after create succeeds so surfaces and runtime services observe native events.
+CorePhase passes the scope components and bootstrap config to SdkGraph.build. The graph supplies
+config.overlay and the injected main dispatcher to the kiosk factory through DeviceWiring. Nothing else in the SDK writes these fields.
+"""
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+notes = """
+`start` and `shutdown` are the only entry points; each phase declares one `run` (or `suspend fun
+run`) returning `BootstrapOutcome<T>` for its own result type. `start` is not `suspend`, because it
+must be callable from `Application.onCreate`; it launches the asynchronous phases on the scope it
+just created. `shutdown` is not `suspend`; it stops events, cancels the scope and closes the core. Scope shutdown is safe before scope creation and after cancellation. Component detachment clears any registered services and is idempotent even after partial registration.
+"""
+
+[[methods.common]]
+name = "start"
+signature = "public fun start(context: Context, config: SdkConfig): SdkResult<Unit>"
+returns = "SdkResult<Unit>"
+description = """
+Runs the synchronous phases, launches the asynchronous ones, returns `Ok(Unit)`; `Err` only for
+a synchronous failure (`InvalidConfig`, `Conflict`). The asynchronous outcome is `state`.
+"""
+
+[[methods.common]]
+name = "shutdown"
+signature = "public fun shutdown()"
+returns = "Unit"
+description = "Cancels the scope, closes the core, sets `Failed(ShutDown)`. Idempotent."
+
+[[methods.common]]
+name = "toSdkError"
+signature = "internal fun BootstrapError.toSdkError(): SdkError"
+returns = "SdkError"
+description = """
+The one mapping from a phase failure to the public error, keeping the registry code and choosing
+the subtype by the variant. It has no `else` branch that hides a new variant.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+kotlin = []
+kotlinx = [
+    "kotlinx.coroutines.CoroutineScope",
+    "kotlinx.coroutines.SupervisorJob",
+    "kotlinx.coroutines.flow.MutableStateFlow",
+    "kotlinx.coroutines.flow.StateFlow",
+    "kotlinx.coroutines.launch",
+]
+android = [
+    "android.content.Context",
+]
+first_party = [
+    "{project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig",
+    "{project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig",
+    "{project_package}.sdk.bootstrap.{Name}Phase",
+    "{project_package}.sdk.kernel.generated.ErrorCodes",
+    "{project_package}.sdk.kernel.models.types.primitives.ErrorCode",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.shared.common.api.errors.SdkError",
+    "{project_package}.sdk.shared.common.api.models.SdkResult",
+    "{project_package}.sdk.shared.common.api.models.SdkState",
+    "{project_package}.sdk.shared.common.api.params.SdkConfig",
+    "{project_package}.sdk.shared.core.domain.errors.CoreError",
+    "{project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig",
+    "{project_package}.sdk.wiring.SdkGraph",
+]
+
+[imports.rules]
+# Bootstrap imports its phase siblings, the shared common api types, the kernel, and the
+# coroutine primitives it uses to build the scope. It never imports a module adapter, an api
+# surface or the generated bindings; the phases and the wiring own those.
+first_party_root = "{project_package}"
+cross_layer = "{project_package}.sdk.kernel"
+same_layer_sibling = "super"
+no_wildcards = true
+no_android_outside_android_projects = false
+
+[imports.ordering]
+groups = ["kotlin", "kotlinx", "android", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the `bootstrap` role of comment-structures/composition_root/file.toml"
+elements = ["file", "class", "enum", "companion", "method", "function", "inline-entry"]
+notes = """
+`Bootstrap` takes `class.toml` with `[roles] bootstrap`; `BootstrapError` takes `enum.toml`; each
+variant `inline-entry.toml`; `start`/`shutdown` `method.toml`; `toSdkError` `function.toml` with a
+`Mapping:` table. Each phase takes `class.toml` with `[roles] phase` and `method.toml` on `run`. The
+phase list's KDoc names each phase, its result type and its thread.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/Bootstrap.kt
+/*
+# Bootstrap
+The ordered phase list of the SDK and the outcome of each phase (own file per L-148).
+
+## Provides
+- The four synchronous phases run before initialize returns
+- The three asynchronous phases launched on the SDK scope
+- Deterministic shutdown stopping EventsWiring, closing core and cancelling the SDK scope
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+import android.content.Context
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.getOrElse
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.sdk.shared.common.api.models.SdkResult
+import {project_package}.sdk.shared.common.api.models.SdkState
+import {project_package}.sdk.shared.common.api.models.SdkVersion
+import {project_package}.sdk.shared.common.api.params.SdkConfig
+import {project_package}.sdk.wiring.SdkGraph
+
+/**
+ * The SDK's bootstrap: the phase list and the one place a phase failure becomes a public error.
+ *
+ * Purpose: Makes the start-up order a value a reader can inspect. `ConfigPhase`,
+ * `ObservabilityPhase`, `ScopePhase` and `ComponentsPhase` run synchronously inside `start`, so a
+ * component the system binds at boot never finds an empty registry; `KeystorePhase`,
+ * `NativeLibraryPhase` and `CorePhase` run on the SDK scope and report through `state`. A failed
+ * `create` is turned into `BootstrapError.CoreStartFailed(code)` with the core's registry code, and
+ * `toSdkError()` is the single mapping to `SdkError`, so the root never builds a public error from
+ * a `CoreError` itself (F205). `CorePhase` builds the `SdkGraph` after the core exists, so no
+ * surface can read a graph that has no core.
+ *
+ * Phases:
+ * - `ConfigPhase`: `SdkConfig` -> `BootstrapConfig`
+ * - `ObservabilityPhase`: install the sinks and the uncaught-exception hook
+ * - `ScopePhase`: the SDK scope and its `SdkDispatchers`
+ * - `ComponentsPhase`: register each module's component service
+ * - `KeystorePhase`: obtain the database key through `KeyProvider`
+ * - `NativeLibraryPhase`: `UniffiCoreFactory.load()` and the API-version check
+ * - `CorePhase`: `UniffiCoreFactory.create(...)`, the `SdkGraph` and `Ready`
+ *
+ * Failure: every asynchronous failure ends in `Failed` under this object's monitor, and the
+ * resources of a failed start are released exactly once: a phase's `Err`, and an unexpected
+ * exception from a phase or from publishing the graph, which becomes
+ * `CoreStartFailed(INTERNAL)`. Cancellation is rethrown untouched, and a `shutdown` that already
+ * moved `state` off `Starting` wins: a later failure or core changes nothing but its own release.
+ *
+ * Threading: `start` runs on the caller's (main) thread and does no blocking work; the launched
+ * phases run on the SDK scope's default dispatcher.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+@OptIn({Project}InternalApi::class)
+internal object Bootstrap {
+    /** The ordered phases; the first four are synchronous, the last three asynchronous. */
+    public val phases: List<BootstrapPhase> = listOf(
+        ConfigPhase,
+        ObservabilityPhase,
+        ScopePhase,
+        ComponentsPhase,
+        KeystorePhase,
+        NativeLibraryPhase,
+        CorePhase,
+    )
+
+    private val stateFlow: MutableStateFlow<SdkState> = MutableStateFlow(SdkState.Starting)
+    public val state: StateFlow<SdkState> = stateFlow
+
+    @Volatile
+    private var started: Boolean = false
+    @Volatile
+    private var initialized: Boolean = false
+    @Volatile
+    private var coreVersionValue: String = ""
+
+    @Volatile
+    private var configuredLanguageValue: LanguageTag =
+        LanguageTag.parse("und").getOrElse { error("Invalid default language tag") }
+
+    /** The configured first-run language: `und` until `ConfigPhase` accepts the host's tag. */
+    public val configuredLanguage: LanguageTag
+        get() = configuredLanguageValue
+
+    private val languageState: MutableStateFlow<LanguageTag> =
+        MutableStateFlow(configuredLanguageValue)
+
+    /**
+     * The stable account language the account gate exposes. It is `und` before `initialize`, the
+     * tag `ConfigPhase` accepted from the moment `initialize` returns (while `Starting`), the real
+     * account's language once `Ready`, and the configured tag again after a failure or `shutdown`.
+     * Every write is synchronous, so `value` is current without a collector.
+     */
+    public val language: StateFlow<LanguageTag> = languageState.asStateFlow()
+
+    /** The composed graph; `null` before `Ready` and after `shutdown`. */
+    @Volatile
+    public var graph: SdkGraph? = null
+        private set
+
+    /** True once `initialize` returned `Ok`; false before and after `shutdown`. */
+    public val isInitialized: Boolean
+        get() = initialized
+
+    /**
+     * True once `initialize` was called, whatever it answered, and after `shutdown`; a gate's
+     * suspend member waits for `Ready` or `Failed` only when this is true and `state` is
+     * `Starting`, and answers `NotInitialised` at once when it is false.
+     */
+    public val hasStarted: Boolean
+        get() = started
+
+    /**
+     * The SDK's own version, generated from the publication version: the `{project}.sdk.android`
+     * plugin writes the catalog's `sdk` row, the row `{project}.sdk.publishing` publishes, into
+     * the runtime's `BuildConfig.SDK_VERSION`, so the reported version never drifts from the
+     * coordinate a host depends on. The generated class is named by its full package because
+     * every module has a `BuildConfig`.
+     */
+    public val version: SdkVersion =
+        SdkVersion({project_package}.sdk.runtime.BuildConfig.SDK_VERSION)
+
+    /** The core's reported version; empty until a core phase records one. */
+    public val coreVersion: String
+        get() = coreVersionValue
+
+    /**
+     * Starts the SDK.
+     *
+     * Purpose: Runs the synchronous phases and launches the asynchronous ones; a synchronous
+     * failure is returned, an asynchronous one is reported through `state`.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
+    @Synchronized
+    public fun start(context: Context, config: SdkConfig): SdkResult<Unit> {
+        if (started) {
+            return Outcome.Err(BootstrapError.AlreadyInitialised.toSdkError())
+        }
+        started = true
+        val appContext: Context = context.applicationContext
+        val configResult = ConfigPhase.run(appContext, config)
+        val bootstrapConfig: BootstrapConfig = when (configResult) {
+            is Outcome.Ok -> configResult.value
+            is Outcome.Err -> return fail(configResult.error)
+        }
+        configuredLanguageValue = bootstrapConfig.coreConfig.languageTag
+        languageState.value = configuredLanguageValue
+        when (val result = ObservabilityPhase.run(config)) {
+            is Outcome.Ok -> Unit
+            is Outcome.Err -> return fail(result.error)
+        }
+        val components: ScopeComponents = when (val result = ScopePhase.run()) {
+            is Outcome.Ok -> result.value
+            is Outcome.Err -> return fail(result.error)
+        }
+        when (val result = ComponentsPhase.run(appContext, bootstrapConfig.channels)) {
+            is Outcome.Ok -> Unit
+            is Outcome.Err -> return fail(result.error)
+        }
+        components.scope.launch {
+            runAsync(components, appContext, config, bootstrapConfig)
+        }
+        initialized = true
+        return Outcome.Ok(Unit)
+    }
+
+    /**
+     * Shuts the SDK down.
+     *
+     * Purpose: Cancels the scope and closes the core; idempotent. After it, every surface answers
+     * `SdkError.ShutDown` and the graph is no longer readable.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
+    @Synchronized
+    public fun shutdown() {
+        if ((stateFlow.value as? SdkState.Failed)?.error == SdkError.ShutDown) return
+        started = true
+        initialized = false
+        coreVersionValue = ""
+        val current = graph
+        graph = null
+        stateFlow.value = SdkState.Failed(SdkError.ShutDown)
+        languageState.value = configuredLanguageValue
+        release(current)
+    }
+
+    /**
+     * Forwards a language the real account accepted to the stable state. It is ignored unless
+     * `Ready`, so a late answer from a released graph never replaces the terminal fallback.
+     */
+    @Synchronized
+    public fun forwardLanguage(tag: LanguageTag) {
+        if (stateFlow.value == SdkState.Ready) languageState.value = tag
+    }
+
+    private fun release(current: SdkGraph?) {
+        try {
+            current?.events?.stop()
+        } finally {
+            try {
+                ScopePhase.shutdown()
+            } finally {
+                try {
+                    ComponentsPhase.detachAll()
+                } finally {
+                    current?.core?.close()
+                }
+            }
+        }
+    }
+
+    private fun fail(error: BootstrapError, current: SdkGraph? = null): SdkResult<Unit> {
+        val sdkError = error.toSdkError()
+        stateFlow.value = SdkState.Failed(sdkError)
+        languageState.value = configuredLanguageValue
+        release(current)
+        return Outcome.Err(sdkError)
+    }
+
+    @Synchronized
+    private fun failAsync(error: BootstrapError) {
+        if (stateFlow.value == SdkState.Starting) fail(error)
+    }
+
+    @Synchronized
+    private fun publish(candidate: SdkGraph) {
+        if (stateFlow.value != SdkState.Starting) {
+            // A shutdown already won: this core was never published, so it is closed here.
+            candidate.core.close()
+            return
+        }
+        var published = false
+        try {
+            coreVersionValue = candidate.core.coreVersion()
+            candidate.events.start()
+            graph = candidate
+            // Business rule: the real account's language replaces the configured tag before
+            // Ready is visible, so a reader that sees Ready never reads the start-up tag.
+            languageState.value = candidate.members.account.language.value
+            stateFlow.value = SdkState.Ready
+            published = true
+        } catch (_: Exception) {
+            // Handled below: the start-up fails once and the candidate is released once.
+        } finally {
+            if (!published) {
+                coreVersionValue = ""
+                graph = null
+                fail(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL), candidate)
+            }
+        }
+    }
+
+    private suspend fun runAsync(
+        components: ScopeComponents,
+        context: Context,
+        config: SdkConfig,
+        bootstrapConfig: BootstrapConfig,
+    ) {
+        try {
+            val databaseKey: ByteArray = when (val result = KeystorePhase.run(config)) {
+                is Outcome.Ok -> result.value
+                is Outcome.Err -> return failAsync(result.error)
+            }
+            try {
+                when (val result = NativeLibraryPhase.run()) {
+                    is Outcome.Ok -> Unit
+                    is Outcome.Err -> return failAsync(result.error)
+                }
+                when (
+                    val result = CorePhase.run(components, bootstrapConfig, databaseKey, context)
+                ) {
+                    is Outcome.Ok -> publish(result.value)
+                    is Outcome.Err -> failAsync(result.error)
+                }
+            } finally {
+                // The one plaintext buffer: CoreConfig borrowed it, so this clears every reference.
+                databaseKey.fill(0)
+            }
+        } catch (cancelled: CancellationException) {
+            // shutdown() cancelled the scope and has already set the state; never a failure here.
+            throw cancelled
+        } catch (_: Exception) {
+            // An unexpected phase exception still ends Starting, once, under the monitor.
+            failAsync(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
+        }
+    }
+}
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/BootstrapConfig.kt
+/*
+# BootstrapConfig
+Internal configuration bundle produced by ConfigPhase (own file per L-148).
+
+## Provides
+- CoreConfig, NotificationChannelConfig, OverlayConfig and isWear for CorePhase and module wirings
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
+import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
+import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
+
+/** What `ConfigPhase` builds: the core, notification and overlay configuration for graph
+ * creation. */
+@OptIn({Project}InternalApi::class)
+internal data class BootstrapConfig(
+    val coreConfig: CoreConfig,
+    val channels: NotificationChannelConfig,
+    val overlay: OverlayConfig,
+    val isWear: Boolean,
+)
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ScopeComponents.kt
+/*
+# ScopeComponents
+Internal coroutine scope bundle produced by ScopePhase (own file per L-148).
+
+## Provides
+- The one SDK CoroutineScope every application service and collector is a child of
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import kotlinx.coroutines.CoroutineScope
+
+import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
+
+/** What `ScopePhase` builds: the one SDK scope every service is a child of. */
+internal data class ScopeComponents(
+    val scope: CoroutineScope,
+    val dispatchers: SdkDispatchers,
+)
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/BootstrapError.kt
+/*
+# BootstrapError
+Internal failure vocabulary for start-up phases and its single toSdkError() mapping (own file per
+L-148).
+
+## Provides
+- BootstrapOutcome alias, sealed BootstrapError hierarchy, and internal toSdkError() mapping
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.shared.common.api.errors.SdkError
+
+/** The typed result of one phase; every phase returns this alias of the kernel's `Outcome`. */
+internal typealias BootstrapOutcome<T> = Outcome<T, BootstrapError>
+
+/** The root's own failure vocabulary, built only by a phase. */
+internal sealed class BootstrapError {
+    public data class InvalidConfig(public val field: String) : BootstrapError()
+    public data object AlreadyInitialised : BootstrapError()
+    public data object KeystoreUnavailable : BootstrapError()
+    public data object CoreIncompatible : BootstrapError()
+    public data class CoreStartFailed(public val code: ErrorCode) : BootstrapError()
+}
+
+/**
+ * Maps a start-up failure to the public error.
+ *
+ * Purpose: The one mapping the root uses, keeping every registry code. `InvalidConfig` becomes
+ * `InvalidInput`, a second call `Conflict`, an unusable Keystore `Internal(INTERNAL)`, an API
+ * mismatch `CoreIncompatible`, and a core refusal `Internal(code)` with the core's code unchanged.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+@OptIn({Project}InternalApi::class)
+internal fun BootstrapError.toSdkError(): SdkError = when (this) {
+    is BootstrapError.InvalidConfig -> SdkError.InvalidInput(ErrorCodes.INVALID_CONFIG, field)
+    BootstrapError.AlreadyInitialised -> SdkError.Conflict(ErrorCodes.CORE_ALREADY_CREATED)
+    BootstrapError.KeystoreUnavailable -> SdkError.Internal(ErrorCodes.INTERNAL)
+    BootstrapError.CoreIncompatible -> SdkError.CoreIncompatible
+    is BootstrapError.CoreStartFailed -> SdkError.Internal(code)
+}
+"""
+
+# Additional phase signatures; ellipses mark implementation excerpts.
+phase_files = """
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ObservabilityPhase.kt
+/*
+# ObservabilityPhase
+Installs the configured log sinks.
+
+## Provides
+- The typed result for the Observability phase
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import {project_package}.sdk.shared.common.api.params.SdkConfig
+
+internal object ObservabilityPhase : BootstrapPhase {
+    public override val phaseName: String = "observability"
+
+    public fun run(config: SdkConfig): BootstrapOutcome<Unit> { ... }
+}
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ScopePhase.kt
+/*
+# ScopePhase
+Creates and releases the SDK coroutine scope.
+
+## Provides
+- The typed result for the Scope phase
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+internal object ScopePhase : BootstrapPhase {
+    public override val phaseName: String = "scope"
+
+    // Build the SDK scope and dispatchers from the structured-concurrency rule.
+    public fun run(): BootstrapOutcome<ScopeComponents> { ... }
+
+    // Cancel and clear the active scope. Safe before creation and after cancellation.
+    public fun shutdown() { ... }
+}
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ComponentsPhase.kt
+/*
+# ComponentsPhase
+Registers the component services for system-bound callbacks.
+
+## Provides
+- The typed result for the Components phase
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import android.content.Context
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
+
+@OptIn({Project}InternalApi::class)
+internal object ComponentsPhase : BootstrapPhase {
+    public override val phaseName: String = "components"
+
+    public fun run(
+        context: Context,
+        channels: NotificationChannelConfig,
+    ): BootstrapOutcome<Unit> { ... }
+
+    public fun detachAll() { ... }
+}
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/KeystorePhase.kt
+/*
+# KeystorePhase
+Obtains the database key for startup.
+
+## Provides
+- The typed result for the Keystore phase
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import {project_package}.sdk.shared.common.api.params.SdkConfig
+
+internal object KeystorePhase : BootstrapPhase {
+    public override val phaseName: String = "keystore"
+
+    public suspend fun run(config: SdkConfig): BootstrapOutcome<ByteArray> { ... }
+}
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/NativeLibraryPhase.kt
+/*
+# NativeLibraryPhase
+Loads the native library and validates its API version.
+
+## Provides
+- The typed result for the NativeLibrary phase
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+internal object NativeLibraryPhase : BootstrapPhase {
+    public override val phaseName: String = "native_library"
+
+    public suspend fun run(): BootstrapOutcome<Unit> { ... }
+}
+
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/CorePhase.kt
+/*
+# CorePhase
+Creates the core and builds its graph.
+
+## Provides
+- The typed result for the Core phase
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+import android.content.Context
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.lending.application.orchestration.services.CoreEventRelayService
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
+import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
+import {project_package}.sdk.wiring.SdkGraph
+
+@OptIn({Project}InternalApi::class)
+internal object CorePhase : BootstrapPhase {
+    public override val phaseName: String = "core"
+
+    public suspend fun run(
+        components: ScopeComponents,
+        config: BootstrapConfig,
+        databaseKey: ByteArray,
+        context: Context,
+    ): BootstrapOutcome<SdkGraph> {
+        // The generated native factory setup binds this relay to the callback before create.
+        val eventRelay: CoreEventRelayService = ...
+        // The keyed config borrows databaseKey for create; Bootstrap zeroises that one buffer.
+        val coreConfig: CoreConfig = config.coreConfig.withDatabaseKey(databaseKey)
+        // Return the mapped BootstrapError on creation failure; a successful core is now owned
+        // here.
+        val core: CirculationCoreContract = ...
+        try {
+            return Outcome.Ok(SdkGraph.build(components, core, context, config, eventRelay))
+        } catch (failure: Throwable) {
+            core.close()
+            throw failure
+        }
+    }
+}
+"""
+
+[bootstrap_phase]
+note = """
+The ordered phase contract `Bootstrap.phases` lists: each of the seven phase objects implements
+`BootstrapPhase` while keeping its own strongly-typed `run(...)` signature (blueprint §4.4/§3.2
+start-up phases; the `Bootstrap.phases` list in composition_root/bootstrap.toml).
+"""
+example = """
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/BootstrapPhase.kt
+/*
+# BootstrapPhase
+Names one ordered phase of SDK initialization.
+
+## Provides
+- The phase name for bootstrap diagnostics
+
+## Architecture Layer: composition root
+## Bounded Context: runtime
+## Gradle Project: :sdk:runtime
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.bootstrap
+
+internal sealed interface BootstrapPhase {
+    public val phaseName: String
+}
+"""

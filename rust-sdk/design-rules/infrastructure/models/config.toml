@@ -1,0 +1,153 @@
+# ============================================================
+# DESIGN RULE: Configuration Models
+# ============================================================
+# Path: crates/{module}/infrastructure/src/models/config/
+# Shared path: crates/shared/{module}/infrastructure/src/models/config/
+
+[metadata]
+rule_id = "config-models"
+layer = "infrastructure"
+category = "models"
+subcategory = "config"
+applies_to = "infrastructure"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Configuration Models"
+description = """
+A config model is built once by bootstrap/config.rs from the validated CoreConfigDto and is never
+loaded from a file or an environment variable: DatabaseConfig { path, key: Secret<[u8; 32]> } in
+common and GatewayConfig { environment, base_url, protocol_version } in gateway. The key is secret,
+the path is app-private, and there is no RuntimeConfig because the runtime values are constants in
+src/bootstrap/runtime.rs.
+"""
+
+[cross_cutting]
+inherit_from = ["../_infrastructure_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/security/storage-encryption.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# CONFIG-SPECIFIC RULES
+# ============================================================
+
+[config_rules]
+built_from_dto = "DatabaseConfig::from_dto(&CoreConfigDto) -> Result<Self, ConfigError> and GatewayConfig::from_dto(&CoreConfigDto) are the only constructors; bootstrap/config.rs validates the record first, and each conversion copies fallibly from the validated record"
+no_env_no_files = "The SDK reads no environment variable, no .env and no config file: CoreConfigRecord is the only configuration surface, and an ENV_* constant does not exist"
+secret_fields = "The database key is Secret<[u8; 32]> from shared-secrets-infrastructure and is zeroized on drop; it is never logged, formatted or copied into an error"
+app_private_path = "DatabaseConfig.path is an app-private directory the host supplied; the validator refuses a path outside it, and Rust never invents a path"
+gateway_config = "GatewayConfig { environment: Environment, base_url: String, protocol_version: u32 }; base_url comes from Environment::base_url(), whose value is the {base_url_production} or {base_url_staging} token; the host is product data in config/project.toml (L-03)"
+no_runtime_config = "No RuntimeConfig: worker counts, blocking threads, keep-alive and stack size are constants in src/bootstrap/runtime.rs"
+no_defaults_for_secrets = "A missing or short database key is CoreError::InvalidConfig { code: INVALID_CONFIG, field }, never a generated or empty key"
+no_serde = "No serde derive: a config model is constructed in process from the validated DTO, never decoded from text"
+local_environment = "Environment::Local is accepted in a debug build only; CoreConfigValidator refuses it in release, and GatewayConfig keeps the local URL only for that variant"
+debug_redacted = "A derived Debug on DatabaseConfig would print the key: it is hand-written to print <redacted>, like DeviceToken's"
+one_per_process = "The config models are built once per core; a second create returns CoreError::Conflict { code: CORE_ALREADY_CREATED }"
+
+[quick_check]
+check = """
+✅ Is the model built from the validated CoreConfigDto, not from a file or an environment variable?
+✅ Is the database key Secret<[u8; 32]> and never logged?
+✅ Is the path app-private and supplied by the host?
+✅ Does GatewayConfig take its base URL from Environment::base_url()?
+✅ Is there no RuntimeConfig and no serde derive?
+✅ Does a missing key fail with INVALID_CONFIG rather than a default?
+✅ Is Local refused in a release build?
+"""
+
+[example]
+code = """
+// crates/shared/common/infrastructure/src/models/config/database_config.rs
+use shared_common_application::dtos::CoreConfigDto;
+use shared_secrets_infrastructure::Secret;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("database key must be exactly 32 bytes")]
+    InvalidKey,
+}
+
+pub struct DatabaseConfig {
+    path: String,
+    key: Secret<[u8; 32]>,
+}
+
+impl DatabaseConfig {
+    pub fn from_dto(dto: &CoreConfigDto) -> Result<Self, ConfigError> {
+        // Never use slice::copy_from_slice (which panics on a length mismatch); try_into is
+        // fallible even when CoreConfigValidator already checked the length.
+        let key: [u8; 32] = dto
+            .database_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| ConfigError::InvalidKey)?;
+        Ok(Self {
+            path: format!("{}/sdk/store.db", dto.data_dir),
+            key: Secret::new(key),
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn key(&self) -> &Secret<[u8; 32]> {
+        &self.key
+    }
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("path", &self.path)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
+// crates/shared/gateway/infrastructure/src/models/config/gateway_config.rs
+use shared_api_application::constants::{PROTOCOL_VERSION, WS_PATH_TASK_STREAM};
+use shared_common_application::dtos::CoreConfigDto;
+use shared_common_domain::models::types::enums::Environment;
+
+pub struct GatewayConfig {
+    pub environment: Environment,
+    pub base_url: String,
+    pub protocol_version: u32,
+}
+
+impl GatewayConfig {
+    pub fn from_dto(dto: &CoreConfigDto) -> Self {
+        Self {
+            environment: dto.environment.clone(),
+            base_url: dto.environment.base_url().to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn ws_url(&self) -> String {
+        let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            self.base_url.clone()
+        };
+        format!("{ws_base}{WS_PATH_TASK_STREAM}")
+    }
+}
+"""
+
+[anti_patterns]
+env = "❌ std::env::var(\"DATABASE_URL\") -> ✅ CoreConfigRecord.database_key"
+file = "❌ Config::load(\"config.toml\") -> ✅ bootstrap/config.rs from CoreConfigDto"
+key_debug = "❌ #[derive(Debug)] struct DatabaseConfig -> ✅ a hand-written Debug that prints <redacted>"
+default_key = "❌ key.unwrap_or([0; 32]) -> ✅ CoreError::InvalidConfig { code: INVALID_CONFIG, field: \"database_key\" }"
+runtime = "❌ RuntimeConfig { workers: usize } -> ✅ RUNTIME_* constants in src/bootstrap/runtime.rs"

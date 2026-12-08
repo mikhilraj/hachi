@@ -1,0 +1,204 @@
+# ============================================================
+# DESIGN RULE: ViewModels
+# ============================================================
+# Path: feature/{feature}/.../presentation/viewmodels/.
+# Files: {Screen}ViewModel.kt, @HiltViewModel, one per screen.
+
+[metadata]
+rule_id = "viewmodels"
+layer = "presentation"
+category = "viewmodels"
+severity = "error"
+applies_to = ["presentation"]
+version = "1.0.0"
+
+[rule]
+name = "ViewModels"
+description = """
+A ViewModel orchestrates one screen: it injects the SDK surfaces, the preferences port, the
+formatters and the dispatchers; turns each UiEvent into a surface call; and exposes one StateFlow
+of UiState plus a Flow of one-off UiEffects. It holds no Android type, builds no Intent, does no
+money arithmetic and never touches the {Project}Sdk object.
+"""
+
+[cross_cutting]
+inherit_from = ["_presentation_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  "../_cross_cutting/patterns/unidirectional-data-flow.toml",
+  "../_cross_cutting/patterns/sdk-access.toml",
+  "../_cross_cutting/patterns/async-patterns.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  "../_cross_cutting/error-handling/error-propagation.toml",
+  "../_cross_cutting/error-handling/error-messages.toml",
+  "../_cross_cutting/validation/input-validation.toml",
+  "../_cross_cutting/no-inline-literals.toml",
+]
+
+[viewmodels_rules]
+hilt_viewmodel_annotation = """
+Every ViewModel is `@HiltViewModel` with an `@Inject constructor` (or
+`@HiltViewModel(assistedFactory = ...)` with `@AssistedInject constructor` when receiving a
+Navigation 3 `NavKey` argument); `@HiltViewModel` appears only in `viewmodels/` (`PlacementTest`).
+A ViewModel is obtained in the Route with `hiltViewModel()` (or `hiltViewModel<VM, VM.Factory>`)
+and by no other means; the class is `internal` unless the module's tests need it public.
+"""
+single_uistate_stateflow = """
+The ViewModel exposes exactly one uiState: StateFlow<{Screen}UiState>, built with
+stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial). Screen state is not spread
+over several StateFlows; a second flow is a second source of truth and a recomposition bug.
+"""
+on_event_entry_point = """
+User intent enters through fun onEvent(event: {Screen}UiEvent), one exhaustive when over the sealed
+event type. The Screen calls onEvent; the Route passes viewModel::onEvent. No public setter or
+per-action callback replaces onEvent, and the when has no else (sealed-hierarchies).
+"""
+effects_channel_contract = """
+One-off effects use a Channel<{Screen}UiEffect>(Channel.BUFFERED) exposed as
+receiveAsFlow(). An effect carries nothing the
+user must still see after process death; a message that must survive is state. The Route has
+exactly one collector (D7).
+"""
+surfaces_via_constructor = """
+SDK surfaces, PreferencesRepository, formatters and @Dispatcher-qualified dispatchers arrive as
+constructor parameters. The ViewModel never looks a surface up (no service locator, no
+{Project}Sdk object), and a surface type appears only in the constructor parameter list.
+"""
+saved_state_route_args = """
+Navigation 3 does not automatically populate `SavedStateHandle` from `NavKey` constructor
+properties. Instead, `entry<{Screen}Key> { key -> ... }` extracts the key's primitive property,
+re-wraps it into the kernel type (`ApprovalId(key.approvalId)`), and passes it into the Route,
+which supplies the id's value through Hilt `@AssistedInject` (`hiltViewModel<VM, VM.Factory> {
+it.create(approvalId.value) }`); the `@Serializable` `NavKey` on the saveable back stack preserves it
+across process death. `SavedStateHandle` is used for user-typed saveable form state keyed by a
+constant in `constants/` (`saved_state_keys`); a missing or malformed value becomes an error
+`UiState`, never a `!!` or `checkNotNull` crash.
+"""
+no_android_types = """
+No android.*, androidx.*, Context, Intent, Uri or View in the ViewModel or its UiState. The two
+named exceptions of D41 are (1) the @ApplicationContext Context a ViewModel that calls
+Access.settingsIntent injects, used only as that call's argument and never stored, and (2) the
+Intent Access.settingsIntent(context, kind) returns, passed straight into
+UiEffect.OpenSystemSettings and never stored. Nothing else is allowed, and the Intent is never
+built here.
+"""
+error_codes_to_uitext = """
+A surface failure is Outcome.Err(SdkError). The ViewModel logs it once with the correlation_id and
+error_code fields, then maps it through ErrorMessageMapper to a UiText. APP_UPDATE_REQUIRED, PROTOCOL_UNSUPPORTED and
+SDK_API_MISMATCH gate the shell; UNAUTHENTICATED and TOKEN_EXPIRED call onSignInRequired;
+SdkError.CodeRefused shows the OtpEntry wrong-code text and never calls onSignInRequired;
+the app's expired-approval code and the app's already-decided-approval code become their own UiText; retryable decides the Retry
+affordance. CancellationException is rethrown, never mapped.
+"""
+state_in_while_subscribed = """
+A flow that is not a one-shot call is collected with stateIn(viewModelScope,
+SharingStarted.WhileSubscribed(5_000), Initial); a parameter change uses flatMapLatest over the
+parameter flow. A one-shot call runs in viewModelScope.launch and updates a MutableStateFlow. The
+SDK is main-safe, so there is no withContext(Dispatchers.IO) around a surface.
+"""
+
+[android_exceptions]
+_d41 = "Two named exceptions, both in D41; anything else is a violation."
+context = """
+@ApplicationContext context: Context, injected only in a ViewModel that calls
+Access.settingsIntent(context, kind), used only as that call's argument, never stored.
+"""
+intent = """
+The Intent returned by Access.settingsIntent(context, kind), passed straight into
+UiEffect.OpenSystemSettings, never stored, never built, never inspected.
+"""
+
+[quick_check]
+check = """
+✅ @HiltViewModel + @Inject constructor, one per screen?
+✅ One uiState: StateFlow<UiState> with stateIn(WhileSubscribed(5_000))?
+✅ onEvent is the only intent entry point, exhaustive when, no else?
+✅ Effects on Channel(BUFFERED) + receiveAsFlow(), one collector?
+✅ Surfaces, port, formatters and dispatchers via constructor?
+✅ Route args passed from NavKey entry via Hilt @AssistedInject (no checkNotNull/!! crash)?
+✅ No Android type except the two D41 exceptions?
+✅ Errors logged once and mapped to UiText; cancellation rethrown?
+"""
+
+[example]
+code = '''
+@HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
+internal class RenewalDetailViewModel @AssistedInject constructor(
+    @Assisted approvalId: String,
+    private val agent: Circulation,
+    private val mapper: RenewalUiMapper,
+    private val errorMessages: ErrorMessageMapper,
+    private val logger: Logger,
+) : ViewModel() {
+
+    @AssistedFactory
+    internal interface Factory {
+        fun create(approvalId: String): RenewalDetailViewModel
+    }
+
+    private val approvalId: ApprovalId = ApprovalId(approvalId)
+
+    private val contentState =
+        MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+    private val submitting = MutableStateFlow(false)
+
+    val uiState: StateFlow<RenewalDetailUiState> = combine(contentState, submitting) {
+            state,
+            submitting,
+        ->
+        state.withSubmitting(submitting)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        RenewalDetailUiState.Loading,
+    )
+
+    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+
+    fun onEvent(event: RenewalDetailUiEvent) {
+        when (event) {
+            RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
+            RenewalDetailUiEvent.HoldConfirmed -> confirm()
+            RenewalDetailUiEvent.DenyClicked -> deny()
+            RenewalDetailUiEvent.RetryClicked -> observe()
+        }
+    }
+
+    private fun markReviewed() {
+        contentState.update { state -> state.withReviewed() }
+    }
+
+    private fun confirm() {
+        if (!submitting.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                when (val result = agent.approveStep(approvalId)) {
+                    is Outcome.Ok -> {
+                        val handoff = result.value.handoff
+                        if (handoff != null) {
+                            _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
+                        } else {
+                            _effects.send(RenewalDetailUiEffect.NavigateBack)
+                        }
+                    }
+                    is Outcome.Err -> {
+                        logger.warn(
+                            LogEvents.APPROVAL_DECISION_FAILED,
+                            AppLogField.ErrorCodeField(result.error.code),
+                        )
+                        contentState.update { state ->
+                            state.withError(errorMessages.toUiText(result.error))
+                        }
+                    }
+                }
+            } finally {
+                submitting.value = false
+            }
+        }
+    }
+}
+'''

@@ -1,0 +1,136 @@
+# ============================================================
+# CROSS-CUTTING RULE: Error Propagation
+# ============================================================
+# Applies to: abi (the export boundary), verification (the status tests), native (deferred)
+# Source: c-lib §7.2 error-propagation, §4.1 status/functions, §9 C ABI and observability rows.
+# The code -> c_status mapping is _cross_target error-code-registry's; the status table is
+# c-abi-contract's. This file states where the conversion happens and what must not leak.
+
+[metadata]
+rule_id = "error-propagation"
+category = "error-handling"
+severity = "error"
+applies_to = ["abi", "verification", "native"]
+version = "1.0.0"
+
+[rule]
+name = "The sdk error becomes one status at the export; its stable code travels in the detail"
+description = """
+`shared-cabi-presentation` is the one place an sdk `ApplicationError` becomes a C status. The
+mapping follows the `c_status` column of `error-code-registry.toml`: a registry code with a
+`c_status` value produces that status, and the stable code itself goes into
+`{c_prefix}_last_error_detail`, never into the status value. A registry code whose `c_status`
+is `None` never becomes a status. A deterministic policy refusal or a missing consent purpose
+while a `start_run` or `approve_step` operation runs is `{C_PREFIX}_STATUS_POLICY_BLOCKED` or
+`{C_PREFIX}_STATUS_CONSENT_REQUIRED` in that operation's one completion event; every domain
+outcome (progress, a failed task, a retry) is data in an event or a result, not a status.
+The deferred native layer maps its own `{c_prefix}_native_status_t` to the sdk error in the
+Rust wrapper and never passes it through to the ABI.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# THE MAPPING
+# ============================================================
+
+[mapping]
+home = "one function per object in shared-cabi-presentation: the one object core has one `to_status(ApplicationError) -> {c_prefix}_status_t` (or its equivalent match at the export), not a second copy in C and not one per verb."
+source = "the `c_status` column of error-code-registry.toml for the code the sdk error carries; the code itself is the registry's, not a new C enum."
+code_in_detail = "the registry code string goes into {c_prefix}_error_detail_t.code through last_error_detail; the status carries only the coarse class."
+none_codes = "a registry code whose c_status is None (SDK_API_MISMATCH and the three Kotlin-side refusals) is never a C status; the ABI version check is the host's, and the Kotlin refusals do not exist on the C path."
+validation = "a validation failure is {C_PREFIX}_STATUS_INVALID_ARGUMENT, with the field in {c_prefix}_error_detail_t.field (NULL_POINTER and INVALID_UTF8 are the two other validation statuses)."
+authentication = """
+A missing or expired device token is {C_PREFIX}_STATUS_UNAUTHORIZED, with UNAUTHENTICATED or
+TOKEN_EXPIRED in last_error_detail. `login` and `verify_otp` are network-backed, so a refused code
+arrives as the `status` in the one `OPERATION_COMPLETED` event of the call, with
+`UNAUTHENTICATED` in the detail, not as the verb's return.
+"""
+consent = "a missing consent purpose is {C_PREFIX}_STATUS_CONSENT_REQUIRED; for network-backed verbs it is delivered in the operation's one OPERATION_COMPLETED event, and the ABI never bypasses the sdk's consent state."
+policy = "a deterministic policy refusal of a network-backed verb (such as start_run or approve_step) is {C_PREFIX}_STATUS_POLICY_BLOCKED, delivered in that operation's one OPERATION_COMPLETED event."
+not_found = "an unknown run, task, approval or recording is {C_PREFIX}_STATUS_NOT_FOUND."
+conflict = "a state conflict or a refused re-entry is {C_PREFIX}_STATUS_CONFLICT."
+unavailable = "offline, an unreachable backend or a capability the host cannot serve is {C_PREFIX}_STATUS_UNAVAILABLE (UNSUPPORTED for a capability that does not exist on the host)."
+panic = "a panic caught at the boundary is {C_PREFIX}_STATUS_PANIC, never INTERNAL (error-handling/panic-boundary.toml)."
+fallback = "any other internal failure is {C_PREFIX}_STATUS_INTERNAL, with the registry code in the detail."
+one_mapping = "No verb invents its own status mapping; a new sdk error joins the registry with a c_status first, then the one mapping picks it up."
+
+[propagation_rules]
+status_at_export = "A status is produced only at the export boundary; the sdk's internal error types never cross into the header."
+no_status_in_event = "An event carries the operation's status in its `status` field for the one OPERATION_COMPLETED kind; that is a field of the contract's event, not a second mapping."
+other_outcomes = "A task failure reason, a progress step or a retry is data in an event or a result; a host reads it from the payload, not from the call's status."
+no_swallow = "An sdk error is never dropped: every error path returns a status, and a network-backed verb that already returned OK reports its failure in its one completion event."
+no_early_out = "An out-parameter is written only after the status decision; a failure leaves it untouched (patterns/out-parameter.toml)."
+detail_overwritten = "The thread-local detail is overwritten by the next failing call on the same thread; a host that needs it reads it before the next call."
+
+[native]
+status = "code deferred until the first hot-path admission (L-82 as amended on 5th-Nov-2026: this rule and native-status are generated now)"
+rule = "a `{c_prefix}_native_status_t` is mapped to the sdk error in shared-native-infrastructure's safe wrapper; it never reaches a C host and never becomes a {c_prefix}_status_t."
+codes = "the native-status rule fixes the five values (OK 0, INVALID_ARGUMENT, BUFFER_TOO_SMALL, UNSUPPORTED, OVERFLOW); the wrapper maps them, the ABI does not see them."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Where did this error become a status, and did the code stay in the detail?"
+check = """
+✅ shared-cabi-presentation maps ApplicationError -> {c_prefix}_status_t once, following the registry's c_status
+✅ the stable registry code goes into last_error_detail, never into the status value
+✅ a registry code with c_status None never becomes a status
+✅ start_run/approve_step's deterministic refusal is POLICY_BLOCKED in the one completion event
+✅ other domain outcomes are event or result data, not statuses
+✅ an out-parameter is untouched on failure
+✅ the deferred native status is mapped in the Rust wrapper and never reaches the ABI
+❌ a second status table or a per-verb mapping
+❌ a registry code returned as a status
+❌ status_message carrying the error text or request data
+❌ an sdk error swallowed on the way to the export
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ the export boundary (shared-cabi-presentation, Rust) maps CoreError to one status,
+ * following error-code-registry's c_status; the C side only reads the result. An empty
+ * data_dir (valid UTF-8, missing required field) fails config validation with INVALID_ARGUMENT
+ * (whereas invalid UTF-8 bytes such as {0xFFU} return {C_PREFIX}_STATUS_INVALID_UTF8 first). */
+{c_prefix}_core_config_t config = {0};
+config.data_dir = ({c_prefix}_str_t){NULL, 0U};
+config.environment = {C_PREFIX}_ENVIRONMENT_PRODUCTION;
+{c_prefix}_core_t *core = NULL;
+{c_prefix}_status_t status = {c_prefix}_core_new(&config, &core);
+if (status != {C_PREFIX}_STATUS_INVALID_ARGUMENT) {
+    return status;
+}
+
+/* ✅ a failure carries its coarse status; the stable registry code is in the detail.
+ * Rust sets it in presentation/cabi.toml: `error_status` maps `CoreError::InvalidConfig
+ * { code, field }` through `code_status(code, Some(field.as_str()))`, which calls
+ * `set_last_error_detail`, so this refusal leaves INVALID_CONFIG and "data_dir" here. */
+{c_prefix}_error_detail_t detail = {0};
+{c_prefix}_status_t detail_status = {c_prefix}_last_error_detail(&detail);
+if (detail_status == {C_PREFIX}_STATUS_OK) {
+    // detail.code == "INVALID_CONFIG"; detail.field == "data_dir"
+}
+{c_prefix}_buf_free(&detail.code);
+{c_prefix}_buf_free(&detail.field);
+
+/* ❌ a registry code returned as a status. e.g. the library example's LOAN_RECORD_NOT_FOUND. */
+return {c_prefix}_status_from_code("LOAN_RECORD_NOT_FOUND");
+
+/* ❌ a C helper that maps error codes to statuses: there is one mapping, in shared-cabi-presentation. */
+static {c_prefix}_status_t map_error(const char *code) { ... }
+
+/* ❌ an out-parameter written before the status decision. */
+*out_status = {C_PREFIX}_STATUS_OK;
+return {C_PREFIX}_STATUS_POLICY_BLOCKED;
+'''

@@ -1,0 +1,192 @@
+# ============================================================
+# CROSS-CUTTING RULE: Layer dependencies (the media worker)
+# ============================================================
+# Applies to: ALL LAYERS of workers/{worker_package}/src/{worker_package}/
+
+[metadata]
+rule_id = "layer-dependencies"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Layer Dependency Rule — api → application ← infrastructure"
+description = """
+The worker has three layers inside one Python package, workers/{worker_package}/src/{worker_package}/,
+plus its composition root and shared root modules:
+
+  main.py          the app factory / composition root at the package root (uvicorn --factory {worker_package}.main:build_app)
+  api/             routes/, schemas/, dependencies.py (dependency providers resolving application ports/services)
+  application/     services/, sessions/, ports/ (typing.Protocol), models/ (dataclasses), errors.py
+  infrastructure/  telephony/, speech/, http/ (the one httpx owner), config/, signing/, browser/, extraction/, ocr/
+  observability/   shared logging setup and allow-listed log field constants (imported by every layer)
+  constants/       shared contract, error and tool constants
+
+Dependencies point inward to application. api → application; infrastructure → application (it
+implements the ports); api → infrastructure ONLY in main.py (the composition root). api/dependencies.py
+imports only application ports/services, contract header constants and FastAPI; it never imports
+infrastructure. application imports no framework, no HTTP client and no provider module, so the whole
+session flow is unit-testable with fakes and the media relay stays a relay (L-111).
+"""
+
+# ============================================================
+# DEPENDENCY FLOW
+# ============================================================
+
+[dependency_flow]
+allowed = "api → application ← infrastructure; composition root (src/{worker_package}/main.py) → api, application and infrastructure"
+forbidden = [
+  "application → api",
+  "application → infrastructure",
+  "application → fastapi / starlette / uvicorn",
+  "application → httpx",
+  "application → the media-pipeline library or any provider SDK or host",
+  "infrastructure → api",
+  "api → infrastructure (including api/dependencies.py; only src/{worker_package}/main.py wires adapters)",
+]
+direction_note = "A port lives in application/ports/ as a typing.Protocol; the adapter that implements it lives in infrastructure/. The application code receives the adapter through constructor injection, never by importing it."
+
+# ============================================================
+# RULES BY LAYER
+# ============================================================
+
+[api]
+path = "src/{worker_package}/api/ (and src/{worker_package}/main.py at the package root for the app factory)"
+may_import = ["application", "infrastructure (composition-root wiring in src/{worker_package}/main.py ONLY; never in api/dependencies.py or routes/)", "stdlib", "fastapi", "starlette", "pydantic", "observability", "constants"]
+must_not_import = ["infrastructure from api/routes/, api/schemas/ or api/dependencies.py", "a provider client directly", "the media-pipeline library", "a speech-to-text client"]
+holds = "routes/ (one router module per concern), schemas/ (pydantic request/response models), dependencies.py (flat module of FastAPI dependency providers); src/{worker_package}/main.py (package root app factory: settings, adapters, services, routers, exception handlers)"
+
+[application]
+path = "src/{worker_package}/application/"
+may_import = ["application", "stdlib", "typing (Protocol, NewType, Literal)", "dataclasses", "enum", "observability", "constants"]
+must_not_import = ["api", "infrastructure", "fastapi", "starlette", "uvicorn", "httpx", "pydantic", "the media-pipeline library", "any provider SDK or host"]
+holds = "services/ (media session and server-tool orchestration), sessions/ (MediaSession, SessionRegistry, transcript bounds), ports/ (Protocols for media transport, speech, backend events, clock, control-call verification and server tools), models/ (frozen tool dataclasses), errors.py (the typed exception tree)"
+
+[infrastructure]
+path = "src/{worker_package}/infrastructure/"
+may_import = ["application (ports, models, errors)", "stdlib", "httpx (only in infrastructure/http/)", "pydantic-settings and pydantic (only in infrastructure/config/settings.py)", "the media-pipeline library (only in infrastructure/telephony/)", "a provider SDK only when that provider has no HTTP API, and only inside its own module", "server-tool runtimes lazily inside browser/, extraction/ and ocr/"]
+must_not_import = ["api", "a model provider SDK, host or model name (L-111)"]
+holds = "telephony/ (media transport adapter), speech/ (speech-to-text adapter), http/ (the one httpx client owner), config/ (env settings), signing/ (HMAC signer, webhook client and control-call verifier), browser/ (Playwright renderer and its loopback egress proxy), extraction/ (Docling extractor), ocr/ (Tesseract CLI adapter)"
+
+[shared_modules]
+path = "src/{worker_package}/observability/, src/{worker_package}/constants/, workers/{worker_package}/tests/"
+note = "The logging setup (src/{worker_package}/observability/), shared constants (src/{worker_package}/constants/) and pytest suite (workers/{worker_package}/tests/, including conftest.py and tests/fakes/) are not layers: observability is imported by every layer and imports only stdlib plus application/errors.py, and tests live strictly under workers/{worker_package}/tests/ (never src/{worker_package}/testing/). Neither observability nor constants imports api."
+
+# ============================================================
+# NAMED EXCEPTIONS
+# ============================================================
+
+[named_exceptions]
+note = "Composition-root wiring is the one place infrastructure adapters are named."
+main_py = "src/{worker_package}/main.py builds Settings, the httpx client owner, the telephony, speech, tool and signing/verifier adapters, then hands them to the services and stores the application services and ControlCallVerifierPort on app.state. This is the only module that names every adapter."
+api_dependencies = "src/{worker_package}/api/dependencies.py holds the FastAPI dependency providers that read the wired application services and ControlCallVerifierPort from app.state. It imports zero infrastructure modules and embeds no session or signing logic."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+For every module under workers/{worker_package}/src/{worker_package}/:
+1. Read its import block. Map each first-party import to a layer (api, application, infrastructure,
+   observability) by its path.
+2. application/: any import of fastapi, starlette, uvicorn, httpx, pydantic, a provider SDK, the
+   media-pipeline library, api or infrastructure is a violation.
+3. infrastructure/: any import of api is a violation.
+4. api/: any import of a provider client, a speech client or the media-pipeline library is a
+   violation (the adapters are reached through the application port, or built in main.py).
+5. Report file:line for each violation, grouped by layer.
+"""
+mechanical = "ruff.toml enables the `TID` (flake8-tidy-imports) and `I` rules, so a relative import across layers and a banned absolute import surface at lint time; the layered review below is the semantic check that lint cannot make."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Am I importing from the right layer?"
+check = """
+✅ application imports: stdlib, typing, dataclasses, enum and its own modules — nothing else
+✅ application reaches the outside through a Protocol in application/ports/, injected by the caller
+✅ infrastructure imports application (ports, models, errors) plus its own dependency's owner module
+✅ infrastructure/http/ is the one place httpx is named; every outbound request goes through it
+✅ api imports application (and constants/observability); only src/{worker_package}/main.py imports infrastructure
+✅ src/{worker_package}/observability/ may be imported by every layer; tests live under workers/{worker_package}/tests/
+❌ application importing fastapi, httpx, pydantic, the media-pipeline library or a speech client
+❌ infrastructure importing api
+❌ api importing a provider client directly instead of calling an application service
+❌ a service constructing its own adapter (`SpeechClient()` inside application/)
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+# application/services/media_session_service.py — inward only
+from {worker_package}.application.ports.backend_event_port import BackendEventPort
+from {worker_package}.application.ports.clock_port import ClockPort
+from {worker_package}.application.ports.media_transport_port import MediaTransportPort
+from {worker_package}.application.ports.speech_port import SpeechPort
+from {worker_package}.application.sessions.session_registry import SessionRegistry
+
+class MediaSessionService:
+    def __init__(
+        self,
+        *,
+        registry: SessionRegistry,
+        transport: MediaTransportPort,
+        speech: SpeechPort,
+        backend: BackendEventPort,
+        clock: ClockPort,
+        session_limit: int,
+    ) -> None:
+        self._registry = registry
+        self._transport = transport
+        self._speech = speech
+        self._backend = backend
+        self._clock = clock
+        self._session_limit = session_limit
+
+# main.py — the one wiring module
+from {worker_package}.application.services.media_session_service import MediaSessionService
+from {worker_package}.infrastructure.config.settings import Settings
+from {worker_package}.infrastructure.http.http_client import HttpClient
+from {worker_package}.infrastructure.speech.speech_to_text_client import SpeechToTextClient
+from {worker_package}.infrastructure.telephony.media_transport import (
+    TelephonyMediaTransport,
+)
+'''
+incorrect = '''
+# application/services/media_session_service.py — ❌ three violations in one file
+import httpx                                        # ❌ a framework/HTTP client in application
+from fastapi import Request                         # ❌ a framework in application
+from {worker_package}.infrastructure.speech.speech_to_text_client import SpeechToTextClient  # ❌ inward rule broken
+
+class MediaSessionService:
+    def __init__(self) -> None:
+        self._client = httpx.AsyncClient()          # ❌ constructs its own adapter
+        self._stt = SpeechToTextClient(self._client)
+
+# infrastructure/speech/speech_to_text_client.py — ❌ reaches back out to the API layer
+from {worker_package}.api.schemas.media_session_schemas import StartMediaSessionRequest
+'''
+reason = "The application layer must be the layer a test can drive with two fakes and no network; the moment it names httpx or an adapter it cannot."
+
+[cross_cutting]
+# Citation form: a path into this target is relative and resolves from this file's directory
+# (design-rules/_cross_cutting/); a _cross_target path is relative too, three levels up.
+inherit_from = [
+  "constants-placement.toml",
+  "dependencies/external-dependencies.toml",
+  "error-handling/errors.toml",
+]
+must_read = [
+  "observability/logging.toml",
+  "organization/worker-contract.toml",
+  "../application/_application_layer_rules.toml",
+  "../infrastructure/_infrastructure_layer_rules.toml",
+  "../../../_cross_target/design-rules/organization/monorepo-layout.toml",
+]

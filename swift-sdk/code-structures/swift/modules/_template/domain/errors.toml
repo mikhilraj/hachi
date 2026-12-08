@@ -1,0 +1,427 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "errors"
+layer = "domain"
+description = '''
+One `enum {Name}Error: Error, Sendable` per module, with `var code: ErrorCode` on every case and *business* variants only. A case is a refusal the module can explain to its caller: a loan that cannot be renewed, a hold that is not ready, a fine that is still owed. A technical failure - a store timeout, a decoding fault, a lost port - is the kernel's `PortError` and is never a case here. The kernel keeps `KernelError` and `PortError`, and `shared/core` keeps `CoreError` with one case per rust-sdk error variant, keeping the named payload. A case never carries a message string, a platform error or a stack trace. The enum is the module's whole refusal vocabulary, so a caller switches over it without a `default`. A case is added when the caller has a different next action; two conditions with one recovery share a case and a code. Each case comment states the rule the desk checked, not the symptom, so a stale id reads differently from a genuine refusal.
+'''
+swift_type = "enum"
+file_pattern = "{Name}Error.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+[template]
+visibility = "package"
+declaration = "enum"
+name_pattern = "{Name}Error"
+body = '''
+package enum {Module}Error: Error, Sendable {
+    case {variant}({Payload})
+    case {plainVariant}
+
+    /// The registry code of this refusal; never a message string.
+    package var code: ErrorCode {
+        switch self {
+        case .{variant}: return ErrorCodes.{code}
+        case .{plainVariant}: return ErrorCodes.{plainCode}
+        }
+    }
+}
+'''
+notes = '''
+Kotlin's `sealed class` with the code on a superclass constructor has no Swift equivalent: the Swift form is one enum whose cases carry the payload, plus a computed `code` that switches over every case. A `companion object` has no Swift equivalent either; a helper that belongs to the type is a `static func` in the same file, and a mapper is a free function in the application layer. The enum is the hierarchy: every case is a business refusal and the `code` switch is exhaustive, so a new case fails the build until it gets a code. A case with no payload is a bare case, never an empty associated value, so `case .deskClosed` reads the same at every site. `rejected(code:)` on `CoreError` keeps an unlisted backend code verbatim; a module never mints one. The `code` property is the only member on the type: the host renders text from the code. An enum with associated values cannot be frozen across a module boundary, so a case may arrive in a minor release; the api mapper keeps a `default` branch for that reason, while the domain switch never has one.
+'''
+
+[conformances]
+required = ["Error", "Sendable"]
+conditional = []
+notes = '''
+`Error` is the Swift convention that lets `Result` and `throws` carry the value. `Sendable` is required because an error crosses the task boundary: a renewal runs off the main actor and its refusal reaches the view on the main actor. `Equatable`/`Hashable` are added only when a test compares two errors and every payload is comparable; `Money` and `Timestamp` are, a store handle is not, so the conformance follows the payload and is never added to the enum as a whole by default. `CustomStringConvertible` is not adopted by a case with a redacted payload: a Swift enum already prints the case name and its associated values, so the safe form is a redacted wrapper in the payload and no hand-written `description`. `LocalizedError` is never adopted here; the host owns the text. `@unchecked Sendable` is never written: the payload types are already `Sendable` and the compiler proves it. A case holding a closure or a store handle keeps the enum non-comparable, and the test compares the case with `if case` instead.
+'''
+
+[properties]
+default_visibility = "internal"
+val_only = true
+constructor_properties = true
+notes = '''
+`var code: ErrorCode` is computed once on the enum and switches over every case. Every stored value in a case is a `let` by construction: an enum payload cannot be reassigned, so the type is immutable without a `val` keyword. A payload is a kernel wrapper or a typed id; an associated `String` is a redacted `NotificationKey` or another validated wrapper, never free text. A case that needs two facts takes two labelled associated values (`case fineOutstanding(fineId: FineId, amount: Money)`), never a tuple of raw values and never a struct built only for the error. A case that carries no fact is a bare case: an empty payload invites a placeholder string. A payload is never optional: an optional fact makes every caller unwrap it and gives one refusal two shapes, so a fact that can be absent splits into two plainly named cases.
+'''
+
+[properties.common]
+code = "The registry code of this refusal; computed once, exhaustive over the cases."
+isRetryable = "True only for a transient refusal; the host reads it to decide a retry, not the message."
+
+[methods]
+
+notes = '''
+One computed property and no method on the type. Rendering text from a code is the host's job; a module never carries a message. The three members below are the whole surface: the code, the application-layer wrapper, and the one core-variant mapping. No member is generated for logging: the module does not log a refusal, and the host redacts the payload before it writes one.
+'''
+
+[[methods.common]]
+name = "code"
+signature = "package var code: ErrorCode"
+returns = "ErrorCode"
+description = '''
+The registry code of this refusal; never a message string. The switch lists every case, so adding a case without a code is a compile error rather than a runtime fallback. Two cases may share a code when the caller's recovery is the same: `renewalLimitReached` and `itemReserved` both return a registry conflict code (`ErrorCodes.invalidLoanTransition` or `ErrorCodes.itemNotAvailable`) and the host offers one action. The value comes from the generated `ErrorCodes` and is never a literal, so a registry rename reaches every module at build time. A code is stable across releases: renaming a case must not rename the code, because the app, the desk screen and the printed receipt all read it from the registry.
+'''
+
+[[methods.common]]
+name = "toApplicationError"
+signature = "package func toApplicationError() -> ApplicationError"
+returns = "ApplicationError"
+description = '''
+Convenience extension declared in `{swift_module_prefix}{Module}Application` (NEVER inside `*Domain`,
+because `*Domain` never imports `*Application`): delegates directly to `ApplicationError.from(self)`,
+projecting the domain refusal into application-owned Kernel/Application cases without exposing
+`{Module}Error` to `*Api` (S-68). A domain case never maps straight to `SdkError`, because `*Api`
+never imports `*Domain`.
+'''
+
+[[methods.common]]
+name = "init(from:)"
+signature = "init?(from error: CoreError)"
+returns = "{Module}Error"
+description = '''
+Maps the one core variant this module owns back to its business case. A core `notFound(code: .loan)` becomes `.unknownLoan(loanId:)` while the caller still holds the id; a core `validation` becomes `.invalidAmount(field:)`. Every other variant returns `nil` and the caller rethrows the `CoreError`, because a module does not own a store failure. An initializer that guesses is worse than a rethrow, and a mapper never mints a code. The initializer is failable on purpose: a non-failable one would have to invent a case for a store failure, which is the `PortError` path the kernel already owns.
+'''
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = ["{swift_module_prefix}Kernel"]
+
+[imports.rules]
+notes = '''
+The kernel's `ErrorCode` and the generated `ErrorCodes` are the only first-party imports. No Foundation import is needed unless a payload names a Foundation type; a `Date` in a payload is a bug, because time is `Timestamp`. No observability import, because a domain error is never logged directly: the module returns it, the application layer maps it, and the host redacts it. No import of the module's own application or api target; a domain file that needs one has the dependency backwards. A test target imports the module with `@testable` and nothing else. An empty group stays declared in `[imports.ordering]`, so a later payload edit does not change the header shape.
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+[conventions]
+payload = "a kernel wrapper or a typed id; never free text, never a message string"
+code = "one generated `ErrorCodes` member per case; the switch is exhaustive"
+nested = "a core failure is `CoreError`, wrapped by the application layer; it is never a case here"
+description = "a case never conforms to `CustomStringConvertible` with a payload; a redacted `description` is added only where the payload is safe"
+
+[payload_rules]
+ids = "`LoanId`, `FineId`, `CorrelationId` and the other kernel wrappers; never a raw `String`"
+time = "`Timestamp`, never a `Date`"
+money = "`Money` in minor units, never a `Double`"
+codes = "`ErrorCode`, never a literal string"
+text = "`NotificationKey` (redacted) or another validated wrapper; never a message"
+
+[core_error_mapping]
+validation = "`CoreError.validation(code:field:)` -> `CoreFailure.validation(code:field:)` in `SharedCoreApplication` -> `ApplicationError.core(_:)` (S-68)"
+not_found = "`CoreError.notFound(code:)` -> `CoreFailure.notFound(code:)` in `SharedCoreApplication` -> `SdkError.notFound(code:)`"
+rejected = "`CoreError.rejected(code:)` -> `CoreFailure.rejected(code:)` in `SharedCoreApplication`, split by code at the api boundary (zero `*Domain` imports, S-68)"
+mismatch = "`CoreError.incompatible(code:)` -> `CoreFailure.incompatible(code:)` -> `SdkError.coreIncompatible` at start-up, never a domain case"
+
+[cross_layer_mapping]
+domain = "`Result<T, LendingError>` inside the module (`LendingDomain`); `CoreError` in `SharedCoreDomain`"
+application = "`CoreFailure.from(_:)` (`SharedCoreApplication`) and `ApplicationError.from(_:)` (`LendingApplication`), projecting `LendingError` and `CoreError` into Kernel/Application cases with ZERO `*Domain` error types exposed (S-68)"
+api = "`SdkError` through `LendingErrorMapper.toSdkError(_:)` in `LendingApi` (ZERO `*Domain` imports, S-68)"
+never = "a domain file never imports Application or Api, never names `ApplicationError` or `SdkError`, and a mapper never mints a code"
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/domain/errors.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/domain/errors/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "enum", "extension", "method", "function", "case"]
+notes = '''
+`enum.toml` for the error, `case.toml` for every variant and `extension.toml` when the `code` switch is split into an extension. `function.toml` for a top-level `toApplicationError()` as in the Kotlin sibling. The eight stakeholder lines come from `_stakeholder_metadata.toml` and are never re-declared in the file: the header carries `Created_on` and `Created_by` once. A case comment names the refusal and its payload, not the recovery; the recovery belongs to the type comment, so a reader finds the rule in one place and the facts in another. The type comment carries Purpose, Error Categories, Business Implications, Recovery Guidance and Since; a case comment carries one sentence, and neither repeats the other.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}LendingDomain/Errors/LendingError.swift
+//
+// ## Provides
+// LendingError, the lending desk's whole refusal vocabulary, and its registry codes.
+//
+// ## Architecture Layer: domain
+// ## SwiftPM Target: {swift_module_prefix}LendingDomain
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import {swift_module_prefix}Kernel
+
+/// The business refusals of the loans domain.
+///
+/// Purpose:
+/// Names every way the lending desk refuses an operation without a technical failure: a loan
+/// that is not on the shelf list, a renewal past its limit, an item another reader has
+/// reserved, a hold not yet ready for collection, a fine still owed in pence, and a desk that
+/// has closed for the day. A store or decoding failure is the kernel's `PortError`, never a
+/// case here.
+///
+/// Error Categories:
+/// - Validation: an amount, an id or a date the ledger cannot use
+/// - Business Rule: a renewal, hold or fine rule the desk will not break
+///
+/// Business Implications:
+/// - One refusal carries one code on the app, the desk screen and the printed receipt
+/// - A renewal never takes an item another reader is waiting for
+/// - A fine is counted in pence and is never rounded or guessed
+///
+/// Recovery Guidance:
+/// - Validation errors: retry with the id printed on the loan slip or the receipt
+/// - Business rule errors: return the item, join the hold queue or settle the fine at the desk
+///
+/// Since: 1.0.0
+package enum LendingError: Error, Sendable, Equatable {
+    case loanNumberEmpty
+    case loanNumberTooLong(limit: Int)
+    case loanNumberMalformed(String)
+    case statusNotActionable(String)
+    case unknownWireStatus(String)
+    case negativeMoney
+    case moneyOverflow
+    case loanNotActive(LoanId)
+    case holdQueueNotEmpty(LoanId)
+    case fineAboveCap(pence: Int64, capPence: Int64)
+
+    /// No loan exists for the id printed on the reader's slip.
+    case unknownLoan(loanId: LoanId)
+
+    /// The loan has used its renewals; the desk offers a return date instead.
+    case renewalLimitReached(loanId: LoanId, limit: Int)
+
+    /// Another reader holds the item, so a renewal would take it off the shelf.
+    case itemReserved(loanId: LoanId, holdId: LoanId)
+
+    /// The hold exists but the item is still on the shelf or in transit.
+    case holdNotReady(holdId: LoanId)
+
+    /// The reader still owes a fine, counted in pence: 4500 is forty-five pounds.
+    case fineOutstanding(fineId: FineId, amount: Money)
+
+    /// The desk is closed, so a fine cannot be settled in person until the given time.
+    case deskClosed(deskId: DeskId, until: Timestamp)
+
+    /// The registry code of this refusal; never a message string.
+    package var code: ErrorCode {
+        switch self {
+        case .loanNumberEmpty, .loanNumberTooLong, .loanNumberMalformed, .negativeMoney,
+             .moneyOverflow, .unknownWireStatus: return ErrorCodes.validationFailed
+        case .statusNotActionable: return ErrorCodes.invalidLoanTransition
+        case .loanNotActive: return ErrorCodes.invalidLoanTransition
+        case .holdQueueNotEmpty: return ErrorCodes.itemNotAvailable
+        case .fineAboveCap: return ErrorCodes.loanLimitReached
+        case .unknownLoan: return ErrorCodes.loanRecordNotFound
+        case .renewalLimitReached: return ErrorCodes.invalidLoanTransition
+        case .itemReserved: return ErrorCodes.itemNotAvailable
+        case .holdNotReady: return ErrorCodes.invalidLoanTransition
+        case .fineOutstanding: return ErrorCodes.validationFailed
+        case .deskClosed: return ErrorCodes.tillClosed
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}LendingApplication/Errors/LendingError+Application.swift
+// Extension lives in LendingApplication (NEVER LendingDomain); delegates to ApplicationError.from
+// (S-68).
+
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+extension LendingError {
+    /// Projects this refusal into `ApplicationError` without exposing `LendingError` to Api (S-68).
+    package func toApplicationError() -> ApplicationError {
+        ApplicationError.from(self)
+    }
+}
+
+// Sources/{swift_module_prefix}LendingApplication/Orchestration/Services/RenewalService.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// Evaluates the transaction's domain snapshot before issuing its receipt.
+package struct RenewalService: Sendable {
+    private let rule: RenewalAllowedSpec
+
+    package init(rule: RenewalAllowedSpec) { self.rule = rule }
+
+    /// The transaction supplies its validated receipt only after the rule accepts the renewal.
+    package func renew(
+        _ candidate: RenewalCandidate, issueReceipt: () -> Receipt
+    ) -> Result<Receipt, LendingError> {
+        if let refusal = rule.whyNot(candidate) { return .failure(refusal) }
+        return .success(issueReceipt())
+    }
+}
+
+// Tests/{swift_module_prefix}LendingApplicationTests/RenewalServiceTests.swift
+import Testing
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}Testing
+@testable import {swift_module_prefix}LendingApplication
+
+@Test func renewalLimitKeepsCaseAndCode() throws {
+    let id = try LoanId(validating: "LN-1042")
+    let day = try Timestamp(unixMillis: 1_793_491_200_000)
+    let desk = try DeskId(validating: "desk-3")
+    let currency = try #require(CurrencyCode(alpha3: "GBP"))
+    let fee = Money(minorUnits: 500, currency: currency)
+    let due = CalendarDay(2026, 10, 31)
+    let stored = try #require(Loan(id: id, desk: desk, dueOn: due, finePerDay: fee))
+    let store = FakeLoanStore(loan: stored)
+    let loan = try store.loan(id).get()
+    let candidate = RenewalCandidate(
+        loan: try #require(loan), requestedAt: day, status: .active,
+        holdsAhead: 0, renewalsUsed: 2, renewalLimit: 2, finePence: 0
+    )
+    let receipt = try #require(Receipt(
+        number: ReceiptNumber(rawValue: "R-1042"), loan: id, amount: fee, paidOn: due,
+        desk: desk, issuedAt: day, correlationId: CorrelationId(validating: "renewal-1042")
+    ))
+    let service = RenewalService(rule: RenewalAllowedSpec(fineCapPence: 5_000))
+    var issued = false
+    let result = service.renew(candidate) { issued = true; return receipt }
+    #expect(!issued)
+    guard case .failure(let error) = result,
+          case .renewalLimitReached(let loanId, let limit) = error else {
+        Issue.record("expected renewalLimitReached")
+        return
+    }
+    #expect(loanId == id)
+    #expect(limit == 2)
+    #expect(error.code == ErrorCodes.invalidLoanTransition)
+}
+'''
+
+kernel_and_shared_errors_example = '''
+// Sources/{swift_module_prefix}Kernel/Errors/PortError.swift
+/// The failure of a technical contract: the device or the port could not do what the domain asked.
+public enum PortError: Error, Sendable, Equatable {
+    case notFound(code: ErrorCode)
+    case conflict(code: ErrorCode)
+    case unavailable
+    case denied
+    case unsupported
+    case interrupted
+    case timedOut
+
+    /// The registry code the mapper reports; the payload-less cases share the device code.
+    public var code: ErrorCode {
+        switch self {
+        case .notFound(let code), .conflict(let code): return code
+        case .denied: return ErrorCodes.permissionRequired
+        case .unsupported: return ErrorCodes.capabilityUnsupported
+        case .unavailable, .interrupted, .timedOut: return ErrorCodes.deviceUnavailable
+        }
+    }
+
+    /// Unavailable, interrupted and timed-out operations can be retried.
+    public var retryable: Bool {
+        switch self {
+        case .unavailable, .interrupted, .timedOut: return true
+        case .notFound, .conflict, .denied, .unsupported: return false
+        }
+    }
+
+    /// True when the only fix is a fresh sign-in.
+    public var requiresSignIn: Bool { false }
+}
+
+// Sources/{swift_module_prefix}SharedCoreDomain/Errors/CoreError.swift
+import {swift_module_prefix}Kernel
+
+/// The bridge's projection of every generated core exception, one case per variant.
+package enum CoreError: Error, Sendable, Equatable {
+    case validation(code: ErrorCode, field: String)
+    case notFound(code: ErrorCode)
+    case conflict(code: ErrorCode)
+    case unauthenticated(code: ErrorCode)
+    case codeRefused(code: ErrorCode)
+    case unavailable(code: ErrorCode)
+    case policyBlocked(code: ErrorCode, reason: String)
+    case budgetExhausted(code: ErrorCode)
+    case consentRequired(code: ErrorCode, purpose: String)
+    case updateRequired(code: ErrorCode, minAppVersion: String)
+    case protocolMismatch(code: ErrorCode, minAppVersion: String)
+    case rejected(code: ErrorCode)
+    case shutDown(code: ErrorCode)
+    case reentrant(code: ErrorCode)
+    case `internal`(code: ErrorCode)
+    case invalidConfig(code: ErrorCode, field: String)
+    case storeLocked(code: ErrorCode)
+    case storeSchemaTooNew(code: ErrorCode)
+    case incompatible(code: ErrorCode)
+
+    /// The registry code every case keeps unchanged.
+    package var code: ErrorCode {
+        switch self {
+        case .validation(let code, _), .invalidConfig(let code, _),
+             .notFound(let code), .conflict(let code), .unauthenticated(let code),
+             .codeRefused(let code), .unavailable(let code), .budgetExhausted(let code),
+             .policyBlocked(let code, _), .consentRequired(let code, _),
+             .updateRequired(let code, _), .protocolMismatch(let code, _),
+             .rejected(let code), .shutDown(let code), .reentrant(let code),
+             .internal(let code), .storeLocked(let code), .storeSchemaTooNew(let code),
+             .incompatible(let code):
+            return code
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}DeviceDomain/Errors/DeviceError.swift
+import {swift_module_prefix}Kernel
+
+/// The device module's own refusal vocabulary; one enum per module, every case maps to
+/// `ErrorCodes`.
+package enum DeviceError: Error, Sendable, Equatable {
+    case capabilityUnavailable(Capability)
+    case conflictingHost(bundleIdentifier: String)
+
+    /// The registry code of this refusal.
+    package var code: ErrorCode {
+        switch self {
+        case .capabilityUnavailable: return ErrorCodes.capabilityUnsupported
+        case .conflictingHost: return ErrorCodes.policyBlocked
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}AccessDomain/Errors/AccessError.swift
+import {swift_module_prefix}Kernel
+
+/// The access module's own refusals, one case per permission fact.
+package enum AccessError: Error, Sendable, Equatable {
+    case permissionMissing(PermissionKind)
+
+    /// The registry code of this refusal.
+    package var code: ErrorCode {
+        switch self {
+        case .permissionMissing: return ErrorCodes.permissionRequired
+        }
+    }
+}
+'''

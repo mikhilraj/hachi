@@ -1,0 +1,469 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "ports"
+layer = "application"
+description = "Application-owned ports: one trait per capability a use case needs from outside the layer"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Capability}Port"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Debug", "Clone", "Copy", "PartialEq", "Eq"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+async_style = "rpitit"
+
+[[methods.common]]
+name = "check_phone"
+visibility = "pub"
+signature = "fn check_phone(&self, phone_hash: &str) -> impl std::future::Future<Output = Result<PhoneAttempt, RepositoryError>> + Send"
+description = "Counts one login start for the phone-number hash; PhoneAttempt::Limited carries the time left, rounded up"
+
+[[methods.common]]
+name = "begin_attempt"
+visibility = "pub"
+signature = "fn begin_attempt(&self, challenge_id: PhoneOtpId) -> impl std::future::Future<Output = Result<AttemptReservation, RepositoryError>> + Send"
+description = "Reserves one challenge attempt atomically: Allowed(token) within the budget, Spent once it is exhausted"
+
+[[methods.common]]
+name = "settle"
+visibility = "pub"
+signature = "fn settle(&self, token: AttemptToken, correct: bool) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send"
+description = "Consumes the reservation once: a wrong code counts against the budget, a correct one releases it"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# A port names a capability, never its implementation: no infrastructure
+# crate, no shared_web_presentation, no shared_api_presentation and no provider word. The
+# module-level RepositoryError is the technical-free port error.
+[imports]
+std = []
+external = ["{module}_domain::errors::RepositoryError", "{module}_domain::models::types::identifiers::PhoneOtpId"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/application/ports/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/account/application/src/ports/login_attempt_port.rs
+use std::fmt;
+
+use account_domain::errors::RepositoryError;
+use account_domain::models::types::identifiers::PhoneOtpId;
+
+/*
+Purpose: The application-owned port for the L-137 login and OTP-verify attempt counters, in the
+account application layer. The login use case counts one start per phone-number hash; the verify
+use case first loads the challenge and checks it is unexpired, then reserves one attempt atomically
+and settles it after the compare. The phone argument is already a keyed hash; the port never sees
+a raw number, never logs it and never stores it. The adapter lives in infrastructure/adapters and
+the composition root injects it with the L-137 limits and the OTP challenge TTL from the
+presentation constants.
+
+Methods:
+- check_phone: counts one login start for a phone-number hash; Allowed or Limited { retry_after_s }
+- begin_attempt: reserves one attempt under the challenge lock, answering Allowed(token) or Spent
+- settle: consumes the token once; a wrong code counts, a correct one releases the reservation
+
+Atomicity: begin_attempt is the only admission point and settle is the only counting point, both
+under the adapter's challenge lock. A burst therefore reaches at most challenge_limit attempts,
+and at most challenge_limit wrong codes are ever counted, whether the requests arrive together or
+one after another. A correct code releases its reservation without counting.
+
+Spent State: The spent state is separate from the fixed window and carries the time it was set.
+The adapter expires it after OTP_CHALLENGE_TTL_SECONDS, so the store stays bounded, while an
+unspent challenge expires with its wrong-code window. A wrong code and a spent challenge both
+become ApplicationError::Unauthenticated (401 UNAUTHENTICATED), so the client cannot tell them
+apart.
+
+Errors: RepositoryError::Unavailable when the store cannot be reached; no technical string travels
+in the variant.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait LoginAttemptPort: Send + Sync {
+    /// Counts one login start for the phone-number hash and answers Allowed or the window
+    /// remainder. The hash is already keyed; the port never sees the raw number.
+    fn check_phone(
+        &self,
+        phone_hash: &str,
+    ) -> impl std::future::Future<Output = Result<PhoneAttempt, RepositoryError>> + Send;
+
+    /// Reserves one attempt for the challenge under the store lock. Allowed carries the token
+    /// settle consumes; Spent means the budget is already exhausted or fully reserved.
+    fn begin_attempt(
+        &self,
+        challenge_id: PhoneOtpId,
+    ) -> impl std::future::Future<Output = Result<AttemptReservation, RepositoryError>> + Send;
+
+    /// Consumes the reservation exactly once: a wrong code counts against the budget, a correct
+    /// one releases it without counting.
+    fn settle(
+        &self,
+        token: AttemptToken,
+        correct: bool,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+/*
+Purpose: What begin_attempt answers. Allowed carries the token that settle consumes; Spent means
+the challenge reached its wrong-code budget (or every remaining slot is reserved), so the verify
+use case answers 401 UNAUTHENTICATED. The token is not Clone, so one reservation cannot be
+settled twice.
+
+Variants:
+- Allowed(AttemptToken): one attempt is reserved and must be settled after the compare
+- Spent: no attempt may run; the use case answers 401 without disclosing the state
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttemptReservation {
+    /// One attempt is reserved; settle consumes this token.
+    Allowed(AttemptToken),
+    /// The challenge is spent, or every remaining slot is already reserved.
+    Spent,
+}
+
+/*
+Purpose: The opaque reservation handle returned by begin_attempt and consumed by settle. It names
+the challenge so the adapter can find its counter and holds the adapter's release hook; the use
+case never opens either. Dropping a token that was not settled releases its reservation under the
+adapter's synchronous lock, so a cancelled request or a panic cannot leak `in_flight`; `Drop`
+never awaits. `settle` disarms the token once it holds the lock, so one reservation is released
+exactly once.
+
+Fields: challenge_id, the challenge whose reservation this token holds; release, the adapter's
+one-shot hook that releases the reservation, or None once settle has taken ownership.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct AttemptToken {
+    challenge_id: PhoneOtpId,
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl fmt::Debug for AttemptToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttemptToken")
+            .field("challenge_id", &self.challenge_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for AttemptToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.challenge_id == other.challenge_id
+    }
+}
+
+impl Eq for AttemptToken {}
+
+impl AttemptToken {
+    /// Builds a token with no release hook, for a store that releases its own reservations.
+    pub fn new(challenge_id: PhoneOtpId) -> Self {
+        Self {
+            challenge_id,
+            release: None,
+        }
+    }
+
+    /// Builds the token the adapter returns. `release` runs at most once: on Drop before settle,
+    /// or never after settle disarms the token.
+    pub fn with_release(challenge_id: PhoneOtpId, release: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            challenge_id,
+            release: Some(release),
+        }
+    }
+
+    /// Takes the release hook, so a later Drop cannot release the reservation a second time. The
+    /// adapter calls it in settle, under the lock it already holds.
+    pub fn disarm(&mut self) {
+        self.release = None;
+    }
+
+    /// The challenge this reservation belongs to.
+    pub fn challenge_id(&self) -> &PhoneOtpId {
+        &self.challenge_id
+    }
+}
+
+impl Drop for AttemptToken {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            // The hook takes the adapter's synchronous mutex; Drop never awaits.
+            release();
+        }
+    }
+}
+
+/*
+Purpose: What the login start may do after counting one attempt. Allowed continues to mint and send
+the OTP; Limited carries the time left in the fixed window, rounded up, which the login service maps
+to ApplicationError::RateLimited { retry_after_s } and presentation renders as 429 RATE_LIMITED with
+Retry-After. The value is never a constant.
+
+Variants:
+- Allowed: the attempt is inside the window
+- Limited { retry_after_s }: the window is full; the value is the time left, rounded up
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhoneAttempt {
+    /// The attempt is inside the window.
+    Allowed,
+    /// The window is full; the value is the time left in it, rounded up.
+    Limited { retry_after_s: u32 },
+}
+"""
+
+call_site_example = """
+// crates/account/application/src/orchestration/services/login_application_service.rs
+// The login use case counts one start per phone-number hash before minting the OTP.
+pub struct LoginApplicationService<P: LoginAttemptPort> {
+    attempts: P,
+}
+
+impl<P: LoginAttemptPort> LoginApplicationService<P> {
+    pub async fn start_session(&self, phone_hash: &str) -> Result<SessionDto, ApplicationError> {
+        match self.attempts.check_phone(phone_hash).await? {
+            PhoneAttempt::Allowed => self.mint_and_send_otp(phone_hash).await,
+            PhoneAttempt::Limited { retry_after_s } => {
+                Err(ApplicationError::RateLimited { retry_after_s })
+            }
+        }
+    }
+}
+
+// crates/account/application/src/orchestration/services/verify_otp_application_service.rs
+// The repository lookup runs before the port, so a forged or expired id never creates state.
+use account_domain::models::types::identifiers::PhoneOtpId;
+use shared_kernel_domain::{Clock, Timestamp};
+
+pub struct VerifyOtpApplicationService<P: LoginAttemptPort, R: PhoneOtpRepository, C: Clock> {
+    attempts: P,
+    challenges: R,
+    clock: C,
+}
+
+impl<P: LoginAttemptPort, R: PhoneOtpRepository, C: Clock> VerifyOtpApplicationService<P, R, C> {
+    pub async fn verify(
+        &self,
+        challenge_id: PhoneOtpId,
+        otp: &str,
+    ) -> Result<SessionDto, ApplicationError> {
+        // Existence and expiry are checked through the repository before the port is touched.
+        let challenge = self
+            .challenges
+            .find_by_id(challenge_id.clone())
+            .await?
+            .filter(|challenge| !challenge.is_expired(self.clock.now()))
+            .ok_or(ApplicationError::Unauthenticated)?;
+
+        // One atomic reservation: a burst can never admit more attempts than the budget.
+        let token = match self.attempts.begin_attempt(challenge_id.clone()).await? {
+            AttemptReservation::Allowed(token) => token,
+            AttemptReservation::Spent => return Err(ApplicationError::Unauthenticated),
+        };
+
+        // PhoneOtp::matches is the constant-time comparison: shared_crypto_domain::constant_time_eq
+        // over the stored code and the submitted code, wrapped on the challenge value object.
+        let correct = challenge.matches(otp);
+        if !correct {
+            self.attempts.settle(token, false).await?;
+            return Err(ApplicationError::Unauthenticated);
+        }
+
+        // One repository call consumes the challenge atomically: it marks the row used only if
+        // it is still unused and unexpired. A replay of the same code gets None here, so it
+        // answers 401 UNAUTHENTICATED without a second session.
+        let consumed = self
+            .challenges
+            .consume(challenge_id, self.clock.now())
+            .await?;
+        self.attempts.settle(token, true).await?;
+        let Some(challenge) = consumed else {
+            return Err(ApplicationError::Unauthenticated);
+        };
+        self.issue_session(&challenge).await
+    }
+
+    /// Hands the consumed challenge to the account session port; defined beside verify.
+    async fn issue_session(&self, challenge: &PhoneOtp) -> Result<SessionDto, ApplicationError> {
+        Ok(SessionDto {
+            device_token: challenge.session_token().to_string(),
+        })
+    }
+}
+
+/*
+Supporting names the example uses. Their canonical homes are the account domain's
+domain/interfaces/repositories.toml (PhoneOtpRepository) and domain/models/aggregates.toml
+(PhoneOtp); the minimal shapes are repeated here so the example is read on its own.
+*/
+pub trait PhoneOtpRepository: Send + Sync {
+    /// Loads the challenge without changing it.
+    fn find_by_id(
+        &self,
+        id: PhoneOtpId,
+    ) -> impl std::future::Future<Output = Result<Option<PhoneOtp>, RepositoryError>> + Send;
+
+    /// Marks the challenge used only if it is still unused and unexpired; a replay gets None.
+    fn consume(
+        &self,
+        id: PhoneOtpId,
+        now: Timestamp,
+    ) -> impl std::future::Future<Output = Result<Option<PhoneOtp>, RepositoryError>> + Send;
+}
+
+/// The login challenge the account domain stores; the canonical aggregate is aggregates.toml.
+pub struct PhoneOtp {
+    code: String,
+    expires_at: Timestamp,
+    session_token: String,
+}
+
+impl PhoneOtp {
+    /// Constant-time comparison through the shared_crypto_domain owner helper.
+    pub fn matches(&self, otp: &str) -> bool {
+        shared_crypto_domain::constant_time_eq(self.code.as_bytes(), otp.as_bytes())
+    }
+
+    /// True when the challenge expired before the caller's clock reading.
+    pub fn is_expired(&self, now: Timestamp) -> bool {
+        now > self.expires_at
+    }
+
+    /// The opaque token the session port returns once the challenge is consumed.
+    pub fn session_token(&self) -> &str {
+        &self.session_token
+    }
+}
+
+/// The session the verify use case returns; account's SessionDto (application/dtos.toml).
+pub struct SessionDto {
+    pub device_token: String,
+}
+"""
+
+rate_limit_bucket_port_example = """
+// crates/shared/identity/application/src/ports/rate_limit_bucket_store.rs
+// The persisted, shared counter store of the per-device-code poll budget (S-54, SF-01): every
+// backend replica charges the same rate_limit_buckets row, so a budget never resets per process.
+// Object-safe (BoxFuture) because RateLimitMiddleware holds it as Arc<dyn RateLimitBucketStore>.
+use std::time::Duration;
+
+use shared_common_application::errors::RepositoryError;
+use shared_kernel_domain::BoxFuture;
+
+pub trait RateLimitBucketStore: Send + Sync {
+    /// Counts one attempt against `key` (the SHA-256 of the polled device code, never the code)
+    /// in one atomic statement; a bucket whose own stored window has elapsed restarts with
+    /// `window`. Returns Some(retry_after_s), the time left in the stored window rounded up,
+    /// when the attempt is over `limit`, and None when it is admitted.
+    fn charge(
+        &self,
+        key: [u8; 32],
+        limit: u32,
+        window: Duration,
+    ) -> BoxFuture<'_, Result<Option<u32>, RepositoryError>>;
+}
+"""

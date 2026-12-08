@@ -1,0 +1,284 @@
+# ============================================================
+# CROSS-CUTTING RULE: APPLICATION ERRORS
+# ============================================================
+# Applies to: every application target's `ApplicationError` and `ValidationError`.
+# swift-sdk.md section 4.2 `errors`, section 4.5; kotlin-sdk's application-errors rule with Swift
+# enum cases.
+# Authority: stack/_blueprints/swift-sdk.md section 4.2 and section 4.5; _cross_target
+# contracts/error-code-registry.toml and contracts/uniffi-contract.toml [errors].
+# The Kotlin sealed class becomes a Swift enum; the companion `from` becomes `static func from(_:)`
+# per wrapped family, and `Throwable` becomes `Error`.
+
+[metadata]
+
+rule_id = "application-errors"
+
+layer = "cross_cutting"
+
+category = "error-handling"
+
+severity = "error"
+
+applies_to = ["application"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+
+]
+
+[rule]
+
+name = "ApplicationError projects domain and core failures into Kernel/Application types; it never mints a code or leaks *Domain errors"
+
+description = '''
+`ApplicationError` is the application layer's one error type (S-68): it wraps `PortError`,
+`CoreFailure` (from `{swift_module_prefix}SharedCoreApplication`, mapped from `CoreError` inside
+`SharedCoreApplication` — NEVER `CoreError` from `SharedCoreDomain`!) and `ValidationError`, maps
+`{Module}Error` inside `ApplicationError.from(_:)` into application-owned cases using ONLY Kernel
+and Application types (NEVER exposing `{Module}Error` or `CoreError` on `ApplicationError`'s
+cases!), and adds the application-only cases `notInitialised`, `shutDown`, `gateRefused(reason:)`
+and `capabilityUnsupported(Capability)`. `ValidationError` names the field and the rule it broke.
+Neither mints a code: every mapped error keeps its registry code, and the api mapper is the only
+place that turns an `ApplicationError` into the public `SdkError` with zero `*Domain` imports.
+
+Every handler and application service returns `Result<T, ApplicationError>`. The mapping happens
+once, through `ApplicationError.from(_:)` per family, so no handler re-implements
+a mapping and no code is minted. An expected failure travels as a `.failure`, never as a thrown
+error. Because `ApplicationError` exposes ZERO `*Domain` error types, `{Module}Api` imports strictly
+`{Module}Application`, `SharedCoreApplication`, `Kernel`, `CommonApi` and
+`SharedObservabilityApplication` (S-68).
+'''
+
+[shape]
+
+home = "the module application target (`Errors/ApplicationError.swift`), plus `Sources/{swift_module_prefix}SharedCoreApplication/Errors/CoreFailure.swift`"
+
+declaration = "`package enum ApplicationError: Error, Sendable` with a computed `code: ErrorCode` (all case payloads strictly Kernel or Application types, S-68)"
+
+variants = [
+  "`domainRefusal(code: ErrorCode)` plus module-specific application-owned cases carrying only Kernel/Application payloads (mapped from `{Module}Error` inside `ApplicationError.from(_:)`, NEVER exposing `{Module}Error`)",
+  "`port(PortError)`",
+  "`core(CoreFailure)` (from `{swift_module_prefix}SharedCoreApplication`, NEVER `CoreError`)",
+  "`validation(ValidationError)`",
+  "`notInitialised`",
+  "`shutDown`",
+  "`gateRefused(reason: GateReason)`",
+  "`capabilityUnsupported(Capability)`",
+]
+
+inits = "one `static func from(_:)` per lower family: `from(_ error: {Module}Error)` (maps into application-owned cases), `from(_ error: PortError)`, `from(_ error: CoreError)` (delegates to `CoreFailure.from(_:)`), `from(_ failure: CoreFailure)`"
+
+rule = "a handler calls `ApplicationError.from(_:)` and never pattern-matches a lower error by hand; no case on `ApplicationError` ever exposes `{Module}Error` or `CoreError` (S-68)"
+
+[cases]
+
+domain = "application-owned cases (`domainRefusal(code:)` or Kernel-typed cases such as `renewalLimitReached(loanId:limit:)`) mapped from `{Module}Error` inside `ApplicationError.from(_:)`, keeping its code without exposing `{Module}Error`"
+
+port = "`.port(PortError)` for an adapter failure"
+
+core = "`.core(CoreFailure)` for a failure the core reported (projected from `CoreError` in `{swift_module_prefix}SharedCoreApplication`)"
+
+validation = "`.validation(ValidationError)` for a command that did not validate"
+
+lifecycle = "`notInitialised` and `shutDown`; a surface call outside the ready state"
+
+gate = "`gateRefused(reason:)` when a permission or consent gate refuses"
+
+capability = "`capabilityUnsupported(Capability)` when the platform lacks the capability"
+
+[validation_error]
+
+home = "the module application target, `Errors/ValidationError.swift`"
+
+shape = "`package enum ValidationError: Error, Sendable, Equatable` with cases `missing(field: Field)`, `invalidFormat(field: Field)`, `outOfRange(field: Field, allowed: ClosedRange<Int64>, actual: Int64)`, `notPositivePence(field: Field, actual: Int64)`, `dueBeforeLoanStart(field: Field, dueAt: Timestamp, loanStart: Timestamp)`, computed `code: ErrorCode` (`ErrorCodes.validationFailed`), and nested `enum Field: String, Sendable`"
+
+reason = "typed cases naming the `ValidationError.Field` and the failing rule bounds; the text is the host's string resource"
+
+code = "VALIDATION_FAILED"
+
+no_message = "a validator never builds a sentence: the typed case and `Field` enum are enough"
+
+[gate_reason]
+
+shape = "`package enum GateReason: Sendable, Equatable { case missingConsent(purposes: [SharingPurpose]); case missingPermission(kind: PermissionKind); case conflictingDesk(deskId: DeskId) }` with computed `code: ErrorCode`"
+
+codes = "missingConsent -> CONSENT_REQUIRED; missingPermission -> PERMISSION_REQUIRED; conflictingDesk -> CONFLICTING_HOST"
+
+sources = "the gate contracts of the application layer; the device-only registry codes of _cross_target section 9.2.8"
+
+rule = "the refusal says which gate closed, never which policy the core applied; `missingConsent` carries every missing `SharingPurpose`, so the api mapper passes them to `consentRequired`"
+
+[application_only]
+
+notInitialised = "a call before `{swift_module_prefix}.initialize` returned success; code NOT_INITIALISED"
+
+shutDown = "a call after `shutdown()` or after the core shut down; code SHUT_DOWN"
+
+gateRefused = "the gate refused before any core call; takes the code of the gate's cause"
+
+capabilityUnsupported = "the platform cannot serve a capability the caller asked for; code CAPABILITY_UNSUPPORTED (S-5)"
+
+why = "these four are Swift-side refusals with registry entries; no other application-only code exists"
+
+[rules]
+
+from = "one `static func from(_:)` per wrapped family; `companion.from` becomes `static func from(_:)` in an `extension ApplicationError`"
+
+no_code = "no case mints a code; the code is read from the wrapped error"
+
+no_swift_error = "a case never wraps an arbitrary `Error`; the four wrapped types are the whole list"
+
+one_wrap = "a lower error is wrapped once, at the boundary of the handler or service that received it"
+
+no_relabel = "a wrapper keeps the lower error's code and payload; `ApplicationError` never changes a code"
+
+no_swallow = "a handler never replaces an error with a default value; a `.failure` travels out"
+
+no_double_wrap = "a `CoreFailure` already wrapped is not mapped again; `CoreError` is projected once via `CoreFailure.from(_:)`"
+
+cancellation = "`CancellationError` is rethrown before any mapping; it is not an `ApplicationError`"
+
+platform = "a platform error is caught at the adapter and becomes a `PortError` first"
+
+gate_before_core = "a gate refusal happens before the core call, so it can never carry a `CoreFailure` or `CoreError`"
+
+port_codes = "`notFound` and `conflict` carry the registry code the adapter set; one `PortErrorCodes` mapper passes it through unchanged, maps POLICY_BLOCKED for `denied` and DEVICE_UNAVAILABLE for the four technical cases, and no other file maps it"
+
+validation_first = "command `validate()` runs first; a `ValidationError` means no port and no core call"
+
+[error_flow]
+
+step_1 = "the command's `validate()` answers `Result<Void, ValidationError>`"
+
+step_2 = "the gate answers `Result<Void, GateReason>`"
+
+step_3 = "one core call answers `Result<T, CoreError>` through the core contract"
+
+step_4 = "the handler maps whatever failed into `ApplicationError` via `ApplicationError.from(_:)` (projecting `CoreError` -> `CoreFailure` and `{Module}Error` -> application-owned cases) and maps the success to a DTO (S-68)"
+
+[quick_check]
+
+check = '''
+✅ Does `ApplicationError` wrap only `CoreFailure`, `PortError`, `ValidationError` plus
+  application-owned cases using only Kernel/Application types (ZERO `{Module}Error` or `CoreError`
+  on any case, S-68)?
+✅ Does every mapped case keep its registry code?
+✅ Is `ValidationError` a field-and-rule value, not a string?
+✅ Is `ApplicationError` absent from every domain target?
+✅ Does only the api mapper convert `ApplicationError` to `SdkError` (with zero `*Domain` imports)?
+✅ Are `notInitialised`, `shutDown`, `gateRefused` and `capabilityUnsupported` the only
+  application-only cases?
+✅ Does `gateRefused` take CONSENT_REQUIRED, PERMISSION_REQUIRED or CONFLICTING_HOST by cause?
+✅ Is `CancellationError` rethrown before any mapping?
+✅ Is a gate refusal made before the core call?
+'''
+
+[examples.bad]
+code = '''
+❌ case domain(LendingError)                          // leaks *Domain error to Api (S-68)
+❌ case core(CoreError)                               // leaks SharedCoreDomain to Api (S-68)
+❌ case unknown(Error)                                // anything at all, no code
+❌ case network(String)                               // a transport detail
+❌ catch { return .failure(.core(.internal(code: .internal))) }   // the code is lost
+❌ if failure is CoreError { return .failure(.shutDown) }         // the meaning is lost
+'''
+[examples.good]
+code = '''
+✅ package enum ApplicationError: Error, Sendable {
+✅     case domainRefusal(code: ErrorCode)
+✅     case renewalLimitReached(loanId: LoanId, limit: Int)
+✅     case port(PortError)
+✅     case core(CoreFailure)
+✅     case validation(ValidationError)
+✅     case notInitialised
+✅     case shutDown
+✅     case gateRefused(reason: GateReason)
+✅     case capabilityUnsupported(Capability)
+✅
+✅     package var code: ErrorCode {
+✅         switch self {
+✅         case .domainRefusal(let code): return code
+✅         case .renewalLimitReached: return ErrorCodes.invalidLoanTransition
+✅         case .port(let error): return PortErrorCodes.of(error)
+✅         case .core(let failure): return failure.code
+✅         case .validation: return ErrorCodes.validationFailed
+✅         case .notInitialised: return ErrorCodes.notInitialised
+✅         case .shutDown: return ErrorCodes.shutDown
+✅         case .gateRefused(let reason): return reason.code
+✅         case .capabilityUnsupported: return ErrorCodes.capabilityUnsupported
+✅         }
+✅     }
+✅
+✅     package static func from(_ error: LendingError) -> ApplicationError {
+✅         switch error {
+✅         case .renewalLimitReached(let loanId, let limit):
+✅             return .renewalLimitReached(loanId: loanId, limit: limit)
+✅         case .unknownLoan, .itemReserved, .holdNotReady, .fineOutstanding, .deskClosed,
+✅              .loanNotActive, .holdQueueNotEmpty, .fineAboveCap, .loanNumberEmpty,
+✅              .loanNumberTooLong, .loanNumberMalformed, .negativeMoney, .moneyOverflow,
+✅              .unknownWireStatus, .statusNotActionable:
+✅             return .domainRefusal(code: error.code)
+✅         }
+✅     }
+✅
+✅     package static func from(_ error: CoreError) -> ApplicationError {
+✅         .core(CoreFailure.from(error))
+✅     }
+✅ }
+'''
+[examples.gate]
+code = '''
+// The gate refusal a handler returns before the core call.
+package func refusalCode(_ reason: GateReason) -> ErrorCode {
+    switch reason {
+    case .missingConsent: return ErrorCodes.consentRequired
+    case .missingPermission: return ErrorCodes.permissionRequired
+    case .conflictingDesk: return ErrorCodes.conflictingHost
+    }
+}
+
+// A loan is a typed value, never an identity string: LN-1042 travels in a LoanId.
+package func renew(_ loanId: LoanId, days: Int) async -> Result<RenewalDto, ApplicationError> {
+    guard isReady else { return .failure(.notInitialised) }
+    return await core.renewLoan(loanId, days: days)
+        .map(RenewalMapper.toDto)
+        .mapError(ApplicationError.from)
+}
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

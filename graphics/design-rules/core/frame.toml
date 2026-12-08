@@ -1,0 +1,101 @@
+# ============================================================
+# DESIGN RULE: Frame stepping — Engine, FrameOutput and idle
+# ============================================================
+# Applies to: graphics-domain frame/ (graphics.md §4.1, §10.2; D2, D8). Engine::step is the one
+# deterministic frame function: scene + timelines + FrameTime -> DrawList and WorkList.
+# Source: graphics.md §10.2, §15.1; design-rules/core/timeline.toml.
+
+[metadata]
+rule_id = "frame"
+layer = "core"
+category = "frame"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+
+[rule]
+name = "One deterministic step per frame, from a host FrameTime to a DrawList and a WorkList"
+description = """
+Engine owns a Scene, its timelines and a MotionPreference. step(now, surface) applies the timelines
+at now, lays the scene out, updates the dirty region and returns a FrameOutput borrowing the frame's
+WorkList, DrawList, ResourceDelta, DirtyRegion and idle flag. The same scene, timelines and
+FrameTime produce the same WorkList and DrawList byte for byte, which makes the snapshot tests and
+the cross-backend goldens possible. idle is true only when no timeline is running, nothing changed
+since the last presented frame (on the surface it was presented on) and no change, compute job,
+upload or readback waits; the host then stops requesting frames. A queued change or job, and a
+changed region or surface, stays pending until a frame the renderer submitted delivered it
+(retire_submitted), so the first frame's delta carries every change queued before it and a skipped
+frame is drawn again. The step's FrameTime is the monotonic baseline only, never the dirty one.
+"""
+
+[engine]
+new = "new(scene, motion) -> Self"
+apply = "apply(update: SceneUpdate) -> Result<(), CoreError>: consumes pure-domain graphics_domain::scene::SceneUpdate (built directly or decoded from wire bytes by graphics-application::codec; zero domain -> application edge)"
+play = "play(timeline, start: FrameTime): starts a timeline at a host frame time"
+step = "step(now: FrameTime, surface: SurfaceSize) -> Result<FrameOutput<'_>, CoreError>"
+hit_test = "hit_test(x: f32, y: f32) -> Option<NodeId>, against the last step's layout"
+
+[frame_output]
+fields = "work: &WorkList, draw_list: &DrawList, resources: ResourceDelta, dirty: DirtyRegion, idle: bool"
+borrow = "FrameOutput borrows the frame's lists; a renderer consumes it within the frame and never stores a reference"
+resource_delta = "Only the resources changed since the last submitted frame: the first frame is a full delta, and a frame the renderer did not submit is delivered again with the same changes first, then any queued since, so a backend writes only those appended since its last submit"
+dirty = "Everything changed since the last presented frame, in physical pixels: a scene update, a running timeline or a Reduced jump, and the whole surface when it differs from the one last presented; every step reports it again until a presented frame retired it; a host may use it to limit an overlay's invalidation"
+idle = "true when no timeline runs, nothing changed since the last presented frame on this surface, the queued delta is empty and no job, upload or readback waits; the host stops requesting frames (D8)"
+retire = "retire_submitted(): once render returned Presented, the session drops what that frame delivered (its uploaded changes, its one-shot jobs, uploads and readbacks, and its dirty region) and records its surface as the one last presented; buffer declarations stay, anything queued after the step (a scene update included) waits for the next frame, and a frame the renderer skipped is delivered again, dirty region and all"
+
+[frame_time]
+source = "Monotonic nanoseconds from the host: Choreographer's frame time on Android, requestAnimationFrame's timestamp on the web"
+no_clock = "The core reads no clock and stores no Instant; FrameTime is an argument to step and play, and a test supplies it"
+monotonic = "A step with a FrameTime earlier than the previous one returns CoreError::FrameTime, never a negative delta"
+
+[determinism]
+snapshot = "A stable text dump of the DrawList per test scene lives under crates/graphics/domain/tests/snapshots/ and is reviewed on change (§15.1)"
+repeat = "step twice at the same FrameTime gives equal bytes; a difference is a bug"
+reduced = "A Reduced preference still honours determinism: the first step jumps to the end state"
+
+[enforcement]
+tests = "determinism, snapshot, idle and frame-time-order tests run in the core's cargo test (§15.1)"
+goldens = "the renderers consume the same FrameOutput the snapshot tests dump (§15.2)"
+frame_budget = "the CPU cost of step plus recording is measured against the frame budget; a regression is a review finding"
+
+[quick_check]
+check = """
+- Is step a pure function of (scene, timelines, FrameTime, SurfaceSize)?
+- Does step at an equal FrameTime give equal bytes?
+- Is the core free of a clock, a thread and an I/O call?
+- Is idle true only when nothing runs, nothing changed since the last presented frame and no job,
+  upload or readback waits, so a skipped frame or a new surface size is drawn again?
+- Does a queued change or job stay queued until a submitted frame delivered it?
+- Does a backward FrameTime return an error?
+"""
+
+[example]
+code = '''
+let output = engine.step(FrameTime::from_nanos(vsync_ns), surface)?;
+renderer.upload(&output.resources)?;
+let status = renderer.render(&output)?;
+let idle = output.idle;
+if status == FrameStatus::Presented {
+    engine.retire_submitted();   // the delivered delta and one-shot work ran once
+}
+if idle {
+    host.stop_requesting_frames();   // no continuous rendering (D8)
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §10.2, §15.1 and D8",
+  "design-rules/core/timeline.toml",
+  "design-rules/core/render-contract.toml",
+]
+do = [
+  "take FrameTime as an argument and keep the core clock-free",
+  "keep step deterministic and snapshot its output",
+  "set idle only when nothing runs and nothing changed",
+]
+never = [
+  "read a clock, spawn a thread or do I/O in step",
+  "store a FrameOutput reference beyond the frame",
+  "render continuously while idle",
+]

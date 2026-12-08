@@ -1,0 +1,143 @@
+# ============================================================
+# CROSS-CUTTING RULE: Error handling and registry codes
+# ============================================================
+# Applies to: every api-client response, hook error and error view (react-web.md section 10.5,
+# 9.1; L-138 decided). One ApiError class; text from the generated ErrorCode through error.{CODE};
+# the server's message is never rendered; a foreign id is a 404, never a 403.
+# Source: react-web.md section 9.1, section 10.5; _cross_target error-code-registry.toml,
+# wire-contract.toml [status_mapping], DECISIONS L-138.
+
+[metadata]
+rule_id = "error-handling"
+layer = "cross_cutting"
+category = "error-handling"
+severity = "error"
+applies_to = ["app", "routes", "features", "entities", "shared", "packages", "api-client"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; the cross-target error registry is cited by path"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the sdk's error types are rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "One ApiError class; text from the code; a foreign id is not found"
+description = """
+The api-client maps every response to one ApiError instance, an Error subclass with a closed kind
+union: an API error carries status, the generated code, the details and the correlation id; a
+network loss, an abort and a malformed body are their own kinds. A component renders error.{CODE}
+through errorMessageId for a known code and
+the generic message for an unknown one; it never renders the server's message. A 404 on a
+resource the caller does not own is rendered as not found, never as forbidden (L-138). A 429
+waits Retry-After, a 426 renders the update-required state, a 409 IDEMPOTENCY_CONFLICT is a bug
+report and is never retried, and a 5xx shows the reference id.
+"""
+
+# ============================================================
+# THE UNION
+# ============================================================
+
+[api_error]
+api = "ApiError.api({ status: number, code: ErrorCode | 'UNKNOWN', details?: readonly string[], retryAfterMs?: number, correlationId: string })"
+network = "ApiError.network(): fetch rejected, no response; a GET may retry, a POST retries only with a key"
+aborted = "ApiError.aborted(): the caller's AbortSignal fired; not shown as an error"
+parse = "ApiError.parse(): the body was not the generated shape; the generic message and no detail"
+exhaustive = "A consumer switches on kind with no default; a new kind fails typecheck at every switch, and every throw is an ApiError instance, never a plain object."
+
+[status_mapping]
+400 = "VALIDATION_FAILED; details is a readonly string[] of '<field>: <message>' entries and is present on a 400 only; the form maps them to fields."
+401 = "UNAUTHENTICATED or TOKEN_EXPIRED: ApiClientOptions.onUnauthorized runs once before the throw and calls app/session's signOutNow, which clears the query cache, streams, worker, OIDC values and token; any other 401 code returns as an ApiError without signing out. The app routes to sign-in, keeping the return path."
+403 = "CONSENT_REQUIRED or the app's plan-quota code: render the consent or plan state, never a generic forbidden."
+404 = "The envelope's error.code, for example the resource's not-found code, the approval's not-found code or the recording's not-found code: render not found (L-138); a foreign id and a missing id look identical, by design."
+409 = "IDEMPOTENCY_CONFLICT, the app's refused-transition code, the app's expired-approval code or the app's already-decided-approval code: render the state and refetch; the first is a bug report, never a retry."
+413 = "PAYLOAD_TOO_LARGE: the client checks the generated limit before sending, so this is a bug report."
+426 = "APP_UPDATE_REQUIRED or PROTOCOL_UNSUPPORTED: render the update-required state with the handshake's minimum version."
+429 = "RATE_LIMITED: wait the Retry-After seconds; the api-client owns the wait and the retry."
+500 = "INTERNAL: the generic message and the reference id; never the response body."
+503 = "BACKEND_UNAVAILABLE or DECISION_UNAVAILABLE: a retryable state with the reference id."
+
+# ============================================================
+# RENDERING THE ERROR
+# ============================================================
+
+[rendering]
+message = "errorMessageId(code) returns error.{CODE} for a known code and common.error.generic for an unknown one; a feature override is {feature}.error.{CODE}."
+details = "Only a 400's details are shown, as field errors; every other status and every non-string entry is ignored."
+reference = "The correlationId is shown as common.referenceId; it is the only identifier a user reads to support."
+retry = "A retry is offered for network, 429, 503 and 5xx; a 409, 403 and 426 have their own action."
+not_found = "A 404 renders the resource's not-found view; it never says forbidden and never reveals whether the id exists."
+no_raw = "The response's message, a stack trace, a status code as the only text and an English fallback sentence are forbidden."
+aria = "An error is a role='alert' or an aria-live='polite' region; a field error is tied with aria-describedby."
+
+[enforcement]
+api_client_test = "the api-client test covers every status mapping, the unknown code and the parse failure."
+component_test = "each component test asserts a known code, an unknown code and the 404-on-foreign-id state."
+eslint = "a local rule fails a template that renders `error.message` or a status number as text."
+review = "a rendered server message, a 403 for a foreign id, a retried 409 or a swallowed error is blocking."
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[quick_check]
+check = """
+- Is every failure an ApiError instance with one of the four kinds?
+- Is the text error.{CODE} for a known code and the generic message otherwise?
+- Is a foreign id rendered as not found, never forbidden?
+- Does a 429 honour Retry-After and a 409 not retry?
+- Is the reference id shown?
+"""
+
+[example]
+code = '''
+// One error view, driven by the union and the registry code.
+export function LoanRouteError({ error, reset }: ErrorComponentProps) {
+  const apiError = isApiError(error) ? error : undefined;
+  if (apiError?.kind === "api" && apiError.status === 404) {
+    return <NotFoundState />;
+  }
+  const canRetry =
+    apiError?.kind === "network" ||
+    (apiError?.kind === "api" && (apiError.status === 429 || apiError.status >= 500));
+  return (
+    <ErrorState
+      title={<FormattedMessage id="common.error.title" />}
+      message={
+        <FormattedMessage
+          id={errorMessageId(apiError?.kind === "api" ? apiError.code : undefined)}
+        />
+      }
+      {...(apiError?.kind === "api" ? { referenceId: apiError.correlationId } : {})}
+      {...(canRetry
+        ? { retryLabel: <FormattedMessage id="common.retry" />, onRetry: reset }
+        : {})}
+    />
+  );
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.5 and section 9.1",
+  "_cross_target design-rules/contracts/error-code-registry.toml",
+  "_cross_target design-rules/contracts/wire-contract.toml [status_mapping]",
+]
+do = [
+  "switch on the ApiError kind",
+  "render error.{CODE} through the message map",
+  "show the correlation id as the reference id",
+]
+never = [
+  "render the server's message",
+  "say forbidden for a foreign id",
+  "retry a 409",
+]

@@ -1,0 +1,766 @@
+# ============================================================
+# CODE STRUCTURE: app_state
+# ============================================================
+# The Swift shape of one category (swift-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example. Depth reference: rust-backend's matching category template
+# (section 8) translated to Swift.
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 2.3, section 3.2,
+# section 4, section 7.3, section 8; _cross_target comment-structures/_element_map.toml.
+
+[metadata]
+category = "app_state"
+layer = "composition_root"
+description = """
+The observable shell state: the navigation path, the selected tab, the gate, the preferences,
+the feature flags and the pending notification route. It observes the SDK's state and event stream
+for the gates and holds no screen's own state. The shell owns exactly one instance, created by
+RootScene and read through the environment by RootView and every gate screen. A screen's state
+belongs to its view model; a value that two top-level screens must agree on (the selected tab, the
+gate, the pending notification) belongs here. The class assigns only on the main actor and
+cancels its observation with the scene's task.
+"""
+swift_type = "final class with @Observable"
+file_pattern = "AppState.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+The observable properties come first, then the dependencies and the `isObserving` flag, then
+`init`, `observe`, `recheck`, the navigation methods and the private gate helpers. A property a
+view binds is `var`; every other property is `private(set)`. The one `switch` over the SDK's event
+kind has no `default`, so a new kind is a compile error.
+"""
+
+[template]
+access = "internal"
+name_pattern = "AppState"
+mutability = "observable state behind private(set)"
+body = """
+@Observable @MainActor
+final class AppState {
+    private(set) var path: [AppRoute] = []
+    private(set) var gate: AppGate = .loading
+    private(set) var preferences: AppPreferences
+    private(set) var pendingRoute: AppRoute?
+    var selectedTab: TopLevelDestination = .loans
+
+    private let dependencies: AppDependencies
+    private var isObserving = false
+    private var hasPreferences = false
+    private var sdkGate: AppGate = .loading
+    private var updateGate: AppGate = .ready
+    private var signInRequired = false
+    private var connectivityGate: AppGate = .ready
+
+    init(dependencies: AppDependencies) {
+        self.dependencies = dependencies
+        self.preferences = .init()
+    }
+
+    func observe() async {
+        guard !isObserving else { return }
+        isObserving = true
+        defer { isObserving = false }
+        async let sdk: Void = dependencies.sdkState.observe { self.apply(sdkState: $0) }
+        async let routes: Void = observeRoutes()
+        await observePreferences()
+        _ = await (sdk, routes)
+    }
+
+    private func observeRoutes() async {
+        for await route in NotificationRouteStream.shared.routes {
+            guard !Task.isCancelled else { return }
+            handleNotification(route)
+            recomputeGate()
+        }
+    }
+
+    private func observePreferences() async {
+        for await preferences in dependencies.preferences.preferences {
+            self.preferences = preferences
+            self.hasPreferences = true
+            recomputeGate()
+        }
+    }
+
+    func open(_ route: AppRoute) {
+        path.append(route)
+    }
+
+    func openStore() {
+        guard let url = AppInfo.live.appStoreURL else {
+            dependencies.logger.error(LogEvents.appStoreIdMissing, [])
+            return
+        }
+        LinkLauncher.openStoreListing(url)
+    }
+
+    func setPath(_ newPath: [AppRoute]) {
+        path = newPath
+    }
+
+    func resetPath() {
+        path = []
+    }
+
+    func handleNotification(_ route: AppRoute) {
+        pendingRoute = route
+    }
+
+    func recomputeGate() {
+        gate = AppGate.resolve(
+            hasPreferences: hasPreferences,
+            sdkGate: sdkGate,
+            updateGate: updateGate,
+            signInRequired: signInRequired,
+            onboardingCompleted: preferences.onboardingCompleted,
+            connectivityGate: connectivityGate
+        )
+        if gate == .ready || gate == .offline, let route = consumePendingRoute() {
+            open(route)
+        }
+    }
+}
+"""
+notes = """
+One instance, owned by RootScene. `path` and `gate` are `private(set)`; `selectedTab` is the one
+`var` a tab control binds, which is why RootView uses `@Bindable`, while `path` and `onboardingPath`
+are updated through explicit `setPath(_:)` / `setOnboardingPath(_:)` mutators. `pendingRoute` is
+optional because no notification may be pending, whereas `gate` starts at `.loading` (there is no
+`.none` case; S-15). `RootScene` runs `observe()` in `.task`, so SwiftUI cancels it when the scene
+goes away and no task handle is stored. `recheck()` re-reads the SDK state once when the scene
+becomes active.
+"""
+
+[attributes]
+standard = []
+swiftui = []
+observation = ["@Observable"]
+sendable = ["Sendable"]
+notes = """
+`@Observable` is on the class so RootView and the gate screens re-render when a property changes.
+`@ObservationIgnored` is on any dependency the view must not track: the dependencies are immutable
+wiring, not state. No `@StateObject`: the class is created by RootScene and passed through `@State`
+or the environment, and `@Observable` replaces the observable-object protocol. `@MainActor` is on
+the class, so every assignment is main-actor isolated.
+"""
+
+[properties]
+visibility = "internal"
+state = "private(set) except the selected tab, which a tab control binds"
+gates = "loading, ready, firstRun, offline, updateRequired, startFailed and coreIncompatible; the order is AppGate.resolve's (S-15)"
+preferences = "the last model the port yielded; the shell's only copy"
+pending = "the one notification route waiting for the shell; nil when none arrived"
+notes = """
+`path` is the shell's single navigation stack; a feature never owns one. `selectedTab` is the
+only bindable property because it is the only control the shell itself renders. `preferences` is a
+copy of the port's stream, not a cache the shell writes: a setter call is the only write path.
+`pendingRoute` is consumed once when the shell becomes active and set to nil, so a relaunch does not
+replay a notification the user already handled.
+"""
+
+[methods]
+constructor = "init(dependencies:) reads the initial preferences model"
+constructor_pattern = "one AppDependencies value; no default, because the shell always has a graph"
+
+[[methods.common]]
+name = "observe"
+visibility = "internal"
+signature = "func observe() async"
+returns = "Void"
+description = "Starts the four observations and the notification route stream"
+edge_cases = "a second call while one is running returns at once; the scene's task cancels the loops"
+
+[[methods.common]]
+name = "recheck"
+visibility = "internal"
+signature = "func recheck() async"
+returns = "Void"
+description = "Re-reads the SDK state once"
+edge_cases = "the scene's active transition calls it; no gate is cached across a launch"
+
+[[methods.common]]
+name = "open"
+visibility = "internal"
+signature = "func open(_ route: AppRoute)"
+returns = "Void"
+description = "Pushes one typed route onto the shell's path"
+edge_cases = "opening the same route twice pushes it twice; the shell does not deduplicate"
+
+[[methods.common]]
+name = "handleNotification"
+visibility = "internal"
+signature = "func handleNotification(_ route: AppRoute)"
+returns = "Void"
+description = "Stores the route a notification opened until the shell is active"
+edge_cases = "a second notification replaces the first; only the latest is actionable"
+
+[[methods.common]]
+name = "consumePendingRoute"
+visibility = "internal"
+signature = "func consumePendingRoute() -> AppRoute?"
+returns = "the pending route and clears it"
+description = "The one read that also clears, so a route is never handled twice"
+edge_cases = "no pending route returns nil and leaves the path untouched"
+
+[dependency_injection]
+style = "constructed by RootScene with AppDependencies; passed through the environment"
+implementations = [
+    "the live state: the shell's real dependencies and the real preference port",
+    "the test state: a seeded AppPreferences and the test graph (S-9)",
+]
+wiring = "RootScene creates AppDependencies.live() and AppState(dependencies:), passes both to the scene's content, and calls observe() in its .task"
+notes = """
+The shell owns the one state instance; a feature never creates one. `AppDependencies` is the only
+initialiser parameter, so a test supplies the test graph without a protocol for the state itself.
+The environment carries the state by type (`@Environment(AppState.self)`), which is why the class is
+internal to the shell package and not public.
+"""
+
+[concurrency]
+isolation = "@MainActor"
+cancellation = "the RootScene .task owns observe(); cancelling the task stops it"
+sendable = "main-actor isolated"
+notes = """
+Every property is read and written on the main actor; the observation loop hops back after the
+stream yields. `observe()` runs for as long as the scene's task lives; the loop checks
+`Task.isCancelled` between elements, so a cancelled scene stops consuming promptly.
+"""
+
+[imports]
+ordering = "alphabetical; @testable imports last in a test; no import groups"
+ordering_rules = ["Foundation, then the SDK, then the first-party modules", "one lexicographic block", "@testable import after Testing"]
+notes = """
+The state imports the SDK's observation types, the preference model and the onboarding callbacks.
+The update action uses CoreCommon's AppInfo and CoreUI's LinkLauncher. The state can be tested
+without a renderer.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "import {Project}Sdk for the state and event stream types; never a generated binding"
+foundation = "import Foundation for Date and Duration only where a timeout needs them"
+first_party = "{Project}CorePreferences for AppPreferences, {Project}CoreCommon for Logger"
+test_only = "import Testing and @testable import {Project}AppShell"
+forbidden = "SwiftUI, a view, a feature's view model and a second navigation stack"
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["file", "class", "property", "method"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Provides",
+    "Observation (what it listens to and what it assigns)",
+    "Navigation (the one path and the notification route)",
+    "Architecture Layer: Composition root",
+    "Bounded Context: application",
+]
+notes = """
+The class's DocC states what the shell owns and what it deliberately does not: no screen's state, no
+feature's model. `Observation:` names the streams and the assignment each makes. `Navigation:` says
+the path is the app's only stack and the pending route is consumed once. The file header names the
+dependencies and the main-actor rule.
+"""
+
+[shape]
+responsibility = "the shell's navigation, selected tab, gate and preference mirror"
+collaborators = "RootScene creates it, RootView renders it and the feature routes push onto it"
+forbidden = "a screen's state, a second stack, a feature model and a UI framework"
+state = "the path, the tab, the gate, the preference model and the pending route"
+error_handling = "an SDK stream failure resolves to the offline gate; the shell does not throw"
+test_double = "AppDependencies.test(...) in {Project}AppShellTests and a seeded AppPreferences (S-9)"
+
+[testing]
+unit = "a Swift Testing suite drives open, handleNotification and the gate resolution"
+snapshot = "the shell's gated states are rendered through SnapshotHarness"
+architecture = "the category's placement, name and imports are scanned by {Project}ArchitectureTests"
+review = "a feature model or a second navigation stack in the state is a blocking finding"
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests (imports, naming, placement, firewall or templates)"
+script = "ios/swift-app/scripts/check-manifests.sh for a manifest; check-boundaries.sh for an import edge"
+review = "a file outside the category, a missing declared section or an inline literal is a blocking review finding"
+
+[test_expectations]
+files = ["Tests/{Project}AppShellTests/AppStateTests.swift covers navigation, notification and gates", "Tests/{Project}ArchitectureTests/LayerDependenciesTests.swift asserts no SwiftUI import"]
+unit = "open(.renewals(...)) appends one path element; consumePendingRoute returns it once and then nil"
+architecture = "a state that imports a feature or starts a task in a property fails the scan"
+review = "the header's Observation line matches the streams the class consumes"
+
+[edge_cases]
+double_open = "opening the same route twice pushes twice; the shell does not deduplicate"
+notification_replace = "a second notification replaces the pending one; only the latest is actionable"
+gate_precedence = "the state calls AppGate.resolve; it never writes an if-chain of its own"
+offline_keeps_path = "offline does not clear the path; cached content stays behind the gate"
+double_observe = "a second observe() while one is running returns at once; the first keeps running"
+
+[wiring]
+scene = "RootScene owns the state and the dependencies, injects both, calls observe() in .task and recheck() when the scene becomes active"
+root_view = "RootView reads the state through @Environment and binds only selectedTab"
+gates = "RootScene switches on state.gate; every gate screen reads the same environment"
+notifications = "the app delegate hands the opened URL or notification route to handleNotification"
+features = "a feature route is built from the route enum and pushes onto state.path"
+
+[review_checklist]
+one_instance = "exactly one AppState is created, in RootScene"
+bindable = "only selectedTab is a var a view binds"
+observation = "observe() runs in .task and recheck() runs when the scene becomes active; no task handle is stored"
+gate = "the gate is resolved, never computed in a view"
+path = "no feature owns a NavigationStack"
+
+[examples]
+output_example = """
+//
+// # App State
+// The shell's navigation path, selected tab, gate, preferences and notification route.
+//
+// ## Provides
+// - `AppState`: the shell's one observable store
+// - `open(_:)`, `handleNotification(_:)`, `consumePendingRoute()`: the navigation surface
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CorePreferences
+import {Project}CoreUI
+import {Project}FeatureOnboarding
+import {Project}Sdk
+
+/// The shell's one observable store.
+///
+/// Purpose: holds the values two top-level screens must agree on: the navigation path, the
+/// selected tab, the gate, the preference mirror and the route a notification opened. A screen's
+/// own state stays in its view model; this class never holds a feature model.
+///
+/// Observation: the preference stream and the SDK's state and event streams. Each yield is
+/// assigned on the main actor; a stream failure raises the offline gate.
+///
+/// Navigation: `path` is the app's only stack. A feature pushes a typed route through `open(_:)`;
+/// a notification stores its route until the shell is active, and `consumePendingRoute()` clears it
+/// so the same route is never handled twice.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+@Observable @MainActor
+final class AppState {
+    /// The app's one navigation stack.
+    private(set) var path: [AppRoute] = []
+
+    /// The gate the shell shows in place of its tabs.
+    private(set) var gate: AppGate = .loading
+
+    /// The last preference model the port yielded.
+    private(set) var preferences: AppPreferences
+
+    /// The route a notification opened, waiting for the shell.
+    private(set) var pendingRoute: AppRoute?
+
+    /// The selected tab; the one property a tab control binds.
+    var selectedTab: TopLevelDestination = .loans
+
+    /// The onboarding stack the first-run flow drives; empty once the flow finishes.
+    private(set) var onboardingPath: [OnboardingDestination] = []
+
+    /// True while the SDK reports the app offline; the banner reads it.
+    var isOffline: Bool { gate == .offline }
+
+    private let dependencies: AppDependencies
+    private var isObserving = false
+    private var hasPreferences = false
+    private var sdkGate: AppGate = .loading
+    private var updateGate: AppGate = .ready
+    private var signInRequired = false
+    private var connectivityGate: AppGate = .ready
+
+    /// Builds the shell state over the app's graph.
+    ///
+    /// Parameters:
+    /// - `dependencies`: The one dependency value the shell created.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    init(dependencies: AppDependencies) {
+        self.dependencies = dependencies
+        self.preferences = .init()
+    }
+
+    /// Collects the preference stream for the gate. The SDK and event streams follow the same
+    /// shape.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func observe() async {
+        guard !isObserving else { return }
+        isObserving = true
+        defer { isObserving = false }
+        async let sdk: Void = dependencies.sdkState.observe { self.apply(sdkState: $0) }
+        async let routes: Void = observeRoutes()
+        await observePreferences()
+        _ = await (sdk, routes)
+    }
+
+    private func observeRoutes() async {
+        for await route in NotificationRouteStream.shared.routes {
+            guard !Task.isCancelled else { return }
+            handleNotification(route)
+            recomputeGate()
+        }
+    }
+
+    private func observePreferences() async {
+        for await preferences in dependencies.preferences.preferences {
+            guard !Task.isCancelled else { return }
+            self.preferences = preferences
+            self.hasPreferences = true
+            recomputeGate()
+        }
+    }
+
+    /// Re-reads the SDK state once.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func recheck() async {
+        apply(sdkState: dependencies.sdkState.value)
+    }
+
+    /// Pushes one typed route onto the shell's path.
+    ///
+    /// Parameters:
+    /// - `route`: The route a feature or a notification asked to open.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func open(_ route: AppRoute) {
+        path.append(route)
+    }
+
+    /// Replaces the shell's navigation path from the root stack binding.
+    ///
+    /// Parameters:
+    /// - `newPath`: The updated route stack.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func setPath(_ newPath: [AppRoute]) {
+        path = newPath
+    }
+
+    /// Clears the shell's navigation path back to the active tab root.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func resetPath() {
+        path = []
+    }
+
+    /// Replaces the onboarding path from the first-run stack binding.
+    ///
+    /// Parameters:
+    /// - `newPath`: The updated onboarding stack.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func setOnboardingPath(_ newPath: [OnboardingDestination]) {
+        onboardingPath = newPath
+    }
+
+    /// Switches to a top-level tab and resets the navigation stack to that tab's root.
+    ///
+    /// Parameters:
+    /// - `tab`: The top-level destination to select.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func selectTab(_ tab: TopLevelDestination) {
+        selectedTab = tab
+        path = []
+    }
+
+    /// Stores the route a notification opened until the shell is active.
+    ///
+    /// Parameters:
+    /// - `route`: The route the notification carries.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func handleNotification(_ route: AppRoute) {
+        pendingRoute = route
+    }
+
+    /// Returns and clears the pending route.
+    ///
+    /// Returns: The route to open, or nil when none is pending.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func consumePendingRoute() -> AppRoute? {
+        defer { pendingRoute = nil }
+        return pendingRoute
+    }
+
+    /// Resolves the shell gate from all six typed inputs and consumes any pending route once ready.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func recomputeGate() {
+        gate = AppGate.resolve(
+            hasPreferences: hasPreferences,
+            sdkGate: sdkGate,
+            updateGate: updateGate,
+            signInRequired: signInRequired,
+            onboardingCompleted: preferences.onboardingCompleted,
+            connectivityGate: connectivityGate
+        )
+        if gate == .ready || gate == .offline, let route = consumePendingRoute() {
+            open(route)
+        }
+    }
+
+    /// Applies one shell lifecycle event from the SDK stream.
+    ///
+    /// Parameters:
+    /// - `event`: The update or connectivity event to apply.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func apply(event: AppEvent) {
+        switch event {
+        case .updateRequired(let minimumVersion):
+            updateGate = .updateRequired(minimumVersion: minimumVersion)
+        case .connectivityChanged(let online):
+            connectivityGate = online ? .ready : .offline
+        }
+        recomputeGate()
+    }
+
+    /// Maps one SDK lifecycle state into the shell's gate input and recomputes.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func apply(sdkState: SdkState) {
+        switch sdkState {
+        case .idle, .starting:
+            sdkGate = .loading
+        case .ready:
+            sdkGate = .ready
+        case .failed(.updateRequired(_, let minVersion)):
+            updateGate = .updateRequired(minimumVersion: minVersion)
+            sdkGate = .ready
+        case .failed(.coreIncompatible):
+            sdkGate = .coreIncompatible
+        case .shutDown, .failed:
+            sdkGate = .startFailed
+        }
+        recomputeGate()
+    }
+
+    func requireSignIn() {
+        signInRequired = true
+        recomputeGate()
+    }
+
+    /// The callbacks the onboarding destination builder needs; the shell supplies them.
+    var onboardingCallbacks: OnboardingCallbacks {
+        OnboardingCallbacks {
+            Task {
+                await self.dependencies.preferences.setOnboardingCompleted(true)
+                self.signInRequired = false
+                self.recomputeGate()
+            }
+        }
+    }
+
+    /// The SDK and connectivity events the shell observes for the gates.
+    var events: AsyncStream<AppEvent> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            continuation.finish()
+        }
+    }
+
+    /// Re-reads the SDK state once when the scene becomes active.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func refresh() async {
+        await recheck()
+    }
+
+    /// Drops the transient values a background app must not keep.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func releaseTransientValues() {
+        pendingRoute = nil
+    }
+
+    /// Stops any rendering work while the app is in the background.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func stopRendering() {}
+
+    /// Opens the App Store page for a required update.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func openStore() {
+        guard let url = AppInfo.live.appStoreURL else {
+            dependencies.logger.error(LogEvents.appStoreIdMissing, [])
+            return
+        }
+        LinkLauncher.openStoreListing(url)
+    }
+}
+
+/// One event the shell observes for the gate state.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+enum AppEvent: Sendable {
+    case updateRequired(minimumVersion: String)
+    case connectivityChanged(Bool)
+}
+"""

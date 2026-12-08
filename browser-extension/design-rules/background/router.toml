@@ -1,0 +1,150 @@
+# ============================================================
+# DESIGN RULE: the message router
+# ============================================================
+# Applies to src/background/router/ and shared/protocol/operations.ts (browser-extension.md
+# section 3.4; P10). The router checks the sender, the context and the operation's allowlist, then
+# dispatches to one handler.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_blueprints/browser-extension.md section 3.4, section 4.1;
+# .code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml [clients];
+# .code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml.
+
+[metadata]
+rule_id = "router"
+layer = "background"
+category = "messaging"
+severity = "error"
+applies_to = ["router"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "The router checks the sender, the context and the allowlist before it dispatches"
+description = """
+messageRouter is the one entry for a runtime message. It checks
+sender.id === {Project}ExtensionApi.runtime.id, derives the sender's context from the tab and URL,
+checks the operation's allowed contexts, validates the
+request with its one validator and dispatches to route{Name}.ts. The handler returns a scoped
+result or an ExtensionError. The router never fetches a caller-supplied URL, method or header and
+never returns the token.
+"""
+
+[sender_checks]
+id = "sender.id === {Project}ExtensionApi.runtime.id; a page or another extension is rejected"
+context = "the sender's tab, frame and URL classify it as popup, options or content; an unknown sender is rejected"
+allowlist = "the operation's allowed contexts are checked after the context is known"
+order = "id, context, own-key operation lookup (Object.hasOwn, so an inherited name is unknown), allowlist, the persisted session deadline gate, validator, handler; a failure at any step returns a typed error"
+
+[dispatch]
+table = "shared/protocol/operations.ts (declarative request/response/validator/allowlist metadata) paired with background/router/dispatchRoute.ts (background-only exhaustive OperationName switch validating once and invoking each route{Name}.ts handler)"
+handlers = "route{Name}.ts: routeSessionStatus.ts, routeLoansList.ts, routeCaptureStart.ts, routeCaptureSend.ts, routePermissionsRequest.ts, routePermissionsRemove.ts, routePreferencesGet.ts, routePreferencesSet.ts"
+host_permissions = "routePermissionsRequest verifies completed prompts with permissions.contains; reconciliation stores per-host denials locally, removes verified grants from the denial list, and reads live browser access after revocation."
+shape = "each handler takes the validated request and the sender context and returns the response type"
+one_handler = "one handler per operation; a handler never dispatches to a second operation"
+scoped_result = "a handler returns only what the calling context may see; a content script never receives a token or a raw record"
+
+[errors]
+shape = "an ExtensionError with a stable kind, an optional generated ErrorCode and a message id"
+unknown = "an operation name that is not an own key of operations (an inherited name such as toString included) is rejected with a typed unknown-operation error"
+validation = "a malformed payload returns the validator's typed error; the handler is never called"
+no_raw_throw = "a handler throws only an ExtensionError; a raw string or a third-party error is mapped first"
+reference = "the error carries the correlation id as the reference id (observability rule)"
+
+[rules]
+no_proxy = "A handler never fetches a caller-supplied URL, method, header or body; a request naming one is a finding."
+one_validator = "The router and the handler use the same validated value; a second parser is a finding."
+no_token = "The router never returns the token; only background/session/, background/router/ and background/api/ may import sessionStore."
+allowlist_owner = "The allowlist is written in operations.ts once; a handler-local check is a finding."
+request_id = "The request id is echoed on the response and used for cancellation; it is not a correlation id."
+log = "A rejected call logs the allow-listed fields only (observability rule)."
+
+[enforcement]
+test = "a router test covers each rejection step, every operation's valid and malformed payload and the scoped result"
+eslint = "a runtime.sendMessage call outside shared/protocol/, popup/messageClient.ts, options/messageClient.ts and background/offscreen/offscreenClient.ts is a finding"
+review = "a proxy, a second parser, a token in a response or a handler-local allowlist is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[quick_check]
+check = """
+- Does the router check sender.id, the context and the allowlist before the validator?
+- Does it dispatch to exactly one handler per operation?
+- Is an unknown operation or a malformed payload rejected with a typed error?
+- Can a caller supply a URL, method or header? (it must not)
+- Does a response ever carry the token? (it must not)
+"""
+
+[example]
+code = '''
+// src/background/router/messageRouter.ts
+export async function messageRouter(
+  request: unknown,
+  sender: MessageSender,
+): Promise<RouterResponse> {
+  if (sender.id !== {Project}ExtensionApi.runtime.id) {
+    return failure("", untrustedSender());
+  }
+
+  const context = contextOf(sender);
+  if (context === null) {
+    return failure("", untrustedSender());
+  }
+
+  const parsed = parseEnvelope(request);
+  if (parsed.kind === "invalid") return failure(parsed.requestId, parsed.error);
+
+  if (!Object.hasOwn(operations, parsed.type)) {
+    return failure(parsed.requestId, unknownOperation(parsed.type));
+  }
+  const operationName = parsed.type as OperationName;
+  const operation = operations[operationName];
+  if (!(operation.allowedContexts as readonly SenderContext[]).includes(context)) {
+    return failure(parsed.requestId, notAllowed(operationName));
+  }
+
+  await backgroundSession.discardExpiredSession();
+  const result = await dispatchRoute(operationName, parsed.payload, context);
+  if (!result.ok) return failure(parsed.requestId, result.error);
+  return { ok: true, requestId: parsed.requestId, data: result.data };
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 3.4",
+  "folder-structures/shared-protocol.toml",
+  "design-rules/_cross_cutting/runtime-messaging.toml",
+]
+do = [
+  "check the sender id, context and allowlist in that order",
+  "validate once and reuse the value",
+  "return a scoped result or an ExtensionError",
+]
+never = [
+  "proxy a caller-supplied URL, method or header",
+  "return the token",
+  "validate twice or throw a raw error",
+]

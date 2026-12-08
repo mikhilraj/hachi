@@ -1,0 +1,173 @@
+# ============================================================
+# CROSS-CUTTING RULE: Input validation
+# ============================================================
+# Applies to: commands, host-supplied config, intent extras and every value that enters the SDK
+# from outside.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.2, §4.2, §4.4, §4.5, §10 D33; the source's
+# input-validation.toml. An input is validated once, at its boundary, and then trusted as a
+# typed value. Platform text — a screen node, a notification, a page — is never validated as a
+# command: it is data forwarded to the core.
+
+[metadata]
+rule_id = "input-validation"
+category = "validation"
+severity = "error"
+applies_to = ["application", "infrastructure", "api", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Validate at the boundary once, then pass a typed value"
+description = """
+A command validates its own fields in `validate(): Outcome<Unit, ValidationError>`; a host's
+`SdkConfig` is validated by `ConfigPhase` before any core call; an intent extra is validated
+where the component reads it; a platform record is mapped, never parsed for meaning. After
+validation the value is typed (a value class, a command) and the rest of the path does not
+re-check it. Untrusted text from the screen or a notification is forwarded as a record and
+never interpreted in Kotlin.
+"""
+
+# ============================================================
+# WHERE TO VALIDATE
+# ============================================================
+
+[where_to_validate]
+command = "the command's own validate(), the first step of its handler"
+config = "ConfigPhase, before KeystorePhase and CorePhase; a bad SdkConfig is SdkError.InvalidInput"
+intent_extra = "the component that reads it, before the registry call; a missing id is logged and the component returns"
+notification = "the adapter maps StatusBarNotification to NotificationSnapshot; it does not read a meaning out of the text"
+node = "NodeTreeReaderAdapter maps AccessibilityNodeInfo to UiNode, applies the caps, and never inspects text for a command"
+api_parameter = "the surface trusts its typed parameter (a PhoneNumber is already E.164) and validates only what the type cannot express"
+bridge_record = "UniffiRecordMapper trusts the record's shape and maps it; a malformed record is a contract defect, not a user error"
+
+[order]
+steps = [
+  "1. the command's validate() (field shape, caps, required values)",
+  "2. the gate (permission, consent, host conflict) if the operation needs one",
+  "3. one core call, with typed values",
+  "4. map the result",
+]
+rule = "validation never runs after the core call and never twice"
+
+# ============================================================
+# PLATFORM TEXT IS DATA
+# ============================================================
+
+[platform_text]
+rule = "node text, notification text and page text are untrusted data; Kotlin forwards them and never parses a command out of them"
+why = "the core's rules classify; a Kotlin parser would be a second classifier and a privacy risk"
+otp = "an OTP in a notification is a secret class: it stays on the device, redacted in anything that leaves it"
+logging = "no platform text reaches a log line; Redactor is the only path"
+redaction = "the bridge maps text to the record's field; the redaction boundary is Rust's (redaction.toml)"
+never = ["a regex over notification text to find an amount", "a `contains(\"approved\")` branch", "a URL parsed out of a page", "a command built from a screen label"]
+
+# ============================================================
+# VALIDATION TYPES
+# ============================================================
+
+[validation_error]
+shape = "ValidationError(field: String, reason: ValidationReason)"
+reasons = ["EMPTY", "TOO_LONG", "NOT_DIGITS", "INVALID_FORMAT", "OUT_OF_RANGE", "MISSING_PURPOSE"]
+field = "the field name as a constant (FIELD_GOAL, FIELD_PHONE, FIELD_OTP), never a sentence"
+no_throw = "validate() returns Outcome; it never throws for a bad field"
+
+[validators]
+home = ":sdk:{module}:application, transformation/validators/{Noun}Validator.kt"
+shape = "object {Noun}Validator { fun validate(value): Outcome<Unit, ValidationError> }"
+examples = ["OtpCodeValidator (exactly OTP_CODE_LENGTH ASCII digits)", "GoalTextValidator (trim, non-empty, cap)", "PhoneValidator is not needed: PhoneNumber is validated at construction"]
+no_framework = "no validation framework, no annotation processor, no javax.validation"
+test = "a table test per validator, including the boundary values"
+
+[config_validation]
+input = "SdkConfig (environment, hostAppVersion, languageTag, deviceToken?, overlay, foregroundNotification, logcat, isWear)"
+checks = ["hostAppVersion is a non-empty SemVer 2.0.0 version: MAJOR.MINOR.PATCH with no leading zero, an optional -pre-release and an optional +build (banana and 01.2.3 are refused)", "languageTag is BCP-47 syntax (LanguageTag.parse already proved it, so the validator never parses it again)", "dataDir is under files/{project}_sdk/ and is a directory once ConfigPhase has tried to create it (a regular file there is InvalidConfig(\"dataDir\"))", "deviceToken, when present, is an opaque non-blank string and is dropped after create; a present blank token is InvalidConfig(\"deviceToken\")", "isWear defaults to false and is true only on the watch"]
+order = "every check runs in ConfigPhase before any SDK resource exists: no directory, scope, sink or component is created for a config the validator refuses"
+failure = "SdkError.InvalidInput(ErrorCodes.INVALID_CONFIG, field), returned synchronously by initialize()"
+secret = "the device token is never logged or stored by Kotlin; ConfigPhase passes it into CoreConfig once (F197)"
+
+[intent_extras]
+keys = "NotificationExtras, the keys of product/contracts/kotlin-sdk-surfaces.toml [extras].keys"
+validation = "a missing or malformed extra is logged and the component returns; it never throws to the system"
+surface = "EXTRA_ALERT_SURFACE names one of product/contracts/kotlin-sdk-surfaces.toml [extras].alert_surfaces; an unknown value is ignored"
+no_content = "an extra carries an id or a surface name only, never content"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // a command that throws and validates after the core call
+fun handle(cmd: StartRunCommand) { core.startRun(cmd.goal); require(cmd.goal.isNotEmpty()) }
+❌ // a policy read out of a notification
+val approved = snapshot.text.contains("APPROVED")
+❌ // a sentence as an error
+ValidationError("goal", "Goal is required")
+❌ // a malformed extra crashes the component
+val loanId = intent.getStringExtra("task_id")!!
+"""
+
+good = """
+✅ /** Validates a start-run command before the gate and the core call. */
+✅ fun validate(): Outcome<Unit, ValidationError> {
+✅     val trimmed = goal.trim()
+✅     return when {
+✅         trimmed.isEmpty() -> Outcome.Err(ValidationError(FIELD_GOAL, ValidationReason.EMPTY))
+✅         trimmed.codePointCount(0, trimmed.length) >
+✅             CirculationApplicationConstants.MAX_GOAL_CHARS ->
+✅             Outcome.Err(ValidationError(FIELD_GOAL, ValidationReason.TOO_LONG))
+✅         else -> Outcome.Ok(Unit)
+✅     }
+✅ }
+✅ // a notification is forwarded as a record; the core classifies it
+✅ relay.push(notificationAdapter.toSnapshot(sbn))
+✅ // a missing extra is a logged no-op
+✅ val loanId = intent.getStringExtra(NotificationExtras.EXTRA_TASK_ID) ?: return logMissingExtra()
+"""
+
+[examples.config]
+code = """
+// ConfigPhase, before the core is created:
+val validation = SdkConfigValidator.validate(
+    SdkConfigInput(
+        hostAppVersion = config.hostAppVersion,
+        languageTag = config.languageTag,
+        isWear = config.isWear,
+        deviceToken = config.deviceToken,
+    ),
+)
+if (validation is Outcome.Err) {
+    return Outcome.Err(SdkError.InvalidInput(ErrorCodes.INVALID_CONFIG, validation.error.field))
+}
+// The token passes into CoreConfig once and the Kotlin reference is dropped when create returns;
+// CoreConfig borrows the key buffer without copying it, so one fill(0) clears the plaintext.
+val coreConfig = CoreConfig(
+    environment, dataDir, databaseKey, languageTag, hostAppVersion, deviceToken,
+)
+try {
+    core.create(coreConfig, deviceController, eventSink, logSink)
+} finally {
+    databaseKey.fill(0)
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does every command validate its own fields in validate(), before the gate and the core call?
+✅ Is SdkConfig validated by ConfigPhase, with SdkError.InvalidInput on failure?
+✅ Is an intent extra read defensively and never thrown to the system?
+✅ Is platform text forwarded as data, never parsed for a command?
+✅ Is an error a field + a reason enum, never a sentence?
+✅ Is no validation framework or annotation processor used?
+✅ Is the device token neither logged nor stored?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]

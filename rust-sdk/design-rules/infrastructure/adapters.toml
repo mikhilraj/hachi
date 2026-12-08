@@ -1,0 +1,158 @@
+# ============================================================
+# DESIGN RULE: Adapters
+# ============================================================
+# Path: crates/{module}/infrastructure/src/adapters/
+# Shared path: crates/shared/{module}/infrastructure/src/adapters/
+
+[metadata]
+rule_id = "adapters"
+layer = "infrastructure"
+category = "adapters"
+applies_to = "infrastructure"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Adapters"
+description = """
+An adapter translates between a domain port and a concrete system: the encrypted database, the
+system clock, the HTTPS and WebSocket gateways, the plan stream, the signed-route verifier, the
+broadcast event bus, the image operations, the Opus encoder, the backend classifier and screen
+matcher. It is an anti-corruption layer: it maps wire DTOs to domain values at the edge, validates
+the checkout hand-off, applies the per-enum Unknown rule and maps every failure to a port error
+with redacted detail. It decides nothing and names no UniFFI type. The route verifier is the one
+adapter that must be exactly right: `SignedRouteVerifierAdapter` first refuses an over-limit route,
+then verifies the certificate, the signature over the prefix and the canonical bytes and the time
+window through `shared-signature-infrastructure` and the route specifications, and returns a typed
+rejection that names the failed check.
+"""
+
+[cross_cutting]
+inherit_from = ["_infrastructure_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/performance/performance-budgets.toml",
+    "../_cross_cutting/security/log-redaction.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# ADAPTER-SPECIFIC RULES
+# ============================================================
+
+[adapter_rules]
+anti_corruption_layer = "Translate a foreign system to domain values and back; the domain never sees a wire, SQL, HTTP or codec type"
+wrap_external_types = "Never expose a reqwest Response, a tungstenite Message, a rusqlite Row, an image buffer or an Opus packet"
+owner_facades_only = "Reach an external crate through its owner (shared_http_infrastructure::reqwest, shared_websocket_infrastructure, shared_sqlite_infrastructure::rusqlite, shared_image_infrastructure, shared_codec_infrastructure, shared_serialization_infrastructure); a new vendor gets an owner crate first"
+port_errors = "The SQLite adapter maps engine failures to its own SqliteError; each module repository maps that to its RepositoryError. Gateway, decision, action and vision failures map to GatewayError, DecisionError, ActionExecutorError or ScannerError, with only the SQLSTATE or error kind logged through shared_observability_infrastructure::tracing"
+adapter_set = "EncryptedDatabaseAdapter (common; raw-key PRAGMA, PRAGMA order, migrate, one Arc<std::sync::Mutex<Connection>> behind spawn_blocking), SystemClockAdapter (common; std only, implements Clock), HttpsGatewayAdapter (gateway; implements SessionGateway, DecisionGateway, ReportGateway, LoanGateway, MembersGateway and PlanGateway over HttpsBackendClient), WsInstructionStreamAdapter (gateway; implements InstructionStream over BackendWsClient), BroadcastEventBusAdapter (events), ImageOpsAdapter (vision; grid lines, 5x7 glyph labels, crop and JPEG encode through shared_image_infrastructure), OpusEncoderAdapter (audio; Opus in Ogg through shared_codec_infrastructure), BackendClassifierAdapter and BackendScreenMatcherAdapter (decide; over DecisionGateway::classify_screen and ::match_screen), SignedRouteVerifierAdapter (routes; implements RouteVerifier over the shared-signature-infrastructure owner and the six route specifications), SqliteRouteKeyCertificateStore (routes; persists and loads the certificate rows, used only by RouteKeyCertificatesHandler)"
+wire_mapping = "The client returns a shared_api_infrastructure DTO and HttpsGatewayAdapter's one {Name}WireMapper per operation maps DTO -> domain and back; both live in shared-gateway-infrastructure, and no application crate sees a wire type. SignedRouteVerifierAdapter receives the SignedRoute the gateway adapter built, so no route DTO reaches routes' domain"
+route_verifier = "SignedRouteVerifierAdapter implements RouteVerifier. It first checks RouteWithinLimitsSpecification::counts_satisfied_by (steps and entry fingerprints at most MAX_ROUTE_STEPS) before the body is encoded, then encodes the body once with RouteBody::canonical_bytes(), checks payload_satisfied_by on those bytes (at most MAX_ROUTE_PAYLOAD_BYTES) and reuses the same bytes for the signature, so an oversized vector is never encoded and an over-limit route is refused before any Ed25519 verification. Then it looks the key_id up in the RouteKeyCertificates loaded from the encrypted store at startup, verifies the certificate against one of the two ROUTE_ROOT_KEYS slots through shared_signature_infrastructure::verify_ed25519, verifies the certificate signature over its distinct project prefix and canonical certificate fields, verifies the route signature over its project prefix followed by those same canonical bytes, enforces not_before <= now < not_after for the certificate and checks route expiry and issuance skew against that same now, then runs RouteBindingMatchesSpecification, RouteAppMatchesSpecification, RouteEntryMatchesScreenSpecification and RouteNotRevokedSpecification over the signed offered.body().route_id(). It returns RouteRejection { check, route_id } with that same authenticated id, never a bool, a String or a partial body. It never logs a body, a URL or an extracted value"
+route_cache = "The certificates from HandshakeResponse.route_keys are persisted in the encrypted store (the routes module's route_key_certificates table) by the handshake handler, replaced whole in one transaction on each accepted handshake and loaded before the first route verification at every process start. A process that restarts offline can therefore still verify and finish a route it received before the restart; the rows are never read from a route and never fetched by a route. They are deleted by the wipe and by a handshake that no longer names them. A missing certificate is a rejection, not an update prompt"
+plan_gateway = "HttpsGatewayAdapter implements PlanGateway: get_plan maps PlanProgressDto -> PlanProgress, pending_device_steps maps the frame-shaped Vec<DeviceStepRequestDto> -> Vec<DeviceStepRequest> and report_device_step maps DeviceStepResult -> DeviceStepResultRequest. Only get_plan is abandon-safe; pending_device_steps runs on reconnect and report_device_step goes through the offline queue"
+headers = "HttpsBackendClient sets HEADER_PROTOCOL_VERSION, Authorization: Bearer <device_token> on every request except PATH_HANDSHAKE, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY and PATH_HEALTH, HEADER_CORRELATION_ID, HEADER_DEVICE_ID (the install's DeviceId, on login and verify too), HEADER_APP_VERSION and HEADER_IDEMPOTENCY_KEY on every POST; the adapter passes only the path, ids and body"
+decision_calls = "decide_step, classify_screen and match_screen run under the re-exported DECISION_TIMEOUT_MS plus its connect margin, not HTTP_TIMEOUT_MS; a unit test asserts it"
+multipart = "PATH_STEPS_DECIDE goes as application/json, or as multipart/form-data with the request JSON part and the grid_image part (image/jpeg, at most MAX_GRID_IMAGE_BYTES (512 KiB, L-20))) when the DTO carries a grid image (D35, L-19)"
+edge_validation = "The gateway validates a CheckoutHandoffDto into the CheckoutHandoff value object at the edge: exactly one of url | payment_uri, expected_origin with url and expected_package with payment_uri, else GatewayError::Rejected { code: ERR_VALIDATION_FAILED }"
+unknown_enum = "A DTO enum's Unknown follows the per-enum rule of _cross_target §9.2.8: passed through as an unknown value, an approval left undecided, an action never executed and read as DECISION_UNAVAILABLE, a screen class read as Other, an unknown consent purpose ignored; never ProtocolMismatch"
+auth_failures = """
+The adapter never clears the token: the client owns its whole life. The SessionGateway adapter
+calls install_token after a successful PATH_SESSION_VERIFY, and wipe calls forget_token through the gateway-domain TokenForgetter port; the client
+writes the persisted row before the in-memory Secret and clears both in the other order. On 401
+TOKEN_EXPIRED or UNAUTHENTICATED the client reuses forget_token, logs a failed store clear with
+allow-listed fields only, and still returns GatewayError::Unauthenticated, with no refresh and no
+retry; it never hides the 401 behind Unavailable. On PATH_SESSION_VERIFY there is no token to
+clear, so the same 401 arrives as GatewayError::CodeRefused (registry code UNAUTHENTICATED): the
+host asks for the code again or starts a new login, never re-runs login by itself. On 426 the
+client returns UpdateRequired (APP_UPDATE_REQUIRED) or ProtocolMismatch (anything else), never
+retried, and the adapter only maps the error; a final 429 becomes Rejected { code, retry_after_s }
+with that response's own code (RATE_LIMITED when it names no registered one) and retry_after_s
+from Retry-After. An unregistered body code, or one registered for another HTTP status, is
+MalformedResponse (BACKEND_UNAVAILABLE at the application edge); a non-503 5xx and a non-JSON
+error body are Unavailable.
+"""
+timeout_and_retry = """
+The client owns the timeout and retries every idempotency-keyed call with jittered backoff on
+429, 503 and connection loss, always with the same key, under MAX_ATTEMPTS and RETRY_BUDGET_MS;
+the whole call, retries included, stays inside HTTP_TIMEOUT_MS or the re-exported
+DECISION_TIMEOUT_MS plus its connect margin. A final 429 is Rejected { code: RATE_LIMITED,
+retry_after_s }, a final 503 or connection loss is Unavailable. The offline queue then schedules
+its own retry of the item across flushes and honours the retry_after_s. An adapter never loops a
+request itself.
+"""
+no_uniffi = "No uniffi attribute, record or error and no extern \"C\" in an adapter"
+no_decision = "The adapter maps and persists; it does not decide whether to retry a run, approve a step or send a message"
+[performance]
+step_cpu_budget_ms = 150
+step_cpu_constant = "DEVICE_MAX_STEP_CPU_MS"
+step_cpu_budget_note = "compress + policy + route, on an A53-class core"
+vision_budget_ms = 60
+vision_constant = "DEVICE_MAX_VISION_MS"
+vision_budget_note = "grid + crop + JPEG encode at a 768 px long edge"
+database_open_budget_ms = 50
+database_open_constant = "DEVICE_MAX_DB_OPEN_MS"
+database_open_note = "raw-key PRAGMA, no KDF; a key that does not open the store fails with STORE_LOCKED"
+tree_cap = { nodes = 1_500, depth = 40, constant = "DEVICE_MAX_TREE_NODES / DEVICE_MAX_TREE_DEPTH" }
+outline_cap = { entries = 120, bytes = 6_144, constant = "DEVICE_MAX_OUTLINE_ENTRIES / DEVICE_MAX_OUTLINE_BYTES" }
+memory_steady_mb = 24
+memory_steady_constant = "DEVICE_MEMORY_STEADY_LIMIT_MB"
+memory_peak_mb = 48
+memory_peak_constant = "DEVICE_MEMORY_PEAK_LIMIT_MB"
+audio_frame_ms = 20
+no_idle_timers = "Only the flush backoff and the telemetry batch keep a timer when the device is idle"
+spawn_blocking = "Image work, Opus encoding and every foreign call run under spawn_blocking; no codec or image call runs on a runtime worker"
+no_floats_cross = "A timed value is DurationMillis or a *_MS integer, never a float"
+[quick_check]
+check = """
+✅ Does it translate between a domain port and a concrete system, with no foreign type leaking?
+✅ Does it reach an external crate only through its owner?
+✅ Does it map a failure to a port error, with the detail logged redacted?
+✅ Is shared-api-infrastructure named here only in shared-gateway-infrastructure?
+✅ Does it set every header, timeout and idempotency key the wire contract requires?
+✅ Does it leave the client's bounded retry of an idempotency-keyed call in place, with no retry
+   loop of its own and no raw reqwest request?
+✅ Does it apply the per-enum Unknown rule, never ProtocolMismatch?
+✅ Are the performance budgets in [performance] met by a test?
+"""
+[example]
+code = """
+// crates/shared/gateway/infrastructure/src/adapters/https_gateway_adapter.rs
+use std::sync::Arc;
+
+use shared_gateway_domain::errors::GatewayError;
+use shared_gateway_domain::models::entities::LoanView;
+use shared_kernel_domain::LoanId;
+use shared_observability_infrastructure::tracing;
+
+use crate::services::clients::{HttpsBackendClient, TaskWireMapper};
+
+pub struct HttpsGatewayAdapter {
+    /// The one shared client: the URL, headers, token, timeout, retry and status mapping live
+    /// there.
+    client: Arc<HttpsBackendClient>,
+}
+
+impl HttpsGatewayAdapter {
+    /// Takes the one client the wiring built; it never wraps a second Arc or builds a client.
+    pub fn new(client: Arc<HttpsBackendClient>) -> Self {
+        Self { client }
+    }
+
+    async fn get_task(&self, id: LoanId) -> Result<LoanView, GatewayError> {
+        // The client returns the decoded wire DTO or a GatewayError it has already mapped:
+        // 401 cleared the token (or is CodeRefused on PATH_SESSION_VERIFY), 426 is
+        // UpdateRequired/ProtocolMismatch through its one fallthrough, 429 is Rejected with
+        // Retry-After, a device-only body code is MalformedResponse, and 5xx is Unavailable.
+        let dto = self.client.get_task(id).await.map_err(|error| {
+            tracing::warn!(error_code = %error.error_code(), "task request failed");
+            error
+        })?;
+        TaskWireMapper::to_view(dto)
+    }
+}
+
+// The timeout and the bounded retry live in HttpsBackendClient; the offline queue schedules its
+// own retry across flushes. The adapter maps only; the client is the one token owner and clears
+// both copies on a 401 outside PATH_SESSION_VERIFY. A DTO enum's Unknown becomes None in the
+// view, never ProtocolMismatch. The module path is services::clients, matching the folder.
+"""

@@ -1,0 +1,586 @@
+[metadata]
+rule_id = "application-errors"
+category = "error-handling"
+description = "Error handling patterns for application layer"
+
+[core_principles]
+one_error_per_module = "Each application crate has ONE module-level ApplicationError in crates/{module}/application/src/errors/application_error.rs, re-exported from errors/mod.rs. Handlers and services return Result<T, ApplicationError>."
+wrap_domain_errors = "ApplicationError wraps every {Aggregate}Error of the module, the port error RepositoryError, ValidationError and the two shared errors a use case reaches - TransitionError (Transition(#[from] TransitionError)) and LlmFailure (Llm(#[from] LlmFailure)) - with #[from]"
+one_validation_error_shape = "ValidationError has exactly one shape: pub struct ValidationError { pub field: String, pub message: String } in crates/{module}/application/src/errors/validation_error.rs"
+add_context = "Application-specific variants add context the domain cannot know (which record was missing, which port failed, the time left in a use-case limit, a spent credential)"
+bridge_layers = "Application errors bridge domain errors and port errors; presentation maps them to HTTP"
+no_anyhow = "anyhow is not used anywhere - ApplicationError is always a typed thiserror enum"
+per_handler_errors_optional = "Per-handler error enums are optional. When a handler needs one, it lives in crates/{module}/application/src/errors/{name}_error.rs (never inside the handler file) and is wrapped into ApplicationError with #[from]."
+
+[application_error_types]
+
+module_error = """
+// crates/lending/application/src/errors/application_error.rs
+use shared_api_domain::errors::TransitionError;
+use shared_llm_domain::models::value_objects::LlmFailure;
+use lending_domain::errors::{HoldError, LoanError, RepositoryError};
+
+use crate::errors::ValidationError;
+
+/// Every failure a loan use case can report to its caller.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    // One variant per aggregate error of the module: {Aggregate}(#[from] {Aggregate}Error)
+    #[error("loan rule violated")]
+    Loan(#[from] LoanError),
+
+    #[error("hold rule violated")]
+    Hold(#[from] HoldError),
+
+    // The shared transition vocabulary refused the state edge
+    #[error("invalid transition")]
+    Transition(#[from] TransitionError),
+
+    // Port error returned by every repository trait of the module
+    #[error("loan storage failed")]
+    Repository(#[from] RepositoryError),
+
+    // The model port failed; presentation answers DECISION_UNAVAILABLE
+    #[error("model decision unavailable")]
+    Llm(#[from] LlmFailure),
+
+    // Input that failed application validation
+    #[error("invalid input")]
+    Validation(#[from] ValidationError),
+
+    // A use-case limit was exceeded; presentation answers 429 with Retry-After
+    #[error("too many requests")]
+    RateLimited { retry_after_s: u32 },
+
+    // A credential or OTP challenge is invalid, spent or expired; presentation answers 401
+    #[error("unauthenticated")]
+    Unauthenticated,
+}
+
+// crates/lending/application/src/errors/mod.rs
+pub mod application_error;
+pub mod validation_error;
+
+pub use application_error::ApplicationError;
+pub use lending_domain::errors::{HoldError, LoanError, NotFoundResource, RepositoryError};
+pub use validation_error::ValidationError;
+
+# crates/lending/application/Cargo.toml (excerpt)
+[dependencies]
+thiserror = { workspace = true }          # the one direct external crate every layer may use
+lending-domain = { path = "../domain" }
+shared-kernel-domain.workspace = true
+shared-api-domain.workspace = true        # TransitionError
+shared-llm-domain.workspace = true        # LlmFailure
+
+✅ One error type for the module's use cases
+✅ #[from] implements From<...> for ? AND sets source() for chaining
+✅ Messages describe this layer only; the wrapped error is reached through source()
+"""
+
+application_specific_variants = """
+Add a variant only for context the domain does not have. Keep payloads typed:
+
+// The lending module's own ApplicationError (crates/lending/application/src/errors/
+// application_error.rs); the template's worked sample is the user module's enum and has no
+// Loan or Hold variant.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    // ... #[from] variants above ...
+
+    // Missing loan in the lending use case (maps to 404 LOAN_RECORD_NOT_FOUND)
+    #[error("loan not found")]
+    LoanNotFound,
+}
+
+// Every infrastructure-implemented port of the module (repositories, technical
+// contracts such as a payment provider adapter or event publisher, technical factories)
+// returns the one RepositoryError, already wrapped by Repository(#[from]), or a
+// contract error (domain errors.toml contract_errors), which ApplicationError
+// wraps with its own #[from] variant; there is no other per-port error type.
+
+❌ Do not add FinePaymentFailed(String) or Internal(String) with technical text
+❌ Do not add a per-port error type (FinePaymentProviderAdapterError, PublishError); ports return RepositoryError or a contract error (contract_errors)
+❌ Do not add variants that restate a business rule (that belongs in {Aggregate}Error)
+"""
+
+command_result = """
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::types::identifiers::LoanId;
+use shared_kernel_domain::{Clock, IdFactory};
+
+use crate::errors::ApplicationError;
+use crate::messages::commands::CreateLoanCommand;
+use crate::transformation::mappers::LoanItemMapper;
+use crate::transformation::validators::CreateLoanValidator;
+
+pub struct CreateLoanHandler<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    loans: R,
+    ids: I,
+    clock: C,
+}
+
+impl<R, I, C> CreateLoanHandler<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        // ValidationError -> ApplicationError::Validation
+        CreateLoanValidator::validate(&cmd)?;
+
+        // The primary item from book_id plus the extra items, ids from the IdFactory
+        // (ValidationError -> ApplicationError::Validation, LoanError -> ApplicationError::Loan)
+        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+        let id = LoanId::from_bytes(self.ids.new_id());
+        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+
+        // RepositoryError -> ApplicationError::Repository (L-138 owner-scoped)
+        self.loans.save(cmd.owner_id, &loan).await?;
+
+        Ok(loan.id())
+    }
+}
+
+✅ Handlers return Result<T, ApplicationError>
+✅ Auto-conversion from domain, port and validation errors with ?
+✅ Generic dependencies (RPITIT traits are not object-safe - no Arc<dyn ...>)
+"""
+
+[error_aggregation]
+
+combining_multiple_error_types = """
+A module with several aggregates gets one #[from] variant per aggregate error.
+The handler uses ? everywhere; each error lands in its own variant:
+
+pub async fn handle(&self, cmd: ReturnLoanCommand) -> Result<(), ApplicationError> {
+    // ← RepositoryError (L-138)
+    let mut loan = self.loans.get_by_id(cmd.owner_id, cmd.loan_id).await?;
+    loan.mark_returned(self.clock.now())?;                                   // ← LoanError
+
+    let hold_id = HoldId::from_bytes(self.ids.new_id());
+    let hold = Hold::place(hold_id, loan.id(), cmd.branch_id)?;              // ← HoldError
+
+    self.loans.save(cmd.owner_id, &loan).await?;                             // ← RepositoryError
+    self.holds.save(cmd.owner_id, &hold).await?;                             // ← RepositoryError
+    Ok(())
+}
+
+✅ All error types convert automatically
+✅ Clean handler code with ?
+✅ Callers can still match the exact aggregate error: ApplicationError::Hold(HoldError::...)
+"""
+
+[validation_errors]
+
+input_validation_errors = """
+// ONE ValidationError shape for the whole project.
+// crates/lending/application/src/errors/validation_error.rs
+
+/// One rejected input field.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{field}: {message}")]
+pub struct ValidationError {
+    /// Path of the rejected field, e.g. "lines[2].copies"
+    pub field: String,
+    /// Human-readable reason, e.g. "must be between 1 and 1000"
+    pub message: String,
+}
+
+impl ValidationError {
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { field: field.into(), message: message.into() }
+    }
+}
+
+✅ Field-level context
+✅ Same shape in validators, handlers and presentation mappers
+❌ No enum of Required/InvalidFormat/OutOfRange/Multiple variants
+❌ No ValidationError(Vec<String>) wrapper
+"""
+
+validating_commands = """
+// crates/lending/application/src/transformation/validators/create_loan_validator.rs
+// The command's items are the extra borrowed items beside book_id (an HTTP create carries none),
+// so the validator checks their count and each item, never that the list is non-empty.
+use crate::constants::{
+    FIELD_ITEMS, MAX_COPIES, MAX_LOAN_ITEMS, MSG_COPIES_OUT_OF_RANGE, MSG_TOO_MANY_ITEMS,
+};
+use crate::errors::ValidationError;
+use crate::messages::commands::CreateLoanCommand;
+
+pub struct CreateLoanValidator;
+
+impl CreateLoanValidator {
+    pub fn validate(cmd: &CreateLoanCommand) -> Result<(), ValidationError> {
+        // The primary book becomes the loan's first item: it and the extra items together must
+        // fit the domain cap, checked before any item is built
+        if cmd.items.len().saturating_add(1) > MAX_LOAN_ITEMS {
+            return Err(ValidationError::new(FIELD_ITEMS, MSG_TOO_MANY_ITEMS));
+        }
+
+        for (i, item) in cmd.items.iter().enumerate() {
+            if !(1..=MAX_COPIES).contains(&item.copies) {
+                return Err(ValidationError::new(
+                    format!("items[{i}].copies"),
+                    MSG_COPIES_OUT_OF_RANGE,
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+// Use in handler:
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    CreateLoanValidator::validate(&cmd)?;  // ValidationError -> ApplicationError::Validation
+    // ...
+}
+
+Collecting EVERY field error for one HTTP response is done at the presentation
+boundary (crates/{module}/presentation/src/requests/{name}_request.rs returns Vec<ValidationError>);
+see input-validation.toml.
+"""
+
+[error_context]
+
+adding_context_to_errors = """
+Use .map_err() to add context the caller needs, and log technical context
+through the injected shared_observability_domain::StructuredLogger port (implemented on
+tracing in shared_observability_infrastructure and wired by the composition root — application
+never imports tracing or shared_observability_infrastructure):
+
+pub async fn handle(&self, query: GetLoanQuery) -> Result<LoanDto, ApplicationError> {
+    let loan = self.loans
+        .get_by_id(query.owner_id, query.loan_id)
+        .await
+        .map_err(|e| match e {
+            RepositoryError::NotFound {
+                resource: NotFoundResource::Loan,
+            } => ApplicationError::LoanNotFound,
+            other => ApplicationError::Repository(other),
+        })?;
+
+    loan.ensure_visible_to(query.requested_by).map_err(|e| {
+        self.logger.info("loan_hidden_from_requester", &e.to_string());
+        ApplicationError::Loan(e)
+    })?;
+
+    Ok(LoanMapper::new().to_dto(&loan))
+}
+
+✅ Log at the error site through shared_observability_domain::StructuredLogger
+✅ Transform a generic port error into a specific application variant
+✅ The original error stays reachable (wrapped variant or source())
+"""
+
+[async_errors]
+
+async_error_handling = """
+// RPITIT (no async-trait crate anywhere)
+use std::future::Future;
+
+pub trait CommandHandler<C, R>: Send + Sync {
+    type Error;
+
+    fn handle(&self, command: C) -> impl Future<Output = Result<R, Self::Error>> + Send;
+}
+
+impl<R, I, C> CommandHandler<CreateLoanCommand, LoanId> for CreateLoanHandler<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    type Error = ApplicationError;
+
+    async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+        let id = LoanId::from_bytes(self.ids.new_id());
+        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+        self.loans.save(cmd.owner_id, &loan).await?;
+
+        Ok(loan.id())
+    }
+}
+
+✅ RPITIT: fn ... -> impl Future<Output = ...> + Send in the trait, async fn in the impl
+✅ Associated Error type (ApplicationError)
+✅ All async errors propagate with ?
+"""
+
+[error_propagation_to_presentation]
+
+converting_to_http_errors = """
+Application errors are converted to HTTP errors in the PRESENTATION crate, never
+in the application crate.
+
+// crates/lending/presentation/src/endpoints/controllers/loan_controller.rs
+use std::sync::Arc;
+
+use lending_application::orchestration::services::LoanApplicationService;
+use shared_api_presentation::responses::ApiResponse;
+use shared_web_presentation::axum::extract::{rejection::JsonRejection, State};
+use shared_web_presentation::axum::{http::StatusCode, Json};
+
+use crate::extractors::AuthenticatedUser;
+use crate::requests::CreateLoanRequest;
+use crate::responses::errors::ApiError;
+use crate::responses::responses::LoanResponse;
+
+pub async fn create_loan(
+    State(service): State<Arc<LoanApplicationService>>,
+    user: AuthenticatedUser,
+    body: Result<Json<CreateLoanRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
+    let Json(request) = body?;
+    let cmd = request.into_command(user.user_id())?; // Vec<ValidationError> -> ApiError
+    let loan = service.create_loan(cmd).await?; // ApplicationError -> ApiError (From impl)
+
+    // The complete LoanDto, projected into the wire LoanResponse inside the one envelope
+    Ok((StatusCode::CREATED, Json(ApiResponse::success(LoanResponse::from(loan)))))
+}
+
+The From<ApplicationError> for ApiError mapping lives in
+crates/lending/presentation/src/responses/errors/api_error.rs (see error-propagation.toml).
+
+✅ Application returns ApplicationError
+✅ Presentation converts to HTTP status + body
+✅ Separation of concerns maintained
+"""
+
+[no_anyhow]
+
+rule = """
+anyhow is not a dependency of any crate in the project (no owner crate exists for it).
+
+❌ use anyhow::{Context, Result};
+❌ pub async fn handle(&self, cmd: CreateLoanCommand) -> anyhow::Result<LoanId>
+
+✅ Every fallible application function returns a typed error:
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError>
+
+Why:
+- Presentation must match on errors to choose HTTP status codes
+- Callers (other handlers, actors, CLI) must be able to recover from specific errors
+- thiserror already gives ? conversion (#[from]) and source() chaining with no boilerplate
+"""
+
+[testing_application_errors]
+
+testing_error_paths = """
+#[cfg(test)]
+mod tests {
+    use lending_domain::errors::{NotFoundResource, RepositoryError, LoanError};
+    use shared_async_infrastructure::tokio;
+
+    use super::*;
+
+    // tokio is reached through its owner crate; the attribute points at the re-export
+    #[tokio::test(crate = "shared_async_infrastructure::tokio")]
+    async fn test_create_loan_storage_unavailable() {
+        let handler = CreateLoanHandler::new(
+            FailingLoanRepository::new(RepositoryError::Unavailable),
+            FixedIdFactory::new([1; 16]),
+            FixedClock::at_millis(0),
+        );
+
+        let result = handler.handle(CreateLoanCommand::test_valid()).await;
+
+        assert!(matches!(
+            result,
+            Err(ApplicationError::Repository(RepositoryError::Unavailable))
+        ));
+    }
+
+    #[tokio::test(crate = "shared_async_infrastructure::tokio")]
+    async fn test_create_loan_rejects_an_invalid_item() {
+        let handler = CreateLoanHandler::test_default();
+
+        // The extra items are optional; an item with no copies is the invalid input
+        let mut cmd = CreateLoanCommand::test_valid();
+        cmd.items.push(LoanItemDto {
+            copies: 0, // ← Invalid: copies outside 1..=MAX_COPIES
+            ..LoanItemDto::test_valid()
+        });
+
+        match handler.handle(cmd).await {
+            Err(ApplicationError::Validation(e)) => assert_eq!(e.field, "items[0].copies"),
+            other => panic!("Expected Validation error, got {other:?}"),
+        }
+    }
+}
+"""
+
+[best_practices]
+
+one_error_type_per_module = """
+✅ One ApplicationError per module crate:
+impl<R, I, C> CreateLoanHandler<R, I, C> {
+    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> { }
+}
+
+impl<R> CancelLoanHandler<R> {
+    pub async fn handle(&self, cmd: CancelLoanCommand) -> Result<(), ApplicationError> { }
+}
+
+✅ Optional narrower error for one handler, when its callers must match on it:
+// crates/lending/application/src/errors/fine_payment_error.rs
+#[derive(Debug, thiserror::Error)]
+pub enum FinePaymentError {
+    #[error("fine already settled")]
+    FineAlreadySettled,
+}
+// ...wrapped by ApplicationError:
+//     #[error("fine payment failed")] FinePaymentFailed(#[from] FinePaymentError),
+
+❌ Error enums declared inside handler files
+❌ A second, competing module-wide error type
+"""
+
+use_thiserror = """
+✅ Use thiserror for application errors:
+
+// The lending module's own ApplicationError (crates/lending/application/src/errors/
+// application_error.rs), never the template's user-module enum.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("loan rule violated")]
+    Loan(#[from] LoanError),
+    // ...
+}
+
+✅ Automatic From implementation (#[from])
+✅ Automatic Display implementation (#[error])
+✅ Automatic source() for wrapped errors
+✅ Works with ?
+"""
+
+log_errors_at_boundary = """
+✅ Log errors once, where they are handled (application boundary via the injected
+   shared_observability_domain::StructuredLogger port, or presentation via
+   shared_observability_application::StructuredLogger), walking the source() chain:
+
+use std::error::Error;
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let result = self.try_handle(cmd).await;
+
+    if let Err(ref e) = result {
+        let mut chain = e.to_string();
+        let mut source = e.source();
+        while let Some(cause) = source {
+            chain.push_str(": ");
+            chain.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        self.logger.error("create_loan_failed", &chain);
+    }
+
+    result
+}
+
+✅ Centralized logging through StructuredLogger (never tracing in application)
+✅ Full error context available
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Swallowing errors
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    if let Err(e) = self.notifications.send(loan_id).await {
+        tracing::warn!(error = %e, "failed to send notification");
+        // ❌ Error is lost - and nothing says this was intended
+    }
+
+    Ok(loan_id)
+}
+
+✅ Either propagate the error or make ignoring it explicit:
+// If notification failure is acceptable:
+let _ = self.notifications.send(loan_id).await;  // Explicit ignore
+
+// If notification failure should fail the operation:
+self.notifications.send(loan_id).await?;
+"""
+
+anti_pattern_2 = """
+❌ Converting all errors to String
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, String> {
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)
+        .map_err(|e| e.to_string())?;  // ❌ Loses type information
+
+    // ...
+}
+
+✅ Preserve error types:
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;  // ✅ Type-safe
+    // ...
+}
+"""
+
+anti_pattern_3 = """
+❌ Using unwrap or expect in application layer
+
+pub async fn handle(&self, cmd: CancelLoanCommand) -> Result<(), ApplicationError> {
+    let loan = self.loans
+        .find_by_id(cmd.owner_id, cmd.loan_id)
+        .await?
+        .expect("Loan must exist");  // ❌ PANIC!
+
+    // ...
+}
+
+✅ Return errors instead:
+pub async fn handle(&self, cmd: CancelLoanCommand) -> Result<(), ApplicationError> {
+    let mut loan = self.loans
+        .get_by_id(cmd.owner_id, cmd.loan_id)
+        .await?;  // ✅ RepositoryError::NotFound { resource: NotFoundResource::Loan } propagates
+
+    // ...
+}
+"""
+
+anti_pattern_4 = """
+❌ Wrapping technical errors in the application layer
+
+#[derive(Debug, thiserror::Error)]
+pub enum BadApplicationError {
+    #[error("database error: {0}")]
+    Database(String),               // ❌ technical text
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),      // ❌ application must not know sqlx exists
+}
+
+✅ Infrastructure maps technical errors to the domain port error (RepositoryError);
+   the application only ever sees RepositoryError::{NotFound, Conflict, Unavailable}.
+"""
+
+[quick_checklist]
+checklist = """
+When creating application errors:
+□ One ApplicationError in crates/{module}/application/src/errors/application_error.rs?
+□ #[derive(Debug, thiserror::Error)]?
+□ #[from] for every {Aggregate}Error, RepositoryError and ValidationError?
+□ ValidationError is the single struct { field, message } from errors/validation_error.rs?
+□ Application-specific variants carry typed context (no technical Strings)?
+□ Optional per-handler errors live in errors/, wrapped with #[from]?
+□ Messages describe this layer; wrapped errors reached through source()?
+□ Errors logged once, via shared_observability_domain::StructuredLogger (never tracing in application)?
+□ NOT using panic!/unwrap/expect?
+□ NOT using anyhow?
+□ Tested error paths?
+"""

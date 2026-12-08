@@ -1,0 +1,150 @@
+# ============================================================
+# CROSS-CUTTING RULE: Performance
+# ============================================================
+# Applies to the whole watch build, the tile budget, the release APK and the ambient cost. A watch
+# has a small battery, a slow SoC and a 192 dp screen: a cold-start stall, a periodic poll or a
+# spinning animation in ambient mode is a defect, not a polish item.
+# Source: wear-app.md §1, §2.2, §3.4, §3.5, §5.2, §5.4, §7.2, D19; _cross_target
+# folder-structures/generated/artefacts.toml [android] and [wear]; organization/generated-artefacts.toml.
+
+[metadata]
+rule_id = "performance"
+layer = "cross_cutting"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root", "tile"]
+version = "1.0.0"
+
+[rule]
+name = "A measured watch budget, no background polling and an ambient mode that costs nothing"
+description = """
+The watch starts fast, keeps the release APK small and never spends battery on work the user did
+not start. The numbers below are gates where a measurement exists and explicit open values where
+it does not: the Wear APK budget stays [confirm] (S-27) until the first release APK is measured,
+and the core's 16 MiB .so budget stays the shared [android] value. A build setting that keeps a
+budget (R8 full mode, resource shrinking, 16 KB alignment, the derived snapshot) is part of the
+rule; a change that trips it shows up as a budget failure elsewhere.
+"""
+
+[budgets]
+reference_device = "the Wear AVD (x86_64, API 34 or later) for the PR lane and a Pixel Watch on Firebase Test Lab for the nightly battery-sensitive flows"
+cold_start = "no measured cold-start budget yet (a Wear baseline profile is a later addition, D21); the shell must not block the first frame on disk, the SDK or the network"
+wear_apk_budget_bytes = 0  # [confirm] (S-27): provisional until the first release APK is measured; 0 means "not set", never a guess
+so_size_budget = "the shared [android] so_size_budget_bytes (arm64-v8a 16 MiB, stripped; L-14); the watch declares no second .so budget"
+page_alignment_bytes = 16384  # the shared [android] value (L-13); check16KbAlignment
+ambient_cost = "an ambient frame draws static content only: no animation, no video, no progress spinner and no recomposition loop"
+background_work = "one foreground service for a watch-started run and one one-time WorkManager flushNow when charging on Wi-Fi; no periodic work, no alarm, no polling"
+tile_refresh_floor = "no more often than the system allows (two hours or slower); a tile request is made after a snapshot write, never on a timer"
+network = "none: the watch has no client (single client path, L-07); the SDK owns sync"
+
+[build_settings]
+r8 = "R8 full mode and resource shrinking in the release build; no keep rule without a consumer of the kept name"
+alignment = "every packaged .so is 16 KB page-aligned; check16KbAlignment inspects the merged bundle and fails an unaligned library, the SDK's included"
+screenshot_flag = "the Wear screenshot-test source set is debug/test only; no preview code reaches the release APK"
+no_debug_tools = "no LeakCanary, layout inspector or debug dependency in release; the release Logger forwards through the SDK"
+catalog = "the pins are the shared catalog's (minSdk 30, targetSdk 37, Kotlin 2.4.21, AGP 9.4.1, L-107); a module file names none of them"
+
+[code_rules]
+snapshot_read = "the tile reads the cached WearSnapshot and never starts the core, opens SQLCipher or waits on the SDK; the writer runs on the app's foreground state change"
+no_polling = "no periodic WorkManager request, no AlarmManager, no setExact*, no Data Layer ping and no timer that re-reads a surface"
+flows = "a UI flow is collected with collectAsStateWithLifecycle or stateIn(WhileSubscribed(5_000)); a flow stops when the screen is not visible"
+lazy_lists = "a watch list uses ScalingLazyColumn or WearScalingLazyColumn with keys; no LazyColumn in a scrolling column"
+deferred_reads = "a value read only in a lambda is read in the lambda (Modifier.offset { }); no allocation in draw or layout"
+startup = "the shell does no disk read, no SDK surface call and no network in {Project}WearApplication.onCreate; MainActivity starts the SDK once and renders the gate"
+tile = "the tile maps the snapshot and builds one layout; no coroutine outlives the tile request"
+battery = "no wake lock, no second foreground service, no exact alarm; the ongoing notification is cancelled when the run ends"
+
+[budgets.android_versions]
+min_sdk = 30  # decided (L-15); the shared catalog row every Android target reads
+compile_sdk = 37  # pinned 22nd-Oct-2026 (L-107)
+target_sdk = 37  # pinned 22nd-Oct-2026 (L-107)
+jvm_toolchain = 17  # pinned 22nd-Oct-2026 (L-107)
+kotlin = "2.4.21"  # pinned 22nd-Oct-2026 (L-107), for its built-in ABI validation
+agp = "9.4.1"  # pinned 22nd-Oct-2026 (L-107)
+note = "Every number is cited, not owned: the record is _cross_target generated/artefacts.toml [android] (L-107). A module build file names none of them."
+
+[release_build]
+r8 = "R8 full mode (android.enableR8.fullMode=true); no -dontobfuscate and no keep rule without a consumer of the kept name"
+shrinking = "isShrinkResources = true; a dead string or drawable is also a size defect"
+debuggable = "release is not debuggable; a debug tool never reaches it"
+signing = "the shared base package and signing key as the phone app when one exists; a watch-only product's own key is product data"
+screenshot = "the previews source set is test-only and never packaged"
+
+[compose]
+strong_skipping = "default since Kotlin 2.0.20; a composable with a stable parameter set is skippable"
+immutable_state = "@Immutable UiState and UiModel, ImmutableList collections, stable keys in every ScalingLazyColumn (compose-performance.toml)"
+no_preview_in_main = "no preview code in the release APK; ui-tooling-preview is a debug/test dependency outside :wear:core:designsystem's annotation"
+metrics = "the Compose compiler metrics are archived per release build; a composable that becomes unskippable is reviewed"
+
+[alignment]
+rule = "Every packaged .so is 16 KB page-aligned: the NDK is r28 or later and every LOAD segment's alignment is 0x4000"
+check = "check16KbAlignment inspects the merged bundle and fails on an unaligned library, the SDK's included"
+value = "the shared [android] page_alignment_bytes = 16384 (L-13)"
+
+[libraries]
+rule = "No reflection-heavy or startup-heavy library: no annotation scanner at runtime, no large Kotlin-reflect user, no image loader, no analytics SDK and no second client"
+existing = "Compose Wear 1.5.0, Horologist 0.7.x [confirm] (S-27), tiles 1.6.2 with protolayout 1.4.2, wear-ongoing 1.1.0, play-services-wearable 20.0.1; each has one owner (dependency_owner.toml)"
+new = "a new library is a catalog row, an owner row and a review; a bigger dependency needs a measured reason"
+
+[enforcement]
+size = "the Wear APK budget is measured at the first release APK (S-27); the shared .so budget is read from [android]"
+alignment = "check16KbAlignment runs in just test"
+tile = "tileCheck and the tile layout tests gate the tile's work; the refresh floor is reviewed with the tile change"
+battery = "the nightly FTL run repeats the battery-sensitive flows; a new background path needs a ledger row"
+lint = "Android Lint's performance checks and compose-lints' warnings are errors in CI"
+ci = "the android fan-out of _cross_target repo.toml [ci] (L-106); just test-wear is the AVD lane"
+
+[quick_check]
+question = "Does this change fit the watch budget?"
+check = """
+✅ The release APK budget is the measured number, or [confirm] (S-27) while 0
+✅ The .so budget is the shared [android] 16 MiB arm64 value; 16 KB alignment passes
+✅ No cold-start disk read, SDK call or network in the shell's start-up
+✅ The tile reads the snapshot only; refresh no more often than the system allows
+✅ No periodic work, alarm, polling or wake lock; one one-time flushNow
+✅ Ambient mode draws static content, no animation
+✅ Flows collected with lifecycle; lazy lists keyed; no per-frame allocation
+❌ Never: a background poll, a second foreground service, an image loader, a periodic tile refresh
+"""
+
+[example]
+code = '''
+// The tile path: one snapshot read, one layout, no core and no network.
+@AndroidEntryPoint
+public class WearTileService : SuspendingTileService() {
+    override suspend fun tileRequest(requestParams: RequestBuilders.TileRequest): Tile {
+        val currentSnapshot = store.current() // cached value, no SDK start
+        return WearTileLayouts.build(
+            context = this,
+            snapshot = currentSnapshot,
+            state = currentSnapshot.toWearTileState(),
+            launchContract = launchContract,
+            clock = clock,
+            device = requestParams.deviceConfiguration,
+        )
+    }
+}
+
+// The one deferrable job: a one-time flushNow when charging and on Wi-Fi.
+val flush = OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
+    .setConstraints(
+        Constraints.Builder()
+            .setRequiresCharging(true)
+            .setRequiredNetworkType(NetworkType.UNMETERED)
+            .build(),
+    )
+    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.MINUTES)
+    .build()
+WorkManager.getInstance(context)
+    .enqueueUniqueWork("wear-snapshot-flush", ExistingWorkPolicy.KEEP, flush)
+'''
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  "../_cross_cutting/background-work.toml",
+  "../_cross_cutting/wear-surfaces.toml",
+  "../_cross_cutting/patterns/compose-performance.toml",
+]

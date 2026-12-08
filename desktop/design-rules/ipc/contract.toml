@@ -1,0 +1,163 @@
+# ============================================================
+# DESIGN RULE: IPC contract
+# ============================================================
+# Applies to: crates/shell/presentation/src/ipc/. Source: desktop.md section 3 rule 1, section 4 rows 10-12,
+# section 9a item 10, section 10 items 15-16; section 7.2.
+
+[metadata]
+rule_id = "ipc-contract"
+layer = "ipc"
+category = "contract"
+severity = "error"
+applies_to = ["ipc"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "Pure data, one version and one envelope"
+description = """
+ipc is the webview contract and nothing else: command and event name constants, one request and one
+response type per command, the Event enum, DESKTOP_IPC_VERSION, the envelope { v, data }, the error
+payload and the hello payload. It derives Serialize and Deserialize through shared-json-presentation and has no
+behavior beyond validate(). The UI reads the same fixtures and compares the version on mount; a
+mismatch shows the update-required state.
+"""
+
+[cross_cutting]
+inherit_from = ["_ipc_layer_rules.toml"]
+must_read = [
+  "../_cross_cutting/ipc/command-and-event-contract.toml",
+  "../_cross_cutting/error-handling/ipc-errors.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]
+
+[version]
+constant = "DESKTOP_IPC_VERSION: u32 = 1 in version.rs"
+seam = "versioning-compatibility.toml [[seams]] seam = \"desktop-ipc\""
+hello = "the hello command returns DESKTOP_IPC_VERSION, the app version and the core's ABI version"
+mismatch = "the UI shows the update-required state; the shell returns IPC_VERSION_MISMATCH for a command that carries the wrong version"
+bump = "a removal or a rename bumps the version; a new command or optional field is additive within 1"
+
+[commands]
+names = "one pub const per command in commands.rs; the value is the lower-snake function name"
+request = "one PascalCase Request type per command with a validate()"
+response = "one PascalCase Response type per command (bare payload on operational commands; Envelope<HelloPayload> on hello), or the unit response ()"
+list = ["login", "verify_otp", "sign_out", "list_loans", "get_loan", "decide_approval", "list_holds", "place_hold", "cancel_hold", "list_fines", "pay_fine", "get_profile", "update_profile", "get_settings", "set_settings", "set_tray_labels", "hello", "core_status", "export_logs"]
+rule = "a command name is never written in a command module or the UI; both read the constant"
+surface = "ALL_COMMANDS lists the nineteen constants; the handler list and the fixture set equal it as sets"
+
+[events]
+names = "EVENT_NAME (\"desktop-event\") and one pub const per event in events.rs; kebab-case"
+enum = "pub enum Event { Hello, OperationProgress, OperationCompleted, OperationFailed, Notice, TrayLabelsApplied, CoreStatus, UpdateRequired, NotificationActivated }"
+envelope = "Envelope<T> { v: u32, data: T } for every event (Envelope<Event>) and the hello handshake response (Envelope<HelloPayload>); operational commands return bare {Command}Response structs"
+unknown = "an unknown event name is ignored by the UI and logged in development; the shell never emits an untyped event"
+completion = "OPERATION_COMPLETED carries the correlation id; the UI matches it and never treats it as a second response"
+order = "the shell keeps the core's arrival order within each pump queue (FIFO): OPERATION_COMPLETED and terminal OPERATION_FAILED events take priority over progress and notice events still queued, and every event then leaves in the order the pump took it, so no event overtakes an earlier one: a completion that arrived before its waiter registered holds the progress and notice events behind it until its registration or cancellation releases them; the UI keeps arrival order"
+listener_ready = "LISTENER_READY_NAME (\"desktop-listener-ready\") is the one UI -> shell event: the UI's one document-lifetime transport subscription emits it with no payload once its EVENT_NAME listener is installed, and the shell then replays the latest update-required event and delivers each retained notice and notification-activated route once. The report belongs to one document: a document that starts loading (a reload or a navigation) clears it, so the shell keeps notices and routes again until the new document reports, and a click during that gap reaches the new document"
+
+[errors]
+payload = "ErrorPayload { code, correlation_id, details } in errors.rs"
+codes = "a registry code from the core, or CORE_UNAVAILABLE, CORE_INCOMPATIBLE, IPC_VERSION_MISMATCH and PLATFORM_UNAVAILABLE"
+allow_list = "details keys are field, expected, actual, retry_after_s and correlation_id"
+no_leak = "no message, stack, token, payload or user text"
+
+[serialization]
+owner = "shared_json_presentation is the presentation serde gate (S-65); ipc derives Serialize and Deserialize through it and imports nothing else beyond std"
+rename = "a serde rename is used only when the wire name differs from Rust and is recorded in the fixture"
+unknown_field = "an unknown field in a fixture is a test failure; forward compatibility is a version decision, not a silent ignore"
+null = "an absent Option is omitted or null per type, and the choice is tested"
+numbers = "a count is an integer, a duration is milliseconds with the unit in the name, an id is a string"
+
+[fixtures]
+folder = "desktop/fixtures/ipc/"
+pair = "{command}.request.json and {command}.response.json per command"
+event = "{event}.event.json per event, carrying the envelope"
+errors = "errors/{code}.json per code"
+readers = "the Rust contract test and the UI's Vitest test read the same files"
+drift = "cargo xtask check-ipc compares the constants and the fixture shapes"
+
+[tests]
+unit = "a test asserts every command constant is unique, ALL_COMMANDS equals the handler list as a set, every Event variant has a name, and the envelope version is one"
+fixture = "a test loads every fixture and asserts v equals DESKTOP_IPC_VERSION on every event fixture (*.event.json) and hello.response.json, and validates bare request/response shapes on operational command fixtures"
+contract = "tests/main.rs drives every command through FakeCore and asserts the response shape (Envelope<HelloPayload> on hello, bare responses on operational commands), event envelopes and the error payload"
+
+[quick_check]
+check = """
+- Is DESKTOP_IPC_VERSION defined once and carried by Envelope<T>, event fixtures (*.event.json) and hello.response.json?
+- Does every command have one name, one request and one response type?
+- Does every event have one kebab-case name and the envelope?
+- Is the error payload exactly code, correlation_id and details?
+- Does an unknown event get ignored by the UI, never typed by the shell?
+- Does every event leave in the pump's order, so queued progress never overtakes a completion held for its waiter?
+- Is the listener report tied to the current document, so a notice or a route during a reload is kept for the next document?
+- Do the Rust and UI tests read the same fixtures?
+"""
+
+[anti_patterns]
+second_envelope = "❌ { version, payload } in one command and { v, data } in another -> ✅ one Envelope<T>"
+stringly_event = "❌ a literal event name at an emit site -> ✅ the constant"
+unknown_panic = "❌ serde(default) on every field to dodge an unknown -> ✅ the version rule and one tested absent form"
+ui_type = "❌ a tauri type in a request -> ✅ a plain serde type"
+business_field = "❌ a field named after a product feature -> ✅ an operation-vocabulary field"
+silent_break = "❌ removing a field without a version bump -> ✅ bump and update the fixtures"
+
+[example]
+code = '''
+// crates/shell/presentation/src/ipc/events.rs (excerpt)
+pub const EVENT_OPERATION_COMPLETED: &str = "operation-completed";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde", rename_all = "kebab-case")]
+pub enum Event {
+    Hello(HelloPayload),
+    OperationProgress {
+        correlation_id: String,
+        step: u8,
+        label: String,
+    },
+    OperationCompleted {
+        correlation_id: String,
+        outcome: OperationOutcome,
+    },
+    OperationFailed {
+        correlation_id: String,
+        code: String,
+    },
+    Notice {
+        kind: NoticeKind,
+        text: String,
+    },
+    TrayLabelsApplied,
+    CoreStatus(CoreStatusPayload),
+    UpdateRequired {
+        min_app_version: Option<String>,
+    },
+    NotificationActivated {
+        route: String,
+    },
+}
+
+// crates/shell/presentation/src/ipc/commands.rs (excerpt)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct Envelope<T> {
+    pub v: u32,
+    pub data: T,
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 rule 1 and section 4 rows 10-12",
+  "design-rules/_cross_cutting/ipc/command-and-event-contract.toml",
+]
+do = [
+  "add a command or event with its constant, its types and its fixture",
+  "keep the envelope and the error payload in one place",
+  "bump the version only for a removal or a rename",
+]
+never = [
+  "put a tauri, core or OS type in ipc/",
+  "emit an untyped event",
+  "rename a field without a version bump",
+]

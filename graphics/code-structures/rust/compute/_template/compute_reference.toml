@@ -1,0 +1,345 @@
+# ============================================================
+# reference::bin_2d Code Structure
+# ============================================================
+# One CPU reference per ComputeKind with the kernel's exact semantics, behind cpu-reference.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6, section 10.3 and section 15.2;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "compute"
+layer = "core"
+description = """
+One CPU reference per ComputeKind with the kernel's exact semantics, behind cpu-reference.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "function"
+file_pattern = "crates/graphics/application/src/compute/{mod,prepare,reference/*}.rs"
+primary_export = "reference::bin_2d"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/compute/"
+use_comment_structure = true
+elements = ["module", "function", "inline-constant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6, §10.3 and §15.2"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/cpu-reference.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/work-description.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/application/src/compute/reference/bin_2d.rs
+/// Bins each input value into the grid cell its (day, hour) selects, from zeroed bins: the logical
+/// operation one prepared Bin2d job sequence performs, whatever its splits. Several elements may
+/// select one cell: the GPU kernel accumulates them with an integer atomicAdd and this reference
+/// sums them in input order, and integer addition is order-free, so both are exact and equal. The
+/// shape is checked before `bins` is touched, as prepare_bin_2d checks it: a rows-by-columns grid
+/// that overflows is Overflow and `bins` of another length is LimitExceeded. The element rule is
+/// compute::prepare's too: an out-of-range cell is LimitExceeded and a cell sum over u32::MAX is
+/// Overflow, the errors prepare_bin_2d returns before any dispatch.
+pub fn bin_2d(input: &[BinInput], bins: &mut [u32], params: &Bin2dParams) -> Result<(), CoreError> {
+    let (cells, _) = params.output_shape()?;
+    if bins.len() != cells {
+        return Err(CoreError::LimitExceeded { cap: "bin_2d" });
+    }
+    bins.fill(0);
+    accumulate_bin_2d(input, params, |index, value| {
+        let cell = bins.get_mut(index).ok_or(CoreError::LimitExceeded { cap: "bin_2d" })?;
+        *cell = cell.checked_add(value).ok_or(CoreError::Overflow)?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps() -> RendererCaps {
+        RendererCaps {
+            max_texture_size: 4096,
+            msaa_samples: 4,
+            timestamp_support: false,
+            max_storage_buffer_bytes: 1 << 27,
+            max_workgroup_invocations: 256,
+            max_workgroups_per_dimension: 65_535,
+        }
+    }
+
+    #[test]
+    fn one_week_of_transactions_bins_exactly() {
+        let input = fixtures::week_of_transactions();
+        let mut bins = [0u32; 7 * 24];
+        bin_2d(&input, &mut bins, &Bin2dParams::default()).expect("fixture is in range");
+        assert_eq!(bins.iter().sum::<u32>(), input.iter().map(|element| element.value).sum());
+    }
+
+    #[test]
+    fn a_cell_sum_over_u32_fails_before_dispatch_and_in_the_reference() {
+        let input = [
+            BinInput { day: 0, hour: 0, value: u32::MAX },
+            BinInput { day: 0, hour: 0, value: 1 },
+        ];
+        let params = Bin2dParams::default();
+        assert!(matches!(prepare_bin_2d(&input, &params, &caps()), Err(CoreError::Overflow)));
+        let mut bins = [0u32; 7 * 24];
+        assert!(matches!(bin_2d(&input, &mut bins, &params), Err(CoreError::Overflow)));
+    }
+
+    #[test]
+    fn an_overflowing_grid_fails_in_both_before_any_output_is_touched() {
+        let params = Bin2dParams { rows: 1 << 16, columns: 1 << 16 };
+        assert!(matches!(prepare_bin_2d(&[], &params, &caps()), Err(CoreError::Overflow)));
+        let mut bins = [7u32; 4];
+        assert!(matches!(bin_2d(&[], &mut bins, &params), Err(CoreError::Overflow)));
+        assert_eq!(bins, [7; 4]);
+    }
+}
+
+// graphics/crates/graphics/application/src/compute/prepare.rs
+/// One dispatch of a prepared Bin2d operation: the input records [base, base + count) and their
+/// workgroups, ceil(count / workgroup) by 1 by 1, the shape WorkList::check requires of a Bin2d
+/// job (ComputeKind::dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bin2dSplit {
+    /// The first record the dispatch bins.
+    pub base: u32,
+    /// How many records it bins; an invocation past them returns, so a reused, larger input
+    /// buffer's stale tail is never read.
+    pub count: u32,
+    /// The workgroup counts.
+    pub workgroups: [u32; 3],
+}
+
+/// Prepares one Bin2d operation over `input` and returns its dispatches in order. Everything is
+/// checked before anything is allocated or dispatched, with the reference's own rule: the grid's
+/// cell count and byte size (Overflow), that size against the device's max_storage_buffer_bytes,
+/// the record count against u32, and every element's cell and every cell's u32 sum
+/// (LimitExceeded, Overflow), summed in a map of the touched cells only, so the scratch grows
+/// with the input and never with the grid. The records are split so that no dispatch passes
+/// max_workgroups_per_dimension; an empty input is one dispatch of no workgroups, whose job still
+/// zero-fills the bins.
+pub fn prepare_bin_2d(
+    input: &[BinInput],
+    params: &Bin2dParams,
+    caps: &RendererCaps,
+) -> Result<Vec<Bin2dSplit>, CoreError> {
+    let (_, bytes) = params.output_shape()?;
+    if bytes > caps.max_storage_buffer_bytes {
+        return Err(CoreError::LimitExceeded { cap: "max_storage_buffer_bytes" });
+    }
+    let total =
+        u32::try_from(input.len()).map_err(|_| CoreError::LimitExceeded { cap: "bin_2d" })?;
+    let mut sums: BTreeMap<usize, u32> = BTreeMap::new();
+    accumulate_bin_2d(input, params, |index, value| {
+        let sum = sums.entry(index).or_insert(0);
+        *sum = sum.checked_add(value).ok_or(CoreError::Overflow)?;
+        Ok(())
+    })?;
+    let size = ComputeKind::Bin2d.workgroup_size();
+    let most = u64::from(caps.max_workgroups_per_dimension) * u64::from(size);
+    let per_dispatch = u32::try_from(most).unwrap_or(u32::MAX);
+    if per_dispatch == 0 {
+        return Err(CoreError::LimitExceeded { cap: "max_workgroups_per_dimension" });
+    }
+    let mut splits = Vec::new();
+    let mut base = 0;
+    loop {
+        let count = (total - base).min(per_dispatch);
+        splits.push(Bin2dSplit { base, count, workgroups: [count.div_ceil(size), 1, 1] });
+        base += count;
+        if base == total {
+            return Ok(splits);
+        }
+    }
+}
+
+/// The jobs of one prepared Bin2d operation reading `records` and writing `bins`, one per split in
+/// order: each binds both whole buffers and carries its own base and count in its parameter block
+/// (UniformBlock::bin_2d), and the first zero-fills `bins`, so a retained output never adds an
+/// earlier operation's sums to this one's.
+pub fn bin_2d_jobs(
+    splits: &[Bin2dSplit],
+    params: &Bin2dParams,
+    records: BufferId,
+    bins: BufferId,
+) -> Vec<ComputeJob> {
+    splits
+        .iter()
+        .enumerate()
+        .map(|(index, split)| ComputeJob {
+            kind: ComputeKind::Bin2d,
+            reads: vec![records],
+            writes: vec![bins],
+            clears: if index == 0 { vec![bins] } else { Vec::new() },
+            workgroups: split.workgroups,
+            params: UniformBlock::bin_2d(params.rows, params.columns, split.base, split.count),
+        })
+        .collect()
+}
+
+/// Adds each element's value into the cell its (day, hour) selects, in input order, through
+/// `add`, which owns the checked u32 sum: the one index rule the preparation, the reference and
+/// the kernel share.
+pub(crate) fn accumulate_bin_2d(
+    input: &[BinInput],
+    params: &Bin2dParams,
+    mut add: impl FnMut(usize, u32) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    for element in input {
+        add(params.index_of(element.day, element.hour)?, element.value)?;
+    }
+    Ok(())
+}
+'''
+
+supporting_types_example = '''
+/*
+# Compute reference input and parameters
+The plain input element and parameter block one CPU reference reads: BinInput holds the day, hour
+and value of one record (matching the WGSL BinInput struct field for field), and Bin2dParams holds
+the row and column counts that turn an input element's day and hour into a bin index. They are plain
+numbers the host prepared, so the CPU reference and the GPU kernel share the exact same layout and
+index rule.
+
+Architecture Layer: application
+Bounded Context: compute
+
+Properties:
+- `BinInput`: day, hour and value of one input element
+- `rows`: the grid's row count, seven for the registered heatmap
+- `columns`: the grid's column count, twenty-four for the registered heatmap
+- `index_of`: the checked day and hour to row-major index rule
+- `cell_count`: the checked rows by columns cell count
+- `output_shape`: the checked cell count and output byte size the preparation and the reference
+  both validate before they allocate or clear an output
+
+Invariants:
+An out-of-range day or hour is CoreError::LimitExceeded, never a wrapped index; two calls with equal
+parameters give the same index.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: a reference runs on the host or in a test's
+one thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// One input element for the 2D binning kernel, matching the WGSL `BinInput` layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinInput {
+    /// The grid row.
+    pub day: u32,
+    /// The grid column.
+    pub hour: u32,
+    /// The value added into the cell.
+    pub value: u32,
+}
+
+// The record stride WorkList::check measures a Bin2d input against (BIN_2D_RECORD_BYTES) is this
+// layout's size, so the checked extent and the uploaded records never disagree.
+const _: () = assert!(size_of::<BinInput>() as u64 == BIN_2D_RECORD_BYTES);
+
+/// The row and column counts that turn a day and an hour into a bin index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bin2dParams {
+    /// The grid's row count.
+    pub rows: u32,
+    /// The grid's column count.
+    pub columns: u32,
+}
+
+impl Bin2dParams {
+    /// The row-major index of (day, hour); a coordinate outside the grid is LimitExceeded.
+    pub fn index_of(&self, day: u32, hour: u32) -> Result<usize, CoreError> {
+        if day >= self.rows || hour >= self.columns {
+            return Err(CoreError::LimitExceeded { cap: "bin_2d" });
+        }
+        day.checked_mul(self.columns)
+            .and_then(|row| row.checked_add(hour))
+            .and_then(|idx| usize::try_from(idx).ok())
+            .ok_or(CoreError::Overflow)
+    }
+
+    /// The number of cells, rows times columns.
+    pub fn cell_count(&self) -> Result<usize, CoreError> {
+        self.rows
+            .checked_mul(self.columns)
+            .and_then(|cells| usize::try_from(cells).ok())
+            .ok_or(CoreError::Overflow)
+    }
+
+    /// The cell count and the output's size in bytes, one u32 per cell; a product that does not
+    /// fit is Overflow, so no output is ever sized from a wrapped number.
+    pub fn output_shape(&self) -> Result<(usize, u64), CoreError> {
+        let cells = self.cell_count()?;
+        let bytes = u64::try_from(cells)
+            .ok()
+            .and_then(|cells| cells.checked_mul(u64::from(u32::BITS / 8)))
+            .ok_or(CoreError::Overflow)?;
+        Ok((cells, bytes))
+    }
+}
+
+impl Default for Bin2dParams {
+    fn default() -> Self {
+        Self { rows: 7, columns: 24 }
+    }
+}
+'''
+
+[quick_check]
+check = """
+Is there one reference function per ComputeKind?
+Does the preparation reject every input and shape the reference rejects before it allocates?
+Does the first job of an operation zero-fill its output, and does every split carry its own base and
+count?
+Does it state inputs, outputs, the rule, tolerance and workgroup?
+Is it behind cpu-reference only?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6, §10.3 and §15.2",
+  "design-rules/core/cpu-reference.toml",
+  "comment-structures/core/_template/compute/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

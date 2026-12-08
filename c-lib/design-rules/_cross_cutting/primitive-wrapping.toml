@@ -1,0 +1,147 @@
+# ============================================================
+# CROSS-CUTTING RULE: Primitive Wrapping (rendering, not naming)
+# ============================================================
+# Applies to: abi (the generated header) and the vocabulary it renders
+# Source: c-lib §4.1 vocabulary/buffers, §7.2 primitive-wrapping, §9 shared vocabularies.
+# The NAMES come from _cross_target shared-vocabularies and naming-translation; this file
+# fixes only how a wrapped value is rendered in C. It never renames a value.
+
+[metadata]
+rule_id = "primitive-wrapping"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["abi", "verification"]
+version = "1.0.0"
+
+[rule]
+name = "Wrap a unit-bearing value in its own C type; never pass a bare primitive"
+description = """
+A value with a unit, a currency, an identity or a fixed text form crosses the ABI as a named
+type, not as a bare `int64_t` or `uint8_t *`. The renderings are fixed: `{c_prefix}_timestamp_t`
+is unix milliseconds in an `int64_t`, `{c_prefix}_id_t` is sixteen bytes, `{c_prefix}_money_t`
+is minor units plus a four-character currency code, and an enumeration is an `int32_t` typedef
+with `#define` constants. The names are the ones `shared-vocabularies` and `naming-translation`
+give; this rule chooses the shape only. A per-kind id typedef is a proposal to `_cross_target`,
+not a c-lib rule: the one id struct is used for every id.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# THE RENDERINGS
+# ============================================================
+
+[renderings.timestamp]
+c = "typedef int64_t {c_prefix}_timestamp_t;"
+unit = "unix milliseconds, UTC"
+rule = "Never a bare int64_t in a prototype; a timestamp carries its unit in the type name."
+source = "shared-vocabularies.toml [values.time] c column"
+
+[renderings.id]
+c = "typedef struct {c_prefix}_id_t { uint8_t bytes[16]; } {c_prefix}_id_t;"
+unit = "sixteen bytes, one type for every id (UserId, LoanId, DeviceId, ApprovalId, ReceiptId, CorrelationId)"
+text = "the only text form is {c_prefix}_id_to_string, which writes the hyphenated uuid text into a Rust-owned {c_prefix}_buf_t"
+rule = "Never a uint8_t * plus a length at a call site; never a per-kind id typedef in c-lib. A per-kind id typedef is a proposal to _cross_target, not a rule here."
+source = "shared-vocabularies.toml [values.ids] c column; c-abi-contract.toml [vocabulary_rendering] id"
+
+[renderings.money]
+c = "typedef struct {c_prefix}_money_t { int64_t minor_units; char currency[4]; } {c_prefix}_money_t;"
+unit = "minor units plus an ISO-4217 alpha-3 code in a fixed char[4] (three letters and a NUL)"
+rule = "Never a float, never a double, never a bare minor-units integer without its currency."
+layout = "offsetof(currency) == 8; sizeof({c_prefix}_money_t) == 16 (type-system/struct-layout.toml)"
+
+[renderings.fixed_code]
+c = "char currency[4]; a fixed-size NUL-terminated code"
+rule = "A fixed char array only for a contract-fixed code; every other text is a {c_prefix}_str_t."
+banned = "a bare char * for data; the only char * in the ABI is the static const char * of status_message"
+
+[renderings.enumeration]
+c = "typedef int32_t {c_prefix}_{name}_t; plus one #define {C_PREFIX}_{TYPE}_{VARIANT} n per variant"
+rule = "Never a C enum, never a Rust enum in the header; the newtype plus consts shape is safe for a host-invented value."
+source = "c-abi-contract.toml [vocabulary_rendering]; D5"
+
+[renderings.confidence]
+c = "uint16_t"
+unit = "per mille, 0..1000"
+rule = "Never a float and never a percentage in 0..100; the unit is in the field's Doxygen line."
+
+[renderings.text]
+c = "{c_prefix}_str_t { const uint8_t *ptr; size_t len; }"
+unit = "a borrowed UTF-8 view with an explicit length"
+rule = "No NUL termination assumption; language tags are BCP-47 text in a {c_prefix}_str_t."
+
+[renderings.bytes]
+c = "{c_prefix}_bytes_t { const uint8_t *ptr; size_t len; }"
+unit = "a borrowed raw-byte view; never UTF-8 checked"
+rule = "The database key, audio frames and pixel buffers; not a text type."
+
+# ============================================================
+# BANNED PRIMITIVES
+# ============================================================
+
+[banned]
+bare_int = "`int`, `long`, `short` and `char` as data types; only the fixed-width set of type-system/fixed-width-types.toml crosses the ABI."
+bare_uint64 = "`uint64_t` is never used: every 64-bit quantity is `int64_t`, because the UniFFI seam carries no `u64` and both seams keep one range (uniffi-contract)."
+bare_double = "The public C ABI header forbids `float` and `double`. Native units and their FFI headers may use `float`, including `{c_prefix}_native_f32_span_t`. A `double` requires a justifying comment and stays inside a native unit."
+pointer_as_value = "A pointer or a `size_t` length where the contract names a wrapped value; `size_t` appears only as the length of a view or buffer."
+unit_in_name_only = "A name that says bytes/ms/per-mille beside a bare primitive; the unit belongs in the type, and the field's Doxygen line repeats it."
+per_kind_ids = "A `{c_prefix}_task_id_t`, `{c_prefix}_user_id_t` or similar in c-lib; the contract has one id type and a proposal for more is filed, not implemented."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this primitive wrapped in the contract's type?"
+check = """
+✅ a timestamp is {c_prefix}_timestamp_t, never int64_t
+✅ an id is {c_prefix}_id_t, never a byte pointer and a length
+✅ money is {c_prefix}_money_t, never a float or a bare minor-units integer
+✅ a currency is char[4], never a char *
+✅ an enumeration is an int32_t typedef plus #defines, never a C enum
+✅ confidence is uint16_t per mille, never a float
+✅ text is {c_prefix}_str_t; raw bytes are {c_prefix}_bytes_t
+✅ the name is the contract's (shared-vocabularies, naming-translation), never a synonym
+❌ a bare int/long/short/char/double/uint64_t in a prototype or a struct field
+❌ a per-kind id typedef invented in c-lib
+❌ a float money amount or a percentage
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ the wrapped value carries its unit and its name comes from the contract. */
+typedef int64_t {c_prefix}_timestamp_t;
+typedef struct {c_prefix}_id_t { uint8_t bytes[16]; } {c_prefix}_id_t;
+typedef struct {c_prefix}_money_t {
+    int64_t minor_units;
+    char currency[4];
+} {c_prefix}_money_t;
+typedef int32_t {c_prefix}_loan_status_t;
+#define {C_PREFIX}_LOAN_STATUS_REQUESTED 0
+#define {C_PREFIX}_LOAN_STATUS_ACTIVE 1
+
+/* ✅ a prototype uses the wrapped types, with the borrowed view by value. */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_start_run(
+    {c_prefix}_core_t *core, {c_prefix}_str_t goal_json,
+    {c_prefix}_id_t *out_correlation_id);
+
+/* ❌ bare primitives where the contract names a wrapped value. */
+{C_PREFIX}_MUST_USE {c_prefix}_status_t {c_prefix}_core_start_run(
+    {c_prefix}_core_t *core, const char *goal, unsigned long *out);
+
+/* ❌ uint64_t and double are outside the ABI's ranges. */
+typedef uint64_t {c_prefix}_timestamp_t;
+typedef double {c_prefix}_confidence_t;
+
+/* ❌ a per-kind id typedef is a proposal, not a c-lib rule. */
+typedef struct { uint8_t bytes[16]; } {c_prefix}_task_id_t;
+'''

@@ -1,0 +1,203 @@
+# ============================================================
+# CROSS-CUTTING RULE: Gradle Conventions
+# ============================================================
+# Applies to: build-logic/convention/src/main/kotlin/app/ and every module's build.gradle.kts.
+# Source: kotlin-app.md §2.5, §2.6, §7.2 (gradle-conventions); _cross_target
+# organization/monorepo-layout.toml [android_build] (L-40), naming/project-identity.toml
+# [enforcement] positions 4 and 5.
+
+[metadata]
+rule_id = "gradle-conventions"
+layer = "cross_cutting"
+category = "organization"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root", "baselineprofile"]
+version = "1.0.0"
+
+[rule]
+name = "A module's build file names plugins and dependencies; the plugin writes everything else"
+description = """
+Every module applies one {project}.app.* convention plugin and declares its project and library
+edges. It does not write a version, a namespace, an applicationId, an SDK level or an android {}
+block the plugin already sets: those are the plugin's, and the namespace and applicationId are
+derived from one base-package constant in the app/ package, which is a position `just
+rename-check` rewrites. The result is that a module build file is short enough to review and that
+a build-wide change (an SDK level, a Compose setting, a test library) is one plugin edit.
+"""
+
+# ============================================================
+# THE PLUGINS
+# ============================================================
+
+[plugins]
+rule = "The plugin ids are {project}.app.*, namespaced against kotlin-sdk's {project}.sdk.*; their classes are the named exception to the {Project}-prefix rule in build-logic (type-naming.toml)."
+
+[plugins.application]
+id = "{project}.app.application"
+class = "{Project}AppApplicationPlugin"
+applies_to = ":app"
+configures = "com.android.application, org.jetbrains.kotlin.plugin.compose, minSdk/compileSdk/targetSdk from the shared catalog, versionCode and versionName from the catalog's appVersionCode and appVersionName rows (the SDK receives the name as hostAppVersion, and the core refuses an empty one), namespace and applicationId from the base-package constant, androidResources { generateLocaleConfig = true; localeFilters += <the D10 list> }, R8 full mode + resource shrinking, composeCompiler { stabilityConfigurationFiles += rootProject.file(\"compose_compiler_config.conf\") }, testOptions.unitTests.isIncludeAndroidResources = true, ktlint, Lint with the custom checkInlineLiterals detector, compose-lints"
+
+[plugins.feature]
+id = "{project}.app.feature"
+class = "{Project}AppFeaturePlugin"
+applies_to = "every :feature:*"
+configures = "{project}.app.library.compose + {project}.app.hilt + org.jetbrains.kotlin.plugin.serialization + com.android.compose.screenshot; the standard dependencies (:core:ui, :core:designsystem, :core:common, :sdk:runtime; test: :core:testing which re-exports :sdk:testing-android, Robolectric, compose-ui-test)"
+
+[plugins.library]
+id = "{project}.app.library"
+class = "{Project}AppLibraryPlugin"
+applies_to = ":core:preferences, :core:testing"
+configures = "com.android.library, the namespace, SDK levels from the catalog, Kotlin options, unit-test defaults"
+
+[plugins.library_compose]
+id = "{project}.app.library.compose"
+class = "{Project}AppLibraryComposePlugin"
+applies_to = ":core:designsystem, :core:ui (and through .feature)"
+configures = "{project}.app.library + org.jetbrains.kotlin.plugin.compose + the stability configuration file + isIncludeAndroidResources + com.android.compose.screenshot"
+
+[plugins.jvm]
+id = "{project}.app.jvm"
+class = "{Project}AppJvmPlugin"
+applies_to = ":core:common"
+configures = "kotlin(\"jvm\"), the same jvmToolchain as the SDK's plugins (one catalog value); the test libraries (JUnit 4, kotlin-test, kotlinx-coroutines-test, Turbine) as testImplementation, because a kotlin(\"jvm\") module cannot use the Android :core:testing"
+
+[plugins.hilt]
+id = "{project}.app.hilt"
+class = "{Project}AppHiltPlugin"
+applies_to = ":app, every feature, :core:preferences"
+configures = "com.google.dagger.hilt.android + KSP"
+
+[plugins.test]
+id = "{project}.app.test"
+class = "{Project}AppTestPlugin"
+applies_to = ":baselineprofile"
+configures = "com.android.test + androidx.baselineprofile + macrobenchmark defaults"
+
+[plugins.base_package]
+constant = "one base-package constant in the app/ package, the expansion of {project_package}"
+namespace = "the base package plus .app, .baselineprofile, .core.{core_module} or .feature.{feature}, from the module path"
+application_id = "the base package plus .app (`{project_package}.app`); written only by {project}.app.application"
+positions = "the namespace and applicationId are derived-identifier positions 4 and 5 of _cross_target project-identity.toml [enforcement]; scripts/rename.sh rewrites them with the constant, never a module file."
+
+# ============================================================
+# THE SHAPE OF A MODULE BUILD FILE
+# ============================================================
+
+[module_build_file]
+rule = "A module's build.gradle.kts contains a plugins {} block and a dependencies {} block, and nothing else unless the module kind has a setting no plugin owns."
+allowed = ["plugins { id(\"{project}.app.*\") }", "dependencies { implementation/api/testImplementation/screenshotTestImplementation/debugImplementation(...) }", "a comment where a dependency needs a reason"]
+forbidden = [
+  "a version, a coordinate or a string in a dependency line (libs. accessors only)",
+  "a namespace = or applicationId = (the plugin writes them)",
+  "an android { } block that repeats compileSdk, minSdk, targetSdk, buildTypes, compileOptions or packaging",
+  "a composeOptions { } or kotlinCompilerExtensionVersion (Kotlin 2.x's compose plugin)",
+  "a repositories { } block (the settings file owns repositories)",
+  "a ktlint { }, lint { } or testOptions { } block the plugin already sets",
+  "a dependencyLocking { } block (the module-kind plugin locks all configurations)",
+]
+exception = "A module with a genuinely module-specific Gradle setting (a packaging exclusion, a resource exclusion) writes that one block with a comment naming why the plugin cannot own it; the review asks whether the plugin should own it instead."
+
+# ============================================================
+# THE VERIFICATION TASKS
+# ============================================================
+
+[verification_tasks]
+rule = "Each task is defined in the app/ package and fails the build on a violation; CI runs them through just lint and just test."
+tasks = [
+  "localeParityCheck: diffs the keys of every translated values-*/strings.xml against values/strings.xml in every module; a missing or extra key fails (localization.toml)",
+  "checkInlineLiterals: the custom Lint detector (or a regex task over src/main/kotlin) for Text(\", .dp/.sp/Color(0x outside designsystem/theme, and a raw string where a stringResource is required (no-inline-literals.toml [lint_mapping])",
+  "check16KbAlignment: verifies every packaged native library's LOAD segments are 0x4000-aligned; an unaligned SDK library fails (performance.toml)",
+  "konsistCheck: :app:testDebugUnitTest --tests \"*.architecture.*\" (LayerDependenciesTest, NamingTest, PlacementTest, FirewallTest, SdkAccessTest)",
+  "screenshotCheck: validate{Variant}ScreenshotTest over every Compose module",
+]
+failure_semantics = "A verification task fails the build, never warns: a warning is invisible in a green CI run. The task's message names the file and the rule it enforces."
+aggregate = "just lint runs lint, ktlintCheck, konsistCheck, localeParityCheck, check16KbAlignment and the other lint-stage verification tasks; just test runs test and screenshotCheck. Both recipes fan out to every workspace (L-106)."
+
+# ============================================================
+# THE GRADLE PROPERTIES
+# ============================================================
+
+[gradle_properties]
+rule = "android/gradle.properties is _cross_target's file ([android_build]); the app needs these rows and adds none of its own."
+rows = [
+  "org.gradle.configuration-cache=true",
+  "kotlin.code.style=official",
+  "android.experimental.enableScreenshotTest=true",
+]
+derived = "The configuration cache and the screenshot flag are prerequisites of the plugin's configuration; a module or the app does not set them again."
+not_here = "A signing key, a base URL, an API key or a flavour value never sits in gradle.properties."
+dependency_locking = "Locking is script configuration, not a gradle.properties row: every app kind plugin calls dependencyLocking { lockAllConfigurations() } with LockMode.STRICT, and the lead writes the per-project gradle.lockfile files and the shared android/buildscript-gradle.lockfile and android/settings-gradle.lockfile with --write-locks. A module build file never configures locking, never edits a lockfile and never adds a dependency without the lock regeneration."
+dependency_verification = "android/gradle/verification-metadata.xml is generated by the lead with --write-verification-metadata sha256 and committed; when it exists every artifact is verified. No gradle.properties row and no build-logic block sets org.gradle.dependency.verification=off or verifyMetadata = false. The generated metadata has no <trusted-artifacts> or <ignored-keys> block (S-55): every artifact is checked against its sha256; an IDE sources or javadoc download is enabled only by org.gradle.dependency.verification=lenient in the developer's own ~/.gradle/gradle.properties, never in the repository."
+robolectric_offline = "robolectricOfflineDir is an optional Gradle property read with providers.gradleProperty by the shared RobolectricTestHome helper. When it names an absolute directory, every Test task gets robolectric.offline=true and robolectric.dependency.dir=<dir>; when it is unset, the helper keeps today's behaviour and only moves user.home and maven.repo.local under <project>/build/robolectric-home. The directory is flat and holds android-all-instrumented-14-robolectric-10818077-i7.jar for @Config(sdk = [34]) and android-all-instrumented-15-robolectric-13954326-i7.jar for @Config(sdk = [35])."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does the build file stay a plugins + dependencies file?"
+check = """
+✅ One {project}.app.* plugin per module, chosen by module kind
+✅ dependencies use libs. accessors and project(...) only; no version, no coordinate
+✅ No namespace, applicationId, SDK level, composeOptions or repositories block
+✅ namespace/applicationId come from the base-package constant; they are rename positions 4 and 5
+✅ The module-kind plugin declares compose, lifecycle, hilt, serialization and the test libraries
+✅ The verification tasks fail the build; localeParityCheck, checkInlineLiterals and check16KbAlignment exist
+✅ gradle.properties keeps the three shared rows; nothing secret is in it
+✅ dependencyLocking { lockAllConfigurations() } runs in every app kind plugin; lockfiles are generated, never hand-edited
+✅ android/gradle/verification-metadata.xml is committed and nothing disables verification
+✅ robolectricOfflineDir moves every Robolectric test task to an offline jar directory when set
+❌ Never: an android {} block the plugin already sets, a module-specific lint config, a second catalog
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// build-logic/convention/src/main/kotlin/app/{Project}AppFeaturePlugin.kt
+package app
+
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+
+/** The feature convention: Compose, Hilt, serialization, screenshot tests and the edges. */
+class {Project}AppFeaturePlugin : Plugin<Project> {
+    override fun apply(target: Project) = with(target) {
+        pluginManager.apply("{project}.app.library.compose")
+        pluginManager.apply("{project}.app.hilt")
+        pluginManager.apply("org.jetbrains.kotlin.plugin.serialization")
+        pluginManager.apply("com.android.compose.screenshot")
+
+        dependencies.add("implementation", project(":core:ui"))
+        dependencies.add("implementation", project(":core:designsystem"))
+        dependencies.add("implementation", project(":core:common"))
+        dependencies.add("implementation", project(":sdk:runtime"))
+        dependencies.add("testImplementation", project(":core:testing"))
+        dependencies.add("screenshotTestImplementation", project(":core:testing"))
+    }
+}
+
+// The module build file it serves: no namespace, no SDK level, no version.
+// android/feature/renewals/build.gradle.kts
+plugins {
+    id("{project}.app.feature")
+}
+
+dependencies {
+    implementation(libs.androidx.biometric)   // DeviceCredentialGate only (D18)
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/folder-structures/repo.toml",
+]

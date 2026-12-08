@@ -1,0 +1,239 @@
+# Code Structure: the exported-symbol check
+# c/tests/abi/check_exports.cmake, run by CTest in script mode with NM, LIB and SYSTEM passed from
+# project mode. Source: c-lib.md §4.3, §5.2; c-abi-contract.toml; D22.
+
+[metadata]
+category = "check_exports"
+layer = "verification"
+description = "The CMake script that proves lib{project}_core exports exactly the C ABI symbol families: {c_prefix}_*, uniffi_* and ffi_*, plus the one commented allowlist entry {c_prefix}_cabi_core_factory, and no {c_prefix}_native_* symbol. It runs in script mode and reads only NM (or DUMPBIN), LIB and SYSTEM, because project mode knows the platform's tool and the library path and script mode would know neither."
+c_kind = "cmake_script"
+
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+indent_style = "spaces"
+indent_size = 2
+column_limit = 100
+comment_style = "hash_comment"
+line_prefix = "# "
+variables = "NM (or DUMPBIN), LIB and SYSTEM, and nothing else"
+
+[template]
+path = "c/tests/abi/check_exports.cmake"
+invocation = "add_test(NAME check_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DDUMPBIN=${DUMPBIN} -DLIB=$<TARGET_FILE:{project}_core> -DSYSTEM=${CMAKE_SYSTEM_NAME} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/check_exports.cmake)"
+elf = "ELF: nm --dynamic --defined-only --extern-only"
+macho = "Mach-O (SYSTEM STREQUAL Darwin): nm -gU"
+windows = "PE/COFF (SYSTEM STREQUAL Windows): dumpbin /nologo /exports \"$LIB\" (or llvm-readobj --coff-exports), parsing the ordinal/hint/RVA/name table; the .dll is the LIB argument and the import .lib is not an export table (S-18)"
+whole_name = "Every parser hands the complete exported-name field to the allowlist: the nm branches take the last token of the line, the dumpbin branch takes the whole fourth column (a decorated name such as ?leaked@@YAXXZ included) and reports an ordinal-only export as [NONAME], and the llvm-readobj branch takes everything after Name:. No parser pattern decides which names are worth checking; only the family and allowlist tests below it do, so an unexpected name is always reported."
+families = ["^{c_prefix}_", "uniffi_", "ffi_"]
+allowlist = ["{c_prefix}_cabi_core_factory: the sdk root package's Rust-ABI hook, not part of the C ABI and never in the header (rust-sdk decision 34; c-lib.md §2.3)"]
+forbidden = ["{c_prefix}_native_*: hand-written C symbols must stay hidden and never enter the dynamic table (D22)"]
+no_dlopen = "The script checks the library file; the tests link it through the imported target, so no <dlfcn.h> and no dlopen anywhere. On Windows the imported target carries IMPORTED_IMPLIB for the .lib and IMPORTED_LOCATION for the .dll."
+
+[qualifiers]
+script_mode = true
+reads_only = ["NM", "DUMPBIN", "LIB", "SYSTEM"]
+fails_nonzero = true
+commented_allowlist = true
+
+[fields]
+not_applicable = "A CMake script has no fields."
+
+[functions]
+check = "Reads the complete name of every exported symbol, rejects native symbols, accepts the three families and the allowlist, and fails with one line per unexpected symbol, an undecorated, decorated or nameless one alike."
+
+[includes]
+system = []
+first_party = []
+rules = "A CMake script includes nothing; include() is not used."
+
+[includes.ordering]
+groups = ["system"]
+blank_line_between_groups = true
+sort_within_group = false
+
+# ============================================================
+# Rust side (informative; owner rust-sdk)
+# ============================================================
+[rust_side_reference]
+owner = "rust-sdk"
+rule_ids = ["c-abi-conventions", "cabi-functions", "feature-flags"]
+note = "The exported set is produced by shared-cabi-presentation plus the root package's cabi feature and its one non-header hook; the script is c-lib's proof that the set is what D22 allows."
+
+[documentation]
+comment_structure_ref = "comment-structures/_fallback/"
+use_comment_structure = true
+
+# ============================================================
+# Complete example
+# ============================================================
+[examples]
+output_example = '''
+#
+# check_exports.cmake
+#
+# Proves that the loaded lib{project}_core exports exactly the C ABI symbol families and no hidden
+# native symbol. It is run by CTest in script mode with NM (or DUMPBIN on Windows), LIB and SYSTEM
+# passed from project mode, because script mode knows neither the platform's symbol tool nor the
+# library path. It reads nothing else and writes nothing.
+#
+# Role:
+# - read defined dynamic symbols via nm (ELF/Mach-O) or dumpbin/llvm-readobj (Windows PE/COFF)
+# - reject any {c_prefix}_native_* symbol (with or without Mach-O leading '_')
+# - accept {c_prefix}_cabi_core_factory (allowlist) and {c_prefix}_*, uniffi_* and ffi_* families
+# - fail when an unexpected symbol appears
+#
+# Inputs:
+# - NM: the nm executable on ELF/Mach-O, ${CMAKE_NM} from project mode (llvm-nm or nm)
+# - DUMPBIN: dumpbin or llvm-readobj on Windows, from project mode
+# - LIB: the library path, $<TARGET_FILE:{project}_core>
+# - SYSTEM: the platform name, ${CMAKE_SYSTEM_NAME}; Darwin selects Mach-O, Windows selects PE/COFF
+#
+# Outputs: exits 0 when every symbol is allowed, 1 with one line per offending symbol otherwise.
+#
+# Layer: verification
+# Module: check_exports
+# Team: {team_name}
+#
+# Created_on: 23rd-Oct-2026
+# Created_by: Rusty
+# Updated_on: N/A
+# Updated_by: N/A
+# Reviewed_by: Tech Lead
+# Review_date: N/A
+# Domain_expert: Product Owner
+# Related_tickets: N/A
+
+cmake_minimum_required(VERSION 3.21)
+
+if(NOT DEFINED LIB OR NOT DEFINED SYSTEM)
+    message(FATAL_ERROR
+        "check_exports.cmake needs -DLIB= -DSYSTEM= and -DNM= (or -DDUMPBIN= on Windows)")
+endif()
+
+if(NOT EXISTS "${LIB}")
+    message(FATAL_ERROR "library not found: ${LIB}")
+endif()
+
+set(extracted_symbols "")
+
+if(SYSTEM STREQUAL "Windows")
+    if(NOT DEFINED DUMPBIN OR DUMPBIN STREQUAL "")
+        message(FATAL_ERROR "check_exports.cmake on Windows needs -DDUMPBIN=<dumpbin|llvm-readobj>")
+    endif()
+    get_filename_component(dumpbin_name "${DUMPBIN}" NAME_WE)
+    string(TOLOWER "${dumpbin_name}" dumpbin_lower)
+    if(dumpbin_lower MATCHES "llvm-readobj")
+        set(dump_args --coff-exports "${LIB}")
+    else()
+        set(dump_args /nologo /exports "${LIB}")
+    endif()
+    execute_process(
+        COMMAND "${DUMPBIN}" ${dump_args}
+        OUTPUT_VARIABLE dump_out
+        ERROR_VARIABLE dump_err
+        RESULT_VARIABLE dump_res
+    )
+    if(NOT dump_res EQUAL 0)
+        message(FATAL_ERROR "export dump failed (${dump_res}): ${dump_err}")
+    endif()
+    string(REPLACE "\r\n" "\n" dump_out "${dump_out}")
+    string(REPLACE "\n" ";" dump_lines "${dump_out}")
+    foreach(line IN LISTS dump_lines)
+        string(STRIP "${line}" line)
+        # The whole name field is kept, decorated or not: the allowlist below decides, never
+        # this parser. An export with no name is reported as [NONAME].
+        if(dumpbin_lower MATCHES "llvm-readobj")
+            if(line MATCHES "^Name:[ ]*(.*)$")
+                set(export_name "${CMAKE_MATCH_1}")
+                if(export_name STREQUAL "")
+                    set(export_name "[NONAME]")
+                endif()
+                list(APPEND extracted_symbols "${export_name}")
+            endif()
+        else()
+            # dumpbin /exports table row: "<ordinal> <hint> <RVA> <name>"; an ordinal-only
+            # export has no hint column: "<ordinal> <RVA> [NONAME]".
+            if(line MATCHES "^[0-9]+[ ]+[0-9A-Fa-f]+[ ]+[0-9A-Fa-f]+[ ]+([^ ]+)")
+                list(APPEND extracted_symbols "${CMAKE_MATCH_1}")
+            elseif(line MATCHES "^[0-9]+[ ]+[0-9A-Fa-f]+[ ]+(\\[NONAME\\])")
+                list(APPEND extracted_symbols "${CMAKE_MATCH_1}")
+            endif()
+        endif()
+    endforeach()
+else()
+    if(NOT DEFINED NM OR NM STREQUAL "")
+        message(FATAL_ERROR "check_exports.cmake needs -DNM=<nm>")
+    endif()
+    if(SYSTEM STREQUAL "Darwin")
+        set(nm_args -gU)
+    else()
+        set(nm_args --dynamic --defined-only --extern-only)
+    endif()
+    execute_process(
+        COMMAND "${NM}" ${nm_args} "${LIB}"
+        OUTPUT_VARIABLE symbols
+        ERROR_VARIABLE nm_error
+        RESULT_VARIABLE nm_result
+    )
+    if(NOT nm_result EQUAL 0)
+        message(FATAL_ERROR "nm failed (${nm_result}): ${nm_error}")
+    endif()
+    string(REPLACE "\n" ";" symbol_lines "${symbols}")
+    foreach(line IN LISTS symbol_lines)
+        string(STRIP "${line}" line)
+        if(line STREQUAL "")
+            continue()
+        endif()
+        # nm prints "<address> <type> <name>"; the last token is the symbol.
+        string(REGEX MATCH "[^ ]+$" symbol "${line}")
+        if(NOT symbol STREQUAL "")
+            list(APPEND extracted_symbols "${symbol}")
+        endif()
+    endforeach()
+endif()
+
+if(NOT extracted_symbols)
+    message(FATAL_ERROR "no exported symbols parsed from ${LIB}")
+endif()
+
+set(unexpected "")
+
+foreach(symbol IN LISTS extracted_symbols)
+    # A hidden native symbol must never be dynamic (match optional Mach-O leading '_').
+    if(symbol MATCHES "^_?{c_prefix}_native_")
+        list(APPEND unexpected "${symbol}")
+        continue()
+    endif()
+
+    # The one commented allowlist entry: the sdk root package's Rust-ABI core-factory hook,
+    # declared by shared-cabi-presentation in an unsafe extern "Rust" block and never in the header.
+    if(symbol MATCHES "^_?{c_prefix}_cabi_core_factory$")
+        continue()
+    endif()
+
+    # The three allowed families: the C ABI, the UniFFI scaffolding and its ffi helpers.
+    if(symbol MATCHES "^_?({c_prefix}_|uniffi_|ffi_)")
+        continue()
+    endif()
+
+    list(APPEND unexpected "${symbol}")
+endforeach()
+
+if(unexpected)
+    list(JOIN unexpected "\n  " unexpected_text)
+    message(FATAL_ERROR "unexpected exported symbols:\n  ${unexpected_text}")
+endif()
+
+message(STATUS "check_exports: all exported symbols are allowed")'''
+
+[quick_check]
+check = """
+✅ Reads only NM (or DUMPBIN on Windows), LIB and SYSTEM; no other variable?
+✅ ELF uses --dynamic --defined-only --extern-only; Darwin uses -gU; Windows uses dumpbin /nologo /exports or llvm-readobj --coff-exports?
+✅ Rejects ^_?{c_prefix}_native_ on all platforms (Mach-O leading '_' included)?
+✅ Accepts ^_?{c_prefix}_cabi_core_factory$ explicitly before the broad family match?
+✅ Accepts the {c_prefix}_*, uniffi_* and ffi_* families and fails on any other symbol, with one line each?
+✅ Both PE parsers keep the complete name field, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails?
+✅ The header is a hash comment with the stakeholder lines through the one include entry?
+"""

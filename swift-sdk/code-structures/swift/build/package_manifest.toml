@@ -1,0 +1,497 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "package_manifest"
+layer = "build"
+description = '''
+`Package.swift` is the one SwiftPM manifest of the iOS SDK. It declares
+`swift-tools-version: 6.2`, `platforms: [.iOS(.v17), .macOS(.v14)]`, `swiftLanguageModes: [.v6]`,
+nine products, 42 library targets (30 hand-written + 12 generated), one Clang target, one binary
+target and 30 test targets (44 compilation, 74 total, S-68), and it declares no external dependency.
+
+Reasoning: one manifest for the whole package, not one per module. SwiftPM resolves a
+package as a unit, so a single manifest gives one `Package.resolved`, one lockfile and
+one build graph. A second manifest would let two modules resolve two versions of the
+same package, which the no-external-dependency rule makes impossible today and must keep
+impossible later.
+
+The products are the public surface: the umbrella `{swift_module_prefix}`, the kernel,
+the common api and the testing product. The nine products map one-to-one to the rows of
+`target_product_map.toml`; a target that no product reaches is a build error in this
+package.
+
+Every target's dependencies are the layer table's edges. `swift package dump-package`
+prints the resolved graph as JSON, and the boundary checker compares that JSON with the
+edge table. A target that imports a module its layer does not allow fails the check even
+when the compiler would accept the import.
+
+Edge cases:
+- The Clang target `{Project}CoreFFI` carries the generated UniFFI headers. It
+  is the only target whose `path` leaves `Sources/` (or sits under `Sources/{Project}CoreFFI/include/`), and it sits outside the
+  `swiftLanguageModes: [.v6]` checks because C has no concurrency model.
+- The binary target `{Project}Core` is an `.xcframework` (`Artifacts/{Project}Core.xcframework`) written by the
+  XCFramework build, never a checked-in artefact. The manifest names the relative path;
+  the build script writes it before `swift build` runs, and a missing one fails the link.
+- A test target depends only on the library target it tests plus the testing product. A
+  test target that reaches a second module is a boundary failure, not a convenience.
+- The manifest holds no version number, no checksum and no URL. A dependency line is the
+  first symptom of a supply-chain change, and the review rejects it.
+- A generated namespace target is declared like any other. It is never edited by hand; a
+  regeneration rewrites its files and the manifest row stays as written.
+'''
+swift_type = "Package.swift"
+file_pattern = "Package.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "public"
+declaration = "Package.swift"
+name_pattern = "Package"
+body = '''
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+    name: "{swift_module_prefix}",
+    platforms: [.iOS(.v17), .macOS(.v14)],
+    products: [
+        // The umbrella product: every hand-written module plus the generated namespaces.
+        .library(name: "{swift_module_prefix}", targets: ["{swift_module_prefix}"]),
+        // The kernel: identifiers, errors and the internal-api marker.
+        .library(name: "{swift_module_prefix}Kernel", targets: ["{swift_module_prefix}Kernel"]),
+        // The common api: the shared vocabulary every module api speaks.
+        .library(name: "{swift_module_prefix}CommonApi", targets: ["{swift_module_prefix}CommonApi"]),
+        // The testing product: fakes, fixtures and the in-memory gateway.
+        .library(name: "{swift_module_prefix}Testing", targets: ["{swift_module_prefix}Testing"]),
+    ],
+    dependencies: [],
+    targets: [
+        // Library rows, in layer order: kernel, shared, domain, application, api, infrastructure.
+        .target(name: "{swift_module_prefix}Kernel"),
+        .target(name: "{swift_module_prefix}CommonApi", dependencies: ["{swift_module_prefix}Kernel"]),
+        .target(name: "{swift_module_prefix}Testing", dependencies: ["{swift_module_prefix}Kernel"]),
+        .target(name: "{swift_module_prefix}", dependencies: [
+            "{swift_module_prefix}Kernel", "{swift_module_prefix}CommonApi",
+        ]),
+        // One test target per hand-written library target; none of them depends on another test.
+        .testTarget(name: "{swift_module_prefix}KernelTests", dependencies: ["{swift_module_prefix}Kernel"]),
+    ],
+    swiftLanguageModes: [.v6]
+)
+'''
+notes = '''
+The file opens with the `// swift-tools-version:` line and nothing above it. The tools
+version is the first line SwiftPM reads; a comment above it is allowed by the parser and
+still banned here, because a reader and a diff both need the version on line one.
+
+Then the file header block, then `import PackageDescription`, then the one `Package`
+value. The four products declared in the template are the minimum: the module api
+products are added one per module, and the umbrella product lists every target only when
+the module rows exist. `dependencies: []` is written out, not omitted, so the empty list
+is visible in review and a later line cannot hide between two commas.
+
+The generated targets and the Clang and binary targets are listed like any other target.
+They are never edited by hand: `just export-bindings-swift` rewrites the generated sources and
+the target rows stay as written. A target that exists in `Sources/` but not in the
+manifest is dead code, and the boundary checker reports it as unreachable.
+
+Edge cases: a product name equals its main target name, so an importer writes
+`import {swift_module_prefix}Kernel`. A malformed manifest fails at load with a typed
+error that names the argument, not the target; the usual cause is a target listed in
+`targets:` after the product that references it. Order inside `targets:` is layer order,
+not alphabetical, so the dependency direction is readable without opening a target.
+'''
+
+[conformances]
+required = []
+notes = '''
+Not applicable; a manifest is not Swift source. Conformance checking applies to declared
+types, and the only type here, `Package`, is a struct in `PackageDescription` that
+SwiftPM decodes itself. There is no protocol to conform to, no `Sendable` annotation and
+no `@MainActor` isolation: the manifest runs once in the SwiftPM process, not on a device.
+
+Edge cases: the manifest is compiled with the toolchain's own Swift version, so a
+language-mode change can fail the manifest before any target builds. The failure names
+`Package.swift`, and the fix belongs to the tools version line, not to a type. A
+`Sendable` warning cannot appear here, so a concurrency diagnostic in a manifest always
+points at an expression that builds a target or a product.
+'''
+
+[settings]
+tools = "swift-tools-version: 6.2 (S-4)"
+platform = ".iOS(.v17) and .macOS(.v14) (S-4, S-19)"
+language = "swiftLanguageModes: [.v6]"
+dependencies = "none; Package.resolved stays empty"
+
+[targets]
+library = "42 (30 hand-written + 12 generated namespace targets, S-68)"
+clang = "1: {Project}CoreFFI"
+binary = "1: {Project}Core"
+test = "30"
+total = "74 SwiftPM targets (44 compilation + 30 test, S-68)"
+products = "9"
+edges = "the layer table's rows; strict api -> application -> domain <- infrastructure with zero *Api -> *Domain edges and every Shared* target ending in {Domain,Application,Infrastructure,Api} (S-68)"
+
+[properties]
+visibility = "n/a"
+notes = '''
+Not applicable in the Kotlin sense. The manifest holds one top-level constant, `package`,
+and every field of it is a labelled argument of `Package.init`. There is no stored
+property, no mutable state and no instance to read. The order of the arguments is fixed
+by the initializer, not by a style rule; the order *inside* each list is ours.
+
+Reasoning: a value computed outside `Package(...)` becomes a second source of truth. A
+`let version = "1.0.0"` at file scope, or a product list built by a function, hides a
+target from `swift package dump-package`, and the boundary checker then compares a graph
+that differs from the one the compiler builds.
+
+Edge cases: the tools version is the only version allowed in the file. A platform floor
+written as a variable is legal Swift and still banned, because the checker reads the
+literal `.iOS(.v17)` and `.macOS(.v14)`. `visibility` is `n/a`: nothing here is public or internal, and the
+manifest is not part of any module's interface.
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+
+notes = '''
+A manifest declares targets and products and has no callable member. The three entries
+below name its only executable statements, so the reasoning and the edge cases of each
+sit next to the declaration it governs. No helper function, no closure and no computed
+value lives at file scope: a computed product list is invisible to the boundary checker.
+
+The Kotlin reference's six convention plugins have no Swift equivalent. SwiftPM has no
+plugin class and no build script per target; the per-kind configuration lives in the
+target declaration and in the checks that read the dumped manifest. The translation is
+noted once here and carried by `[translation]` below.
+'''
+
+[[methods.common]]
+name = "package"
+signature = "let package = Package(name:platforms:products:dependencies:targets:swiftLanguageModes:)"
+returns = "Package"
+description = '''
+The one top-level declaration. It binds the package name to `{swift_module_prefix}`,
+fixes the platform floors, lists the products, states the empty dependency list and lists
+every target. Order inside `targets:` follows the layer table, so a reader sees the
+dependency direction before reading a single `dependencies:` argument.
+
+Edge cases: the platform floors are `.iOS(.v17)` and `.macOS(.v14)`; macOS is the second host
+the package tests, and a third platform needs its own registry row. The package name is not the
+product name by accident: both are
+`{swift_module_prefix}`, so the umbrella product and the package agree in a build log.
+'''
+
+[[methods.common]]
+name = "library"
+signature = ".library(name:targets:)"
+returns = "Product.Library"
+description = '''
+Declares one product and the targets it exposes. A product name equals its main target
+name, so an importer writes `import {swift_module_prefix}Kernel` and the manifest uses
+the same string. A product that lists two targets exposes both; the umbrella product is
+the only one that does, and only after the module products exist.
+
+Edge cases: a product that names a target missing from `targets:` fails at manifest load,
+not at compile time, and the error names the product, not the missing target. A product
+that lists a test target is rejected outright: test targets are not products.
+'''
+
+[[methods.common]]
+name = "target"
+signature = ".target(name:dependencies:path:exclude:) and .testTarget(name:dependencies:)"
+returns = "Target"
+description = '''
+Declares one library target or one test target. Every `dependencies:` list is the layer
+table's edge list, copied in the table's order. `path:` appears only for the Clang target
+and the binary target; every Swift target keeps the derived `Sources/<name>` path.
+
+`exclude:` is used once, on the umbrella target, to keep the generated namespace files
+out of the hand-written module's compile unit. `resources:` is used by no target: the SDK
+ships no bundle, and a resource in a library target changes the product's packaging.
+
+Edge cases: a `.testTarget` may not depend on another test target, and SwiftPM rejects
+it. A `.target` with no source file fails the build with "target has no sources", which
+is the symptom of a target declared before its folder exists. A dependency cycle is
+reported by name pair, and the fix is always a move along the layer direction, never a
+`@_exported import` that hides the edge.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = []
+
+[imports.rules]
+notes = '''
+The manifest imports `PackageDescription` and nothing else. It does not import
+`Foundation`, not even for a date: a manifest holds no date. It imports no first-party
+module, because a manifest configures a build and never references product code.
+
+`first_party_root` is `{swift_module_prefix}`. `no_external_packages` is the rule that
+matters: a `dependencies:` entry with a URL, a version and a checksum is the one change
+this file must never take without a ledger row. The checker reads the dumped package and
+fails on a non-empty `dependencies` array, so the rule is enforced on the resolved graph,
+not on the text.
+
+Edge cases: `@_exported import` is not available in a manifest and is not needed. A
+conditional import (`#if canImport`) is rejected by review: the manifest must read the
+same on every machine, and a platform condition would make the target list machine
+dependent.
+'''
+first_party_root = "{swift_module_prefix}"
+no_external_packages = true
+no_wildcards = true
+
+[imports.ordering]
+groups = ["package_description"]
+blank_line_between_groups = false
+sort_within_group = true
+no_wildcards = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file"]
+notes = '''
+`file.toml` with the `package_manifest` role; the header names the nine products and the
+no-external-package rule. The manifest has no type and no method, so `elements = ["file"]`
+and no `class.toml` or `method.toml` block is emitted anywhere in the file.
+
+The header's `## Provides` line states the product count and the target count. A change to
+either is a change to the header in the same commit; the counts are the only numbers in
+the header, and they are the first thing a reviewer checks against `[targets]`.
+
+The header sits above `import PackageDescription`, so a reader who opens the file sees the
+role before the first declaration. The stakeholder lines use the placeholder identities
+and `Related_tickets` stays `N/A`, like every other generated file.
+
+Edge cases: the header is a `//` block, not `///`. DocC does not document a manifest, and
+a `///` block on `let package` would be read as documentation for a value that no symbol
+graph contains. A header line longer than `max_line_length` wraps with the same `//`
+prefix; it never becomes a `/* */` block, because a block comment above the tools version
+breaks the tools-version parse on some toolchains.
+'''
+
+# ============================================================
+# TRANSLATION NOTE
+# ============================================================
+
+[translation]
+notes = '''
+The Kotlin reference has six Gradle convention plugins, one per project kind, each a
+`Plugin<Project>` class that applies a language plugin and wires the catalog values.
+SwiftPM has no equivalent: `Package.swift` is a value evaluated by the tool, not a program
+that configures other projects, and there is no per-target build script. The per-kind
+configuration therefore lives in the target declaration itself (`[[target_kinds]]`) and in
+the checks that read `swift package dump-package` (`[[checks]]`).
+
+Consequences: no `apply` method exists and none is invented. No plugin id, no build-logic
+module and no catalog row appears in this file. The toolchain and the platform floor are
+literals in the manifest because the manifest *is* the single source for them, and the
+checker reads those literals back.
+'''
+swift_equivalent = "one [[target_kinds]] row per SwiftPM target kind plus the [[checks]] tasks"
+
+# ============================================================
+# TARGET KINDS
+# ============================================================
+
+[[target_kinds]]
+kind = "library"
+count = "30 hand-written (S-68)"
+declaration = ".target(name:dependencies:)"
+dependencies = '''
+The layer table's edges, in the table's order (`api -> application -> domain <- infrastructure`, S-68).
+A domain target depends on the kernel and shared domain contracts only; an application target adds
+own domain, `{swift_module_prefix}SharedCoreApplication` and
+`{swift_module_prefix}SharedObservabilityApplication`; an api target adds strictly own application,
+`{swift_module_prefix}SharedCoreApplication`, `{swift_module_prefix}Kernel`,
+`{swift_module_prefix}CommonApi` and `{swift_module_prefix}SharedObservabilityApplication` (ZERO
+`*Domain` targets and ZERO `*Infrastructure` targets). Every `{swift_module_prefix}Shared*` target
+ends strictly in `{Domain,Application,Infrastructure,Api}`. No target depends on a target in a later
+layer, and no target depends on a test target.
+'''
+path = "Sources/<target name>, derived and never written"
+consumers = '''
+the umbrella product and the module product that names it; a module api product exposes
+its own api target, the umbrella exposes all of them
+'''
+
+[[target_kinds]]
+kind = "generated namespace"
+count = "12"
+declaration = ".target(name:dependencies:)"
+dependencies = '''
+The Clang target `{Project}CoreFFI` and the binary target `{Project}Core` (plus any sibling
+generated namespace target required by UniFFI cross-namespace references). A generated namespace
+target holds the UniFFI-generated Swift bindings for one Rust namespace; it never depends on a
+hand-written DDD target.
+'''
+path = "Sources/{swift_module_prefix}FFI{Namespace}/, written by the generator"
+consumers = "strictly `{swift_module_prefix}SharedFFIInfrastructure` (S-68)"
+rules = '''
+Never edited by hand. `just export-bindings-swift` rewrites the folder; a hand edit is lost on
+the next run and the drift check fails before that.
+'''
+
+[[target_kinds]]
+kind = "clang"
+count = "1: {Project}CoreFFI"
+declaration = ".target(name:path:publicHeadersPath:)"
+dependencies = "the binary target `{Project}Core` only; it wraps the generated C headers and modulemap"
+path = "`Sources/{Project}CoreFFI/` with `publicHeadersPath: \"include\"`"
+consumers = "strictly the 12 generated `{swift_module_prefix}FFI{Namespace}` targets and `{swift_module_prefix}SharedFFIInfrastructure` (S-68)"
+rules = '''
+Its headers are generated (`Sources/{Project}CoreFFI/include/`), so `publicHeadersPath`
+points at `include` and the manifest never lists a header by name. The target is excluded from
+Swift 6 strict-concurrency checks because C has no concurrency model; the Swift wrapper above it
+is checked instead.
+'''
+
+[[target_kinds]]
+kind = "binary"
+count = "1: {Project}Core"
+declaration = ".binaryTarget(name:path:)"
+dependencies = "none"
+path = "`Artifacts/{Project}Core.xcframework`, written by `just build-sdk-ios`"
+consumers = "strictly `{Project}CoreFFI`, the 12 generated `{swift_module_prefix}FFI{Namespace}` targets, and `{swift_module_prefix}SharedFFIInfrastructure` (S-68)"
+rules = '''
+The manifest names the path and nothing else: no URL, no checksum, no version. The
+XCFramework build writes the artefact before `swift build` runs; a missing artefact fails
+at link time with a path in the message, which is the intended symptom. The binary is
+never committed.
+'''
+
+[[target_kinds]]
+kind = "test"
+count = "30 (S-68)"
+declaration = ".testTarget(name:dependencies:)"
+dependencies = '''
+The one library target it tests, plus `{swift_module_prefix}Testing` where it needs a fake.
+A test target never depends on a second product module; a test that needs two modules is
+an integration test and lives beside the module that owns the crossing.
+'''
+path = "Tests/<target name>, derived and never written"
+consumers = "no product; `swift test` runs them, and the CI fan-out runs them per target"
+rules = '''
+`@testable import` is allowed only for the target's own module. A test target that imports
+another module without `@testable` still fails the boundary check, because the edge is in
+the dumped manifest, not in the import keyword.
+'''
+
+# ============================================================
+# CHECKS
+# ============================================================
+
+[[checks]]
+name = "check-no-external-dependencies"
+reads = "`swift package dump-package`, field `dependencies`"
+rule = "the array is empty and `Package.resolved` is absent or empty"
+fails = "any URL, version or checksum in the manifest; the message names the dependency"
+runs = "in the boundary check and in the `just lint` fan-out"
+
+[[checks]]
+name = "check-layer-edges"
+reads = "`swift package dump-package`, every target's `dependencies`"
+rule = "each edge is a row of the layer table, points at an earlier layer without skipping (`api -> application -> domain <- infrastructure`, ZERO `*Api -> *Domain` edges unconditionally), and every `{swift_module_prefix}Shared*` target ends strictly in `{Domain,Application,Infrastructure,Api}` (S-68)"
+fails = "an edge outside the table, ANY `*Api -> *Domain` edge, a flat `{swift_module_prefix}Shared{Name}` target missing its DDD layer suffix, a cycle, or a test target reached by a library target"
+runs = "in the boundary check; the same JSON is the input to the product-coverage check"
+
+[[checks]]
+name = "check-product-coverage"
+reads = "the dumped `products` and `targets` arrays"
+rule = "every library target is reachable from at least one product"
+fails = "a target that no product reaches, reported by target name and folder"
+runs = "in the boundary check; a new target without a product row fails here first"
+
+[[checks]]
+name = "check-binary-presence"
+reads = "the `path` of the binary target and the file system"
+rule = "the `.xcframework` exists before `swift build`, and is not tracked by git"
+fails = "a missing artefact at link time, and a tracked artefact at review time"
+runs = "in the XCFramework build, before the package build step"
+
+[[checks]]
+name = "check-generated-namespaces"
+reads = "the generated namespace folders against the committed manifest rows"
+rule = "one manifest row per generated folder, same name, same order"
+fails = "a folder with no row, a row with no folder, or a hand edit inside a folder"
+runs = "in the drift check, after the bindings export"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// swift-tools-version: 6.2
+// Package.swift: manifest excerpt. The target/product table supplies every remaining row.
+// Domain models, public surfaces and tests are generated from their own layer templates;
+// the manifest never embeds a second implementation of Money, Loan or a loan service.
+import PackageDescription
+
+let moduleApis = [
+    "{swift_module_prefix}LendingApi", "{swift_module_prefix}MembersApi",
+    "{swift_module_prefix}KioskApi", "{swift_module_prefix}EntryApi",
+]
+let kernel = "{swift_module_prefix}Kernel"
+let commonApi = "{swift_module_prefix}CommonApi"
+let contracts = [kernel, commonApi] + moduleApis
+let testing = "{swift_module_prefix}Testing"
+let testingSurfaces = "{swift_module_prefix}TestingSurfaces"
+
+let package = Package(
+    name: "{swift_module_prefix}",
+    platforms: [.iOS(.v17), .macOS(.v14)],
+    products: (["{swift_module_prefix}"] + contracts + [testing, testingSurfaces]).map {
+        .library(name: $0, targets: [$0])
+    },
+    dependencies: [],
+    targets: [
+        .target(name: kernel),
+        .target(name: commonApi, dependencies: [.target(name: kernel)]),
+        .target(name: "{swift_module_prefix}", dependencies: contracts.map { .target(name: $0) }),
+        .target(name: testing, dependencies: [.target(name: kernel)]),
+        .target(name: testingSurfaces, dependencies: contracts.map { .target(name: $0) }),
+    ] + moduleApis.map {
+        .target(name: $0, dependencies: [.target(name: kernel), .target(name: commonApi)])
+    },
+    // Expand the remaining layer targets and dependency edges from the target table.
+    swiftLanguageModes: [.v6]
+)
+'''

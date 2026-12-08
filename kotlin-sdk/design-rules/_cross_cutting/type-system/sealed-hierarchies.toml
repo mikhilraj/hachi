@@ -1,0 +1,159 @@
+# ============================================================
+# CROSS-CUTTING RULE: Sealed hierarchies
+# ============================================================
+# Applies to: every sealed interface, sealed class and enum class of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §4.1, §4.4, §4.5, §10 D17; _cross_target
+# contracts/shared-vocabularies.toml [unknown_rule] and contracts/versioning-compatibility.toml
+# [additive_only]. A sealed hierarchy is Kotlin's enum with payloads; `when` over it is
+# exhaustive, and whether it is open to new variants depends on whether it mirrors the wire.
+
+[metadata]
+rule_id = "sealed-hierarchies"
+category = "type-system"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api", "kernel"]
+version = "1.0.0"
+
+[replaces]
+element = "this file plus value-classes.toml replaces the source's phantom-types.toml"
+rule = "typed states are sealed classes, not phantom type parameters: a Kotlin value class is final and its type parameters are erased, so the state cannot be carried in a phantom generic"
+
+[rule]
+name = "Sealed for payload-carrying variants; additive with Unknown when the wire mirrors it"
+description = """
+A variant set whose members carry different data is a `sealed interface` or `sealed class` with
+`data class`/`data object` members, and every `when` over it is exhaustive with no `else`. When
+the hierarchy mirrors a wire enum or a UniFFI record (`Action`, `AgentEvent`,
+`LoanStatus`, and the other wire-mirroring enums), it carries an `Unknown` / `UNKNOWN` member and
+is additive within a MAJOR: a new variant from the backend becomes `Unknown`, is passed through
+and rendered generically, and never fails a stream. `Outcome` and the error families (`SdkError`,
+`CoreError`, `CoreFailure`, `ApplicationError`, `{Module}Error`, `PortError`, `KernelError`) are
+NOT wire-mirroring and carry no `Unknown` member (an unknown failure becomes `Internal(code)`). A
+hierarchy that is not wire-derived is closed within a MAJOR: adding a member can break exhaustive matches in the SDK and host source.
+"""
+
+# ============================================================
+# SEALED VERSUS ENUM
+# ============================================================
+
+[sealed_vs_enum]
+enum = "a fixed set of names with no payload; the inventory is product/contracts/kotlin-sdk-kernel.toml [kernel].enum_names"
+sealed = "a set of variants that carry different data: Action, AgentEvent, Outcome, SdkError, CoreError, CoreFailure, ApplicationError, {Module}Error, ReadingLogVerdict, BootstrapError"
+payload = "if one member needs a field the others do not have, it is sealed; do not put a nullable field on an enum"
+when = "a `when` over a sealed hierarchy has one arm per member and no `else`; a `when` over an enum likewise"
+unknown = "an enum mirror of a wire projection carries an `UNKNOWN` entry; a sealed wire mirror carries an `Unknown` member"
+
+[wire_mirroring]
+rule = "public sealed hierarchies that mirror a wire enum or record carry `Unknown` and are additive within a MAJOR"
+members = [
+  "Action.Unknown (a kind this SDK version does not execute)",
+  "AgentEvent.Unknown (a record variant this version does not render)",
+]
+behaviour = "Unknown is absorbed: it never fails the flow, is never executed, never granted, and an approval of unknown kind still needs the user's explicit decision"
+additive = "a new backend variant reaches the SDK as Unknown until a release adds its member; the release is MINOR"
+mapping = "the bridge's mapper keeps an unknown variant as Unknown and logs the type name, never the payload"
+
+[closed]
+rule = "a hierarchy that is not wire-derived is closed within a MAJOR"
+examples = ["ReadingLogVerdict (the core's answer, not a wire enum)", "BootstrapError (the SDK's own phases)", "GateReason (the three Kotlin-side gates, with MissingConsent carrying its purposes)"]
+change = "review every exhaustive SDK and host match before adding a member to a non-wire hierarchy"
+public = "a public closed hierarchy keeps its member set across MINOR changes; adding a member requires reviewing source compatibility for exhaustive host matches"
+
+[errors]
+error_hierarchy = "an error family is sealed: {Module}Error, ApplicationError, SdkError, CoreError, CoreFailure, PortError, KernelError"
+never_unknown = "an error hierarchy never carries an Unknown member: a failure the SDK does not know is Internal(code) with its registry code"
+when = "a mapper's `when` is exhaustive; a new variant breaks the build, which is the intended review"
+
+[state]
+typed_state = "a state machine the SDK models is a sealed hierarchy, not a `status` string plus nullable fields"
+examples = ["SdkState.Starting | Ready | Failed(error)", "ServiceState.Attached | NotInitialised | Disabled"]
+core_incompatible = "CoreIncompatible is an SdkError payload of Failed, not a fourth SdkState variant"
+no_boolean_flags = "no `isLoading` + `error` + `data` triple when one sealed member carries the truth"
+immutability = "every member is immutable; a transition returns a new instance, and the current value lives in a StateFlow"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ sealed class AgentEvent                      // a wire mirror with no Unknown
+❌ sealed class AgentEvent { data class StepStarted(...) : AgentEvent() }
+❌ when (event) { is AgentEvent.StepStarted -> ... }            // no Unknown arm
+❌ enum class ApprovalKind { RENEW }                             // no UNKNOWN, and the wire has two
+❌ data class RunView(val loading: Boolean, val error: String?, val run: Run?)
+"""
+
+good = """
+public sealed interface AgentEvent {
+    public val correlationId: CorrelationId?
+    public val accountId: UserId?
+
+    public data class DeviceStepStarted(
+        public val loanId: LoanId,
+        public val stepId: StepId,
+        public val label: String,
+        public override val correlationId: CorrelationId,
+        public override val accountId: UserId?,
+    ) : AgentEvent
+
+    public data class ApprovalRequested(
+        public val approvalId: ApprovalId,
+        public val kind: ApprovalKind,
+        public val amount: Money?,
+        public val summary: String,
+        public override val correlationId: CorrelationId,
+        public override val accountId: UserId?,
+    ) : AgentEvent
+
+    public data class Unknown(
+        public val wireName: String,
+        public override val correlationId: CorrelationId?,
+        public override val accountId: UserId?,
+    ) : AgentEvent
+}
+when (event) {
+    is AgentEvent.DeviceStepStarted -> renderSteps(event)
+    is AgentEvent.ApprovalRequested -> showRenewal(event)
+    is AgentEvent.Unknown -> renderGeneric(event.wireName)   // absorb, never fail the flow
+}
+enum class ApprovalKind { RENEW, WAIVE_FINE, UNKNOWN }
+sealed interface SdkState {
+    data object Starting : SdkState
+    data object Ready : SdkState
+    data class Failed(val error: SdkError) : SdkState
+}
+"""
+
+[examples.wire_unknown]
+code = """
+// A new AgentEventRecord variant from a newer backend, before this SDK knows it:
+//   the generated mapper receives the record, keeps it as AgentEvent.Unknown(
+//   wireName = record.wireName, correlationId = record.correlationId?.let(::CorrelationId),
+//   accountId = record.accountId?.let(::UserId)), the relay emits it, the app renders a generic
+//   row, and the flow continues.
+// The same rule for an Action of an unknown kind: the kernel maps it to Action.Unknown,
+// KioskControllerService refuses to execute it, and the core receives a typed refusal.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+Is a payload-carrying variant set a sealed hierarchy, and a payload-free one an enum?
+Does a wire-mirroring public hierarchy carry Unknown, and is it additive within a MAJOR?
+Is Unknown absorbed, never executed and never granted?
+Is a non-wire hierarchy closed and documented as such?
+Does an error hierarchy have no Unknown, only Internal(code)?
+Is every `when` exhaustive with no `else`?
+Is a typed state modelled as sealed members, not boolean flags?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]

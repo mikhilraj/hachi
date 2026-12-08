@@ -1,0 +1,195 @@
+# ============================================================
+# UsageRingsLayout Code Structure
+# ============================================================
+# A pure layout: plain data in, scene nodes and LabelAnchors out.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6 and section 10.1;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "layout"
+layer = "core"
+description = """
+A pure layout: plain data in, scene nodes and LabelAnchors out.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "struct"
+file_pattern = "crates/graphics/domain/src/layout/{mod,heatmap,usage_rings,fine_strip,anchor}.rs"
+primary_export = "UsageRingsLayout"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/scene/"
+use_comment_structure = true
+elements = ["module", "struct", "enum", "impl", "function", "inline-field", "inline-variant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6 and §10.1"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/layout.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/scene.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/domain/src/layout/usage_rings.rs
+/// The share of a ring's slot left empty around it.
+const RING_GAP_RATIO: f32 = 0.1;
+/// The share of a ring's outer radius its band covers.
+const RING_BAND_RATIO: f32 = 0.2;
+
+/// One usage ring per series value, swept clockwise from the top by its fraction and filled with
+/// the host's resolved gradient.
+pub struct UsageRingsLayout<'a> {
+    values: &'a [f32],
+    stops: &'a [(f32, [f32; 4])],
+    surface: SurfaceSize,
+}
+
+impl<'a> UsageRingsLayout<'a> {
+    /// A layout over the host's fractions, its resolved premultiplied gradient stops and the
+    /// surface in physical pixels.
+    pub fn new(values: &'a [f32], stops: &'a [(f32, [f32; 4])], surface: SurfaceSize) -> Self {
+        Self { values, stops, surface }
+    }
+
+    /// Writes one ring node per value and returns one anchor per ring. Every ring's geometry and
+    /// gradient is checked before the first node is written, so a fraction outside 0..=1 or fewer
+    /// than two stops writes nothing.
+    pub fn write(&self, builder: &mut SceneBuilder) -> Result<Vec<LabelAnchor>, CoreError> {
+        let count = self.values.len();
+        let (inner, outer) = ring_radii(count, self.surface);
+        let mut rings = Vec::with_capacity(count);
+        for (index, fraction) in self.values.iter().enumerate() {
+            let centre = ring_centre(index, count, self.surface);
+            let path = PathData::ring(centre, inner, outer, *fraction)?;
+            let top = [centre[0], centre[1] - outer];
+            let bottom = [centre[0], centre[1] + outer];
+            let paint = Paint::linear(Gradient::new(self.stops.to_vec(), top, bottom)?);
+            let id = u32::try_from(index)
+                .map_err(|_| CoreError::LimitExceeded { cap: "MAX_NODES" })?;
+            let anchor = LabelAnchor { id, x: centre[0], y: centre[1], align: Align::Centre };
+            rings.push((path, paint, anchor));
+        }
+        let mut anchors = Vec::with_capacity(count);
+        for (path, paint, anchor) in rings {
+            builder.add(None, NodeKind::Path(path), paint, Transform2d::IDENTITY)?;
+            anchors.push(anchor);
+        }
+        Ok(anchors)
+    }
+}
+
+/// The centre of ring `index` of `count`: equal slots across the surface's middle row.
+fn ring_centre(index: usize, count: usize, surface: SurfaceSize) -> [f32; 2] {
+    let slot = surface.width as f32 / count.max(1) as f32;
+    [slot * (2 * index + 1) as f32 / 2.0, surface.height as f32 / 2.0]
+}
+
+/// The inner and outer radius every ring shares: its slot less the gap, and the band inside it.
+fn ring_radii(count: usize, surface: SurfaceSize) -> (f32, f32) {
+    let slot = surface.width as f32 / count.max(1) as f32;
+    let outer = slot.min(surface.height as f32) / 2.0 * (1.0 - RING_GAP_RATIO);
+    (outer * (1.0 - RING_BAND_RATIO), outer)
+}
+'''
+
+supporting_types_example = '''
+/*
+# Layout label anchors
+The two output types every layout returns: LabelAnchor, the physical-pixel point and id the host
+draws text at, and Align, how the host aligns that text around the point. The layout draws no text
+and ships no font; the anchor is the whole text-related output.
+
+Architecture Layer: domain
+Bounded Context: layout
+
+Properties:
+- `LabelAnchor`: the caller's series id, the physical-pixel point and the alignment
+- `Align`: the start, centre or end of the label around its point
+
+Invariants:
+The id is the caller's series index; the point is in physical pixels, not display density; a second
+call with equal inputs returns equal anchors.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: a layout runs on the frame's one thread and
+holds no state.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// One label's caller id, physical-pixel point and alignment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabelAnchor {
+    /// The caller's series index.
+    pub id: u32,
+    /// The x position in physical pixels.
+    pub x: f32,
+    /// The y position in physical pixels.
+    pub y: f32,
+    /// How the host aligns the label around the point.
+    pub align: Align,
+}
+
+/// How the host aligns a label around its anchor point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    /// The label starts at the point.
+    Start,
+    /// The label is centred on the point.
+    Centre,
+    /// The label ends at the point.
+    End,
+}
+'''
+
+[quick_check]
+check = """
+Is the layout a pure function of its arguments?
+Does every ring carry real geometry and a gradient of two or more host-resolved stops?
+Does it return one anchor per label and draw no text?
+Does it use physical pixels only?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6 and §10.1",
+  "design-rules/core/layout.toml",
+  "comment-structures/core/_template/scene/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

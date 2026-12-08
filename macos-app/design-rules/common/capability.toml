@@ -1,0 +1,141 @@
+# ============================================================
+# DESIGN RULE: The capability gate is a pure value, not a device API
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 4.3, section 6.4,
+# section 7.2, section 8; S-19, D18; the blueprint's section 7.2 rule keys.
+# The scope: binds = ["macos-app"]; the cross-target rules are cited by path.
+
+[metadata]
+rule_id = "capability"
+layer = "common"
+category = "common/capability"
+severity = "error"
+applies_to = ["core", "composition_root", "feature_presentation"]
+version = "1.0.0"
+binds = ["macos-app"]
+
+[rule]
+name = "The capability gate is a pure value, not a device API"
+description = """
+AppCapability is the app's build flag; CapabilitySnapshot is a value of that flag, the SDK's
+capability value and the TCC state the SDK reports; DeviceControlGate.isEnabled combines them and
+returns the reason it is off. The gate is pure: no I/O, no prompt and no device framework. It maps
+the SDK's capability set to the app's gate, one case at a time; a case the app does not expose maps
+to nil, it is not dropped silently. A feature reads the gate and hides its entry point.
+"""
+
+[cross_cutting]
+inherit_from = ["_common_layer_rules.toml"]
+must_read = [
+  "../_cross_cutting/device-control.toml",
+  "../_cross_cutting/security-and-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]
+
+[capabilities]
+build_flag = """
+AppCapability.compiledIn includes .deviceControl under -DDEVICE_CONTROL. MAS builds omit the
+condition, so the set is empty and DeviceControlGate.reason(_:) returns .buildDisabled.
+"""
+sdk_set = "{Project}Sdk.shared.capabilities is read by the shell into CapabilitySnapshot; the app mirrors no set"
+permission = "nil until the SDK reports granted, denied, restricted, conflictingHost or unknown"
+gate = "DeviceControlGate.isEnabled is true only when the build flag, the SDK capability and the permission all allow it"
+reasons = "buildDisabled, sdkUnsupported, notDetermined, denied, restricted"
+no_device = "no ApplicationServices, ScreenCaptureKit, CGEvent or Apple Events type"
+
+[rules]
+pure_value = "a snapshot is Sendable; a gate is a computed function with no I/O and no stored state"
+app_not_sdk = "the app's enum is not the SDK's Capability type; an SDK case the app does not expose maps to nil"
+no_fork = "the app never forks on the platform or the OS version; the capability value is the only branch"
+hide_not_disable = "a feature hides the entry point when the gate is off; a disabled control with no explanation is a finding"
+consent_before_gate = "a notDetermined permission shows the consent screen; the gate itself starts no prompt"
+developer_id_only = "the gate is false in the MAS build (D18)"
+
+[capability_rules]
+build_flag = "CapabilitySnapshot.initial takes its build-enabled set from AppCapability.compiledIn"
+sdk = "{Project}Sdk.shared.capabilities is the SDK's set, read once by the shell"
+permission = "the SDK reports the TCC state; the gate never prompts"
+fallback = "when the gate is off the entry point is hidden, never shown disabled"
+
+
+[invariant]
+statement = """
+A device API in the gate, a prompt started by the gate, a hidden SDK case, a mirrored capability
+set or a disabled control with no reason is a defect.
+"""
+
+[enforcement]
+compliance_scan = "Read the Capability files and their call sites. Report a device framework, a prompt, a dropped SDK case, a mirrored set and a disabled control. Report the file and line."
+architecture_tests = "DeviceFrameworkTests checks for prohibited device framework imports"
+unit_tests = "DeviceControlGateTests covers the compiled set, every reason and the enabled case"
+
+[quick_check]
+check = """
+✅ Is the gate a pure value?
+✅ Does it combine the build flag, the SDK capability and the TCC state?
+✅ Does every off state have a reason?
+✅ Does an SDK case the app does not expose map to nil?
+✅ Is there no device framework in the gate?
+"""
+
+[test_expectations]
+unit = "Tests/{Project}CoreCommonTests covers the helper, the field set and the gate"
+architecture = "the firewalls read the kernel-only import"
+rule = "a common helper without its test is incomplete"
+
+[example]
+code = '''
+public enum AppCapability: String, Sendable, CaseIterable {
+    case deviceControl
+
+    public static var compiledIn: Set<AppCapability> {
+        #if DEVICE_CONTROL
+        [.deviceControl]
+        #else
+        []
+        #endif
+    }
+}
+
+public struct CapabilitySnapshot: Sendable {
+    public let buildEnabled: Set<AppCapability>
+    public let sdkCapabilities: Set<Capability>
+    public let permission: PermissionState?
+
+    public init(
+        buildEnabled: Set<AppCapability>,
+        sdkCapabilities: Set<Capability>,
+        permission: PermissionState?,
+    ) {
+        self.buildEnabled = buildEnabled
+        self.sdkCapabilities = sdkCapabilities
+        self.permission = permission
+    }
+
+    public static let initial = CapabilitySnapshot(
+        buildEnabled: AppCapability.compiledIn,
+        sdkCapabilities: [],
+        permission: nil,
+    )
+}
+
+public struct DeviceControlGate: Sendable {
+    public static func isEnabled(_ snapshot: CapabilitySnapshot) -> Bool {
+        reason(snapshot) == nil
+    }
+
+    public static func reason(_ snapshot: CapabilitySnapshot) -> CapabilityOffReason? {
+        guard snapshot.buildEnabled.contains(.deviceControl) else { return .buildDisabled }
+        guard snapshot.sdkCapabilities.contains(.appControl) else { return .sdkUnsupported }
+        switch snapshot.permission {
+        case .granted: return nil
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .conflictingHost: return .denied
+        case .unknown, nil: return .notDetermined
+        }
+    }
+}
+'''

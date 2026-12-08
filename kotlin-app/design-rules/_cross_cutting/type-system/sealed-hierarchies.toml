@@ -1,0 +1,212 @@
+# ============================================================
+# CROSS-CUTTING RULE: Sealed Hierarchies
+# ============================================================
+# Applies to: every state, event, effect and closed set the app declares, and to every kernel
+# enum the app renders.
+# Source: kotlin-app.md §4.1 (state, ui_models, validation), §4.3 (logging), §7.2
+# (sealed-hierarchies); _cross_target contracts/shared-vocabularies.toml [unknown_rule] and
+# [[unknown_handling]]; DECISIONS D5.
+
+[metadata]
+rule_id = "sealed-hierarchies"
+layer = "cross_cutting"
+category = "type-system"
+severity = "error"
+applies_to = ["feature_presentation", "core"]
+version = "1.0.0"
+
+[rule]
+name = "A closed set is a sealed type, and every when over it is exhaustive"
+description = """
+Where the app has a closed set of possibilities it declares a sealed interface (or a sealed class)
+and handles every variant in a when with no else. That makes a new variant a compile error at
+every site that must change, which is the point. The kernel enums with an UNKNOWN entry are
+rendered generically: an unknown LoanStatus, LoanKind, ApprovalKind or SharingPurpose does not
+crash the app and does not get a guessed meaning; an approval of an unknown kind still needs the
+user's explicit decision.
+"""
+
+# ============================================================
+# THE SEALED TYPES THE APP DECLARES
+# ============================================================
+
+[declared]
+rule = "Each is a sealed interface (or a sealed class where it carries state) in the category that owns it."
+ui_state = "{Screen}UiState: Loading, Loaded, Empty, Error(UiText, canRetry), and the kind-specific states (RenewalDetail's one variant per kind it renders plus Generic for UNKNOWN, Expired and AlreadyDecided)."
+ui_event = "{Screen}UiEvent: the user's intents (ApproveClicked, AmountChanged, QuestionAnswered, LoanReplySent)."
+ui_effect = "{Screen}UiEffect: ShowMessage(UiText), NavigateBack, OpenCheckout(CheckoutHandoff), OpenLink(url), OpenSystemSettings(intent)."
+ui_text = "UiText: Resource(@StringRes id, args) or Plain(String) — the one text type a mapper returns."
+validation = "ValidationResult (public in :core:ui uimodels/): Valid or Invalid(val message: UiText)."
+intent_destination = "IntentDestination (:app/navigation/IntentRouting): a sealed set of the destinations an incoming intent can name; an unknown intent maps to Loans."
+log_field = "AppLogField: one subtype per allowed field, with its typed payload; its nested AmountBucket and DeviceClass are closed enums."
+layers = "A sealed hierarchy is a Kotlin enum with payloads: the enum template, not a second element kind."
+
+[annotations]
+rule = "A sealed UiState and its variants are @Immutable; a variant's fields are immutable (ImmutableList, kernel types, Strings)."
+visibility = "A feature's sealed types are internal; :core:ui's are public."
+nesting = "Variants are nested in the sealed interface when the file is {Screen}UiState.kt (the multi-declaration exception of file-naming.toml); a top-level variant has its own file in the same package."
+
+# ============================================================
+# EXHAUSTIVE WHEN
+# ============================================================
+
+[rules]
+no_else = "A when over a sealed type has no else: every variant is a branch, and a new variant is a compile error."
+no_underscore = "no `is Variant -> Unit` placeholder for a variant that will 'never happen'; it happens."
+statement_or_expression = "when used as an expression is exhaustive by the compiler; when used as a statement also lists every variant, so the mapping is auditable."
+unknown_entry = "a kernel enum's UNKNOWN entry is an explicit branch: it renders a generic label, icon or message, never `else ->`."
+nested_when = "a nested when (an ApprovalKind inside a UiState variant) is exhaustive at both levels."
+preview = "every variant has a preview or a screenshot state (previews.toml); a variant with no preview is a variant nobody checked."
+
+# ============================================================
+# THE KERNEL ENUMS AND UNKNOWN
+# ============================================================
+
+[kernel_enums]
+rule = "The Kotlin mirror of a wire-projecting enum carries UNKNOWN (shared-vocabularies.toml [unknown_rule] [kotlin]); the app renders it generically and never maps it to a guessed variant."
+loan_status = "an unknown status renders the generic status label and the generic badge, keeps the loan in the list, and never shows an empty cell."
+loan_kind = "an unknown kind renders the generic loan label and icon; the loan is still openable."
+approval_kind = "an approval of an unknown kind is rendered from the fields the SDK supplies, and still needs an explicit decision: approve is never hidden and never pre-selected (the product's screen-checklist override under product/overrides/<target>/ [screen_checklist.unknown_kind], see stack/STACK.md)."
+approval_decision = "an unknown decision is never sent: the app sends APPROVED or DENIED; an unknown received decision leaves the approval undecided (the SDK's rule)."
+sharing_purpose = "an unknown purpose in a consent list is ignored and never granted; the app does not invent a label for it."
+channel = "an unknown channel renders generically; the message still opens."
+plan_tier = "an unknown tier renders generically and does not unlock a paid capability by guess."
+never = ["a default branch that treats UNKNOWN as a known variant", "a `?:` fallback that hides an unknown value", "an ordinal-based mapping (ordinal 7 is not 'cancelled')", "a serialized name built from the enum's name"]
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+compile = "a when over a sealed type without else fails to compile when a variant is missing (as an expression) or is flagged by the exhaustive-when check as a statement."
+konsist = "the PlacementTest checks that a sealed UiState/UiEvent/UiEffect has no else branch and that a kernel enum mapping names the UNKNOWN branch."
+review = "a new variant adds its branch, its preview and its test in one change; a new kernel enum adds its UNKNOWN branch at the same time."
+scan = "grep -rn 'else ->' android/feature --include=*.kt: each hit is reviewed; an else over a sealed type or a kernel enum is a violation."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this closed set sealed and exhaustive?"
+check = """
+✅ UiState, UiEvent, UiEffect, UiText, ValidationResult, IntentDestination and AppLogField are sealed
+✅ A when over one lists every variant and has no else
+✅ A sealed UiState and its variants are @Immutable; fields are immutable
+✅ Every variant has a preview and a test
+✅ A kernel enum's UNKNOWN is an explicit branch: a generic label, icon or message
+✅ An approval of an unknown kind is rendered generically and still needs an explicit decision
+✅ An unknown decision or consent purpose is never sent or granted
+❌ Never: else over a sealed type, `is Variant -> Unit` for a reachable variant, an ordinal mapping,
+   UNKNOWN treated as a known variant
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// A sealed UiState: every variant is a state a Screen renders.
+@Immutable
+internal sealed interface RenewalDetailUiState {
+    data object Loading : RenewalDetailUiState
+    data object Expired : RenewalDetailUiState
+    data class Renew(
+        val approvalId: ApprovalId,
+        val item: UiText,
+        val amount: UiText,
+        val loanId: LoanId? = null,
+        val dueAt: UiText? = null,
+        val reviewed: Boolean = false,
+        val submitting: Boolean = false,
+        val error: UiText? = null,
+    ) : RenewalDetailUiState
+    data class WaiveFine(
+        val approvalId: ApprovalId,
+        val fine: UiText,
+        val amount: UiText,
+        val loanId: LoanId? = null,
+        val reviewed: Boolean = false,
+        val submitting: Boolean = false,
+        val error: UiText? = null,
+    ) : RenewalDetailUiState
+    data class Generic(
+        val approvalId: ApprovalId,
+        val summary: UiText,
+        val kind: UiText,
+        val amount: UiText,
+        val loanId: LoanId? = null,
+        val reviewed: Boolean = false,
+        val submitting: Boolean = false,
+        val error: UiText? = null,
+    ) : RenewalDetailUiState
+    data class Failed(val message: UiText, val retryable: Boolean) : RenewalDetailUiState
+}
+
+// The Screen: exhaustive, no else; a new variant is a compile error here.
+@Composable
+internal fun RenewalDetailScreen(
+    uiState: RenewalDetailUiState,
+    onEvent: (RenewalDetailUiEvent) -> Unit,
+    onNavigateToLoan: (LoanId) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (uiState) {
+        RenewalDetailUiState.Loading -> {Project}LoadingIndicator(modifier)
+        RenewalDetailUiState.Expired -> {Project}EmptyState(
+            message = stringResource({project_package}.core.ui.R.string.error_renewal_expired),
+            actionLabel = null,
+            onAction = {},
+            modifier = modifier,
+        )
+        is RenewalDetailUiState.Renew -> RenewalRenewBody(
+            state = uiState,
+            onEvent = onEvent,
+            onNavigateToLoan = onNavigateToLoan,
+            modifier = modifier,
+        )
+        is RenewalDetailUiState.WaiveFine ->
+            RenewalWaiveFineBody(state = uiState, onEvent = onEvent, modifier = modifier)
+        is RenewalDetailUiState.Generic ->
+            RenewalGenericBody(state = uiState, onEvent = onEvent, modifier = modifier)
+        is RenewalDetailUiState.Failed -> {Project}EmptyState(
+            message = uiState.message.asString(),
+            actionLabel = if (uiState.retryable) {
+                stringResource({project_package}.core.ui.R.string.core_ui_retry)
+            } else {
+                null
+            },
+            onAction = { onEvent(RenewalDetailUiEvent.RetryClicked) },
+        )
+    }
+}
+
+// A kernel enum: UNKNOWN is an explicit branch that renders generically.
+internal fun LoanStatus.labelRes(): Int = when (this) {
+    LoanStatus.REQUESTED -> R.string.core_ui_status_requested
+    LoanStatus.ACTIVE -> R.string.core_ui_status_active
+    LoanStatus.OVERDUE -> R.string.core_ui_status_overdue
+    LoanStatus.RETURNED -> R.string.core_ui_status_returned
+    LoanStatus.CLOSED -> R.string.core_ui_status_closed
+    LoanStatus.CANCELLED -> R.string.core_ui_status_cancelled
+    LoanStatus.UNKNOWN -> R.string.core_ui_status_unknown   // never a guessed status
+}
+
+// The unknown approval kind: generic rows, still an explicit decision, no hidden approve.
+internal fun ApprovalKind.icon(): ImageVector = when (this) {
+    ApprovalKind.RENEW -> {Project}Icons.Renew
+    ApprovalKind.WAIVE_FINE -> {Project}Icons.WaiveFine
+    ApprovalKind.UNKNOWN -> {Project}Icons.Renewal   // generic; the decision stays the user's
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]

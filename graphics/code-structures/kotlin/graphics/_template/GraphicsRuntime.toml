@@ -1,0 +1,305 @@
+# ============================================================
+# GraphicsRuntime Code Structure
+# ============================================================
+# The public runtime interface and its one factory: availability(), openSession() and the
+# create(context) entry point the composition root binds.
+# Source: stack/_blueprints/graphics.md section 11.2 and section 11.3;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "graphics"
+layer = "kotlin"
+description = """
+The public runtime interface: availability(), openSession() and the one create(context) factory.
+"""
+language = "kotlin"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+blank_line_after_comment = true
+blank_line_between_sections = true
+comment_style = "kdoc_block"
+max_line_length = 100
+one_top_level_type = true
+
+[template]
+kotlin_type = "interface"
+file_pattern = "android/graphics/src/main/kotlin/{project_package_path}/graphics/GraphicsRuntime.kt"
+primary_export = "GraphicsRuntime"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/kotlin/_template/runtime/"
+use_comment_structure = true
+elements = ["file", "interface", "class", "method", "composable"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §11.2–§11.3"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/android/native-library.toml",
+  ".code-generation-config/stack/graphics/design-rules/_cross_cutting/adoption-rule.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/android_project.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// android/graphics/src/main/kotlin/{project_package_path}/graphics/GraphicsRuntime.kt
+package {project_package}.graphics
+
+import android.content.Context
+
+/**
+ * Purpose:
+ * The public entry point of :graphics: it reports whether the device can run the stack and opens
+ * one render-thread session per consumer. It never exposes the native handle, an ash type or the
+ * internal implementation.
+ *
+ * Properties:
+ * - `availability()`: the process-wide, suspend capability answer every runtime instance shares,
+ * - `openSession()`: one session over the process-wide answer; it starts closed and Unsupported
+ *   unless that answer is Available, so a terminal session failure closes every later session.
+ *
+ * Errors:
+ * - `GraphicsAvailability.Unsupported(reason)`: the stack is unavailable and the caller keeps its
+ *   Compose fallback.
+ *
+ * Lifecycle:
+ * `create(context)` takes the application context for the PackageManager Vulkan check and returns
+ * the process's one runtime; a session is closed through GraphicsSession.close().
+ *
+ * Threading:
+ * `availability()` runs on Dispatchers.Default; every session call is posted to its render thread.
+ *
+ * Created_on: 28th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+public interface GraphicsRuntime {
+    public suspend fun availability(): GraphicsAvailability
+
+    public fun openSession(): GraphicsSession
+
+    public companion object {
+        /**
+         * Creates the runtime over the application context: the factory reads the PackageManager
+         * Vulkan feature, loads the library on the first availability() and keeps the
+         * implementation internal.
+         */
+        public fun create(context: Context): GraphicsRuntime =
+            DefaultGraphicsRuntime(context.applicationContext)
+    }
+}
+
+'''
+
+supporting_types_example = '''
+/**
+ * Purpose:
+ * The capability answer and its one internal implementation: GraphicsAvailability is the sealed
+ * answer a caller matches, and DefaultGraphicsRuntime caches it for the process and opens sessions.
+ * The public surface stays six top-level types (GraphicsRuntime, GraphicsSession,
+ * GraphicsAvailability, GraphicsSurface, GraphicsStatus, FrameStats); the unsupported reason is
+ * nested in GraphicsAvailability.
+ *
+ * Properties:
+ * - `GraphicsAvailability.Available`: the stack can run on this device
+ * - `GraphicsAvailability.Unsupported(reason)`: the stack cannot run and the caller keeps its
+ *   fallback
+ * - `Reason`: the missing library, missing Vulkan, version mismatch or lost device reason
+ * - `DefaultGraphicsRuntime`: the internal implementation of the two runtime methods; its companion
+ *   holds the one synchronized process-wide answer every runtime instance and session shares, the
+ *   one availability every admitted session exposes, and the live sessions a terminal failure
+ *   falls back
+ *
+ * Lifecycle:
+ * The first availability() of any runtime instance checks Vulkan and loads the library once under
+ * the process lock; a session opened while the answer is Available is admitted under that lock
+ * before its native start is scheduled. A terminal session failure (a second DEVICE_LOST, a failed
+ * recreation, a failed nativeCreate, an UNSUPPORTED status or a PANIC) replaces Available with
+ * Unsupported(reason) for the rest of the process and in one assignment of the admitted sessions'
+ * shared availability, before any terminal status is reported or any teardown runs; every live
+ * session then falls back to Compose and stops its renderer, and a start not yet run is cancelled.
+ * The first terminal failure's reason is the process's for good: a later or concurrent failure
+ * commits that same answer, so no session and the process ever disagree.
+ *
+ * Threading:
+ * availability() runs on Dispatchers.Default; the answer is read volatile and written under one
+ * lock.
+ *
+ * Created_on: 28th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+public sealed interface GraphicsAvailability {
+    public object Available : GraphicsAvailability
+
+    public data class Unsupported(public val reason: Reason) : GraphicsAvailability
+
+    public enum class Reason {
+        MissingLibrary,
+        MissingVulkan,
+        VersionMismatch,
+        DeviceLost,
+        NativePanic,
+    }
+}
+
+internal class DefaultGraphicsRuntime(
+    private val context: Context,
+    private val debug: Boolean = false,
+) : GraphicsRuntime {
+    override suspend fun availability(): GraphicsAvailability =
+        answer() ?: withContext(Dispatchers.Default) { resolve { checkDevice() } }
+
+    // The process answer is read once: a session opened while it is not Available starts closed
+    // with it (MissingLibrary before any availability()) and never enters the live set, even if the
+    // answer turned Available since; one opened while it is Available shares the admitted
+    // sessions' availability and is admitted under the process lock (admit).
+    override fun openSession(): GraphicsSession {
+        val answer = answer()
+        if (answer !is GraphicsAvailability.Available) {
+            val closed = answer
+                ?: GraphicsAvailability.Unsupported(GraphicsAvailability.Reason.MissingLibrary)
+            return session(MutableStateFlow(closed))
+        }
+        return session(shared).also { admit(it) }
+    }
+
+    private fun session(availability: StateFlow<GraphicsAvailability>): DefaultGraphicsSession =
+        DefaultGraphicsSession(
+            cacheDir = context.cacheDir.absolutePath,
+            debug = debug,
+            availability = availability,
+            onTerminal = { origin, reason -> fail(origin, reason) },
+            mayStart = { session -> startable(session) },
+            onClosed = { closed -> untrack(closed) },
+        )
+
+    private fun checkDevice(): GraphicsAvailability {
+        val hasVulkan11 = context.packageManager.hasSystemFeature(
+            PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,
+            VULKAN_API_1_1,
+        )
+        return if (hasVulkan11) {
+            NativeGraphics.load()
+        } else {
+            GraphicsAvailability.Unsupported(GraphicsAvailability.Reason.MissingVulkan)
+        }
+    }
+
+    // One answer per process, shared by every runtime instance and every session: the first check
+    // runs once under the lock, and a terminal session failure replaces Available for good and
+    // falls every admitted session back, not only the later ones.
+    internal companion object {
+        private const val VULKAN_API_1_1: Int = 0x00401000
+        private val lock = Any()
+        @Volatile private var process: GraphicsAvailability? = null
+        // The one availability every admitted session exposes: Available until a terminal failure
+        // sets it, once for all of them, so no admitted session still reads Available while a
+        // terminal status is reported or a teardown runs.
+        private val shared = MutableStateFlow<GraphicsAvailability>(GraphicsAvailability.Available)
+        // Every admitted session not yet closed or fallen back, guarded by lock.
+        private val live = mutableSetOf<DefaultGraphicsSession>()
+
+        fun answer(): GraphicsAvailability? = process
+
+        fun resolve(check: () -> GraphicsAvailability): GraphicsAvailability =
+            synchronized(lock) { process ?: check().also { process = it } }
+
+        // Admits a session built over the shared availability: while the process is still
+        // Available it joins the live set under the lock, and only then is its native start
+        // scheduled, so a terminal failure committed later finds it and cancels a start that has
+        // not run. One committed first leaves it out: the session falls back with no native call,
+        // the shared availability set to that same answer first.
+        fun admit(session: DefaultGraphicsSession) {
+            val now = synchronized(lock) {
+                process.also { if (it is GraphicsAvailability.Available) live.add(session) }
+            }
+            if (now is GraphicsAvailability.Available) {
+                session.createNative()
+            } else {
+                if (now is GraphicsAvailability.Unsupported) shared.value = now
+                session.fallBack()
+            }
+        }
+
+        // Whether an admitted session may still create its native session, read under the lock on
+        // its render thread just before nativeCreate: a terminal failure empties the live set
+        // under the same lock, so one committed first cancels the start, and one committed after
+        // finds the session live and falls it back once its handle exists.
+        fun startable(session: DefaultGraphicsSession): Boolean =
+            synchronized(lock) { session in live }
+
+        fun untrack(session: DefaultGraphicsSession) {
+            synchronized(lock) { live.remove(session) }
+        }
+
+        // Terminal: the reason is selected under the lock (the first terminal failure's, kept for
+        // good) and the live set emptied, so every later openSession() starts closed and no
+        // pending start runs; then the shared availability is set outside the lock (a collector
+        // may close a session, whose teardown takes it) by every terminal failure, so one racing
+        // the first never reports or tears down while an admitted session reads Available; only
+        // then does the first fall the live siblings back, each tearing down on its own render
+        // thread, so no lock is held and no thread waits on another's. The origin leaves the live
+        // set here and closes itself.
+        fun fail(origin: DefaultGraphicsSession, reason: GraphicsAvailability.Reason) {
+            val (terminal, siblings) = synchronized(lock) {
+                val committed = process as? GraphicsAvailability.Unsupported
+                    ?: GraphicsAvailability.Unsupported(reason).also { process = it }
+                live.remove(origin)
+                committed to live.toList().also { live.clear() }
+            }
+            shared.value = terminal
+            siblings.forEach { sibling -> sibling.fallBack() }
+        }
+    }
+}
+
+'''
+
+[quick_check]
+check = """
+Is GraphicsRuntime.create(context) the only public way to build the runtime?
+Does availability() run on Dispatchers.Default over the one process-wide answer?
+Does openSession() read that answer, so a terminal failure closes every later session, and admit
+an Available session under the process lock before its native start, so a fallback committed
+first cancels that start?
+Do the admitted sessions share one availability that a terminal failure sets once, before any
+terminal status is reported or any teardown runs?
+Does the factory pass the application context and keep DefaultGraphicsRuntime internal?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §11.2–§11.3",
+  "design-rules/android/native-library.toml",
+  "comment-structures/kotlin/_template/runtime/",
+]
+do = [
+  "keep the primary export and the file pattern",
+  "expose the create(context) factory and keep the implementation internal",
+  "take every section from the referenced comment structure",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

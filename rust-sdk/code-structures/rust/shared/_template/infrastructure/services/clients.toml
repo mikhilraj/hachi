@@ -1,0 +1,856 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "clients"
+layer = "infrastructure"
+description = """
+Clients for the backend transport: HttpsBackendClient (the one reqwest client, timeouts, the
+bounded retry of an idempotency-keyed call, the token as a Secret<String> and the
+DeviceTokenRepository port) and BackendWsClient (the instruction stream through shared-websocket-infrastructure,
+reconnect, ping, idle close, delegating the token to HttpsBackendClient).
+"""
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One client per file: services/clients/{client_name}_client.rs ->
+# {Name}Client, re-exported from services/clients/mod.rs.
+name_pattern = "{Name}Client"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# A client clones a pool or a socket, never a connection; Debug is not derived
+# where the struct holds a Secret.
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(config: &GatewayConfig, gateway: std::sync::Arc<HttpsBackendClient>) -> Self"
+description = "Builds the client from the validated config and the one token owner; it opens no socket until the first call"
+
+[[methods.common]]
+name = "connect"
+visibility = "pub"
+signature = "pub async fn connect(&self) -> Result<WsStream, GatewayError>"
+description = "Opens the instruction stream with the bearer token and the protocol header, never a query parameter"
+
+[[methods.common]]
+name = "install_token"
+visibility = "pub"
+signature = "pub async fn install_token(&self, token: DeviceToken) -> Result<(), GatewayError>"
+description = "Stores a fresh device token: writes the DeviceTokenRepository row first, then the in-memory Secret; the SessionGateway adapter calls it after a successful PATH_SESSION_VERIFY"
+
+[[methods.common]]
+name = "forget_token"
+visibility = "pub"
+signature = "pub async fn forget_token(&self) -> Result<(), GatewayError>"
+description = "Clears the device token from the in-memory Secret and the persisted row; the 401 clear reuses it, and wipe calls it through the gateway-domain TokenForgetter port"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: reqwest only through shared_http_infrastructure, tungstenite only
+# through shared_websocket_infrastructure, tracing only through shared_observability_infrastructure, the
+# token only as the HttpsBackendClient that owns it; this client asks that
+# client for the Authorization value and never keeps a second copy. The client
+# maps technical failures to GatewayError and logs the detail; no token, URL
+# query or frame body is logged.
+[imports]
+std = []
+external = ["shared_api_application::constants::{HEADER_PROTOCOL_VERSION, PROTOCOL_VERSION}", "shared_gateway_domain::models::value_objects::DeviceToken", "shared_websocket_infrastructure::{ws_connect, WsMessage, WsStream}", "shared_observability_infrastructure::tracing"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use shared_gateway_infrastructure::..., use shared_gateway_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/infrastructure/services/clients/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/gateway/infrastructure/src/services/clients/backend_ws_client.rs
+//
+// One client per file, re-exported from services/clients/mod.rs:
+//     pub mod backend_ws_client;
+//     pub mod https_backend_client;
+//     pub use backend_ws_client::BackendWsClient;
+//     pub use https_backend_client::HttpsBackendClient;
+//
+// The WebSocket client owns the upgrade and the framing; the actor decides
+// what each frame means. The token has one owner, HttpsBackendClient, and this
+// client delegates the Authorization value and the 401 clear to it.
+
+use shared_api_application::constants::{HEADER_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use shared_websocket_infrastructure::{ws_connect, WsMessage, WsStream};
+
+use shared_gateway_domain::errors::GatewayError;
+
+use crate::models::config::GatewayConfig;
+use crate::services::clients::https_backend_client::HttpsBackendClient;
+
+/*
+Purpose: BackendWsClient opens and owns the SDK's one WebSocket connection to the backend
+instruction stream: it upgrades with the bearer token the HTTP client owns and the protocol
+header, sends a ping every WS_PING_INTERVAL_MS, closes an idle connection after
+WS_IDLE_TIMEOUT_MS and reconnects with backoff when the stream drops. It is transport only:
+InstructionStreamActor maps each frame to its one event, and no other code names tungstenite or
+a wire frame.
+
+Connection Rules:
+- Authorization: the HttpsBackendClient's bearer value and X-Protocol-Version on the upgrade
+  request; never a token in the query string and never a second in-memory copy
+- Ping every WS_PING_INTERVAL_MS; no frame for WS_IDLE_TIMEOUT_MS closes and reconnects
+- Reconnect uses the same backoff base and cap as the upload queue
+- A 401 on the upgrade clears the token through HttpsBackendClient and returns Unauthenticated;
+  a 426 returns UpdateRequired or ProtocolMismatch through that client's one fallthrough; no
+  failure is flattened with map_err(|_| Unavailable)
+- No acknowledgement frame is sent: the server protocol has none
+- A frame body is never logged; only its type name and the correlation id are
+
+Business Implications:
+- The instruction stream survives a tunnel change without user action
+- A dropped connection does not lose the tasks cache: the actor refreshes it on reconnect
+- The token never reaches a URL, a log, a second field or an error
+
+Usage Context:
+- src/wiring/sync_wiring.rs, which hands it to InstructionStreamActor
+- The actor's reconnect path
+
+Methods Overview:
+`connect()`: opens one stream or returns GatewayError
+`next_frame()`: reads one frame or None on a clean close
+`close()`: closes the stream and cancels the ping task
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: 26th-Oct-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct BackendWsClient {
+    /// The ws:// or wss:// URL derived from the environment's base URL
+    url: String,
+
+    /// The one token owner; this client keeps no copy of its own
+    gateway: std::sync::Arc<HttpsBackendClient>,
+}
+
+impl BackendWsClient {
+    /// Builds the client; it opens no socket until connect().
+    pub fn new(config: &GatewayConfig, gateway: std::sync::Arc<HttpsBackendClient>) -> Self {
+        Self {
+            url: config.ws_url(),
+            gateway,
+        }
+    }
+
+    /*
+    Purpose: Opens the WebSocket with the bearer token the HTTP client owns and the protocol
+    header. It runs once per connect or reconnect; the actor owns when to call it and how long
+    to wait.
+
+    Parameters:
+    - `&self`: the client holding the URL and the one token owner
+
+    Returns:
+    Ok(WsStream) on a 101 upgrade, or Err(GatewayError): Unauthenticated on 401, UpdateRequired
+    or ProtocolMismatch on 426, Unavailable on a transport failure.
+
+    Error Handling: A 401 makes the HTTP client reuse forget_token on both token copies,
+    logs a failed store clear, and returns Unauthenticated; a 426 goes through the client's one
+    fallthrough (APP_UPDATE_REQUIRED ->
+    UpdateRequired, anything else -> ProtocolMismatch); any other failure is Unavailable and the
+    actor reconnects with backoff.
+
+    Side Effects: Opens one socket; on 401, clears the token through HttpsBackendClient's
+    forget_token.
+
+    Performance: One upgrade, bounded by HTTP_TIMEOUT_MS.
+
+    Thread Safety: Takes &self; the client is Send + Sync, and one stream is owned by one actor.
+
+    Testing Support: A local test server accepts the upgrade and asserts the headers; a 401
+    fixture asserts the delegated clear.
+
+    Visibility: pub - InstructionStreamActor calls it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: 26th-Oct-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub async fn connect(&self) -> Result<WsStream, GatewayError> {
+        let headers = [
+            (HEADER_PROTOCOL_VERSION.to_owned(), PROTOCOL_VERSION.to_string()),
+            ("Authorization".to_owned(), self.gateway.authorization_header()?),
+        ];
+        match ws_connect(&self.url, &headers).await {
+            Ok(stream) => Ok(stream),
+            Err(error) => match error.status() {
+                Some(401) => Err(self.gateway.on_unauthorized().await),
+                Some(426) => Err(self.gateway.upgrade_error(error.body())),
+                _ => Err(GatewayError::Unavailable),
+            },
+        }
+    }
+
+    /*
+    Purpose: Reads the next frame from an open stream. It returns None on a clean close, an Err on
+    a transport failure, and the frame otherwise; the actor maps Text and Binary frames and
+    ignores Ping, Pong and Close beyond the reconnect decision.
+
+    Parameters:
+    - `stream: &mut WsStream`: the open stream
+
+    Returns:
+    Ok(Some(WsMessage)), Ok(None) on a clean close, or Err(GatewayError::Unavailable).
+
+    Side Effects: One read; it never writes a frame.
+
+    Performance: Awaits the next frame; the actor's idle timer closes a silent stream.
+
+    Thread Safety: The stream is owned by one actor task.
+
+    Testing Support: A scripted stream yields a LoanStatusChanged frame, then a close.
+
+    Visibility: pub - InstructionStreamActor calls it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The borrow of the stream lasts for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub async fn next_frame(
+        &self,
+        stream: &mut WsStream,
+    ) -> Result<Option<WsMessage>, GatewayError> {
+        stream
+            .next()
+            .await
+            .map_err(|_| GatewayError::Unavailable)
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE HTTPS BACKEND CLIENT
+# ============================================================
+[examples.https_backend_client]
+example = """
+// crates/shared/gateway/infrastructure/src/services/clients/https_backend_client.rs
+
+use std::sync::{Arc, RwLock};
+
+use shared_api_domain::{ERR_APP_UPDATE_REQUIRED, ERR_RATE_LIMITED};
+use shared_kernel_domain::ErrorCode;
+use shared_api_application::constants::{
+    DECISION_TIMEOUT_MS, HEADER_APP_VERSION, HEADER_CORRELATION_ID, HEADER_DEVICE_ID,
+    HEADER_IDEMPOTENCY_KEY, HEADER_PROTOCOL_VERSION, PATH_HANDSHAKE, PATH_HEALTH,
+    PATH_SHELVES_CLASSIFY, PATH_SHELVES_MATCH, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY,
+    PATH_STEPS_DECIDE, PROTOCOL_VERSION,
+};
+use shared_api_infrastructure::responses::{ApiResponse, ResponseStatus};
+use shared_async_infrastructure::tokio::time::{sleep, timeout};
+use shared_gateway_domain::errors::GatewayError;
+use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
+use shared_gateway_domain::models::value_objects::DeviceToken;
+use shared_http_infrastructure::reqwest;
+use shared_observability_infrastructure::tracing;
+use shared_secrets_infrastructure::Secret;
+
+use crate::constants::gateway_constants::{
+    CONNECT_MARGIN_MS, HTTP_TIMEOUT_MS, MAX_ATTEMPTS, RETRY_BASE_MS, RETRY_BUDGET_MS, RETRY_CAP_MS,
+};
+use crate::models::config::GatewayConfig;
+use crate::repositories::sqlite_device_token_repository::SqliteDeviceTokenRepository;
+
+/*
+Purpose: HttpsBackendClient is the one owner of the device token and of every HTTP call: it holds
+the reqwest client, the base URL, the one in-memory Secret<String> built from DeviceToken, the
+persisted token's DeviceTokenRepository port, the install's device id and app version, and the
+minimum app version the last handshake stored. A 401 clears both token copies through this one
+owner. Tests substitute a fake repository without changing a caller.
+
+Fields:
+- client: the one reqwest client with its timeouts
+- base_url: the environment's base URL
+- token: the one in-memory credential
+- tokens: the persisted token's port
+- device_id: the install's device id
+- app_version: the host app's version
+- min_app_version: the minimum app version the last handshake stored
+
+Business Implications:
+- A 401 clears the in-memory and the persisted token together
+- A token is never logged and never leaves through a Debug
+
+Usage Context:
+- HttpsGatewayAdapter and BackendWsClient
+- The session install step after login and verify_otp
+
+Methods Overview:
+`new()`: builds the client and takes the stored token
+`install_token()`: persists the row first, then the in-memory Secret
+`forget_token()`: clears the in-memory Secret first, then the row
+`on_unauthorized()`: the one 401 clear, still answering Unauthenticated
+`store_handshake_min_app_version()`: records the handshake's minimum version
+
+Generics: R is the DeviceTokenRepository the client persists through
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct HttpsBackendClient<R = SqliteDeviceTokenRepository>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
+    /// The one reqwest client with its timeouts
+    client: reqwest::Client,
+
+    /// The environment's base URL
+    base_url: String,
+
+    /// The one in-memory credential
+    token: RwLock<Option<Secret<String>>>,
+
+    /// The persisted token's port
+    tokens: Arc<R>,
+
+    /// The install's device id
+    device_id: String,
+
+    /// The host app's version
+    app_version: String,
+
+    /// The minimum app version the last handshake stored
+    min_app_version: RwLock<String>,
+}
+
+impl<R> HttpsBackendClient<R>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
+    /// Builds the client and takes the one in-memory copy of the stored token.
+    pub fn new(
+        config: &GatewayConfig,
+        tokens: Arc<R>,
+        stored: Option<DeviceToken>,
+        device_id: String,
+        app_version: String,
+    ) -> Result<Self, GatewayError> {
+        let client = shared_http_infrastructure::client_builder()
+            .build()
+            .map_err(|_| GatewayError::Unavailable)?;
+        Ok(Self {
+            client,
+            base_url: config.base_url().to_owned(),
+            token: RwLock::new(stored.map(|token| Secret::new(token.as_str().to_owned()))),
+            tokens,
+            device_id,
+            app_version,
+            min_app_version: RwLock::new(String::new()),
+        })
+    }
+
+    /// Installs a fresh token: the persisted row first, then the in-memory Secret.
+    pub async fn install_token(&self, token: DeviceToken) -> Result<(), GatewayError> {
+        self.tokens
+            .save(&token)
+            .await
+            .map_err(|_| GatewayError::Unavailable)?;
+        let mut guard = self.token.write().map_err(|_| GatewayError::Unavailable)?;
+        *guard = Some(Secret::new(token.as_str().to_owned()));
+        Ok(())
+    }
+
+    /// Clears the token's whole life: the in-memory Secret first, then the persisted row.
+    pub async fn forget_token(&self) -> Result<(), GatewayError> {
+        let lock_failed = match self.token.write() {
+            Ok(mut guard) => {
+                *guard = None;
+                false
+            }
+            Err(poisoned) => {
+                // A poisoned lock still owns the credential; clear it before reporting failure.
+                *poisoned.into_inner() = None;
+                true
+            }
+        };
+        let cleared = self.tokens.clear().await.map_err(|_| GatewayError::Unavailable);
+        if lock_failed {
+            return Err(GatewayError::Unavailable);
+        }
+        cleared
+    }
+
+    /// The one 401 clear: log any store-clear error with allow-listed fields only, and
+    /// unconditionally answer Unauthenticated (never hide a 401 behind Unavailable).
+    pub async fn on_unauthorized(&self) -> GatewayError {
+        if let Err(error) = self.forget_token().await {
+            tracing::warn!(
+                status = 401,
+                error_code = %error.error_code(),
+                "device token forget failed; still answering Unauthenticated"
+            );
+        }
+        GatewayError::Unauthenticated
+    }
+
+    /// Records the handshake's minimum version for a later 426.
+    pub fn store_handshake_min_app_version(&self, version: String) {
+        if let Ok(mut guard) = self.min_app_version.write() {
+            *guard = version;
+        }
+    }
+
+    /// The upgrade request's Authorization value; the WebSocket client delegates it here.
+    pub fn authorization_header(&self) -> Result<String, GatewayError> {
+        let token = self.token.read().map_err(|_| GatewayError::Unavailable)?;
+        let token = token.as_ref().ok_or(GatewayError::Unauthenticated)?;
+        Ok(format!("Bearer {}", token.expose()))
+    }
+
+    /// The one 426 fallthrough: APP_UPDATE_REQUIRED, or anything else as ProtocolMismatch.
+    pub fn upgrade_error(&self, body: &[u8]) -> GatewayError {
+        let min_app_version = self
+            .min_app_version
+            .read()
+            .map(|version| version.clone())
+            .unwrap_or_default();
+        decode_upgrade_error(body, min_app_version)
+    }
+
+    /// Sends one idempotency-keyed request and returns the success body bytes.
+    pub async fn post(
+        &self,
+        route_template: &str,
+        path: &str,
+        correlation_id: &shared_kernel_domain::CorrelationId,
+        idempotency_key: &shared_common_domain::models::types::primitives::IdempotencyKey,
+        body: RequestBody<'_>,
+    ) -> Result<Vec<u8>, GatewayError> {
+        // The retry budget starts once, at the call; every wait is charged to it. The call's
+        // deadline is absolute and bounds every send, every body read and every wait. Only the
+        // three decision calls add CONNECT_MARGIN_MS to the re-exported DECISION_TIMEOUT_MS;
+        // every other call is bounded by HTTP_TIMEOUT_MS alone.
+        let budget_start = std::time::Instant::now();
+        let timeout_ms = if matches!(
+            route_template,
+            PATH_STEPS_DECIDE | PATH_SHELVES_CLASSIFY | PATH_SHELVES_MATCH
+        ) {
+            DECISION_TIMEOUT_MS + CONNECT_MARGIN_MS
+        } else {
+            HTTP_TIMEOUT_MS
+        };
+        let deadline = budget_start
+            .checked_add(std::time::Duration::from_millis(timeout_ms))
+            .ok_or(GatewayError::Unavailable)?;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut request = self
+                .client
+                .post(format!("{}{path}", self.base_url))
+                .header(HEADER_PROTOCOL_VERSION, PROTOCOL_VERSION.to_string())
+                .header(
+                    HEADER_CORRELATION_ID,
+                    shared_id_infrastructure::to_hyphenated(correlation_id.as_bytes()),
+                )
+                .header(HEADER_DEVICE_ID, &self.device_id)
+                .header(HEADER_APP_VERSION, &self.app_version)
+                .header(
+                    HEADER_IDEMPOTENCY_KEY,
+                    shared_id_infrastructure::to_hyphenated(idempotency_key.as_bytes()),
+                );
+            let unauthenticated = matches!(
+                route_template,
+                PATH_HANDSHAKE | PATH_SESSION_LOGIN | PATH_SESSION_VERIFY | PATH_HEALTH
+            );
+            if !unauthenticated {
+                request = request.header("Authorization", self.authorization_header()?);
+            }
+            request = match &body {
+                RequestBody::Json(bytes) => request
+                    .header("Content-Type", "application/json")
+                    .body(bytes.to_vec()),
+                RequestBody::Multipart { request_json, grid_image } => {
+                    let form = reqwest::multipart::Form::new()
+                        .part(
+                            "request",
+                            reqwest::multipart::Part::text(request_json.clone())
+                                .mime_str("application/json")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        )
+                        .part(
+                            "grid_image",
+                            reqwest::multipart::Part::bytes(grid_image.to_vec())
+                                .mime_str("image/jpeg")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        );
+                    request.multipart(form)
+                }
+            };
+            let response = match within(deadline, request.send()).await {
+                Some(Ok(response)) => response,
+                // Connection loss or the deadline: retried only while budget and attempts last.
+                Some(Err(_)) | None => match next_attempt(attempt, budget_start, None) {
+                    Some(wait) => {
+                        sleep(wait).await;
+                        continue;
+                    }
+                    None => return Err(GatewayError::Unavailable),
+                },
+            };
+            let status = response.status().as_u16();
+            match status {
+                401 => {
+                    if unauthenticated {
+                        // These routes send no token, so there is nothing to clear. On verify a
+                        // 401 means the code was refused; the host asks for it again.
+                        return match route_template {
+                            PATH_SESSION_VERIFY => Err(GatewayError::CodeRefused),
+                            _ => Err(GatewayError::Unauthenticated),
+                        };
+                    }
+                    return Err(self.on_unauthorized().await);
+                }
+                426 => {
+                    let bytes = within(deadline, response.bytes())
+                        .await
+                        .ok_or(GatewayError::Unavailable)?
+                        .map_err(|_| GatewayError::MalformedResponse)?;
+                    return Err(self.upgrade_error(&bytes));
+                }
+                503 => match next_attempt(attempt, budget_start, None) {
+                    Some(wait) => sleep(wait).await,
+                    None => return Err(GatewayError::Unavailable),
+                },
+                200..=299 => {
+                    return within(deadline, response.bytes())
+                        .await
+                        .ok_or(GatewayError::Unavailable)?
+                        .map(|bytes| bytes.to_vec())
+                        .map_err(|_| GatewayError::MalformedResponse);
+                }
+                500..=599 => return Err(GatewayError::Unavailable),
+                _ => {
+                    let retry_after_s = retry_after_seconds(&response);
+                    let bytes = within(deadline, response.bytes())
+                        .await
+                        .ok_or(GatewayError::Unavailable)?;
+                    let error = decode_rejection(
+                        status, bytes.as_deref().unwrap_or_default(), retry_after_s,
+                    );
+                    if status != 429 || !matches!(error, GatewayError::Rejected { .. }) {
+                        return Err(error);
+                    }
+                    let Some(wait) = next_attempt(attempt, budget_start, retry_after_s) else {
+                        return Err(error);
+                    };
+                    sleep(wait).await;
+                }
+            }
+        }
+        // Every attempt above returns or retries; MAX_ATTEMPTS of retries ends here.
+        Err(GatewayError::Unavailable)
+    }
+}
+
+/// Runs one step of a call, a send or a body read, under the call's absolute deadline: None
+/// once the deadline has passed, so no step outlives the call's timeout.
+async fn within<T>(
+    deadline: std::time::Instant,
+    step: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    timeout(remaining, step).await.ok()
+}
+
+/// Reads the registry code only from the error arm of the contracts envelope.
+fn envelope_error_code(bytes: &[u8]) -> Option<String> {
+    let envelope = shared_serialization_infrastructure::from_json_slice::<ApiResponse<()>>(bytes)
+        .ok()?;
+    match (envelope.status, envelope.data, envelope.error) {
+        (ResponseStatus::Error, None, Some(error)) => Some(error.code),
+        _ => None,
+    }
+}
+
+fn decode_upgrade_error(bytes: &[u8], min_app_version: String) -> GatewayError {
+    if envelope_error_code(bytes).as_deref() == Some(ERR_APP_UPDATE_REQUIRED.as_str()) {
+        GatewayError::UpdateRequired { min_app_version }
+    } else {
+        GatewayError::ProtocolMismatch { min_app_version }
+    }
+}
+
+fn decode_rejection(status: u16, bytes: &[u8], retry_after_s: Option<u32>) -> GatewayError {
+    let code = envelope_error_code(bytes);
+    let registered = match status {
+        429 => rate_limited_code(code.as_deref().unwrap_or_default(), status),
+        _ => code.as_deref().ok_or(GatewayError::Unavailable)
+            .and_then(|text| registry_code(text, status)),
+    };
+    match registered {
+        Ok(code) => GatewayError::Rejected {
+            code,
+            retry_after_s: if status == 429 { retry_after_s } else { None },
+        },
+        Err(error) => error,
+    }
+}
+
+/// Resolves a body code to the registry constant. The registry must give the code exactly the
+/// HTTP status that carried it: an unregistered code, a device-only code (no http_status) and a
+/// code registered for another status are malformed on the wire.
+fn registry_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
+    shared_api_domain::ALL_ERROR_CODES
+        .iter()
+        .find(|entry| entry.code.as_str() == text)
+        .filter(|entry| entry.http_status == Some(status))
+        .map(|entry| entry.code)
+        .ok_or(GatewayError::MalformedResponse)
+}
+
+/// Resolves one 429 response's own code: an absent or unregistered code is RATE_LIMITED, a
+/// code the registry gives this status is kept, and a device-only code or one registered for
+/// another status is malformed.
+fn rate_limited_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
+    match shared_api_domain::ALL_ERROR_CODES
+        .iter()
+        .find(|entry| entry.code.as_str() == text)
+    {
+        None => Ok(ERR_RATE_LIMITED),
+        Some(entry) if entry.http_status == Some(status) => Ok(entry.code),
+        Some(_) => Err(GatewayError::MalformedResponse),
+    }
+}
+
+/// Returns the jittered delay of one attempt, capped by RETRY_CAP_MS and the remaining budget.
+/// Every step is saturating or checked, so no value wraps.
+fn retry_delay(attempt: u32, budget_start: std::time::Instant) -> std::time::Duration {
+    let elapsed_ms = u64::try_from(budget_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let remaining_ms = RETRY_BUDGET_MS.saturating_sub(elapsed_ms);
+    let backoff_ms = 1_u64
+        .checked_shl(attempt.saturating_sub(1))
+        .map_or(u64::MAX, |factor| RETRY_BASE_MS.saturating_mul(factor));
+    let ceiling_ms = RETRY_CAP_MS.min(backoff_ms).min(remaining_ms);
+    // The monotonic clock supplies the jitter here; the shared-id-infrastructure random source
+    // is the production source and needs no extra dependency in this example.
+    let jitter_ms = elapsed_ms.checked_rem(ceiling_ms).unwrap_or(0);
+    std::time::Duration::from_millis(jitter_ms)
+}
+
+/// Decides whether another attempt starts and how long to wait first: the larger of the
+/// jittered delay and a 429's Retry-After. None, so the caller stops, after the last attempt,
+/// once the retry budget is spent (a zero remainder included) or when the wait would not fit
+/// in what is left of it.
+fn next_attempt(
+    attempt: u32,
+    budget_start: std::time::Instant,
+    retry_after_s: Option<u32>,
+) -> Option<std::time::Duration> {
+    if attempt >= MAX_ATTEMPTS {
+        return None;
+    }
+    let remaining = std::time::Duration::from_millis(RETRY_BUDGET_MS)
+        .saturating_sub(budget_start.elapsed());
+    if remaining.is_zero() {
+        return None;
+    }
+    let delay = retry_delay(attempt, budget_start);
+    let wait = retry_after_s
+        .map(|seconds| std::time::Duration::from_secs(u64::from(seconds)))
+        .filter(|retry_after| *retry_after > delay)
+        .unwrap_or(delay);
+    (wait <= remaining).then_some(wait)
+}
+
+/// Reads Retry-After as whole seconds; an absent or unparsable header is None.
+fn retry_after_seconds(response: &reqwest::Response) -> Option<u32> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+}
+"""
+# ============================================================
+# EXAMPLES: THE BACKEND REQUEST BODY AND WIRE MAPPER
+# ============================================================
+[examples.request_body_and_task_wire_mapper]
+example = """
+// crates/shared/gateway/infrastructure/src/services/clients/https_backend_client.rs
+
+/*
+Purpose: RequestBody is the one request body the HTTPS client sends: JSON bytes for the plain
+calls, or a multipart body owning the serialized JSON and borrowing the gridded image. The HTTP
+client can rebuild each part for its bounded retries.
+
+Variants:
+- Json: a JSON request body
+- Multipart: the request JSON plus the optional image part
+
+Business Implications:
+- The grid image travels only in a multipart decision call
+- The client never builds a body with a String format
+
+Usage Context:
+- HttpsBackendClient's request builder
+- HttpsGatewayAdapter's grid-image decision call
+
+Methods Overview:
+None beyond the derived traits.
+
+Generics: None
+Lifetimes: The body borrows its bytes for the one call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub enum RequestBody<'a> {
+    /// A JSON request body
+    Json(&'a [u8]),
+
+    /// The request JSON plus the optional image part
+    Multipart {
+        /// The decision request JSON
+        request_json: String,
+
+        /// The encoded grid image
+        grid_image: &'a [u8],
+    },
+}
+
+/*
+Purpose: TaskWireMapper maps the gateway's task DTOs to the domain LoanView and back: it applies
+the per-enum Unknown rule, so an unknown wire status becomes None in the carrier and never a
+ProtocolMismatch. Both directions live in shared-gateway-infrastructure.
+
+Fields: none; the mapper is stateless.
+
+Business Implications:
+- One place maps the task wire shape
+- An unknown enum value never fails the request
+
+Usage Context:
+- HttpsGatewayAdapter's get_task and the list routes
+- The task cache refresher
+
+Methods Overview:
+`to_view()`: maps a task DTO to the domain view
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct TaskWireMapper;
+"""

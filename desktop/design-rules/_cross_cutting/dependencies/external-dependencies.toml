@@ -1,0 +1,135 @@
+# ============================================================
+# CROSS-CUTTING RULE: External dependencies
+# ============================================================
+# Applies to: every crate of desktop/. One external crate, one owner, one exact pin.
+# Source: desktop.md section 5, section 7.2; _cross_target cross-workspace-owners.toml.
+
+[metadata]
+rule_id = "external-dependencies"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["app", "commands", "core", "ipc", "platform", "build", "test"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "Every external crate has one owner, one exact pin and one purpose"
+description = """
+The shell keeps a deliberately small dependency set organized into nine strict 4-layer DDD
+capability crates under desktop/crates/shared/{capability}/{layer}/ (S-65). Each external crate is
+pinned exactly once in desktop/Cargo.toml [workspace.dependencies] and wrapped inside its
+designated capability layer crate (with serde/serde_json intentionally gated in two layer-isolated
+gates — shared-json-presentation for IPC wire DTOs and shared-json-infrastructure for C ABI JSON
+— both sharing one workspace pin so presentation and infrastructure never share a crate).
+thiserror is the stack's one named exception and is a direct dependency of every crate;
+tauri-build is a build-only dependency of src-tauri. No other external crate is added without a
+capability crate row, a workspace pin and a rule change.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+]
+
+[owners]
+shared_tauri_presentation = "tauri with features = [\"config-toml\", \"tray-icon\"] (builder, window, tauri::menu::*, tauri::tray::*, command macro, State, AppHandle; presentation and src-tauri only)"
+shared_tauri_infrastructure = "tokio (only the runtime primitives Tauri already uses: async_runtime::{install_handle, spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, Mutex, oneshot, timeout; shell-infrastructure and src-tauri handle installation only)"
+shared_json_presentation = "serde, serde_json (IPC wire DTOs in shell-presentation, xtask and tests; exposes #[doc(hidden)] pub use serde as __serde; S-65)"
+shared_json_infrastructure = "serde, serde_json (C ABI JSON codec in shell-infrastructure, src-tauri and tests; exposes #[doc(hidden)] pub use serde as __serde; S-65)"
+shared_platform_domain = "std + thiserror only (first-party OS ports: KeyStore, Notifier, Notice, Startup, SingleInstance, ForwardedLaunch, concrete Paths, PlatformError)"
+shared_platform_infrastructure = "windows, zbus, keyring, zeroize, getrandom (implements shared-platform-domain ports; shell-infrastructure and src-tauri only)"
+shared_logging_domain = "std only (first-party logging ports: ShellLog, ShellLogLine, LogField, LogLevel)"
+shared_logging_application = "shared-logging-domain only (presentation logging bridge re-exporting ShellLog, ShellLogLine, LogField, LogLevel for shell-presentation)"
+shared_logging_infrastructure = "tracing, tracing-subscriber, tracing-appender (implements ShellLog via init_log; shell-infrastructure and src-tauri only)"
+exceptions = "thiserror (every crate, no owner); tauri-build (src-tauri's build script only); tauri = { workspace = true } in src-tauri/Cargo.toml ONLY as a named macro-resolution dependency for generate_handler![] (direct `use tauri::` in src-tauri/src/ remains forbidden)"
+tauri_rule = "under desktop/crates/, tauri is a dependency of shared-tauri-presentation only; commands pass `root = \"shared_tauri_presentation::tauri\"` and all Rust source files import shared_tauri_presentation::tauri (never `use tauri::`)"
+serde_rule = "serde and serde_json are named only in the two S-65 layer-isolated gates shared-json-presentation and shared-json-infrastructure, both pinned via workspace = true and exposing `#[doc(hidden)] pub use serde as __serde;` for `#[serde(crate = ...)]`; no third crate in desktop/ names serde or serde_json"
+
+[pinning]
+home = "desktop/Cargo.toml [workspace.dependencies]"
+form = "one exact version per crate; no caret, tilde, wildcard, git URL or branch"
+member_form = "{ workspace = true } in every member manifest"
+tauri_release = "the exact Tauri 2.x release is pinned at generation [confirm] (S-25)"
+audit = "cargo audit reads desktop/Cargo.lock in the audit CI job; an advisory fails the job"
+new_crate = "a new external crate needs an owner, a facade, a registry row, a workspace pin and a compliance scan before its first use"
+
+[banned]
+http_clients = ["reqwest", "hyper", "ureq", "curl", "isahc", "surf", "awc"]
+websocket_clients = ["tokio-tungstenite", "tungstenite", "ws"]
+grpc_clients = ["tonic", "grpcio", "prost with a transport"]
+tauri_plugins = ["tauri-plugin-http", "tauri-plugin-updater", "tauri-plugin-shell", "every tauri-plugin-* that opens a socket, spawns a process or downloads a file"]
+tls = ["openssl", "native-tls", "rustls-native-certs", "rustls-platform-verifier"]
+general = ["anyhow", "async-trait", "rayon", "lazy_static", "once_cell (use std OnceLock/LazyLock)", "log (direct)", "env_logger", "serde or serde_json outside shared-json-presentation and shared-json-infrastructure", "tauri outside shared-tauri-presentation", "tokio outside shared-tauri-infrastructure", "a second tracing subscriber"]
+sdk = ["ads, push, third-party analytics, crash-reporting and payment-provider SDKs"]
+std = ["std::process::Command", "std::net", "std::thread::spawn outside shared-tauri-infrastructure's runtime", "std::sync::mpsc across an await"]
+reason = "the shell is not a client (L-07), has no TLS (L-12), and carries no third-party caller (S-18)"
+
+[enforcement]
+mechanical = "cargo xtask check compares every Cargo.toml and .rs file with dependency-owners.toml; a crate named outside its owner fails"
+boundaries = "just check-boundaries fails an HTTP/TLS/provider crate in the desktop scan roots"
+review = "a dependency addition is one change: the owner, the pin, the registry, the rule and the test together"
+no_override = "no [patch], [replace] or registry override; a pin moves by editing the workspace table"
+
+[quick_check]
+check = """
+- Does every external crate have exactly one owner crate?
+- Is the version pinned exactly once in [workspace.dependencies] and named with workspace = true?
+- Is tauri absent under desktop/crates/ outside shared-tauri-presentation and absent from `use` imports in all Rust source outside shared-tauri-presentation?
+- Is every HTTP, WebSocket, gRPC and TLS crate absent?
+- Is there no second serde owner, second tracing subscriber or second runtime?
+- Is every banned standard-library call outside the owner?
+"""
+
+[allowed_table]
+tauri = "shared-tauri-presentation (workspace features = [\"config-toml\", \"tray-icon\"]): the builder, window, tauri::menu::*, tauri::tray::* and command macro; never under desktop/crates/ outside shared-tauri-presentation (src-tauri/Cargo.toml carries the one named macro-resolution dependency for generate_handler![] with zero `use tauri::` in Rust source)"
+tokio = "shared-tauri-infrastructure: only the runtime primitives Tauri already uses (async_runtime::{install_handle, spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, Mutex, oneshot, timeout); no second runtime"
+serde = "shared-json-presentation (IPC wire DTOs) and shared-json-infrastructure (C ABI JSON codec): the two S-65 layer-isolated serde gates sharing one workspace pin, each exposing `#[doc(hidden)] pub use serde as __serde;` for `#[serde(crate = ...)]`"
+serde_json = "shared-json-presentation (IPC wire DTOs) and shared-json-infrastructure (C ABI JSON codec): one workspace pin, zero cross-layer coupling"
+windows = "shared-platform-infrastructure: the Credential Manager, the named mutex and pipe, the toast, the tray balloon and StartupTask"
+zbus = "shared-platform-infrastructure: the Secret Service and org.freedesktop.Notifications"
+keyring = "shared-platform-infrastructure: the KeyStore adapters implementing shared-platform-domain::KeyStore"
+zeroize = "shared-platform-infrastructure: zeroize_bytes for the 32-byte key"
+getrandom = "shared-platform-infrastructure: key generation and random_uuid_v4, the id source for local-read correlation ids"
+tracing = "shared-logging-infrastructure: the macros re-exported"
+tracing-subscriber = "shared-logging-infrastructure: the one subscriber"
+tracing-appender = "shared-logging-infrastructure: the rolling file"
+thiserror = "every crate, direct, no owner"
+tauri-build = "src-tauri's build.rs only"
+
+[forbidden_examples]
+code = '''
+// ❌ a member pins a version or names the wrapped crate.
+[dependencies]
+reqwest = "0.12"
+serde = "1"
+
+// ✅ the workspace pin and the owner facade.
+[dependencies]
+shared-json-presentation = { workspace = true }
+'''
+
+[review]
+new_crate = "an external crate without an owner, a pin and a rule is the finding"
+duplicate_owner = "a second serde, tracing or runtime owner is the finding"
+network = "an HTTP, WebSocket, gRPC or TLS crate is the finding"
+range = "a caret, tilde, wildcard, git URL or branch is the finding"
+member = "a version in a member manifest is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 5",
+  "folder-structures/dependency_owner.toml",
+  "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml",
+]
+do = [
+  "add the owner, the facade, the workspace pin and the registry row together",
+  "write one exact version, checked on the day it is pinned",
+  "run cargo xtask check after the change",
+]
+never = [
+  "add an HTTP, WebSocket, gRPC or TLS crate",
+  "add a second serde or tracing owner",
+  "write a version in a member manifest",
+]

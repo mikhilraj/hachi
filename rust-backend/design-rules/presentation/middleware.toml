@@ -1,0 +1,100 @@
+# ============================================================
+# DESIGN RULE: Middleware
+# ============================================================
+# Path: crates/{module}/presentation/src/middleware/
+# Shared path: crates/shared/{module}/presentation/src/middleware/
+
+[metadata]
+rule_id = "middleware"
+layer = "presentation"
+category = "middleware"
+
+[cross_cutting]
+inherit_from = ["_presentation_layer_rules.toml"]
+
+[middleware_rules]
+cross_cutting_http_concerns = "Auth, logging, CORS, rate limiting"
+no_business_logic = "Technical HTTP concerns only"
+framework_via_owner = "Request/Next/Response/StatusCode come from shared_web_presentation::axum; request logging runs through the first-party StructuredLogger port in shared_observability_application (implemented on tracing in shared_observability_infrastructure and injected by the composition root; presentation never imports tracing or infrastructure, S-65)"
+logging_fields = "logging_middleware logs only fields of _cross_target observability-correlation.toml [log_field_allowlist]: correlation_id, status and duration_ms. It never logs the method or the raw URI, because a query string can carry personal data (security-privacy.toml), and it never logs a header or a body"
+cors = "cors_middleware reads the origin allow-list from AppState's CorsConfig (seeded by CORS_DEVELOPMENT_ORIGIN in development and read from {PROJECT}_CORS_ALLOWED_ORIGINS otherwise), plus CORS_ALLOWED_METHODS, CORS_ALLOWED_HEADERS and CORS_EXPOSED_HEADERS from presentation constants; it echoes an allowed origin only (never a wildcard when the request may carry Authorization or credentials), exposes X-Correlation-Id, Retry-After, Deprecation and X-Protocol-Version, builds header values with HeaderValue::from_str and never unwraps. The layer wraps the whole /api/v1 tree, so the client tree and the staff tree both answer preflights: the two web apps and the browser-extension background (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) are the callers that send an Origin header; a host permission never bypasses the preflight (B3, L-149, S-17)."
+rate_limiting = "L-137: every limit answers ApiError::TooManyRequests { retry_after_s } with the registry's RATE_LIMITED code (429 and Retry-After), never a bare StatusCode, and retry_after_s is the time left in the window rounded up, never a constant. The presentation middleware keeps only the per-IP and per-user limits: login start (PATH_SESSION_LOGIN) and OTP verify (PATH_SESSION_VERIFY) are 20 per 10 min per client IP, and every other authenticated client route is 120 per min per user. The login per-phone-hash limit (5 per 10 min) and the per-challenge wrong-code limit (5 wrong codes, then spent) are checked by the application's LoginAttemptPort where the phone hash and the challenge are known, not here. Keys are the principal UserId, or the L-137 client IP scoped to its route class so a session start and an OTP verify from one address get separate 20-per-10-min buckets, never a raw phone number. The limits are presentation constants; the composition root passes the per-phone and per-challenge values to the application adapter. The counters live in the backend's existing store if a rule names one; no rule does, so the template uses an in-process store behind a lock with a note that a multi-instance deployment needs a shared store, and every check sweeps a bounded batch of expired buckets, each on its own stored window, so a 60-second check never evicts a 600-second bucket. The Wear sign-in routes of S-54 follow the same layering: the companion exchange (PATH_SESSION_COMPANION) and the begin route (PATH_DEVICE_AUTHORIZATIONS) take the OTP-verify bucket (20 per 10 min per client IP, each route class keyed separately), while the authenticated PATH_SESSION_COMPANION_TOKENS, PATH_DEVICE_AUTHORIZATION_APPROVE and PATH_DEVICE_AUTHORIZATION_DESCRIBE take the 120-per-min per-user bucket. The poll route (PATH_DEVICE_AUTHORIZATION_TOKEN) buffers the small body before the handler and applies two buckets to the SHA-256 of the device code: RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_DEVICE_PER_WINDOW = 140 per 10 min (a full 600 s authorization at 5 s is 120) and the looser RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_IP_PER_WINDOW = 600 per 10 min per client IP; a malformed body cannot name a code, so only the address ceiling applies and the handler answers its 400. The 5-wrong-approval-attempts-per-10-min-per-user limit is checked by the application's shared Postgres DeviceApprovalPort where the submitted user code is compared, keyed by the principal UserId and never by the code; the separate describe budget is 10 per 10 min per user through the same RateLimiter, keyed UserScoped so it never touches the approval window. Every Wear credential response carries Cache-Control: no-store and Pragma: no-cache through one middleware"
+rate_limit_storage = "In-process is the default for the presentation RateLimiter and LoginAttemptPort because new-project-setup.toml records no Redis and no shared-cache-infrastructure capability; if a later rule names a store, the same ports swap the implementation without touching the middleware or use cases. By contrast, the device-approval per-user wrong-code counter (DeviceApprovalPort, S-54) is backed by the shared Postgres table `device_approval_windows` so approval attempt limits hold across replicas (matching presentation/constants.toml and infrastructure/repositories.toml expired_row_sweep)."
+client_ip = "The client IP is the socket peer address, or, when {PROJECT}_TRUSTED_PROXY_HOPS is set, the address that many hops from the right of X-Forwarded-For; any other forwarded value is ignored. There is no LOCALHOST fallback: bootstrap/serve.rs serves the router with into_make_service_with_connect_info::<SocketAddr>() and there is no start-up probe; a request that reaches client_ip without ConnectInfo answers 500 through ApiError and logs one error line, never a shared bucket. An IP enters a limiter key only as that address and is never logged"
+staff_sign_in = "The staff sign-in route is the one unauthenticated staff-tree route: its application use case delegates to shared-identity-infrastructure, which verifies the OpenID Connect ID token through shared-oidc-infrastructure behind shared-oidc-domain ports (issuer, audience, signature via JWKS, expiry, nonce), maps the subject to a staff principal the backend holds, and issues the backend's own short-lived opaque staff bearer. No provider token is ever an API bearer; the route answers through the same ApiError envelope, and the console holds the staff bearer in memory only ([staff_oidc_sign_in])."
+webhook_auth = "Signature verification for an inbound vendor webhook is a per-vendor middleware/{vendor}_webhook_auth_middleware.rs layer (from_fn_with_state) on that vendor's hooks sub-router, implementing that vendor's own scheme; it may buffer the body with shared_web_presentation::axum::body::to_bytes under the body limit, verifies through the MacVerifier port in shared_crypto_application (implemented in constant time in shared_crypto_infrastructure and wired by {module}_wiring.rs), rebuilds the request and passes the bytes on; a failure is ApiError::Unauthorized { code: ERR_UNAUTHENTICATED }. The handler keeps Json<..>/Form<..> -> into_command (no extractor reads the body); the verifier state ({Vendor}WebhookVerifier, with a redacting Debug) is defined in the presentation crate and built by {module}_wiring.rs from infrastructure config"
+media_worker_webhook_auth = "The media worker has its own middleware/media_worker_webhook_auth_middleware.rs on SCOPE_HOOKS_MEDIA_WORKER. It buffers the body with shared_web_presentation::axum::body::to_bytes and verifies the one canonical message stated in python-worker security/redaction-handoff.toml [signed_handoff] (L-121): METHOD + \"\\n\" + the FULL request PATH + \"\\n\" + TIMESTAMP + \"\\n\" + DELIVERY_ID + \"\\n\" + BODY. The verifier takes the full original path from axum's OriginalUri extension (shared_web_presentation::axum::extract::OriginalUri), never request.uri() after nesting has stripped the scope, so the layer may sit on the nested router and the signed path is still exactly SCOPE_HOOKS_MEDIA_WORKER + PATH_HOOK_*, never the relative PATH_HOOK_* alone: the configured media-worker base URL carries no path (L-126(6)). The verifier is built by {worker_contract_module}_wiring.rs from the worker-contract module's infrastructure config; the webhook secret and MacVerifier port reach it on MediaWorkerWebhookVerifier state (with a redacting SecretString), so presentation imports no infrastructure key, no crypto crate and no environment constant. It verifies in constant time via MacVerifier and refuses a timestamp outside SIGNATURE_TOLERANCE_SECONDS = 300. HEADER_WORKER_DELIVERY_ID is required and part of the signed message; it is passed to the handler so the repository de-duplicates a retry. The four HEADER_WORKER_* names this verifier uses (signature, timestamp, delivery id and correlation id) and SIGNATURE_TOLERANCE_SECONDS live in {worker_contract_module}_domain::constants (backend/crates/{worker_contract_module}/domain/src/constants/{worker_contract_module}_constants.rs) and are re-exported to presentation strictly through {worker_contract_module}_application::constants (presentation -> application -> domain; S-65), so the middleware never imports domain or the control client. A missing, stale or mismatched signature is ApiError::Unauthorized { code: ERR_UNAUTHENTICATED } before any handler runs. Both this verifier and the control signer reproduce the one canonical vector of python-worker [signed_handoff.canonical_vector] (POST /hooks/media-worker/transcript-segment, timestamp 1700000000, delivery id delivery-0001, secret test-webhook-secret) and its fixed 248efecd82c1d2d041347197d259b693c75dcb65227f67f93f1178e8679cbc39: the test signature_matches_the_canonical_vector asserts it, and the worker's tests/contract/test_signing_vector.py reads the same values. The verifier struct MediaWorkerWebhookVerifier has a redacting Debug and is built by {worker_contract_module}_wiring.rs from infrastructure config. The one backend home of the pure std-only canonical-message builder is backend/crates/{worker_contract_module}/domain/src/models/value_objects/worker_canonical_message.rs (imported directly by infrastructure's control signer backend/crates/{worker_contract_module}/infrastructure/src/services/clients/pipecat_worker_client.rs) and re-exported to presentation strictly through {worker_contract_module}_application::dtos::worker_canonical_message (presentation -> application -> domain; S-65), mirroring how HEADER_WORKER_* and SIGNATURE_TOLERANCE_SECONDS are shared: this verifier calls that shared builder and checks the same fixed vector, rather than defining a second message or importing infrastructure."
+control_signing = "The backend signs every control call it makes to the worker with the same one canonical message (L-121), using the call module's infrastructure constant ENV_WORKER_CONTROL_SECRET, a different key from the webhook secret. PipecatWorkerClient mints one HEADER_WORKER_DELIVERY_ID per start, stop or health call and reuses it on every retry. It signs the concrete CONTROL_PATH_* (/internal/worker/...) with every template segment substituted — a stop signs /internal/worker/media-sessions/<the session_id start returned>, never the literal {session_id} — and never a relative PATH_HOOK_*, with SIGNATURE_TOLERANCE_SECONDS = 300 on both sides. It sets HEADER_WORKER_SIGNATURE, HEADER_WORKER_SIGNATURE_TIMESTAMP, HEADER_WORKER_DELIVERY_ID, HEADER_WORKER_PROTOCOL_VERSION and HEADER_WORKER_CORRELATION_ID on every call; the five HEADER_WORKER_* names are imported from {worker_contract_module}_domain::constants (backend/crates/{worker_contract_module}/domain/src/constants/{worker_contract_module}_constants.rs). HEADER_WORKER_CORRELATION_ID carries the same X-Correlation-Id value as the wire crate's HEADER_CORRELATION_ID, so the infrastructure client sends it without importing shared-api-presentation. The worker answers 401 WORKER_CONTROL_UNAUTHENTICATED or 503 WORKER_PROTOCOL_MISMATCH on a failed check. The client keeps the test signature_matches_the_canonical_vector over the one vector of python-worker [signed_handoff.canonical_vector] (secret test-webhook-secret, method POST, path /hooks/media-worker/transcript-segment, timestamp 1700000000, delivery id delivery-0001, body -> 248efecd82c1d2d041347197d259b693c75dcb65227f67f93f1178e8679cbc39), with the worker's tests/contract/test_signing_vector.py reading the same values."
+
+# ============================================================
+# STAFF SIGN-IN THROUGH OPENID CONNECT (L-152; change request B4)
+# ============================================================
+# Staff do not use the phone-OTP flow: the console runs the authorization-code flow with PKCE
+# against the company identity provider and the backend exchanges the verified ID token for its
+# own opaque staff bearer. The console never sends the provider token as the API bearer.
+
+[staff_oidc_sign_in]
+route = "POST the staff sign-in route (/api/v1/staff/auth/sign-in) under SCOPE_STAFF_AUTH in shared-identity-presentation; an unauthenticated staff-tree route (the only one), answered by shared-identity-presentation."
+request = "StaffSignInRequest { id_token: String, nonce: String } (a backend DTO, never a wire type); the console runs the authorization-code flow with PKCE itself, sends the ID token and the nonce it minted, and holds code_verifier and state in memory for the redirect only (react-web.md §10.3)."
+verification = "shared-identity-infrastructure verifies the ID token through shared-oidc-infrastructure (behind shared-oidc-domain ports): issuer, audience (the console's client id), signature against the provider's JWKS, expiry with a small leeway, and the nonce the console sent. A failure is 401 UNAUTHENTICATED and discloses nothing; a provider outage is 503 BACKEND_UNAVAILABLE."
+principal = "A verified subject maps to a staff principal the backend holds (staff_principals: subject, display name, role, disabled flag). An unknown or disabled subject is 401 UNAUTHENTICATED (no new registry code and no disclosure that the subject exists). The subject is never trusted from a claim that was not verified."
+session = "The backend issues its own opaque, short-lived staff bearer (a staff_sessions row) and returns StaffSignInResponse { staff_token, expires_at_ms }; every staff route keeps the one opaque-bearer mechanism of the client tree (a SessionVerifier lookup, never a JWT). The provider token is dropped after the exchange and never stored or logged."
+session_lifetime = "The staff session lifetime is a backend configuration value; its exact duration and the identity provider's details carry [confirm] (S-34) until the ledger records them."
+cookies = "No cookie and no server-side browser session: the staff bearer is held in memory by the console and sent as Authorization: Bearer (L-149). The console's sign-in POST is a CORS request, allowed by [middleware_rules] cors."
+owner = "shared-oidc-infrastructure (crates/shared/oidc/infrastructure/, implementing shared-oidc-domain ports; S-65) is the one owner of openidconnect 4.0.1, default-features = false, used by shared-identity-infrastructure only; the firewall allows no other crate to name it."
+timeouts = "The JWKS fetch and the verification run under shared-http-infrastructure's timeout, never a per-request std timeout; a stale JWKS is refreshed on an unknown key id at most once per request."
+
+[example]
+code = """
+// crates/shared/identity/presentation/src/middleware/bearer_auth_middleware.rs
+// axum types (State, Request, Next, Response) are imported from
+// shared_web_presentation: use shared_web_presentation::axum::...; never axum directly.
+use shared_api_application::constants::{
+    ERR_BACKEND_UNAVAILABLE, ERR_TOKEN_EXPIRED, ERR_UNAUTHENTICATED,
+};
+use shared_identity_application::dtos::BearerToken;
+use shared_identity_application::errors::SessionError;
+use shared_web_presentation::axum::extract::{Request, State};
+use shared_web_presentation::axum::middleware::Next;
+use shared_web_presentation::axum::response::Response;
+
+use crate::endpoints::handlers::AppState;
+use crate::responses::errors::ApiError;
+
+// Registered on the protected routes with
+// router.layer(shared_web_presentation::axum::middleware::from_fn_with_state(
+//     state.clone(),
+//     auth_middleware,
+// ))
+pub async fn auth_middleware(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    // Validate the bearer token through the SessionVerifier port in AppState
+    let token = shared_web_presentation::bearer_token(request.headers())
+        .map(|raw| BearerToken::new(raw.to_string()))
+        .ok_or(ApiError::Unauthorized {
+            code: ERR_UNAUTHENTICATED,
+        })?;
+    let principal = state
+        .session_verifier
+        .verify(&token)
+        .await
+        .map_err(|error| match error {
+            SessionError::Unknown => ApiError::Unauthorized {
+                code: ERR_UNAUTHENTICATED,
+            },
+            SessionError::Revoked | SessionError::Expired => ApiError::Unauthorized {
+                code: ERR_TOKEN_EXPIRED,
+            },
+            SessionError::Unavailable => ApiError::ServiceUnavailable {
+                code: ERR_BACKEND_UNAVAILABLE,
+            },
+        })?;
+
+    // Set the user context: the opaque Principal (user, role, device, session) for the extractors
+    request.extensions_mut().insert(principal);
+    Ok(next.run(request).await)
+}
+"""

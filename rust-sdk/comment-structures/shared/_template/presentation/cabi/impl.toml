@@ -1,0 +1,179 @@
+# Presentation Cabi Impl Comment Structure
+# Structure for the /* */ block above an inherent impl of shared-cabi-presentation: the callback
+# registration's methods (admit, finish, replace, close, release), the status newtype's accessors,
+# and the buffer helper that turns a Rust value into a {c_prefix}_buf_t (from_vec).
+
+[metadata]
+layer = "presentation"
+category = "cabi"
+element_type = "impl"
+comment_format = "multi_line_block"  # /* */
+line_prefix = ""  # No asterisk on each line - clean format
+description = "Header comment for a C ABI impl: the handle rules it enforces, the one place ownership and draining are decided, and why every method stays behind the extern C boundary rather than becoming a symbol"
+
+[format]
+comment_style = "/* */"
+placement = "above_declaration"
+max_lines = 45
+prefer_single_line = false
+
+# Section 1: Purpose
+[[sections]]
+order = 1
+name = "Purpose"
+required = true
+type = "text"
+min_words = 40
+description = "What the impl provides for the ABI: the handle's construction and drain logic, the status accessor, the buffer helpers. State that no method here is exported as a symbol — the `extern \"C\"` functions are the surface, and the impl is what they call."
+example = """Provides the handle's own machinery: `admit()` admits one host call and hands it the installed
+table, `replace()` is the whole transaction behind `_set_callbacks`, and `close()` decides whether
+`_free` releases the handle now or the last guard does. None of these methods is a symbol: the
+`extern "C"` functions of `cabi/function.toml` are the surface, and this impl is the logic behind
+them, which is what lets it be unit-tested without a C host."""
+
+# Section 2: Implementation Type
+[[sections]]
+order = 2
+name = "Implementation Type"
+required = true
+type = "text"
+min_words = 12
+description = "That the impl is inherent on a `#[repr(C)]` type, why the methods are not trait methods (no trait fits a C handle), and that the methods are `pub(crate)` so the crate's `extern \"C\"` functions are their only callers."
+example = """An inherent impl on `{c_prefix}_core_t`, with every method `pub(crate)`: the crate's `extern "C"`
+functions are
+the only callers, so no Rust consumer outside the crate can hold or drain a handle. There is no
+trait to
+implement: a C handle's lifecycle is this crate's own contract, not a Rust abstraction."""
+
+# Section 3: Handle Rules
+[[sections]]
+order = 3
+name = "Handle Rules"
+required = true
+type = "list"
+item_prefix = "- "
+description = "The invariants the impl enforces, each as a rule: one live core per process, any thread may call, `_free(NULL)` is a no-op, an external `_free` returns only at quiescence, `_free` from the delivering thread defers, `_set_callbacks` publishes only after its drain and answers CONFLICT from the delivering thread, and `_shutdown` makes every later call answer SHUT_DOWN."
+example = """
+- One live core per process: a second `_new` answers `CONFLICT` (`CORE_ALREADY_CREATED`)
+- Any thread may call any verb; the handle is internally synchronised with one `Mutex` and one
+  `Condvar` over the callback registration
+- `_free(NULL)` is a no-op; `_free` closes callback admission and, outside a callback, returns
+  only after every admitted callback has returned; from the delivering thread it marks the handle
+  for release and returns at once
+- `_set_callbacks` closes admission, drains and only then publishes the copied table; a drain
+  timeout keeps the previous table; from the delivering thread it answers `CONFLICT` and changes
+  nothing
+- `_shutdown` delegates to `{Project}Core::shutdown` and closes callback admission without
+  draining; every later status-returning call answers `SHUT_DOWN`
+"""
+
+
+# Section 4: FFI Boundary
+[[sections]]
+order = 4
+name = "FFI Boundary"
+required = true
+type = "text"
+min_words = 20
+description = "Where the impl stops and the boundary starts: it takes Rust values and returns Rust values, and the `extern \"C\"` function on top converts pointers, catches unwinds and maps errors to statuses. State that the impl contains no `unsafe` pointer dereference of its own."
+example = """The impl works in Rust values: it receives an `Arc<dyn CoreHandle>`, returns a `Result<(),
+CoreError>` and
+never dereferences a raw pointer, because the `extern "C"` function above it has already validated
+and turned the pointers into references. That keeps the unsafe code in one thin layer, where every
+block
+carries a `// SAFETY:` line, and keeps the handle's logic testable from Rust."""
+
+# Section 5: Panic Safety
+[[sections]]
+order = 5
+name = "Panic Safety"
+required = true
+type = "text"
+min_words = 12
+description = "Why the impl carries no `catch_unwind`: the boundary above wraps the whole body, so a panic in a method is caught there and returned as PANIC. State that a method which could panic on an invariant names it, because the catch is a backstop and not a design."
+example = """No `catch_unwind` here: the `extern "C"` function that calls a method wraps its whole body, so a
+panic is
+caught at the boundary, where a status-returning export returns `{C_PREFIX}_STATUS_PANIC` and a
+`void` one contains it. That makes the catch a backstop, not a design: a method that could panic
+on an invariant (a poisoned `Mutex` after another thread's panic) states it here, and the
+boundary turns it into a status rather than an unwind."""
+
+# Section 6: Helper Methods
+[[sections]]
+order = 6
+name = "Helper Methods"
+required = true
+type = "list"
+item_format = "`{helper}()`: {what it isolates and why it must be one function}"
+description = "The private helpers of the impl and the invariant each isolates: the admission decision with its table copy, the replacement transaction, the release decision, the buffer allocation. A helper that must run exactly once is called out as such."
+example = """
+`admit()`: the one admission decision, taken with the table copy in the same critical section,
+so no host call can use a table that was replaced under it
+`replace()`: the whole transaction of `_set_callbacks` (close admission, drain within the grace,
+publish or roll back), so a failed replacement cannot leave a half-installed table
+`close()`: the one release decision, so `_free` and the last guard cannot both release the handle
+or both skip it
+`release()`: takes the handle's pointer with `swap`, so the box is dropped exactly once
+`from_vec()`: the one allocation of a `{c_prefix}_buf_t`, an exact-length boxed slice, so every
+buffer has the same owner and the same zeroing free
+"""
+
+
+# Section 7: Thread Safety
+[[sections]]
+order = 7
+name = "Thread Safety"
+required = true
+type = "text"
+min_words = 18
+allow_none = false
+description = "Which state the impl synchronizes and with what: the one `Mutex` over the callback table, the admission state and the in-flight count, the `Condvar` that signals a change, and the static live-handle slot every verb acquires the state through. State that no lock is held across a call into the host, because the table is copied at admission, and name the bound of each wait."
+example = """The impl synchronizes one registration: a `Mutex` over the installed callback table, the
+admission state and the in-flight count, a `Condvar` signalled when admission changes and when the
+last admitted call returns, and the `LIVE_HANDLES` slot every verb acquires its own `Arc` from.
+The table is copied at admission and the lock is released before any host call, so a callback
+never runs holding it, and a released state is dropped only after the lock is given back.
+`_set_callbacks` and `_free` close admission before they wait, so a steady event stream cannot
+hold a drain open. The drain of `_set_callbacks` stops at `SET_CALLBACKS_DRAIN_GRACE_MS` from
+entry and rolls back; an external `_free` waits with no timeout; `_free` takes the state out of
+the slot first, so no verb acquires it again and exactly one holder drops the slot's reference."""
+
+
+# Section 8: Testing Support
+[[sections]]
+order = 8
+name = "Testing Support"
+required = true
+type = "text"
+min_words = 18
+description = "How the impl is tested from Rust, without a C host: a fake `CoreHandle` behind the trait, a test for each handle rule, a test that `_free` from the delivering thread defers, a test that an external `_free` returns only at quiescence, and a test that a timed-out `_set_callbacks` keeps the previous table. State which body runs under `catch_unwind` in the test."
+example = """A fake `CoreHandle` implements the trait and records `shutdown`; one test per handle rule asserts
+the
+status and the state after the call: `_free` called from the delivering thread, an external
+`_free` that returns only after the in-flight callback has returned, a `_set_callbacks` that
+publishes only after its drain, and a `replace()` with a millisecond grace that times out, keeps
+the previous table and restores its admission. The panic case is tested through the `extern "C"`
+wrapper, which is the body that runs under `catch_unwind`, so the impl's tests need no C host and
+no header."""
+
+
+# Section 9: Generics
+[[sections]]
+order = 9
+name = "Generics"
+required = true
+type = "text"
+min_words = 1
+allow_none = true
+none_meaning = "No generic parameters"
+description = "Generic parameters of the impl. A `#[repr(C)]` handle cannot be generic, so the answer is always `None`; the `CoreFactory` trait's object safety is what keeps the construction hook non-generic."
+example = """
+None - a `#[repr(C)]` handle cannot be generic, and the factory hook returns a `&'static dyn
+CoreFactory`"""
+
+[guidelines]
+no_symbols_in_the_impl = true
+unsafe_only_in_the_boundary = true
+table_copied_before_any_call = true
+drain_decided_once = true
+no_stakeholder_block = true

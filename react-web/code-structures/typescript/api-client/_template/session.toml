@@ -1,0 +1,1051 @@
+# ============================================================
+# Session Code Structure
+# ============================================================
+# The bearer: a closure, an optional expiry, a device id, an optional token-store port, the
+# authorize hook the client reads and a clear that drops only the token.
+# Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
+# _cross_target design-rules and the comment structures of this folder.
+
+[metadata]
+category = "session"
+layer = "api-client"
+description = '''
+The bearer: a closure, an optional expiry, a device id, an optional token-store port, the
+authorize hook the client reads and a clear that drops only the token.
+'''
+typescript_type = "class"
+file_pattern = "Session.ts"
+primary_export = "Session"
+owner = "web/packages/api-client/src/session"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import { HEADER_DEVICE_ID } from "@{project}/generated-types";
+
+const AUTHORIZATION_HEADER = "Authorization";
+const BEARER_SCHEME = "Bearer";
+
+export type SessionState =
+  | { readonly kind: "signedOut"; readonly reason?: "expired" }
+  | { readonly kind: "signedIn"; readonly expiresAtMs?: number };
+
+export type SessionTokenStore = {
+  load(): Promise<string | undefined>;
+  save(token: string): Promise<void>;
+  clear(): Promise<void>;
+};
+
+export type SessionOptions = {
+  readonly tokenStore?: SessionTokenStore;
+};
+
+export class Session {
+  #token: string | null = null;
+  #expiresAtMs: number | null = null;
+  #deviceId: string | null = null;
+  #generation = new AbortController();
+  #writes: Promise<void> = Promise.resolve();
+  #state: SessionState = { kind: "signedOut" };
+  #listeners = new Set<(state: SessionState) => void>();
+
+  public constructor(private readonly options: SessionOptions = {}) {}
+
+  public get state(): SessionState {
+    return this.#state;
+  }
+
+  public get generationSignal(): AbortSignal {
+    return this.#generation.signal;
+  }
+
+  public async restore(): Promise<void> {
+    const generation = this.#generation;
+    await this.#writes;
+    const token = await this.options.tokenStore?.load();
+    if (generation === this.#generation && typeof token === "string" && token.length > 0) {
+      this.#transition({ kind: "signedIn" }, () => {
+        this.#token = token;
+      });
+    }
+  }
+
+  public persisted(): Promise<void> {
+    return this.#writes;
+  }
+
+  public beginLogin(): AbortSignal {
+    return this.#transition({ kind: "signedOut" }, () => {
+      this.#dropToken();
+      this.#deviceId = crypto.randomUUID();
+    });
+  }
+
+  public beginSignOut(detach?: () => void): AbortSignal {
+    return this.#transition({ kind: "signedOut" }, () => this.#dropToken(), detach);
+  }
+
+  public setToken(token: string, expiresAtMs?: number): void {
+    const state: SessionState =
+      expiresAtMs === undefined ? { kind: "signedIn" } : { kind: "signedIn", expiresAtMs };
+    this.#transition(state, () => {
+      this.#token = token;
+      this.#expiresAtMs = expiresAtMs ?? null;
+      this.#persist((store) => store.save(token));
+    });
+  }
+
+  public clear(): void {
+    this.#transition({ kind: "signedOut" }, () => this.#dropToken());
+  }
+
+  public authorize(headers: Headers): Headers {
+    if (this.#token !== null && this.#isExpired()) {
+      this.#dropExpiredToken();
+    }
+    if (this.#deviceId !== null) {
+      headers.set(HEADER_DEVICE_ID, this.#deviceId);
+    }
+    if (this.#token !== null) {
+      headers.set(AUTHORIZATION_HEADER, `${BEARER_SCHEME} ${this.#token}`);
+    }
+    return headers;
+  }
+
+  public subscribe(listener: (state: SessionState) => void): () => void {
+    this.#listeners.add(listener);
+    listener(this.#state);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  #isExpired(): boolean {
+    return this.#expiresAtMs !== null && Date.now() >= this.#expiresAtMs;
+  }
+
+  #dropExpiredToken(): void {
+    this.#transition({ kind: "signedOut", reason: "expired" }, () => this.#dropToken());
+  }
+
+  #dropToken(): void {
+    this.#token = null;
+    this.#expiresAtMs = null;
+    this.#persist((store) => store.clear());
+  }
+
+  #transition(state: SessionState, commit: () => void, detach?: () => void): AbortSignal {
+    const ended = this.#generation;
+    const current = new AbortController();
+    this.#generation = current;
+    commit();
+    this.#state = state;
+    try {
+      detach?.();
+    } finally {
+      ended.abort();
+      this.#notify(state);
+    }
+    return current.signal;
+  }
+
+  #persist(write: (store: SessionTokenStore) => Promise<void>): void {
+    const store = this.options.tokenStore;
+    if (store === undefined) {
+      return;
+    }
+    const run = (): Promise<void> => write(store);
+    const next = this.#writes.then(run, run);
+    void next.catch(() => undefined);
+    this.#writes = next;
+  }
+
+  #notify(state: SessionState): void {
+    for (const listener of this.#listeners) {
+      if (this.#state !== state) {
+        return;
+      }
+      listener(state);
+    }
+  }
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = [
+  "SessionState",
+  "SessionTokenStore",
+  "SessionOptions",
+]
+barrel = '''
+export { Session } from "./session/Session";
+export type { SessionOptions, SessionState, SessionTokenStore } from "./session/Session";
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["@{project}/*", "relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+first_party = "the generated X-Device-Id header constant only"
+
+relative = "none: the session holds no key or storage module"
+
+[imports.forbidden]
+paths = [
+  "localStorage",
+  "sessionStorage",
+  "IndexedDB",
+  "document.cookie",
+  "a token in a URL",
+  "a token in the state",
+]
+reason = '''
+The layer, package and owner rules of this target forbid the entry. Session.ts never touches a
+storage API; the one permitted sessionStorage use is the staff OIDC redirect module's one-time
+PKCE code_verifier, state and nonce.
+'''
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/api-client/_template/session/"
+use_comment_structure = true
+elements = [
+  "file",
+  "type",
+  "union",
+  "method",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Bounded Context",
+  "Team",
+  "Properties",
+  "Invariants",
+  "Variants",
+  "Unknown Handling",
+  "Rendering",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
+design_rules = [
+  ".code-generation-config/stack/react-web/design-rules/api-client/session.toml",
+  ".code-generation-config/stack/react-web/design-rules/_cross_cutting/security-headers.toml",
+]
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Session Credential Holder
+Declares the session client: the bearer, its optional expiry and the per-sign-in device id live in
+private # fields, and a caller may supply a `SessionTokenStore` so the bearer is restored and
+persisted through that port; api-client itself never touches a cookie, localStorage or
+sessionStorage. authorize drops a token whose expiresAtMs has passed before it builds the headers,
+so an expired token never leaves the tab. Every sign-in, sign-out or expiry starts a new
+generation whose signal ends the operations of the previous one. A transition commits the new
+generation, its fields, its queued store write and its state before it aborts the old signal or
+notifies a subscriber, so no listener can interleave with it and the store's saves and clears run
+one at a time in call order. beginLogin and beginSignOut return the signal of the generation they
+started, so a flow checks the exact generation it owns. beginSignOut retires the bearer and runs
+the caller's teardown of the outgoing user's state before the old signal aborts, so no listener
+sees the outgoing bearer or cache. The staff console's one-time PKCE code_verifier, state and
+nonce are the only sessionStorage values, in their own redirect module.
+Components never read the token; they call authorize through api-client.
+
+## Provides
+- `Session`: the in-memory session holder of the bearer, its expiry, the device id and the
+  generation,
+- `SessionState`: the state the session gate subscribes to, without the token or the device id,
+- `SessionTokenStore`: the optional storage port for load, save and clear that keeps api-client
+  DOM-free, and
+- `SessionOptions`: the construction options, holding the optional token-store port the session
+  writes through.
+
+## Architecture Layer: API Client (package)
+## Bounded Context: api-client
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { HEADER_DEVICE_ID } from "@{project}/generated-types";
+
+/**
+ * The bearer header name, "Authorization" - set only by authorize, for a live token.
+ * Used by: Session.authorize, the only reader of the token
+ */
+const AUTHORIZATION_HEADER = "Authorization";
+
+/**
+ * The credential scheme, "Bearer" - the backend accepts no other scheme for a token.
+ * Used by: Session.authorize, which writes the Authorization header value
+ */
+const BEARER_SCHEME = "Bearer";
+
+/**
+ * Purpose:
+ * The observable state the session gate reads, as a closed union discriminated by `kind`: signed
+ * out, with `reason: "expired"` after an expiry drop, or signed in with an optional expiry.
+ * Neither variant carries the token or the device id; both stay in private # fields.
+ *
+ * Variants:
+ * - `{ kind: "signedOut"; reason? }`: no bearer is held; `reason` is `expired` only when
+ *   `authorize` dropped a token whose expiry had passed, so the gate runs the sign-out once,
+ * - `{ kind: "signedIn"; expiresAtMs? }`: a live bearer is held, with the backend's optional
+ *   expiry in epoch milliseconds.
+ *
+ * Unknown Handling:
+ * No value comes from the wire: only `Session` builds the state, so there is no generated
+ * `unknown` member to keep, and a third variant fails every exhaustive `switch` at build time.
+ *
+ * Rendering:
+ * `SessionGate` switches on `kind`: `signedOut` renders the route's sign-in fallback, and an
+ * `expired` reason also runs `onExpired` once; `signedIn` renders the protected children.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type SessionState =
+  /** Signed out: no bearer is held, and `reason` says whether an expiry drop caused it. */
+  | {
+      /** The discriminator of the signed-out branch, for which the gate renders its fallback. */
+      readonly kind: "signedOut";
+      /** Present only as `expired` when `authorize` dropped a token whose expiry had passed. */
+      readonly reason?: "expired";
+    }
+  /** Signed in: a live bearer is held, with the optional expiry the backend's answer gave. */
+  | {
+      /** The discriminator of the signed-in branch, for which the gate renders its children. */
+      readonly kind: "signedIn";
+      /** The optional expiry of the held bearer in epoch milliseconds, checked before requests. */
+      readonly expiresAtMs?: number;
+    };
+
+/**
+ * Purpose:
+ * The one storage port the session may use: load a stored bearer at start, save one when it is
+ * issued and clear it on sign-out. The port carries no browser type, so api-client stays DOM-free
+ * and the extension supplies the storage.session adapter.
+ *
+ * Properties:
+ * - `load`: resolves the stored bearer, or undefined when none is stored,
+ * - `save`: persists the bearer the backend issued, so a background worker that wakes can restore
+ *   it,
+ * - `clear`: removes the stored bearer on sign-out or expiry, so a restarted worker starts signed
+ *   out.
+ *
+ * Invariants:
+ * Only `Session` calls the port; a component never receives the bearer or the store, and the
+ * session never starts a write before the previous one has settled.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type SessionTokenStore = {
+  /** Resolves the stored bearer, or undefined when none is stored. */
+  load(): Promise<string | undefined>;
+  /** Persists the bearer the backend issued, so a background worker that wakes can restore it. */
+  save(token: string): Promise<void>;
+  /** Removes the stored bearer on sign-out or expiry, so a restarted worker starts signed out. */
+  clear(): Promise<void>;
+};
+
+/**
+ * Purpose:
+ * The construction options: the optional token store the session uses to restore and persist the
+ * bearer. An omitted store keeps the session in memory only, which is the web apps' default, so
+ * a page reload signs the user out.
+ *
+ * Properties:
+ * - `tokenStore`: the optional storage port that the extension background worker supplies for its
+ *   storage.session adapter.
+ *
+ * Invariants:
+ * The options are readonly; a session is never given a second store, and the store it was given
+ * is used for every write.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type SessionOptions = {
+  /** The optional storage port the extension background worker supplies for its adapter. */
+  readonly tokenStore?: SessionTokenStore;
+};
+
+/**
+ * Purpose:
+ * Holds the session for one app instance: the bearer and the per-login device id stay in private #
+ * fields, the state is observable, authorize adds the headers without ever throwing, and every
+ * credential change starts a new generation whose signal ends the previous generation's work.
+ *
+ * Properties:
+ * - `#token`: the backend's bearer, read only by authorize and never exposed to a component or a
+ *   log,
+ * - `#expiresAtMs`: the backend's expiry for the bearer, checked before every request,
+ * - `#deviceId`: the one per-login id minted by beginLogin and sent as X-Device-Id until the next
+ *   login,
+ * - `#generation`: the controller of the current credential generation; a transition replaces it
+ *   and then aborts the previous signal, so its fetches, retries and late `restore()` result stop,
+ * - `#writes`: the tail of the token-store write chain, so saves and clears run in call order,
+ * - `#state`: the observable signedOut or signedIn state that the session gate renders from on each
+ *   change,
+ * - `#listeners`: the session gate's subscribers, each called with every state change in the order
+ *   they joined,
+ * - `options`: the optional token-store port the constructor received and every queued write uses.
+ *
+ * Invariants:
+ * No component reads the token; clear leaves no token and no expiry and keeps the device id until
+ * beginLogin mints the next one; authorize drops an expired token before building the headers;
+ * a later store write never overtakes an earlier one; a transition is fully committed before an
+ * abort listener or a subscriber runs, a sign-out's teardown runs before either, and a listener's
+ * own transition supersedes it.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export class Session {
+  #token: string | null = null;
+  #expiresAtMs: number | null = null;
+  #deviceId: string | null = null;
+  #generation = new AbortController();
+  #writes: Promise<void> = Promise.resolve();
+  #state: SessionState = { kind: "signedOut" };
+  #listeners = new Set<(state: SessionState) => void>();
+
+  /**
+   * Purpose:
+   * Creates a session with the given options; an omitted store keeps the bearer in memory only,
+   * and a supplied store is read by `restore` and written by every credential change, one write
+   * at a time.
+   *
+   * Parameters:
+   * - `options`: the optional token-store port, an empty object by default, which keeps the session
+   *   in memory.
+   *
+   * Returns:
+   * A signed-out `Session` with no token, no device id and a fresh generation.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * None; the store is read by `restore` and written by `setToken` and `clear`.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread or the extension background worker, at startup.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public constructor(private readonly options: SessionOptions = {}) {}
+
+  /**
+   * Purpose:
+   * The current state, without the token or the device id, so the session gate and
+   * `useSyncExternalStore` can render signed-in or signed-out content from one snapshot that no
+   * component can use to read the bearer.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * The current `SessionState` object, the same reference until the next change.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * None.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread or the extension background worker, during render.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public get state(): SessionState {
+    return this.#state;
+  }
+
+  /**
+   * Purpose:
+   * The signal of the current credential generation. ApiClient binds every operation to the
+   * signal it reads at the start, so a sign-in, a sign-out or an expiry drop aborts that
+   * operation's fetch, body read and retry wait, and its late answer reaches no caller.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * The generation's `AbortSignal`; it aborts exactly once, when the next generation starts.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * None.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread or the extension background worker, at the start of every API operation.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public get generationSignal(): AbortSignal {
+    return this.#generation.signal;
+  }
+
+  /**
+   * Purpose:
+   * Loads the stored bearer once after construction, so a background worker that wakes reads the
+   * token from storage rather than a module-level copy; `authorize` stays synchronous. It awaits
+   * this session's queued writes first and stops on a failed one, so it never reads a token that a
+   * pending or failed clear left in the store.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * A promise that resolves when the stored token is loaded; nothing is saved.
+   *
+   * Errors:
+   * A failed queued save or clear rejects the promise before the store is read, and a failed load
+   * rejects it too; a missing token leaves the session signed out.
+   *
+   * Side Effects:
+   * Sets the private token, starts a new generation and moves to signedIn when the store returns
+   * one and no credential change happened while it loaded.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread or extension background worker, once on startup.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async restore(): Promise<void> {
+    const generation = this.#generation;
+    await this.#writes;
+    const token = await this.options.tokenStore?.load();
+    if (generation === this.#generation && typeof token === "string" && token.length > 0) {
+      this.#transition({ kind: "signedIn" }, () => {
+        this.#token = token;
+      });
+    }
+  }
+
+  /**
+   * Purpose:
+   * Resolves once every token-store write this session queued has settled, so the storage owner
+   * can await the final save or clear before it closes, reloads or hands the store to a fresh
+   * session. A storage-backed owner such as browser-extension's `backgroundSession` awaits it after
+   * every `setToken()` and `clear()`, so its acknowledgement waits for storage.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * A promise that resolves when the last queued write succeeded; immediately without a store.
+   *
+   * Errors:
+   * Rejects with the last queued write's failure, so the owner can retry `clear` or report that
+   * the stored bearer may remain; the owner's adapter logs a failure and rethrows it, so it
+   * reaches the owner here and a caller that never awaits sees no unhandled rejection.
+   *
+   * Side Effects:
+   * None; it starts no write of its own.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread or the extension background worker, after sign-out or before shutdown.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public persisted(): Promise<void> {
+    return this.#writes;
+  }
+
+  /**
+   * Purpose:
+   * Starts a login: mints the one X-Device-Id, resets the token and its expiry and starts a new
+   * generation, so the login and verify calls are unauthenticated but still carry the device id
+   * and no operation of the previous user survives.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * The new login generation's `AbortSignal`, captured before any listener runs; the sign-in flow
+   * checks this exact signal before its sign-in call and before `setToken`.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * Commits the new generation, the device id, the empty token and a queued store clear, then
+   * aborts the previous generation and only then notifies subscribers, so a listener's own
+   * transition is stored after this one and aborts the returned signal.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, at the start of a sign-in flow.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public beginLogin(): AbortSignal {
+    return this.#transition({ kind: "signedOut" }, () => {
+      this.#dropToken();
+      this.#deviceId = crypto.randomUUID();
+    });
+  }
+
+  /**
+   * Purpose:
+   * Starts a sign-out: retires the bearer, its expiry and its stored copy in a new cleanup
+   * generation and moves to `signedOut`, runs the caller's synchronous `detach` teardown of the
+   * outgoing user's state, and only then ends the outgoing generation and notifies subscribers,
+   * so no abort listener or subscriber ever sees the outgoing bearer or that state.
+   *
+   * Parameters:
+   * - `detach`: the optional synchronous teardown (`signOutNow` deletes the pending OIDC values,
+   *   cancels and clears the query cache, aborts the streams and starts the worker stop), run
+   *   after the bearer is retired and before any listener.
+   *
+   * Returns:
+   * The cleanup generation's `AbortSignal`; a later `beginLogin`, `setToken`, `clear`, expiry drop
+   * or second sign-out aborts it, and it is already aborted when `detach` itself started one.
+   *
+   * Errors:
+   * Rethrows what `detach` throws, after the outgoing generation ended and the subscribers were
+   * notified, so a failing teardown step never keeps the bearer or the outgoing generation alive.
+   *
+   * Side Effects:
+   * Commits the empty token, a store clear queued behind any pending save and the `signedOut`
+   * state, runs `detach`, then aborts the previous generation and notifies subscribers unless
+   * `detach` published a newer state.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, synchronously at the start of `signOutNow`, before its first await.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public beginSignOut(detach?: () => void): AbortSignal {
+    return this.#transition({ kind: "signedOut" }, () => this.#dropToken(), detach);
+  }
+
+  /**
+   * Purpose:
+   * Stores the backend's bearer and moves to `signedIn` in a new generation, so an operation that
+   * started before the sign-in can never be resent with this bearer, and queues the save behind any
+   * earlier store write.
+   *
+   * Parameters:
+   * - `token`: the backend's short-lived staff or user bearer that authorize adds as the
+   *   Authorization header,
+   * - `expiresAtMs`: the optional expiry from the response, in epoch milliseconds, checked before
+   *   each request.
+   *
+   * Returns:
+   * Nothing; the new state is published to the subscribers.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * Commits the token, its expiry, a save queued through the token store when one is set and the
+   * state, then aborts the previous generation and only then notifies subscribers, so a
+   * listener's `clear` is stored after it.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, when the sign-in or OIDC callback flow finishes.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public setToken(token: string, expiresAtMs?: number): void {
+    const state: SessionState =
+      expiresAtMs === undefined ? { kind: "signedIn" } : { kind: "signedIn", expiresAtMs };
+    this.#transition(state, () => {
+      this.#token = token;
+      this.#expiresAtMs = expiresAtMs ?? null;
+      this.#persist((store) => store.save(token));
+    });
+  }
+
+  /**
+   * Purpose:
+   * Empties the token and its expiry, starts a new generation and returns to `signedOut`; the
+   * per-login device id stays until `beginLogin` mints the next one, so `clear` owns only the
+   * token.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * Nothing; the new state is published to the subscribers.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * Commits the empty token and a store clear queued behind any pending save, then aborts the
+   * previous generation and only then notifies subscribers; a full sign-out goes through
+   * `beginSignOut`, whose caller (`signOutNow`) owns the streams, the query cache and the worker.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, when a caller drops the bearer without the sign-out's teardown step.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public clear(): void {
+    this.#transition({ kind: "signedOut" }, () => this.#dropToken());
+  }
+
+  /**
+   * Purpose:
+   * Drops a token whose expiry has passed, then adds X-Device-Id whenever the Session holds one
+   * and Authorization only when a held token is still valid; a login and a verify call therefore
+   * send X-Device-Id without a bearer.
+   *
+   * Parameters:
+   * - `headers`: the mutable header set the client is assembling for one attempt.
+   *
+   * Returns:
+   * The same header set, so the caller can chain the call.
+   *
+   * Errors:
+   * None - a missing or expired token is a signed-out request, not an exception.
+   *
+   * Side Effects:
+   * Mutates the passed header set only; when it drops an expired token it starts a new
+   * generation, queues a store clear and publishes a `signedOut` state with `reason: "expired"`.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread or extension background worker, synchronously before each request.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public authorize(headers: Headers): Headers {
+    if (this.#token !== null && this.#isExpired()) {
+      this.#dropExpiredToken();
+    }
+    if (this.#deviceId !== null) {
+      headers.set(HEADER_DEVICE_ID, this.#deviceId);
+    }
+    if (this.#token !== null) {
+      headers.set(AUTHORIZATION_HEADER, `${BEARER_SCHEME} ${this.#token}`);
+    }
+    return headers;
+  }
+
+  /**
+   * Purpose:
+   * Subscribes to the state: the listener is called once with the current state and again on
+   * every change, which is the contract `useSyncExternalStore` in the session gate relies on to
+   * re-render the signed-in and signed-out branches.
+   *
+   * Parameters:
+   * - `listener`: the callback the session gate passes, called with each new state.
+   *
+   * Returns:
+   * The unsubscribe function that removes exactly this listener.
+   *
+   * Errors:
+   * None.
+   *
+   * Side Effects:
+   * Registers the listener; the returned function removes it.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, from `SessionGate` while it is mounted.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public subscribe(listener: (state: SessionState) => void): () => void {
+    this.#listeners.add(listener);
+    listener(this.#state);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  /** Reports whether the held bearer's expiry has passed on the wall clock. */
+  #isExpired(): boolean {
+    return this.#expiresAtMs !== null && Date.now() >= this.#expiresAtMs;
+  }
+
+  /** Drops the expired token, clears any stored copy, keeps the device id and notifies once. */
+  #dropExpiredToken(): void {
+    this.#transition({ kind: "signedOut", reason: "expired" }, () => this.#dropToken());
+  }
+
+  /** Empties the bearer and its expiry and queues the store clear; the device id stays. */
+  #dropToken(): void {
+    this.#token = null;
+    this.#expiresAtMs = null;
+    this.#persist((store) => store.clear());
+  }
+
+  /** Commits a change in a new generation, runs `detach`, then aborts the old one and notifies. */
+  #transition(state: SessionState, commit: () => void, detach?: () => void): AbortSignal {
+    const ended = this.#generation;
+    const current = new AbortController();
+    this.#generation = current;
+    commit();
+    this.#state = state;
+    try {
+      detach?.();
+    } finally {
+      ended.abort();
+      this.#notify(state);
+    }
+    return current.signal;
+  }
+
+  /** Queues one store write behind every earlier one; a failure never blocks a later write. */
+  #persist(write: (store: SessionTokenStore) => Promise<void>): void {
+    const store = this.options.tokenStore;
+    if (store === undefined) {
+      return;
+    }
+    const run = (): Promise<void> => write(store);
+    const next = this.#writes.then(run, run);
+    void next.catch(() => undefined);
+    this.#writes = next;
+  }
+
+  /** Notifies each subscriber of a committed state until a listener publishes a newer one. */
+  #notify(state: SessionState): void {
+    for (const listener of this.#listeners) {
+      if (this.#state !== state) {
+        return;
+      }
+      listener(state);
+    }
+  }
+}
+'''
+
+private_method_example = '''
+  #transition(state: SessionState, commit: () => void, detach?: () => void): AbortSignal {
+    const ended = this.#generation;
+    const current = new AbortController();
+    this.#generation = current;
+    commit();
+    this.#state = state;
+    try {
+      detach?.();
+    } finally {
+      ended.abort();
+      this.#notify(state);
+    }
+    return current.signal;
+  }
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
+✅ One primary export `Session`, named; the barrel re-exports `Session` and `SessionState` by name?
+✅ The token and device id are private # fields; beginLogin mints the device id at login start?
+✅ authorize returns the same Headers, drops expired tokens and sets Authorization when live?
+✅ Does the expired drop publish reason "expired" so the gate runs signOutNow once?
+✅ Does clear drop only the token and its expiry, leaving the device id for beginLogin?
+✅ Does every credential change start a new generation whose generationSignal aborts the old one?
+✅ Does each transition commit its generation, fields, queued write and state before it aborts the
+   old signal or notifies, with beginLogin and beginSignOut returning the new generation's signal?
+✅ Does beginSignOut retire the bearer and run its detach teardown before the old signal aborts or a
+   subscriber runs, rethrowing a failed teardown only after both?
+✅ Does SessionState carry the union sections (Variants, Unknown Handling, Rendering)?
+✅ Do the store's saves and clears run one at a time in call order, each queued before its
+   transition notifies a subscriber, with persisted() exposing the last write's outcome and
+   restore() rejecting on a failed queued write before it loads?
+✅ The TSDoc sections of the element templates present, stakeholder include last?
+✅ No inline colour, size, duration, breakpoint or user-visible string?
+'''

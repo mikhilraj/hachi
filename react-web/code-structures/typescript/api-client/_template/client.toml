@@ -1,0 +1,2159 @@
+# ============================================================
+# API Client Code Structure
+# ============================================================
+# The one HTTP client: the envelope unwrap, the headers, the correlation id, the idempotency key,
+# the generated limit checks, the retry delegation, the session-401 hook and the ApiError hand-off.
+# It also declares the ApiTransport port a transport implements and the ApiOperation union derived
+# from it.
+# Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
+# _cross_target design-rules and the comment structures of this folder.
+
+[metadata]
+category = "client"
+layer = "api-client"
+description = '''
+The one HTTP client: the envelope unwrap, the headers, the correlation id, the idempotency key,
+the generated limit checks, the retry delegation, the 401 hook and the ApiError hand-off. It also
+declares the ApiTransport port that a transport implements and the derived ApiOperation union.
+'''
+typescript_type = "class"
+file_pattern = "ApiClient.ts, FetchTransport.ts, createApiClient.ts, apiClientHolder.ts, configureApiClient.ts, getApiClient.ts"
+primary_export = "ApiClient"
+owner = "web/packages/api-client/src/client"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import {
+  HEADER_DEPRECATION,
+  MAX_AUDIO_CHUNK_BYTES,
+  MAX_JSON_BODY_BYTES,
+  MAX_PAGE_SIZE,
+} from "@{project}/generated-types";
+
+import { ApiError } from "../errors/ApiError";
+import { toApiError } from "../errors/toApiError";
+import { buildHeaders } from "../headers/buildHeaders";
+import { newCorrelationId } from "../ids/newCorrelationId";
+import { newIdempotencyKey } from "../ids/newIdempotencyKey";
+import { withRetry } from "../retry/withRetry";
+import type { Session } from "../session/Session";
+
+const ACCEPT_HEADER = "Accept";
+const CONTENT_TYPE_HEADER = "Content-Type";
+const JSON_CONTENT_TYPE = "application/json";
+const NO_CONTENT_STATUS = 204;
+const UNAUTHORIZED_STATUS = 401;
+const UNAUTHENTICATED_CODE = "UNAUTHENTICATED";
+const TOKEN_EXPIRED_CODE = "TOKEN_EXPIRED";
+
+export type ApiClientOptions = {
+  readonly baseUrl: string;
+  readonly appVersion: string;
+  readonly appName?: "web" | "extension";
+  readonly fetch: typeof fetch;
+  readonly session: Session;
+  readonly transport?: ApiTransport;
+  readonly onDeprecated?: (route: string) => void;
+  readonly onUnauthorized?: () => void;
+};
+
+export type Page<T> = {
+  readonly data: T;
+  readonly nextCursor?: string;
+};
+
+export type ApiResult<T> = Promise<T>;
+
+export type ApiTransport = {
+  readonly listLoans: (request: Record<string, unknown>) => ApiResult<unknown>;
+  readonly decideApproval: (request: Record<string, unknown>) => ApiResult<unknown>;
+  readonly onEvent: (handler: (event: unknown) => void) => Promise<() => void>;
+  readonly setTrayLabels?: (request: Readonly<Record<string, string>>) => ApiResult<void>;
+};
+
+export type ApiOperation = keyof ApiTransport;
+
+type ApiRequest = {
+  readonly path: string;
+  readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
+  readonly query?: Readonly<Record<string, string | number | undefined>>;
+  readonly body?: unknown;
+  readonly correlationId?: string;
+  readonly idempotencyKey?: string;
+  readonly signal?: AbortSignal;
+};
+
+type StreamRequest = {
+  readonly path: string;
+  readonly accept: string;
+  readonly correlationId: string;
+  readonly signal?: AbortSignal;
+};
+
+type Envelope<T> = {
+  readonly data: T;
+  readonly nextCursor?: string;
+};
+
+type SuccessEnvelope<T> = {
+  readonly status: "success";
+  readonly data?: T;
+  readonly metadata?: { readonly next_cursor?: string };
+};
+
+type PreparedBody =
+  | { readonly kind: "none" }
+  | { readonly kind: "json"; readonly value: string }
+  | { readonly kind: "form"; readonly snapshot: Request };
+
+type OperationScope = {
+  readonly generation: AbortSignal;
+  readonly signal: AbortSignal;
+};
+
+type Operation = {
+  readonly url: URL;
+  readonly path: string;
+  readonly method: NonNullable<ApiRequest["method"]>;
+  readonly correlationId: string;
+  readonly idempotencyKey: string | undefined;
+  readonly body: PreparedBody;
+  readonly scope: OperationScope;
+};
+
+export class ApiClient implements ApiTransport {
+  readonly #baseUrl: URL | undefined;
+  readonly #httpOptions: ApiClientOptions | undefined;
+  #transport: ApiTransport | undefined;
+
+  public constructor(options?: ApiClientOptions) {
+    this.#httpOptions = options;
+    this.#baseUrl = options === undefined ? undefined : new URL(options.baseUrl);
+    this.#transport = options?.transport;
+  }
+
+  public static fromTransport(transport: ApiTransport): ApiClient {
+    const client = new ApiClient(undefined);
+    client.#transport = transport;
+    return client;
+  }
+
+  public setTransport(transport: ApiTransport): void {
+    this.#transport = transport;
+  }
+
+  public get generationSignal(): AbortSignal {
+    return this.options.session.generationSignal;
+  }
+
+  public listLoans(request: Record<string, unknown>): ApiResult<unknown> {
+    return this.requireTransport().listLoans(request);
+  }
+
+  public decideApproval(request: Record<string, unknown>): ApiResult<unknown> {
+    return this.requireTransport().decideApproval(request);
+  }
+
+  public onEvent(handler: (event: unknown) => void): Promise<() => void> {
+    return this.requireTransport().onEvent(handler);
+  }
+
+  public setTrayLabels(request: Readonly<Record<string, string>>): ApiResult<void> {
+    const transport = this.requireTransport();
+    return transport.setTrayLabels === undefined
+      ? Promise.resolve()
+      : transport.setTrayLabels(request);
+  }
+
+  private requireTransport(): ApiTransport {
+    if (this.#transport === undefined) {
+      throw new TypeError("ApiTransport is not configured; construct via createApiClient");
+    }
+    return this.#transport;
+  }
+
+  private get options(): ApiClientOptions {
+    if (this.#httpOptions === undefined) {
+      throw new TypeError("HTTP transport is not configured on a transport-only ApiClient");
+    }
+    return this.#httpOptions;
+  }
+
+  private requireBaseUrl(): URL {
+    if (this.#baseUrl === undefined) {
+      throw new TypeError("HTTP transport is not configured on a transport-only ApiClient");
+    }
+    return this.#baseUrl;
+  }
+
+  public async request<T>(request: ApiRequest): Promise<T> {
+    const envelope = await this.send<T>(request);
+    return envelope.data;
+  }
+
+  public async requestPage<T>(request: ApiRequest): Promise<Page<T>> {
+    const envelope = await this.send<T>(request);
+    return envelope.nextCursor === undefined
+      ? { data: envelope.data }
+      : { data: envelope.data, nextCursor: envelope.nextCursor };
+  }
+
+  public async openStream(request: StreamRequest): Promise<Response> {
+    const url = this.urlFor(request.path);
+    const scope = this.scopeFor(request.signal);
+    const headers = this.headersFor(request.correlationId, undefined);
+    headers.set(ACCEPT_HEADER, request.accept);
+    ensureCurrent(scope);
+    const response = await this.fetch(url, { method: "GET", headers, signal: scope.signal });
+    ensureCurrent(scope);
+    this.observe(response, request.path);
+    if (!response.ok) {
+      throw await this.failure(response, scope, request.correlationId);
+    }
+    return response;
+  }
+
+  private async send<T>(request: ApiRequest): Promise<Envelope<T>> {
+    const method = request.method ?? "GET";
+    const url = this.urlFor(request.path);
+    this.checkPageSize(request.query);
+    for (const [key, value] of Object.entries(request.query ?? {})) {
+      if (value !== undefined) {
+        url.searchParams.set(key, String(value));
+      }
+    }
+    const correlationId = request.correlationId ?? newCorrelationId();
+    const idempotencyKey =
+      method === "POST" ? request.idempotencyKey ?? newIdempotencyKey() : undefined;
+    const operation: Operation = {
+      url,
+      path: request.path,
+      method,
+      correlationId,
+      idempotencyKey,
+      body: this.prepareBody(url, method, request.body),
+      scope: this.scopeFor(request.signal),
+    };
+    return withRetry(() => this.attempt<T>(operation), {
+      method,
+      hasIdempotencyKey: idempotencyKey !== undefined,
+      signal: operation.scope.signal,
+    });
+  }
+
+  private async attempt<T>(operation: Operation): Promise<Envelope<T>> {
+    const headers = this.headersFor(operation.correlationId, operation.idempotencyKey);
+    ensureCurrent(operation.scope);
+    const response = await this.dispatch(operation, headers);
+    ensureCurrent(operation.scope);
+    this.observe(response, operation.path);
+    if (!response.ok) {
+      throw await this.failure(response, operation.scope, operation.correlationId);
+    }
+    if (response.status === NO_CONTENT_STATUS) {
+      return { data: undefined as T };
+    }
+    const text = await readBody(response, operation.scope.signal);
+    ensureCurrent(operation.scope);
+    const body = parseSuccess<T>(text);
+    const nextCursor = body.metadata?.next_cursor;
+    return typeof nextCursor === "string"
+      ? { data: body.data as T, nextCursor }
+      : { data: body.data as T };
+  }
+
+  private dispatch(operation: Operation, headers: Headers): Promise<Response> {
+    const { body, scope } = operation;
+    if (body.kind === "form") {
+      const attemptRequest = body.snapshot.clone();
+      headers.forEach((value, name) => {
+        attemptRequest.headers.set(name, value);
+      });
+      return this.fetch(attemptRequest, { signal: scope.signal });
+    }
+    if (body.kind === "json") {
+      headers.set(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE);
+    }
+    return this.fetch(operation.url, {
+      method: operation.method,
+      headers,
+      ...(body.kind === "json" ? { body: body.value } : {}),
+      signal: scope.signal,
+    });
+  }
+
+  private async failure(
+    response: Response,
+    scope: OperationScope,
+    sentCorrelationId: string,
+  ): Promise<ApiError> {
+    const body = decodeErrorBody(await readBody(response, scope.signal));
+    ensureCurrent(scope);
+    const error = toApiError(response, body, sentCorrelationId);
+    if (
+      response.status === UNAUTHORIZED_STATUS &&
+      (error.code === UNAUTHENTICATED_CODE || error.code === TOKEN_EXPIRED_CODE)
+    ) {
+      this.options.onUnauthorized?.();
+    }
+    return error;
+  }
+
+  private observe(response: Response, path: string): void {
+    if (response.headers.has(HEADER_DEPRECATION)) {
+      this.options.onDeprecated?.(path);
+    }
+  }
+
+  private scopeFor(signal: AbortSignal | undefined): OperationScope {
+    const generation = this.options.session.generationSignal;
+    return {
+      generation,
+      signal: signal === undefined ? generation : AbortSignal.any([signal, generation]),
+    };
+  }
+
+  private headersFor(correlationId: string, idempotencyKey: string | undefined): Headers {
+    return buildHeaders({
+      session: this.options.session,
+      correlationId,
+      appVersion: this.options.appVersion,
+      ...(this.options.appName === undefined ? {} : { appName: this.options.appName }),
+      ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    });
+  }
+
+  private prepareBody(
+    url: URL,
+    method: NonNullable<ApiRequest["method"]>,
+    body: unknown,
+  ): PreparedBody {
+    if (body === undefined) {
+      return { kind: "none" };
+    }
+    if (body instanceof FormData) {
+      checkAudioParts(body);
+      return { kind: "form", snapshot: new Request(url, { method, body }) };
+    }
+    const encoded = JSON.stringify(body);
+    if (encoded === undefined) {
+      throw new TypeError("The request body is not JSON-serialisable");
+    }
+    if (byteLength(encoded) > MAX_JSON_BODY_BYTES) {
+      throw new RangeError(
+        `The encoded body is ${byteLength(encoded)} bytes; the limit is MAX_JSON_BODY_BYTES`,
+      );
+    }
+    return { kind: "json", value: encoded };
+  }
+
+  private checkPageSize(query: ApiRequest["query"]): void {
+    const raw = query?.["page_size"];
+    if (raw === undefined) {
+      return;
+    }
+    const pageSize = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+      throw new RangeError(`page_size must be between 1 and MAX_PAGE_SIZE (${MAX_PAGE_SIZE})`);
+    }
+  }
+
+  private urlFor(path: string): URL {
+    const baseUrl = this.requireBaseUrl();
+    const url = new URL(path, baseUrl);
+    if (url.origin !== baseUrl.origin) {
+      throw new TypeError("Refusing a request to another origin");
+    }
+    return url;
+  }
+
+  private async fetch(input: URL | Request, init: RequestInit): Promise<Response> {
+    try {
+      return await this.options.fetch(input, init);
+    } catch (error: unknown) {
+      if (init.signal?.aborted === true || isAbortError(error)) {
+        throw ApiError.aborted();
+      }
+      throw ApiError.network();
+    }
+  }
+}
+
+function ensureCurrent(scope: OperationScope): void {
+  if (scope.generation.aborted) {
+    throw ApiError.aborted();
+  }
+}
+
+function checkAudioParts(body: FormData): void {
+  for (const value of body.values()) {
+    if (
+      value instanceof Blob &&
+      value.type.startsWith("audio/") &&
+      value.size > MAX_AUDIO_CHUNK_BYTES
+    ) {
+      throw new RangeError(
+        `The audio part is ${value.size} bytes; the limit is MAX_AUDIO_CHUNK_BYTES`,
+      );
+    }
+  }
+}
+
+function byteLength(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+async function readBody(response: Response, signal: AbortSignal): Promise<string> {
+  try {
+    return await response.text();
+  } catch (error: unknown) {
+    throw signal.aborted || isAbortError(error) ? ApiError.aborted() : ApiError.network();
+  }
+}
+
+function parseSuccess<T>(text: string): SuccessEnvelope<T> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw ApiError.parse();
+  }
+  if (!isSuccessEnvelope<T>(value)) {
+    throw ApiError.parse();
+  }
+  return value;
+}
+
+function decodeErrorBody(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+function isSuccessEnvelope<T>(value: unknown): value is SuccessEnvelope<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "status" in value &&
+    value.status === "success"
+  );
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = [
+  "ApiClientOptions",
+  "ApiOperation",
+  "ApiResult",
+  "ApiTransport",
+  "Page",
+]
+barrel = '''
+export { ApiClient } from "./client/ApiClient";
+export type {
+  ApiClientOptions,
+  ApiOperation,
+  ApiResult,
+  ApiTransport,
+  Page,
+} from "./client/ApiClient";
+export { createApiClient } from "./client/createApiClient";
+export { FetchTransport } from "./client/FetchTransport";
+export { configureApiClient } from "./client/configureApiClient";
+export { getApiClient } from "./client/getApiClient";
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["@{project}/*", "relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+first_party = "the generated Deprecation header constant and the three generated limits only"
+
+relative = "the header builder, the error class and mapper, the retry policy, the two id helpers and the one holder only"
+
+[imports.forbidden]
+paths = [
+  "a second fetch or a second HTTP wrapper",
+  "a token read outside the session",
+  "a telemetry call",
+]
+reason = '''
+The layer, package and owner rules of this target forbid the entry.
+'''
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/api-client/_template/client/"
+use_comment_structure = true
+elements = [
+  "file",
+  "type",
+  "method",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Bounded Context",
+  "Team",
+  "Properties",
+  "Invariants",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
+design_rules = [
+  ".code-generation-config/stack/react-web/design-rules/_cross_cutting/layer-dependencies.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/envelope.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/errors.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/idempotency.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/retries.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/session.toml",
+]
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/packages/api-client.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# API Client Class
+Declares the one HTTP client every app and package calls. It unwraps the wire envelope
+`{ status, data, metadata }`, returns `{ data, nextCursor }` for a paged call, mints the
+correlation id and a POST's Idempotency-Key when the caller supplied none, sends with the
+platform fetch, delegates retries to the one retry policy, checks the generated limits before the
+first send and maps every failure to ApiError. Each operation is bound to the session generation
+that started it: a sign-in, sign-out or expiry aborts its pending fetch, body read and retry wait,
+and a late answer from an ended generation reaches no caller and no session callback.
+
+## Provides
+- `ApiClient`: the client class with the typed transport operations and the HTTP calls,
+- `ApiClientOptions`: its construction options, fixed once in main.tsx before the first render of
+  the app,
+- `Page`: the paged result `{ data, nextCursor }` that requestPage returns for one page of a list,
+- `ApiResult`: the asynchronous result alias every transport operation returns, a promise that
+  rejects with ApiError,
+- `ApiTransport`: the typed operation port that FetchTransport and TauriTransport implement, one
+  member per operation,
+- `ApiOperation`: the operation union derived from the transport port, so a new member extends it
+  automatically.
+
+## Architecture Layer: API Client (package)
+## Bounded Context: api-client
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import {
+  HEADER_DEPRECATION,
+  MAX_AUDIO_CHUNK_BYTES,
+  MAX_JSON_BODY_BYTES,
+  MAX_PAGE_SIZE,
+} from "@{project}/generated-types";
+
+import { ApiError } from "../errors/ApiError";
+import { toApiError } from "../errors/toApiError";
+import { buildHeaders } from "../headers/buildHeaders";
+import { newCorrelationId } from "../ids/newCorrelationId";
+import { newIdempotencyKey } from "../ids/newIdempotencyKey";
+import { withRetry } from "../retry/withRetry";
+import type { Session } from "../session/Session";
+
+/**
+ * The Accept header name, "Accept" - a request asks for JSON, a stream for events.
+ * Used by: ApiClient's request and stream methods, which set the Accept header
+ */
+const ACCEPT_HEADER = "Accept";
+
+/**
+ * The Content-Type header name, "Content-Type" - set only when a JSON body is sent.
+ * Used by: ApiClient's request, which labels a JSON body for the backend
+ */
+const CONTENT_TYPE_HEADER = "Content-Type";
+
+/**
+ * The JSON media type, "application/json" - the only body and answer type of the wire.
+ * Used by: ApiClient, for the Accept and Content-Type headers of a JSON request
+ */
+const JSON_CONTENT_TYPE = "application/json";
+
+/**
+ * The no-content status, 204 - such an answer carries no envelope, so none is parsed.
+ * Used by: ApiClient's response handling, which resolves undefined for it
+ */
+const NO_CONTENT_STATUS = 204;
+
+/**
+ * The unauthenticated status, 401 - the only status that may call onUnauthorized.
+ * Used by: ApiClient's error handling for a request and for a stream
+ */
+const UNAUTHORIZED_STATUS = 401;
+
+/**
+ * The registry code UNAUTHENTICATED - one of the two 401 codes that end the session.
+ * Used by: ApiClient, which calls onUnauthorized for it before it throws
+ */
+const UNAUTHENTICATED_CODE = "UNAUTHENTICATED";
+
+/**
+ * The registry code TOKEN_EXPIRED - the other 401 code that ends the session.
+ * Used by: ApiClient, which calls onUnauthorized for it before it throws
+ */
+const TOKEN_EXPIRED_CODE = "TOKEN_EXPIRED";
+
+/**
+ * Purpose:
+ * The construction options of the one HTTP client: the backend origin, the build version, the
+ * platform fetch, the session that authorizes every request and the two callbacks the composition
+ * root wires, all fixed once in main.tsx before the first render.
+ *
+ * Properties:
+ * - `baseUrl`: the absolute backend origin every generated path is resolved against and compared
+ *   with,
+ * - `appVersion`: the build version that the X-App-Version header carries on every request and
+ *   stream,
+ * - `appName`: the client token, `web` by default and `extension` for the browser extension,
+ * - `fetch`: the platform fetch the client sends every attempt through, injectable in tests as a
+ *   stub,
+ * - `session`: the in-memory bearer holder and the generation signal every operation binds to,
+ * - `transport`: optional explicit `ApiTransport` override (defaults to `FetchTransport` in browser
+ *   apps),
+ * - `onDeprecated`: the development-only logger called with the route when a response carries a
+ *   Deprecation header,
+ * - `onUnauthorized`: the one session-401 callback, called before the throw only when a request
+ *   or a stream of the current session generation answers 401 with UNAUTHENTICATED or
+ *   TOKEN_EXPIRED; main.tsx wires it to `signOutNow`, not to `Session.clear`.
+ *
+ * Invariants:
+ * `baseUrl` is absolute https (or an http loopback URL in a development build) and `fetch` is
+ * the platform implementation outside tests; `onUnauthorized` receives no response, no token and
+ * no correlation id, and never runs for an answer from an ended session generation.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type ApiClientOptions = {
+  /** The absolute backend origin every generated path is resolved against and compared with. */
+  readonly baseUrl: string;
+  /** The build version that the X-App-Version header carries on every request and stream. */
+  readonly appVersion: string;
+  /** The client token, `web` by default and `extension` for the browser extension. */
+  readonly appName?: "web" | "extension";
+  /** The platform fetch the client sends every attempt through, injectable in tests as a stub. */
+  readonly fetch: typeof fetch;
+  /** The in-memory bearer holder and the generation signal every operation binds to. */
+  readonly session: Session;
+  /** Optional explicit `ApiTransport` override (defaults to `FetchTransport` in browser apps). */
+  readonly transport?: ApiTransport;
+  /** The development-only logger the client calls with the route of a deprecated response. */
+  readonly onDeprecated?: (route: string) => void;
+  /** The one session-401 callback, run once before the throw for the current generation only. */
+  readonly onUnauthorized?: () => void;
+};
+
+/**
+ * Purpose:
+ * One paged result: the envelope's decoded data plus the opaque next cursor when the server sent
+ * one. A last page carries no cursor, so a list hook stops asking for pages exactly when the
+ * server's metadata says the list has ended.
+ *
+ * Properties:
+ * - `data`: the generated page DTO the route returns, decoded from the success envelope's data
+ *   field,
+ * - `nextCursor`: the opaque cursor from ResponseMetadata, absent on the last page.
+ *
+ * Invariants:
+ * The cursor is passed through unchanged; the client never parses, rewrites or builds one, and an
+ * empty string is never invented for a missing cursor.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type Page<T> = {
+  /** The generated page DTO the route returns, decoded from the success envelope's data field. */
+  readonly data: T;
+  /** The opaque cursor from ResponseMetadata, absent on the last page. */
+  readonly nextCursor?: string;
+};
+
+/**
+ * Purpose:
+ * Asynchronous result alias returned by every `ApiTransport` operation, keeping transport
+ * signatures uniform across `FetchTransport` and `TauriTransport`, so a feature hook awaits the
+ * same shape whichever transport the composition root chose.
+ *
+ * Properties:
+ * - `T`: the operation's resolved payload type, the generated response DTO of that operation.
+ *
+ * Invariants:
+ * Always a `Promise<T>`; failures reject with `ApiError` rather than returning an error union, so
+ * a caller never inspects a success flag.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type ApiResult<T> = Promise<T>;
+
+/**
+ * Purpose:
+ * The typed operation surface a transport implements: one member per operation the feature layer
+ * calls, so the same features run behind the browser apps' fetch transport and the desktop app's
+ * Tauri transport without knowing which one answers.
+ *
+ * Properties:
+ * - `listLoans`: sends one list operation through the transport and resolves its generated result
+ *   unchanged,
+ * - `decideApproval`: sends one approval decision operation and resolves its generated result,
+ * - `onEvent`: subscribes one handler to the event channel and resolves the unsubscribe function,
+ * - `setTrayLabels`: the optional desktop-only command that updates the native tray menu's
+ *   translated labels.
+ *
+ * Invariants:
+ * A transport maps one operation to one call and never retries; the client owns retries,
+ * idempotency and the session. Request payloads are `Record<string, unknown>` (compatible with
+ * `@tauri-apps/api/core` invoke arguments) and narrow to generated operation types once exported;
+ * no wire type is declared here.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type ApiTransport = {
+  /** Sends one list operation through the transport and resolves its generated result unchanged. */
+  readonly listLoans: (request: Record<string, unknown>) => ApiResult<unknown>;
+  /** Sends one approval decision operation and resolves its generated result. */
+  readonly decideApproval: (request: Record<string, unknown>) => ApiResult<unknown>;
+  /** Subscribes one handler to the event channel and resolves the unsubscribe function. */
+  readonly onEvent: (handler: (event: unknown) => void) => Promise<() => void>;
+  /** The optional desktop-only command that updates the native tray menu's translated labels. */
+  readonly setTrayLabels?: (request: Readonly<Record<string, string>>) => ApiResult<void>;
+};
+
+/**
+ * Purpose:
+ * The closed set of operation names a transport implements, derived from the port so the union and
+ * the port can never disagree; the desktop shell's command table and the tests key their fixtures
+ * by these names.
+ *
+ * Properties:
+ * - `listLoans`, `decideApproval`, `onEvent` and `setTrayLabels`: the member names of
+ *   `ApiTransport`, one per operation the feature layer calls.
+ *
+ * Invariants:
+ * The union is derived, never restated; adding a member to `ApiTransport` extends `ApiOperation`
+ * in the same change.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type ApiOperation = keyof ApiTransport;
+
+/** One JSON or multipart request as a caller describes it, before any header is built. */
+type ApiRequest = {
+  readonly path: string;
+  readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
+  readonly query?: Readonly<Record<string, string | number | undefined>>;
+  readonly body?: unknown;
+  readonly correlationId?: string;
+  readonly idempotencyKey?: string;
+  readonly signal?: AbortSignal;
+};
+
+/** One fetch-streamed request: the generated path, the Accept value, the id and the signal. */
+type StreamRequest = {
+  readonly path: string;
+  readonly accept: string;
+  readonly correlationId: string;
+  readonly signal?: AbortSignal;
+};
+
+/** The unwrapped success: the decoded data and the next cursor of a paged answer. */
+type Envelope<T> = {
+  readonly data: T;
+  readonly nextCursor?: string;
+};
+
+/** The wire's success envelope as the server sends it, before the client unwraps it. */
+type SuccessEnvelope<T> = {
+  readonly status: "success";
+  readonly data?: T;
+  readonly metadata?: { readonly next_cursor?: string };
+};
+
+/** A body prepared once: none, encoded JSON, or the multipart snapshot each attempt clones. */
+type PreparedBody =
+  | { readonly kind: "none" }
+  | { readonly kind: "json"; readonly value: string }
+  | { readonly kind: "form"; readonly snapshot: Request };
+
+/** The session generation an operation started in, and the caller's signal linked to it. */
+type OperationScope = {
+  readonly generation: AbortSignal;
+  readonly signal: AbortSignal;
+};
+
+/** Everything one logical operation fixes before its first attempt and reuses on every retry. */
+type Operation = {
+  readonly url: URL;
+  readonly path: string;
+  readonly method: NonNullable<ApiRequest["method"]>;
+  readonly correlationId: string;
+  readonly idempotencyKey: string | undefined;
+  readonly body: PreparedBody;
+  readonly scope: OperationScope;
+};
+
+/**
+ * Purpose:
+ * The one HTTP client: it builds the URL from a generated path, checks the origin, mints the
+ * correlation id and a POST's key once, binds the operation to the session generation that
+ * started it, sends through the one header builder and retry policy, unwraps the envelope and
+ * maps every failure to ApiError.
+ *
+ * Properties:
+ * - `#baseUrl`: the parsed backend origin that every request URL must match before a bearer is
+ *   attached,
+ * - `#httpOptions`: the HTTP settings from the constructor, absent on a transport-only client that
+ *   has no fetch,
+ * - `#transport`: the operation transport that the typed methods delegate to, set at construction
+ *   or by `setTransport`.
+ *
+ * Invariants:
+ * The bearer is read only through the Session; a path on another origin is refused before any
+ * header is built; one idempotency key and one multipart snapshot are reused by every retry of
+ * the same POST; the body and page-size checks run once, before the first attempt; no attempt,
+ * answer or callback outlives the session generation its operation started in.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export class ApiClient implements ApiTransport {
+  readonly #baseUrl: URL | undefined;
+  readonly #httpOptions: ApiClientOptions | undefined;
+  #transport: ApiTransport | undefined;
+
+  /**
+   * Purpose:
+   * Initializes the client with optional HTTP settings and an optional operation transport. When
+   * settings are supplied, it parses the base URL immediately so later requests can check their
+   * destination against the configured origin.
+   *
+   * Parameters:
+   * - `options` (`ApiClientOptions`, optional): the HTTP configuration and optional operation
+   *   transport; when it is omitted the client has no HTTP path of its own.
+   *
+   * Returns:
+   * The new `ApiClient` instance with the supplied settings attached.
+   *
+   * Errors:
+   * Throws `TypeError` when the supplied base URL is invalid.
+   *
+   * Side Effects:
+   * None
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, during setup of the client instance.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public constructor(options?: ApiClientOptions) {
+    this.#httpOptions = options;
+    this.#baseUrl = options === undefined ? undefined : new URL(options.baseUrl);
+    this.#transport = options?.transport;
+  }
+
+  /**
+   * Purpose:
+   * Creates an `ApiClient` backed by an injected operation transport for hosts that supply their
+   * own implementation. Typed operations delegate to that transport, and the returned client has no
+   * HTTP configuration of its own.
+   *
+   * Parameters:
+   * - `transport` (`ApiTransport`): the implementation that will handle every typed operation of
+   *   the returned transport-only client.
+   *
+   * Returns:
+   * An `ApiClient` whose typed operations use the supplied transport.
+   *
+   * Errors:
+   * None
+   *
+   * Side Effects:
+   * None
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, during setup of the client instance.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public static fromTransport(transport: ApiTransport): ApiClient {
+    const client = new ApiClient(undefined);
+    client.#transport = transport;
+    return client;
+  }
+
+  /**
+   * Purpose:
+   * Attaches the operation transport used by the typed client methods. The composition root can
+   * attach the browser adapter after construction, and later calls to the typed methods use the
+   * most recently attached transport.
+   *
+   * Parameters:
+   * - `transport` (`ApiTransport`): the implementation the typed client operations use from this
+   *   call on, replacing any earlier one.
+   *
+   * Returns:
+   * Returns `void` after attaching the transport to this client.
+   *
+   * Errors:
+   * None
+   *
+   * Side Effects:
+   * Updates this client's operation transport for future typed calls.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, typically during setup of the client instance.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public setTransport(transport: ApiTransport): void {
+    this.#transport = transport;
+  }
+
+  /**
+   * Purpose:
+   * The signal of the session generation current at the call. A subscription that reconnects or
+   * reads many frames captures it once, at its start, and links it to its own signal, so a
+   * sign-in, sign-out or expiry ends the refetch, connect, read, delivery and backoff of a stream
+   * the previous user opened.
+   *
+   * Parameters:
+   * None.
+   *
+   * Returns:
+   * The current generation's `AbortSignal`; it aborts once, when the next generation starts.
+   *
+   * Errors:
+   * Throws `TypeError` on a transport-only client, which has no HTTP session.
+   *
+   * Side Effects:
+   * None - it reads the session's signal and starts nothing.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, once at the start of each stream subscription.
+   *
+   * Created_on: 7th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public get generationSignal(): AbortSignal {
+    return this.options.session.generationSignal;
+  }
+
+  /**
+   * Purpose:
+   * Delegates the loan-list query to the configured operation transport. Passes the request through
+   * as supplied so the transport can encode the filters and pagination fields in the format its
+   * backend expects.
+   *
+   * Parameters:
+   * - `request` (`Record<string, unknown>`): the loan filters and pagination fields to forward
+   *   unchanged to the configured transport.
+   *
+   * Returns:
+   * A promise of the loan-list data returned by the transport.
+   *
+   * Errors:
+   * Throws `TypeError` without a configured transport and propagates errors from the transport.
+   *
+   * Side Effects:
+   * Invokes the transport, which may send a network or IPC request.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The caller's thread, with the loan query handled asynchronously by the transport.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public listLoans(request: Record<string, unknown>): ApiResult<unknown> {
+    return this.requireTransport().listLoans(request);
+  }
+
+  /**
+   * Purpose:
+   * Delegates an approval decision to the configured operation transport. Forwards the request
+   * fields intact so that the transport can use the approval identifier to address the command and
+   * encode the decision for the backend.
+   *
+   * Parameters:
+   * - `request` (`Record<string, unknown>`): the approval identifier and decision fields to forward
+   *   unchanged to the configured transport.
+   *
+   * Returns:
+   * A promise of the approval result returned by the transport.
+   *
+   * Errors:
+   * Throws `TypeError` without a configured transport and propagates errors from the transport.
+   *
+   * Side Effects:
+   * Invokes the transport, which may submit the decision over HTTP or IPC.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The caller's thread, with the decision handled asynchronously by the transport.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public decideApproval(request: Record<string, unknown>): ApiResult<unknown> {
+    return this.requireTransport().decideApproval(request);
+  }
+
+  /**
+   * Purpose:
+   * Asks the configured operation transport to subscribe the supplied handler to backend events.
+   * The client forwards the handler and returns the transport's cleanup callback so the caller can
+   * release the subscription when it is finished.
+   *
+   * Parameters:
+   * - `handler` (`(event: unknown) => void`): the callback to invoke for each received event.
+   *
+   * Returns:
+   * A promise of the transport's cleanup callback for this subscription.
+   *
+   * Errors:
+   * Throws `TypeError` without a configured transport and propagates errors from the transport.
+   *
+   * Side Effects:
+   * Registers the handler through the transport and may open an event stream.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The caller's thread, with event delivery handled asynchronously by the transport.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public onEvent(handler: (event: unknown) => void): Promise<() => void> {
+    return this.requireTransport().onEvent(handler);
+  }
+
+  /**
+   * Purpose:
+   * Forwards translated tray labels when the configured transport implements the optional tray
+   * operation. On hosts whose transport has no tray operation, completes successfully without
+   * changing any labels or sending a transport request.
+   *
+   * Parameters:
+   * - `request` (`Readonly<Record<string, string>>`): the translated labels keyed by tray action,
+   *   passed unchanged to the transport's tray command.
+   *
+   * Returns:
+   * A promise that resolves when any supported tray update completes.
+   *
+   * Errors:
+   * Throws `TypeError` without a configured transport and propagates errors from the tray
+   * operation.
+   *
+   * Side Effects:
+   * May update native tray labels through the configured transport.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The caller's thread, with any native update handled by the transport.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public setTrayLabels(request: Readonly<Record<string, string>>): ApiResult<void> {
+    const transport = this.requireTransport();
+    return transport.setTrayLabels === undefined
+      ? Promise.resolve()
+      : transport.setTrayLabels(request);
+  }
+
+  /** Returns the configured operation transport, or throws when the client has none. */
+  private requireTransport(): ApiTransport {
+    if (this.#transport === undefined) {
+      throw new TypeError("ApiTransport is not configured; construct via createApiClient");
+    }
+    return this.#transport;
+  }
+
+  /** Returns the HTTP settings, or throws on a transport-only client that has no HTTP path. */
+  private get options(): ApiClientOptions {
+    if (this.#httpOptions === undefined) {
+      throw new TypeError("HTTP transport is not configured on a transport-only ApiClient");
+    }
+    return this.#httpOptions;
+  }
+
+  /** Returns the parsed backend origin, or throws on a transport-only client with no HTTP. */
+  private requireBaseUrl(): URL {
+    if (this.#baseUrl === undefined) {
+      throw new TypeError("HTTP transport is not configured on a transport-only ApiClient");
+    }
+    return this.#baseUrl;
+  }
+
+  /**
+   * Purpose:
+   * Sends a request through the HTTP client and unwraps the data from the response envelope.
+   * Uses the caller's generated response type and applies the common header, limit, session
+   * generation and retry policies before returning the data.
+   *
+   * Parameters:
+   * - `request`: the path, method, query, body, correlation id, key and signal.
+   *
+   * Returns:
+   * A promise of the decoded `data` in the successful response envelope.
+   *
+   * Errors:
+   * `ApiError`: `api` with status, code and details, `network` for a lost request or body,
+   * `aborted` for a cancelled call or an ended session generation, or `parse` for a malformed
+   * success body; a `RangeError` before the first send when the body or the page size exceeds its
+   * generated limit.
+   *
+   * Side Effects:
+   * Performs the request through the injected fetch and reads the session's bearer.
+   *
+   * Type Parameters:
+   * - `T`: the generated response type the caller names.
+   *
+   * Execution Context:
+   * The main thread; the fetch runs on the platform's network thread.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async request<T>(request: ApiRequest): Promise<T> {
+    const envelope = await this.send<T>(request);
+    return envelope.data;
+  }
+
+  /**
+   * Purpose:
+   * Sends a paged request through the HTTP client and unwraps the returned page data. Reads the
+   * continuation cursor from envelope metadata so callers can request the next page without
+   * inspecting the page payload.
+   *
+   * Parameters:
+   * - `request`: the same request shape as `request`, with `cursor` and `page_size` in query.
+   *
+   * Returns:
+   * A promise of `{ data, nextCursor }`; the cursor is absent on the last page.
+   *
+   * Errors:
+   * The same ApiError kinds as `request`, and the same `RangeError` for an over-limit page size.
+   *
+   * Side Effects:
+   * Performs the request through the injected fetch and reads the session's bearer.
+   *
+   * Type Parameters:
+   * - `T`: the generated page DTO the caller names.
+   *
+   * Execution Context:
+   * The main thread; the fetch runs on the platform's network thread.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async requestPage<T>(request: ApiRequest): Promise<Page<T>> {
+    const envelope = await this.send<T>(request);
+    return envelope.nextCursor === undefined
+      ? { data: envelope.data }
+      : { data: envelope.data, nextCursor: envelope.nextCursor };
+  }
+
+  /**
+   * Purpose:
+   * Opens a fetch-streamed response with the same origin check, request headers, session
+   * generation binding, deprecation observer and error mapping as a JSON request. Returns the
+   * response after headers arrive so the SSE reader can consume the body incrementally.
+   *
+   * Parameters:
+   * - `request`: the generated stream path, the Accept value, the correlation id and the signal.
+   *
+   * Returns:
+   * The successful `Response` whose body the reader consumes until the signal or session ends.
+   *
+   * Errors:
+   * `ApiError` - `api` for a non-2xx answer, `network`, `aborted` (a cancelled call or an ended
+   * session generation) or `parse`; a 401 with UNAUTHENTICATED or TOKEN_EXPIRED calls
+   * `onUnauthorized` before the throw, only for the current session generation.
+   *
+   * Side Effects:
+   * Performs one fetch, reports a Deprecation header, may call `onUnauthorized` and leaves the
+   * body open for the caller; a session change aborts the body.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread; the stream is read asynchronously.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async openStream(request: StreamRequest): Promise<Response> {
+    const url = this.urlFor(request.path);
+    const scope = this.scopeFor(request.signal);
+    const headers = this.headersFor(request.correlationId, undefined);
+    headers.set(ACCEPT_HEADER, request.accept);
+    ensureCurrent(scope);
+    const response = await this.fetch(url, { method: "GET", headers, signal: scope.signal });
+    ensureCurrent(scope);
+    this.observe(response, request.path);
+    if (!response.ok) {
+      throw await this.failure(response, scope, request.correlationId);
+    }
+    return response;
+  }
+
+  /** Prepares one logical request once and runs its attempts through the one retry policy. */
+  private async send<T>(request: ApiRequest): Promise<Envelope<T>> {
+    const method = request.method ?? "GET";
+    const url = this.urlFor(request.path);
+    this.checkPageSize(request.query);
+    for (const [key, value] of Object.entries(request.query ?? {})) {
+      if (value !== undefined) {
+        url.searchParams.set(key, String(value));
+      }
+    }
+    const correlationId = request.correlationId ?? newCorrelationId();
+    const idempotencyKey =
+      method === "POST" ? request.idempotencyKey ?? newIdempotencyKey() : undefined;
+    const operation: Operation = {
+      url,
+      path: request.path,
+      method,
+      correlationId,
+      idempotencyKey,
+      body: this.prepareBody(url, method, request.body),
+      scope: this.scopeFor(request.signal),
+    };
+    return withRetry(() => this.attempt<T>(operation), {
+      method,
+      hasIdempotencyKey: idempotencyKey !== undefined,
+      signal: operation.scope.signal,
+    });
+  }
+
+  /** Sends one attempt of a prepared operation and unwraps its success envelope or its error. */
+  private async attempt<T>(operation: Operation): Promise<Envelope<T>> {
+    const headers = this.headersFor(operation.correlationId, operation.idempotencyKey);
+    ensureCurrent(operation.scope);
+    const response = await this.dispatch(operation, headers);
+    ensureCurrent(operation.scope);
+    this.observe(response, operation.path);
+    if (!response.ok) {
+      throw await this.failure(response, operation.scope, operation.correlationId);
+    }
+    if (response.status === NO_CONTENT_STATUS) {
+      return { data: undefined as T };
+    }
+    const text = await readBody(response, operation.scope.signal);
+    ensureCurrent(operation.scope);
+    const body = parseSuccess<T>(text);
+    const nextCursor = body.metadata?.next_cursor;
+    return typeof nextCursor === "string"
+      ? { data: body.data as T, nextCursor }
+      : { data: body.data as T };
+  }
+
+  /** Sends one attempt: a clone of the multipart snapshot, or the encoded JSON or bodiless call. */
+  private dispatch(operation: Operation, headers: Headers): Promise<Response> {
+    const { body, scope } = operation;
+    if (body.kind === "form") {
+      const attemptRequest = body.snapshot.clone();
+      headers.forEach((value, name) => {
+        attemptRequest.headers.set(name, value);
+      });
+      return this.fetch(attemptRequest, { signal: scope.signal });
+    }
+    if (body.kind === "json") {
+      headers.set(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE);
+    }
+    return this.fetch(operation.url, {
+      method: operation.method,
+      headers,
+      ...(body.kind === "json" ? { body: body.value } : {}),
+      signal: scope.signal,
+    });
+  }
+
+  /**
+   * Purpose:
+   * Reads one failed response's body, maps it to its ApiError and calls `onUnauthorized` only for
+   * the two codes that end a session, UNAUTHENTICATED and TOKEN_EXPIRED, and only while the
+   * operation's session generation is still the current one.
+   *
+   * Parameters:
+   * - `response`: the failed response whose status, headers and untrusted body are mapped to the
+   *   one ApiError,
+   * - `scope`: the operation's session generation and the caller's signal linked to it, checked
+   *   after every await,
+   * - `sentCorrelationId`: the correlation id sent on the request, used as fallback if the
+   *   response omits `X-Correlation-Id`.
+   *
+   * Returns:
+   * The ApiError the caller throws, with the status, the decoded code and the correlation id.
+   *
+   * Errors:
+   * Rejects with `aborted` when the body read is cancelled or the generation ended, and with
+   * `network` when the body transfer fails; a malformed body still maps by its status.
+   *
+   * Side Effects:
+   * May call `onUnauthorized` once; it receives no response, token or correlation id.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, at the HTTP response edge.
+   *
+   * Created_on: 27th-Oct-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  private async failure(
+    response: Response,
+    scope: OperationScope,
+    sentCorrelationId: string,
+  ): Promise<ApiError> {
+    const body = decodeErrorBody(await readBody(response, scope.signal));
+    ensureCurrent(scope);
+    const error = toApiError(response, body, sentCorrelationId);
+    if (
+      response.status === UNAUTHORIZED_STATUS &&
+      (error.code === UNAUTHENTICATED_CODE || error.code === TOKEN_EXPIRED_CODE)
+    ) {
+      this.options.onUnauthorized?.();
+    }
+    return error;
+  }
+
+  /** Reports a Deprecation header to the development logger before the status is branched on. */
+  private observe(response: Response, path: string): void {
+    if (response.headers.has(HEADER_DEPRECATION)) {
+      this.options.onDeprecated?.(path);
+    }
+  }
+
+  /** Binds an operation to the current session generation and links the caller's signal to it. */
+  private scopeFor(signal: AbortSignal | undefined): OperationScope {
+    const generation = this.options.session.generationSignal;
+    return {
+      generation,
+      signal: signal === undefined ? generation : AbortSignal.any([signal, generation]),
+    };
+  }
+
+  /** Builds one attempt's headers through the one header builder and the session's bearer. */
+  private headersFor(correlationId: string, idempotencyKey: string | undefined): Headers {
+    return buildHeaders({
+      session: this.options.session,
+      correlationId,
+      appVersion: this.options.appVersion,
+      ...(this.options.appName === undefined ? {} : { appName: this.options.appName }),
+      ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    });
+  }
+
+  /** Encodes the JSON body once, or snapshots a FormData body once into a multipart Request. */
+  private prepareBody(
+    url: URL,
+    method: NonNullable<ApiRequest["method"]>,
+    body: unknown,
+  ): PreparedBody {
+    if (body === undefined) {
+      return { kind: "none" };
+    }
+    if (body instanceof FormData) {
+      checkAudioParts(body);
+      return { kind: "form", snapshot: new Request(url, { method, body }) };
+    }
+    const encoded = JSON.stringify(body);
+    if (encoded === undefined) {
+      throw new TypeError("The request body is not JSON-serialisable");
+    }
+    if (byteLength(encoded) > MAX_JSON_BODY_BYTES) {
+      throw new RangeError(
+        `The encoded body is ${byteLength(encoded)} bytes; the limit is MAX_JSON_BODY_BYTES`,
+      );
+    }
+    return { kind: "json", value: encoded };
+  }
+
+  /** Refuses a page size outside the generated 1..MAX_PAGE_SIZE window before any fetch. */
+  private checkPageSize(query: ApiRequest["query"]): void {
+    const raw = query?.["page_size"];
+    if (raw === undefined) {
+      return;
+    }
+    const pageSize = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+      throw new RangeError(`page_size must be between 1 and MAX_PAGE_SIZE (${MAX_PAGE_SIZE})`);
+    }
+  }
+
+  /** Resolves a generated path against the base URL and refuses any URL on another origin. */
+  private urlFor(path: string): URL {
+    const baseUrl = this.requireBaseUrl();
+    const url = new URL(path, baseUrl);
+    if (url.origin !== baseUrl.origin) {
+      throw new TypeError("Refusing a request to another origin");
+    }
+    return url;
+  }
+
+  /** Calls the injected fetch and maps a rejection to the aborted or the network ApiError. */
+  private async fetch(input: URL | Request, init: RequestInit): Promise<Response> {
+    try {
+      return await this.options.fetch(input, init);
+    } catch (error: unknown) {
+      if (init.signal?.aborted === true || isAbortError(error)) {
+        throw ApiError.aborted();
+      }
+      throw ApiError.network();
+    }
+  }
+}
+
+/** Throws `aborted` once the operation's session generation ended, so nothing stale continues. */
+function ensureCurrent(scope: OperationScope): void {
+  if (scope.generation.aborted) {
+    throw ApiError.aborted();
+  }
+}
+
+/** Checks every audio part of a multipart upload against the generated chunk limit. */
+function checkAudioParts(body: FormData): void {
+  for (const value of body.values()) {
+    if (
+      value instanceof Blob &&
+      value.type.startsWith("audio/") &&
+      value.size > MAX_AUDIO_CHUNK_BYTES
+    ) {
+      throw new RangeError(
+        `The audio part is ${value.size} bytes; the limit is MAX_AUDIO_CHUNK_BYTES`,
+      );
+    }
+  }
+}
+
+/** Counts the UTF-8 bytes of the encoded JSON body for the generated body limit. */
+function byteLength(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+/** Reads a body as text: a cancelled read is `aborted` and a failed transfer is `network`. */
+async function readBody(response: Response, signal: AbortSignal): Promise<string> {
+  try {
+    return await response.text();
+  } catch (error: unknown) {
+    throw signal.aborted || isAbortError(error) ? ApiError.aborted() : ApiError.network();
+  }
+}
+
+/** Decodes a success body; malformed JSON or a non-success envelope is a `parse` failure. */
+function parseSuccess<T>(text: string): SuccessEnvelope<T> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw ApiError.parse();
+  }
+  if (!isSuccessEnvelope<T>(value)) {
+    throw ApiError.parse();
+  }
+  return value;
+}
+
+/** Decodes an error body for toApiError; malformed JSON is undefined, so the status decides. */
+function decodeErrorBody(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Recognises the platform's cancellation error, whichever fetch or stream API raised it. */
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+/** Narrows a decoded body to the wire's success envelope before its data is read. */
+function isSuccessEnvelope<T>(value: unknown): value is SuccessEnvelope<T> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "status" in value &&
+    value.status === "success"
+  );
+}
+'''
+
+
+output_example_holder = '''
+/*
+# API Client Holder
+The one-time holder the composition root fills and every hook reads. The app constructs one
+ApiClient in main.tsx, calls configureApiClient once before render and never passes the client
+through a feature or an entity; getApiClient is the only reader and throws when the app forgot
+the call. The holder is module state, never a React context, a global or a second instance.
+
+## Provides
+- `configureApiClient`: the one-time setter that main.tsx calls before the first render and never
+  again,
+- `getApiClient`: the only reader of the holder, which throws when the composition root never
+  configured it,
+- `apiClientHolder`: the private module-level slot that holds the one configured client for the
+  app's lifetime.
+
+## Architecture Layer: API Client (package)
+## Bounded Context: api-client
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+// packages/api-client/src/client/apiClientHolder.ts
+import type { ApiClient } from "./ApiClient";
+
+/**
+ * Module-level holder for the single configured ApiClient instance.
+ * Used by: configureApiClient and getApiClient
+ */
+export const apiClientHolder: {
+  /** The one configured client, absent until `configureApiClient` runs before the first render. */
+  current?: ApiClient;
+} = {};
+
+// packages/api-client/src/client/configureApiClient.ts
+import { apiClientHolder } from "./apiClientHolder";
+import type { ApiClient } from "./ApiClient";
+
+/**
+ * Purpose:
+ * Stores the one ApiClient the composition root built, before the first render; a second,
+ * different instance is a programming error, while configuring the same instance again is a
+ * no-op so a development reload does not fail.
+ *
+ * Parameters:
+ * - `client`: the one client main.tsx constructed, configured with its session, fetch and
+ *   callbacks.
+ *
+ * Returns:
+ * Nothing; the client becomes the value every later `getApiClient()` call returns.
+ *
+ * Errors:
+ * `Error` when a different client is already configured.
+ *
+ * Side Effects:
+ * Fills the module-level slot once; a second call with the same client changes nothing.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread, once during app startup in `main.tsx`.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function configureApiClient(client: ApiClient): void {
+  const current = apiClientHolder.current;
+  if (current !== undefined && current !== client) {
+    throw new Error("ApiClient is already configured");
+  }
+  apiClientHolder.current = client;
+}
+
+// packages/api-client/src/client/getApiClient.ts
+import { apiClientHolder } from "./apiClientHolder";
+import type { ApiClient } from "./ApiClient";
+
+/**
+ * Purpose:
+ * Returns the one configured client to an entity query, a feature hook or the stream consumer;
+ * no module imports a client instance and no caller receives one through a prop.
+ *
+ * Parameters:
+ * None.
+ *
+ * Returns:
+ * The one configured ApiClient that main.tsx passed to `configureApiClient`.
+ *
+ * Errors:
+ * An `Error` when main.tsx has not yet called configureApiClient, naming the missing setup step.
+ *
+ * Side Effects:
+ * None.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The React render thread, inside entity queries and feature hooks.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function getApiClient(): ApiClient {
+  const client = apiClientHolder.current;
+  if (client === undefined) {
+    throw new Error("ApiClient is not configured; call configureApiClient in main.tsx");
+  }
+  return client;
+}
+'''
+
+output_example_transport = '''
+/*
+# FetchTransport and createApiClient
+Adapts `ApiClient` to the `ApiTransport` port for browser apps and provides the `createApiClient`
+factory that accepts an injected transport (such as `TauriTransport` in `apps/desktop`) or builds a
+`FetchTransport`-backed client. Every typed operation the browser transport runs goes through the
+one HTTP client, so the headers, the idempotency key, the retry policy and the session generation
+binding apply to it unchanged; the transport adds no fetch, retry or token logic.
+
+## Provides
+- `FetchTransport`: the browser `ApiTransport` adapter (`src/client/FetchTransport.ts`) that
+  delegates every operation to the HTTP client,
+- `createApiClient`: the transport-aware client factory (`src/client/createApiClient.ts`) that binds
+  an injected transport or a FetchTransport.
+
+## Architecture Layer: API Client (package)
+## Bounded Context: api-client
+## Team: AI Developer
+
+Created_on: 6th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+// packages/api-client/src/client/FetchTransport.ts
+import { PATH_APPROVALS, PATH_EVENTS, PATH_LOANS } from "@{project}/generated-types";
+
+import { newCorrelationId } from "../ids/newCorrelationId";
+import { buildPath } from "../paths/buildPath";
+import { readEventStream } from "../sse/readEventStream";
+import type { ApiClient, ApiResult, ApiTransport } from "./ApiClient";
+
+/**
+ * The stream media type, "text/event-stream" - the Accept value of an SSE subscription.
+ * Used by: FetchTransport's onEvent, which opens the event stream
+ */
+const STREAM_ACCEPT = "text/event-stream";
+
+/**
+ * Purpose:
+ * Browser `ApiTransport` adapter delegating each typed operation to an HTTP-configured `ApiClient`
+ * (`request` for commands/queries and `openStream` + `readEventStream` for `onEvent`), so the
+ * feature layer calls the same port in the browser apps as in the desktop app.
+ *
+ * Properties:
+ * - `client`: the underlying HTTP `ApiClient` owning headers, limits, retries and session 401.
+ *
+ * Invariants:
+ * Never retries directly, validates `approval_id` before building `PATH_APPROVALS` and omits
+ * `approval_id` from the JSON request body.
+ *
+ * Created_on: 6th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export class FetchTransport implements ApiTransport {
+  /**
+   * Purpose:
+   * Binds the browser operation transport to the HTTP client that will send its requests. Each
+   * operation uses that same client for request headers, session handling and HTTP errors, keeping
+   * those policies in one place.
+   *
+   * Parameters:
+   * - `client` (`ApiClient`): the configured HTTP client used by all browser transport operations.
+   *
+   * Returns:
+   * The new `FetchTransport` instance bound to the supplied HTTP client.
+   *
+   * Errors:
+   * None
+   *
+   * Side Effects:
+   * None
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, during setup of the browser API client.
+   *
+   * Created_on: 6th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public constructor(private readonly client: ApiClient) {}
+
+  /**
+   * Purpose:
+   * Lists loans through the HTTP client using the generated loans path. Passes the supplied filters
+   * and pagination fields as query parameters and returns the data unwrapped by the HTTP client.
+   *
+   * Parameters:
+   * - `request` (`Record<string, unknown>`): the loan filters and pagination fields the HTTP client
+   *   sends as the query of one GET.
+   *
+   * Returns:
+   * A promise of the unwrapped loan-list data from the backend.
+   *
+   * Errors:
+   * Propagates `ApiError` failures and rejects with `RangeError` for an over-limit page size.
+   *
+   * Side Effects:
+   * Sends a GET request through the configured HTTP client.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, with the request handled by the browser's network stack.
+   *
+   * Created_on: 6th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public listLoans(request: Record<string, unknown>): ApiResult<unknown> {
+    return this.client.request({
+      path: PATH_LOANS,
+      query: request as Readonly<Record<string, string | number | undefined>>,
+    });
+  }
+
+  /**
+   * Purpose:
+   * Submits an approval decision through the HTTP client. Uses the supplied approval identifier to
+   * fill the generated path and sends the remaining decision fields in the JSON body of the POST.
+   *
+   * Parameters:
+   * - `request` (`Record<string, unknown>`): the approval identifier and fields to send in the
+   *   command.
+   *
+   * Returns:
+   * A promise of the unwrapped approval result from the backend.
+   *
+   * Errors:
+   * Rejects with `TypeError` for a missing or empty approval identifier and propagates path or HTTP
+   * request errors.
+   *
+   * Side Effects:
+   * May send a POST request through the configured HTTP client.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, with the request handled by the browser's network stack.
+   *
+   * Created_on: 6th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public decideApproval(request: Record<string, unknown>): ApiResult<unknown> {
+    const approvalId = request["approval_id"];
+    if (typeof approvalId !== "string" || approvalId.length === 0) {
+      return Promise.reject(new TypeError("decideApproval requires a non-empty approval_id"));
+    }
+    const { approval_id: _omitted, ...body } = request;
+    return this.client.request({
+      path: buildPath(PATH_APPROVALS, { approval_id: approvalId }),
+      method: "POST",
+      body,
+    });
+  }
+
+  /**
+   * Purpose:
+   * Opens the generated event stream with a fresh correlation identifier. Reads server-sent events
+   * in the background, passes each event to the supplied handler and returns a callback that aborts
+   * the subscription. It captures the session generation once and links it to its own signal for
+   * the connect, the read and every delivery, so a sign-in, sign-out or expiry ends the stream and
+   * no buffered event reaches the handler after it.
+   *
+   * Parameters:
+   * - `handler` (`(event: unknown) => void`): the callback for each server-sent event read from the
+   *   stream.
+   *
+   * Returns:
+   * A promise of a cleanup callback that aborts the subscription.
+   *
+   * Errors:
+   * Rejects if opening the stream fails, with `ApiError.aborted()` when the generation ended while
+   * it opened. An error during background reading or handler execution ends the reader.
+   *
+   * Side Effects:
+   * Opens a fetch stream and invokes the handler as events arrive.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread, with the response body read asynchronously until the subscription ends.
+   *
+   * Created_on: 6th-Dec-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public async onEvent(handler: (event: unknown) => void): Promise<() => void> {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, this.client.generationSignal]);
+    const response = await this.client.openStream({
+      path: PATH_EVENTS,
+      accept: STREAM_ACCEPT,
+      correlationId: newCorrelationId(),
+      signal,
+    });
+    if (response.body !== null) {
+      const streamBody = response.body;
+      void (async () => {
+        try {
+          for await (const event of readEventStream(streamBody, signal)) {
+            if (signal.aborted) {
+              return;
+            }
+            handler(event);
+          }
+        } catch {
+          // Stream termination is surfaced to callers through AbortController / session handlers.
+        }
+      })();
+    }
+    return () => {
+      controller.abort();
+    };
+  }
+}
+
+// packages/api-client/src/client/createApiClient.ts
+import { ApiClient } from "./ApiClient";
+import type { ApiClientOptions, ApiTransport } from "./ApiClient";
+import { FetchTransport } from "./FetchTransport";
+
+/**
+ * Purpose:
+ * Builds the single `ApiClient` configured in `main.tsx` and passed to `configureApiClient` and
+ * `createAppRouter`: attaches `FetchTransport` for browser apps or binds an injected transport
+ * such as `TauriTransport` in `apps/desktop` without constructing `FetchTransport`.
+ *
+ * Parameters:
+ * - `options`: HTTP `ApiClientOptions` (with optional `transport` override) or a desktop
+ *   `{ transport }` object.
+ *
+ * Returns:
+ * One configured `ApiClient` implementing `ApiTransport`, backed by the injected transport or by a
+ * new `FetchTransport`.
+ *
+ * Errors:
+ * Throws `TypeError` when an HTTP `baseUrl` is invalid.
+ *
+ * Side Effects:
+ * None - construction only; no network or IPC call runs here.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread, once during composition-root startup in `main.tsx`.
+ *
+ * Created_on: 6th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function createApiClient(
+  options:
+    | ApiClientOptions
+    | {
+        /** The injected operation transport, such as TauriTransport, used without an HTTP path. */
+        readonly transport: ApiTransport;
+      },
+): ApiClient {
+  if ("transport" in options && options.transport !== undefined && !("baseUrl" in options)) {
+    return ApiClient.fromTransport(options.transport);
+  }
+  const httpOptions = options as ApiClientOptions;
+  const client = new ApiClient(httpOptions);
+  if (httpOptions.transport === undefined) {
+    client.setTransport(new FetchTransport(client));
+  }
+  return client;
+}
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
+✅ One primary export, named; a barrel only re-exports by name?
+✅ The TSDoc sections of the element templates present, stakeholder include last?
+✅ Does request unwrap {status,data,metadata} and requestPage return {data,nextCursor}?
+✅ Is every POST's Idempotency-Key minted once and reused across retries?
+✅ Are fetch and every body read mapped to ApiError: a cancelled read to aborted, a failed
+   transfer to network and only a malformed success body to parse?
+✅ Is every operation bound to the session generation that started it, so a sign-in, sign-out
+   or expiry aborts its fetch, body read and retry wait and drops a late answer uncalled?
+✅ Does FetchTransport.onEvent capture generationSignal once and link it to its signal for the
+   connect, the read and every delivery, so no buffered event follows a session change?
+✅ Is the origin checked before the bearer is attached?
+✅ Does onUnauthorized run once only for a 401 UNAUTHENTICATED or TOKEN_EXPIRED, before the throw?
+✅ Is a FormData body snapshotted once into a Request, each attempt sending a clone that keeps
+   the browser's boundary and bytes, with no hand-written Content-Type?
+✅ Does openStream report a Deprecation header before it branches on the status?
+✅ Are the encoded JSON, the audio part and page_size checked before the first send?
+✅ Does configureApiClient set one instance and getApiClient read it, with no second client?
+'''

@@ -1,0 +1,116 @@
+# ============================================================
+# CROSS-TARGET RULE: Observability and correlation ids
+# ============================================================
+# Source: _cross_target.md §9.2.7, §9.2.1 (Headers, WebSocket frames), §9.2.3 (LogSink,
+# AgentEventRecord), §9.2.4 (on_log, the event structs), D15, L-26.
+# One CorrelationId per operation, one header, one span field, one log-field allow-list and one
+# telemetry path, spelled the same in every target that logs.
+
+[metadata]
+rule_id = "observability-correlation"
+category = "cross-target"
+severity = "error"
+version = "1.0.0"
+binds = ["_cross_target", "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib", "python-worker", "react-web", "graphics", "swift-sdk", "swift-app", "browser-extension", "desktop", "macos-app", "watchos-app", "wear-app"]
+excludes = {}
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+[correlation_id_rules]
+type = "CorrelationId([u8; 16]) in contracts/crates/shared/kernel/domain (shared-kernel-domain, bridged to presentation via shared-api-application); JSON and headers carry it as hyphenated uuid text; C carries it as {c_prefix}_id_t; Kotlin as the :sdk:kernel value class; Swift as the {Project}SdkKernel struct; TypeScript as a branded string minted by the entity parser (shared-vocabularies.toml [values.ids], S-65)"
+minted_by = "rust-sdk, when an operation starts (one id per logical operation, through IdFactory); a host may pass one it already holds, and the sdk then uses it unchanged. The web clients mint theirs per operation with crypto.randomUUID() (the hyphenated text form) in packages/api-client and send X-Correlation-Id on every request (L-149)."
+backend_fallback = "The backend's correlation_id_middleware reads X-Correlation-Id and mints one only when a request arrives without it (a webhook, the staff console, a health probe)."
+lifetime = "One id follows the operation end to end: every HTTP request and retry of it, the WebSocket frames it causes, the backend span, every log line on both sides, the AgentEventRecord the host receives and the C event struct."
+retries = "A retry of an idempotency-keyed POST keeps the operation's correlation id and its Idempotency-Key (D14)."
+user_visible = "The app shows the id as the 'reference id' in Report a problem; it is the only identifier a user reads aloud to support."
+not_a_secret = "A correlation id carries no personal data and is never derived from one (no phone, task text or device token in it)."
+
+[header_rules]
+http = "X-Correlation-Id on every request (minted by the sdk) and on every response (echoed, or minted by the backend when absent); the constant lives in shared-api-application header_constants.rs (re-exported by shared-api-presentation and shared-api-infrastructure; S-66). The one named exception is the backend's HEADER_WORKER_CORRELATION_ID in {worker_contract_module}_domain::constants, which carries the same X-Correlation-Id value on the worker contract and is not a second wire vocabulary."
+websocket = "The frame envelope's correlation_id field is present on ClientMessage::Subscribe and on every ServerMessage variant except Unknown; Ping carries none (§9.2.1)."
+no_other_carrier = "The correlation id is a header and an envelope field only; the error body ErrorResponse { code, message, details } never carries it (D8)."
+
+[span_rules]
+backend = "Every request runs in a tracing span (through shared-observability-application in presentation, backed by shared-observability-infrastructure) with the field correlation_id; handlers, services and adapters log inside that span, so every line carries the id (S-65)."
+backend_export = "OpenTelemetry export is a backend decision; it exports the same field names."
+sdk = "Every log record the sdk emits for an operation carries correlation_id; LogSink::emit(record: LogRecord), with the level inside LogRecord { level, fields }, uses exactly the product's field names ([data] log_values, product/contracts/observability.toml [log_field_allowlist] fields) and no other"
+c = "The C host receives, through the on_log callback ({c_prefix}_log_record_t), exactly the intersection of the product's allow-list ([data] log_values, product/contracts/observability.toml [log_field_allowlist] fields) and the fields the published C ABI represents (rust-sdk's presentation/cabi.toml [vocabulary].log_record, c-lib's vocabulary.toml [rendered.log_record_t]). An allow-listed field with no C field is not forwarded to C: dropped_segments, the media worker's count (L-136), never is, and neither is a product key the struct lacks (the worked library's member_id); such a field joins C only through an ABI version bump that adds it. The correlation id is in every {c_prefix}_agent_event_t, the OPERATION_COMPLETED kind included (§9.2.4)."
+kotlin = "kotlin-sdk's SdkLog (in :sdk:shared:observability:application, S-68) forwards LogRecord fields unchanged and adds none; kotlin-app and wear-app read the reference id from the AgentEvent they already hold."
+swift = "swift-sdk's SdkLog (in {Project}SdkSharedObservabilityApplication, S-68) forwards LogRecord fields unchanged and adds none; swift-app and macos-app read the reference id from the AgentEvent they already hold, and watchos-app logs only allow-listed AppLogField keys verified against product/contracts/observability.toml (S-20)."
+desktop = "desktop's logging crates (desktop/crates/shared/logging/{domain,application,infrastructure}) forward LogSink/on_log allow-listed fields unchanged and add none (S-18, S-66)."
+graphics = "graphics logs GraphicsStatus names and allow-listed fields only, never user text or identifiers (L-154)."
+python_worker = "The media worker logs only the allow-listed fields, carries the correlation id the backend passes on its worker contract, and never logs audio, transcripts or phone numbers (§11)."
+web = "Both web apps (staff-console, web), the desktop web UI (web/apps/desktop) and browser-extension take the correlation id from the api-client/IPC response and show it as the reference id on every error; the browser console logs only the allow-listed fields in development builds and nothing in production. There is no web or extension telemetry at launch, so PATH_TELEMETRY is not called (L-149, S-17, S-18)."
+
+[log_field_allowlist]
+# One vocabulary, one source: the product's [log_field_allowlist] fields (product/contracts/
+# observability.toml, [data] log_values). This table restates no field name.
+fields = "the product's [log_field_allowlist] fields, product/contracts/observability.toml; this table defines no names of its own (X-6)"
+naming = "The canonical spelling is snake_case (Rust, Kotlin, Python and the wire). A target whose language spells lowerCamelCase maps each canonical field mechanically (`correlation_id` -> `correlationId`, `task_id` -> `taskId`), and one test per such target asserts that every mapped key names a canonical field and that no key lacks one. A target adds no field of its own."
+# max_string_chars: the longest template id or log-field string.
+max_string_chars = 64
+amount_bucket = "a coarse range label, never an amount: money in a log is a bucket"
+never_logged = ["free-text screen content", "notification text", "transcripts", "person names", "phone numbers", "payment handles", "account and card numbers", "OTPs", "the device_token", "prompt bodies (they go to the prompt-debug channel, L-114, never a log field)", "provider names and plaintext model names (a model name appears only as model_ciphertext, L-115; model-opacity.toml)"]
+debug_guard = "Values that may hold device text are Redacted<T>, whose Debug and Display print <redacted> (redaction.toml [untrusted_text])."
+new_field = "A field joins the product's [log_field_allowlist] fields first, with its reason, then this table's naming rule and every target's logger; no target logs a field the product list lacks. A prompt body never joins it: a target that keeps a prompt-debug store declares its own fields in its own rule, as rust-backend does in boundaries/model-opacity.toml [prompt_debug] (prompt_ref, prompt_template_id, prompt_digest, model_ciphertext, model_digest; L-114, L-115)."
+
+[data]
+log_values = ".code-generation-config/product/contracts/observability.toml"
+required_log_values = [
+  "log_field_allowlist.fields",
+  "log_field_allowlist.amount_bucket_values",
+  "log_field_allowlist.amount_bucket_ranges",
+  "log_field_allowlist.device_class_values",
+]
+
+[telemetry_rules]
+path = "Device telemetry travels only through PATH_TELEMETRY (TelemetryBatchRequest { events: Vec<TelemetryEventDto> }), batched, under the telemetry consent purpose (product/contracts/vocabularies.toml [values.consent], when the app defines it)."
+owner = "rust-sdk's sync module (L-26): ReportGateway::upload_telemetry over PATH_TELEMETRY, fed by the batch actor and by the panic-hook channel."
+kotlin_crashes = "Kotlin crash reports go through kotlin-sdk's SdkLog (:sdk:shared:observability:application, backed by :sdk:shared:observability:infrastructure, S-68) only; there is no core telemetry export."
+no_third_party = "No third-party analytics, crash-reporting, A/B-testing or remote-config SDK in any client (D15, decided; cross-workspace-owners.toml [banned.any_client])."
+consent_withdrawn = "Withdrawing the telemetry consent purpose stops it immediately (security-privacy.toml [data] privacy, product/contracts/privacy.toml [data_protection] withdrawal): no further batch is uploaded."
+fields = "Telemetry events carry the allow-listed fields only, after redaction point 1."
+
+[quick_check]
+check = """
+✅ Every operation mints one CorrelationId in the sdk (or takes the host's) and reuses it on every retry?
+✅ X-Correlation-Id on every request and response; correlation_id on Subscribe and every ServerMessage but Unknown?
+✅ The backend span, every log line, every known AgentEventRecord variant and every C event carry the id, while `Unknown` keeps `correlation_id: Option<String>` and may carry None (uniffi-contract.toml agent_event)?
+✅ Log fields come only from [log_field_allowlist]; amounts appear only as amount_bucket?
+✅ Device telemetry only through PATH_TELEMETRY under the telemetry consent purpose, owned by rust-sdk sync?
+✅ No third-party analytics or crash SDK in any client, the web apps and shared packages included?
+✅ Does a web error show the reference id, and is the browser console silent in production?
+"""
+
+[example]
+code = """
+// rust-sdk: one operation, one id, the same field names on every side.
+// Hyphenated id text comes from `to_hyphenated()`; `from_hyphenated()` parses it.
+// The keys are the worked library product's allow-listed fields
+// (product/contracts/observability.toml); `status` takes its LoanStatus wire value.
+// A missing id is minted through the kernel IdFactory: `new_id()` returns the 16 raw bytes
+// and `CorrelationId::from_bytes` wraps them (kernel_domain.toml).
+let correlation_id = config
+    .correlation_id
+    .unwrap_or_else(|| CorrelationId::from_bytes(id_factory.new_id()));
+log_sink.emit(LogRecord {
+    level: LogLevelRecord::Info,
+    fields: vec![
+        field("correlation_id", correlation_id.to_hyphenated()),
+        field("loan_id", loan_id.to_hyphenated()),
+        field("status", "requested"),
+        field("duration_ms", elapsed_ms.to_string()),
+    ],
+});
+// That product charges no money (amount_bucket_values = ["none"]), so it logs no amount_bucket;
+// an app that lists amount_bucket logs one of its bucket labels, never an amount.
+// The HTTP call for the same operation sends X-Correlation-Id: <the same id, hyphenated>;
+// the backend span records correlation_id with that value, and the AgentEventRecord the host
+// receives (and the C {c_prefix}_agent_event_t) carries it for "Report a problem".
+"""

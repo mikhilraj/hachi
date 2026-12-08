@@ -1,0 +1,156 @@
+# ============================================================
+# FOLDER STRUCTURE: vulkan-infrastructure (crates/vulkan/infrastructure/)
+# ============================================================
+# The Vulkan renderer (graphics.md §2.3, §4.2, §12): instance, device, swapchain, synchronisation,
+# memory, pipelines and compute through ash. It is the one crate that names ash and the only crate
+# whose unsafe is under src/vk/; its public API is VulkanRenderer, VulkanConfig and
+# NativeWindowHandle (D13, L-150).
+# Depth reference: rust-sdk's infrastructure adapters (the owner shape); the Vulkan rules of this
+# target hold the worked example.
+
+name = "render_vulkan"
+description = """
+vulkan-infrastructure implements graphics_domain::render::Renderer with Vulkan 1.1 through ash (loaded at
+run time, never linked against libvulkan.so). Every Vulkan object lives under src/vk/ behind an RAII
+owner whose Drop destroys it in the one teardown order (vk/teardown.rs, waited on
+vkDeviceWaitIdle). No ash type appears in the public API: a caller builds a VulkanRenderer with a
+VulkanConfig and a NativeWindowHandle, and every other type is pub(crate). The crate also builds
+headless on the Linux host for the goldens (§15.2).
+"""
+
+[crate]
+package = "vulkan-infrastructure"
+lib = "vulkan_infrastructure"
+path = "graphics/crates/vulkan/infrastructure/"
+crate_type = ["rlib"]
+publish = false
+unsafe_scope = "src/vk/ only; every unsafe block carries one // SAFETY: line naming its invariant (graphics.md §5.4)"
+dependencies = "graphics-domain, graphics-application, shared-math-domain, shared-math-infrastructure, thiserror, ash (loaded feature; ash::Entry::load), log (behind debug-validation only, shared with android-presentation), png (dev only through shared-testing-infrastructure)"
+public_api = ["VulkanRenderer", "VulkanConfig", "NativeWindowHandle"]
+
+# ============================================================
+# CATEGORIES
+# ============================================================
+
+[[categories]]
+name = "renderer"
+path = "src/renderer/"
+files = ["mod.rs", "vulkan_renderer.rs", "config.rs", "caps.rs"]
+owns = "VulkanRenderer (the Renderer impl), VulkanConfig (debug-validation flag, preferred present mode and the deny-list hook) and the RendererCaps mapping"
+doc_file = "design-rules/vulkan/instance-device.toml"
+
+[[categories]]
+name = "vk"
+path = "src/vk/"
+files = ["mod.rs", "instance.rs", "device.rs", "surface.rs", "swapchain.rs", "sync.rs", "memory.rs", "pipeline.rs", "compute.rs", "commands.rs", "debug.rs", "teardown.rs"]
+owns = "the only folder in vulkan-infrastructure with unsafe: the ash calls, NativeWindowHandle::from_raw (re-exported at the crate root), the RAII owners, the swapchain, the per-frame sync, the allocator, the pipelines, the compute dispatch and the one barrier derivation"
+doc_file = "design-rules/vulkan/synchronisation.toml"
+
+[[categories]]
+name = "shaders"
+path = "src/shaders/"
+files = ["mod.rs", "table.rs"]
+owns = "the include_bytes! table keyed by PipelineKind in src/shaders/table.rs, embedding the committed .spv files naga generated from graphics/shaders/ into crate-root shaders/spirv/"
+doc_file = "design-rules/shaders/naga-translation.toml"
+
+[[categories]]
+name = "offscreen"
+path = "src/offscreen/"
+files = ["mod.rs", "headless.rs", "readback.rs"]
+owns = "the headless target the golden tests use on the Linux host: render into an image with no swapchain, then read it back"
+doc_file = "design-rules/testing/golden-images.toml"
+
+[[categories]]
+name = "errors"
+path = "src/errors/"
+files = ["mod.rs", "vulkan_error.rs"]
+owns = "VulkanError (loader, instance, device, surface, swapchain, out-of-memory, pipeline) and its Display/Error impl"
+doc_file = "design-rules/vulkan/device-loss.toml"
+
+[[categories]]
+name = "constants"
+path = "src/constants/"
+files = ["mod.rs", "frames.rs", "timeouts.rs", "formats.rs"]
+owns = "MAX_FRAMES_IN_FLIGHT = 2, ACQUIRE_TIMEOUT_NS, the accepted sRGB formats and present modes"
+doc_file = "design-rules/_cross_cutting/no-inline-literals.toml"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+one_owner = "ash is named here and nowhere else; graphics-domain, android-presentation and webgpu-infrastructure never name it (dependency-owners.toml)"
+public_api_closed = "The public API is VulkanRenderer, VulkanConfig and NativeWindowHandle only; every ash type is pub(crate), and NativeWindowHandle::from_raw is the one pub unsafe fn with a # Safety contract (§5.4)"
+lifetime = "Every Vulkan object is an RAII owner whose Drop destroys it; the destruction order is written once in vk/teardown.rs and waited on vkDeviceWaitIdle"
+barriers = "No hand-written barrier outside vk/commands.rs, which derives every barrier from the jobs' reads/writes lists (§12.3)"
+sync = "MAX_FRAMES_IN_FLIGHT = 2, per-frame command pool/buffer and image_available/in_flight objects, one render_finished semaphore per swapchain image"
+no_client = "No HTTP, WebSocket, gRPC, file or database access; the renderer reads only the plain DrawList and WorkList"
+headless = "The offscreen path builds and runs on the Linux host with no surface; only the surface path is cfg(target_os = \"android\")"
+
+[enforcement]
+xtask = "cargo xtask check fails an ash name outside this crate, an unsafe keyword outside src/vk/, an unsafe block without // SAFETY:, and a shader table entry with no committed SPIR-V"
+clippy = "the workspace lints deny undocumented_unsafe_blocks, multiple_unsafe_ops_per_block and missing_safety_doc (§5.4)"
+validation = "debug builds enable VK_EXT_debug_utils and the validation layer; a validation error fails the androidTest suite (§12.5)"
+goldens = "cargo xtask golden vulkan renders the registered scenes through offscreen/ and compares them (§15.2)"
+
+[quick_check]
+check = """
+- Is ash named only here, and only under src/vk/?
+- Is the public API only VulkanRenderer, VulkanConfig and NativeWindowHandle?
+- Does every unsafe block carry one // SAFETY: line?
+- Are the two frames in flight and the per-image render_finished semaphores present?
+- Is every barrier derived from reads/writes, only in vk/commands.rs?
+- Is the pipeline cache read from and written to cacheDir, keyed by vendor/device/UUID?
+- Does the offscreen path run on the Linux host with no swapchain?
+"""
+
+[example]
+code = '''
+// graphics/crates/vulkan/infrastructure/src/vk/swapchain.rs
+// SAFETY: swapchain and image_available were created on this device and are not in use.
+let acquire = unsafe {
+    self.swapchain_loader.acquire_next_image(
+        swapchain,
+        ACQUIRE_TIMEOUT_NS,
+        image_available,
+        vk::Fence::null(),
+    )
+};
+match acquire {
+    Ok((index, true)) => {
+        let status = self.present(index)?;
+        if matches!(status, FrameStatus::Presented) {
+            self.recreate()?;
+        }
+        Ok(status)
+    }
+    Ok((index, false)) => self.present(index),
+    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+        self.recreate()?;
+        Ok(FrameStatus::Skipped)
+    }
+    Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(FrameStatus::Skipped),
+    Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Ok(FrameStatus::SurfaceLost),
+    Err(vk::Result::ERROR_DEVICE_LOST) => Ok(FrameStatus::DeviceLost),
+    Err(error) => Err(VulkanError::from(error)),
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §5.4, §12 and §15.2",
+  "design-rules/vulkan/instance-device.toml",
+  "design-rules/vulkan/synchronisation.toml",
+  "design-rules/vulkan/memory.toml",
+  "code-structures/rust/vulkan/_template/vk_owner.toml",
+]
+do = [
+  "wrap every Vulkan object in an RAII owner and destroy it in teardown.rs",
+  "derive a barrier from the job's reads/writes, never write one by hand",
+  "keep ash types pub(crate)",
+]
+never = [
+  "name ash outside this crate",
+  "put unsafe outside src/vk/",
+  "link libvulkan.so or load a Vulkan symbol at start-up",
+]

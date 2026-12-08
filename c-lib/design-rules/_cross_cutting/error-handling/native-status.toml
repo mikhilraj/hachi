@@ -1,0 +1,230 @@
+# ============================================================
+# CROSS-CUTTING RULE: Native Status
+# ============================================================
+# Applies to: native (c/src/, deferred behind the admission gate)
+# Source: c-lib §4.2 support, §7.2 error-propagation/native-status, §7.8, §10 L-82.
+# Status: the config exists NOW (L-82 amended 5th-Nov-2026). Native CODE (c/src,
+# shared-native-infrastructure,
+#         the actual .clang-tidy, the actual cflags_fuzz.txt) is still deferred to the first
+#         hot-path admission.
+# Boundary: this status never crosses the C ABI; shared-native-infrastructure's Rust wrapper maps
+# it.
+
+[metadata]
+rule_id = "native-status"
+category = "error-handling"
+severity = "error"
+applies_to = ["native"]
+version = "1.0.0"
+
+[rule]
+name = "One native status type, five append-only codes, mapped once in Rust"
+description = """
+Every fallible hand-written C function reports through `{c_prefix}_native_status_t`, a
+`typedef int32_t` with one anonymous `enum { {C_PREFIX}_NATIVE_STATUS_... }` naming the five
+codes. The five codes
+are `OK = 0`, `INVALID_ARGUMENT = 1`, `BUFFER_TOO_SMALL = 2`, `UNSUPPORTED = 3` and
+`OVERFLOW = 4`; a new code is appended with the next free number and an existing code keeps
+its value forever. The type never crosses the C ABI: shared-native-infrastructure's safe wrapper maps it to
+the sdk's `ApplicationError`, so it never becomes a `{c_prefix}_status_t`, never enters the
+public header and never reaches a host. The native layer has no registry code, no message text
+and no per-call last-error global; the Rust wrapper is the one place context is attached.
+"""
+
+[cross_cutting]
+must_read = [
+    "../error-handling/error-propagation.toml",
+    "../error-handling/status-codes.toml",
+    "../naming/type-naming.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+[status]
+config = "exists NOW: L-82 was amended on 5th-Nov-2026, so this rule is part of the generated config"
+code = "still deferred to the first hot-path admission: c/src/, shared-native-infrastructure, the actual .clang-tidy and the actual cflags_fuzz.txt are created then (organization/hot-path-admission.toml)"
+
+# ============================================================
+# RENDERING
+# ============================================================
+
+[rendering]
+typedef = "typedef int32_t {c_prefix}_native_status_t;"
+code_form = "one anonymous enum naming every {C_PREFIX}_NATIVE_STATUS_{NAME} code in the contract order below; the enum is a name table, never a parameter type"
+ok = "{C_PREFIX}_NATIVE_STATUS_OK is 0; a successful call returns it and only then writes an out"
+append_only = "a new code takes the next free number; an existing code is never removed, renamed, renumbered or reused"
+scope = "the only status type of c/src/: one anonymous enum for the five names and no second status enum, no int return carrying an ad-hoc negative value, no errno"
+total_function = "a function that cannot fail may return void or its value; a fallible one returns {c_prefix}_native_status_t and carries {C_PREFIX}_NATIVE_NODISCARD"
+
+[rendering.codes]
+ok = "{C_PREFIX}_NATIVE_STATUS_OK = 0"
+invalid_argument = "{C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT = 1"
+buffer_too_small = "{C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL = 2"
+unsupported = "{C_PREFIX}_NATIVE_STATUS_UNSUPPORTED = 3"
+overflow = "{C_PREFIX}_NATIVE_STATUS_OVERFLOW = 4"
+
+# ============================================================
+# THE RUST MAPPING (the only mapping site)
+# ============================================================
+
+[mapping]
+home = "shared-native-infrastructure's safe wrapper (sdk/crates/shared/native/infrastructure/), one match per function or one shared helper, not a second copy in C and not one per caller"
+type = "the sdk's `ApplicationError`; the wrapper returns Result<_, ApplicationError> and the caller (a Rust feature path) uses the sdk's own error type"
+
+[mapping.ok]
+native = "{C_PREFIX}_NATIVE_STATUS_OK"
+rust = "Ok(())"
+note = "the out-parameters hold their written values"
+
+[mapping.invalid_argument]
+native = "{C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT"
+rust = "Err(ApplicationError::InvalidArgument { .. })"
+note = "carries the field or length the wrapper checked; a NULL the wrapper already refused is not re-checked in C"
+
+[mapping.buffer_too_small]
+native = "{C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL"
+rust = "the two-call sizing protocol, retried by the wrapper"
+note = "never a host-visible status and never mapped to a status: it is the native caller-buffer protocol (patterns/caller-allocated-state.toml), and the wrapper retries with the required length"
+
+[mapping.unsupported]
+native = "{C_PREFIX}_NATIVE_STATUS_UNSUPPORTED"
+rust = "Err(a static Unsupported error)"
+note = "one static variant per unsupported capability; no per-call message text and no request data"
+
+[mapping.overflow]
+native = "{C_PREFIX}_NATIVE_STATUS_OVERFLOW"
+rust = "Err(ApplicationError::InvalidArgument { .. }) with the lengths in the context"
+note = "the context names the length or span whose arithmetic overflowed, so a report is actionable without message text in C"
+
+[mapping.unmapped]
+rule = "a value outside the five codes is a bug in the C unit, not a new error: the wrapper's match is exhaustive over the five and a default arm returns a static internal error with the raw value, never a panic"
+
+# ============================================================
+# WHAT THE NATIVE STATUS NEVER DOES
+# ============================================================
+
+[forbidden]
+abi_type = "a {c_prefix}_status_t return, a public-header include, or a cast between the two status types"
+host_visible = "a native status in a callback, an event, an out-parameter of the ABI or a message a host reads"
+registry_code = "a call to error-code-registry, a registry code string, or a {c_prefix}_last_error_detail write: that detail is the ABI's thread-local, owned by shared-cabi-presentation"
+message_text = "a message, a formatted string, a field name or a reason text in C; the wrapper attaches context"
+last_error = "a per-call last-error global, a static buffer, errno, a thread-local or any mutable file-scope variable"
+second_type = "a per-feature status enum or a second support status header"
+
+[diagnostics]
+rule = "a native function returns only the code; the wrapper logs the operation, the validated input lengths and the code, then maps it"
+pii = "no input bytes, sample values, ids or user content appear in a native diagnostic or in a wrapper message built from the status"
+never_swallowed = "the wrapper handles every code; a code it cannot map becomes the static internal error, never dropped"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this status native-only, and does it map to the sdk error in Rust?"
+check = """
+✅ {c_prefix}_native_status_t is typedef int32_t with exactly the five codes OK 0, INVALID_ARGUMENT 1, BUFFER_TOO_SMALL 2, UNSUPPORTED 3, OVERFLOW 4
+✅ a new code is appended; no existing code is renumbered or reused
+✅ every fallible native function returns it and carries {C_PREFIX}_NATIVE_NODISCARD
+✅ shared-native-infrastructure's wrapper maps it to ApplicationError; OK -> Ok, INVALID_ARGUMENT -> InvalidArgument
+✅ BUFFER_TOO_SMALL drives the two-call protocol and is never a host-visible status
+✅ UNSUPPORTED is a static Unsupported error; OVERFLOW is InvalidArgument with the lengths in context
+✅ no registry code, no message text, no per-call last-error global, no mutable file-scope state
+✅ the type never becomes a {c_prefix}_status_t and never reaches the public header
+❌ a native function returning {c_prefix}_status_t, or a native status in an event or callback
+❌ a sixth code inserted in the middle, a second status enum or a status_message equivalent in C
+❌ a static char buffer holding the last error
+"""
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ c/src/common/{c_prefix}_native_status.h: the one native status type. */
+/**
+ * @file {c_prefix}_native_status.h
+ *
+ * @brief The five-code status of the native layer and nothing else.
+ *
+ * The native layer is allocation-free, I/O-free and thread-free, so its failures are a closed
+ * set of five codes. This header carries no message text, no registry code and no last-error
+ * state; shared-native-infrastructure maps a code to the sdk error in its safe wrapper. The type
+ * never crosses the C ABI and is never included from the public header.
+ *
+ * @note Layer: native
+ * @note Module: support
+ * @note Team: {team_name}
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+#ifndef {C_PREFIX}_NATIVE_STATUS_H
+#define {C_PREFIX}_NATIVE_STATUS_H
+
+#include <stdint.h>
+
+/** @brief A native call outcome: OK or one of the four failure classes. */
+typedef int32_t {c_prefix}_native_status_t;
+
+/** @brief The names of the five native call outcomes; the enum is a name table, not a type. */
+enum {
+    /** @brief The call completed; its out-parameters are written. */
+    {C_PREFIX}_NATIVE_STATUS_OK = 0,
+    /** @brief An argument was NULL, empty or outside its validated range. */
+    {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT = 1,
+    /** @brief The caller output span is too small; out->len holds the required length. */
+    {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL = 2,
+    /** @brief The capability does not exist for this build or configuration. */
+    {C_PREFIX}_NATIVE_STATUS_UNSUPPORTED = 3,
+    /** @brief A size computation wrapped; nothing was written. */
+    {C_PREFIX}_NATIVE_STATUS_OVERFLOW = 4
+};
+
+#endif /* {C_PREFIX}_NATIVE_STATUS_H */
+
+/* ✅ c/src/{feature}/{c_prefix}_native_{feature}_bytes.c: report the native status only. */
+#include "{feature}/{c_prefix}_native_{feature}.h"
+
+#include "common/{c_prefix}_native_checked.h"
+#include "common/{c_prefix}_native_status.h"
+
+{c_prefix}_native_status_t {c_prefix}_native_{feature}_span_bytes(
+    const void *state, size_t samples, size_t *out_bytes) {
+    size_t bytes = 0;
+
+    if (state == NULL || out_bytes == NULL) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if ({c_prefix}_native_checked_mul_size(samples, sizeof(float), &bytes) !=
+        {C_PREFIX}_NATIVE_STATUS_OK) {
+        return {C_PREFIX}_NATIVE_STATUS_OVERFLOW;
+    }
+    *out_bytes = bytes;
+    return {C_PREFIX}_NATIVE_STATUS_OK;
+}
+
+/* ✅ Mapping in shared-native-infrastructure (Rust), the only place the codes become errors:
+ *   {C_PREFIX}_NATIVE_STATUS_OK               -> Ok(())
+ *   {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT -> Err(ApplicationError::InvalidArgument { .. })
+ *   {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL -> retry the two-call protocol with out->len
+ *   {C_PREFIX}_NATIVE_STATUS_UNSUPPORTED      -> Err(static Unsupported)
+ *   {C_PREFIX}_NATIVE_STATUS_OVERFLOW         -> Err(InvalidArgument with the lengths in context)
+ */
+
+/* ❌ a native function that returns the ABI status: it would need the public header. */
+{c_prefix}_status_t {c_prefix}_native_{feature}_process(void *state);   /* forbidden edge */
+
+/* ❌ a registry code as a native value, a message buffer and a per-call global. */
+{C_PREFIX}_NATIVE_STATUS_{CODE} = 5,   /* a second status value, forbidden */
+static char g_last_error[128];
+static {c_prefix}_native_status_t set_error(const char *text);
+
+/* ❌ a second status type for one feature. */
+typedef enum { {c_prefix}_native_{feature}_OK = 0 } {c_prefix}_native_{feature}_status_t;
+'''

@@ -1,0 +1,222 @@
+# ============================================================
+# CROSS-CUTTING RULE: Testing strategy
+# ============================================================
+# Applies to: every test of kotlin-sdk (src/test, src/androidTest and the optional hostNative
+# source set).
+# Authority: stack/_blueprints/kotlin-sdk.md §2.1, §3.3, §5.1, §10 D6/D23; the source's
+# testing-strategy.toml. Tests use fakes, never a mocking library: a fake is a main-source class
+# in :sdk:testing or :sdk:testing-android, so a host can reuse it and a contract change breaks
+# it in the same build.
+# ============================================================
+
+[metadata]
+rule_id = "testing-strategy"
+category = "testing"
+severity = "error"
+applies_to = ["all_projects"]
+version = "1.0.0"
+
+[rule]
+name = "Fakes over mocks, JVM tests without Rust, the fixture for the platform"
+description = """
+Every shared contract has a fake in `:sdk:testing` named after the contract without its
+`Contract` suffix (`FakeAgentCore`, `FakeKioskController`, `FakeKeyProvider`), and every public
+surface has a `Fake{Surface}` in `:sdk:testing-android` for hosts' tests (kotlin-app K3). JVM
+tests never depend on the Rust toolchain: `FakeAgentCore` answers scripted outcomes. The
+kernel's `VocabularyMirrorTest` is the one projection test, reading
+`product/contracts/vocabularies.toml [vocabulary]` at test time, never `contracts/`.
+Robolectric covers the components, `:sdk:fixture` carries the instrumented tests, the Konsist
+suite runs in every project, and an optional `hostNative` source set loads a host-built cdylib
+through `jna.library.path` for bridge contract tests.
+"""
+
+# ============================================================
+# THE TEST LAYERS
+# ============================================================
+
+[layers]
+value_object = "a pure JVM test of the constructor and companion.of, with the boundary values (Timestamp negative, Confidence 1001, PhoneNumber without +, a goal at the cap)"
+specification = "a table test of isSatisfiedBy and whyNot; no platform"
+handler = "a JVM test with FakeAgentCore, a fake gate and a recorded call list; one core call is asserted, never two"
+adapter = "a Robolectric test against the platform facade; the node tree, the gesture, the screenshot and the notification snapshot"
+component = "a Robolectric test of the empty-slot path and the attach path; the call-screening allow-on-doubt case"
+bridge = "an optional hostNative test loading a host-built cdylib through jna.library.path; the record mapping and the callback budget"
+instrumented = "an androidTest on :sdk:fixture: the four components against known screens, a release R8 build, the memory budget"
+architecture = "the Konsist suite in :sdk:testing, run by every project's src/test"
+mirror = "VocabularyMirrorTest in :sdk:kernel, the one projection test"
+flow = "Turbine for a StateFlow and a SharedFlow; the lossless buffer is asserted with a slow collector"
+plan = "a JVM test drives DefaultCirculation.plan through FakeAgentCore returning a cached PlanProgress and asserts the model mapping, that no refresh call is made and the empty-plan case; a second test drives DefaultCirculation.refreshPlan through FakeAgentCore returning a refreshed PlanProgress and asserts one refresh call; a Turbine test collects planUpdates while FakeAgentCore emits PlanUpdated, DeviceStepStarted and DeviceStepFinished and asserts filtering by task id, order and Unknown absorption. No test reads a route, an instruction or a model field"
+
+[test_stack]
+jvm = "JUnit 5 and kotlinx-coroutines-test (runTest); Turbine for flows"
+android = "JUnit 4, Robolectric and AndroidX test"
+konsist = "Konsist, a catalog-pinned library of :sdk:testing only"
+no_mock = "no MockK, no Mockito, no mock-maker: a fake is a class with a recorded call list and failNextWith(error)"
+host_native = "JNA against a host-built lib{project}_core.so; opt-in, never in the default JVM job, because the JVM tests must run without the Rust toolchain"
+
+[fakes]
+package = "{project_package}.sdk.testing.fakes for :sdk:testing; {project_package}.sdk.testing.surfaces for :sdk:testing-android"
+naming = """
+Fake{Name}, the contract's name without Contract (FakeAgentCore, FakeKioskController,
+FakeKeyProvider, FakePermissionGate, FakeConsentGate); Fake{Surface} (FakeCirculation, FakeTasks,
+FakeNotices, FakeReceipts, FakeDesk, FakeFines, FakeHolds, FakeReadingLog, FakeAccess,
+FakeAccount, FakeOverlay, FakeDiagnostics)
+"""
+shape = """
+a MutableStateFlow for state, scripted responses, a recorded call list and failNextWith(error);
+FakeCirculation also adds failNextWithConflict(code), failNextWithNotFound(code) and
+failNextWithUnavailable(code). A host test can call failNextWithUnavailable(ErrorCodes.OFFLINE)
+to arm a retryable error for the next result-returning call. FakeAccount adds
+failNextVerifyWithCodeRefused().
+"""
+account = """
+FakeAccount scripts the OtpChallenge signIn returns and records signIn(phone),
+verifyOtp(challenge, code) and setLanguage(tag), and publishes the accepted tag through its
+`language` StateFlow (seeded with the configured first-run tag, `en` in the example); a refused
+code is armed with
+failNextVerifyWithCodeRefused(), which
+builds SdkError.CodeRefused(ErrorCodes.UNAUTHENTICATED) inside :sdk:testing-android, so a host
+test never constructs an SdkError
+"""
+conversation = """
+FakeConversation scripts the message flow, send(text, loanId?) and the two voice-note members, so
+a chat test asserts the loan id and the text it sent
+"""
+recordings = """
+FakeRecordings scripts list(), transcript(recordingId), start() and stop(), so a recordings test
+asserts the one command it sent
+"""
+visibility = "main source, not test source: a host imports it from the test-time artefact"
+mirror = "the fake implements the contract, so a contract change breaks the fake in the same build"
+no_android_in_testing = ":sdk:testing is kotlin(\"jvm\") and fakes the shared contracts only; a surface fake needs the api AARs, so it lives in :sdk:testing-android"
+internal_api_opt_in = """
+:sdk:testing-android is the one module whose convention-plugin configuration adds the internal-API
+compiler flag (-opt-in={project_package}.sdk.kernel.annotations.{Project}InternalApi), because its
+fakes build SdkError.Conflict, SdkError.NotFound and SdkError.Unavailable for failNextWithConflict,
+failNextWithNotFound and failNextWithUnavailable, and SdkError.CodeRefused for
+failNextVerifyWithCodeRefused. The flag is scoped to that project. Host tests pass ErrorCodes
+values to the fake helpers without opting in.
+"""
+
+[projection]
+name = "VocabularyMirrorTest"
+home = "android/sdk/kernel/src/test/kotlin/{project_package_path}/sdk/kernel/VocabularyMirrorTest.kt"
+asserts = [
+  "every ErrorCodes constant is SCREAMING_SNAKE and equals its constant's name",
+  "each enum mirror lists exactly the variants product/contracts/vocabularies.toml [vocabulary] gives, in SCREAMING_SNAKE, plus UNKNOWN when the vocabulary lacks one",
+]
+reads = ".code-generation-config/product/contracts/vocabularies.toml [vocabulary] at test time; the second test_time_reads entry of monorepo-layout.toml"
+not_reads = "error_codes.json (ErrorCodes.kt comes from the same xtask run) and contracts/ (no test reads Rust)"
+drift = "just check-drift covers the generated artefacts; the mirror test covers the hand-written enums"
+
+[konsist]
+home = ":sdk:testing hosts the assertions; each project runs them in src/test"
+asserts = [
+  "package segments follow {category_pkg} (no underscore)",
+  "no import of the bindings or com.sun.jna outside :sdk:shared:ffi:infrastructure and :sdk:shared:core:infrastructure",
+  "no *:api project may depend on or import any *:domain project (neither {module}:domain nor :sdk:shared:core:domain nor :sdk:shared:observability:domain; ApiNoDomainImportTest, S-68)",
+  "no android.util.Log outside LogcatSink.kt",
+  "no runBlocking outside UniffiDeviceControllerAdapter",
+  "no GlobalScope",
+  "manifest components are internal",
+  "every public declaration of a public project has Since:",
+  "no provider or model word in a public identifier, a string resource or a log key",
+  "every hand-written non-test declaration carries its comment template",
+]
+
+# Test-data rules, not product [data] references: check 14 reads [data] entries as product paths.
+[test_data]
+rule = "test data is synthetic and obviously fake: a token such as {phone}, a placeholder such as <PHONE_1>, a digit run the PII patterns cannot match"
+never = ["a real phone number, name, payment handle, card number or address", "a real notification text", "a token in a fixture", "a credential-shaped string"]
+fixtures = "a screen fixture is a list of UiNode in code, not an XML dump of a real app"
+time = "a test injects a Clock and a fixed Timestamp; no test sleeps"
+
+[rules]
+name = "a test name is a sentence in backticks (`start run refuses a goal over the cap`)"
+one_assertion = "a test asserts one behaviour; a table test names its rows"
+deterministic = "a test injects the dispatchers from one test dispatcher and a fake Clock; no wall clock, no real delay"
+no_network = "a test opens no socket; the fake core is the only remote"
+no_rust = "a JVM test never needs cargo or the .so; the hostNative set is opt-in"
+ci = "the android CI job runs the JVM tests, the Robolectric tests, the Konsist suite and checkKotlinAbi; the instrumented run is its own job with an emulator"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ private val core = mockk<AgentCoreContract>()           // a mocking library
+❌ @Test fun testStartRun() { Thread.sleep(1000); ... }    // a real delay
+❌ val phone = "+14155550199"                              // a real-looking phone number (use <PHONE_1> or {phone})
+❌ class FakeCirculation : Circulation { ... }              // a surface fake belongs in testing-android
+❌ // a JVM test that loads lib{project}_core.so from the repo
+"""
+
+good = """
+✅ class StartRunHandlerTest {
+✅     private val core = FakeAgentCore()
+✅     private val permissionGate = FakePermissionGate(allowed = true)
+✅     private val consentGate = FakeConsentGate(allowed = true)
+✅     private val handler = StartRunHandler(core, permissionGate, consentGate, RunStartedMapper)
+✅
+✅     @Test
+✅     fun `start run refuses a goal over the cap`() = runTest {
+✅         val tooLong = "x".repeat(CirculationApplicationConstants.MAX_GOAL_CHARS + 1)
+✅         val command = StartRunCommand(tooLong)
+✅         val result = handler.handle(command)
+✅         assertTrue(result is Outcome.Err)
+✅         assertEquals(0, core.calls.size)
+✅     }
+✅ }
+"""
+
+[examples.fake]
+code = """
+// :sdk:testing / fakes/FakeAgentCore.kt
+public class FakeAgentCore : AgentCoreContract {
+    private val _calls: MutableList<String> = mutableListOf()
+    public val calls: List<String> get() = _calls.toList()
+    private var next: Outcome<RunStatus, CoreError> = Outcome.Ok(
+        RunStatus(
+            RunId("00000000-0000-4000-8000-000000000010"),
+            CorrelationId("00000000-0000-4000-8000-000000000011"),
+        ),
+    )
+    public fun failNextWith(error: CoreError) { next = Outcome.Err(error) }
+
+    public override suspend fun startRun(
+        goal: String,
+        correlationId: CorrelationId?,
+    ): Outcome<RunStatus, CoreError> {
+        _calls += "startRun"
+        return next
+    }
+
+    // ... every other contract member (language, cancelRun, screenCall, coreVersion and
+    // close(): Unit) answers as code-structures testing/fakes.toml FakeAgentCore spells it.
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does every shared contract have a Fake{Name} in :sdk:testing?
+✅ Does every public surface have a Fake{Surface} in :sdk:testing-android?
+✅ Is there no mocking library, and is every fake a main-source class?
+✅ Does VocabularyMirrorTest read product/contracts/vocabularies.toml, never contracts/?
+✅ Are the components covered by Robolectric and the fixture by instrumented tests?
+✅ Is the hostNative source set opt-in and out of the default JVM job?
+✅ Is the test data synthetic, the clock injected and the dispatchers one test dispatcher?
+✅ Does the Konsist suite run in every project?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/folder-structures/contracts/api_domain.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]

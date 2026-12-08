@@ -1,0 +1,211 @@
+# Presentation Callbacks Struct Comment Structure
+# Structure for the /* */ block above a struct of the callback module: the adapter that turns the
+# host trait into a domain port (KioskControllerAdapter), or a small host-facing helper the adapter
+# owns (the in-flight guard, a cached tree slot).
+
+[metadata]
+layer = "presentation"
+category = "callbacks"
+element_type = "struct"
+comment_format = "multi_line_block"  # /* */
+line_prefix = ""  # No asterisk on each line - clean format
+description = "Header comment for a callback adapter: which host trait it wraps, which domain ports it implements, how it maps records and errors, and how it contains a host panic or a missed deadline"
+
+[format]
+comment_style = "/* */"
+placement = "above_declaration"
+max_lines = 45
+prefer_single_line = false
+
+# Section 1: Purpose
+[[sections]]
+order = 1
+name = "Purpose"
+required = true
+type = "text"
+min_words = 55
+description = "Which host trait the struct wraps and which domain port it adapts it to, and why the two are separate: the core depends on the port, the host implements the trait, and this struct is the only place that knows both. State that it holds no business rule and that its lifetime is the core's lifetime."
+example = """`KioskControllerAdapter` wraps the host's `Arc<dyn KioskController>` and implements the lending
+module's
+`ScreenSource` and `ActionExecutor` over it: it converts each record into the application DTO the
+ports speak, runs the foreign call on a blocking thread under `CALLBACK_TIMEOUT_MS`, and maps every
+`KioskControllerError` onto `ActionExecutorError`. It is the only type that knows both sides, so
+the core never names the foreign trait and the host never sees a domain port. It holds no business
+rule and
+lives as long as the core."""
+
+# Section 2: Adapter Role
+[[sections]]
+order = 2
+name = "Adapter Role"
+required = true
+type = "text"
+min_words = 20
+description = "Which adapter this is and how it is wired: a port adapter (constructed in the composition root's `start` phase and injected into the module), or an owned helper of another adapter. State the direction of the conversion (host trait to domain port) and who constructs it."
+example = """A port adapter: `bootstrap/start.rs` builds it from the `Arc<dyn KioskController>` it received in
+`create` and passes it to the lending module's wiring, which injects it as `Arc<dyn ScreenSource>`
+and
+`Arc<dyn ActionExecutor>`. The direction is host trait to domain port, never the reverse: the host's
+trait stays on the presentation side of the dependency edge."""
+
+# Section 3: Mapping
+[[sections]]
+order = 3
+name = "Mapping"
+required = true
+type = "list"
+item_format = "- `{method}`: `{record}` -> `{dto}` and back"
+description = "Every port method the adapter implements and the record-to-DTO mapping it owns at each hop: which record is lifted, which DTO is produced, and which record is lowered for the return. State where a validation happens (the mapper, not the adapter) when one does."
+example = """
+- `read_screen`: `ScreenTreeRecord` -> `ScreenTreeDto` -> the domain `UiNodeTree`; the node-index
+  check happens in the mapper
+- `take_screenshot`: `ScreenshotRecord` -> `PixelBuffer`, rejecting a stride that does not match the
+  width
+- `perform`: `ResolvedAction` -> `ActionRecord` -> `ActionOutcomeRecord` -> `ActionOutcome`
+"""
+
+# Section 4: Calling Thread
+[[sections]]
+order = 4
+name = "Calling Thread"
+required = true
+type = "text"
+min_words = 20
+description = "Which thread the adapter runs the foreign call on, how it gets there, and what it does with the thread's identity: a `spawn_blocking` with a 1 MiB stack, the `IN_CALLBACK` marker set around the call, and the deadline awaited outside it. State that the adapter itself is called from the runtime's worker threads."
+example = """The adapter is called on a runtime worker thread and immediately hands the foreign call to
+`spawn_blocking`, so the runtime keeps serving other tasks while the host reads its screen; that
+blocking thread carries a 1 MiB stack, the size Android gives a thread that may call into the host
+through JNA. The adapter sets the thread-local `IN_CALLBACK` marker around the call and clears it
+after, and it awaits
+the deadline on the caller's side, never inside the blocking closure."""
+
+# Section 5: Reentrancy
+[[sections]]
+order = 5
+name = "Reentrancy"
+required = true
+type = "text"
+min_words = 18
+description = "What the adapter does about a re-entrant exported call from inside the host callback: the marker it sets, the refusal it produces, and why a refusal is better than a deadlock. State that the marker is thread-local and cleared on every path, including an unwind."
+example = """Before the foreign call the adapter sets the thread-local `IN_CALLBACK` marker; an exported method
+that
+sees it refuses the call with `Reentrant` (UniFFI) or `{C_PREFIX}_STATUS_CONFLICT` (C) instead of
+deadlocking the blocking thread against a runtime task that can never finish. The marker is cleared
+in a
+guard, so an unwind through the call cannot leave it set and strand later calls on that thread."""
+
+# Section 6: Delegation
+[[sections]]
+order = 6
+name = "Delegation"
+required = true
+type = "text"
+min_words = 15
+description = "What the adapter delegates and what it decides: it delegates the device work to the host and decides only the conversion, the thread, the deadline and the error mapping. State that a decision the host should make is never duplicated here."
+example = """It delegates every device read and action to the host trait and decides only four things: the record
+to
+DTO conversion, the blocking thread, the deadline, and the error mapping. It does not decide whether
+an action is permitted, whether a screen is safe to capture or whether a run should continue: those
+are the policy service's and the agent's decisions, and duplicating one here would make the host's
+answer
+irrelevant."""
+
+# Section 7: Error Handling
+[[sections]]
+order = 7
+name = "Error Handling"
+required = true
+type = "text"
+min_words = 25
+description = "How each `KioskControllerError` maps onto the port's error, and how a `TimedOut`, an `Unexpected` and a malformed record are reported. State that the host's `reason` and `detail` strings are logged redacted and never carried into the domain error."
+example = """`Denied { reason }` becomes `ActionExecutorError::Denied { reason }`, `Unsupported` becomes
+`Unsupported`, `Interrupted` becomes `Interrupted`, `TimedOut` becomes `TimedOut`, and `Unexpected {
+detail }` becomes `Unexpected { detail }`; the port's `Display` never prints a host string, and the
+`reason` and `detail` are logged through `shared_observability_infrastructure` (in the
+composition-root adapter) with the redactor applied. A
+malformed record (a node index out of range, a screenshot stride that contradicts its width) is
+reported as
+`Unexpected` with a stable code, because it is a host bug the core cannot act on."""
+
+# Section 8: Thread Safety
+[[sections]]
+order = 8
+name = "Thread Safety"
+required = true
+type = "text"
+min_words = 18
+description = "Why the adapter is `Send + Sync` and what it synchronizes: the host trait is already `Send + Sync`, the adapter adds no mutable state, and the marker is thread-local. State whether the adapter caches anything and how that cache is guarded."
+example = """The adapter is `Send + Sync` because it holds only `Arc<dyn KioskController>`, which the trait
+requires to
+be `Send + Sync`, and adds no mutable state of its own; the `IN_CALLBACK` marker is thread-local, so
+it needs no lock. It caches nothing: a tree is read per call, never held across one, which is what
+lets two
+runs share one adapter without a lock across an await."""
+
+# Section 9: Testing Support
+[[sections]]
+order = 9
+name = "Testing Support"
+required = true
+type = "text"
+min_words = 20
+description = "How the adapter is tested: a fake host trait that records calls, a slow fake that proves the deadline, a panicking fake that proves the `Unexpected` mapping, and a re-entrant fake that proves the refusal. State that the fake implements the same trait the root injects."
+example = """A `FakeDevice` implements the host trait, records every call and returns canned records or a chosen
+error; `SlowDevice` sleeps past `CALLBACK_TIMEOUT_MS` to prove `TimedOut`; `PanickingDevice` panics
+inside `perform` to prove the `Unexpected` mapping; `ReentrantDevice` calls an exported method from
+inside `perform` to prove the refusal. The fakes are the same ones the application crate's tests use
+through
+the port traits, so the adapter is exercised against the contract the core depends on."""
+
+# Section 10: Fields Overview
+[[sections]]
+order = 10
+name = "Fields Overview"
+required = true
+type = "list"
+item_format = "`{field}`: {what it holds and why it is that shape}"
+description = "Every field, its type and the reason for that shape: the `Arc<dyn Trait>` it wraps, the runtime handle it spawns on, a timeout value read from the imported constant. State that no field carries a record the host returned."
+example = """
+`device`: `Arc<dyn KioskController>`, the host's implementation, kept for the adapter's lifetime
+`timeout`: `Duration`, built once from `CALLBACK_TIMEOUT_MS`, so the deadline is not re-derived per
+call
+`CallbackState`: the `Arc` holding the callback table, the admission state, the in-flight count
+and the state a delivering-thread `_free` parks for the last guard on the C side
+"""
+
+# Section 11: Generics
+[[sections]]
+order = 11
+name = "Generics"
+required = true
+type = "text"
+min_words = 1
+allow_none = true
+none_meaning = "No generic parameters"
+description = "Generic parameters of the adapter and their bounds. A port adapter is concrete, so the answer is normally `None`; a generic adapter over the host trait would be untestable through UniFFI and is not used."
+example = "None"
+
+# Section 12: Lifetimes
+[[sections]]
+order = 12
+name = "Lifetimes"
+required = true
+type = "text"
+min_words = 1
+allow_none = true
+none_meaning = "No lifetime parameters"
+description = "Lifetime parameters of the adapter. It owns everything it needs behind `Arc`, so the answer is normally `None`; a borrowed host trait could not outlive `create`."
+example = "None"
+
+# Stakeholder Metadata Sections
+[[sections]]
+order = 13
+type = "include"
+path = ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml"
+
+[guidelines]
+this_is_the_only_both_sides_type = true
+state_the_conversion_direction = true
+marker_cleared_in_a_guard = true
+no_business_rule = true
+no_cache_across_an_await = true

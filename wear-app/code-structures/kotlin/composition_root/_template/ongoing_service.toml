@@ -1,0 +1,1024 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "composition_root"
+role = "foreground_service"
+layer = "composition_root"
+description = """
+The watch's one foreground service and its one ongoing notification:
+`ongoing/WearOngoingService.kt` and `ongoing/WearOngoingNotification.kt` in
+`{project_package}.wear.app.ongoing`. The service starts only from an explicit user action in a
+feature, for a `RunId` `StartedHereStore` records as watch-started; it keeps the process alive while
+that run is active and stops when the run ends, fails or is cancelled. A run that arrives from the
+SDK's event stream without that record is phone-started and is never given a second notification.
+The notification carries ids only and uses `RemoteInput` for a reply where the SDK's notification
+does.
+"""
+kotlin_type = "service class + notification builder"
+file_pattern = "ongoing/WearOngoingService.kt, ongoing/WearOngoingNotification.kt"
+source_set = "main"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+ktlint_style = "official"
+editorconfig = "android/.editorconfig: ktlint_code_style = ktlint_official, max_line_length = 100 and ktlint_function_naming_ignore_when_annotated_with = Composable, so a PascalCase @Composable passes standard:function-naming"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+comment_style = "kdoc"
+comment_before_each_method = true
+one_service = true
+ids_only = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "public"             # the manifest names the service; the builder is internal
+name_pattern = "WearOngoingService, WearOngoingNotification"
+mutability = "the service tracks its active run; the builder has no mutable state"
+body = """
+/** The one notification of the app */
+internal const val NOTIFICATION_ID: Int = 1001
+
+private const val RUN_STATUS_POLL_SECONDS: Long = 30L
+
+private val TERMINAL_RUN_STATES: Set<RunState> =
+    setOf(RunState.DONE, RunState.FAILED, RunState.CANCELLED)
+
+@AndroidEntryPoint
+public class WearOngoingService : Service() {
+
+    @Inject lateinit var runStore: StartedHereStore
+    @Inject internal lateinit var notification: WearOngoingNotification
+    @Inject internal lateinit var agent: Circulation
+    @Inject internal lateinit var logger: Logger
+
+    @Inject
+    @Dispatcher({Project}WearDispatchers.MAIN)
+    internal lateinit var mainDispatcher: CoroutineDispatcher
+
+    private val serviceScope by lazy { CoroutineScope(SupervisorJob() + mainDispatcher) }
+    private var activeRun: RunId? = null
+    private var completedRun: RunId? = null
+    private var runWatch: Job? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val rawRunId = intent?.getStringExtra(NotificationExtras.EXTRA_RUN_ID)
+        val runId = rawRunId?.let { (RunId.parse(it) as? Outcome.Ok)?.value }
+        if (intent?.action == ACTION_STOP) {
+            if (activeRun == null) stopSelf(startId)
+            if (runId != null && runId == activeRun && runStore.contains(runId)) {
+                serviceScope.launch {
+                    when (val result = agent.cancel(runId)) {
+                        is Outcome.Err -> logger.warn(
+                            LogEvents.RUN_CANCEL_FAILED,
+                            WearLogField.ErrorCode(result.error.code),
+                        )
+                        is Outcome.Ok -> finish(runId)
+                    }
+                }
+            }
+            return START_NOT_STICKY
+        }
+        if (runId == null || !runStore.contains(runId)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        activeRun = runId
+        startForeground(
+            NOTIFICATION_ID,
+            notification.build(runId).build(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+        watch(runId)
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        runWatch?.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        completedRun?.let(runStore::remove)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun watch(runId: RunId) {
+        runWatch?.cancel()
+        runWatch = serviceScope.launch {
+            while (isActive) {
+                val ended = when (val status = agent.status(runId)) {
+                    is Outcome.Ok -> status.value.state in TERMINAL_RUN_STATES
+                    is Outcome.Err -> !status.error.retryable
+                }
+                if (ended) break
+                delay(RUN_STATUS_POLL_SECONDS.seconds)
+            }
+            finish(runId)
+        }
+    }
+
+    private fun finish(runId: RunId) {
+        if (activeRun != runId) return
+        activeRun = null
+        completedRun = runId
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+}
+
+internal const val ACTION_STOP: String = "{project_package}.wear.STOP_RUN"
+
+/** The watch’s single ongoing notification channel ID */
+internal const val CHANNEL_ONGOING: String = "wear_ongoing"
+
+internal class WearOngoingNotification @Inject constructor(
+    @ApplicationContext private val context: Context,
+) {
+    internal fun build(runId: RunId): NotificationCompat.Builder {
+        val intent =
+            Intent(context, MainActivity::class.java)
+                .setIdentifier(runId.value)
+                .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
+        val openRun = PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        val builder =
+            NotificationCompat
+                .Builder(context, CHANNEL_ONGOING)
+                .setSmallIcon(R.drawable.ic_wear_ongoing)
+                .setContentTitle(context.getString(R.string.wear_ongoing_title))
+                .setContentIntent(openRun)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .apply { replyAction(runId)?.let { addAction(it) } }
+                .addAction(stopAction(runId))
+        OngoingActivity
+            .Builder(context, NOTIFICATION_ID, builder)
+            .setStaticIcon(R.drawable.ic_wear_ongoing)
+            .setTouchIntent(openRun)
+            .build()
+            .apply(context)
+        return builder
+    }
+
+    private fun replyAction(runId: RunId): NotificationCompat.Action? {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val notifications = manager.activeNotifications
+        for (entry in notifications) {
+            val source = entry.notification
+            if (entry.packageName != context.packageName || source.channelId == CHANNEL_ONGOING ||
+                source.extras.getString(NotificationExtras.EXTRA_RUN_ID) != runId.value
+            ) continue
+            for (index in 0 until NotificationCompat.getActionCount(source)) {
+                val action = NotificationCompat.getAction(source, index) ?: continue
+                val target = action.actionIntent ?: continue
+                if (target.creatorPackage != context.packageName) continue
+                val input = action.remoteInputs?.firstOrNull { it.allowFreeFormInput } ?: continue
+                return NotificationCompat.Action.Builder(
+                    R.drawable.ic_wear_ongoing,
+                    context.getString(R.string.wear_ongoing_reply),
+                    target,
+                ).addRemoteInput(RemoteInput.Builder(input.resultKey).build()).build()
+            }
+        }
+        return null
+    }
+
+    private fun stopAction(runId: RunId): NotificationCompat.Action {
+        val intent = Intent(context, WearOngoingService::class.java)
+            .setAction(ACTION_STOP)
+            .setIdentifier(runId.value)
+            .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
+        val pending = PendingIntent.getService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        return NotificationCompat.Action.Builder(
+            R.drawable.ic_wear_ongoing,
+            context.getString(R.string.wear_ongoing_stop),
+            pending,
+        ).build()
+    }
+}
+"""
+notes = """
+The service is `START_NOT_STICKY`: a killed process does not resurrect a run the watch no longer
+knows about. Callers record `runId` in `StartedHereStore` BEFORE calling `startForegroundService`
+so `startForeground(..., ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)` is guaranteed on every
+foreground-started command (preventing `ForegroundServiceDidNotStartInTimeException` on API 31+);
+any command with a missing/invalid `EXTRA_RUN_ID` or an unrecorded run calls `stopSelf(startId)`
+and returns `START_NOT_STICKY` without posting a notification. After going foreground the service
+reads `Circulation.status(runId)` every `RUN_STATUS_POLL_SECONDS` until the run is `DONE`, `FAILED` or
+`CANCELLED` (or a non-retryable error says the SDK no longer knows it), then removes the notification
+and stops itself; a confirmed stop action finishes the same way, and `onTimeout(startId, fgsType)`
+stops the dataSync service at once when the target-37 time limit expires. `onDestroy` retires only
+the run that ended (`StartedHereStore.remove`); `clear()` is sign-out's. `CHANNEL_ONGOING` is defined once
+here (`internal const val`) and referenced by `{Project}WearApplication`. The builder is a separate
+class because the notification is also the `OngoingActivity` carrier and is unit-tested with
+Robolectric without starting the service.
+"""
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+[annotations]
+standard = []
+compose = []
+hilt = ["@AndroidEntryPoint", "@Inject", "@Dispatcher", "@ApplicationContext"]
+serialization = []
+opt_in = []
+notes = """
+`@AndroidEntryPoint` is on the service; the builder takes `@ApplicationContext` because a
+notification is built from a service and needs the context for the channel and the `PendingIntent`.
+No `@Composable` and no Compose types: this is a platform component.
+"""
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+[properties]
+visibility = "private for the service's state; internal for the builder"
+mutability = "val"
+run_store = "lateinit var runStore: StartedHereStore - the in-memory set of watch-started runs"
+notification = "lateinit var notification: WearOngoingNotification - the one builder"
+main_dispatcher = "lateinit var mainDispatcher: CoroutineDispatcher - the injected MAIN role"
+channel = "CHANNEL_ONGOING (defined once here as internal const val and shared with {Project}WearApplication); IMPORTANCE_LOW and no badge"
+notification_id = "NOTIFICATION_ID = 1001, one constant; a second id means a second notification"
+active_run = "private var activeRun / completedRun / runWatch - the run carried now, the run that ended here and its status watch"
+notes = """
+The service tracks the active run for Stop commands and the status watch, and the completed run for
+`onDestroy`. The notification builder holds the application context. Its labels come from app
+resources, and its tap and Stop intents carry only the run id.
+"""
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "platform-constructed service; the builder takes @ApplicationContext"
+
+[[methods.common]]
+name = "onStartCommand"
+visibility = "public"
+signature = "override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int"
+description = "Reads the RunId, checks StartedHereStore, starts the foreground notification for a watch-started run, starts the status watch and returns START_NOT_STICKY; a stop action cancels the active run and finishes once the SDK confirms"
+
+[[methods.common]]
+name = "onTimeout"
+visibility = "public"
+signature = "override fun onTimeout(startId: Int, fgsType: Int)"
+description = "The target-37 dataSync time limit (API 35+): cancels the watch, removes the notification and stops at once, inside the grace period; the run keeps its record because it has not ended"
+
+[[methods.common]]
+name = "onBind"
+visibility = "public"
+signature = "override fun onBind(intent: Intent?): IBinder?"
+description = "Returns null: the service is started, never bound"
+
+[[methods.common]]
+name = "onDestroy"
+visibility = "public"
+signature = "override fun onDestroy()"
+description = "Cancels the service scope and removes only the started-here record of the run that ended here (StartedHereStore.remove); never clear(), which is sign-out's whole-session reset"
+
+[[methods.common]]
+name = "build"
+visibility = "internal"
+signature = "internal fun build(runId: RunId): NotificationCompat.Builder"
+description = "Builds the one ongoing notification with its OngoingActivity and run tap, Reply and Stop actions"
+
+[[methods.common]]
+name = "replyAction"
+visibility = "private"
+signature = "private fun replyAction(runId: RunId): NotificationCompat.Action?"
+description = "The Reply action: a RemoteInput whose result is posted to the run; ids only"
+
+[[methods.common]]
+name = "stopAction"
+visibility = "private"
+signature = "private fun stopAction(runId: RunId): NotificationCompat.Action"
+description = "The Stop action: the service's stop intent carrying the run id only"
+
+# ============================================================
+# WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
+# ============================================================
+[params]
+service_type = "foregroundServiceType=\"dataSync\" in the manifest; one service"
+start = "an explicit user action in a feature, through the shell's start callback; never the SDK event stream alone"
+notification = "one notification, CHANNEL_ONGOING, IMPORTANCE_LOW, ids only, RemoteInput for a reply"
+ongoing_activity = "an OngoingActivity on Wear 7 that wraps the same notification; no second status surface"
+stop = "the run's end, failure or cancellation, observed through Circulation.status until a terminal RunState; the member's confirmed stop; or onTimeout at the dataSync limit; started-here loses only the ended run's record, and process death empties it"
+notes = """
+These parameters are the service's whole contract. A second service, a periodic worker or an
+`AlarmManager` is a design change, not a local addition. A run the member starts on the phone keeps
+the phone's notification and is bridged by the system; the watch never posts for it.
+"""
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "Hilt: @AndroidEntryPoint field injection; AppModule provides the MAIN dispatcher"
+provided_in = ":wear:core:data provides StartedHereStore; the builder is @Inject-constructed in :wear:app"
+notes = """
+The service injects the run store, builder, Circulation surface, logger and MAIN dispatcher.
+It creates its scope on first use after Android entry-point injection and cancels it on destruction.
+The builder uses its application context to forward a matching SDK reply action through the SDK's
+original PendingIntent.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = [
+    "kotlinx.coroutines.CoroutineDispatcher",
+    "kotlinx.coroutines.CoroutineScope",
+    "kotlinx.coroutines.Job",
+    "kotlinx.coroutines.SupervisorJob",
+    "kotlinx.coroutines.cancel",
+    "kotlinx.coroutines.delay",
+    "kotlinx.coroutines.isActive",
+    "kotlinx.coroutines.launch",
+    "kotlin.time.Duration.Companion.seconds",
+]
+compose = []
+first_party = [
+    "{project_package}.sdk.lending.api.models.RunState",
+    "{project_package}.sdk.NotificationExtras",
+    "{project_package}.sdk.kernel.models.types.identifiers.RunId",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.lending.api.surface.Circulation",
+    "{project_package}.wear.R",
+    "{project_package}.wear.app.MainActivity",
+    "{project_package}.wear.core.common.dispatchers.Dispatcher",
+    "{project_package}.wear.core.common.dispatchers.{Project}WearDispatchers",
+    "{project_package}.wear.core.common.logging.LogEvents",
+    "{project_package}.wear.core.common.logging.Logger",
+    "{project_package}.wear.core.common.logging.WearLogField",
+    "{project_package}.wear.core.data.snapshot.StartedHereStore",
+]
+external = [
+    "android.app.NotificationManager",
+    "android.app.PendingIntent",
+    "android.app.Service",
+    "android.content.Context",
+    "android.content.Intent",
+    "android.content.pm.ServiceInfo",
+    "android.os.IBinder",
+    "androidx.core.app.NotificationCompat",
+    "androidx.core.app.RemoteInput",
+    "androidx.wear.ongoing.OngoingActivity",
+    "dagger.hilt.android.AndroidEntryPoint",
+    "dagger.hilt.android.qualifiers.ApplicationContext",
+    "javax.inject.Inject",
+]
+forbidden = [
+    "AlarmManager, JobScheduler or setExact",
+    "a second foreground service or a second notification",
+    "a periodic WorkManager request",
+    "a payload, a URL or user text in the notification",
+]
+notes = """
+The service uses the platform's `Service` and the typed run id. The notification builder uses
+`PendingIntent` and the Ongoing Activity API. The deferrable `flushNow` lives with the snapshot
+writer.
+"""
+
+[imports.rules]
+one_service = "the app has exactly one foreground service and one notification"
+started_here = "the service reads StartedHereStore before startForeground; a run without a record stops it"
+ids_only = "the notification intents carry RunId; displayed labels are app resources"
+no_alarm = "no AlarmManager, JobScheduler or exact alarm; the run's end stops the service"
+bridge = "a phone-started run keeps the phone's notification; the watch never reposts it"
+
+[imports.ordering]
+groups = ["all"]
+grouping = "one lexicographic block"
+sort = "lexicographic"
+java_last = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/composition_root/_composition_root_rules.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/background-work.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/wear-surfaces.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/security-and-privacy.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["file", "class", "service", "method", "inline-constant"]
+file_roles = ["foreground_service", "notification"]
+sections = [
+    "Purpose (minimum 80 words)",
+    "Service Contract (minimum 30 words: the started service, the action and the one notification)",
+    "Lifecycle (minimum 30 words: start, stop, process death and START_NOT_STICKY)",
+    "Ongoing Activity (the Wear 7 wrapper and why it is the same notification)",
+    "Stop Conditions (one entry per condition that ends the service)",
+    "What It Never Does (minimum 30 words)",
+]
+notes = """
+The service class takes `service.toml` with the service sections; the notification builder takes
+`class.toml` with `Channel:`, `Actions:` and `Ids Only:`. `Lifecycle:` states `START_NOT_STICKY` and
+what process death does to started-here. `Stop Conditions:` is the list a reviewer checks against
+`onDestroy` and the SDK's event stream.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/ongoing/WearOngoingService.kt
+/*
+# Wear Ongoing Service
+The app's one foreground service: it carries a run this watch started while it is in progress, posts
+the one ongoing notification, watches the run's status until it ends and then stops itself. A run
+the phone started has no started-here record, so the service stops without posting. Its only state
+is the run it carries and the poll that watches it, and it holds no token.
+
+## Lifecycle
+Started by a validated start command for a recorded run; it goes foreground with the dataSync type,
+polls the run's status and stops itself when the run ends, is stopped by the member, or times out.
+
+## Ongoing Activity
+One `OngoingActivity` over the ongoing notification, with a static icon and the run's tap intent, so
+the watch face and the launcher show the run while it is in progress, and the notification's Stop
+action ends it.
+
+## Stop Conditions
+- The run reaches `DONE`, `FAILED` or `CANCELLED`, or the SDK no longer knows it
+- The member's stop action cancels the run and the SDK confirms the cancel
+- The platform's dataSync time limit calls `onTimeout`, and the service stops at once
+
+## What It Never Does
+It never posts for a phone-started run, never clears another run's record, never polls once its run
+ended, never outlives the platform's time limit and never holds a token or a member's text.
+
+## Architecture Layer: Composition root
+Composition root: the one foreground service.
+
+## Bounded Context: app
+app
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.ongoing
+
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.IBinder
+import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import {project_package}.sdk.NotificationExtras
+import {project_package}.sdk.kernel.models.types.identifiers.RunId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.lending.api.models.RunState
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.wear.core.common.dispatchers.Dispatcher
+import {project_package}.wear.core.common.dispatchers.{Project}WearDispatchers
+import {project_package}.wear.core.common.logging.LogEvents
+import {project_package}.wear.core.common.logging.Logger
+import {project_package}.wear.core.common.logging.WearLogField
+import {project_package}.wear.core.data.snapshot.StartedHereStore
+import javax.inject.Inject
+import kotlin.time.Duration.Companion.seconds
+
+/** The one notification id of the app, shared by the ongoing notification and its activity. */
+internal const val NOTIFICATION_ID: Int = 1001
+
+/** Seconds between two status reads of the active run while it has not reached an end state. */
+private const val RUN_STATUS_POLL_SECONDS: Long = 30L
+
+/** The run states that end a run; reaching any of them stops the foreground work for good. */
+private val TERMINAL_RUN_STATES: Set<RunState> =
+    setOf(RunState.DONE, RunState.FAILED, RunState.CANCELLED)
+
+/**
+ * The one foreground service, carrying the watch-started run's ongoing activity.
+ *
+ * Purpose: Keeps a run this watch started visible while it is in progress and ends that work when
+ * the run ends. A start command for a run with a started-here record goes foreground with the
+ * dataSync type and posts the one ongoing notification; the service then reads the run's status
+ * until it is `DONE`, `FAILED` or `CANCELLED`, or until the SDK no longer knows it, and stops
+ * itself. The member's stop action cancels the run through the SDK first. When the platform's
+ * dataSync time limit expires, `onTimeout` stops the service at once. Only the run that ended loses
+ * its record, so another watch-started run keeps its own.
+ *
+ * Service Contract: Started only by an explicit intent with a validated run id; a run without a
+ * started-here record, a missing id or an invalid id stops the service without posting anything.
+ * The stop action is accepted only for the active run. The service is never bound.
+ *
+ * Lifecycle: `onStartCommand` goes foreground and starts the status watch; the watch, a confirmed
+ * cancel or `onTimeout` removes the notification and stops the service; `onDestroy` cancels the
+ * scope and retires only the run that ended, never every record.
+ *
+ * Time Budget: The status watch reads once every thirty seconds, and `onTimeout` stops the service
+ * immediately, well inside the platform's grace period.
+ *
+ * State Source: The run's state comes from `Circulation.status`, and ownership from the
+ * `StartedHereStore` record the watch wrote when it started the run.
+ *
+ * What It Never Does: It never posts for a phone-started run, never clears the whole started-here
+ * set, never keeps polling after its run ended and never runs past the platform's time limit. It
+ * holds no token.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+@AndroidEntryPoint
+public class WearOngoingService : Service() {
+    /** The started-here records that decide whether a run belongs to this watch at all. */
+    @Inject lateinit var runStore: StartedHereStore
+
+    /** The builder of the one ongoing notification and its ongoing activity for a run. */
+    @Inject internal lateinit var notification: WearOngoingNotification
+
+    /** The SDK surface whose status and cancel calls drive and end the run's foreground work. */
+    @Inject internal lateinit var agent: Circulation
+
+    /** The app logger, which records a refused cancel by its registry error code only. */
+    @Inject internal lateinit var logger: Logger
+
+    /** The main dispatcher the service scope runs its status watch and cancel calls on. */
+    @Inject
+    @Dispatcher({Project}WearDispatchers.MAIN)
+    internal lateinit var mainDispatcher: CoroutineDispatcher
+
+    /** The scope of the status watch and the cancel calls; cancelled when the service ends. */
+    private val serviceScope by lazy { CoroutineScope(SupervisorJob() + mainDispatcher) }
+
+    /** The run this service is carrying in the foreground now, or null when it carries none. */
+    private var activeRun: RunId? = null
+
+    /** The run that reached an end state here; onDestroy retires exactly this one record. */
+    private var completedRun: RunId? = null
+
+    /** The running status watch of the active run, cancelled on timeout or a newer run. */
+    private var runWatch: Job? = null
+
+    /**
+     * Validates a start or stop command and goes foreground for a recorded run.
+     *
+     * Purpose: The service's one entry. A stop action cancels the active run through the SDK and
+     * finishes the foreground work once the cancel succeeds; a start command for a run with a
+     * started-here record goes foreground with the dataSync type, posts the ongoing notification
+     * and starts the status watch. Anything else stops the service without posting a notification.
+     *
+     * Parameters:
+     * - `intent`: the start or stop intent; its run id extra is untrusted until parsed
+     * - `flags`: the platform's delivery flags, which the service does not need to read
+     * - `startId`: the id of this start request, used to stop the service for it alone
+     *
+     * Returns: `START_NOT_STICKY`, so the platform never restarts the service without a command.
+     *
+     * State Changes: Sets the active run, goes foreground and starts or restarts the status watch.
+     *
+     * Threading: Main thread, called by the platform; the SDK calls run on the service scope.
+     *
+     * Errors: A refused cancel is logged by code and keeps the run's notification in place.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int,
+    ): Int {
+        val rawRunId = intent?.getStringExtra(NotificationExtras.EXTRA_RUN_ID)
+        val runId = rawRunId?.let { (RunId.parse(it) as? Outcome.Ok)?.value }
+        if (intent?.action == ACTION_STOP) {
+            if (activeRun == null) stopSelf(startId)
+            if (runId != null && runId == activeRun && runStore.contains(runId)) {
+                serviceScope.launch {
+                    when (val result = agent.cancel(runId)) {
+                        is Outcome.Err ->
+                            logger.warn(
+                                LogEvents.RUN_CANCEL_FAILED,
+                                WearLogField.ErrorCode(result.error.code),
+                            )
+                        is Outcome.Ok -> finish(runId)
+                    }
+                }
+            }
+            return START_NOT_STICKY
+        }
+        // A missing or invalid run id, or a phone-started run, has no record: stop without posting.
+        if (runId == null || !runStore.contains(runId)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        // API 29+ 3-arg startForeground (minSdk = 30) supplies the mandatory targetSdk 37 FGS type.
+        activeRun = runId
+        startForeground(
+            NOTIFICATION_ID,
+            notification.build(runId).build(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+        watch(runId)
+        return START_NOT_STICKY
+    }
+
+    /**
+     * Stops the dataSync foreground work when the platform's time limit expires.
+     *
+     * Purpose: On target SDK 37 a dataSync foreground service has a daily time limit, and the
+     * platform calls this method when it is reached and allows only a short grace period. The
+     * service cancels its status watch, removes the ongoing notification and stops itself at once,
+     * so the platform never has to stop it as a failure; the run's record stays, because the run
+     * itself has not ended.
+     *
+     * Parameters:
+     * - `startId`: the start request the timeout applies to, passed on to stopSelf
+     * - `fgsType`: the foreground service type that reached its limit, here dataSync
+     *
+     * Returns: Unit; the service is stopping when the method returns.
+     *
+     * State Changes: Cancels the watch, leaves the foreground state and stops the service.
+     *
+     * Threading: Main thread, called by the platform on API 35 and later only.
+     *
+     * Errors: None; stopping an already stopping service is harmless.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    override fun onTimeout(
+        startId: Int,
+        fgsType: Int,
+    ) {
+        runWatch?.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    /**
+     * Cancels the service's work and retires only the run that ended here.
+     *
+     * Purpose: Ends the service cleanly: the scope and its status watch are cancelled, and the
+     * started-here record of the run that reached an end state in this service is removed. Every
+     * other record is kept, so destroying the service for one run never turns another watch-started
+     * run into a phone-started one; only sign-out clears the whole set.
+     *
+     * Parameters:
+     * - None: the platform calls it once when the service is being destroyed
+     *
+     * Returns: Unit; the platform releases the service after the call.
+     *
+     * State Changes: Cancels the scope and removes the completed run's record, if any.
+     *
+     * Threading: Main thread, called by the platform.
+     *
+     * Errors: None; removing a missing record or cancelling a done scope is harmless.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    override fun onDestroy() {
+        serviceScope.cancel()
+        completedRun?.let(runStore::remove)
+        super.onDestroy()
+    }
+
+    /**
+     * Refuses every bind; the service is started, never bound.
+     *
+     * Purpose: The service offers no binder interface: the activity, the notification and the
+     * watch-started run all talk to it through explicit start intents, so a component that tries to
+     * bind gets no channel into the service and cannot keep it alive after its run has ended, which
+     * keeps the service's lifetime tied to the run alone.
+     *
+     * Parameters:
+     * - `intent`: the bind request, which the service does not read
+     *
+     * Returns: Always null, so the bind fails for every caller.
+     *
+     * State Changes: None; a refused bind changes nothing in the service.
+     *
+     * Threading: Main thread, called by the platform.
+     *
+     * Errors: None; returning null tells the platform this service refuses every bind.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    /** Reads the run's status until it ends or the SDK no longer knows it, then finishes it. */
+    private fun watch(runId: RunId) {
+        runWatch?.cancel()
+        runWatch =
+            serviceScope.launch {
+                while (isActive) {
+                    val ended =
+                        when (val status = agent.status(runId)) {
+                            is Outcome.Ok -> status.value.state in TERMINAL_RUN_STATES
+                            is Outcome.Err -> !status.error.retryable
+                        }
+                    if (ended) break
+                    delay(RUN_STATUS_POLL_SECONDS.seconds)
+                }
+                finish(runId)
+            }
+    }
+
+    /** Marks the run completed, removes the notification and stops the foreground service. */
+    private fun finish(runId: RunId) {
+        if (activeRun != runId) return
+        activeRun = null
+        completedRun = runId
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+}
+
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/ongoing/
+//   WearOngoingNotification.kt
+/*
+# Wear Ongoing Notification
+The one ongoing notification of the watch: its channel, the app's own title, a reply action where
+the SDK's own notification offers free-form input, and the Stop action, with the Wear Ongoing
+Activity attached to the same notification. It carries ids only, never SDK text, and the watch never
+posts a second notification for the same run. The service posts it when a watch-started run begins.
+
+## Channel
+`CHANNEL_ONGOING`, the watch's one ongoing channel, created at low importance with no badge, so the
+notification never sounds.
+
+## Actions
+- Reply: forwards free-form input through the SDK notification's own pending intent
+- Stop: the service's stop command for this run, carrying the run id only
+
+## Ids Only
+The tap and Stop intents carry only the `RunId`; the reply reuses the SDK notification's own pending
+intent.
+
+## Architecture Layer: Composition root
+Composition root: wiring and platform adapters of the app module only.
+
+## Bounded Context: app
+app, package {project_package}.wear.app.ongoing; this file's own declarations only.
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.ongoing
+
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
+import androidx.wear.ongoing.OngoingActivity
+import dagger.hilt.android.qualifiers.ApplicationContext
+import {project_package}.sdk.NotificationExtras
+import {project_package}.sdk.kernel.models.types.identifiers.RunId
+import {project_package}.wear.R
+import {project_package}.wear.app.MainActivity
+import javax.inject.Inject
+
+/** Explicit service command for the run named by the Stop action */
+internal const val ACTION_STOP: String = "{project_package}.wear.STOP_RUN"
+
+/** The id of the watch's one ongoing notification channel, created at process start. */
+internal const val CHANNEL_ONGOING: String = "wear_ongoing"
+
+/**
+ * Builds the watch's only notification.
+ *
+ * Purpose: The member started a run on the watch, and the watch shows its progress in one ongoing
+ * notification. The builder sets the app's own title, a tap intent that opens the run, a reply
+ * action where the SDK's own notification for the same run offers free-form input, and the Stop
+ * action, and it attaches the Wear Ongoing Activity to the same notification before the service
+ * posts it. Every intent it builds carries the run id only, and it never copies SDK text into the
+ * notification. It holds no state between builds.
+ *
+ * Wiring:
+ * - Injected into `WearOngoingService` by Hilt, with the application context
+ *
+ * Provides:
+ * - `build(runId)`: the notification builder with its Ongoing Activity attached
+ *
+ * State Held:
+ * - `context`: the application context, for strings, icons and pending intents
+ *
+ * Lifecycle: Created by Hilt for each service injection; it holds only the application context and
+ * keeps nothing between builds.
+ *
+ * Threading: Called on the service's main thread; building reads active notifications and never
+ * blocks.
+ *
+ * Implements: N/A
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+internal class WearOngoingNotification
+    @Inject
+    constructor(
+        @ApplicationContext private val context: Context,
+    ) {
+        /**
+         * Attaches the Ongoing Activity to the one notification for a watch-started run.
+         *
+         * Purpose: Builds the one ongoing notification for a watch-started run: the low-importance
+         * channel, the app's title, a tap intent that opens `MainActivity` on the run, an optional
+         * reply action and the Stop action. It applies the Wear Ongoing Activity to the same
+         * builder, so the watch face shows the run, and returns the builder for the service to
+         * post.
+         *
+         * Parameters:
+         * - `runId`: the watch-started run the notification and its intents name
+         *
+         * Returns: The notification builder, ready for `startForeground` to post.
+         *
+         * State Changes: None of its own; it reads active notifications and builds new objects
+         * only.
+         *
+         * Threading: Runs on the caller's thread; it never blocks or suspends.
+         *
+         * Errors: None; a missing SDK notification only drops the optional reply action.
+         *
+         * Generics: None
+         *
+         * Created_on: 5th-Nov-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+        internal fun build(runId: RunId): NotificationCompat.Builder {
+            val intent =
+                Intent(context, MainActivity::class.java)
+                    .setIdentifier(runId.value)
+                    .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
+            val openRun =
+                PendingIntent.getActivity(
+                    context,
+                    0,
+                    intent,
+                    PendingIntent.FLAG_IMMUTABLE,
+                )
+            val builder =
+                NotificationCompat
+                    .Builder(context, CHANNEL_ONGOING)
+                    .setSmallIcon(R.drawable.ic_wear_ongoing)
+                    .setContentTitle(context.getString(R.string.wear_ongoing_title))
+                    .setContentIntent(openRun)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .apply { replyAction(runId)?.let { addAction(it) } }
+                    .addAction(stopAction(runId))
+            OngoingActivity
+                .Builder(context, NOTIFICATION_ID, builder)
+                .setStaticIcon(R.drawable.ic_wear_ongoing)
+                .setTouchIntent(openRun)
+                .build()
+                .apply(context)
+            return builder
+        }
+
+        /** Forwards a free-form reply through the matching SDK notification’s pending intent */
+        private fun replyAction(runId: RunId): NotificationCompat.Action? {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val notifications = manager.activeNotifications
+            for (entry in notifications) {
+                val source = entry.notification
+                if (entry.packageName != context.packageName ||
+                    source.channelId == CHANNEL_ONGOING ||
+                    source.extras.getString(NotificationExtras.EXTRA_RUN_ID) != runId.value
+                ) {
+                    continue
+                }
+                for (index in 0 until NotificationCompat.getActionCount(source)) {
+                    val action = NotificationCompat.getAction(source, index) ?: continue
+                    val target = action.actionIntent ?: continue
+                    if (target.creatorPackage != context.packageName) continue
+                    val input =
+                        action.remoteInputs?.firstOrNull { it.allowFreeFormInput } ?: continue
+                    return NotificationCompat.Action
+                        .Builder(
+                            R.drawable.ic_wear_ongoing,
+                            context.getString(R.string.wear_ongoing_reply),
+                            target,
+                        ).addRemoteInput(RemoteInput.Builder(input.resultKey).build())
+                        .build()
+                }
+            }
+            return null
+        }
+
+        /** The Stop action: the service's stop intent carrying the run id only */
+        private fun stopAction(runId: RunId): NotificationCompat.Action {
+            val intent =
+                Intent(context, WearOngoingService::class.java)
+                    .setAction(ACTION_STOP)
+                    .setIdentifier(runId.value)
+                    .putExtra(NotificationExtras.EXTRA_RUN_ID, runId.value)
+            val pending = PendingIntent.getService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+            return NotificationCompat.Action
+                .Builder(
+                    R.drawable.ic_wear_ongoing,
+                    context.getString(R.string.wear_ongoing_stop),
+                    pending,
+                ).build()
+        }
+    }
+"""

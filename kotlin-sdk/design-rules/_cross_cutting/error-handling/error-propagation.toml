@@ -1,0 +1,327 @@
+# ============================================================
+# CROSS-CUTTING RULE: Error propagation
+# ============================================================
+# Applies to: every layer and every Gradle project of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.4, §4.4 `errors`, §4.5, §9; _cross_target
+# contracts/uniffi-contract.toml [errors], contracts/error-code-registry.toml.
+# One direction, one mapping per step, and the registry code unchanged from the Rust error to
+# the host's SdkError. A generated exception never leaves the bridge, a CoreError never leaves
+# the application layer, and a user never sees a message the SDK built.
+
+[metadata]
+rule_id = "error-propagation"
+category = "error-handling"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api", "kernel"]
+version = "1.0.0"
+
+[rule]
+name = "Errors travel one way, keep their code, and stop at their layer"
+description = """
+A failure raised in Rust crosses the bridge as a generated `{Object}Exception.Variant`; the
+bridge's `UniffiErrorMapper` turns it into `CoreError` (`:sdk:shared:core:domain`);
+`:sdk:shared:core:application`'s `CoreError.toCoreFailure()` projects it to `CoreFailure`; the
+module application wraps `CoreFailure` in `ApplicationError` (and maps `{Module}Error` inside
+`ApplicationError.from` without exposing any `*:domain` type; S-68); the module api's
+`{Module}ErrorMapper` turns `ApplicationError` into the public `SdkError` using only
+`:sdk:{module}:application`, `:sdk:shared:core:application`, `:sdk:kernel` and
+`:sdk:shared:common:api` (zero `*:domain` imports); the surface returns it. In the other direction
+the only error Kotlin raises toward Rust is `KioskControllerException`, from the one callback
+adapter. A code is never translated, only read: `ErrorCode` is the identity of the failure on both
+sides.
+"""
+
+# ============================================================
+# THE FLOW
+# ============================================================
+
+[error_flow_diagram]
+diagram = """
+rust-sdk {Object}Error                 (registry code + named payload)
+        │ UniFFI, one generated exception class per object
+        ▼
+{Object}Exception.Variant              (:sdk:shared:core:infrastructure sees it)
+        │ UniffiErrorMapper: one variant -> one CoreError variant, code kept
+        ▼
+CoreError                              (:sdk:shared:core:domain)
+        │ CoreError.toCoreFailure()    (:sdk:shared:core:application, S-68)
+        ▼
+CoreFailure                            (:sdk:shared:core:application)
+        │ ApplicationError.from(CoreError / CoreFailure), at the handler boundary
+        ▼
+ApplicationError                       (:sdk:{module}:application — zero *:domain properties)
+        │ {Module}ErrorMapper: meaning -> SdkError subtype, code kept (zero *:domain imports)
+        ▼
+SdkError                               (:sdk:shared:common:api, built in the module api)
+        │
+        ▼
+the public surface                     (SdkResult<T> = Outcome<T, SdkError>)
+"""
+
+[layer_by_layer.infrastructure]
+sees = "the generated {Object}Exception and the seven PortError causes of a platform call"
+does = "maps the exception to CoreError in UniffiErrorMapper; maps a platform exception to PortError at the adapter boundary"
+never = "lets a generated type or a platform exception escape the project"
+
+[layer_by_layer.application]
+sees = "CoreError, CoreFailure, PortError, {Module}Error, ValidationError"
+does = "projects CoreError -> CoreFailure via toCoreFailure(), maps {Module}Error into ApplicationError.Domain(code, field?) without exposing *:domain types, and wraps once into ApplicationError, preserving code and payload (S-68)"
+never = "writes a message, re-labels a code, exposes a *:domain type on ApplicationError's public properties, or turns an Err into a default"
+
+[layer_by_layer.api]
+sees = "ApplicationError (:sdk:{module}:application), CoreFailure (:sdk:shared:core:application), PortError (:sdk:kernel) and SdkError (:sdk:shared:common:api) — ZERO *:domain imports (S-68)"
+does = "turns the meaning into the public SdkError subtype, carrying the code, the field and retryable"
+never = "imports any *:domain or *:infrastructure project, or exposes CoreFailure, CoreError, ApplicationError, PortError or a generated exception"
+
+[layer_by_layer.surface]
+sees = "SdkError"
+does = "returns it in SdkResult; a Flow emits it as a terminal error or, for a passive stream, logs and continues"
+never = "throws for an expected failure"
+
+# ============================================================
+# THE SDKERROR MAPPING
+# ============================================================
+
+[sdk_error]
+home = ":sdk:shared:common:api, errors/SdkError.kt"
+shape = "sealed class SdkError { val code: ErrorCode; val retryable: Boolean }"
+retryable = "true for Unavailable only (offline, rate limited, backend, decision or device unavailable); false otherwise, so a host's Retry affordance is driven by the SDK (kotlin-app D24)"
+constructors = "a payload subtype is a plain class whose constructor carries @{Project}InternalApi, so only a module mapper can build one and copy() cannot bypass it; a no-payload subtype is a data object"
+
+[sdk_error.map]
+Validation = "InvalidInput(detailCode, field?)"
+InvalidConfig = "InvalidInput(detailCode, field?)"
+NotFound = "NotFound(detailCode)"
+Conflict = "Conflict(detailCode)"
+Unauthenticated = "Unauthenticated(detailCode)"
+CodeRefused = "CodeRefused(detailCode)"
+Unavailable = "Unavailable(detailCode)"
+PolicyBlocked = "PolicyBlocked(detailCode, reason?)"
+BudgetExhausted = "BudgetExhausted"
+ConsentRequired = "ConsentRequired(purposes)"
+UpdateRequired = "UpdateRequired(minAppVersion)"
+ProtocolMismatch = "ProtocolMismatch(minAppVersion)"
+ShutDown = "ShutDown"
+Internal = "Internal(code)"
+StoreLocked = "Internal(code) (STORE_LOCKED)"
+StoreSchemaTooNew = "Internal(code) (STORE_SCHEMA_TOO_NEW)"
+Reentrant = "Internal(code)"
+Incompatible = "CoreIncompatible"
+
+[sdk_error.rejected_split]
+rule = """
+CoreFailure.Rejected (mapped from CoreError.Rejected in :sdk:shared:core:application; S-68) carries
+a server- or both-origin registry code and no closer variant; the mapper splits it by the registry's
+c_status group, following rust-sdk's ffi-error-mapping groups.
+Every code of a group maps to that group's SdkError subtype, so every server- or both-origin
+NOT_FOUND code becomes NotFound, not only the one a module happens to name. Device-origin codes
+never reach this split: each has its own CoreFailure variant (InvalidConfig, PolicyBlocked,
+BudgetExhausted, Unavailable, StoreLocked, StoreSchemaTooNew, ShutDown; INTERNAL_PANIC arrives as
+Internal), so none appears in the table below. A code this version does not list keeps its code
+and falls to the conservative Conflict default.
+"""
+NOT_FOUND = "NotFound"
+"LOAN_RECORD_NOT_FOUND" = "NotFound"
+"MEMBER_NOT_FOUND" = "NotFound"
+"RENEWAL_REQUEST_NOT_FOUND" = "NotFound"
+"RECEIPT_NOT_FOUND" = "NotFound"
+"READING_NOTE_NOT_FOUND" = "NotFound"
+"LOAN_PLAN_NOT_FOUND" = "NotFound"
+"LOAN_PLAN_STEP_NOT_FOUND" = "NotFound"
+"RENEWAL_TIME_BOX_ENDED" = "Conflict"
+"RENEWAL_REQUEST_ALREADY_DECIDED" = "Conflict"
+"INVALID_LOAN_TRANSITION" = "Conflict"
+"ITEM_NOT_AVAILABLE" = "Conflict"
+"FINE_ALREADY_PAID" = "Conflict"
+"TILL_CLOSED" = "Conflict"
+"LOAN_PLAN_STEP_SUPERSEDED" = "Conflict"
+IDEMPOTENCY_CONFLICT = "Conflict"
+VALIDATION_FAILED = "InvalidInput(detailCode = VALIDATION_FAILED, field = null)"
+PAYLOAD_TOO_LARGE = "InvalidInput(detailCode = PAYLOAD_TOO_LARGE, field = null)"
+UNAUTHENTICATED = "Unauthenticated(detailCode = UNAUTHENTICATED)"
+TOKEN_EXPIRED = "Unauthenticated(detailCode = TOKEN_EXPIRED)"
+CONSENT_REQUIRED = "ConsentRequired(emptySet())"
+"LOAN_LIMIT_REACHED" = "PolicyBlocked(detailCode = LOAN_LIMIT_REACHED, reason = null)"
+APP_UPDATE_REQUIRED = "Unavailable(detailCode = APP_UPDATE_REQUIRED)"
+PROTOCOL_UNSUPPORTED = "Unavailable(detailCode = PROTOCOL_UNSUPPORTED)"
+RATE_LIMITED = "Unavailable(detailCode = RATE_LIMITED)"
+BACKEND_UNAVAILABLE = "Unavailable(detailCode = BACKEND_UNAVAILABLE)"
+DECISION_UNAVAILABLE = "Unavailable(detailCode = DECISION_UNAVAILABLE)"
+INTERNAL = "Internal(detailCode = INTERNAL)"
+other = "Conflict (the conservative default; never Internal, so the failure stays visible)"
+
+[sdk_error.kotlin_side]
+NotInitialised = "NOT_INITIALISED"
+PermissionRequired = "PERMISSION_REQUIRED"
+ConflictingHost = "CONFLICTING_HOST"
+GateRefused = "the gate's cause code; MissingConsent passes its purposes to ConsentRequired"
+rule = "the three Kotlin-side refusals are device-only registry entries; no code is minted (kotlin-app §9a item 17, closed)"
+
+[cancellation]
+rule = "CancellationException is rethrown at every boundary and is never wrapped in a CoreError, an ApplicationError or an SdkError"
+why = "the coroutine machinery depends on it; a wrapped cancellation leaks a job and breaks structured concurrency"
+where = "the adapter boundary, the handler, the surface"
+
+# ============================================================
+# THE OTHER DIRECTION
+# ============================================================
+
+[toward_rust]
+type = "KioskControllerException (generated from KioskControllerError)"
+producer = "UniffiDeviceControllerAdapter, the one place Kotlin raises toward Rust"
+mapping = "Denied and Unsupported retain their kinds. Map local interruption, timeout, unavailability or conflict to Interrupted. Return ActionOutcome.TargetMissing for a vanished perform target and Interrupted for a missing read or screenshot. Rust owns TimedOut and Unexpected."
+never = "a foreign exception reaches the Rust thread unmapped; a vanished target is an outcome, not an error"
+budget = "the adapter returns inside CALLBACK_TIMEOUT_MS - CALLBACK_MARGIN_MS; a late answer is worse than an error"
+
+[reentrancy]
+rule = "an adapter never calls an exported method on the callback's own stack: it posts to the SDK scope"
+refusal = "rust-sdk answers REENTRANT_CALL with Reentrant; Kotlin never provokes it"
+
+# ============================================================
+# CODE IDENTITY AND UNKNOWN VALUES
+# ============================================================
+
+[codes]
+identity = "ErrorCode is the failure's identity; a message is decoration and is never compared"
+unchanged = "the code crosses Rust -> generated exception -> CoreError -> CoreFailure -> ApplicationError -> SdkError unchanged"
+generated = "ErrorCodes.kt comes from just export-error-codes; a mapper reads a constant, never a literal"
+retired = "a retired code stays in the registry with retired = true; Kotlin keeps rendering it generically"
+no_model_code = "no MODEL_ code exists: a model-side failure is DECISION_UNAVAILABLE (D36)"
+
+[unknown_values]
+wire_enum = "a wire enum value this SDK does not know becomes UNKNOWN and is passed through; it never fails a stream"
+event = "an unknown AgentEventRecord variant becomes AgentEvent.Unknown and is absorbed"
+action = "an unknown Action never executes"
+consent = "an unknown sharing purpose is never granted"
+approval = "an approval of unknown kind is still shown and still needs an explicit decision"
+never_protocol_unsupported = "PROTOCOL_UNSUPPORTED is only the 426 answer, never a conversion result (D31)"
+
+[no_throwable]
+rule = "no public signature names Throwable, Exception or a generated exception type"
+checked = "Konsist and the api dump fail a public function whose return type or a parameter names one"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // the bridge type escapes into the application layer
+suspend fun startRun(goal: RunGoal): Outcome<RunStartedDto, CirculationException>
+❌ // the code is replaced by a message
+return Outcome.Err(SdkError.Internal("could not start the run"))
+❌ // a generated exception is swallowed
+catch (e: AccountException) { return Outcome.Ok(Account.empty()) }
+❌ // an expected failure thrown at the host
+throw SdkError.PermissionRequired(PermissionKind.ACCESSIBILITY)
+"""
+
+good = """
+✅ // one mapping per step, code kept (zero *:domain imports in api; S-68)
+✅ internal fun CoreError.toApplicationError(): ApplicationError =
+✅     ApplicationError.Core(toCoreFailure())
+✅ @OptIn({Project}InternalApi::class)
+✅ internal fun ApplicationError.toSdkError(): SdkError = when (this) {
+✅     is ApplicationError.Domain -> when {
+✅         field != null || code == ErrorCodes.VALIDATION_FAILED ->
+✅             SdkError.InvalidInput(detailCode = code, field = field)
+✅         code == ErrorCodes.DEVICE_UNAVAILABLE || code == ErrorCodes.RATE_LIMITED ->
+✅             SdkError.Unavailable(detailCode = code)
+✅         else -> SdkError.Conflict(detailCode = code)
+✅     }
+✅     is ApplicationError.Core -> error.toSdkError()
+✅     is ApplicationError.Port -> when (val port = error) {
+✅         is PortError.Denied -> SdkError.PolicyBlocked(PortErrorCodes.of(port), null)
+✅         is PortError.NotFound -> SdkError.NotFound(PortErrorCodes.of(port))
+✅         is PortError.Conflict -> SdkError.Conflict(PortErrorCodes.of(port))
+✅         is PortError.Unavailable,
+✅         is PortError.Unsupported,
+✅         is PortError.Interrupted,
+✅         is PortError.TimedOut -> SdkError.Unavailable(PortErrorCodes.of(port))
+✅     }
+✅     is ApplicationError.Validation -> SdkError.InvalidInput(code, error.field)
+✅     ApplicationError.NotInitialised -> SdkError.NotInitialised
+✅     ApplicationError.ShutDown -> SdkError.ShutDown
+✅     is ApplicationError.GateRefused -> when (val reason = reason) {
+✅         is GateReason.MissingConsent -> SdkError.ConsentRequired(reason.purposes)
+✅         is GateReason.MissingPermission -> SdkError.PermissionRequired(reason.kind)
+✅         is GateReason.ConflictingHost -> SdkError.ConflictingHost(reason.packageName)
+✅     }
+✅ }
+✅ // Rejected splits by the registry's c_status group, never by its message
+✅ @OptIn({Project}InternalApi::class)
+✅ private fun CoreFailure.toSdkError(): SdkError = when (this) {
+✅     is CoreFailure.Rejected -> when (code.value) {
+✅         ErrorCodes.NOT_FOUND.value,
+✅         ErrorCodes.LOAN_RECORD_NOT_FOUND.value,
+✅         ErrorCodes.MEMBER_NOT_FOUND.value,
+✅         ErrorCodes.RENEWAL_REQUEST_NOT_FOUND.value,
+✅         ErrorCodes.RECEIPT_NOT_FOUND.value,
+✅         ErrorCodes.READING_NOTE_NOT_FOUND.value,
+✅         ErrorCodes.LOAN_PLAN_NOT_FOUND.value,
+✅         ErrorCodes.LOAN_PLAN_STEP_NOT_FOUND.value -> SdkError.NotFound(code)
+✅         ErrorCodes.RENEWAL_TIME_BOX_ENDED.value,
+✅         ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED.value,
+✅         ErrorCodes.LOAN_PLAN_STEP_SUPERSEDED.value,
+✅         ErrorCodes.INVALID_LOAN_TRANSITION.value,
+✅         ErrorCodes.ITEM_NOT_AVAILABLE.value,
+✅         ErrorCodes.FINE_ALREADY_PAID.value,
+✅         ErrorCodes.TILL_CLOSED.value,
+✅         ErrorCodes.IDEMPOTENCY_CONFLICT.value -> SdkError.Conflict(code)
+✅         ErrorCodes.VALIDATION_FAILED.value,
+✅         ErrorCodes.PAYLOAD_TOO_LARGE.value -> SdkError.InvalidInput(code, null)
+✅         ErrorCodes.UNAUTHENTICATED.value,
+✅         ErrorCodes.TOKEN_EXPIRED.value -> SdkError.Unauthenticated(code)
+✅         ErrorCodes.CONSENT_REQUIRED.value -> SdkError.ConsentRequired(emptySet())
+✅         ErrorCodes.LOAN_LIMIT_REACHED.value -> SdkError.PolicyBlocked(code, null)
+✅         ErrorCodes.APP_UPDATE_REQUIRED.value,
+✅         ErrorCodes.PROTOCOL_UNSUPPORTED.value,
+✅         ErrorCodes.RATE_LIMITED.value,
+✅         ErrorCodes.BACKEND_UNAVAILABLE.value,
+✅         ErrorCodes.DECISION_UNAVAILABLE.value -> SdkError.Unavailable(code)
+✅         ErrorCodes.INTERNAL.value -> SdkError.Internal(code)
+✅         else -> SdkError.Conflict(code)
+✅     }
+✅     // ... every other CoreFailure variant mapped 1:1, as in api/errors.toml
+✅     else -> SdkError.Internal(code)
+✅ }
+"""
+
+[examples.flow]
+code = """
+// The five files a failure passes through, one mapping each (S-68): 1.
+// :sdk:shared:core:infrastructure  adapters/UniffiErrorMapper.kt                 AccountException
+// -> CoreError 2. :sdk:shared:core:application     transformation/mappers/CoreFailureMapper.kt
+// CoreError -> CoreFailure 3. :sdk:members:application         errors/ApplicationError.kt
+// CoreError -> ApplicationError(CoreFailure) 4. :sdk:members:api
+// errors/AccountErrorMapper.kt                  ApplicationError -> SdkError (zero *:domain
+// imports) 5. :sdk:members:api                 surface/DefaultMembers.kt
+// SdkResult<TopUp>
+//
+// Each file returns the same ErrorCode. A step that changes a code breaks the host's
+// error_{code_lower} string lookup and the retryable flag, so it is a defect, not a style.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does a generated {Object}Exception stop in :sdk:shared:core:infrastructure?
+✅ Does CoreError stop in the application layer (lifted to CoreFailure in :sdk:shared:core:application), and ApplicationError in the api layer?
+✅ Does every step keep the registry code unchanged, including InvalidInput's detailCode?
+✅ Is CoreFailure.Rejected split by its code, following the group table (with zero *:domain imports in api)?
+✅ Is Unavailable the only retryable SdkError, is Denied PolicyBlocked, and are the three Kotlin-side codes registry entries?
+✅ Is the only error raised toward Rust KioskControllerException, inside the callback budget?
+✅ Is no Throwable, Exception or generated type named in a public signature?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]

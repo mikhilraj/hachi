@@ -1,0 +1,89 @@
+# ============================================================
+# DESIGN RULE: HTTP Requests
+# ============================================================
+# Path: crates/{module}/presentation/src/requests/
+# Shared path: crates/shared/{module}/presentation/src/requests/
+# Files: {name}_request.rs -> {Name}Request
+
+[metadata]
+rule_id = "requests"
+layer = "presentation"
+category = "requests"
+
+[cross_cutting]
+inherit_from = ["_presentation_layer_rules.toml"]
+
+[request_rules]
+http_input_dtos = "HTTP input DTOs (JSON bodies, query strings) for controllers, handlers and websocket routes"
+one_per_file = "One {Name}Request per file: requests/{name}_request.rs, re-exported from requests/mod.rs (pub use create_loan_request::CreateLoanRequest;)"
+deserialize_via_owner = "Derive shared_serialization_presentation::Decode with #[serde(crate = \"shared_serialization_presentation::__serde\")], never serde directly and never shared_serialization_infrastructure"
+no_logic = "Data holders plus a conversion into an application command/query; no business rules"
+conversion = "One inherent conversion per request: pub fn into_command(self, {path_params}) -> Result<{Action}Command, Vec<ValidationError>> (queries: into_query(self, {path_params}) -> Result<{Name}Query, Vec<ValidationError>>). Every rejected field is collected as the single ValidationError { field, message }; controllers propagate with ? through ApiError: From<Vec<ValidationError>> (400). There is no conversion trait (no ToCommand, no Validate) and no ValidatedJson extractor. A request declared in a shared wire-contract crate (../contracts/crates/shared/api/presentation, a path dependency from contracts/) cannot name a module's command: the module's requests/ declares an {Action}Request that wraps it and carries into_command. The shared wire-contract crate is shared-api-presentation in ../contracts/; the wrapper is #[serde(transparent)] pub struct {Action}Request(pub shared_api_presentation::{Action}Request)"
+wire_crate_requests = "A request declared in the wire crate shared-api-presentation is a plain type deriving Encode and Decode (rust-sdk encodes/decodes via shared-api-infrastructure, which is wire-equivalent to shared-api-presentation and parity-checked by contracts/xtask check-schemas; the backend decodes via shared-api-presentation) with no into_command (a foreign crate cannot carry a module's command). The module's requests/{name}_request.rs is a #[serde(transparent)] newtype over it, pub struct {Action}Request(pub shared_api_presentation::{Action}Request) with #[serde(crate = \"shared_serialization_presentation::__serde\", transparent)], that carries into_command; it adds no field and no second wire shape, and every client route's body reaches its handler through such a wrapper"
+parse_at_the_edge = "String ids are parsed with shared_id_application::parse and wrapped with {Name}Id::from_bytes ({Name}Id imported from {module}_application::dtos, never *_domain; S-65); a malformed id becomes ValidationError::new(FIELD_{NAME}, MSG_INVALID_ID) (400; the field name and the message are constants of the crate's constants/, never inline literals), never a panic and never a separate invalid-id ApiError variant"
+format_checks = "Only presence, length, range and id-syntax checks are done here; pattern checks (email, book code formats) belong to application validators via shared_regex_domain ports (shared_regex_infrastructure is not a presentation or application dependency)"
+not_in_controllers = "Never define request structs inside controller/handler files"
+
+[quick_check]
+check = """
+✅ Lives in requests/{name}_request.rs and named {Name}Request?
+✅ Derives shared_serialization_presentation::Decode (no serde import)?
+✅ into_command(self, ..) -> Result<Cmd, Vec<ValidationError>> without business rules?
+✅ Ids parsed via shared_id_application, bad input → ValidationError (400)?
+"""
+
+[example]
+code = """
+// crates/{module}/presentation/src/requests/create_loan_request.rs
+use lending_application::dtos::BookId;
+use lending_application::errors::ValidationError;
+use lending_application::messages::commands::CreateLoanCommand;
+use shared_api_application::dtos::UserId;
+use shared_serialization_presentation::Decode;
+
+use crate::constants::{
+    FIELD_BOOK_ID, FIELD_NOTE, MAX_NOTE_LENGTH, MSG_INVALID_ID, MSG_NOTE_TOO_LONG,
+};
+
+/// The lending module's view of the wire type: transparent, so the JSON body is exactly the wire
+/// crate's CreateLoanRequest ({"book_id", "note"}), never a second shape.
+#[derive(Debug, Decode)]
+#[serde(crate = "shared_serialization_presentation::__serde", transparent)]
+pub struct CreateLoanRequest(pub shared_api_presentation::requests::CreateLoanRequest);
+
+impl CreateLoanRequest {
+    // Ownership (owner_id) is always supplied by the controller from AuthenticatedUser (L-138),
+    // never taken from the client JSON body.
+    pub fn into_command(self, owner_id: UserId) -> Result<CreateLoanCommand, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+        let wire = self.0;
+
+        let book_id = match shared_id_application::parse(&wire.book_id) {
+            Ok(bytes) => Some(BookId::from_bytes(bytes)),
+            Err(_) => {
+                errors.push(ValidationError::new(FIELD_BOOK_ID, MSG_INVALID_ID));
+                None
+            }
+        };
+
+        // MAX_NOTE_LENGTH counts characters (chars().count()), never bytes: 251 'é' pass
+        if wire
+            .note
+            .as_deref()
+            .is_some_and(|note| note.chars().count() > MAX_NOTE_LENGTH)
+        {
+            errors.push(ValidationError::new(FIELD_NOTE, MSG_NOTE_TOO_LONG));
+        }
+
+        match book_id {
+            Some(book_id) if errors.is_empty() => Ok(CreateLoanCommand {
+                owner_id,
+                book_id,
+                note: wire.note,
+                items: Vec::new(),
+            }),
+            _ => Err(errors),
+        }
+    }
+}
+"""

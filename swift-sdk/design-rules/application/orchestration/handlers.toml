@@ -1,0 +1,134 @@
+# ============================================================
+# HANDLERS
+# ============================================================
+# Applies to: every `{Verb}{Noun}Handler.swift`.
+# swift-sdk.md section 4; the rules of the owning layer file; kotlin-sdk's
+# application/orchestration/handlers rule translated to Swift.
+
+[metadata]
+rule_id = "handlers"
+layer = "application"
+category = "handlers"
+subcategory = "orchestration"
+severity = "error"
+applies_to = ["application"]
+version = "1.0.0"
+binds = ["swift-sdk"]
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/swift-sdk/design-rules/application/_application_layer_rules.toml"]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml"]
+
+[rule]
+name = "Validate, gate, one core call, map"
+description = '''
+A handler owns one public operation: `struct {Verb}{Noun}Handler` with `func handle(_ command:) async -> Result<{Dto}, ApplicationError>`. Its body is validate, ask the gate, make exactly one core call, map the result. It never loops, never calls two core methods, never holds mutable state and never names a surface.
+'''
+
+[rules]
+
+[rules.body]
+rule = '''
+`command.validate()` first; a failure returns `.validation`
+'''
+detail = [
+  "the gate is asked once, before the core call",
+  "exactly one core call through a technical contract",
+  "the result maps to a DTO or an `ApplicationError`",
+]
+
+[rules.rules]
+rule = '''
+one core call; a second is a new handler
+'''
+detail = [
+  "no loop, no retry loop and no `while`",
+  "no mutable state and no `Task` launched",
+  "the handler never names an api type",
+]
+
+[quick_check]
+check = '''
+✅ Is the body validate / gate / one call / map?
+✅ Is there exactly one core call?
+✅ Is there no loop or retry loop?
+✅ Is the handler stateless?
+✅ Does it never name a surface?
+'''
+
+[example]
+code = '''
+package struct SettleFineHandler: Sendable {
+    private let core: LendingCoreContract
+    private let gates: ConsentGateContract
+    private let postReceipt: @Sendable (ReceiptNumber) async -> Void
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(
+        core: LendingCoreContract,
+        gates: ConsentGateContract,
+        postReceipt: @escaping @Sendable (ReceiptNumber) async -> Void
+    ) {
+        self.core = core
+        self.gates = gates
+        self.postReceipt = postReceipt
+    }
+
+    /// Validates the tender, checks consent and posts the core's committed receipt once.
+    package func handle(_ command: SettleFineCommand) async
+        -> Result<FineReceiptDto, ApplicationError> {
+        await settle(command).map { receipt in
+            FineReceiptDto(
+                fineId: command.fineId, amount: receipt.amount,
+                receiptNumber: receipt.number, paidOn: receipt.paidOn
+            )
+        }
+    }
+
+    package func receipt(for id: FineId, command: SettleFineCommand) async
+        -> Result<ReceiptDto, ApplicationError> {
+        guard command.fineId == id else {
+            return .failure(.validation(.invalidFormat(field: .fineId)))
+        }
+        return await settle(command).map(LoanEventMapper.toReceipt)
+    }
+
+    private func settle(_ command: SettleFineCommand) async -> Result<Receipt, ApplicationError> {
+        if case .failure(let error) = command.validate() { return .failure(.validation(error)) }
+        switch await gates.check(.loanManagement) {
+        case .failure(let error): return .failure(.port(error))
+        case .success(false):
+            return .failure(.gateRefused(reason: .missingConsent(purposes: [.loanManagement])))
+        case .success(true): break
+        }
+        let result = await core.settleFine(
+            fineId: command.fineId, amount: command.amount,
+            receiptId: command.receiptId, correlationId: command.correlationId
+        )
+        switch result {
+        case .failure(let error): return .failure(ApplicationError.from(error))
+        case .success(let receipt):
+            await postReceipt(receipt.number)
+            return .success(receipt)
+        }
+    }
+}
+'''
+
+[agent_instructions]
+write = "Write only the declarations this category owns; the layer file and the code-structures template are the shape."
+never = "Never add a rule of another layer, a third-party package or an expanded project name."
+cite = "The layer file, the code-structures template of this category and the cited _cross_target rule own the detail."

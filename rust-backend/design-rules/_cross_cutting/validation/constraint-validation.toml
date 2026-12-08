@@ -1,0 +1,641 @@
+[metadata]
+rule_id = "constraint-validation"
+category = "validation"
+description = "Constraint validation for maintaining data integrity"
+
+[core_principles]
+constraints_in_types = "Use type system to enforce constraints when possible"
+validate_at_construction = "Validate constraints when creating value objects"
+immutable_value_objects = "Value objects are immutable - validated once"
+explicit_constraints = "Make constraints explicit in code"
+
+[type_level_constraints]
+
+newtype_pattern = """
+Use newtype pattern to enforce constraints:
+
+// Positive copies - cannot be zero or negative
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copies(NonZeroU32);
+
+impl Copies {
+    pub fn new(value: u32) -> Result<Self, CopiesError> {
+        NonZeroU32::new(value)
+            .map(Self)
+            .ok_or(CopiesError::MustBePositive)
+    }
+
+    pub fn value(&self) -> u32 {
+        self.0.get()
+    }
+}
+
+✅ Type system enforces constraint
+✅ Impossible to create invalid Copies value
+✅ Zero values prevented at compile time
+"""
+
+bounded_types = """
+Create types with built-in bounds:
+
+// Rates and percentages use integer basis points (0..=10_000 = 0.00%..=100.00%);
+// never floats (primitive-wrapping.toml, L-113) — avoids f64 rounding and NaN bypasses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BasisPoints(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BasisPointsError {
+    #[error("basis points {0} out of range {1}..={2}")]
+    OutOfRange(u32, u32, u32),
+}
+
+impl BasisPoints {
+    const MIN: u32 = 0;
+    const MAX: u32 = 10_000;
+
+    pub fn new(value: u32) -> Result<Self, BasisPointsError> {
+        if !(Self::MIN..=Self::MAX).contains(&value) {
+            return Err(BasisPointsError::OutOfRange(value, Self::MIN, Self::MAX));
+        }
+
+        Ok(Self(value))
+    }
+
+    pub fn value(&self) -> u32 {
+        self.0
+    }
+}
+
+✅ Bounds enforced
+✅ Clear min/max values
+✅ Impossible to exceed range
+"""
+
+[string_constraints]
+
+non_empty_string = """
+String that cannot be empty:
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonEmptyString(String);
+
+impl NonEmptyString {
+    pub fn new(value: String) -> Result<Self, StringError> {
+        let trimmed = value.trim();
+
+        if trimmed.is_empty() {
+            return Err(StringError::Empty);
+        }
+
+        Ok(Self(trimmed.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+✅ Cannot be empty
+✅ Whitespace trimmed
+✅ Type-safe
+"""
+
+length_constrained_string = """
+String with length constraints:
+
+#[derive(Debug, Clone)]
+pub struct AccountName(String);
+
+impl AccountName {
+    const MIN_LENGTH: usize = 2;
+    const MAX_LENGTH: usize = 100;
+
+    pub fn new(value: String) -> Result<Self, StringError> {
+        let trimmed = value.trim();
+
+        if trimmed.len() < Self::MIN_LENGTH {
+            return Err(StringError::TooShort(trimmed.len(), Self::MIN_LENGTH));
+        }
+
+        if trimmed.len() > Self::MAX_LENGTH {
+            return Err(StringError::TooLong(trimmed.len(), Self::MAX_LENGTH));
+        }
+
+        Ok(Self(trimmed.to_string()))
+    }
+}
+
+✅ Length bounds enforced
+✅ Clear constraints
+"""
+
+format_constrained_string = """
+String with format constraints - hand-written checks, std only
+(domain crates never use regex/once_cell; if an application validator truly needs a
+pattern it injects a shared_regex_domain port implemented by shared_regex_infrastructure
+and wired at the composition root — presentation never imports shared_regex_infrastructure):
+
+// crates/lending/domain/src/models/types/primitives/email.rs
+use crate::errors::EmailError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Email(String);
+
+impl Email {
+    const MAX_LENGTH: usize = 255;
+
+    pub fn new(value: &str) -> Result<Self, EmailError> {
+        let normalized = value.trim().to_lowercase();
+
+        if normalized.is_empty() {
+            return Err(EmailError::Empty);
+        }
+
+        if normalized.len() > Self::MAX_LENGTH {
+            return Err(EmailError::TooLong { max: Self::MAX_LENGTH, actual: normalized.len() });
+        }
+
+        if !Self::has_valid_shape(&normalized) {
+            return Err(EmailError::InvalidFormat);
+        }
+
+        Ok(Self(normalized))
+    }
+
+    /// local@domain.tld: one '@', non-empty local part, dotted domain
+    fn has_valid_shape(value: &str) -> bool {
+        let Some((local, domain)) = value.split_once('@') else {
+            return false;
+        };
+
+        !local.is_empty()
+            && !domain.contains('@')
+            && domain.split('.').count() >= 2
+            && domain.split('.').all(|label| {
+                !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+✅ Format validated with std-only code
+✅ Normalized (lowercase)
+✅ Length constrained
+"""
+
+[numeric_constraints]
+
+positive_numbers = """
+Enforce positive numbers:
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositiveI64(i64);
+
+impl PositiveI64 {
+    pub fn new(value: i64) -> Result<Self, NumericError> {
+        if value <= 0 {
+            return Err(NumericError::MustBePositive);
+        }
+
+        Ok(Self(value))
+    }
+
+    pub fn value(&self) -> i64 {
+        self.0
+    }
+}
+
+// Or use NonZeroI64 from std
+use std::num::NonZeroI64;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Copies(NonZeroI64);
+
+✅ Cannot be zero or negative
+✅ Enforced at construction
+"""
+
+range_constrained_numbers = """
+Numbers within a specific range:
+
+#[derive(Debug, Clone, Copy)]
+pub struct Priority(u8);
+
+impl Priority {
+    const MIN: u8 = 1;
+    const MAX: u8 = 5;
+
+    pub fn new(value: u8) -> Result<Self, PriorityError> {
+        if value < Self::MIN || value > Self::MAX {
+            return Err(PriorityError::OutOfRange(value, Self::MIN, Self::MAX));
+        }
+
+        Ok(Self(value))
+    }
+
+    pub fn value(&self) -> u8 {
+        self.0
+    }
+
+    pub fn low() -> Self {
+        Self(1)  // Safe - within range
+    }
+
+    pub fn high() -> Self {
+        Self(5)  // Safe - within range
+    }
+}
+
+✅ Range enforced
+✅ Factory methods for common values
+"""
+
+[collection_constraints]
+
+non_empty_vec = """
+Vector that cannot be empty:
+
+#[derive(Debug, Clone)]
+pub struct NonEmptyVec<T> {
+    first: T,
+    rest: Vec<T>,
+}
+
+impl<T> NonEmptyVec<T> {
+    pub fn new(first: T, rest: Vec<T>) -> Self {
+        Self { first, rest }
+    }
+
+    pub fn from_vec(mut vec: Vec<T>) -> Result<Self, CollectionError> {
+        if vec.is_empty() {
+            return Err(CollectionError::Empty);
+        }
+
+        let first = vec.remove(0);
+        Ok(Self { first, rest: vec })
+    }
+
+    pub fn first(&self) -> &T {
+        &self.first
+    }
+
+    pub fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+}
+
+✅ Type-level guarantee of non-emptiness
+✅ Cannot be constructed with empty vec
+"""
+
+size_constrained_collections = """
+Collection with size limits:
+
+#[derive(Debug, Clone)]
+pub struct LoanItems(Vec<LoanItem>);
+
+impl LoanItems {
+    const MIN_LINES: usize = 1;
+    const MAX_LINES: usize = 100;
+
+    pub fn new(lines: Vec<LoanItem>) -> Result<Self, LoanError> {
+        if lines.len() < Self::MIN_LINES {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        if lines.len() > Self::MAX_LINES {
+            return Err(LoanError::TooManyItems(Self::MAX_LINES));
+        }
+
+        Ok(Self(lines))
+    }
+
+    pub fn add(&mut self, line: LoanItem) -> Result<(), LoanError> {
+        if self.0.len() >= Self::MAX_LINES {
+            return Err(LoanError::TooManyItems(Self::MAX_LINES));
+        }
+
+        self.0.push(line);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &LoanItem> {
+        self.0.iter()
+    }
+}
+
+✅ Size constraints enforced
+✅ Cannot exceed limits
+"""
+
+unique_collection = """
+Collection with uniqueness constraint:
+
+use std::collections::HashSet;
+
+#[derive(Debug, Clone)]
+pub struct UniqueBookIds(HashSet<BookId>);
+
+impl UniqueBookIds {
+    pub fn new() -> Self {
+        Self(HashSet::new())
+    }
+
+    pub fn add(&mut self, id: BookId) -> Result<(), BookError> {
+        if !self.0.insert(id) {
+            return Err(BookError::DuplicateId(id));
+        }
+
+        Ok(())
+    }
+
+    pub fn contains(&self, id: &BookId) -> bool {
+        self.0.contains(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+✅ Uniqueness enforced
+✅ Duplicates prevented
+"""
+
+[date_time_constraints]
+
+future_date = """
+Date that must be in the future (std only: shared_kernel_domain::Timestamp, and "now"
+is passed in by the caller, who reads it from the Clock contract):
+
+use shared_kernel_domain::Timestamp;
+
+#[derive(Debug, Clone, Copy)]
+pub struct FutureDate(Timestamp);
+
+impl FutureDate {
+    pub fn new(date: Timestamp, now: Timestamp) -> Result<Self, DateError> {
+        if date <= now {
+            return Err(DateError::MustBeFuture { date_millis: date.as_unix_millis() });
+        }
+
+        Ok(Self(date))
+    }
+
+    pub fn value(&self) -> Timestamp {
+        self.0
+    }
+}
+
+✅ Future date enforced
+✅ Past dates rejected
+✅ No chrono and no clock access inside the domain
+"""
+
+date_range = """
+Date range with validation:
+
+use shared_kernel_domain::Timestamp;
+
+#[derive(Debug, Clone, Copy)]
+pub struct DateRange {
+    start: Timestamp,
+    end: Timestamp,
+}
+
+impl DateRange {
+    pub fn new(start: Timestamp, end: Timestamp) -> Result<Self, DateError> {
+        if end <= start {
+            return Err(DateError::EndBeforeStart);
+        }
+
+        Ok(Self { start, end })
+    }
+
+    pub fn start(&self) -> Timestamp {
+        self.start
+    }
+
+    pub fn end(&self) -> Timestamp {
+        self.end
+    }
+
+    pub fn duration(&self) -> std::time::Duration {
+        std::time::Duration::from_millis((self.end.as_unix_millis() - self.start.as_unix_millis()) as u64)
+    }
+}
+
+✅ End must be after start
+✅ Invalid ranges prevented
+"""
+
+[constraint_composition]
+
+combining_constraints = """
+Combine multiple constraints in one type:
+
+#[derive(Debug, Clone)]
+pub struct BookDescription(String);
+
+impl BookDescription {
+    const MIN_LENGTH: usize = 10;
+    const MAX_LENGTH: usize = 500;
+    const FORBIDDEN_WORDS: &'static [&'static str] = &["spam", "scam"];
+
+    pub fn new(value: String) -> Result<Self, BookError> {
+        let trimmed = value.trim();
+
+        // Constraint 1: Not empty
+        if trimmed.is_empty() {
+            return Err(BookError::DescriptionEmpty);
+        }
+
+        // Constraint 2: Length bounds
+        if trimmed.len() < Self::MIN_LENGTH {
+            return Err(BookError::DescriptionTooShort(trimmed.len(), Self::MIN_LENGTH));
+        }
+
+        if trimmed.len() > Self::MAX_LENGTH {
+            return Err(BookError::DescriptionTooLong(trimmed.len(), Self::MAX_LENGTH));
+        }
+
+        // Constraint 3: No forbidden words
+        let lowercase = trimmed.to_lowercase();
+        for word in Self::FORBIDDEN_WORDS {
+            if lowercase.contains(word) {
+                return Err(BookError::ForbiddenWord(word.to_string()));
+            }
+        }
+
+        Ok(Self(trimmed.to_string()))
+    }
+}
+
+✅ Multiple constraints enforced
+✅ All validated at construction
+✅ Clear error for each violation
+"""
+
+[testing_constraints]
+
+test_constraint_validation = """
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_copies_must_be_positive() {
+        assert!(Copies::new(0).is_err());
+        assert!(Copies::new(1).is_ok());
+        assert!(Copies::new(100).is_ok());
+    }
+
+    #[test]
+    fn test_basis_points_within_range() {
+        assert!(BasisPoints::new(0).is_ok());
+        assert!(BasisPoints::new(5_000).is_ok());
+        assert!(BasisPoints::new(10_000).is_ok());
+        assert!(BasisPoints::new(10_001).is_err());
+    }
+
+    #[test]
+    fn test_email_format_validation() {
+        assert!(Email::new("").is_err());
+        assert!(Email::new("invalid").is_err());
+        assert!(Email::new("user@example.com").is_ok());
+        assert!(Email::new("USER@EXAMPLE.COM").is_ok());  // Normalized
+    }
+
+    #[test]
+    fn test_date_range_validation() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let now = Timestamp::from_unix_millis(1_700_000_000_000);
+        let tomorrow = Timestamp::from_unix_millis(now.as_unix_millis() + DAY_MS);
+        let yesterday = Timestamp::from_unix_millis(now.as_unix_millis() - DAY_MS);
+
+        assert!(DateRange::new(now, yesterday).is_err());  // End before start
+        assert!(DateRange::new(now, tomorrow).is_ok());
+    }
+}
+
+✅ Test boundary conditions
+✅ Test valid and invalid values
+✅ Test all constraints
+"""
+
+[best_practices]
+
+use_type_system = """
+✅ Use type system to enforce constraints when possible
+✅ Make invalid states unrepresentable
+
+Examples:
+✅ NonZeroU32 for positive numbers
+✅ Newtype pattern for constrained strings
+✅ Enums for finite sets of values
+
+❌ Don't use primitive types directly:
+❌ u32 for copies (can be 0)
+❌ String for email (can be invalid)
+❌ i64 for age (can be negative)
+"""
+
+validate_once = """
+✅ Value objects are immutable - validate once at construction
+✅ After creation, value is guaranteed valid
+
+pub struct Email(String);  // Private field
+
+impl Email {
+    pub fn new(value: &str) -> Result<Self, EmailError> {
+        // Validate once
+        validate_email(value)?;
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0  // Always valid
+    }
+}
+
+✅ No need to re-validate
+✅ Type guarantees validity
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Using primitives directly
+
+pub struct Loan {
+    pub account_email: String,  // ❌ Can be invalid
+    pub copies: u32,            // ❌ Can be 0
+    pub credit: f64,            // ❌ Can be negative or > 100%
+}
+
+✅ Use constrained types:
+
+pub struct Loan {
+    account_email: Email,      // ✅ Validated
+    copies: Copies,            // ✅ Cannot be 0
+    credit: BasisPoints,       // ✅ Integer 0..=10_000 bps (never f64)
+}
+"""
+
+anti_pattern_2 = """
+❌ Validating after construction
+
+pub struct Email {
+    pub value: String,  // ❌ Public, can be modified
+}
+
+impl Email {
+    pub fn is_valid(&self) -> bool {  // ❌ Checking after construction
+        self.value.contains('@')
+    }
+}
+
+// Can create invalid email:
+let email = Email { value: "invalid".to_string() };
+
+✅ Validate at construction:
+
+pub struct Email(String);  // ✅ Private
+
+impl Email {
+    pub fn new(value: &str) -> Result<Self, EmailError> {
+        if !value.contains('@') {
+            return Err(EmailError::InvalidFormat);
+        }
+
+        Ok(Self(value.to_string()))
+    }
+}
+
+// Cannot create invalid Email!
+"""
+
+[quick_checklist]
+checklist = """
+When implementing constraint validation:
+□ Using newtype pattern for constrained values?
+□ Validating at construction (not after)?
+□ Value objects are immutable?
+□ Using type system to enforce constraints?
+□ Clear error messages for violations?
+□ Constraints documented as constants?
+□ Testing boundary conditions?
+□ NOT using primitives for constrained values?
+□ Fields are private (cannot bypass validation)?
+"""

@@ -1,0 +1,629 @@
+#!/usr/bin/env bash
+# scripts/rename.sh -- the project-identity scan and the rename entry point.
+#
+# --check is `just rename-check`: a case-insensitive grep -niF over the files git
+# tracks for each distinct value of name, display_name, env_prefix and c_prefix
+# in config/project.toml (and the two base URLs when set). Each occurrence is
+# decided on its own: every allowed derived form of
+# ${HACHI_STACK_ROOT:-.code-generation-config/stack}/_cross_target/design-rules/naming/project-identity.toml
+# [enforcement] positions is deleted from the hit line in its allowed case, and
+# the line passes only when the value is gone from what remains. A derived
+# identifier of a position is allowed wherever it appears, comments included
+# (L-140), while the bare product name in prose still fails. The whole line is
+# the position only for a Cargo manifest name = line, a User-Agent line, the
+# BASE_URL_PRODUCTION / BASE_URL_STAGING lines and the app_name resource line.
+# Excluded: .code-generation-config/config/, .code-generation-config/hachi.toml,
+# the config-root _blueprints/ (the three history files), the stack subtrees
+# .code-generation-config/stack/{_blueprints,scripts,cli,skills}/, the product
+# ledger .code-generation-config/product/DECISIONS.md (it records the identity
+# values, L-01), and the repo-root CLAUDE.md, REASONIX.md and README.md (L-140).
+# HACHI_STACK_ROOT overrides .code-generation-config/stack for reading the stack
+# identity rules (relative paths are resolved against the caller's working
+# directory before switching to the repository root).
+#
+# The fifteen [enforcement] positions decide the allowed patterns below; a target
+# that writes a token into a new position adds that position to the config list
+# first, then to this script. No flag prints the rewrite plan and exits non-zero:
+# the config does not define how to recover the previous identity values or how
+# to rewrite only the derived occurrences on a shared line, so an automatic
+# rewrite is deliberately not attempted.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  printf 'rename.sh: not inside a git repository\n' >&2
+  exit 2
+}
+# Resolve a relative HACHI_STACK_ROOT against the caller's original $PWD before
+# cd "$ROOT" changes the working directory.
+STACK=""
+if [ -n "${HACHI_STACK_ROOT:-}" ]; then
+  case "$HACHI_STACK_ROOT" in
+    /*) STACK="$HACHI_STACK_ROOT" ;;
+    *)
+      if [ -d "$HACHI_STACK_ROOT" ]; then
+        STACK="$(cd "$HACHI_STACK_ROOT" && pwd -P)"
+      else
+        STACK="$(pwd)/$HACHI_STACK_ROOT"
+      fi
+      ;;
+  esac
+fi
+cd "$ROOT"
+
+CFG=".code-generation-config"
+STACK="${STACK:-$CFG/stack}"
+PROJECT_TOML="$CFG/config/project.toml"
+IDENTITY_TOML="$STACK/_cross_target/design-rules/naming/project-identity.toml"
+for file in "$PROJECT_TOML" "$IDENTITY_TOML"; do
+  if [ ! -f "$file" ]; then
+    printf 'rename.sh: missing config file: %s\n' "$file" >&2
+    exit 2
+  fi
+done
+
+usage() {
+  printf 'usage: %s --check\n' "$0" >&2
+}
+
+toml_value() {
+  local file="$1" key="$2"
+  awk -v key="$key" '
+    $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
+      line = $0
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      if (line ~ /^"/) {
+        sub(/^"/, "", line)
+        sub(/".*$/, "", line)
+        print line
+        exit
+      }
+    }
+  ' "$file"
+}
+
+pascal_case() {
+  printf '%s' "$1" | awk -F'[_-]' '{
+    out = ""
+    for (i = 1; i <= NF; i++) {
+      if ($i != "") { out = out toupper(substr($i, 1, 1)) substr($i, 2) }
+    }
+    print out
+  }'
+}
+
+# The allow rules of the old match_is_allowed helper live in the single perl
+# pass below, so a hit costs no process of its own.
+
+if [ "$#" -gt 1 ]; then
+  usage
+  exit 2
+fi
+case "${1:-}" in
+  --check) ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  '')
+    cat <<'PLAN'
+rename.sh: automatic rewrite is not implemented.
+Why: project-identity.toml [enforcement] names the fifteen positions a rename may
+rewrite, but after config/project.toml is edited it does not define how to
+recover the previous identity values or how to rewrite only the derived
+occurrence when a line also carries prose. Rewriting would risk editing
+non-derived text, so this script refuses to guess.
+A rename would rewrite only matches in [enforcement] positions 1-15:
+  1 Cargo package/lib names (backend, core, graphics), Python worker dist name, UniFFI namespaces, the backend admin binary
+  2 {PROJECT}_ environment keys and the iOS {PROJECT}_ build settings
+  3 {c_prefix}_ symbols, {C_PREFIX}_ macros and {project}_core.h
+  4 the Kotlin package root, namespace, applicationId and groupId
+  5 plugin ids ({project}.{sdk,app,graphics.library,wear}.*), Maven artefact ids, resource prefix, files/{project}_sdk/
+  6 {Project} identifiers and Theme.{Project}
+  7 the User-Agent product tokens
+  8 the literal base-URL hosts
+  9 the app_name string resource, browser extension extName/extShortName & store listing title, and Apple Info.plist CFBundleDisplayName / CFBundleName
+  10 the pnpm package scope @{project}/, workspace packages, {project}-web/<version>, {project}-extension/<version> and VITE_{PROJECT}_*
+  11 the route and route-certificate domain-separation prefixes
+  12 the Swift project, workspace, plan, entitlements and release artefact names, the scheme name and the xcodebuild arguments
+  13 the browser extension identifiers ({extension_id}, {project}@{project_package}, {safari_bundle_id})
+  14 the desktop shell identifiers ({project}-desktop, {project}-desktop-tests, {project}.desktop) and {display_name} sites (Tauri.toml productName/title, AppxManifest.xml DisplayName, NSIS APP_NAME/INSTALL_DIR, window/tray/notification labels)
+  15 the watchOS companion identifiers ({Project}Watch.*, {project}-watch, xcodebuild watch arguments)
+It would then run scripts/rename.sh --check.
+No files were changed.
+PLAN
+    exit 2
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
+
+NAME="$(toml_value "$PROJECT_TOML" name)"
+DISPLAY_NAME="$(toml_value "$PROJECT_TOML" display_name)"
+ENV_PREFIX="$(toml_value "$PROJECT_TOML" env_prefix)"
+C_PREFIX="$(toml_value "$PROJECT_TOML" c_prefix)"
+KOTLIN_PACKAGE="$(toml_value "$PROJECT_TOML" kotlin_base_package)"
+url_host() {
+  local u="$1"
+  [ -n "$u" ] || return 0
+  u="${u#*://}"
+  u="${u%%/*}"
+  u="${u%%\?*}"
+  u="${u%%\#*}"
+  u="${u##*@}"
+  case "$u" in
+    \[*\]*) u="${u#\[}"; u="${u%%\]*}" ;;
+    *) u="${u%%:*}" ;;
+  esac
+  printf '%s' "$u"
+}
+
+BASE_URL_PRODUCTION="$(toml_value "$PROJECT_TOML" base_url_production)"
+BASE_URL_STAGING="$(toml_value "$PROJECT_TOML" base_url_staging)"
+BASE_URL_PRODUCTION_HOST="$(url_host "$BASE_URL_PRODUCTION")"
+BASE_URL_STAGING_HOST="$(url_host "$BASE_URL_STAGING")"
+PROJECT_PASCAL="$(pascal_case "$NAME")"
+# Position 12's Swift module names, derived as the tokens define them: {swift_module_prefix}
+# is {Project}Sdk, and the Clang core module is {Project}CoreFFI.
+SWIFT_MODULE_PREFIX="${PROJECT_PASCAL}Sdk"
+SWIFT_CORE_PREFIX="${PROJECT_PASCAL}Core"
+KOTLIN_PACKAGE_PATH="$(printf '%s' "$KOTLIN_PACKAGE" | tr '.' '/')"
+
+if [ -z "$NAME" ] || [ -z "$DISPLAY_NAME" ] || [ -z "$ENV_PREFIX" ] || [ -z "$C_PREFIX" ]; then
+  printf 'rename.sh: config/project.toml must set name, display_name, env_prefix and c_prefix\n' >&2
+  exit 2
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/rename-check.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+add_value() {
+  if [ -n "$1" ]; then
+    printf '%s\n' "$1" >> "$TMP/values.raw"
+  fi
+}
+: > "$TMP/values.raw"
+add_value "$NAME"
+add_value "$DISPLAY_NAME"
+add_value "$ENV_PREFIX"
+add_value "$C_PREFIX"
+add_value "$BASE_URL_PRODUCTION_HOST"
+add_value "$BASE_URL_STAGING_HOST"
+awk 'length($0) > 0 && !seen[tolower($0)]++' "$TMP/values.raw" > "$TMP/values"
+
+# Build the filtered tracked-file list once, NUL-separated so xargs keeps paths intact.
+: > "$TMP/files.z"
+while IFS= read -r -d '' file; do
+  case "$file" in
+    "$CFG"/config/*|"$CFG"/hachi.toml|"$CFG"/_blueprints/*|"$CFG"/stack/_blueprints/*|"$CFG"/stack/scripts/*|"$CFG"/stack/cli/*|"$CFG"/stack/skills/*|"$CFG"/product/DECISIONS.md|CLAUDE.md|REASONIX.md|README.md)
+      continue
+      ;;
+  esac
+  [ -f "$file" ] || continue
+  # Generated UniFFI bindings (L-147, S-2): derived from the namespace by construction, rewritten
+  # by `just export-bindings` or `just export-bindings-swift` on a rename and covered by
+  # `just check-drift`; never scanned by hand. The generated C headers and the shim are the same
+  # kind: the uniffi namespace derives every symbol from the project name.
+  case "$file" in
+    android/sdk/shared/ffi/infrastructure/src/main/kotlin/*.kt)
+      if head -n 1 "$file" | grep -q "autogenerated by some hot garbage in the .uniffi. crate"; then
+        continue
+      fi
+      ;;
+    ios/swift-sdk/Sources/"$SWIFT_MODULE_PREFIX"FFI*/*.swift|ios/swift-sdk/Sources/"$SWIFT_MODULE_PREFIX"SharedFFIInfrastructure/*.swift)
+      # The formatter marker is the first line of a generated file, so the generator's own
+      # banner is the first or second line; check both without reading the whole bindings.
+      if head -n 2 "$file" | grep -q "autogenerated by some hot garbage in the .uniffi. crate"; then
+        continue
+      fi
+      ;;
+    ios/swift-sdk/Sources/"$SWIFT_CORE_PREFIX"FFI/include/*.h|ios/swift-sdk/Sources/"$SWIFT_CORE_PREFIX"FFI/include/*.modulemap|ios/swift-sdk/Sources/"$SWIFT_CORE_PREFIX"FFI/shim.c)
+      continue
+      ;;
+    # The swift-api-digester baselines are generated too: they hold mangled symbol names
+    # (a length prefix glued to the module name), are rewritten by `Scripts/api_baseline.sh --write` after a rename and
+    # are compared by `just check-drift`.
+    ios/swift-sdk/api/*.json)
+      continue
+      ;;
+  esac
+  printf '%s\0' "$file" >> "$TMP/files.z"
+done < <(git ls-files -z)
+
+TOTAL=0
+if [ -s "$TMP/files.z" ]; then
+  index=0
+  while IFS= read -r value; do
+    [ -n "$value" ] || continue
+    index=$((index + 1))
+    : > "$TMP/hits.$index"
+    # One grep -HniF per value over every tracked file; xargs batches only to fit ARG_MAX.
+    xargs -0 grep -HniF -- "$value" < "$TMP/files.z" > "$TMP/hits.$index" 2>/dev/null || true
+  done < "$TMP/values"
+
+  # One perl pass over every hits file applies the old helpers in the same order:
+  # the whole-line positions first, then remove_allowed_forms and a final check
+  # that the value is gone from the remainder. No hit starts a process of its own.
+  RENAME_PROJECT="$NAME" \
+  RENAME_DISPLAY_NAME="$DISPLAY_NAME" \
+  RENAME_ENV_PREFIX="$ENV_PREFIX" \
+  RENAME_C_PREFIX="$C_PREFIX" \
+  RENAME_PASCAL="$PROJECT_PASCAL" \
+  RENAME_KOTLIN_PACKAGE="$KOTLIN_PACKAGE" \
+  RENAME_KOTLIN_PACKAGE_PATH="$KOTLIN_PACKAGE_PATH" \
+  RENAME_BASE_URL_PRODUCTION="$BASE_URL_PRODUCTION_HOST" \
+  RENAME_BASE_URL_STAGING="$BASE_URL_STAGING_HOST" \
+  RENAME_TMP="$TMP" \
+  RENAME_ROOT="$ROOT" \
+  RENAME_DEBUG="${RENAME_CHECK_DEBUG:-}" \
+  perl -e '
+    use strict;
+    use warnings;
+
+    my $project = $ENV{RENAME_PROJECT};
+    my $display_name = $ENV{RENAME_DISPLAY_NAME};
+    my $env_prefix = $ENV{RENAME_ENV_PREFIX};
+    my $c_prefix = $ENV{RENAME_C_PREFIX};
+    my $pascal = $ENV{RENAME_PASCAL};
+    my $package = $ENV{RENAME_KOTLIN_PACKAGE};
+    my $package_path = $ENV{RENAME_KOTLIN_PACKAGE_PATH};
+    my $base_url_production = $ENV{RENAME_BASE_URL_PRODUCTION};
+    my $base_url_staging = $ENV{RENAME_BASE_URL_STAGING};
+    my $tmp = $ENV{RENAME_TMP};
+    my $root = $ENV{RENAME_ROOT};
+    my $debug = length $ENV{RENAME_DEBUG};
+
+    # grep -Fiq -- needle, as a fixed case-insensitive substring test.
+    sub contains_ci {
+      my ($line, $needle) = @_;
+      return index(lc($line), lc($needle)) >= 0;
+    }
+
+    # Whether a file is a build file: a script, the Justfile, a workflow or an
+    # Xcode project file. A script is a .sh, .py or executable file under a
+    # scripts/ folder, so a README or a source file there is not one.
+    sub is_build_file {
+      my ($file) = @_;
+      return 1 if $file eq "Justfile";
+      return 1 if $file =~ m{(?:^|/)\.github/workflows/};
+      return 1
+        if $file =~ m{(?:^|/)scripts/}
+        && ($file =~ m{\.(?:sh|py)\z} || (-x $file));
+      return 1
+        if $file =~ m{\.(?:pbxproj|xcscheme|xcworkspacedata|xctestplan|xcconfig)\z};
+      return 0;
+    }
+
+    # Delete every allowed derived form from a hit line.
+    # A hit line passes only when its value no longer occurs there: one allowed
+    # form may not shelter a bare name later on the same line.
+    sub remove_allowed_forms {
+      my ($file, $lineno, $s) = @_;
+
+      # Longest first, so a shorter form never splits a longer one.
+      my @literal = (
+        "configs/$project.env.example",
+        "lib${project}_graphics.dylib",
+        "lib${project}_graphics.so",
+        "lib${project}_graphics.a",
+        "lib${project}_graphics",
+        "lib${project}_core.dylib",
+        "lib${project}_core.so",
+        "lib${project}_core.a",
+        "lib${project}_core",
+        "${project}_graphics_web",
+        "${project}_graphics",
+        "${project}_backend",
+        "${project}_core.h",
+        "${project}_admin",
+        "${project}-desktop-tests",
+        "${project}-route-cert-v1",
+        "${project}-extension",
+        "${project}-graphics",
+        "${project}-backend",
+        "${project}-desktop",
+        "${project}-route-v1",
+        "${project}-android",
+        "${project}-worker",
+        "${project}-core",
+        "${project}-sdk",
+        "${project}-web",
+        "${project}_core",
+        "\@${project}/",
+        "files/${project}_sdk/",
+        "${project}_sdk_",
+        "CoroutineName(\"${project}-sdk\")",
+      );
+      # Position 5 uses the lowercase Gradle id. Its PascalCase spelling is
+      # an Apple bundle, which only a build file may name.
+      my $segment = qr/(?!bak(?![A-Za-z0-9_-]))[a-z][a-z0-9_-]*/;
+      $s =~ s/(?<![A-Za-z0-9_.-])\Q$project\E\.(?:app(?:\.$segment)+|(?:sdk|wear)(?:\.$segment)*|desktop|graphics\.library)(?![A-Za-z0-9_.-])//g;
+      # Positions 12 and 15 include the Apple project and release filenames.
+      my $build_file = is_build_file($file);
+      if ($build_file) {
+        push @literal, "${pascal}Watch.xcodeproj";
+        push @literal, "${pascal}Watch.xcworkspace";
+        push @literal, "${pascal}Watch.xctestplan";
+        push @literal, "${pascal}Watch.entitlements";
+        push @literal, "${project}-watch.xcscheme";
+        push @literal, "${pascal}.xcodeproj";
+        push @literal, "${pascal}.xcworkspace";
+        push @literal, "${pascal}.xctestplan";
+        push @literal, "${pascal}.entitlements";
+        push @literal, "${pascal}-DeveloperID.entitlements";
+        push @literal, "${pascal}-MAS.entitlements";
+        push @literal, "${pascal}.xcarchive";
+        push @literal, "${pascal}.app", "Watch/${pascal}Watch.app";
+        push @literal, "${pascal}.zip";
+        push @literal, "${project}.xcscheme";
+      }
+      if ($file =~ m{\.pbxproj\z}) {
+        push @literal, "PBXProject \"${pascal}Watch\"";
+        push @literal, "PBXProject \"$pascal\"";
+      }
+      push @literal, "Theme.$pascal" if length $pascal;
+      push @literal, "${project}\@${package}" if length $package;
+      push @literal, $package if length $package;
+      push @literal, $package_path if length $package_path;
+
+      for my $form (sort { length($b) <=> length($a) } grep { length } @literal) {
+        # A backup suffix continues the filename.
+        if ($form =~ /\.(?:xcodeproj|xcworkspace|xctestplan|entitlements|xcarchive|xcscheme|app|zip)\z/) {
+          $s =~ s/(?<![A-Za-z0-9_.-])\Q$form\E(?![A-Za-z0-9_.-])//g;
+        } else {
+          $s =~ s/\Q$form\E//gi;
+        }
+      }
+      # Position 1 namespaces: {project}_{module}; position 2 keys:
+      # {PROJECT}_<IDENT>; position 3 symbols and macros:
+      # {c_prefix}_<ident> and {C_PREFIX}_<IDENT> (the /i covers the cases).
+      for my $prefix ($project, $env_prefix, $c_prefix) {
+        next unless length $prefix;
+        $s =~ s/\Q$prefix\E_[A-Za-z0-9_]+//gi;
+      }
+
+      # Position 12 & 15: the scheme and plan arguments of an xcodebuild call in
+      # the Justfile, a script or CI. A continuation line belongs to the same
+      # call; a bare scheme name in a document or a Swift comment still fails.
+      if (position12_xcodebuild_file($file, $lineno, $s)) {
+        $s =~ s/-scheme[[:space:]]+\Q$project\E-watch(?![A-Za-z0-9_.-])//g;
+        $s =~ s/-scheme[[:space:]]+\Q$project\E(?![A-Za-z0-9_.-])//g;
+        $s =~ s/-testPlan[[:space:]]+\Q$pascal\EWatch(?![A-Za-z0-9_.-])//g;
+        $s =~ s/-testPlan[[:space:]]+\Q$pascal\E(?![A-Za-z0-9_.-])//g;
+      }
+      if ($build_file) {
+        $s =~ s/(?<![A-Za-z0-9_.-])\Q${project}-watch\E(?![A-Za-z0-9_.-])//g;
+      }
+
+      # Position 6 consumes the entire identifier so a shorter prefix cannot
+      # bypass the filename checks for Apple artefacts and backups.
+      if (length $pascal) {
+        $s =~ s/(?<![A-Za-z0-9_-])\Q$pascal\E[A-Za-z0-9_]++(?!\.(?i:xcodeproj|xcworkspace|xctestplan|entitlements|xcarchive|xcscheme|app|zip|bak)(?![A-Za-z0-9_]))//g;
+      }
+
+      return $s;
+    }
+
+    # Whether a line belongs to an xcodebuild call in a build file.
+    #
+    # The file must be a build file, and the line must either name xcodebuild
+    # or continue a backslash-ended line that does.
+    sub position12_xcodebuild_file {
+      my ($file, $lineno, $line) = @_;
+      return 0 unless is_build_file($file);
+      return 1 if contains_ci($line, "xcodebuild");
+      return 0 if $lineno !~ /^[0-9]+$/;
+      my $path = "$root/$file";
+      open my $fh, "<", $path or return 0;
+      my @lines = <$fh>;
+      close $fh;
+      my $index = $lineno - 1;
+      return 0 if $index < 0 || $index >= scalar @lines;
+      while ($index > 0) {
+        return 0 unless $lines[$index - 1] =~ /\\[[:space:]]*$/;
+        return 1 if contains_ci($lines[$index - 1], "xcodebuild");
+        $index--;
+      }
+      return 0;
+    }
+
+    # Whether a line is the CFBundleDisplayName or CFBundleName value of an Info.plist.
+    # The value is the whole <string> element and the key is the line directly
+    # above it; a display name anywhere else in the plist still fails.
+    sub is_cfbundle_display_name_value {
+      my ($file, $lineno, $line, $value) = @_;
+      my $text = $line;
+      $text =~ s/^\s+//;
+      $text =~ s/\s+$//;
+      return 0 unless $text eq "<string>$value</string>";
+      my $path = "$root/$file";
+      open my $plist, "<", $path or return 0;
+      my @lines = <$plist>;
+      close $plist;
+      my $index = $lineno - 2;
+      return 0 if $index < 0 || $index >= scalar @lines;
+      my $key = $lines[$index];
+      $key =~ s/^\s+//;
+      $key =~ s/\s+$//;
+      return $key eq "<key>CFBundleDisplayName</key>"
+          || $key eq "<key>CFBundleName</key>";
+    }
+
+    # Whether a line is the extName message value in a browser-extension i18n file.
+    # Allowed only as `"extName": "<display_name>"` or as the `"message"` / `message`
+    # line immediately following `"extName": {` / `extName: {` (or `extShortName`).
+    sub is_ext_name_value {
+      my ($file, $lineno, $line, $value) = @_;
+      return 1
+        if $line =~ /^[[:space:]]*"?ext(?:Short)?Name"?[[:space:]]*:[[:space:]]*"\Q$value\E"[[:space:]]*,?[[:space:]]*$/;
+      return 0
+        unless $line =~ /^[[:space:]]*"?message"?[[:space:]]*:[[:space:]]*"\Q$value\E"[[:space:]]*,?[[:space:]]*$/;
+      return 0 if $lineno !~ /^[0-9]+$/;
+      my $path = "$root/$file";
+      open my $fh, "<", $path or return 0;
+      my @lines = <$fh>;
+      close $fh;
+      my $index = $lineno - 2;
+      while ($index >= 0 && $lines[$index] =~ /^[[:space:]]*$/) {
+        $index--;
+      }
+      return 0 if $index < 0 || $index >= scalar @lines;
+      return $lines[$index] =~ /^[[:space:]]*"?ext(?:Short)?Name"?[[:space:]]*:[[:space:]]*\{[[:space:]]*$/;
+    }
+
+    # One match is allowed only when it is a derived identifier of one of the
+    # fifteen [enforcement] positions, wherever it appears, comments included
+    # (L-140), or when the whole line is the position. A bare product name in
+    # prose still fails.
+    sub match_is_allowed {
+      my ($file, $lineno, $line, $value) = @_;
+
+      # The whole-line positions the config makes structural, in the file kinds
+      # that already carry them: a Cargo or Python package manifest or lock
+      # name = line.
+      if ($file =~ /(?:Cargo\.toml|Cargo\.lock|pyproject\.toml|uv\.lock)\z/
+          && $line =~ /^[[:space:]]*name[[:space:]]*=/) {
+        return 1;
+      }
+
+      # Position 7: a User-Agent line carrying the product tokens.
+      if (contains_ci($line, "User-Agent")) {
+        if (contains_ci($line, "$project-android") || contains_ci($line, "$project-core")) {
+          return 1;
+        }
+      }
+
+      # Position 8: the literal hosts as the BASE_URL_PRODUCTION /
+      # BASE_URL_STAGING values (and the backend deployment keys that read the
+      # same token).
+      if (length($base_url_production) && contains_ci($line, $base_url_production)) {
+        if ($line =~ /BASE_URL_(?:PRODUCTION|STAGING)|base_url_(?:production|staging)|DEFAULT_DEVICE_LINK_URL|default_device_link_url|ENV_DEVICE_LINK_URL|env_device_link_url/) {
+          return 1;
+        }
+      }
+      if (length($base_url_staging) && contains_ci($line, $base_url_staging)) {
+        if ($line =~ /BASE_URL_(?:PRODUCTION|STAGING)|base_url_(?:production|staging)|DEFAULT_DEVICE_LINK_URL|default_device_link_url|ENV_DEVICE_LINK_URL|env_device_link_url/) {
+          return 1;
+        }
+      }
+
+      # Position 9: the app_name resource line on Android, the one place
+      # {display_name} expands there.
+      if (length($display_name) && contains_ci($line, $display_name)) {
+        if ($line =~ /name="app_name"|app_name[[:space:]]*[:=]/) {
+          return 1;
+        }
+      }
+
+      # Position 9 on Apple platforms: the CFBundleDisplayName (iOS/watchOS/macOS)
+      # or CFBundleName (macOS) value is allowed only as the <string> directly
+      # after its <key> in an Info.plist.
+      if (length($display_name) && contains_ci($line, $display_name)
+          && $file =~ m{(?:^|/)Info\.plist\z}
+          && $lineno =~ /^[0-9]+$/) {
+        return 1 if is_cfbundle_display_name_value($file, $lineno, $line, $display_name);
+      }
+
+      # Position 9 on browser extension: extName/extShortName in shared/i18n/manifestMessages.ts,
+      # src/messages/*.json and src/_locales/*/messages.json, and "title" in packaging/listings/*.json.
+      if (length($display_name) && contains_ci($line, $display_name)) {
+        if ($file =~ m{^web/extensions/browser-extension/src/(?:shared/i18n/manifestMessages\.ts|messages/[^/]+\.json|_locales/[^/]+/messages\.json)\z}
+            && is_ext_name_value($file, $lineno, $line, $display_name)) {
+          return 1;
+        }
+        if ($file =~ m{^web/extensions/browser-extension/packaging/listings/[^/]+\.json\z}
+            && $line =~ /^[[:space:]]*"title"[[:space:]]*:[[:space:]]*"\Q$display_name\E"[[:space:]]*,?[[:space:]]*$/) {
+          return 1;
+        }
+      }
+
+      # Position 14 on desktop: narrow {display_name} sites in Tauri.toml, AppxManifest.xml,
+      # NSIS scripts, and window.rs / tray.rs / notifications.rs labels.
+      if (length($display_name) && contains_ci($line, $display_name)) {
+        if ($file =~ m{^desktop/(?:.*/)?Tauri\.toml\z}
+            && $line =~ /^[[:space:]]*(?:productName|title)[[:space:]]*=[[:space:]]*"\Q$display_name\E"[[:space:]]*$/) {
+          return 1;
+        }
+        if ($file =~ m{^desktop/(?:.*/)?AppxManifest\.xml\z}) {
+          my $copy = $line;
+          my $matched = 0;
+          $matched += ($copy =~ s/<DisplayName>\Q$display_name\E<\/DisplayName>//g);
+          $matched += ($copy =~ s/(?<![A-Za-z0-9_])DisplayName="\Q$display_name\E"//g);
+          if ($matched) {
+            return 1 unless contains_ci($copy, $value);
+          }
+        }
+        if ($file =~ m{^desktop/.*\.ns[ih]\z}
+            && ($line =~ /^[[:space:]]*!define[[:space:]]+APP_NAME[[:space:]]+"\Q$display_name\E"[[:space:]]*$/
+                || $line =~ /^[[:space:]]*!define[[:space:]]+INSTALL_DIR[[:space:]]+"\$[A-Za-z0-9_]+\\+\Q$display_name\E"[[:space:]]*$/)) {
+          return 1;
+        }
+        if ($file =~ m{^desktop/(?:.*/)?window\.rs\z}) {
+          my $copy = $line;
+          if ($copy =~ s/\.title\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)//g) {
+            return 1 unless contains_ci($copy, $value);
+          }
+        }
+        if ($file =~ m{^desktop/(?:.*/)?tray\.rs\z}) {
+          my $copy = $line;
+          if ($copy =~ s/\.(?:tooltip\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)|set_tooltip\([[:space:]]*Some\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)[[:space:]]*\))//g) {
+            return 1 unless contains_ci($copy, $value);
+          }
+        }
+        if ($file =~ m{^desktop/(?:.*/)?notifications\.rs\z}) {
+          my $copy = $line;
+          if ($copy =~ s/Notifier::open\([[:space:]]*"\Q$display_name\E"[[:space:]]*\)//g) {
+            return 1 unless contains_ci($copy, $value);
+          }
+        }
+      }
+
+      # Every other position is decided per occurrence: remove all allowed
+      # forms, then insist that this value is gone from what remains.
+      my $remainder = remove_allowed_forms($file, $lineno, $line);
+      return !contains_ci($remainder, $value);
+    }
+
+    my $total = 0;
+    my $index = 0;
+    open my $values, "<", "$tmp/values"
+      or die "rename.sh: cannot read $tmp/values: $!\n";
+    while (my $value = <$values>) {
+      chomp $value;
+      next unless length $value;
+      $index++;
+      open my $hits, "<", "$tmp/hits.$index"
+        or die "rename.sh: cannot read $tmp/hits.$index: $!\n";
+      while (my $hit = <$hits>) {
+        chomp $hit;
+        my ($file, $lineno, $text) = split /:/, $hit, 3;
+        $file = "" unless defined $file;
+        $lineno = "" unless defined $lineno;
+        $text = "" unless defined $text;
+        next unless length $lineno;
+        if (match_is_allowed($file, $lineno, $text, $value)) {
+          print STDERR "allowed $file:$lineno\n" if $debug;
+        } else {
+          print STDERR "rejected $file:$lineno\n" if $debug;
+          print "$file:$lineno:$text\n";
+          $total++;
+        }
+      }
+      close $hits;
+    }
+    close $values;
+
+    open my $count, ">", "$tmp/rejected.count"
+      or die "rename.sh: cannot write $tmp/rejected.count: $!\n";
+    print $count $total;
+    close $count;
+  '
+  TOTAL="$(cat "$TMP/rejected.count")"
+fi
+
+if [ "$TOTAL" -gt 0 ]; then
+  printf 'rename-check: %d occurrence(s) outside the derived-identifier positions\n' "$TOTAL"
+  exit 1
+fi
+printf 'rename-check: OK\n'

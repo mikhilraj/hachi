@@ -1,0 +1,774 @@
+# ============================================================
+# CROSS-CUTTING RULE: Version management
+# ============================================================
+# Applies to: sdk/Cargo.toml, sdk/rust-toolchain.toml, sdk/Cargo.lock,
+# every member manifest, sdk/uniffi.toml and the version seams.
+# This file says HOW a version is written and WHERE it may change. It does not
+# list the crates (external-dependencies.toml) or the wrapping tiers
+# (external-dependency-wrapping.toml).
+
+[metadata]
+rule_id = "version-management"
+category = "dependencies"
+severity = "error"
+applies_to = "all_crates"
+version = "1.0.0"
+
+[rule]
+name = "One pin per crate, one lock file, one toolchain, three seam versions"
+description = """
+Every external crate is pinned exactly once, in sdk/Cargo.toml
+[workspace.dependencies]; every member writes `crate.workspace = true` and never
+a version. sdk/Cargo.lock is committed because the SDK ships as a BINARY
+artefact (lib{project}_core.so and .a are built, shipped and size-gated), even
+though the workspace is a library. sdk/rust-toolchain.toml pins one stable
+channel with edition 2024 and the platform targets of platform-targets.toml, so the compiler that
+builds the .so is the one in the repository.
+
+Three numbers are compatibility seams, not release labels, and each has its own
+bump rule: SDK_API_VERSION (UniFFI), {C_PREFIX}_ABI_VERSION (C), and
+PROTOCOL_VERSION (wire, owned by contracts/). None of them moves when a crate
+version moves, and no crate version is a compatibility signal.
+"""
+
+[core_principles]
+one_pin = """
+One external crate, one line, in sdk/Cargo.toml [workspace.dependencies]. A second line
+anywhere is a violation even when the version is identical.
+"""
+lock_is_committed = """
+Cargo.lock is committed and reviewed with the manifest change that produced it; it is
+the only place the resolved exact version of a caret pin lives.
+"""
+toolchain_is_code = """
+rust-toolchain.toml is a source file: a change to it is a change to the build, reviewed
+like one, and it carries the Android targets.
+"""
+owner_versions_only = """
+Only an owner crate may resolve against an external version, because only an owner names
+the crate. A caller names an owner by path.
+"""
+no_latest = """
+The words "latest", "newest" and "up to date" never appear in a manifest, and a bare "*"
+never appears anywhere.
+"""
+three_seams = """
+SDK_API_VERSION, {C_PREFIX}_ABI_VERSION and PROTOCOL_VERSION are independent: a change
+on one never bumps another.
+"""
+checked_cadence = """
+Updates happen on a schedule tied to the NDK release cycle, not on a whim and not
+automatically: a bot that bumps manifests is not enabled in this workspace.
+"""
+
+# ============================================================
+# THE SINGLE PIN
+# ============================================================
+
+[single_pin_rule]
+manifest = """
+sdk/Cargo.toml holds [workspace] plus the root [package]; one
+[workspace.dependencies] table holds every external crate the workspace uses,
+each with its feature set, plus the six consumed contracts crates as path
+dependencies (contracts/ holds seven crates in total; shared-api-presentation is
+backend/xtask-only and is NEVER declared or imported in sdk/, S-66):
+
+  [workspace.dependencies]
+  tokio = { version = "<pin>", features = ["rt-multi-thread", "sync", "time", "macros"] }
+  rusqlite = { version = "<pin>", features = ["bundled-sqlcipher-vendored-openssl"] }
+  thiserror = "<pin>"
+  uniffi = { version = "<pin, the same one in sdk/xtask>" }
+
+  shared-kernel-domain = { path = "../contracts/crates/shared/kernel/domain" }
+  shared-serialization-presentation = { path = "../contracts/crates/shared/serialization/presentation" }
+  shared-serialization-infrastructure = { path = "../contracts/crates/shared/serialization/infrastructure" }
+  shared-api-domain = { path = "../contracts/crates/shared/api/domain" }
+  shared-api-application = { path = "../contracts/crates/shared/api/application" }
+  shared-api-infrastructure = { path = "../contracts/crates/shared/api/infrastructure" }
+"""
+member_form = """
+Every member manifest writes `crate.workspace = true` and a path for a
+first-party crate:
+
+  [dependencies]
+  thiserror.workspace = true
+  shared-kernel-domain.workspace = true
+  shared-sqlite-infrastructure = { path = "../../shared/sqlite/infrastructure" }
+
+❌ a member with `tokio = { version = "1", features = [...] }`
+❌ a member that overrides a feature with `default-features = false` on an
+   owner line (the owner decided the features once)
+"""
+forbidden_forms = """
+❌ `version = "*"`, `version = ">=1"`, `version = "<2"` (an open range)
+❌ `[patch]` in a member manifest; a patch, if ever needed, lives in the
+   workspace root with a comment naming the upstream issue and its removal date
+❌ `[replace]` anywhere (deprecated by Cargo and invisible to the lock review)
+❌ a git dependency for anything but a short-lived, commented fork; no sdk
+   dependency is a git branch in v1
+❌ a second version of the same crate on purpose (two rustls, two webpki-roots):
+   the feature resolution below is the reason it must not happen
+"""
+feature_resolution = """
+Two owners sharing one crate resolve to ONE version. shared-http-infrastructure (reqwest) and
+shared-websocket-infrastructure (tokio-tungstenite) both select rustls-tls-webpki-roots, so
+rustls and webpki-roots resolve once and one TLS stack is linked. A second
+version of either is a size regression and a trust-store split, so a manifest
+that raises one owner alone is reviewed against the other.
+"""
+lock_review = """
+A manifest diff and its Cargo.lock diff land together. The reviewer reads the
+lock diff for: a new transitive crate, a second version of an existing crate, a
+feature widening (a crate that suddenly builds C), and any change to the
+resolved uniffi version. `cargo tree -d` (duplicates) is the one command the
+review runs.
+"""
+
+# ============================================================
+# THE PIN TABLE
+# ============================================================
+
+[pin_table]
+note = """
+Every row is written once, in sdk/Cargo.toml [workspace.dependencies]. `exact`
+means the number is written out and must not move without this table moving;
+`lock` means a caret floor in the manifest plus the committed Cargo.lock as the
+resolved number. The tooling pins, the WASM pins included, are recorded in the arbiter's
+folder-structures/generated/artefacts.toml [android.toolchain] and
+[android] ndk_version, pinned 22nd-Oct-2026 (L-107), and are repeated here for
+the reader; the arbiter's file wins if the two ever differ.
+"""
+checked_on = "22nd-Oct-2026"
+
+[pin_table.android_toolchain]
+rule = """
+Exact, from artefacts.toml [android.toolchain] and [android] ndk_version (L-107).
+sdk/xtask, sdk/rust-toolchain.toml and sdk/Cargo.toml read these numbers; no sdk file
+keeps a second copy.
+"""
+uniffi = "0.32.2"
+cbindgen = "0.29.4"
+cargo_ndk = "4.1.2"
+ndk = "30.0.16248370"
+ndk_constraint = "r28 or later; 16 KB page alignment asserted by cargo xtask check"
+page_alignment_bytes = 16384
+pinned = "22nd-Oct-2026"
+
+[pin_table.tooling]
+cbindgen = "0.29.4, a dependency of sdk/xtask only"
+uniffi_cli = """
+0.32.2 with the cli feature, a dependency of sdk/xtask only; the SAME release as the
+device crates (L-38)
+"""
+toml = "sdk/xtask only, to read dependency-owners.toml and the manifests"
+walkdir = "sdk/xtask only, to walk the tree for the firewall and structure checks"
+libfuzzer_sys = "sdk/fuzz only; the fuzz package is its own [workspace]"
+wasm_bindgen_cli = "0.2.129, the SAME release as the device crate, a dependency of sdk/xtask only (S1)"
+wasm_opt = "116 (the binaryen release the CLI reports), a build-only tool of sdk/xtask; never a crate dependency (S1)"
+rule = """
+Tooling crates are never dependencies of a device crate. A device manifest that names
+cbindgen, walkdir or uniffi with the cli feature fails cargo xtask check.
+"""
+
+[pin_table.device_crates]
+rule = """
+One row per crate of external-dependencies.toml [owners], and no row for a crate
+that is not there. A caret floor is not a licence to drift: the lock is the
+resolution and the cadence below is the only time it moves.
+"""
+tokio = "caret floor 1; features pinned in [workspace.dependencies]"
+tokio-util = "caret floor 0.7; CancellationToken only"
+uuid = "caret floor 1; v4"
+rusqlite = "0.40.2 or >=0.43 with bundled-sqlcipher-vendored-openssl (0.41 queries pragma_pragma_list and rejects cipher_page_size)"
+reqwest = "caret floor 0.12; no default features; multipart enabled"
+tokio-tungstenite = "caret floor 0.2x read at scaffold; no default features; connect enabled"
+futures-util = "caret floor 0.3; no default features, std (shared-websocket-infrastructure's StreamExt)"
+tracing = "caret floor 0.1"
+tracing-subscriber = "caret floor 0.3; owner-internal"
+image = "caret floor 0.25; jpeg only"
+audiopus = "caret floor 0.2 (0.2.0, the release whose manifest declares the encoder feature); features = [\"encoder\"]; libopus vendored by audiopus_sys under LIBOPUS_STATIC=1"
+ogg = "caret floor 0.9"
+blake3 = "caret floor 1"
+zeroize = "caret floor 1; derive"
+ed25519-dalek = "exact 3.0.0; default-features = false, features = [\"alloc\"] (verify only, in shared-signature-infrastructure)"
+thiserror = "caret floor 2; the first named exception (any crate, any layer)"
+uniffi = "exact 0.32.2 (same release as sdk/xtask, L-38); the second named exception (presentation crates and root only)"
+wasm-bindgen = "exact 0.2.129; the third named exception, named only by crates/shared/wasm/presentation (S1)"
+cc = "caret floor 1; build-dependency of shared-native-infrastructure only, once it exists"
+unresolved_note = """
+The caret floors above are the major-version floors this rule fixes. The exact
+resolved patch of each is the number Cargo writes into sdk/Cargo.lock on the
+day the workspace is scaffolded, and it is read there, never guessed here.
+"""
+
+[pin_table.contracts]
+rule = """
+The six consumed contracts crates are path dependencies and carry NO version
+requirement (contracts/ holds seven crates in total; shared-api-presentation is
+backend/xtask-only and is NEVER declared or imported in sdk/, S-66). Writing
+`version = ` beside a path is the one manifest mistake that survives review
+because it looks harmless.
+"""
+shared-kernel-domain = 'path = "../contracts/crates/shared/kernel/domain"'
+shared-serialization-presentation = 'path = "../contracts/crates/shared/serialization/presentation"'
+shared-serialization-infrastructure = 'path = "../contracts/crates/shared/serialization/infrastructure"'
+shared-api-domain = 'path = "../contracts/crates/shared/api/domain"'
+shared-api-application = 'path = "../contracts/crates/shared/api/application"'
+shared-api-infrastructure = 'path = "../contracts/crates/shared/api/infrastructure"'
+root_exception = """
+The root package's own [dependencies] names none of these six (it reaches them through
+re-exports); the workspace table still declares all six for the members that use them
+(and omits shared-api-presentation completely).
+"""
+
+# ============================================================
+# THE LOCK FILE
+# ============================================================
+
+[cargo_lock]
+committed = """
+sdk/Cargo.lock IS committed. The workspace is a library, and the usual advice
+is to skip the lock for one; that advice does not apply here because the SDK
+ships as a BINARY artefact: lib{project}_core.so and lib{project}_core.a are
+built by cargo ndk, stripped, size-gated and archived per release. Two builds of
+the same commit must produce the same .so, so the lock is part of the source.
+"""
+what_it_locks = """
+Every transitive crate, including the vendored C deps of rusqlite and audiopus
+and the resolved uniffi, rustls and webpki-roots. It is the only place the exact
+number behind a caret floor is visible.
+"""
+what_it_does_not_do = """
+The lock does not pin the TOOLCHAIN, the NDK, cargo-ndk or the JDK; those are
+rust-toolchain.toml, [pin_table.android_toolchain] and the Gradle catalog. A
+lock bump never changes the ABI and never changes an external tool's version.
+"""
+review = """
+A Cargo.lock change lands with the manifest change that caused it, in one
+commit, never as a drive-by. `cargo update` never runs in CI; CI runs
+`cargo build --locked` and `cargo xtask check`, so a manifest/lock mismatch
+fails the build instead of silently resolving.
+"""
+locked_commands = """
+sdk/.cargo/config.toml may set `[net] offline = false` only; CI passes
+`--locked` on every cargo invocation (`cargo build --locked`,
+`cargo test --locked`, `cargo xtask` subcommands too). A local run without
+--locked is allowed to update the lock, and then the diff is reviewed.
+"""
+size_effect = """
+A lock change can move the size gate without touching first-party code: a new
+transitive crate or a feature widening shows up in the stripped .so.
+`cargo xtask size-gate` runs on the same commit, against the per-ABI budgets
+_cross_target/folder-structures/generated/artefacts.toml [android]
+so_size_budget_bytes records (L-14 amended on 28th-Oct-2026).
+"""
+
+# ============================================================
+# THE TOOLCHAIN
+# ============================================================
+
+[rust_toolchain]
+file = "sdk/rust-toolchain.toml"
+shape = """
+[toolchain]
+channel = "1.85.0"           # pinned stable, >= 1.85 (edition 2024 needs 1.85)
+components = ["rustfmt", "clippy", "llvm-tools"]
+targets = [
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "x86_64-apple-ios",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown",
+]
+profile = "minimal"
+"""
+channel_rule = """
+channel is one exact stable patch, never "stable", "beta" or "nightly": a
+floating channel makes two CI runs differ, and the SDK's correctness argument
+includes "the compiler was the one in the repository".
+"""
+edition = """
+edition = "2024" in sdk/Cargo.toml [package] and in every member; no crate is edition
+2021.
+"""
+rust_version = """
+rust-version = "1.85" in sdk/Cargo.toml [package] and in every member: the
+minimum that compiles edition 2024 and the floor this target supports. It is
+raised only with the toolchain channel, in the same commit.
+"""
+targets_rule = """
+The Android targets are the three ABIs of
+_cross_target/folder-structures/generated/artefacts.toml [android] abis
+(arm64-v8a, armeabi-v7a, x86_64; the third is emulator-only). A target added to
+that table is added here and to the cargo ndk command together. The Swift
+targets add the three iOS triples
+(aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios) and the two darwin
+triples (aarch64-apple-darwin, x86_64-apple-darwin) to the same file (S-2, S-3,
+S-19, S-26); `just build-sdk-ios` builds them and the one XCFramework carries
+the three slices. `wasm32-unknown-unknown` builds `shared-wasm-presentation`
+via `just build-wasm-redactor` (`cd sdk && cargo xtask build-wasm`, S1).
+"""
+components = """
+rustfmt and clippy are pinned WITH the toolchain, so `cargo fmt --check` and
+`cargo clippy -D warnings` give the same answer on every machine. llvm-tools
+provides the objcopy that `cargo xtask size-gate` uses for the debug-symbol
+split.
+"""
+no_override = """
+No rust-toolchain.toml in a subdirectory, no `rustup override` in CI, no
+`RUSTFLAGS` set by a script: one toolchain file per workspace, and the NDK
+toolchain is chosen by cargo ndk, not by a wrapper script.
+"""
+
+# ============================================================
+# OWNER-ONLY VERSIONS
+# ============================================================
+
+[owner_only_versions]
+rule = """
+Only an owner crate resolves against an external version, and the version text
+appears once in [workspace.dependencies]. A caller's manifest names the owner by
+path, so a caller cannot see, let alone change, the external version.
+"""
+consequence = """
+A dependency bump touches exactly two files: sdk/Cargo.toml (the pin) and
+sdk/Cargo.lock (the resolution). No member manifest changes, which is why a
+bump can be reviewed by reading one line and the lock diff.
+"""
+exception = """
+Three named exceptions may appear directly outside an owner manifest:
+thiserror (`thiserror.workspace = true` in any crate, any layer), uniffi (in
+presentation crates and the root package), and wasm-bindgen (in
+shared-wasm-presentation ONLY, S1). Each pin still lives once in
+[workspace.dependencies].
+"""
+uniffi_rule = """
+uniffi has ONE exact release across the presentation crates, the root package and
+sdk/xtask (L-38): the library and the bindings generator must agree, so the
+three manifests name the same number and a bump moves all three in one commit.
+A mismatch shows up as generated bindings that do not match the .so, which is
+the failure this rule exists to prevent.
+"""
+xtask_rule = """
+sdk/xtask may name cbindgen and uniffi-with-cli directly: it is a dev tool, a workspace
+member and a dependency of nothing, and it is excluded from the firewall scan.
+"""
+
+# ============================================================
+# UPDATE CADENCE
+# ============================================================
+
+[update_cadence]
+rule = """
+Dependency updates are tied to the NDK release cycle: when the pinned NDK moves
+(r28+ constraint, L-13/L-107), the same change window carries the NDK revision,
+the Rust toolchain patch, cargo-ndk and the dependency refresh. Between NDK
+releases only a security fix moves a pin.
+"""
+window = """
+One update window per NDK release, and one mid-cycle security window; nothing else bumps
+a version.
+"""
+why_ndk = """
+The NDK decides the linker, the C compiler and the platform API level; the
+vendored C builds (SQLCipher, libopus) and every unsafe boundary are sensitive
+to it. Refreshing the crates in the same window means one toolchain
+qualification run, not two.
+"""
+security = """
+A published advisory against a crate in the lock is handled immediately, not in
+the window: bump the pin, rebuild the size gate, run the full test program, and
+note the advisory id in the commit. A transitive advisory takes a `[patch]` only
+until the direct owner's release catches up, and the patch carries its removal
+condition.
+"""
+monthly_check = """
+`cargo tree -d` and a read of Cargo.lock's diff are run monthly even when
+nothing moves; the answer "unchanged" is recorded, and no update is made on the
+strength of a version number alone.
+"""
+qualification = """
+Each window reruns: the whole test program (sdk/tests/main.rs), the cabi smoke
+tests under --features cabi, the fuzz targets' seed corpus once, the size gate
+per ABI, and the 16 KB alignment assertion on every .so. A window that fails any
+of them is reverted, not stretched.
+"""
+no_auto_merge = """
+A dependency bot's pull request is not auto-merged in this workspace; it may open the
+diff, and a human runs the window.
+"""
+
+# ============================================================
+# THE THREE SEAM VERSIONS
+# ============================================================
+
+[api_versions]
+rule = """
+Three numbers describe compatibility, and each is owned by one place. None is a
+crate version and none moves because a crate moved.
+"""
+source = """
+The seams, their homes, their carriers and the additive-only rules are
+.code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml;
+this table says where the sdk writes them and when they bump.
+"""
+
+[api_versions.sdk_api_version]
+name = "SDK_API_VERSION"
+home = """
+shared-common-presentation constants/, exported as the free function sdk_api_version() of
+the {project}_core namespace
+"""
+carrier = """
+Compared at load by each UniFFI host (the Kotlin host holds EXPECTED_SDK_API_VERSION); a
+mismatch is SDK_API_MISMATCH
+"""
+bumps = """
+A removed or changed exported item (a method, a record field, an error variant's
+shape, a callback signature) or adding a variant to a closed FFI-only enum, once
+the surface has shipped. New methods, new optional record fields with
+#[uniffi(default)] and new records do NOT bump it. The default only keeps host
+call sites source-compatible with the regenerated bindings; UniFFI's binary
+encoding does not decode an older record or enum layout, so the bindings and the
+native library always ship as one matched pair, and just check-drift and the
+UniFFI checksums reject a mismatched binary.
+"""
+never = """
+Never bumped by a crate version, a dependency upgrade, a Kotlin release or the C ABI's
+number.
+"""
+
+[api_versions.c_abi_version]
+name = "{C_PREFIX}_ABI_VERSION"
+home = "a pub const in shared-cabi-presentation, rendered as #define {C_PREFIX}_ABI_VERSION"
+carrier = """
+Compared for equality by the C host at start-up, through {c_prefix}_abi_version(),
+before {c_prefix}_core_new
+"""
+bumps = """
+Removing or changing a declaration, a status meaning, a callback typedef, a
+struct field, or the JSON shape of a record a verb returns. Appending a status,
+a #define or a new function does NOT bump it (append-only, c-abi-contract
+[status_table]).
+"""
+never = "Never equal to SDK_API_VERSION by construction, and never derived from it."
+
+[api_versions.protocol_version]
+name = "PROTOCOL_VERSION"
+home = "contracts/ (shared-api-application constants/, re-exported by shared-api-infrastructure and shared-api-presentation), not this workspace"
+carrier = """
+HEADER_PROTOCOL_VERSION on every request; 426 APP_UPDATE_REQUIRED or
+PROTOCOL_UNSUPPORTED is reported as UpdateRequiredEvent
+"""
+sdk_rule = """
+The sdk never defines it, never defaults it and never bumps it; it re-exports the value
+and maps a 426 as the gateway rule says.
+"""
+bumps = "Owned by contracts/ and the backend; cited, never restated."
+
+[api_versions.other_numbers]
+kotlin_presentation = """
+The generated Kotlin bindings carry no version of their own: they are regenerated from
+the .so and drift-checked.
+"""
+maven = """
+The :sdk:runtime Maven version and the crate versions are release labels, not
+compatibility signals.
+"""
+store_schema = """
+The on-device database has schema_version per module, incremented by a
+migration; a store written by a newer build surfaces STORE_SCHEMA_TOO_NEW and
+is not a seam version.
+"""
+
+# ============================================================
+# VERSION CONFLICTS
+# ============================================================
+
+[version_conflicts]
+rule = """
+Two versions of one crate in the lock are a defect, not a nuisance: they double
+the code in the .so, split a global (two rustls providers, two tracing
+subscribers) and make a security fix miss one copy.
+"""
+detect = "cargo tree -d in the update window; the lock review catches the rest."
+duplicate_tls = """
+Two rustls or two webpki-roots versions are refused: both network owners share one TLS
+stack (D25).
+"""
+duplicate_serde = "serde is contracts'-owned; the sdk never adds a second serde or serde_json."
+resolution = """
+Resolve by moving the direct owner's pin so both consumers agree, not by
+patching one consumer. If the two consumers genuinely need different majors,
+the newer one waits: one major per crate per release.
+"""
+lock_conflict = """
+A manifest/lock mismatch is never fixed by editing Cargo.lock by hand; run cargo update
+-p <crate> --precise <version> and review the diff.
+"""
+
+# ============================================================
+# FEATURES
+# ============================================================
+
+[feature_management]
+rule = """
+Features are chosen once, in [workspace.dependencies], and are the owner's
+business. A member never adds a feature and never turns a default back on.
+"""
+defaults_off = """
+The three default-feature traps are declared explicitly: reqwest
+(default-features = false), image (default-features = false), tokio (never
+"full"). A member that writes `tokio = { workspace = true, features = ["fs"] }`
+is the violation this rule names.
+"""
+one_feature = """
+The workspace has exactly ONE cargo feature of its own, the root package's
+cabi = ["dep:shared-cabi-presentation"], default off. No member crate has a
+[features] table. A second feature is a blueprint change (decision 14).
+"""
+no_optional_owner = """
+No owner is optional and no feature gates an owner: the size argument is served by the
+one cabi feature and by the pin choices, not by a feature matrix.
+"""
+release_profile = """
+Features never change per profile; [profile.release] and [profile.dev] differ in
+opt-level and debug info only (build-profiles-and-size).
+"""
+
+# ============================================================
+# CI
+# ============================================================
+
+[ci_cd_integration]
+locked = "Every CI cargo command passes --locked; a lock drift fails the build before a test runs."
+toolchain = """
+CI installs the toolchain from sdk/rust-toolchain.toml (rustup reads the file) and the
+NDK from [pin_table.android_toolchain]; no CI variable overrides either.
+"""
+checks = """
+The pipeline runs, in sequence: cargo fmt --check, cargo clippy --all-targets -D
+warnings, cargo build --locked, cargo test --locked (the root program), the cabi
+smoke tests under --features cabi, cargo xtask check, cargo xtask size-gate per
+ABI, and just check-drift for the generated artefacts.
+"""
+cache = """
+The cache key includes the toolchain channel, the NDK revision and Cargo.lock's hash, so
+a cached build is never a build with a different compiler.
+"""
+no_update_in_ci = """
+CI never runs cargo update, cargo add or a bot's bump commit; the update window is a
+reviewed change.
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+
+[anti_patterns]
+
+wildcard = """
+❌ tokio = "*"
+
+✅ tokio = { version = "<pin>", features = ["rt-multi-thread", "sync", "time", "macros"] }
+   in [workspace.dependencies] only, with the resolved number in Cargo.lock.
+"""
+
+version_in_a_member = """
+❌ sdk/crates/catalogue/infrastructure/Cargo.toml
+
+[dependencies]
+rusqlite = "0.32"                      # ❌ a version outside the workspace table
+
+✅
+[dependencies]
+shared-sqlite-infrastructure = { path = "../../shared/sqlite/infrastructure" }   # ✅ the owner, by path
+"""
+
+ungoverned_update = """
+❌ A drive-by `cargo update` in a feature commit, with the lock diff unreviewed.
+
+✅ The update window: manifest + lock + size gate + test program in one commit,
+   with the NDK revision it pairs with named in the message.
+"""
+
+latest = """
+❌ A comment or a manifest that says "latest stable" instead of a number.
+
+✅ channel = "1.85.0", uniffi = "0.32.2", ndk = "30.0.16248370", each with the
+   date it was checked (22nd-Oct-2026, L-107).
+"""
+
+two_uniffi_releases = """
+❌ uniffi = "0.32.2" in the presentation crates and uniffi = "0.31" in sdk/xtask.
+
+✅ One exact release in all three places (L-38), bumped in one commit, followed
+   by a regeneration of the bindings and a diff review.
+"""
+
+lock_not_committed = """
+❌ sdk/.gitignore lists Cargo.lock "because this is a library".
+
+✅ The lock is committed: the library ships as a .so that is size-gated and
+   archived per release, so reproducible linking is a release requirement.
+"""
+
+api_version_bumped_by_a_crate = """
+❌ A tokio upgrade bumps SDK_API_VERSION "to be safe".
+
+✅ The seams are independent: a crate upgrade moves no seam number; only an
+   exported-surface change moves SDK_API_VERSION and only a declaration change
+   moves {C_PREFIX}_ABI_VERSION (versioning-compatibility).
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+□ Is every external crate pinned exactly once, in sdk/Cargo.toml
+  [workspace.dependencies], with its features?
+□ Does every member write crate.workspace = true and a path for first-party
+  crates, with no version of its own?
+□ Are the six consumed contracts crates path dependencies with no version requirement (no shared-api-presentation in sdk/)?
+□ Is Cargo.lock committed, and did the manifest and the lock change together?
+□ Is sdk/rust-toolchain.toml one exact stable channel >= 1.85, with edition
+  2024, rust-version = "1.85" and the platform targets of platform-targets.toml
+  (including wasm32-unknown-unknown)?
+□ Does uniffi resolve to ONE exact release across presentation crates, root and xtask?
+□ Are the five tooling pins the ones in artefacts.toml (uniffi 0.32.2,
+  cbindgen 0.29.4, cargo-ndk 4.1.2, NDK 30.0.16248370, 22nd-Oct-2026)?
+□ Is the update tied to the NDK window (or a security advisory), never "latest"?
+□ Is any seam version bumped for the right reason, and only that seam?
+□ Do two owners of one crate resolve to one version (cargo tree -d is empty)?
+"""
+
+[agent_instructions]
+before_writing = """
+Before writing or changing a version:
+1. The crate is in external-dependencies.toml [owners] and the owner already
+   names it -> change nothing; you do not own that line.
+2. A new crate -> the shortlist, the registry and the pin land first, in that
+   sequence, in one commit.
+3. A new tool -> it belongs to sdk/xtask or sdk/fuzz, never to a device crate.
+4. Writing a manifest: `crate.workspace = true`, a path for first-party crates,
+   no version, no feature, no default-features flip.
+5. Touching rust-toolchain.toml: the channel, edition, rust-version, components
+   and the platform targets move together, and CI is rerun.
+6. Bumping uniffi: all three manifests (presentation crates, root, xtask) and the
+   regenerated bindings, in one commit.
+"""
+after_writing = """
+Run `cd sdk && cargo build --locked && cargo xtask check`; a manifest/lock
+mismatch fails the first, a second pin or a member version fails the second.
+"""
+
+[examples]
+wrong = """
+❌ A helpful feature flag added at the call site, with a floating toolchain
+
+// sdk/rust-toolchain.toml
+[toolchain]
+channel = "stable"                                  # ❌ moves under CI
+targets = ["aarch64-linux-android"]                 # ❌ two ABIs unbuildable
+
+// sdk/crates/shared/http/infrastructure/Cargo.toml
+[dependencies]
+reqwest = { version = "0.12", features = ["json", "http2"] }   # ❌ a second pin
+
+// sdk/crates/circulation/infrastructure/Cargo.toml
+[dependencies]
+tokio = { version = "1", features = ["fs"] }         # ❌ a member names tokio
+"""
+
+right = """
+✅ One pin, one toolchain, owners only
+
+// sdk/Cargo.toml
+[workspace]
+resolver = "2"
+
+[workspace.dependencies]
+tokio = { version = "<pin>", features = ["rt-multi-thread", "sync", "time", "macros"] }
+reqwest = { version = "<pin>", default-features = false,
+            features = ["rustls-tls-webpki-roots", "gzip", "json", "multipart"] }
+uniffi = { version = "0.32.2" }          # ✅ the one release (L-38)
+shared-kernel-domain = { path = "../contracts/crates/shared/kernel/domain" }   # ✅ no version
+
+// sdk/rust-toolchain.toml
+[toolchain]
+channel = "1.85.0"                        # ✅ exact stable, >= 1.85
+components = ["rustfmt", "clippy", "llvm-tools"]
+targets = [
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "x86_64-apple-ios",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown",
+]
+
+// sdk/crates/circulation/infrastructure/Cargo.toml
+[dependencies]
+# ✅ the owner, not tokio
+shared-async-infrastructure = { path = "../../shared/async/infrastructure" }
+"""
+
+[failure_modes]
+duplicate_pin = """
+`crates/shared/http/infrastructure/Cargo.toml declares reqwest` -> remove the version; the workspace
+line is the only pin.
+"""
+member_version = """
+`crates/catalogue/infrastructure names rusqlite 0.32` -> depend on shared-sqlite-infrastructure by path;
+rusqlite is not that crate's to name.
+"""
+lock_drift = """
+`cargo build --locked fails` -> run the same command without --locked, review the lock
+diff, and commit both files.
+"""
+uniffi_mismatch = """
+`the generated Kotlin does not match the .so` -> the three uniffi pins differ; align
+them to 0.32.2 and regenerate.
+"""
+seam_misbump = """
+`SDK_API_VERSION changed in a dependency bump` -> revert it; a crate version never moves
+a seam.
+"""
+
+[local_notes]
+where = """
+The sdk differs from the backend in three ways this file records: the lock is
+committed for a library because the library ships as a binary artefact; the
+toolchain file also carries the Android targets, so the NDK and the Rust channel
+are qualified together; and one crate (uniffi) has a three-manifest exact pin
+because the generator and the generated bindings must agree. The backend's
+"monthly refresh" cadence becomes the NDK window here, because a phone build's
+compiler and linker move with the NDK, not with the calendar.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]

@@ -1,0 +1,274 @@
+# Presentation Error Impl Comment Structure
+# Structure for HTTP error impl block header comments
+
+[metadata]
+layer = "presentation"
+category = "errors"
+element_type = "impl"
+comment_format = "multi_line_block"  # /* */
+description = "Implementation blocks for ApiError providing IntoResponse, the From conversions (ApplicationError, Vec<ValidationError>, ValidationError), and error response construction"
+
+# Section 1: Purpose
+line_prefix = ""  # No asterisk on each line - clean format
+placement = "above_declaration"  # Where to place the comment relative to code element
+[[sections]]
+order = 1
+name = "Purpose"
+required = true
+type = "text"
+description = "Comprehensive explanation of what this impl block provides and why it exists. Include: (1) what trait implementations enable HTTP error responses, (2) how errors are converted to HTTP responses, (3) what error mapping is provided, (4) how response construction works, and (5) integration with web framework. Minimum 60 words."
+validation = "min_length:60"
+example = "Implementation block providing the IntoResponse trait (axum via the shared_web_presentation owner facade) for ApiError, enabling automatic conversion of every presentation error into an HTTP response in controllers, handlers and extractors. into_response() takes the status from status_code() (400 for BadRequest/Validation, 401, 403, 404, 409, 413, 426, 429, 503, 500) and writes the wire crate's ErrorResponse body { code, message, details } inside ApiResponse through shared_web_presentation::axum::Json (the DTO derives shared_serialization_presentation::Encode), with the registry code from code(). The conversion from the application layer is the separate, single From<ApplicationError> for ApiError, plus From<Vec<ValidationError>> and From<ValidationError> for request conversion failures and malformed ids; there is no From<DomainError> and no per-layer error ladder. Response construction: (1) status from status_code(), (2) code from code(), (3) message from the thiserror Display text, (4) details for Validation ('field: message' per ValidationError, empty otherwise), (5) Json(ApiResponse::<()>::error(..) / error_with_details(..)).into_response(), plus Retry-After for TooManyRequests. Display and std::error::Error are derived with thiserror (#[derive(Debug, thiserror::Error)]), not hand-written."
+
+# Section 2: Implementation Type
+[[sections]]
+order = 2
+name = "Implementation Type"
+required = true
+type = "text"
+description = "What kind of implementation this is. Specify if it's inherent impl, trait impl, or generic impl."
+common_values = [
+    "Trait impl: IntoResponse - converts ApiError to an HTTP response",
+    "Trait impl: From<ApplicationError> - the one application-to-HTTP mapping",
+    "Trait impl: From<Vec<ValidationError>> / From<ValidationError> - request conversion failures and malformed ids",
+    "Inherent impl - provides status_code() and code()",
+]
+example = "Trait impl: IntoResponse - converts error to HTTP response"
+
+# Section 3: Response Construction
+[[sections]]
+order = 3
+name = "Response Construction"
+required = true
+type = "text"
+description = "How into_response() constructs HTTP error responses. Explain step-by-step response building process."
+example = "Response construction in into_response(): (1) let status = self.status_code(); let code = self.code().as_str().to_string(); let message = self.to_string(); (2) build the body - for ApiError::Validation(errors): ApiResponse::<()>::error_with_details(message, code, errors.iter().map(ToString::to_string).collect()), otherwise ApiResponse::<()>::error(message, code) with empty details, (3) (status, Json(body)).into_response() via shared_web_presentation::axum types - Json sets Content-Type: application/json, (4) for TooManyRequests { retry_after_s } the RETRY_AFTER header carries the delay, (5) the correlation-id middleware sets the HEADER_CORRELATION_ID header on the way out. Performance: ~0.1-0.5ms (JSON serialization dominant), a few hundred bytes allocated."
+
+# Section 4: Error Mapping
+[[sections]]
+order = 4
+name = "Error Mapping"
+required = true
+type = "text"
+description = "How From<T> implementations map source errors to HTTP errors. Explain transformation logic and field mapping."
+allow_none = true
+none_meaning = "N/A - no error mapping, standalone error"
+example = "Error mapping via one exhaustive From<ApplicationError> for ApiError implementation (no `_ =>` wildcard arm; adding a variant to ApplicationError fails compilation until mapped): match error { ApplicationError::Validation(e) => ApiError::Validation(vec![e]), ApplicationError::RateLimited { retry_after_s } => ApiError::TooManyRequests { retry_after_s }, ApplicationError::Unauthenticated => ApiError::Unauthorized { code: ERR_UNAUTHENTICATED }, ApplicationError::Transition(TransitionError::NotAllowed { .. }) => ApiError::Conflict { code: ERR_INVALID_LOAN_TRANSITION }, ApplicationError::Loan(e) => ApiError::BadRequest { code: ERR_VALIDATION_FAILED, message: e.to_string() }, ApplicationError::Repository(RepositoryError::NotFound { resource }) => ApiError::NotFound { code: match resource { NotFoundResource::Loan => ERR_LOAN_RECORD_NOT_FOUND, NotFoundResource::Approval => ERR_RENEWAL_REQUEST_NOT_FOUND, NotFoundResource::Receipt => ERR_RECEIPT_NOT_FOUND, NotFoundResource::ReadingNote => ERR_READING_NOTE_NOT_FOUND, NotFoundResource::Plan => ERR_LOAN_PLAN_NOT_FOUND, NotFoundResource::Step => ERR_LOAN_PLAN_STEP_NOT_FOUND } }, ApplicationError::Plan(PlanError::StepSuperseded { .. }) => ApiError::Conflict { code: ERR_LOAN_PLAN_STEP_SUPERSEDED }, ApplicationError::Repository(RepositoryError::Conflict) => ApiError::Conflict { code: ERR_INVALID_LOAN_TRANSITION }, ApplicationError::Repository(RepositoryError::Unavailable) => ApiError::ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE }, ApplicationError::Llm(_) => ApiError::ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE }, ApplicationError::LoanNotFound => ApiError::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND } }; every arm names a registry ERR_* constant, never an invented one, and ERR_IDEMPOTENCY_CONFLICT is answered only by idempotency_middleware.rs. From<Vec<ValidationError>> builds ApiError::Validation(errors) and From<ValidationError> builds ApiError::Validation(vec![error]). Mapping enables handler error propagation: let loan = handler.handle(query).await?; // ApplicationError → ApiError automatically."
+
+# Section 5: Status Code Selection
+[[sections]]
+order = 5
+name = "Status Code Selection"
+required = true
+type = "text"
+description = "How the appropriate HTTP status code is selected. Explain status code logic and RFC compliance."
+example = "Status code selection lives in ApiError::status_code(), one arm per variant: BadRequest | Validation → StatusCode::BAD_REQUEST, Unauthorized → UNAUTHORIZED, Forbidden → FORBIDDEN, NotFound → NOT_FOUND, Conflict → CONFLICT, PayloadTooLarge → PAYLOAD_TOO_LARGE, UpgradeRequired → UPGRADE_REQUIRED, TooManyRequests → TOO_MANY_REQUESTS, ServiceUnavailable → SERVICE_UNAVAILABLE, InternalServerError → INTERNAL_SERVER_ERROR (constants from shared_web_presentation::axum::http::StatusCode). The mapping follows RFC 7231: 404 for a resource that does not exist, 409 for a state conflict, 503 for a transient storage or model failure, 500 for anything unexpected; every invalid-input case (field errors, malformed ids, business rule violations) is 400 - 422 is not used, and nothing answers 416."
+
+# Section 6: Error Response DTO
+[[sections]]
+order = 6
+name = "Error Response DTO"
+required = true
+type = "text"
+description = "What error response DTO structure is used. Explain DTO fields, serialization, consistency across errors."
+example = "The body is the wire crate's ErrorResponse { code: String, message: String, details: Vec<String> } inside ApiResponse (shared-api-presentation responses/error_response.rs and api_response.rs), deriving shared_serialization_presentation::{Encode, Decode} with #[serde(crate = \"shared_serialization_presentation::__serde\")]. Fields: (1) code - the registry code from code() ('LOAN_RECORD_NOT_FOUND', 'VALIDATION_FAILED'), (2) message - the variant's Display text ('Not found'), (3) details - 'field: message' per ValidationError for ApiError::Validation, an empty list otherwise. The correlation id travels in the HEADER_CORRELATION_ID response header, never in the body. Serialized by shared_web_presentation::axum::Json: { 'status': 'error', 'error': { 'code': 'LOAN_RECORD_NOT_FOUND', 'message': 'Not found', 'details': [] } }."
+
+# Section 7: Logging Integration
+[[sections]]
+order = 7
+name = "Logging Integration"
+required = true
+type = "text"
+description = "How error response generation integrates with logging. Explain what's logged, log levels, structured fields."
+allow_none = true
+none_meaning = "No logging - errors logged elsewhere"
+example = "Logging happens where the error is mapped: From<ApplicationError> logs the source chain via the shared_observability_application StructuredLogger port surface (backed by shared_observability_infrastructure; zero tracing in presentation; info for 4xx mappings, error for Unavailable and unmapped variants) with error_code, request_id and context ids, before the sanitized ApiError is returned. into_response() itself does not log. No sensitive data logged: IDs only, no PII, no tokens. Development vs production: development may log the full error chain (cfg!(debug_assertions)), production logs the sanitized message. High-frequency 4xx logs are sampled."
+
+# Section 8: Display Implementation
+[[sections]]
+order = 8
+name = "Display Implementation"
+required = true
+type = "text"
+description = "How Display trait formats error for logging and debugging. Explain format string and information included."
+allow_none = true
+none_meaning = "N/A - no Display implementation in this impl"
+example = "Display is derived by thiserror: #[derive(Debug, thiserror::Error)] with one #[error(..)] per variant, e.g. #[error(\"Not found\")] NotFound { code: ErrorCode }, #[error(\"Bad request: {message}\")] BadRequest { code: ErrorCode, message: String }, #[error(\"Validation failed\")] Validation(Vec<ValidationError>), #[error(\"Service unavailable\")] ServiceUnavailable { code: ErrorCode } - no hand-written impl Display. The text is client-safe because it becomes the response message. Format convention: a short user-safe English phrase per variant, with no id, no sensitive data and no trailing punctuation; clients render their own text from the code."
+
+# Section 9: Error Trait Implementation
+[[sections]]
+order = 9
+name = "Error Trait Implementation"
+required = true
+type = "text"
+description = "How std::error::Error trait is implemented. Explain source() method and error chain support."
+allow_none = true
+none_meaning = "N/A - no Error trait implementation in this impl"
+example = "std::error::Error is derived by thiserror. ApiError holds no #[source]: the ApplicationError chain (ApplicationError → LoanError / RepositoryError / ValidationError) is logged via shared_observability_application in From<ApplicationError> before mapping, and only the sanitized variant is kept for the client - no anyhow and no Box<dyn Error> type erasure."
+
+# Section 10: Helper Methods
+[[sections]]
+order = 10
+name = "Helper Methods"
+required = true
+type = "text"
+description = "Helper methods provided beyond trait requirements. Explain constructors, builders, utilities."
+allow_none = true
+none_meaning = "No helper methods - trait implementations only"
+example = "Helper methods: (1) status_code(&self) -> StatusCode - the HTTP status per variant, (2) code(&self) -> ErrorCode - the registry code per variant: the code a variant carries, or ERR_VALIDATION_FAILED, ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED and ERR_INTERNAL for the four variants with one fixed code. Variants are constructed directly (ApiError::Unauthorized { code: ERR_UNAUTHENTICATED }) or through the From impls; no builders."
+
+# Section 11: Testing Support
+[[sections]]
+order = 11
+name = "Testing Support"
+required = true
+type = "text"
+description = "How this impl supports testing. Explain test construction, response validation, error mapping tests."
+example = "Testing support: (1) From tests - ApiError::from(ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan })) is ApiError::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND }, Conflict → ApiError::Conflict { code: ERR_INVALID_LOAN_TRANSITION } (never ERR_IDEMPOTENCY_CONFLICT, which belongs to idempotency_middleware.rs), Unavailable → ApiError::ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE }, Validation → ApiError::Validation, (2) status/code tests - status_code() and code() per variant, each code an ALL_ERROR_CODES entry with an http_status, (3) IntoResponse tests - call into_response(), assert status, JSON body (code, message, details), Retry-After on a 429 and Content-Type, (4) Vec<ValidationError> tests - every field appears once in details. Test helpers: assert_api_error(response, expected_status, expected_code). Property tests: random ValidationError lists always render 400 VALIDATION_FAILED with one details entry per error."
+
+# Section 12: Performance Considerations
+[[sections]]
+order = 12
+name = "Performance Considerations"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No performance considerations - negligible overhead"
+description = "Performance characteristics of error response construction. Explain latency, allocations, optimizations."
+example = "Error response construction performance: (1) Latency ~0.1-0.5ms - body construction ~0.05ms, JSON serialization ~0.1-0.3ms, response building ~0.05ms, (2) Allocations - message String, details Vec for validation errors, the JSON buffer, (3) No expensive operations - no database queries, no I/O, (4) codes are registry ErrorCode constants (a &'static str inside), so choosing one never allocates. into_response() is synchronous (no .await). Errors are a small fraction of requests, so the success path matters more."
+
+# Section 13: Generics
+[[sections]]
+order = 13
+name = "Generics"
+required = true
+type = "text"
+description = "Description of generic type parameters used in this impl. Use 'None' if no generic parameters."
+allow_none = true
+none_meaning = "No generic parameters"
+example = "None"
+
+# Section 14: Trait Bounds
+[[sections]]
+order = 14
+name = "Trait Bounds"
+required = true
+type = "text"
+description = "Trait bounds applied in this impl. Explain generic constraints and requirements."
+allow_none = true
+none_meaning = "No trait bounds"
+example = "From<ApplicationError>, From<Vec<ValidationError>> and From<ValidationError> are the only inbound conversions; they need no generic bounds. IntoResponse requires Self: Send + 'static for async handler compatibility - ApiError owns all its data (ErrorCode constants, Strings, Vec<ValidationError>, integers), so it can cross threads and has no request-scoped references."
+
+# Section 15: Usage Example
+[[sections]]
+order = 15
+name = "Usage Example"
+required = true
+type = "text"
+description = "Example showing how this impl is used in handlers. Show error propagation and automatic response generation."
+example = """Handler usage demonstrating automatic error conversion:
+```rust
+async fn get_loan(
+    user: AuthenticatedUser,
+    Path(loan_id): Path<String>,
+) -> Result<Json<ApiResponse<LoanResponse>>, ApiError> {
+    let loan_id = shared_id_application::parse(&loan_id)
+        .map(LoanId::from_bytes)
+        // -> ApiError::Validation
+        .map_err(|_| ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID))?;
+    // ApplicationError converts into ApiError via From<ApplicationError>
+    let loan = get_loan_handler
+        .handle(GetLoanQuery { owner_id: user.user_id(), loan_id })
+        .await?;
+    Ok(Json(ApiResponse::success(LoanResponse::from(loan))))
+}
+
+// Framework automatically calls into_response() on Err:
+// ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }) →
+// ApiError::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND } (via From)
+// ApiError → Response (via IntoResponse)
+// Returns: HTTP/1.1 404 Not Found
+// Content-Type: application/json
+// { 'status': 'error', 'error': { 'code': 'LOAN_RECORD_NOT_FOUND', 'message': 'Not found',
+// 'details': [] } }
+```"""
+
+# Stakeholder Metadata
+
+[[sections]]
+order = 16
+name = "Created_on"
+required = true
+type = "stakeholder_metadata"
+source = "system_datetime"
+format = "DD-MMM-YYYY"
+
+[[sections]]
+order = 17
+name = "Created_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/developer.toml:developer.name"
+mode_dependency = "development"
+
+[[sections]]
+order = 18
+name = "Updated_on"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: system_datetime"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 19
+name = "Updated_by"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: config:config/developer.toml:developer.name"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 20
+name = "Reviewed_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/reviewer.toml:reviewer.name+reviewer.title"
+format = "{name} ({title})"
+mode_dependency = "review"
+
+[[sections]]
+order = 21
+name = "Review_date"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "not_reviewed: N/A",
+    "review_mode: system_datetime"
+]
+mode_dependency = "review"
+
+[[sections]]
+order = 22
+name = "Domain_expert"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+default_placeholder = "API Architect"
+
+[[sections]]
+order = 23
+name = "Related_tickets"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+allow_na = true
+format = "TICKET-123 or N/A"

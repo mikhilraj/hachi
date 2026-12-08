@@ -1,0 +1,167 @@
+# ============================================================
+# CROSS-CUTTING RULE: External dependency wrapping
+# ============================================================
+# Applies to: every owner crate and every consumer of an external crate.
+# Source: desktop.md section 5, section 7.2; _cross_target cross-workspace-owners.toml.
+
+[metadata]
+rule_id = "external-dependency-wrapping"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["app", "commands", "core", "ipc", "platform", "build", "test"]
+version = "1.0.0"
+priority = "high"
+related_rules = ["external-dependencies", "separation-of-concerns"]
+
+[rule]
+name = "Wrap every external crate behind one owner facade"
+description = """
+An external crate is named only inside its owner crate under desktop/crates/shared/. The owner
+exports first-party types and functions: the facade. Every other crate imports the facade and
+never the external crate. The wrapper is an anti-corruption layer: it translates the external
+API into the shell's vocabulary, keeps the external error type behind PlatformError or a typed
+owner error, and prevents a version change from reaching the call sites. desktop/dependency-owners.toml
+is the machine-readable registry of owner -> wrapped crates -> consumers.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+]
+
+[tiers]
+tier_1 = "a facade over an external crate: re-export the small shape the shell needs and nothing more; every desktop owner is tier 1"
+tier_2 = "a facade plus a sibling proc-macro crate; not used in the desktop workspace"
+tier_3 = "a facade over an unsafe or audited crate; not used at launch (shared-platform-infrastructure uses tier 1)"
+tier_choice = "the tier is declared in dependency-owners.toml and in the owner's lib.rs header; a mismatch fails cargo xtask check"
+
+[facade]
+narrow = "the facade exports the types, functions and traits the shell uses; it does not re-export the whole crate"
+error = "an external error is mapped to PlatformError or a typed owner error at the facade; the external type never escapes"
+no_lifetime_leak = "a facade type never exposes an external guard, connection, cursor or iterator"
+documented = "the owner's lib.rs opens with a //! header naming the wrapped crates, the tier and the consumers"
+named_exception = "shared-tauri-presentation re-exports `pub use tauri;` for `#[shared_tauri_presentation::tauri::command(root = \"shared_tauri_presentation::tauri\")]` and State/AppHandle/generate_context! paths (with src-tauri/Cargo.toml carrying the one named macro-resolution `tauri = { workspace = true }` exception for `generate_handler![]` and zero direct `use tauri::` in Rust source); shared-json-{presentation,infrastructure} each expose `#[doc(hidden)] pub use serde as __serde;` strictly for `#[serde(crate = ...)]` derive expansion"
+thread = "a facade is Send + Sync where the shell shares it; a non-Send external handle stays inside the owner"
+
+[owners]
+shared_tauri = """
+crates/shared/tauri/presentation (shared-tauri-presentation): the Tauri builder, App, AppHandle,
+RunEvent, Window, WebviewWindow, tauri::menu::{Menu, MenuEvent, MenuItem}, tauri::tray::{TrayIcon,
+TrayIconBuilder} (with workspace `config-toml` + `tray-icon` features), Manager, Emitter and
+Listener (shared_tauri_presentation::tauri).
+crates/shared/tauri/infrastructure (shared-tauri-infrastructure): async_runtime::{install_handle,
+spawn, spawn_blocking}, Handle, JoinHandle, RuntimeError, oneshot, timeout, Timeout and Mutex for
+core/ and src-tauri/. Neither builds a second runtime or exposes HTTP/updater plugins.
+"""
+shared_json = """
+crates/shared/json/presentation (shared-json-presentation): Serialize, Deserialize, Value,
+from_slice, from_str, to_string, to_vec and `#[doc(hidden)] pub use serde as __serde;` for IPC DTOs
+in ipc/ and commands/ (each derive carries `#[serde(crate = "shared_json_presentation::__serde")]`).
+crates/shared/json/infrastructure (shared-json-infrastructure): the same narrow facade and hidden
+`__serde` path for C ABI JSON in core/ (each derive carries
+`#[serde(crate = "shared_json_infrastructure::__serde")]`), keeping presentation and infrastructure
+strictly separated (S-65).
+"""
+shared_platform = """
+crates/shared/platform/domain (shared-platform-domain): first-party ports KeyStore, Notifier, Startup,
+SingleInstance, Paths and PlatformError (std + thiserror only).
+crates/shared/platform/infrastructure (shared-platform-infrastructure): gates windows, zbus, keyring,
+zeroize and getrandom to implement those ports; no OS crate type crosses out of infrastructure.
+"""
+shared_logging = """
+crates/shared/logging/domain (shared-logging-domain): ShellLog, ShellLogLine, LogField and
+LogLevel ports (std only; LogSink lives in shell-domain).
+crates/shared/logging/application (shared-logging-application): presentation logging bridge for commands/.
+crates/shared/logging/infrastructure (shared-logging-infrastructure): gates tracing, tracing-subscriber
+and tracing-appender (init_log, rolling redacting formatter, ShellLog adapter).
+"""
+
+[registry]
+file = "desktop/dependency-owners.toml"
+row = "capability_layer = { path = \"crates/shared/{capability}/{layer}\", package = \"shared-{capability}-{layer}\", wraps = [...], consumers = [...] }"
+check = "cargo xtask check verifies every crate under crates/ ends in /{domain,application,infrastructure,presentation} (S-65) and validates every manifest against the registry"
+new_owner = "a new wrapped crate is a ledger decision first, then a layered capability module crates/shared/{capability}/{domain,infrastructure}/ (or presentation/), a registry row, a workspace pin and a facade"
+
+[consumers]
+rule = "a consumer imports shared_{capability}_{layer} matching its own layer only; a consumer that names the wrapped crate or crosses a forbidden layer edge fails cargo xtask check"
+allowed = "src-tauri/ (pure composition root), crates/shell/{domain,application,infrastructure,presentation}/, xtask/ and tests/, each strictly within its layer rule (S-65, S-66)"
+forbidden = "another workspace, a build script outside src-tauri, a test helper outside the tests package"
+
+[enforcement]
+xtask = "cargo xtask check greps every .rs and Cargo.toml for a crate outside its owner and validates the registry"
+no_reexport_escape = "a facade that re-exports a wrapped type whole fails review and the scan"
+boundary = "just check-boundaries covers the dependency edge, not the owner rule; xtask check is the owner's enforcer"
+
+[quick_check]
+check = """
+- Is every external crate named only inside its owner crate?
+- Does the owner export a narrow facade, with the external error mapped?
+- Is the owner row present in dependency-owners.toml with the right wraps and consumers?
+- Is shared-tauri-presentation still the only crate under desktop/crates/ that names tauri (with src-tauri limited to the named generate_handler![] macro-resolution dependency and zero `use tauri::` in Rust source)?
+- Do both shared-json-{presentation,infrastructure} expose `#[doc(hidden)] pub use serde as __serde;` and do all consumer derives set `#[serde(crate = ...)]`?
+- Does every crate under crates/ end in /{domain,application,infrastructure,presentation} (S-65)?
+- Does no facade leak an external guard, connection or iterator?
+"""
+
+[anti_patterns]
+whole_reexport = "❌ pub use serde_json::*; -> ✅ Value, from_str, to_string and to_vec, the shape the shell uses"
+leak = "❌ a zbus::Connection in a platform trait -> ✅ KeyStore, Notifier and PlatformError in shared-platform-domain"
+second_pin = "❌ a version in crates/shared/json/presentation/Cargo.toml -> ✅ [workspace.dependencies] and workspace = true"
+direct_use = "❌ commands/ uses serde_json directly -> ✅ shared_json_presentation through the presentation facade"
+owner_absent = "❌ a new external crate used without a layered capability module and registry row -> ✅ crates/shared/{capability}/{layer} and the row first"
+tauri_escape = "❌ app/ names tauri directly -> ✅ shared_tauri_presentation::tauri"
+
+[example]
+code = '''
+// crates/shared/json/presentation/src/lib.rs (excerpt)
+//! The desktop workspace's presentation IPC serde and serde_json gate (S-65).
+//!
+//! Wraps: serde, serde_json. Tier 1. Consumers: shell-presentation, xtask, tests.
+
+#[doc(hidden)]
+pub use serde as __serde;
+
+pub use serde::{Deserialize, Serialize};
+pub use serde_json::{Value, from_slice, from_str, to_string, to_vec};
+'''
+
+[example.dependency_owners]
+code = '''
+# desktop/dependency-owners.toml (excerpt)
+[owners.json-presentation]
+path = "crates/shared/json/presentation"
+package = "shared-json-presentation"
+wraps = ["serde", "serde_json"]
+consumers = ["shell-presentation", "xtask", "tests"]
+
+[owners.json-infrastructure]
+path = "crates/shared/json/infrastructure"
+package = "shared-json-infrastructure"
+wraps = ["serde", "serde_json"]
+consumers = ["shell-infrastructure", "src-tauri", "tests"]
+'''
+
+[review]
+narrow = "a whole re-export of the wrapped crate, except shared_tauri_presentation::tauri, is the finding"
+error = "an external error type escaping the facade is the finding"
+lifetime = "a foreign guard, connection, cursor or iterator in a facade signature is the finding"
+registry = "an owner missing from dependency-owners.toml is the finding"
+consumer = "a consumer outside the row's list is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 5",
+  "folder-structures/dependency_owner.toml",
+  "design-rules/_cross_cutting/dependencies/external-dependencies.toml",
+]
+do = [
+  "add the owner crate and its narrow facade",
+  "map the external error to a typed owner error",
+  "add the registry row and the consumer list",
+]
+never = [
+  "re-export the whole crate",
+  "leak a foreign type or error",
+  "name the wrapped crate outside its owner",
+]

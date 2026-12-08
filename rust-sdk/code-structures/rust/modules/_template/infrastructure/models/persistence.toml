@@ -1,0 +1,518 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "persistence"
+layer = "infrastructure"
+description = "Persistence models: hand-written rusqlite row mapping and checked local conversion to the aggregate (RouteModel, RouteStepModel, CirculationRunModel, UploadModel, LendingItemModel ...); no serde, no derive macro, no technical error in the model"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One model per file: models/persistence/{model_name}_model.rs ->
+# {Entity}Model, re-exported from models/persistence/mod.rs. The model is the
+# row shape; the aggregate stays in domain and is rebuilt by try_from.
+name_pattern = "{Entity}Model"
+mutability = "mutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# A persistence model is a row, not a wire DTO: no serde. rusqlite's FromRow
+# expands to ::rusqlite:: paths and has no crate-redirect attribute, so it is
+# hand-implemented over shared_sqlite_infrastructure::rusqlite::Row. Debug and Clone only.
+standard = ["Debug", "Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "from_domain"
+visibility = "pub"
+signature = "pub fn from_domain(aggregate: &{Aggregate}, codec: &impl RouteStorageCodec) -> Self"
+description = "Flattens the aggregate into the row shape; ids become their 16 bytes, a Timestamp its unix millis"
+
+[[methods.common]]
+name = "try_from_row"
+visibility = "pub"
+signature = "pub fn try_from_row(row: &shared_sqlite_infrastructure::rusqlite::Row<'_>) -> shared_sqlite_infrastructure::rusqlite::Result<Self>"
+description = "Reads one row by column name with rusqlite::Row::get so it passes directly to query_row/query_map; the repository maps rusqlite::Error to RepositoryError::Unavailable outside the row callback, never a panic"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: rusqlite only through shared_sqlite_infrastructure (the whole crate is
+# re-exported), tracing only through shared_observability_infrastructure. A model maps a
+# domain value to a column and back; a conversion the domain refuses is
+# RepositoryError::Unavailable with the technical cause logged, never a variant
+# carrying driver text.
+[imports]
+std = []
+external = ["shared_sqlite_infrastructure::rusqlite::{self, Row}", "shared_observability_infrastructure::tracing"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use catalogue_infrastructure::..., use catalogue_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/models/persistence/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/catalogue/infrastructure/src/models/persistence/route_model.rs
+//
+// One model per file, re-exported from models/persistence/mod.rs:
+//     pub mod route_model;
+//     pub mod route_step_model;
+//     pub use route_model::RouteModel;
+//     pub use route_step_model::RouteStepModel;
+//
+// A model is a row. It maps to and from the aggregate; it never carries a
+// business rule and never a technical error string.
+
+use shared_sqlite_infrastructure::rusqlite::{self, Row};
+
+use catalogue_domain::errors::RepositoryError;
+use catalogue_domain::models::aggregates::Route;
+use shared_api_domain::{AppPackage, AppVersionCode, ScreenFingerprint};
+use shared_common_domain::models::value_objects::RouteKey;
+use shared_kernel_domain::Timestamp;
+use shared_step_domain::models::types::collections::RouteSteps;
+
+use crate::adapters::route_storage_codec::RouteStorageCodec;
+use crate::models::persistence::route_step_model::RouteStepModel;
+
+/// Maps primitive key columns locally; an out-of-range version or malformed key is unavailable.
+/// Both RouteKey and rusqlite::Row belong to other crates, so no foreign TryFrom impl is written.
+pub fn route_key_from_columns(
+    app_package: &str,
+    app_version_code: i64,
+    fingerprint: &str,
+) -> Result<RouteKey, RepositoryError> {
+    let app_package = AppPackage::new(app_package.to_owned())
+        .map_err(|_| RepositoryError::Unavailable)?;
+    let version = u32::try_from(app_version_code).map_err(|_| RepositoryError::Unavailable)?;
+    let fingerprint = ScreenFingerprint::from_hex(fingerprint)
+        .map_err(|_| RepositoryError::Unavailable)?;
+    Ok(RouteKey::from_parts(app_package, AppVersionCode::new(version), fingerprint))
+}
+
+/*
+Purpose: RouteModel is the routes module's row model for one saved route: the three key columns,
+the two timestamps and the optimistic-lock version, plus the step models the repository loads for
+the same route. It is a plain row shape with no invariant and no serde: the repository reads it
+with try_from_row, the domain mapper rebuilds the Route aggregate, and a value the domain refuses
+is RepositoryError::Unavailable with the technical cause logged. The key columns are the primary
+key, so a save is an upsert.
+
+Row Shape:
+- (app_package, app_version_code, fingerprint) is the primary key
+- recorded_at_ms and last_used_at_ms are unix millis
+- version is the aggregate's optimistic-lock value
+- steps are loaded from route_step by the same key
+
+Business Implications:
+- One row per recorded screen, no duplicate routes
+- A concurrent save is caught by version
+- A corrupt row is logged and reported as unavailable, never panicking
+
+Usage Context:
+- SqliteRouteRepository::find_by_key, save and list_recent
+- Unit tests that round-trip an aggregate through the model
+
+Methods Overview:
+`from_domain()`: flattens a Route into the row
+`try_from_row()`: reads one row by column name
+`try_into_domain()`: rebuilds the aggregate, with the steps the repository loaded
+
+Generics: None
+Lifetimes: try_from_row borrows the row for the call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct RouteModel {
+    /// The app package column
+    pub app_package: String,
+
+    /// The app version code column
+    pub app_version_code: i64,
+
+    /// The screen fingerprint as 64 hex characters
+    pub fingerprint: String,
+
+    /// When the route was recorded, in unix millis
+    pub recorded_at_ms: i64,
+
+    /// When replay last used it, in unix millis
+    pub last_used_at_ms: i64,
+
+    /// The optimistic-lock version
+    pub version: u32,
+
+    /// The steps loaded for this route, in index order
+    pub steps: Vec<RouteStepModel>,
+}
+
+impl RouteModel {
+    /// Flattens a Route aggregate into the row shape.
+    pub fn from_domain(route: &Route, codec: &impl RouteStorageCodec) -> Self {
+        Self {
+            app_package: route.key().app_package().as_str().to_owned(),
+            app_version_code: i64::from(route.key().app_version_code().get()),
+            fingerprint: route.key().fingerprint().to_hex(),
+            recorded_at_ms: route.recorded_at().as_unix_millis(),
+            last_used_at_ms: route.last_used_at().as_unix_millis(),
+            version: route.version(),
+            steps: route
+                .steps()
+                .iter()
+                .map(|step| RouteStepModel::from_domain(route.key(), step, codec))
+                .collect(),
+        }
+    }
+
+    /// Reads one row by column name; returns `rusqlite::Result` for `query_row` / `query_map`,
+    /// which the repository converts to `RepositoryError::Unavailable` outside the callback.
+    pub fn try_from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            app_package: row.get("app_package")?,
+            app_version_code: row.get("app_version_code")?,
+            fingerprint: row.get("fingerprint")?,
+            recorded_at_ms: row.get("recorded_at_ms")?,
+            last_used_at_ms: row.get("last_used_at_ms")?,
+            version: row.get("version")?,
+            steps: Vec::new(),
+        })
+    }
+
+    /// Rebuilds the aggregate from the row and its steps.
+    pub fn try_into_domain(
+        self,
+        codec: &impl RouteStorageCodec,
+    ) -> Result<Route, RepositoryError> {
+        let parsed_steps = self
+            .steps
+            .into_iter()
+            .map(|step| step.try_into_domain(codec))
+            .collect::<Result<Vec<_>, _>>()?;
+        let steps = RouteSteps::new(parsed_steps).map_err(|_| RepositoryError::Unavailable)?;
+        Route::rehydrate(
+            route_key_from_columns(&self.app_package, self.app_version_code, &self.fingerprint)?,
+            steps,
+            Timestamp::from_unix_millis(self.recorded_at_ms),
+            Timestamp::from_unix_millis(self.last_used_at_ms),
+            self.version,
+        )
+        .map_err(|_| RepositoryError::Unavailable)
+    }
+}
+
+"""
+
+[plan_progress_model]
+note = """
+The plan-progress cache stores the exact last-refresh timestamp and the ordered plan steps. The
+repository reconstructs every PlanStep row before rebuilding this parent view, so a row conversion
+failure never becomes an empty successful plan.
+"""
+example = """
+// crates/lending/infrastructure/src/models/persistence/plan_progress_model.rs
+use lending_domain::errors::RepositoryError;
+use shared_kernel_domain::{LoanId, PlanId, Timestamp};
+use shared_step_domain::models::entities::{PlanProgress, PlanStep};
+
+pub struct PlanProgressModel {
+    pub loan_id: String,
+    pub plan_id: String,
+    pub revision: u16,
+    pub updated_at_ms: i64,
+}
+
+impl PlanProgressModel {
+    /// Rebuilds the cache with the exact timestamp and the fully decoded child rows.
+    pub fn try_into_domain(self, steps: Vec<PlanStep>) -> Result<PlanProgress, RepositoryError> {
+        let loan_id = LoanId::from_hyphenated(&self.loan_id).ok_or(RepositoryError::Unavailable)?;
+        let plan_id = PlanId::from_hyphenated(&self.plan_id).ok_or(RepositoryError::Unavailable)?;
+        Ok(PlanProgress::rehydrate(
+            loan_id,
+            plan_id,
+            self.revision,
+            steps,
+            Timestamp::from_unix_millis(self.updated_at_ms),
+        ))
+    }
+}
+"""
+# ============================================================
+# EXAMPLES: THE ROUTE STEP AND MIGRATION ROWS
+# ============================================================
+[examples.route_step_and_migration]
+example = """
+// crates/catalogue/infrastructure/src/models/persistence/route_step_model.rs
+use catalogue_domain::errors::RepositoryError;
+use shared_common_domain::models::value_objects::RouteKey;
+use shared_sqlite_infrastructure::rusqlite::{self, Row};
+use shared_step_domain::models::entities::RouteStep;
+
+use crate::adapters::route_storage_codec::RouteStorageCodec;
+
+
+/*
+Purpose: RouteStepModel is one route_step row: the key columns, the step index, the element id,
+the role, the field class and the bounds text. It is a row shape with no invariant; the
+repository reads it in index order and the model rebuilds the domain RouteStep.
+
+Fields:
+- app_package, app_version_code, fingerprint: the route key
+- step_index: the step's position
+- element_id: the [api] element id
+- role: the element role
+- field_class: the field class
+- bounds: the serialized bounds
+
+Business Implications:
+- A missing step row makes the route corrupt, reported as Unavailable
+- The model never validates a business rule
+
+Usage Context:
+- SqliteRouteRepository::find_by_key and save
+- RouteModel, which holds the step models
+
+Methods Overview:
+`from_domain()`: flattens one RouteStep
+`try_from_row()`: reads one row by column name
+`try_into_domain()`: rebuilds the RouteStep
+
+Generics: None
+Lifetimes: try_from_row borrows the row for the call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct RouteStepModel {
+    /// The route's app package
+    pub app_package: String,
+
+    /// The route's app version code
+    pub app_version_code: i64,
+
+    /// The route's screen fingerprint
+    pub fingerprint: String,
+
+    /// The step's position
+    pub step_index: u32,
+
+    /// The [api] element id
+    pub element_id: u16,
+
+    /// The element role
+    pub role: String,
+
+    /// The field class
+    pub field_class: String,
+
+    /// The serialized bounds
+    pub bounds: String,
+}
+
+impl RouteStepModel {
+    /// Flattens one RouteStep into the row shape.
+    pub fn from_domain(
+        key: &RouteKey,
+        step: &RouteStep,
+        codec: &impl RouteStorageCodec,
+    ) -> Self {
+        Self {
+            app_package: key.app_package().as_str().to_owned(),
+            app_version_code: i64::from(key.app_version_code().get()),
+            fingerprint: key.fingerprint().to_hex(),
+            step_index: step.index(),
+            element_id: codec.encode_element_id(step.element_id()),
+            role: codec.encode_role(step.role()),
+            field_class: codec.encode_field_class(step.field_class()),
+            bounds: codec.encode_bounds(step.bounds()),
+        }
+    }
+
+    /// Reads one row by column name; returns `rusqlite::Result` for `query_map`, which the
+    /// repository maps to `RepositoryError::Unavailable` outside the callback.
+    pub fn try_from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            app_package: row.get("app_package")?,
+            app_version_code: row.get("app_version_code")?,
+            fingerprint: row.get("fingerprint")?,
+            step_index: row.get("step_index")?,
+            element_id: row.get("element_id")?,
+            role: row.get("role")?,
+            field_class: row.get("field_class")?,
+            bounds: row.get("bounds")?,
+        })
+    }
+
+    /// Rebuilds the domain RouteStep from the row.
+    pub fn try_into_domain(
+        self,
+        codec: &impl RouteStorageCodec,
+    ) -> Result<RouteStep, RepositoryError> {
+        Ok(RouteStep::rehydrate(
+            self.step_index,
+            codec.decode_element_id(self.element_id)?,
+            codec.decode_role(&self.role)?,
+            codec.decode_field_class(&self.field_class)?,
+            codec.decode_bounds(&self.bounds)?,
+        ))
+    }
+}
+
+// crates/shared/common/infrastructure/src/models/persistence/migration.rs
+//
+// There is ONE `Migration` struct in the workspace, defined in `shared-sqlite-infrastructure`
+// alongside `migrate(...)` so `EncryptedDatabaseAdapter::migrate` and every crate's `MIGRATIONS`
+// slice share one concrete type with zero conversion. This file re-exports it unchanged.
+pub use shared_sqlite_infrastructure::Migration;
+"""
+
+[examples.received_route_model]
+example = """
+// crates/catalogue/infrastructure/src/models/persistence/received_route_model.rs
+use catalogue_domain::errors::RepositoryError;
+use catalogue_domain::models::aggregates::ReceivedRoute;
+use shared_api_domain::RouteBody;
+use shared_kernel_domain::{LoanId, PlanStepId, Timestamp};
+use shared_sqlite_infrastructure::rusqlite::{self, Row};
+use shared_step_domain::models::value_objects::RouteScope;
+
+use crate::adapters::route_storage_codec::RouteStorageCodec;
+
+/// One verified route per task and step. The canonical body blob retains its signed step order;
+/// it is never decoded as learned RouteStep rows or rebuilt by an alternative encoder. The
+/// route_id column copies the id inside that body, so a revocation can find the row by index;
+/// a row whose column disagrees with its body is corrupt.
+#[derive(Clone)]
+pub struct ReceivedRouteModel {
+    pub loan_id: String,
+    pub step_id: String,
+    pub route_id: String,
+    pub body: Vec<u8>,
+    pub verdict: String,
+    pub received_at_ms: i64,
+}
+
+impl ReceivedRouteModel {
+    pub fn from_domain(route: &ReceivedRoute, codec: &impl RouteStorageCodec) -> Self {
+        Self {
+            loan_id: route.scope().loan_id().to_hyphenated(),
+            step_id: route.scope().step_id().to_hyphenated(),
+            route_id: shared_id_infrastructure::to_hyphenated(route.id().as_bytes()),
+            body: RouteBody::canonical_bytes(route.body()).to_vec(),
+            verdict: codec.encode_route_verdict(route.verdict()),
+            received_at_ms: route.received_at().as_unix_millis(),
+        }
+    }
+
+    pub fn try_from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            loan_id: row.get("loan_id")?,
+            step_id: row.get("step_id")?,
+            route_id: row.get("route_id")?,
+            body: row.get("body")?,
+            verdict: row.get("verdict")?,
+            received_at_ms: row.get("received_at_ms")?,
+        })
+    }
+
+    pub fn try_into_domain(
+        self,
+        codec: &impl RouteStorageCodec,
+    ) -> Result<ReceivedRoute, RepositoryError> {
+        let loan_id =
+            LoanId::from_hyphenated(&self.loan_id).ok_or(RepositoryError::Unavailable)?;
+        let step_id =
+            PlanStepId::from_hyphenated(&self.step_id).ok_or(RepositoryError::Unavailable)?;
+        let body = codec.decode_route_body(&self.body)?;
+        if RouteBody::canonical_bytes(&body).to_vec() != self.body {
+            return Err(RepositoryError::Unavailable);
+        }
+        // The column is a copy of the signed id: it must name the body it is stored with.
+        if shared_id_infrastructure::to_hyphenated(body.route_id().as_bytes()) != self.route_id {
+            return Err(RepositoryError::Unavailable);
+        }
+        ReceivedRoute::rehydrate(
+            body,
+            RouteScope::new(loan_id, step_id),
+            codec.decode_route_verdict(&self.verdict)?,
+            Timestamp::from_unix_millis(self.received_at_ms),
+        )
+        .map_err(|_| RepositoryError::Unavailable)
+    }
+}
+"""

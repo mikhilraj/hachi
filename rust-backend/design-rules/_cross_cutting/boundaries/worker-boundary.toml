@@ -1,0 +1,213 @@
+# ============================================================
+# CROSS-CUTTING RULE: Worker boundary
+# ============================================================
+# Applies to: DOMAIN, INFRASTRUCTURE, PRESENTATION (every module that talks to an external worker)
+# An external worker process is an external system behind one port: one contract, one
+# adapter, one client, one path for its events, and a replacement that touches only those
+# files and the wiring. Where worker code lives is _cross_target's monorepo-layout.toml
+# (workers/{worker_package}/, cited in [cross_cutting] must_read). No _cross_target rule shares this
+# id, so it carries no `backend-` prefix.
+
+[metadata]
+rule_id = "worker-boundary"
+category = "boundaries"
+severity = "warning"
+applies_to = ["domain", "infrastructure", "presentation"]
+version = "1.0.0"
+
+[rule]
+name = "An external worker is an external system behind one port"
+description = """
+An external worker process (the Python voice media worker of call; the cloud-browser worker
+of portal in phase 2) is an external system behind a port, exactly like a provider:
+
+- the contract is a technical_contracts/{worker}_contract.rs of the owning module's domain
+  (domain types only; RepositoryError or a contract error);
+- the adapter is infrastructure/adapters/{impl}_{worker}_adapter.rs;
+- the transport client is infrastructure/services/clients/{impl}_worker_client.rs, with
+  private wire structs and a WORKER_PROTOCOL_VERSION constant checked on a health call at
+  wiring time.
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "Only the worker's contract, its adapter, its client (with the client's constants/ entry) and src/server/{module}_wiring.rs name the worker. Domain and application see the contract and its domain types; presentation sees the worker only through its webhooks under the hooks prefix."
+one_event_path = "Events from a worker enter through exactly one path ([events_in])."
+separate_deployment = "A worker is always a separate deployment, never a child process of the API: nothing in the backend spawns it (shared_async_infrastructure carries no tokio process feature)."
+
+# ============================================================
+# EVENTS IN — one path per worker
+# ============================================================
+
+[events_in]
+rule = "Events from the worker enter through exactly one path: a presentation webhook under the hooks prefix behind that worker's {vendor}_webhook_auth_middleware.rs (presentation/middleware.toml webhook_auth), or the client's own stream; never both."
+media_worker = "The media worker's transport is decided (L-92): HTTP control from the backend through its worker client, plus HMAC-signed webhooks from the worker; no WebSocket stream from the worker and no WebSocket-client owner in the backend."
+secret = "Both directions use the one canonical message stated in python-worker security/redaction-handoff.toml [signed_handoff] (L-121): METHOD + \"\\n\" + the FULL request PATH + \"\\n\" + TIMESTAMP + \"\\n\" + DELIVERY_ID + \"\\n\" + BODY. The backend verifies a webhook with {PROJECT}_WORKER_WEBHOOK_SECRET and signs a control call with the separate {PROJECT}_WORKER_CONTROL_SECRET (L-120); one direction never reuses the other key. A control call signs the full /internal/worker/... path, never a relative PATH_HOOK_*. One backend home builds the canonical message: the pure std-only builder in backend/crates/{worker_contract_module}/domain/src/models/value_objects/worker_canonical_message.rs, imported directly by the infrastructure control signer backend/crates/{worker_contract_module}/infrastructure/src/services/clients/pipecat_worker_client.rs and re-exported through {worker_contract_module}_application::dtos::worker_canonical_message for presentation's webhook middleware (presentation -> application -> domain; S-65); no other file concatenates METHOD, PATH, TIMESTAMP, DELIVERY_ID and BODY."
+headers = "The worker's webhooks and the backend's control calls both carry HEADER_WORKER_SIGNATURE, HEADER_WORKER_SIGNATURE_TIMESTAMP, HEADER_WORKER_DELIVERY_ID and HEADER_WORKER_CORRELATION_ID; a control call adds HEADER_WORKER_PROTOCOL_VERSION. The five HEADER_WORKER_* names and SIGNATURE_TOLERANCE_SECONDS are defined once in backend/crates/{worker_contract_module}/domain/src/constants/{worker_contract_module}_constants.rs (imported directly by the infrastructure control client) and re-exported through {worker_contract_module}_application::constants for presentation webhook middleware (matching presentation/middleware.toml; presentation never skips to domain and infrastructure never imports presentation, S-65). HEADER_WORKER_CORRELATION_ID carries the same X-Correlation-Id value as shared_api_application::constants::HEADER_CORRELATION_ID; the domain constant is the worker path's one copy, so the infrastructure client needs no import of presentation. None is a second wire vocabulary."
+requests = "The two webhook request shapes live in backend/crates/{worker_contract_module}/presentation/src/requests/: TranscriptSegmentWebhookRequest { call_id, session_id, step_index, text, is_final } and SessionLifecycleWebhookRequest { call_id, session_id, event, state, at_ms }, with event one of opened, closed or failed and state one of starting, live, stopping, closed or failed (opened carries live, closed carries closed, failed carries failed). session_id is the worker-minted media session id and call_id is the backend's own call session id. The start response returns the session id; the backend keeps it and sends it on DELETE CONTROL_PATH_STOP. The backend's own call session id is never the stop path id and is never sent as the correlation id. A start answer whose state is closed or failed is a failed start (L-130(1)): the backend reports the start failure and sends no stop, even though the answer is 200."
+control_bodies = """
+Copied from python-worker code-structures/python/modules/_template/api/schemas.toml [examples]
+output_example and health_output_example; that file is the authority for these shapes.
+
+Start request (StartMediaSessionRequest):
+  call_id: str, 8-64 characters matching ^[A-Za-z0-9_-]{8,64}$
+  language: str, 2-16 characters matching ^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$ (BCP-47)
+  stream_url: str, 8-2048 characters; its scheme is https or wss
+
+Start answer (StartMediaSessionResponse):
+  session_id: str, the worker-minted media session id, same 8-64 character token
+  call_id: str, the backend's call session id echoed back
+  correlation_id: str, the HEADER_CORRELATION_ID value, same token rule
+  state: starting, live, stopping, closed or failed
+  language: str, the language the session runs in
+  protocol_version: str, 1-8 characters, the WORKER_PROTOCOL_VERSION value
+  started_at_ms: int >= 0, epoch milliseconds
+  ended_at_ms: int >= 0 or null, epoch milliseconds; null while the session is not terminal
+
+The stop answer (StopMediaSessionResponse) is the same object and the same fields as the start
+answer, carrying the same worker-minted session_id.
+
+What the backend does with each state:
+  starting: a start was accepted; keep session_id and treat the start as successful. A stop of a
+    session whose start answered LIVE (or that the worker already holds as LIVE) answers closed;
+    only a session still STARTING answers failed, not starting (L-126(2)).
+  live: the session runs; keep session_id and send the stop when the call ends.
+  stopping: a stop is already in progress. On a start answer the backend treats the start as
+    successful and sends no stop, because the stop already owns the session. On a stop answer it
+    keeps re-sending the same idempotent stop with the L-135 backoff until the answer is terminal
+    (closed or failed); it never waits for a lifecycle event, because L-126(4) drops that event
+    after about 31 s. Any stop 404 counts as done, whether or not an earlier stop answered 200:
+    the worker may have restarted and hold no session.
+  closed: terminal. On a start answer it is a failed start: report it and send no stop
+    (L-130(1)). On a stop answer the session stopped cleanly.
+  failed: terminal. On a start answer it is a failed start: report it and send no stop
+    (L-130(1)). On a stop answer the stop finished with the session failed; report it and do not
+    retry.
+
+Health answer (HealthResponse):
+  status: str, always ok while the process serves
+  protocol_version: str, the WORKER_PROTOCOL_VERSION value the backend compares with its own
+
+Error answer (ErrorResponse), the {error_code, message} body of a failed control call:
+  error_code: str, 1-64 characters, the worker contract's stable code
+  message: str, 1-200 characters, one sentence for a backend engineer, never a transcript or an id
+"""
+
+control_auth = "L-120/L-121: backend/crates/{worker_contract_module}/infrastructure/src/services/clients/pipecat_worker_client.rs signs each start, stop and health call with the one canonical message above, over the full /internal/worker/... path. It mints one HEADER_WORKER_DELIVERY_ID per control call and reuses it on every retry; the worker keeps no replay cache for control calls (L-124), because start is idempotent by call_id and stop by session_id. The worker remembers at most 64 terminal sessions and keeps each call_id link, so a retried start after a terminal session answers that terminal view and never opens a second leg, and a stop of an evicted id answers 404 WORKER_SESSION_NOT_FOUND; any stop 404 is done, not a failure, because the worker may have restarted and hold no session (L-126, L-127(1)). It sets HEADER_WORKER_SIGNATURE_TIMESTAMP inside the signed message and uses the same SIGNATURE_TOLERANCE_SECONDS = 300 as the worker. The control-call timeout is CONTROL_CALL_TIMEOUT_SECONDS = 15, [confirm] (L-134), longer than the worker's LIFECYCLE_ANSWER_WAIT_SECONDS = 5, so a start or stop answer that waits for its lifecycle delivery up to that bound still reaches the backend inside the control-call timeout. The worker answers 401 WORKER_CONTROL_UNAUTHENTICATED, or 422 WORKER_REQUEST_INVALID for a malformed correlation id, before any session work (L-127(3)). The client never logs the key or the signature. The client retries a control call only on a transport error, a timeout, a 429 or a 5xx, with backoff; it never retries any other 4xx; a stopping answer re-sends the same idempotent stop with the L-135 backoff until the answer is terminal, and any stop 404 is done (L-127(5)). It never retries a control call answered 503 WORKER_PROTOCOL_MISMATCH: it reports the mismatch instead (L-135). Both directions keep the one fixed cross-language vector of python-worker security/redaction-handoff.toml [signed_handoff.canonical_vector] (secret test-webhook-secret, POST /hooks/media-worker/transcript-segment, timestamp 1700000000, delivery id delivery-0001, body signed to 248efecd82c1d2d041347197d259b693c75dcb65227f67f93f1178e8679cbc39): the backend's test signature_matches_the_canonical_vector in the client and middleware test modules reproduces it, and the worker's tests/contract/test_signing_vector.py reads the same values. The client treats a start answer whose state is closed or failed as a failed start and sends no stop for it (L-130(1))."
+handling = "A worker webhook is handled as every hooks route is: the request type in requests/, the signature check in the middleware, convert → enqueue → 200 in endpoints/handlers, and de-duplication by delivery id in the infrastructure repositories. A duplicate delivery id is a success: it answers 200 without re-applying the event, so the worker's retry stops (L-126(5)). The backend keeps each seen delivery id until its newest accepted timestamp plus SIGNATURE_TOLERANCE_SECONDS, so no attempt's signature can be replayed after the id expires (L-135). Every transcript-segment and lifecycle event carries call_id as well as session_id: if it arrives before the start answer has been read, the handler keeps it under call_id until the start response supplies session_id and then links it, so a fast event or segment is never dropped (L-131(1)). Lifecycle events are applied monotonically by at_ms: a terminal state (closed or failed) is sticky, so an opened event that arrives after a terminal event is ignored, and an event with an older at_ms than the state already stored is ignored instead of moving the session backwards; the higher at_ms wins, and the ignored duplicate is still answered 200. A handler test covers both cases: closed then opened stays closed, and failed at at_ms 200 then opened at at_ms 100 stays failed."
+opened_timing = "Whether the worker sends opened before or after the start answer is provider-dependent: [confirm] (L-134). The worker waits at most LIFECYCLE_ANSWER_WAIT_SECONDS for it, then answers the session's real view (the LIVE view when it is still live, otherwise the terminal view); the handler links either order by call_id."
+late_session = """
+When an opened event or a transcript segment supplies a session_id for a call whose start the
+backend already gave up on, or whose call has already ended, the backend sends a DELETE
+CONTROL_PATH_STOP for that session_id and treats 404 as done. A start answer that already reported
+the session closed or failed keeps the L-130(1) rule and sends no stop.
+"""
+
+# ============================================================
+# NO LEAK — the worker's vocabulary stays at the boundary
+# ============================================================
+
+[no_leak]
+vocabulary = "No worker vocabulary (frame names, Python module names, the worker's wire structs) in domain or application: the contract speaks the owning module's domain types."
+location = "The worker's code lives outside every Rust workspace, in workers/{worker_package}/ (_cross_target §2.1, confirmed). workers/ → backend/ is its only permitted edge (monorepo-layout.toml [forbidden_edges] workers_to_anything), and no backend crate depends on workers/."
+deployment = "The worker is always a separate deployment, never a child process of the API."
+generated_target = "The worker is a generated target (registry row python-worker, status active, L-118). It follows the binding rules of _cross_target §11, among them a parity test of its WORKER_PROTOCOL_VERSION against the backend's constant."
+protocol_version_home = "WORKER_PROTOCOL_VERSION is backend-owned: the backend shares it only with its worker, so Q0 (contracts-workspace.toml [shared_vs_modules_q0]) keeps it out of contracts/. It is a constant of the client's infrastructure crate, in constants/, together with CONTROL_PATH_HEALTH, CONTROL_PATH_START and CONTROL_PATH_STOP (full /internal/worker/... paths), so the client signs the path it actually calls. SIGNATURE_TOLERANCE_SECONDS = 300 and the five HEADER_WORKER_* names are defined in {worker_contract_module}_domain::constants (backend/crates/{worker_contract_module}/domain/src/constants/{worker_contract_module}_constants.rs) for the infrastructure control client and re-exported through {worker_contract_module}_application::constants for presentation webhook middleware (matching presentation/middleware.toml, S-65)."
+
+# ============================================================
+# REPLACEMENT TEST
+# ============================================================
+
+[replacement_test]
+rule = "Replacing the worker changes only the adapter and client files and src/server/{module}_wiring.rs."
+scan = "A compliance scan lists every other file that names the worker (its {impl} name, WORKER_PROTOCOL_VERSION, its wire struct names); each listed file is a finding to justify or move."
+
+# ============================================================
+# WORKED EXAMPLES
+# ============================================================
+
+[worked_examples]
+media_worker = "The worker-contract module (backend/crates/{worker_contract_module}): domain/src/interfaces/technical_contracts/call_media_worker_contract.rs declares CallMediaWorker (start and stop a media session for a call session over HTTP control; RPITIT methods returning RepositoryError on failure); backend/crates/{worker_contract_module}/infrastructure/src/adapters/pipecat_media_worker_adapter.rs (PipecatMediaWorkerAdapter) implements it over backend/crates/{worker_contract_module}/infrastructure/src/services/clients/pipecat_worker_client.rs (PipecatWorkerClient: private request and response structs, reached through shared_http_infrastructure, WORKER_PROTOCOL_VERSION and the three CONTROL_PATH_* constants from the client's infrastructure constants/, SIGNATURE_TOLERANCE_SECONDS = 300 and the HEADER_WORKER_* names from {worker_contract_module}_domain::constants — re-exported through {worker_contract_module}_application::constants for presentation webhook middleware — a health call that returns the worker's protocol version, and the L-121 control signer that signs METHOD, the concrete CONTROL_PATH_* with every template segment substituted (a stop signs /internal/worker/media-sessions/<the session_id the start response returned>, never the literal {session_id}), TIMESTAMP, DELIVERY_ID and BODY with ENV_WORKER_CONTROL_SECRET before each call). src/server/{worker_contract_module}_wiring.rs builds the client from its config, makes the health call at wiring time and checks the answer against WORKER_PROTOCOL_VERSION (a mismatch is a wiring error), then hands the adapter to the module's use cases as their CallMediaWorker. The start response's session_id is kept for the stop call. The worker's events arrive as HMAC-signed webhooks under SCOPE_HOOKS_MEDIA_WORKER, behind media_worker_webhook_auth_middleware.rs, with its segment and lifecycle hooks routes, de-duplicated by HEADER_WORKER_DELIVERY_ID."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+strict_requires_scan = "A design-rule alone is guidance. This rule (severity warning) is checked by the compliance scan below; each finding is justified or moved."
+compliance_scan = '''
+For each external worker (today the media worker of call; the cloud-browser worker of portal in phase 2):
+1. grep crates/ and src/ for the worker's {impl} name, WORKER_PROTOCOL_VERSION as a whole word
+   (`grep -rnw`; HEADER_WORKER_PROTOCOL_VERSION is a shared header, not this version constant) and
+   its wire struct names; list every file outside its technical_contracts/{worker}_contract.rs,
+   infrastructure/adapters/{impl}_{worker}_adapter.rs, infrastructure/services/clients/{impl}_worker_client.rs
+   (with the client crate's constants/ entry), the module domain's constants/{worker_contract_module}_constants.rs
+   and models/value_objects/worker_canonical_message.rs
+   (the shared HEADER_WORKER_* names, SIGNATURE_TOLERANCE_SECONDS and canonical-message builder; today
+   backend/crates/{worker_contract_module}/domain/src/{constants/{worker_contract_module}_constants.rs,models/value_objects/worker_canonical_message.rs}, re-exported
+   for presentation via {worker_contract_module}_application::{constants,dtos::worker_canonical_message}), the presentation webhook middleware (today
+   media_worker_webhook_auth_middleware.rs) and src/server/{module}_wiring.rs.
+2. List any domain or application file that names a worker frame or a Python module.
+3. List any worker with two event paths (a hooks webhook and a stream), any WebSocket client towards a
+   worker, and any WebSocket-client crate in a manifest. Check that a control call signs the full
+   CONTROL_PATH_*, not a relative PATH_HOOK_*, and that SIGNATURE_TOLERANCE_SECONDS = 300 matches.
+4. List any tokio::process use or other child-process spawn in crates/ and src/, and any Cargo.toml path
+   into ../workers/.
+See compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md, rule worker-boundary.
+'''
+
+[quick_checklist]
+checklist = """
+□ Is the worker reached through a domain technical_contracts/{worker}_contract.rs that speaks domain types and returns RepositoryError (or a contract error)?
+□ Adapter at infrastructure/adapters/{impl}_{worker}_adapter.rs; client at infrastructure/services/clients/{impl}_worker_client.rs with private wire structs?
+□ WORKER_PROTOCOL_VERSION checked on a health call in src/server/{module}_wiring.rs?
+□ CONTROL_PATH_* and WORKER_PROTOCOL_VERSION in the client's constants/, and the five HEADER_WORKER_* names plus SIGNATURE_TOLERANCE_SECONDS = 300 defined in {worker_contract_module}_domain::constants (re-exported via {worker_contract_module}_application::constants for presentation middleware)?
+□ The stop call uses the session_id from the start response, not the backend's call session id?
+□ Does every transcript-segment and lifecycle body carry call_id too, so an early event or segment is linked and not dropped (L-130(3), L-131(1))?
+□ Does a session_id learned late, from an opened event or a segment after a start was given up on or the call ended, get a stop?
+□ Does a start answer whose state is closed or failed count as a failed start, with no stop sent (L-130(1))?
+□ Does a stopping stop answer re-send the same idempotent stop with the L-135 backoff until it is terminal, with any stop 404 counted as done?
+□ Is the control-call timeout (CONTROL_CALL_TIMEOUT_SECONDS = 15, [confirm] L-134) longer than the worker's LIFECYCLE_ANSWER_WAIT_SECONDS = 5 for both the start and the stop answer?
+□ Events from the worker: exactly one path (a hooks webhook behind its {vendor}_webhook_auth_middleware.rs, or the client's stream), never both?
+□ No worker vocabulary in domain or application; no worker code in a Rust workspace; no child process?
+□ Would replacing the worker touch only the adapter, the client and the wiring file?
+"""
+
+[agent_instructions]
+before_writing_code = """
+Before integrating an external worker:
+1. Declare its port in the owning module's domain: technical_contracts/{worker}_contract.rs, domain
+   types in and out, RepositoryError or a contract error.
+2. Implement it in infrastructure/adapters/{impl}_{worker}_adapter.rs over
+   infrastructure/services/clients/{impl}_worker_client.rs (shared_http_infrastructure; private wire structs;
+   WORKER_PROTOCOL_VERSION in constants/).
+3. Wire it in src/server/{module}_wiring.rs and make the worker's health call there before handing
+   the adapter out.
+4. Give its events one path: a hooks webhook behind its own {vendor}_webhook_auth_middleware.rs (HMAC
+   for the media worker, L-92), or the client's stream; never both.
+5. Never spawn the worker, never add a WebSocket client for it, and never put its code in a Rust
+   workspace (workers/{worker_package}/, _cross_target §2.1, §11).
+"""
+
+[cross_cutting]
+# Citation form (every design-rules file): inherit_from and must_read name .toml paths only,
+# never a bare rule_id. A path into this config is relative and resolves from the declaring
+# file's directory (here design-rules/_cross_cutting/boundaries/); a _cross_target file is
+# cited root-anchored (".code-generation-config/stack/_cross_target/design-rules/...").
+inherit_from = [
+  "../../infrastructure/adapters.toml",
+  "../../infrastructure/services/clients.toml",
+  "../../domain/interfaces/technical_contracts.toml",
+]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml"]
+
+# ============================================================
+# LOCAL NOTES — where backend code places the cited concepts
+# ============================================================
+
+[local_notes]
+workers_folder = "monorepo-layout.toml [tree] and [dependency_flow.edges] (python-worker = [\"rust-backend\"]): the worker's code is workers/{worker_package}/, and its one edge is the internal worker contract into backend/; backend/ never depends on workers/."
+voice_note_worker = "monorepo-layout.toml [worked_examples] voice_note_worker: the worker's call audio reaches the backend over the internal worker contract; in backend code that contract is the call module's CallMediaWorker port plus the worker's hooks webhooks."

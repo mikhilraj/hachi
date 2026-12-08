@@ -1,0 +1,58 @@
+# ============================================================
+# DESIGN RULE: Endpoint Handlers
+# ============================================================
+# Path: crates/{module}/presentation/src/endpoints/handlers/
+# Shared path: crates/shared/{module}/presentation/src/endpoints/handlers/
+
+[metadata]
+rule_id = "presentation-handlers"
+layer = "presentation"
+category = "endpoints"
+subcategory = "handlers"
+
+[cross_cutting]
+inherit_from = ["../_presentation_layer_rules.toml"]
+
+[handler_rules]
+thin_handlers = "Convert → delegate → convert"
+no_business_logic = "All logic in application/domain"
+framework_via_owner = "axum types come from shared_web_presentation::axum; request DTOs from crate::requests, which wrap the wire types"
+error_type = "Return Result<_, ApiError>; request.into_command(..)? and service calls convert through ApiError's From impls"
+decode_through_result = "Take a body or query as Result<Json<T>, JsonRejection> or Result<Query<T>, QueryRejection> (a multipart body as Result<Multipart, MultipartRejection>) and apply ?, so a body or query that does not decode leaves through ApiError's From impls in the error envelope (400 VALIDATION_FAILED, or 413 PAYLOAD_TOO_LARGE over the route's DefaultBodyLimit), never as axum's own rejection body (boundaries/wire-contract.toml [consumers] decode_failures)"
+streaming_responses = "An SSE endpoint is an endpoint handler returning shared_web_presentation::axum::response::sse::Sse over a first-party AsyncStreamPort from shared_async_application (backed by shared_async_infrastructure::BroadcastStream and wired by the composition root; presentation never imports infrastructure, S-65), with keep-alive, ending when the shutdown CancellationPort fires. The staff route (/api/v1/staff/events, a backend-only constant, shared/realtime) streams the backend DTO StaffEvent of responses/responses/staff_event_response.rs, never a wire type; the staff console reads it with fetch + ReadableStream and the bearer header (D37, B2). The user route (/api/v1/events, the product's `PATH_*` row of product/contracts/wire-routes.toml [paths], shared/realtime) streams the wire UserEventDto of shared-api-presentation, filtered to the caller's own tasks, decisions and messages before the stream is written (L-153, B5); it is not a second WebSocket and has no ticket parameter. The wire crate's frames (ClientMessage, ServerMessage) travel only on the WebSocket."
+sse_headers = 'Both SSE routes answer Content-Type: text/event-stream, Cache-Control: no-cache and X-Accel-Buffering: no; the keep-alive is a comment line (a colon-prefixed line, e.g. ": keep-alive"). The user route sends a retry: field once on connect; the staff route leaves reconnection to the console.'
+sse_scope = "The staff-events route is filtered by the staff principal's permitted tasks; the user-events route (product/contracts/wire-routes.toml [paths]) is filtered by the caller's UserId from the Principal (L-138): a foreign id never appears in a frame. A stream is aborted on sign-out, route leave and pagehide by the client, and on the shutdown token by the backend."
+plan_handlers = "orchestrator-presentation (the module _cross_target wire-contract.toml [paths] names in serves = \"orchestrator\") owns four handlers: get_plan_handler (PATH_TASK_PLAN, GET /api/v1/plans/{task_id} → PlanProgressDto), pending_device_steps_handler (PATH_DEVICE_STEPS_PENDING, GET /api/v1/device-steps/pending → Vec<DeviceStepRequestDto>), report_device_step_handler (PATH_DEVICE_STEP_RESULT, POST /api/v1/device-steps/{step_id}/result → an envelope with no data), the three stack-owned rows of _cross_target wire-contract.toml [paths], and staff_plan_handler (a staff route under /api/v1/staff/**, D37, a backend DTO that never enters contracts/). Each takes the principal's UserId and DeviceId from the authenticated extractor and passes them into the query (L-138); a handler that loads a plan by task id alone, or answers 403 for another user's task, is a violation. The result handler decodes DeviceStepResultRequest through Result<Json<..>, JsonRejection> and answers the app's superseded-step code (409) for a superseded attempt, after the application service has recorded the late result (the product override under `product/overrides/<target>/`, table `[budgets]`, key `idempotency`)."
+wear_sign_in_handlers = "account-presentation owns the six Wear sign-in handlers of S-54, each registered from its wire-crate PATH_* constant in axum 0.8 syntax and each parsing its body through Result<Json<..>, JsonRejection>, all under the no-store layer: create_companion_token_handler.rs (PATH_SESSION_COMPANION_TOKENS, bearer; mints the 256-bit token, stores only its SHA-256 with the principal's UserId and minting session id and a COMPANION_TOKEN_TTL_SECONDS expiry, and answers CompanionTokenResponse once); exchange_companion_token_handler.rs (PATH_SESSION_COMPANION; consumes the token and opens the device and session in one companion-token repository statement, so a token whose minting session is revoked or expired is 401 UNAUTHENTICATED and a post-consume failure cannot lose the credential); begin_device_authorization_handler.rs (PATH_DEVICE_AUTHORIZATIONS; validates the optional device_label through DEVICE_LABEL_MAX_CHARS, mints the 256-bit device code, the watch secret and the USER_CODE_LENGTH-character user code from USER_CODE_ALPHABET, stores only their SHA-256s (device_code_hash, watch_secret_hash) and the keyed hash (user_code_hash) beside the trimmed device_label, reads verification_url from ENV_DEVICE_LINK_URL with DEFAULT_DEVICE_LINK_URL behind it, and answers DeviceAuthorizationResponse with the watch secret once, expires_at and interval_seconds); approve_device_authorization_handler.rs (PATH_DEVICE_AUTHORIZATION_APPROVE, bearer; validates the code and secret shape before any budget, counts a well-formed wrong attempt through the shared Postgres DeviceApprovalPort, looks the user-code hash and watch-secret hash up on the same live row, binds user_id, approved_session_id (the principal's own session) and approved_at, answers an envelope with no data, treats a repeat by the same user as a 200 no-op, and answers 404 NOT_FOUND for an unknown, expired or already-approved pair or a well-formed wrong secret and 429 RATE_LIMITED past the wrong-approval budget); describe_device_authorization_handler.rs (PATH_DEVICE_AUTHORIZATION_DESCRIBE, bearer; the same validation and lookup, its own 10-per-10-min per-user bucket, and a DescribeDeviceAuthorizationResponse with only created_at_ms and the stored device_label); poll_device_authorization_handler.rs (PATH_DEVICE_AUTHORIZATION_TOKEN; answers DeviceTokenResponse with status pending, or status authorized and a SessionResponse consumed once through consume_authorized, which opens the session only while the approving session is live and the approving user's, and 401 UNAUTHENTICATED for a wrong, spent or expired device code or a revoked or expired approving session). No handler logs a token, a device code, a watch secret or a user code, and none puts one in an ApiError message or detail."
+router = "orchestrator-presentation's router registers the three client routes from the wire crate's PATH_* constants (PATH_TASK_PLAN, PATH_DEVICE_STEPS_PENDING, PATH_DEVICE_STEP_RESULT) in axum 0.8 {name} syntax, and the staff route from a module route constant under the staff prefix. No route string literal and no second wire path. account-presentation's router registers S-54's six PATH_* constants the same way."
+
+[example]
+code = """
+use std::sync::Arc;
+
+use lending_application::orchestration::services::LoanApplicationService;
+use shared_api_presentation::responses::ApiResponse;
+use shared_web_presentation::axum::Json;
+use shared_web_presentation::axum::extract::{State, rejection::JsonRejection};
+use shared_web_presentation::axum::http::StatusCode;
+
+use crate::extractors::AuthenticatedUser;
+use crate::requests::CreateLoanRequest;
+use crate::responses::errors::ApiError;
+use crate::responses::responses::LoanResponse;
+
+pub async fn create_loan(
+    State(service): State<Arc<LoanApplicationService>>,
+    user: AuthenticatedUser,
+    body: Result<Json<CreateLoanRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
+    // A body that does not decode leaves as ApiError in the envelope, never as axum's rejection
+    let Json(request) = body?;
+    let command = request.into_command(user.user_id())?;
+    let loan = service.create_loan(command).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ApiResponse::success(LoanResponse::from(loan))),
+    ))
+}
+"""

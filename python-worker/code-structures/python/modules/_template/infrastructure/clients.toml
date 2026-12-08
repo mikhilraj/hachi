@@ -1,0 +1,888 @@
+# ============================================================
+# CODE STRUCTURE — infrastructure outbound (http, signing, speech, telephony)
+# The worker's outbound edge: one httpx owner per external system, the HMAC signer for the
+# backend's webhooks and control calls, and the in-region speech and telephony calls behind the
+# application's ports.
+# Source: python-worker.md §3 (infrastructure implements the ports), §4 (telephony, speech, http,
+# signing), §5 (firewall: httpx is the one client), §9 (HMAC webhooks, residency);
+# _cross_target §11; L-92, L-111, L-120, L-121, D15.
+# ============================================================
+
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "clients"
+layer = "infrastructure"
+description = "The clients that own every outbound request the worker makes: the HMAC-signed webhook sender to the backend (an implementation of the backend-event port), the in-region speech client for speech-to-text, and the telephony media transport that attaches the media leg. One module per external system, one HttpClient created and closed in http_client.py, one signing helper, no vendor name in code, no model endpoint anywhere and no second retry loop outside the HTTP owner."
+language = "python"
+python_kind = "class"
+
+# ============================================================
+# FORMATTING
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_methods = true
+indent_style = "spaces"
+indent_size = 4
+column_limit = 100
+quote_style = "double"
+docstring_style = "google"
+trailing_comma = "magic"
+line_ending = "lf"
+final_newline = true
+fields_before_methods = true
+private_after_public = true
+private_prefix = "_"
+
+# ============================================================
+# PATHS
+# ============================================================
+[paths]
+package_root = "workers/{worker_package}/src/{worker_package}"
+# The outbound modules live in the categories folder-structures/ names: http/, signing/,
+# speech/ and telephony/. There is no infrastructure/clients category.
+app_path = "workers/{worker_package}/src/{worker_package}/infrastructure"
+test_path = "workers/{worker_package}/tests/infrastructure"
+
+# ============================================================
+# FILES
+# ============================================================
+[files]
+main_file = "signing/webhook_client.py"
+sibling_files = [
+    "http/http_client.py",
+    "signing/webhook_signer.py",
+    "signing/control_call_verifier.py",
+    "speech/speech_to_text_client.py",
+    "telephony/media_transport.py",
+]
+package_file = "__init__.py"
+test_file = "tests/infrastructure/http/test_http_client.py"
+naming = "snake_case, one module per outbound owner: webhook_client.py in signing/, http_client.py in http/, *_client.py in speech/, media_transport.py in telephony/"
+
+# ============================================================
+# STRUCTURE
+# ============================================================
+[structure]
+creates_directory = true
+requires_package_file = true
+re_export_public_names = true
+nesting_level = 2
+one_system_per_file = true
+class_name_pattern = "the system's name plus Client or Transport, or the purpose plus Signer, e.g. BackendWebhookClient"
+class_per_file = 1
+ports_implemented = "BackendWebhookClient → BackendEventPort; HmacControlCallVerifier → ControlCallVerifierPort; TelephonyMediaTransport → MediaTransportPort; SpeechToTextClient → SpeechPort"
+
+# ============================================================
+# HTTP CLIENT OWNERSHIP
+# ============================================================
+[http]
+owner = "http_client.py is the only module that imports httpx and the only module that constructs httpx.AsyncClient; every other client receives an HttpClient"
+factory = "build_http_client(settings: Settings) -> HttpClient returns HttpClient(settings). The HttpClient constructor builds the one httpx.AsyncClient with httpx.AsyncHTTPTransport(retries=0, limits=_HTTP_LIMITS) and httpx.Timeout from HTTP_TIMEOUT_SECONDS, so the owner owns the retry rather than the transport; a test passes a MockTransport to that constructor"
+retries = "HttpClient.post_bytes retries a 5xx, a 429, a timeout and a transport failure at most MAX_ATTEMPTS times with bounded exponential backoff and jitter, capped at MAX_BACKOFF_SECONDS; every other 4xx is refused at once and is not retried (L-126(5), L-135). A webhook retry keeps the same body and delivery id and re-signs with a fresh timestamp on every attempt; no client method writes its own retry loop"
+limits = "httpx.Limits(max_connections=..., max_keepalive_connections=...) sized for one process, not for a fleet"
+lifecycle = "one client per process, created by the app factory, closed on shutdown through aclose(); no client is created per request"
+no_requests = "`requests` is banned by the firewall; httpx is the one HTTP client and only http_client.py names it"
+
+# ============================================================
+# SIGNING (L-121 — stated once in redaction-handoff.toml [signed_handoff])
+# ============================================================
+[signing]
+algorithm = "HMAC-SHA256, hex-encoded, over the one canonical message of security/redaction-handoff.toml [signed_handoff]: METHOD, the FULL request PATH, TIMESTAMP, DELIVERY_ID and the exact BODY. The control-call verifier calls the same function; there is no second construction anywhere."
+headers = "HEADER_SIGNATURE, HEADER_SIGNATURE_TIMESTAMP (unix seconds), HEADER_DELIVERY_ID and HEADER_CORRELATION_ID, all imported from constants/worker_contract.py. A webhook does not carry HEADER_PROTOCOL_VERSION; only a control call does"
+body = "json.dumps(body, separators=(\",\", \":\"), sort_keys=True).encode(\"utf-8\"); the signed bytes are the bytes sent, never a re-serialisation"
+secret = "unwrapped once in main.py from Settings.worker_webhook_secret via get_secret_value() and passed as a plain str to BackendWebhookClient (keeping pydantic out of infrastructure/signing/), stored only on a private attribute and omitted from __repr__, logs and errors. Control calls verify with the separate worker_control_secret unwrapped the same way."
+delivery = "one delivery id is minted per event or control call and reused on every retry; the backend de-duplicates a webhook retry on it, while the worker keeps no replay cache for control calls (L-124)"
+replay = "the timestamp and the delivery id travel inside the signed message; SIGNATURE_TOLERANCE_SECONDS = 300 bounds the skew on both sides"
+
+# ============================================================
+# WEBHOOKS
+# ============================================================
+[webhooks]
+transcript_segment = "POST {PROJECT}_BACKEND_BASE_URL + WEBHOOK_PATH_TRANSCRIPT_SEGMENT: call_id, session_id, step_index, text, is_final, plus HEADER_DELIVERY_ID and HEADER_CORRELATION_ID; call_id lets the backend link a segment that arrives before the start answer (L-131(1))"
+session_lifecycle = "POST {PROJECT}_BACKEND_BASE_URL + WEBHOOK_PATH_SESSION_LIFECYCLE: call_id, session_id, event (opened, closed or failed), state, at_ms; call_id lets the backend link an event that arrives before the start answer (L-130(3))"
+health = "None. The backend calls the worker's health route; the worker never calls a backend health route."
+response = "the HTTP owner calls response.raise_for_status() and returns the body bytes; a webhook reads none of them, stores no delivery and retries through the HttpClient only, re-signing each attempt with a fresh timestamp and the same delivery id (L-135). When a lifecycle webhook still fails after MAX_ATTEMPTS, the adapter raises its typed PortError; the service's one lifecycle catch logs and drops it, so a start or stop is never failed by the webhook (L-126(4))"
+privacy = "a transcript body is written to the request and dropped; the worker never logs a body, a segment or a phone number (§9.2.7, L-111)"
+
+# ============================================================
+# SPEECH AND TELEPHONY
+# ============================================================
+[speech]
+scope = "speech_to_text_client.py calls the in-region speech endpoint only: one long-poll transcript read per live media session, each poll returning the next decoded batch or the explicit close object {\"event\": \"closed\"}, recognized by its decoded fields in any valid JSON spelling. A batch is read through the HTTP owner within HTTP_MAX_RESPONSE_BYTES and holds at most SPEECH_BATCH_MAX_LINES lines, an unterminated non-empty last line counted; a batch past either is refused whole with SpeechRefusedError before any line is decoded or queued, so the bounded transcript queue is never fed from an unbounded read. Each line is checked, so a final segment and the close line in one response deliver the segment and then close the session (L-133(1)). A poll timeout (SPEECH_POLL_TIMEOUT_SECONDS, separate from the webhook HTTP timeout and above the provider's hold time) or an empty answer means poll again, never the end of the leg, so partial and final segments arrive for the life of the leg (L-130(2), L-131(2))"
+guard = "the client refuses a base URL outside the deployment's region allow-list before the first request (D15)"
+no_model = "no route, path or header of a model or completion endpoint exists in this package; the worker is a relay (L-111)"
+text = "the text of a turn is passed through and dropped; it is never logged, cached or written to disk"
+# SpeechPort is defined once in application/ports; this category implements it and never redeclares it.
+
+[telephony]
+scope = "media_transport.py attaches and detaches the media leg (MediaTransportPort.attach, MediaTransportPort.detach)"
+pipeline = "the real-time media pipeline dependency is a declared dependency pinned in pyproject.toml; the module imports it under one name and nothing else does"
+codec = "the transport holds frames only inside a call, never on an attribute the session record can see"
+
+# ============================================================
+# ERRORS AND SECRETS
+# ============================================================
+[errors]
+rule = "every transport or provider exception is mapped to the application's PortUnavailableError, PortTimeoutError, PortRejectedError, MediaLegFailedError, SpeechUnavailableError or SpeechRefusedError inside the client; a provider exception type never escapes the layer, a transcript line that does not decode into a segment, one nested past the JSON parser's depth (RecursionError) included, becomes SpeechRefusedError (L-130(2)), and a poll timeout is caught by the speech long poll as a silent poll, not a failure (L-131(2))"
+chaining = "`raise` the mapped error `from error`; the original reaches the debugger and the traceback, not the log line"
+status_mapping = "4xx and 5xx both become the mapped error; a 401 or 403 adds no retry, because a wrong secret is a deployment fault"
+
+[secrets]
+rule = "each HMAC secret is unwrapped once in main.py via Settings.*.get_secret_value() and passed as a plain str to the signing/verifier constructor (keeping pydantic out of infrastructure/signing/), stored only on a private attribute and omitted from __repr__, logs and errors"
+never = "no secret in a repr, a log line, an exception message, a URL query or a test fixture's default"
+redaction = "the client's __repr__ names the base URL only, with any userinfo left out; Settings already refuses a URL that carries one"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = [
+    "from __future__ import annotations",
+    "import json",
+    "import time",
+    "from typing import Final",
+    "from urllib.parse import urlsplit, urlunsplit",
+    "from uuid import uuid4",
+]
+third_party = []
+first_party = [
+    "from {worker_package}.application.errors import PortError",
+    "from {worker_package}.application.ports.backend_event_port import LifecycleEvent",
+    "from {worker_package}.application.ports.clock_port import ClockPort",
+    "from {worker_package}.application.sessions.media_session import CallSessionId, CorrelationId, MediaSessionId",
+    "from {worker_package}.application.sessions.transcript import TranscriptSegment",
+    "from {worker_package}.constants.worker_contract import (",
+    "    HEADER_CORRELATION_ID,",
+    "    HEADER_DELIVERY_ID,",
+    "    HEADER_SIGNATURE,",
+    "    HEADER_SIGNATURE_TIMESTAMP,",
+    "    HMAC_ALGORITHM,",
+    "    SIGNATURE_TOLERANCE_SECONDS,",
+    "    WEBHOOK_PATH_SESSION_LIFECYCLE,",
+    "    WEBHOOK_PATH_TRANSCRIPT_SEGMENT,",
+    "    WORKER_PROTOCOL_VERSION,",
+    ")",
+    "from {worker_package}.infrastructure.config.constants import SPEECH_BATCH_MAX_LINES, SPEECH_POLL_TIMEOUT_SECONDS",
+    "from {worker_package}.infrastructure.config.settings import Settings",
+    "from {worker_package}.infrastructure.http.http_client import HttpClient",
+    "from {worker_package}.infrastructure.signing.webhook_signer import sign_request, verify_signature",
+]
+# httpx is imported by http/http_client.py only; nothing in this category imports it.
+
+[imports.rules]
+layer = "infrastructure may import application ports and models, stdlib and the settings; it imports no api module and no httpx outside http/http_client.py"
+never = "no fastapi and no api/schemas import; no httpx outside the HTTP owner; a provider SDK import only where the provider has no HTTP API, and then in its one module"
+cross_layer = "absolute imports from the {worker_package} package root"
+same_layer_sibling = "from {worker_package}.infrastructure.signing.webhook_signer import sign_request"
+
+[imports.ordering]
+groups = ["future", "stdlib", "third_party", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "alphabetical"
+secondary_sort = "path_length"
+
+# ============================================================
+# FORBIDDEN IN THIS CATEGORY
+# ============================================================
+[forbidden]
+model = "no call, path, header or comment reaches a model or completion endpoint (L-111)"
+vendor_words = "no provider, telephony or speech vendor name in a module name, a class, a constant, a comment or a log line"
+client_contract = "no /api/v1 path: the worker speaks the backend's internal worker contract only (L-92)"
+new_http_library = "no `requests`, no aiohttp and no second HTTP client beside httpx; no `httpx` import outside http/http_client.py"
+retry_loop = "no hand-written retry, backoff or sleep in a client method; HttpClient owns retries and reuses the delivery id"
+payload_logging = "no body, header, segment or phone number in a log line or an exception message"
+cross_border = "no endpoint outside the deployment's region (D15)"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/python/modules/_template/infrastructure/clients/"
+use_comment_structure = true
+module_docstring = "the eight stakeholder lines, then one sentence naming the external system and the port it backs"
+class_docstring = "one summary line, then Args for the constructor and a note on which port it satisfies"
+method_docstring = "one summary line, then Args, Returns and Raises where they apply"
+inline_comments = "why only; cite L-92 for the signature shape, L-121 for the one canonical message, L-111 where the absence of a model call is the point, D15 for the residency guard"
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''"""The HMAC-signed webhook client: the worker's one path to the backend (L-92, L-120, L-121).
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120, L-121, L-126, D15
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
+
+from {worker_package}.application.ports.backend_event_port import LifecycleEvent
+from {worker_package}.application.sessions.media_session import (
+    CallSessionId,
+    CorrelationId,
+    MediaSessionId,
+)
+from {worker_package}.application.sessions.transcript import TranscriptSegment
+from {worker_package}.constants.worker_contract import (
+    HEADER_CORRELATION_ID,
+    HEADER_DELIVERY_ID,
+    HEADER_SIGNATURE,
+    HEADER_SIGNATURE_TIMESTAMP,
+    WEBHOOK_PATH_SESSION_LIFECYCLE,
+    WEBHOOK_PATH_TRANSCRIPT_SEGMENT,
+)
+from {worker_package}.infrastructure.http.http_client import HttpClient
+from {worker_package}.infrastructure.signing.webhook_signer import sign_request
+
+WebhookBody = dict[str, object]
+
+
+class BackendWebhookClient:
+    """Sends the worker's signed webhooks to the backend.
+
+    The class satisfies the application's backend-event port: it receives the process-wide
+    HttpClient and the webhook secret, signs the body with the one canonical message, and lets the
+    HTTP owner's PortError family propagate unchanged. A lifecycle event that still fails after the
+    HTTP owner's retries raises its typed PortError; the service's one lifecycle catch logs and
+    drops it, so it never fails a start or a stop (L-126(4)).
+
+    Args:
+        base_url: The backend's base URL, from the settings; it has no path (L-126(6)).
+        secret: The webhook signing secret, from Settings.worker_webhook_secret.
+        http: The process-wide HTTP owner; this class never imports or closes httpx.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        secret: str,
+        http: HttpClient,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._secret = secret
+        self._http = http
+
+    def __repr__(self) -> str:
+        """Returns a representation that names the endpoint, never the secret or a credential.
+
+        Returns:
+            The class name with the base URL, any userinfo in it left out.
+        """
+        parts = urlsplit(self._base_url)
+        host = parts.netloc.rpartition("@")[2]
+        endpoint = urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+        return f"{type(self).__name__}(base_url={endpoint!r})"
+
+    async def transcript_segment(
+        self,
+        *,
+        call_id: CallSessionId,
+        session_id: MediaSessionId,
+        correlation_id: CorrelationId,
+        segment: TranscriptSegment,
+    ) -> None:
+        """Forwards one transcript segment to the backend; the worker keeps no copy (L-111).
+
+        Args:
+            call_id: The backend's call session id, so an early segment can be linked (L-131(1)).
+            session_id: The worker-minted media session id.
+            correlation_id: The backend's correlation id for this call.
+            segment: The transcribed text and its step_index.
+
+        Raises:
+            PortError: The backend did not accept the delivery after every retry.
+        """
+        await self._post(
+            path=WEBHOOK_PATH_TRANSCRIPT_SEGMENT,
+            correlation_id=correlation_id,
+            body={
+                "call_id": call_id,
+                "session_id": session_id,
+                "step_index": segment.step_index,
+                "text": segment.text,
+                "is_final": segment.is_final,
+            },
+        )
+
+    async def session_lifecycle(
+        self,
+        *,
+        call_id: CallSessionId,
+        session_id: MediaSessionId,
+        correlation_id: CorrelationId,
+        event: LifecycleEvent,
+        state: str,
+        at_ms: int,
+    ) -> None:
+        """Reports one lifecycle event of a media session.
+
+        A delivery that exhausts its retries raises its typed PortError; the service's one
+        lifecycle catch logs and drops it, so the start or stop still succeeds (L-126(4)).
+
+        Args:
+            call_id: The backend's call session id, so an early event can be linked (L-130(3)).
+            session_id: The worker-minted media session id.
+            correlation_id: The backend's correlation id for this call.
+            event: opened, closed or failed.
+            state: The MediaSessionState value after the event.
+            at_ms: The event time in epoch milliseconds.
+
+        Raises:
+            PortError: The backend did not accept the delivery after every retry.
+        """
+        await self._post(
+            path=WEBHOOK_PATH_SESSION_LIFECYCLE,
+            correlation_id=correlation_id,
+            body={
+                "call_id": call_id,
+                "session_id": session_id,
+                "event": event,
+                "state": state,
+                "at_ms": at_ms,
+            },
+        )
+
+    async def _post(self, *, path: str, correlation_id: CorrelationId, body: WebhookBody) -> None:
+        raw = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        delivery_id = str(uuid4())  # one id for this event; every retry reuses it
+        final_url = self._base_url + path
+
+        # The backend base URL has no path (Settings refuses one, L-126(6)), so the signed path
+        # is exactly WEBHOOK_PATH_* = SCOPE_HOOKS_MEDIA_WORKER + PATH_HOOK_* on both sides.
+        def _headers() -> dict[str, str]:
+            # L-135: each attempt re-signs with a fresh timestamp, so the signature never ages
+            # past SIGNATURE_TOLERANCE_SECONDS; the delivery id stays the same.
+            timestamp = int(time.time())
+            return {
+                "Content-Type": "application/json",
+                HEADER_CORRELATION_ID: correlation_id,
+                HEADER_DELIVERY_ID: delivery_id,
+                HEADER_SIGNATURE_TIMESTAMP: str(timestamp),
+                HEADER_SIGNATURE: sign_request(
+                    self._secret,
+                    method="POST",
+                    path=path,
+                    timestamp=timestamp,
+                    delivery_id=delivery_id,
+                    body=raw,
+                ),
+            }
+
+        await self._http.post_bytes(final_url, headers=_headers, content=raw)
+'''
+
+speech_example = '''"""The in-region speech-to-text adapter.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, D15
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Final
+
+from {worker_package}.application.errors import (
+    PortRejectedError,
+    PortTimeoutError,
+    SpeechRefusedError,
+)
+from {worker_package}.application.sessions.media_session import MediaSession
+from {worker_package}.application.sessions.transcript import TranscriptSegment
+from {worker_package}.infrastructure.config.constants import (
+    SPEECH_BATCH_MAX_LINES,
+    SPEECH_POLL_TIMEOUT_SECONDS,
+)
+from {worker_package}.infrastructure.config.settings import Settings
+from {worker_package}.infrastructure.http.http_client import HttpClient
+
+_CONTENT_TYPE_JSON: Final[str] = "application/json"
+_CONTENT_TYPE_STREAM: Final[str] = "application/octet-stream"
+# [confirm] (L-134): the provider's real close/hangup signal, the one JSON object
+# {"event": "closed"}; it is recognized by its decoded fields, in any valid JSON spelling.
+_CLOSE_FIELD: Final[str] = "event"
+_CLOSE_EVENT: Final[str] = "closed"
+
+
+def _batch_lines(batch: bytes) -> int:
+    """Counts a batch's lines without splitting it; a non-empty last line counts unterminated."""
+    last_line = batch[batch.rfind(b"\n") + 1 :]
+    return batch.count(b"\n") + (1 if last_line.strip() else 0)
+
+
+def _decode_line(line: bytes) -> TranscriptSegment | None:
+    """Decodes one transcript line once: a segment, or None for the provider's close object.
+
+    A null text never becomes the string "None" and a "false" flag never a final segment: the
+    record is checked before a TranscriptSegment exists. json.loads raises RecursionError, not
+    ValueError, for nesting past its depth, so both are the provider's refusal.
+
+    Args:
+        line: One non-empty line of the speech answer.
+
+    Returns:
+        The segment the line carries, or None when it is the close object.
+
+    Raises:
+        SpeechRefusedError: The line is neither the close object nor a JSON object with a
+            non-negative integer step_index, a string text and a boolean is_final.
+    """
+    try:
+        payload = json.loads(line)
+    except (ValueError, RecursionError) as error:
+        raise SpeechRefusedError() from error
+    if not isinstance(payload, dict):
+        raise SpeechRefusedError()
+    if payload == {_CLOSE_FIELD: _CLOSE_EVENT}:
+        return None
+    step_index = payload.get("step_index")
+    text = payload.get("text")
+    is_final = payload.get("is_final")
+    # bool is an int subclass, so a JSON true is refused as a step index explicitly.
+    if (
+        not isinstance(step_index, int)
+        or isinstance(step_index, bool)
+        or step_index < 0
+        or not isinstance(text, str)
+        or not isinstance(is_final, bool)
+    ):
+        raise SpeechRefusedError()
+    return TranscriptSegment(step_index=step_index, text=text, is_final=is_final)
+
+
+class SpeechToTextClient:
+    """Speaks to the in-region speech provider through the worker's one HTTP client.
+
+    Args:
+        http: The process-wide HTTP owner.
+        settings: The validated settings carrying the speech endpoint.
+    """
+
+    def __init__(self, *, http: HttpClient, settings: Settings) -> None:
+        self._http = http
+        self._base_url = settings.speech_endpoint
+
+    async def start(self, session: MediaSession) -> None:
+        """Attaches the speech leg to one media session.
+
+        Args:
+            session: The session whose media leg is already attached.
+        """
+        body = json.dumps(
+            {"session_id": session.media_session_id, "language": session.language},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        await self._http.post_bytes(
+            f"{self._base_url}/sessions",
+            headers={"Content-Type": _CONTENT_TYPE_JSON},
+            content=body,
+        )
+
+    async def stop(self, session: MediaSession) -> None:
+        """Releases the speech leg attached to one media session.
+
+        Args:
+            session: The session whose speech leg is released.
+        """
+        body = json.dumps(
+            {"session_id": session.media_session_id},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        await self._http.post_bytes(
+            f"{self._base_url}/sessions/release",
+            headers={"Content-Type": _CONTENT_TYPE_JSON},
+            content=body,
+        )
+
+    async def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]:
+        """Yields the transcript segments for the life of one media session.
+
+        Each long poll waits up to SPEECH_POLL_TIMEOUT_SECONDS, its own read timeout above the
+        provider's hold time. A timeout or an empty answer is a silent poll and starts another
+        poll; each line is checked, so a final segment and the close line in one response deliver
+        the segment and then close the stream, and only the explicit close line ends it
+        (L-130(2), L-131(2), L-133(1)).
+
+        Args:
+            session: The live media session whose transcript is read.
+
+        Yields:
+            One TranscriptSegment per decoded line, in step-index order.
+
+        Raises:
+            SpeechRefusedError: The speech endpoint refused the audio, answered a batch past
+                HTTP_MAX_RESPONSE_BYTES or SPEECH_BATCH_MAX_LINES, or returned a line that is not
+                a well-typed segment.
+        """
+        # [confirm] (L-134): the poll query is provider-dependent; from_step_index is the first
+        # step the next answer includes, so a batch never skips a segment.
+        from_step = 0
+        while True:
+            try:
+                raw = await self._http.post_bytes(  # [confirm] (L-134): shared retry loop.
+                    f"{self._base_url}/sessions/{session.media_session_id}/transcript"
+                    f"?from_step_index={from_step}",
+                    headers={"Content-Type": _CONTENT_TYPE_STREAM},
+                    content=b"",
+                    timeout=SPEECH_POLL_TIMEOUT_SECONDS,
+                )
+            except PortTimeoutError:
+                # L-131(2): a silent poll is not the end of the leg; poll again.
+                continue
+            except PortRejectedError as error:
+                raise SpeechRefusedError() from error
+            if not raw:
+                # An empty answer is a silent poll too, never the end of the stream (L-131(2)).
+                continue
+            if _batch_lines(raw) > SPEECH_BATCH_MAX_LINES:
+                # The HTTP owner bounded the batch's bytes; one with more lines than a batch may
+                # hold, an unterminated last line included, is refused whole before any line is
+                # split, decoded or queued.
+                raise SpeechRefusedError()
+            for line in raw.split(b"\n"):
+                if not line.strip():
+                    continue
+                segment = _decode_line(line)
+                if segment is None:
+                    # The close line may share the response with the final segment; the
+                    # provider's explicit close is the only end of the stream (L-131(2)).
+                    return
+                from_step = max(from_step, segment.step_index + 1)
+                yield segment
+'''
+
+telephony_example = '''"""The telephony media-leg adapter.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, D15
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Final
+
+from {worker_package}.application.sessions.media_session import MediaSessionId
+from {worker_package}.infrastructure.config.settings import Settings
+from {worker_package}.infrastructure.http.http_client import HttpClient
+
+_CONTENT_TYPE_JSON: Final[str] = "application/json"
+
+
+class TelephonyMediaTransport:
+    """Attaches and detaches the telephony media leg through the one HTTP owner.
+
+    [confirm] (L-134): the audio flow (whether the provider bridges the audio as this adapter
+    assumes, or the worker runs the media pipeline) and the provider credential slots this adapter
+    reads from Settings.
+
+    Args:
+        http: The process-wide HTTP owner.
+        settings: The validated settings carrying the telephony endpoint.
+    """
+
+    def __init__(self, *, http: HttpClient, settings: Settings) -> None:
+        self._http = http
+        self._base_url = settings.telephony_endpoint
+
+    async def attach(self, *, session_id: MediaSessionId, stream_url: str) -> None:
+        """Attaches one media leg for a session.
+
+        [confirm] (L-134): whether a retried attach is safe, because the HTTP owner retries a 5xx
+        or a timeout and a second attempt must not open a second leg.
+
+        Args:
+            session_id: The worker-minted media session id.
+            stream_url: The telephony media endpoint to attach to.
+        """
+        body = json.dumps(
+            {"session_id": session_id, "stream_url": stream_url},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        await self._http.post_bytes(
+            f"{self._base_url}/media-sessions",
+            headers={"Content-Type": _CONTENT_TYPE_JSON},
+            content=body,
+        )
+
+    async def detach(self, *, session_id: MediaSessionId) -> None:
+        """Detaches the media leg attached for a session.
+
+        [confirm] (L-134): the provider's real hangup signal; this detach call is the current
+        default.
+
+        Args:
+            session_id: The worker-minted media session id.
+        """
+        body = json.dumps(
+            {"session_id": session_id},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        await self._http.post_bytes(
+            f"{self._base_url}/media-sessions/detach",
+            headers={"Content-Type": _CONTENT_TYPE_JSON},
+            content=body,
+        )
+'''
+
+control_call_verifier_example = '''"""Verifies inbound backend control calls against the L-121 HMAC scheme.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-120, L-121, L-124, L-127
+"""
+
+from __future__ import annotations
+
+import re
+
+from {worker_package}.application.errors import (
+    ControlAuthenticationError,
+    CorrelationIdInvalidError,
+    ProtocolMismatchError,
+)
+from {worker_package}.application.ports.clock_port import ClockPort
+from {worker_package}.constants.worker_contract import WORKER_PROTOCOL_VERSION
+from {worker_package}.infrastructure.signing.webhook_signer import verify_signature
+
+
+class HmacControlCallVerifier:
+    """Infrastructure adapter verifying L-121 HMAC signatures, skew, protocol and correlation id.
+
+    Wired once in main.py so api/dependencies.py never imports infrastructure or embeds signing
+    logic. Uses the one verify_signature function in webhook_signer.py.
+
+    Args:
+        control_secret: The control secret from Settings.worker_control_secret.
+        clock: The clock port supplying current epoch milliseconds.
+        correlation_id_pattern: The regex shared with the request schemas (L-127(3)).
+    """
+
+    def __init__(
+        self,
+        *,
+        control_secret: str,
+        clock: ClockPort,
+        correlation_id_pattern: str,
+    ) -> None:
+        self._control_secret = control_secret
+        self._clock = clock
+        self._correlation_id_pattern = correlation_id_pattern
+
+    def __repr__(self) -> str:
+        """Returns a secret-free representation."""
+        return f"{type(self).__name__}()"
+
+    def verify(
+        self,
+        *,
+        method: str,
+        path: str,
+        body: bytes,
+        signature: str | None,
+        timestamp: str | None,
+        delivery_id: str | None,
+        protocol_version: str | None,
+        correlation_id: str | None,
+    ) -> None:
+        """Verifies HMAC signature, timestamp skew, protocol version and correlation id.
+
+        Raises:
+            ControlAuthenticationError: A missing signature, timestamp, delivery-id or
+                correlation-id header, a non-numeric timestamp, a stale call or a bad HMAC.
+            ProtocolMismatchError: After a valid signature, the protocol-version header is
+                missing or differs from WORKER_PROTOCOL_VERSION.
+            CorrelationIdInvalidError: Correlation id fails the shared token pattern.
+        """
+        try:
+            parsed_timestamp = int(timestamp) if timestamp is not None else None
+        except ValueError:
+            parsed_timestamp = None
+        if (
+            signature is None
+            or parsed_timestamp is None
+            or delivery_id is None
+            or correlation_id is None
+            or not verify_signature(
+                self._control_secret,
+                received=signature,
+                method=method,
+                path=path,
+                timestamp=parsed_timestamp,
+                delivery_id=delivery_id,
+                body=body,
+                now=self._clock.now_ms() // 1000,
+            )
+        ):
+            raise ControlAuthenticationError()
+        if protocol_version != WORKER_PROTOCOL_VERSION:
+            raise ProtocolMismatchError()
+        if re.fullmatch(self._correlation_id_pattern, correlation_id) is None:
+            raise CorrelationIdInvalidError()
+'''
+
+webhook_signer_example = '''"""The worker's one HMAC-SHA256 signing and verification surface (L-121).
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-120, L-121, L-135
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+
+from {worker_package}.constants.worker_contract import (
+    HMAC_ALGORITHM,
+    SIGNATURE_TOLERANCE_SECONDS,
+)
+
+
+def canonical_message(
+    *, method: str, path: str, timestamp: int, delivery_id: str, body: bytes
+) -> bytes:
+    r"""Returns METHOD\nPATH\nTIMESTAMP\nDELIVERY_ID\nBODY (L-121).
+
+    Args:
+        method: The uppercase HTTP method.
+        path: The full request URI path, query excluded.
+        timestamp: Unix epoch seconds as sent in HEADER_SIGNATURE_TIMESTAMP.
+        delivery_id: The stable HEADER_DELIVERY_ID reused across retries.
+        body: The exact request body bytes.
+
+    Returns:
+        The canonical byte string fed into HMAC-SHA256.
+    """
+    return b"\n".join(
+        (
+            method.encode("utf-8"),
+            path.encode("utf-8"),
+            str(timestamp).encode("utf-8"),
+            delivery_id.encode("utf-8"),
+            body,
+        )
+    )
+
+
+def sign_request(
+    secret: str, *, method: str, path: str, timestamp: int, delivery_id: str, body: bytes
+) -> str:
+    """Returns the hex HMAC over the one canonical message; both directions call this.
+
+    Args:
+        secret: The HMAC secret for this direction.
+        method: The uppercase HTTP method.
+        path: The full request URI path, query excluded.
+        timestamp: Unix epoch seconds.
+        delivery_id: The stable delivery id.
+        body: The exact request body bytes.
+
+    Returns:
+        Lowercase hexadecimal HMAC digest.
+    """
+    message = canonical_message(
+        method=method, path=path, timestamp=timestamp, delivery_id=delivery_id, body=body
+    )
+    return hmac.new(secret.encode("utf-8"), message, getattr(hashlib, HMAC_ALGORITHM)).hexdigest()
+
+
+def verify_signature(
+    secret: str,
+    *,
+    received: str,
+    method: str,
+    path: str,
+    timestamp: int,
+    delivery_id: str,
+    body: bytes,
+    now: int,
+) -> bool:
+    """Rebuilds the canonical message from the request and compares in constant time.
+
+    Args:
+        secret: The HMAC secret for this direction.
+        received: The received signature header value.
+        method: The uppercase HTTP method.
+        path: The full request URI path.
+        timestamp: Parsed unix epoch seconds from HEADER_SIGNATURE_TIMESTAMP.
+        delivery_id: The received HEADER_DELIVERY_ID.
+        body: The exact received body bytes.
+        now: Current unix epoch seconds.
+
+    Returns:
+        True when within SIGNATURE_TOLERANCE_SECONDS and the digest matches in constant time.
+    """
+    if abs(now - timestamp) > SIGNATURE_TOLERANCE_SECONDS:
+        return False
+    expected = sign_request(
+        secret, method=method, path=path, timestamp=timestamp, delivery_id=delivery_id, body=body
+    )
+    # Compare the encoded bytes: a non-ASCII or malformed header is False, never a TypeError.
+    return hmac.compare_digest(expected.encode("utf-8"), received.encode("utf-8"))
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+✅ http_client.py is the only module that imports httpx and builds an httpx.AsyncClient with AsyncHTTPTransport?
+✅ The owner retries with bounded exponential backoff and jitter; no client method has its own retry loop?
+✅ The body is signed with the one canonical message (METHOD, full PATH, TIMESTAMP, DELIVERY_ID, BODY)?
+✅ The same sign_request function serves the webhook signer and the control-call verifier?
+✅ One delivery id is minted per event or control call and reused on every retry?
+✅ SIGNATURE_TOLERANCE_SECONDS = 300 is the same constant on both sides?
+✅ Each HMAC secret is unwrapped once in main.py via Settings.*.get_secret_value() and passed as a plain str to the webhook/control adapter; neither appears in a repr, log or error?
+✅ A lifecycle webhook that exhausts its retries raises its PortError; the service's one catch logs and drops it, so a start or stop never fails (L-126(4))?
+✅ Every transport or provider exception is mapped to the application's error type with `from error`?
+✅ The worker calls no backend health route; only the backend checks the worker's health?
+✅ The transcript body is sent and dropped: no copy stored, cached or logged (L-111)?
+✅ Every path and header is imported from constants/worker_contract.py; no literal path or header is typed here?
+✅ Every transcript-segment body carries call_id and session_id, every lifecycle body carries both, and ordering uses step_index (L-130(3), L-131(1))?
+✅ The speech long poll checks each line, so a final segment and the close line in one response deliver both; a timeout or an empty answer polls again, and only the close line ends it (L-130(2), L-131(2), L-133(1))?
+"""

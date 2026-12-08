@@ -1,0 +1,1501 @@
+# ============================================================
+# Background Router Code Structure
+# ============================================================
+# The one entry for a runtime message: the sender, context and allowlist checks, the one
+# validator and the dispatch to one route handler.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: stack/_blueprints/browser-extension.md section 3.4, section 4.1, section 4.5;
+# design-rules/background/router.toml and the comment structures of this folder.
+
+[metadata]
+category = "router"
+layer = "background"
+description = '''
+One route{Name} file or the messageRouter itself: the router checks sender.id, the sender's
+context and the operation's allowlist, gates dispatch on the persisted session deadline, validates
+the request with its one validator and dispatches to one handler. A route file handles exactly one
+operation.
+'''
+typescript_type = "message router module"
+file_pattern = "messageRouter.ts, dispatchRoute.ts, route{Name}.ts, reconcileHostPermissions.ts"
+primary_export = "messageRouter"
+owner = "web/extensions/browser-extension/src/background/router"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { operations } from "../../shared/protocol/operations";
+import { parseEnvelope } from "../../shared/protocol/parseEnvelope";
+import {
+  failure,
+  notAllowed,
+  unknownOperation,
+  untrustedSender,
+} from "../../shared/protocol/responses";
+import { backgroundSession } from "../api/backgroundSession";
+import { dispatchRoute } from "./dispatchRoute";
+
+import type { OperationName } from "../../shared/protocol/operations";
+import type { MessageSender, RouterResponse } from "../../shared/protocol/types";
+
+/**
+ * Purpose:
+ * Authenticates sender.id and classifies the sender context before parsing the envelope, rejects
+ * an untrusted sender, an unknown operation (an own key of operations only, so an inherited name
+ * such as toString is unknown) or a disallowed context, discards a session whose persisted
+ * deadline has passed and delegates to dispatchRoute to validate the payload with the operation's
+ * one validator and run the single handler. The checks run in the fixed order sender id, context,
+ * envelope/operation, allowlist, the session deadline gate, validator, handler.
+ *
+ * Parameters:
+ * - `request`: the untrusted envelope the onMessage listener received
+ * - `sender`: the extension API's sender, whose id and context are checked
+ *
+ * Returns:
+ * A scoped RouterResponse echoing the caller's requestId: the operation's data or a typed
+ * ExtensionError with a message id.
+ *
+ * Errors:
+ * `UNKNOWN_OPERATION`, `EXTENSION_MESSAGE_REFUSED` and the validator's typed error;
+ * no error carries the token or a raw payload.
+ *
+ * Side Effects:
+ * Signs out a session whose persisted deadline has passed before any dispatch, so a cold wake
+ * never serves a session-dependent operation past the bound; otherwise none beyond the handler's
+ * own call. The router logs the allow-listed fields of a rejection.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * background; the file runs in the service worker or the event page for each runtime message,
+ * rebuilds nothing from memory and answers through the listener's sendResponse before the worker
+ * may stop.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function messageRouter(
+  request: unknown,
+  sender: MessageSender,
+): Promise<RouterResponse> {
+  if (sender.id !== {Project}ExtensionApi.runtime.id) {
+    return failure("", untrustedSender());
+  }
+
+  const context = contextOf(sender);
+  if (context === null) {
+    return failure("", untrustedSender());
+  }
+
+  const parsed = parseEnvelope(request);
+  if (parsed.kind === "invalid") return failure(parsed.requestId, parsed.error);
+
+  if (!Object.hasOwn(operations, parsed.type)) {
+    return failure(parsed.requestId, unknownOperation(parsed.type));
+  }
+  const operationName = parsed.type as OperationName;
+  const operation = operations[operationName];
+  if (!(operation.allowedContexts as readonly SenderContext[]).includes(context)) {
+    return failure(parsed.requestId, notAllowed(operationName));
+  }
+
+  await backgroundSession.discardExpiredSession();
+  const result = await dispatchRoute(operationName, parsed.payload, context);
+  if (!result.ok) return failure(parsed.requestId, result.error);
+  return { ok: true, requestId: parsed.requestId, data: result.data };
+}
+
+/** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
+function contextOf(sender: MessageSender): SenderContext | null {
+  const url = sender.url;
+  if (url === undefined) return null;
+
+  const optionsUrl = {Project}ExtensionApi.runtime.getURL("options/index.html");
+  if (url === optionsUrl || url.startsWith(`${optionsUrl}?`) || url.startsWith(`${optionsUrl}#`)) {
+    return "options";
+  }
+
+  const popupUrl = {Project}ExtensionApi.runtime.getURL("popup/index.html");
+  if (url === popupUrl || url.startsWith(`${popupUrl}?`) || url.startsWith(`${popupUrl}#`)) {
+    return "popup";
+  }
+
+  const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
+  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
+    return "content";
+  }
+
+  return null;
+}
+
+/**
+ * Purpose:
+ * The three contexts the allowlist names, so contextOf's result is exhaustive and a handler
+ * switch cannot silently accept a fourth sender.
+ *
+ * Variants:
+ * - `"popup"`: the trusted extension popup page
+ * - `"options"`: the trusted extension options page
+ * - `"content"`: the isolated content script running on a non-extension tab URL
+ *
+ * Unknown Handling:
+ * Any sender whose URL does not match one of these three contexts is classified as null by
+ * contextOf and rejected with `EXTENSION_MESSAGE_REFUSED` before envelope parsing.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type SenderContext = "popup" | "options" | "content";
+
+/**
+ * Purpose:
+ * The one route handler shape: a validated request and the sender's context in, the scoped
+ * response type out. Every route{Name}.ts exports this shape and handles one operation.
+ *
+ * Properties:
+ * - `request`: the validated request, never the raw envelope
+ * - `context`: the sender's classified context, already checked against the allowlist
+ *
+ * Invariants:
+ * A handler never dispatches a second operation, never fetches a caller-supplied URL and never
+ * returns the token; a failure is an ExtensionError.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RouteHandler<Request, Response> = (
+  request: Request,
+  context: SenderContext,
+) => Promise<Response>;
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = [
+  "RouteHandler",
+  "SenderContext",
+]
+barrel = '''
+The background context has no barrel; the router imports each route file by name.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["@{project}/*", "relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+first_party = "the protocol operation table, the validators and the generated sender type"
+
+[imports.forbidden]
+paths = [
+  "api-client outside the operation handler",
+  "a caller-supplied URL, method or header",
+  "a second parser for a request shape",
+  "a token read or a token in a response",
+  "a fetch or another transport",
+]
+reason = '''
+The router is an operation table, not a proxy; it never forwards a caller-named request and never
+returns the bearer.
+'''
+
+# ============================================================
+# CONTEXT
+# ============================================================
+[context]
+name = "background"
+dom = false
+trust = "trusted"
+entry = "src/background/index.ts"
+may_import = ["shared/protocol", "shared/constants", "shared/browser", "shared/storage", "shared/errors", "@{project}/generated-types", "background/session", "background/api"]
+must_never = ["a caller-supplied URL or method", "a second parser", "the token in a response", "a fetch outside the operation handler"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/background/"
+use_comment_structure = true
+elements = [
+  "file",
+  "function",
+  "type",
+  "union",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Extension Context",
+  "Bounded Context",
+  "Team",
+  "Lifecycle",
+  "Registrations",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+  "Properties",
+  "Invariants",
+  "Variants",
+  "Unknown Handling",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/browser-extension.md section 3.4, section 4.1, section 4.5"
+design_rules = [
+  ".code-generation-config/stack/browser-extension/design-rules/background/router.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/runtime-messaging.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/trust-boundaries.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/observability.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/no-inline-literals.toml",
+]
+folder_structures = ".code-generation-config/stack/browser-extension/folder-structures/background.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Message Router
+Declares the background's one message entry: it authenticates sender.id and classifies the
+sender's context first, parses the envelope, checks the operation's allowlist and delegates to
+background/router/dispatchRoute.ts to validate with the operation's one validator and dispatch to
+exactly one handler. It never fetches a caller-supplied URL, method or header and never returns
+the token.
+## Provides
+- `messageRouter`: the router entry the onMessage listener calls
+- `RouterResponse`: the scoped result or the typed ExtensionError
+- `routeLoansList`: an example handler in its own file, one operation
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: loan
+## Team: AI Developer
+Lifecycle: Each call is one wake's work: the router checks the persisted session deadline through
+backgroundSession before it dispatches, the handler reads what it needs from storage and the call
+returns; nothing is cached across a worker death.
+Registrations:
+- `runtime.onMessage`: the only caller, registered by registerRuntimeListeners at top level
+- `alarms.onAlarm`: not here; an alarm calls its own module, never the router
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { operations } from "../../shared/protocol/operations";
+import { parseEnvelope } from "../../shared/protocol/parseEnvelope";
+import {
+  failure,
+  notAllowed,
+  unknownOperation,
+  untrustedSender,
+} from "../../shared/protocol/responses";
+import { backgroundSession } from "../api/backgroundSession";
+import { dispatchRoute } from "./dispatchRoute";
+
+import type { OperationName } from "../../shared/protocol/operations";
+import type { MessageSender, RouterResponse } from "../../shared/protocol/types";
+
+/**
+ * Purpose:
+ * Authenticates sender.id and classifies the sender context before parsing the envelope, rejects
+ * an untrusted sender, an unknown operation (an own key of operations only, so an inherited name
+ * such as toString is unknown) or a disallowed context, discards a session whose persisted
+ * deadline has passed and delegates to dispatchRoute to validate the payload with the operation's
+ * one validator and run the single handler. The checks run in the fixed order sender id, context,
+ * envelope/operation, allowlist, the session deadline gate, validator, handler.
+ *
+ * Parameters:
+ * - `request`: the untrusted envelope the onMessage listener received
+ * - `sender`: the extension API's sender, whose id and context are checked
+ *
+ * Returns:
+ * A scoped RouterResponse echoing the caller's requestId: the operation's data or a typed
+ * ExtensionError with a message id.
+ *
+ * Errors:
+ * `UNKNOWN_OPERATION`, `EXTENSION_MESSAGE_REFUSED` and the validator's typed error;
+ * no error carries the token or a raw payload.
+ *
+ * Side Effects:
+ * Signs out a session whose persisted deadline has passed before any dispatch, so a cold wake
+ * never serves a session-dependent operation past the bound; otherwise none beyond the handler's
+ * own call. The router logs the allow-listed fields of a rejection.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * background; the file runs in the service worker or the event page for each runtime message,
+ * rebuilds nothing from memory and answers through the listener's sendResponse before the worker
+ * may stop.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function messageRouter(
+  request: unknown,
+  sender: MessageSender,
+): Promise<RouterResponse> {
+  if (sender.id !== {Project}ExtensionApi.runtime.id) {
+    return failure("", untrustedSender());
+  }
+
+  const context = contextOf(sender);
+  if (context === null) {
+    return failure("", untrustedSender());
+  }
+
+  const parsed = parseEnvelope(request);
+  if (parsed.kind === "invalid") return failure(parsed.requestId, parsed.error);
+
+  if (!Object.hasOwn(operations, parsed.type)) {
+    return failure(parsed.requestId, unknownOperation(parsed.type));
+  }
+  const operationName = parsed.type as OperationName;
+  const operation = operations[operationName];
+  if (!(operation.allowedContexts as readonly SenderContext[]).includes(context)) {
+    return failure(parsed.requestId, notAllowed(operationName));
+  }
+
+  await backgroundSession.discardExpiredSession();
+  const result = await dispatchRoute(operationName, parsed.payload, context);
+  if (!result.ok) return failure(parsed.requestId, result.error);
+  return { ok: true, requestId: parsed.requestId, data: result.data };
+}
+
+/** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
+function contextOf(sender: MessageSender): SenderContext | null {
+  const url = sender.url;
+  if (url === undefined) return null;
+
+  const optionsUrl = {Project}ExtensionApi.runtime.getURL("options/index.html");
+  if (url === optionsUrl || url.startsWith(`${optionsUrl}?`) || url.startsWith(`${optionsUrl}#`)) {
+    return "options";
+  }
+
+  const popupUrl = {Project}ExtensionApi.runtime.getURL("popup/index.html");
+  if (url === popupUrl || url.startsWith(`${popupUrl}?`) || url.startsWith(`${popupUrl}#`)) {
+    return "popup";
+  }
+
+  const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
+  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
+    return "content";
+  }
+
+  return null;
+}
+
+/**
+ * Purpose:
+ * The three contexts the allowlist names, so contextOf's result is exhaustive and a handler
+ * switch cannot silently accept a fourth sender.
+ *
+ * Variants:
+ * - `"popup"`: the trusted extension popup page
+ * - `"options"`: the trusted extension options page
+ * - `"content"`: the isolated content script running on a non-extension tab URL
+ *
+ * Unknown Handling:
+ * Any sender whose URL does not match one of these three contexts is classified as null by
+ * contextOf and rejected with `EXTENSION_MESSAGE_REFUSED` before envelope parsing.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type SenderContext = "popup" | "options" | "content";
+
+/**
+ * Purpose:
+ * The one route handler shape: a validated request and the sender's context in, the scoped
+ * response type out. Every route{Name}.ts exports this shape and handles one operation.
+ *
+ * Properties:
+ * - `request`: the validated request, never the raw envelope
+ * - `context`: the sender's classified context, already checked against the allowlist
+ *
+ * Invariants:
+ * A handler never dispatches a second operation, never fetches a caller-supplied URL and never
+ * returns the token; a failure is an ExtensionError.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RouteHandler<Request, Response> = (
+  request: Request,
+  context: SenderContext,
+) => Promise<Response>;
+'''
+
+dispatch_route_example = '''
+/*
+# Dispatch Route
+The background-only exhaustive dispatcher pairing each closed OperationName from
+shared/protocol/operations.ts with its validator and route{Name}.ts handler. Switching on
+operationName preserves full static type narrowing without casts or RouteHandler<never, unknown>
+widening, while keeping shared/ inward-only with zero background imports.
+## Provides
+- `dispatchRoute`: the exhaustive OperationName validator and route dispatcher
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: router
+## Team: AI Developer
+Lifecycle: The module-level dispatch function holds no state across worker wakes. On each wake,
+it uses the operation from the current message to select one validator and one route handler.
+Registrations:
+- None - imported only by messageRouter.ts
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { operations } from "../../shared/protocol/operations";
+import { routeCaptureSend } from "./routeCaptureSend";
+import { routeCaptureStart } from "./routeCaptureStart";
+import { routeDataErase } from "./routeDataErase";
+import { routeDataExport } from "./routeDataExport";
+import { routeHandshakeGet } from "./routeHandshakeGet";
+import { routeLoansGet } from "./routeLoansGet";
+import { routeLoansList } from "./routeLoansList";
+import { routePermissionsRemove } from "./routePermissionsRemove";
+import { routePermissionsRequest } from "./routePermissionsRequest";
+import { routePreferencesGet } from "./routePreferencesGet";
+import { routePreferencesSet } from "./routePreferencesSet";
+import { routeRenewalsDecide } from "./routeRenewalsDecide";
+import { routeSessionLogin } from "./routeSessionLogin";
+import { routeSessionSignOut } from "./routeSessionSignOut";
+import { routeSessionStatus } from "./routeSessionStatus";
+import { routeSessionVerify } from "./routeSessionVerify";
+
+import type { ExtensionError } from "../../shared/errors/ExtensionError";
+import type { OperationName } from "../../shared/protocol/operations";
+import type { SenderContext } from "./messageRouter";
+
+/**
+ * Purpose:
+ * Exhaustively narrows every OperationName from operations.ts, runs its single declared validator
+ * on the untrusted payload and dispatches the typed value to its one route{Name}.ts handler.
+ *
+ * Parameters:
+ * - `operationName`: the allow-listed OperationName verified by messageRouter
+ * - `payload`: the raw envelope payload to validate with operations[operationName].validate
+ * - `context`: the classified SenderContext already checked against allowedContexts
+ *
+ * Returns:
+ * A discriminated dispatch outcome carrying the handler's scoped data or the validator's typed
+ * ExtensionError.
+ *
+ * Errors:
+ * Validator ExtensionError results are returned in `{ ok: false, error }`; route handlers return
+ * or throw only typed ExtensionError values.
+ *
+ * Side Effects:
+ * Delegates only to the matched route handler; holds no module-level state.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * background; runs in the service worker or event page only, once per routed message after
+ * messageRouter's sender, allowlist and session deadline checks, and holds no state between two
+ * messages.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function dispatchRoute(
+  operationName: OperationName,
+  payload: unknown,
+  context: SenderContext,
+): Promise<
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly error: ExtensionError }
+> {
+  switch (operationName) {
+    case "session.status": {
+      const validated = operations["session.status"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeSessionStatus(validated.value, context) };
+    }
+    case "session.login": {
+      const validated = operations["session.login"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeSessionLogin(validated.value, context) };
+    }
+    case "session.verify": {
+      const validated = operations["session.verify"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeSessionVerify(validated.value, context) };
+    }
+    case "session.signOut": {
+      const validated = operations["session.signOut"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeSessionSignOut(validated.value, context) };
+    }
+    case "handshake.get": {
+      const validated = operations["handshake.get"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeHandshakeGet(validated.value, context) };
+    }
+    case "loans.list": {
+      const validated = operations["loans.list"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeLoansList(validated.value, context) };
+    }
+    case "loans.get": {
+      const validated = operations["loans.get"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeLoansGet(validated.value, context) };
+    }
+    case "renewals.decide": {
+      const validated = operations["renewals.decide"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeRenewalsDecide(validated.value, context) };
+    }
+    case "capture.start": {
+      const validated = operations["capture.start"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeCaptureStart(validated.value, context) };
+    }
+    case "capture.send": {
+      const validated = operations["capture.send"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeCaptureSend(validated.value, context) };
+    }
+    case "permissions.request": {
+      // The native Options prompt has settled; this route verifies its result.
+      const validated = operations["permissions.request"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routePermissionsRequest(validated.value, context) };
+    }
+    case "permissions.remove": {
+      const validated = operations["permissions.remove"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routePermissionsRemove(validated.value, context) };
+    }
+    case "preferences.get": {
+      const validated = operations["preferences.get"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routePreferencesGet(validated.value, context) };
+    }
+    case "preferences.set": {
+      const validated = operations["preferences.set"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routePreferencesSet(validated.value, context) };
+    }
+    case "data.export": {
+      const validated = operations["data.export"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeDataExport(validated.value, context) };
+    }
+    case "data.erase": {
+      const validated = operations["data.erase"].validate(payload);
+      if (validated.kind === "invalid") return { ok: false, error: validated.error };
+      return { ok: true, data: await routeDataErase(validated.value, context) };
+    }
+  }
+}
+'''
+
+responses_example = '''
+// src/shared/protocol/responses.ts: the router's one error-response builders.
+import type { ExtensionError } from "../errors/ExtensionError";
+import type { RouterResponse } from "./types";
+
+/**
+ * Purpose:
+ * Builds the failure branch of a router response for the request that just failed. Echoing the
+ * request id lets a surface associate the typed error with the outstanding message it originally
+ * sent.
+ *
+ * Parameters:
+ * - `requestId` identifies the message whose error is being returned to its sender.
+ * - `error` contains the validated error code, catalog key and optional reference id.
+ *
+ * Returns:
+ * A failure envelope holding the original request id and supplied error.
+ *
+ * Errors:
+ * None. Construction of the typed response has no failure path.
+ *
+ * Side Effects:
+ * None. The helper only constructs the value returned to the router.
+ *
+ * Type Parameters:
+ * None. The signature has no generic type parameters.
+ *
+ * Execution Context:
+ * Shared protocol code invoked by the background router while handling a message; it runs in the
+ * service worker or the event page and builds a value without reading storage or the token.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function failure(requestId: string, error: ExtensionError): RouterResponse {
+  return { ok: false, requestId, error };
+}
+
+/**
+ * Purpose:
+ * Produces the refusal returned when an operation exists but the sender context is outside its
+ * allowlist. The response uses a fixed message id so a caller can display the error without
+ * echoing request data.
+ *
+ * Parameters:
+ * - `_operation` identifies the operation checked against the sender context allowlist.
+ *
+ * Returns:
+ * The fixed refused error used by the protocol for denied messages.
+ *
+ * Errors:
+ * None. Construction of the typed response has no failure path.
+ *
+ * Side Effects:
+ * None. The helper only constructs the value returned to the router.
+ *
+ * Type Parameters:
+ * None. The signature has no generic type parameters.
+ *
+ * Execution Context:
+ * Shared protocol code invoked by the background router while handling a message; it runs in the
+ * service worker or the event page and builds a value without reading storage or the token.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function notAllowed(_operation: string): ExtensionError {
+  return {
+    kind: "refused",
+    code: "EXTENSION_MESSAGE_REFUSED",
+    messageId: "error.EXTENSION_MESSAGE_REFUSED",
+  };
+}
+
+/**
+ * Purpose:
+ * Constructs the typed error for an operation name outside the closed protocol table. The
+ * returned value lets the surface display a localized failure while keeping the unknown string
+ * out of logs and messages.
+ *
+ * Parameters:
+ * - `_operation` is the unknown operation supplied in the incoming message envelope.
+ *
+ * Returns:
+ * The unknown-operation error and its stable message id for the UI.
+ *
+ * Errors:
+ * None. Construction of the typed response has no failure path.
+ *
+ * Side Effects:
+ * None. The helper only constructs the value returned to the router.
+ *
+ * Type Parameters:
+ * None. The signature has no generic type parameters.
+ *
+ * Execution Context:
+ * Shared protocol code invoked by the background router while handling a message; it runs in the
+ * service worker or the event page and builds a value without reading storage or the token.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function unknownOperation(_operation: string): ExtensionError {
+  return { kind: "unknown", code: "UNKNOWN_OPERATION", messageId: "error.UNKNOWN_OPERATION" };
+}
+
+/**
+ * Purpose:
+ * Constructs the refusal returned before dispatch when the browser sender fails the extension
+ * identity or context checks. The router returns a stable error so the response reveals no
+ * further information about the protected operation.
+ *
+ * Parameters:
+ * None. The router has already inspected the incoming browser sender metadata.
+ *
+ * Returns:
+ * The protocol refusal error with its fixed code and message id.
+ *
+ * Errors:
+ * None. Construction of the typed response has no failure path.
+ *
+ * Side Effects:
+ * None. The helper only constructs the value returned to the router.
+ *
+ * Type Parameters:
+ * None. The signature has no generic type parameters.
+ *
+ * Execution Context:
+ * Shared protocol code invoked by the background router while handling a message; it runs in the
+ * service worker or the event page and builds a value without reading storage or the token.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function untrustedSender(): ExtensionError {
+  return {
+    kind: "refused",
+    code: "EXTENSION_MESSAGE_REFUSED",
+    messageId: "error.EXTENSION_MESSAGE_REFUSED",
+  };
+}
+'''
+
+capture_start_route_example = '''
+/*
+# Route Capture Start
+The popup-only capture.start handler: it resolves the active tab, injects the packaged classic
+content bundle with scripting.executeScript under the activeTab grant the popup's action gave, and
+sends that bundle its one capture.mount message. Submission stays content-only: this route never
+reads the page and never sends capture.send.
+## Provides
+- `routeCaptureStart`: the one capture.start handler
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: capture
+## Team: AI Developer
+Lifecycle: One bounded unit per popup action: query, inject, message and answer; nothing is kept
+for a later wake, and a second start on the same tab replaces the mount instead of stacking it.
+Registrations:
+- None - dispatchRoute calls it for capture.start from the popup only
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { CONTENT_SCRIPT_PATH } from "../../shared/constants/appConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+
+import type {
+  CaptureMountMessage,
+  CaptureStartRequest,
+  CaptureStartResponse,
+} from "../../shared/protocol/types";
+import type { SenderContext } from "./messageRouter";
+
+/**
+ * The page-bridge rejection reasons a content script may report back to capture.start.
+ * Used by: toCaptureStartResponse when it rebuilds the content script's untrusted reply
+ */
+const REJECTION_REASONS = ["source", "origin", "allowlist", "shape", "length"] as const;
+
+/**
+ * Purpose:
+ * Starts one capture for the popup: it finds the active tab of the last focused window, injects
+ * the packaged classic content bundle there and asks it to read the selection and mount the panel
+ * for the popup's open loan and locale.
+ *
+ * Parameters:
+ * - `payload`: the validated loan id and locale from the popup's capture.start
+ * - `_context`: the classified sender, always popup by the operations allowlist
+ *
+ * Returns:
+ * The rebuilt outcome: `mounted`, or the page bridge's typed rejection reason.
+ *
+ * Errors:
+ * `PERMISSION_UNSUPPORTED` without the scripting or tabs API, `PERMISSION_DENIED` when the tab
+ * grants no injection (no activeTab grant on that page), and `EXTENSION_MESSAGE_REFUSED` for no
+ * active tab or a content reply outside the two outcomes.
+ *
+ * Side Effects:
+ * Injects the content bundle once and sends one tabs message; it reads no page content itself.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * background, on the popup's deliberate capture action while its activeTab grant holds; the handler
+ * runs once per capture.start in the service worker or event page and keeps nothing afterwards.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function routeCaptureStart(
+  payload: CaptureStartRequest["payload"],
+  _context: SenderContext,
+): Promise<CaptureStartResponse> {
+  const { scripting, tabs } = {Project}ExtensionApi;
+  if (scripting === undefined || tabs === undefined) {
+    throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
+  }
+  const [tab] = await tabs.query({ active: true, lastFocusedWindow: true });
+  const tabId = tab?.id;
+  if (tabId === undefined) throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  try {
+    await scripting.executeScript({ target: { tabId }, files: [CONTENT_SCRIPT_PATH] });
+  } catch {
+    throw toExtensionError({ code: "PERMISSION_DENIED" });
+  }
+  const mount: CaptureMountMessage = {
+    kind: "capture.mount",
+    loanId: payload.loanId,
+    locale: payload.locale,
+  };
+  let reply: unknown;
+  try {
+    reply = await tabs.sendMessage<unknown>(tabId, mount);
+  } catch {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
+  return toCaptureStartResponse(reply);
+}
+
+/** Rebuilds the content script's untrusted reply as one of the two outcomes, or refuses it. */
+function toCaptureStartResponse(value: unknown): CaptureStartResponse {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.hasOwn(value, "kind")
+  ) {
+    const reply = value as Readonly<Record<string, unknown>>;
+    if (reply["kind"] === "mounted") return { kind: "mounted" };
+    if (reply["kind"] === "rejected" && Object.hasOwn(reply, "reason")) {
+      const reason = REJECTION_REASONS.find((known) => known === reply["reason"]);
+      if (reason !== undefined) return { kind: "rejected", reason };
+    }
+  }
+  throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+}
+'''
+
+host_permissions_example = '''
+/*
+# Reconcile Host Permissions
+Checks current browser access with permissions.contains for every selected origin. The
+browser owns grants; background serializes updates to the install-local denial preference.
+## Provides
+- `reconcileHostPermissions`: the common background host state operation
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: permissions
+## Team: AI Developer
+Lifecycle: Runs in the background worker or event page on a validated options message. Each call
+checks current grants and reads persisted denials. The queue orders these checks and preference
+updates within a single wake.
+Registrations:
+- None - called through the options route handlers.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { preferenceStore } from "../../shared/storage/preferenceStore";
+
+import type { HostPattern, PermissionsRequestResponse } from "../../shared/protocol/types";
+
+/** Orders read-modify-write operations on the same install-local denial preference. */
+let permissionQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Purpose:
+ * Reconciles the selected origins with the browser and the install-local denial preference.
+ *
+ * Parameters:
+ * - `patterns`: product-allowlisted origins
+ * - `action`: read the current state, record a completed prompt, or revoke access
+ *
+ * Returns:
+ * Verified grants and the remembered denials among the supplied origins.
+ *
+ * Errors:
+ * PERMISSION_UNSUPPORTED for an unavailable write; native and storage errors are mapped.
+ *
+ * Side Effects:
+ * Revokes access when asked and updates the denial preference when it changes.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * Runs in the service worker or event page during an options message wake. The queue serializes
+ * browser checks and denial updates within that wake, and each operation reloads persisted state
+ * without accessing the DOM.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+
+export function reconcileHostPermissions(
+  patterns: readonly HostPattern[],
+  action: "read" | "request" | "remove",
+): Promise<PermissionsRequestResponse> {
+  const result = permissionQueue.then(async () => {
+    const { permissions } = {Project}ExtensionApi;
+    if (permissions === undefined) {
+      if (action === "read") return { granted: [], denied: [] };
+      throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
+    }
+
+    if (action === "remove") await permissions.remove({ origins: patterns });
+    const results = await Promise.all(
+      patterns.map(async (origin) => ({
+        origin,
+        granted: await permissions.contains({ origins: [origin] }),
+      })),
+    );
+
+    const previous = await preferenceStore.deniedHostPatterns();
+    const denied = new Set(previous);
+    const granted: HostPattern[] = [];
+    for (const result of results) {
+      if (result.granted) granted.push(result.origin);
+      if (result.granted || action === "remove") denied.delete(result.origin);
+      else if (action === "request") denied.add(result.origin);
+    }
+
+    if (denied.size !== previous.length || previous.some((origin) => !denied.has(origin))) {
+      await preferenceStore.setDeniedHostPatterns([...denied]);
+    }
+
+    return { granted, denied: patterns.filter((origin) => denied.has(origin)) };
+  }).catch((error: unknown) => {
+    throw toExtensionError(error);
+  });
+  permissionQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+'''
+
+permissions_request_route_example = '''
+/*
+# Route Permissions Request
+Records the outcome of an Options click using verified browser access. The options page
+opens the permission prompt before sending the message.
+## Provides
+- `routePermissionsRequest`: the options-only verification route
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: permissions
+## Team: AI Developer
+Lifecycle: Runs in the background worker or event page on a validated options message after the
+permission prompt settles. It checks current browser grants before recording any denied origins.
+Registrations:
+- None - called through the options route handlers.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { reconcileHostPermissions } from "./reconcileHostPermissions";
+
+import type { PermissionsRequest, PermissionsRequestResponse } from "../../shared/protocol/types";
+import type { SenderContext } from "./messageRouter";
+
+/**
+ * Purpose:
+ * Records the result of an Options click after checking each selected origin in the browser.
+ *
+ * Parameters:
+ * - `payload`: the validated optional host patterns for the completed prompt
+ * - `_context`: the classified options sender
+ *
+ * Returns:
+ * The verified grants and the remembered denials for the selected hosts.
+ *
+ * Errors:
+ * PERMISSION_UNSUPPORTED for a missing permissions API; verification errors are mapped.
+ *
+ * Side Effects:
+ * Updates the install-local denial preference.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * Runs in the service worker or event page on wake for a validated options verification message.
+ * The route uses the serialized permission queue and holds no state of its own or DOM references.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+
+export function routePermissionsRequest(
+  payload: PermissionsRequest["payload"],
+  _context: SenderContext,
+): Promise<PermissionsRequestResponse> {
+  return reconcileHostPermissions(payload.patterns, "request");
+}
+'''
+
+permissions_remove_route_example = '''
+/*
+# Route Permissions Remove
+Removes optional host access and returns only origins the browser confirms are absent.
+## Provides
+- `routePermissionsRemove`: the options-only revocation route
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: permissions
+## Team: AI Developer
+Lifecycle: Runs in the background worker or event page on a validated options message. Each call
+awaits the queued removal and returns only selected origins the browser now reports as absent.
+Registrations:
+- None - called through the options route handlers.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { reconcileHostPermissions } from "./reconcileHostPermissions";
+
+import type { PermissionsRemoveRequest } from "../../shared/protocol/types";
+import type { PermissionsRemoveResponse } from "../../shared/protocol/types";
+import type { SenderContext } from "./messageRouter";
+
+/**
+ * Purpose:
+ * Revokes access to the selected optional hosts and verifies what access remains.
+ *
+ * Parameters:
+ * - `payload`: the validated optional host patterns to revoke
+ * - `_context`: the classified options sender
+ *
+ * Returns:
+ * The selected patterns that are absent after removal, including already absent patterns.
+ *
+ * Errors:
+ * PERMISSION_UNSUPPORTED for a missing permissions API; verification errors are mapped.
+ *
+ * Side Effects:
+ * Removes the browser host grant and clears remembered denials for the selected patterns.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * Runs in the service worker or event page on wake for a validated options revocation message.
+ * The serialized permission queue orders removal and verification, and the route itself requires
+ * no retained state or DOM access.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+
+export async function routePermissionsRemove(
+  payload: PermissionsRemoveRequest["payload"],
+  _context: SenderContext,
+): Promise<PermissionsRemoveResponse> {
+  const { granted } = await reconcileHostPermissions(payload.patterns, "remove");
+  return { removed: payload.patterns.filter((origin) => !granted.includes(origin)) };
+}
+'''
+
+preferences_get_route_example = '''
+/*
+# Route Preferences Get
+Returns the current browser host grants and remembered denials with the other options
+preferences. A browser-side revocation is reflected on the next read.
+## Provides
+- `routePreferencesGet`: the options-only preference read route
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: preferences
+## Team: AI Developer
+Lifecycle: Runs in the background worker or event page on a validated options message. Each call
+reads the stored locale and notification opt-in and checks current browser grants, so the options
+page reflects any revocation on its next read.
+Registrations:
+- None - called through the options route handlers.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import {
+  NOTIFICATIONS_PERMISSION,
+  OPTIONAL_HOST_PATTERNS,
+} from "../../shared/constants/permissionConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { preferenceStore } from "../../shared/storage/preferenceStore";
+import { reconcileHostPermissions } from "./reconcileHostPermissions";
+
+import type { PreferencesGetRequest, PreferencesGetResponse } from "../../shared/protocol/types";
+import type { SenderContext } from "./messageRouter";
+
+/**
+ * Purpose:
+ * Reads the options preferences and uses current browser grants to report site access.
+ *
+ * Parameters:
+ * - `_payload`: the validated empty preferences.get payload
+ * - `_context`: the classified options sender
+ *
+ * Returns:
+ * The verified host patterns, remembered denials, locale and notification state.
+ *
+ * Errors:
+ * A browser or storage read failure is mapped to an ExtensionError.
+ *
+ * Side Effects:
+ * Clears stale denial preferences for origins whose grant is now verified.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * Runs in the service worker or event page on wake for a validated options preference message.
+ * Reads current preferences and uses the serialized permission queue to reconcile host access
+ * without retained route state or DOM access.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+
+export async function routePreferencesGet(
+  _payload: PreferencesGetRequest["payload"],
+  _context: SenderContext,
+): Promise<PreferencesGetResponse> {
+  try {
+    const { notifications, permissions } = {Project}ExtensionApi;
+    const [hosts, locale, optedIn] = await Promise.all([
+      reconcileHostPermissions(OPTIONAL_HOST_PATTERNS, "read"),
+      preferenceStore.locale(),
+      preferenceStore.notificationsEnabled(),
+    ]);
+    const notificationsAvailable = notifications !== undefined && permissions !== undefined;
+    const notificationsEnabled =
+      optedIn && notificationsAvailable && (await permissions.contains(NOTIFICATIONS_PERMISSION));
+
+    return {
+      patterns: hosts.granted,
+      denied: hosts.denied,
+      ...(locale === undefined ? {} : { locale }),
+      notificationsEnabled,
+      notificationsAvailable,
+    };
+  } catch (error) {
+    throw toExtensionError(error);
+  }
+}
+'''
+
+preferences_set_route_example = '''
+/*
+# Route Preferences Set
+The options-only preferences.set handler: it stores a validated locale and handles notification
+consent, storing an opt-in only while the notifications permission the options page requested is
+granted and keeping the due-date alarm in step with the opt-in.
+## Provides
+- `routePreferencesSet`: the one preferences.set handler
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: preferences
+## Team: AI Developer
+Lifecycle: One bounded write per options action. The handler checks the browser permission before
+storing an opt-in in storage.sync. An opt-out clears the due-date alarm, and a later wake reads
+the persisted values.
+Registrations:
+- None - dispatchRoute calls it for preferences.set from the options page only
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { alarmNames, alarmPeriodsMinutes } from "../../shared/constants/alarmConstants";
+import { NOTIFICATIONS_PERMISSION } from "../../shared/constants/permissionConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { preferenceStore } from "../../shared/storage/preferenceStore";
+
+import type { PreferencesSetRequest, PreferencesSetResponse } from "../../shared/protocol/types";
+import type { SenderContext } from "./messageRouter";
+
+/**
+ * Purpose:
+ * Applies one validated options write: the notification opt-in first, behind the permission
+ * check, then the locale, so a refused opt-in stores nothing.
+ *
+ * Parameters:
+ * - `payload`: the validated locale and notification opt-in, at least one present
+ * - `_context`: the classified sender, always options by the operations allowlist
+ *
+ * Returns:
+ * The saved acknowledgement; the options page refetches preferences.get after it.
+ *
+ * Errors:
+ * `PERMISSION_UNSUPPORTED` where the browser has no notifications API (Safari) and
+ * `PERMISSION_DENIED` when an opt-in arrives without the granted notifications permission.
+ *
+ * Side Effects:
+ * Writes storage.sync and creates or clears the due-date alarm with the opt-in.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * background, on the options page's deliberate save; it runs once per preferences.set in the
+ * service worker or event page and never requests a permission itself, it only checks the grant.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function routePreferencesSet(
+  payload: PreferencesSetRequest["payload"],
+  _context: SenderContext,
+): Promise<PreferencesSetResponse> {
+  if (payload.notificationsEnabled !== undefined) {
+    await setNotificationConsent(payload.notificationsEnabled);
+  }
+  if (payload.locale !== undefined) await preferenceStore.setLocale(payload.locale);
+  return { saved: true };
+}
+
+/** Stores the opt-in only behind a granted permission and keeps the due-date alarm in step. */
+async function setNotificationConsent(enabled: boolean): Promise<void> {
+  const { alarms, notifications, permissions } = {Project}ExtensionApi;
+  if (alarms === undefined) throw new Error("Required alarms API unavailable");
+  if (!enabled) {
+    await preferenceStore.setNotificationsEnabled(false);
+    await alarms.clear(alarmNames.dueDate);
+    return;
+  }
+  if (notifications === undefined || permissions === undefined) {
+    throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
+  }
+  if (!(await permissions.contains(NOTIFICATIONS_PERMISSION))) {
+    throw toExtensionError({ code: "PERMISSION_DENIED" });
+  }
+  await preferenceStore.setNotificationsEnabled(true);
+  await alarms.create(alarmNames.dueDate, { periodInMinutes: alarmPeriodsMinutes.dueDateDaily });
+}
+'''
+
+private_helper_example = '''
+/** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
+function contextOf(sender: MessageSender): SenderContext | null {
+  const url = sender.url;
+  if (url === undefined) return null;
+
+  const optionsUrl = {Project}ExtensionApi.runtime.getURL("options/index.html");
+  if (url === optionsUrl || url.startsWith(`${optionsUrl}?`) || url.startsWith(`${optionsUrl}#`)) {
+    return "options";
+  }
+
+  const popupUrl = {Project}ExtensionApi.runtime.getURL("popup/index.html");
+  if (url === popupUrl || url.startsWith(`${popupUrl}?`) || url.startsWith(`${popupUrl}#`)) {
+    return "popup";
+  }
+
+  const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
+  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
+    return "content";
+  }
+
+  return null;
+}
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
+✅ Does the router check sender.id, the context and the allowlist before the validator?
+✅ Does it dispatch to exactly one handler per operation?
+✅ Does routePermissionsRequest verify the browser grant with permissions.contains?
+✅ Is an unknown operation or a malformed payload rejected with a typed error?
+✅ Can a caller name a route, a URL, a method or a header? (it must not)
+✅ Does any response carry the token? (it must not)
+✅ The TSDoc sections present in order, the stakeholder include last?
+'''

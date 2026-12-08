@@ -1,0 +1,99 @@
+# ============================================================
+# DESIGN RULE: The wasm build
+# ============================================================
+# Applies to: webgpu-cdylib's wasm-release profile, cargo xtask build-web and the size gate
+# (graphics.md §2.4, §13.3; L-154, L-156). One recipe, a checked wasm-bindgen version, wasm-opt -Oz
+# and a gzip budget.
+# Source: graphics.md §13.3, §17; react-web §11.4 and §13.
+
+[metadata]
+rule_id = "wasm-build"
+layer = "web"
+category = "build"
+severity = "error"
+applies_to = ["binding", "xtask"]
+version = "1.0.0"
+
+[rule]
+name = "One wasm-release build behind one recipe, with the bindgen version checked and a gzip gate"
+description = """
+just build-graphics-web is one line: cd graphics && cargo xtask build-web. It builds
+webgpu-cdylib with the wasm-release profile for wasm32-unknown-unknown, runs wasm-bindgen --target
+web --out-name {project}_graphics_web with the cli version checked equal to the locked
+wasm-bindgen, runs wasm-opt -Oz, gates the gzip of the .wasm plus glue against [graphics]
+wasm_gzip_budget_bytes, and copies the output into
+web/packages/wasm-graphics/pkg/ (git-ignored). The profile is opt-level = "s", lto = "fat",
+codegen-units = 1, panic = "abort", strip = true.
+"""
+
+[profile]
+name = "wasm-release"
+inherits = "release"
+opt_level = "\"s\""
+lto = "fat"
+codegen_units = 1
+panic = "abort"                    # a panic traps; the worker degrades, D12
+strip = true
+why = "the smallest wasm that still renders; a change to the profile is measured by the gzip gate in the same change"
+
+[steps]
+1 = "cargo build -p webgpu-cdylib --profile wasm-release --target wasm32-unknown-unknown"
+2 = "check the wasm-bindgen cli version equals the locked wasm-bindgen crate; a mismatch fails before any output is written"
+3 = "wasm-bindgen --target web --out-name {project}_graphics_web --out-dir <temp> target/wasm32-unknown-unknown/wasm-release/{project}_graphics_web.wasm"
+4 = "wasm-opt -Oz on the .wasm"
+5 = "gzip the .wasm plus the JS glue and compare with wasm_gzip_budget_bytes"
+6 = "copy the .wasm, the JS glue and the .d.ts into web/packages/wasm-graphics/pkg/ (git-ignored)"
+
+[rules]
+one_recipe = "One recipe, one command: a second wasm build script, a Makefile target or a Vite plugin that builds the wasm is forbidden"
+version = "The wasm-bindgen cli and the wasm-bindgen crate are the same version; a mismatch fails the build, never a warning"
+size_gate = "The gzip of .wasm plus glue is a hard gate; a warning is never enough"
+ignored = "pkg/ is git-ignored and CI-built; a committed pkg/ fails just check-boundaries"
+reproducible = "The locked wasm-bindgen and wasm-opt versions make the output reproducible; a tool bump is reviewed with the size change"
+no_source_map = "No source map is shipped; a debug build may keep one locally, but pkg/ carries none"
+no_gl = "The build produces one module: no WebGL fallback bundle and no second wasm"
+
+[enforcement]
+ci = "the graphics and web jobs run just build-graphics-web before lint and test; a size breach fails"
+xtask = "cargo xtask build-web is the only implementation; cargo xtask size-gate is the same measurement"
+review = "A profile or a tool change is measured by the gate; a budget that needs a different number is a new ledger row (L-156)"
+
+[quick_check]
+check = """
+- Is there one build recipe and one command?
+- Does the wasm-bindgen cli version equal the locked crate's?
+- Is wasm-opt -Oz run before the gzip gate?
+- Is the gzip budget read from [graphics]?
+- Is pkg/ git-ignored and never committed?
+- Is there no source map, no WebGL bundle and no second wasm?
+"""
+
+[example]
+code = '''
+# just build-graphics-web, implemented by cargo xtask build-web:
+cargo build -p webgpu-cdylib --profile wasm-release --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-name {project}_graphics_web --out-dir target/wasm/pkg \
+    target/wasm32-unknown-unknown/wasm-release/{project}_graphics_web.wasm
+wasm-opt -Oz target/wasm/pkg/{project}_graphics_web_bg.wasm \
+    -o target/wasm/pkg/{project}_graphics_web_bg.wasm
+# Compare the total with [graphics] wasm_gzip_budget_bytes.
+gzip -c target/wasm/pkg/{project}_graphics_web_bg.wasm \
+    target/wasm/pkg/{project}_graphics_web.js | wc -c
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §13.3, §17 and §2.4",
+  "folder-structures/generated.toml",
+  "design-rules/web/worker-exports.toml",
+]
+do = [
+  "build through the one recipe and the one xtask command",
+  "check the wasm-bindgen version before writing output",
+  "gate the gzip size and keep pkg/ ignored",
+]
+never = [
+  "add a second build script, a Makefile target or a Vite wasm plugin",
+  "commit pkg/ or ship a source map",
+  "let a size breach warn instead of fail",
+]

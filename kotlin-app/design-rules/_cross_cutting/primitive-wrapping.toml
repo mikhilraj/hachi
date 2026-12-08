@@ -1,0 +1,227 @@
+# ============================================================
+# CROSS-CUTTING RULE: Primitive Wrapping
+# ============================================================
+# Applies to: every Kotlin file of the app build. Kernel types stay typed inside the app; a raw
+# String or Long appears only at the two edges that cannot carry a type: a navigation route
+# argument and a SavedStateHandle entry.
+# Source: kotlin-app.md §1 (the shared vocabulary), §3.2, §4.1 (navigation, state), §4.6;
+# _cross_target contracts/shared-vocabularies.toml [values] and its [unknown_rule].
+
+[metadata]
+rule_id = "primitive-wrapping"
+layer = "cross_cutting"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+related_rules = ["type-system/sealed-hierarchies", "naming/type-naming"]
+
+[rule]
+name = "Do not unwrap a kernel type; a primitive lives only at the navigation and saved-state edge"
+description = """
+Money, Timestamp, an id, an error code and a language tag are kernel types from :sdk:kernel, and
+they stay typed through the ViewModel, the mapper, the formatter and the SDK call (D5). Unwrapping
+one into a String or a Long field loses the unit, the validation and the one spelling of the
+value. Two edges cannot carry the type: a @Serializable Navigation 3 NavKey argument and a
+SavedStateHandle entry for saveable form state, both primitives by construction. A primitive crosses
+those edges only, including the Hilt factory call. A Route and its ViewModel wrap an id
+before using it, and a ViewModel also wraps any SavedStateHandle form state before it
+reaches a surface or a UiState.
+"""
+
+# ============================================================
+# THE KERNEL TYPES AND THEIR APP TREATMENT
+# ============================================================
+
+[types]
+rule = "The type is imported from :sdk:kernel and used as it is; the app never declares a second type for the same value, a 'raw' variant or a mapper that drops the wrapper."
+
+[types.money]
+type = "Money(minorUnits: Long, currency: CurrencyCode)"
+in_ui_model = "already formatted, through :core:ui's MoneyFormatter: the UiModel holds amountText: String and never minorUnits"
+never = "a Double, a Float, a Long minor-units field in a UiModel, an amount as a String built by concatenation"
+formatting = "MoneyFormatter.format(money, locale): £123,456.78, Latin digits with [market] formatting_locale grouping; the currency comes from CurrencyCode, never a literal"
+display_rule = "A UiModel that shows money carries the formatted text; a UiModel that must compare money carries the kernel Money. Both in one UiModel is a smell: pick the concern."
+
+[types.timestamp]
+type = "Timestamp(unixMillis: Long)"
+in_ui_model = "a display String through a formatter (RelativeTimeFormatter: '2 min ago'; an absolute formatter for a ledger entry)"
+never = "a raw Long in a UiState, a java.time type in a UiState or UiModel, System.currentTimeMillis() in presentation"
+conversion = "the only conversion to java.time happens inside a formatter (:core:ui/formatting), with the app's locale and the market's time zone; :app provides Clock (JvmClock) for 'now'"
+
+[types.ids]
+type = "LoanId, RunId, ApprovalId, QuestionId, ReceiptId, CorrelationId, DeviceId (value classes over hyphenated uuid text)"
+in_ui_model = "the id's value as a stable key: key = loanId.value; never re-parsed or re-formatted in the UI"
+route_argument = "the id's String value on the @Serializable NavKey, re-wrapped at the Navigation 3 entry/Route (ApprovalId(key.approvalId), LoanId(key.loanId)) and wrapped again inside the Hilt-assisted ViewModel"
+never = "a String parameter named loanId on a public function where LoanId exists, two ids in one String, an id composed for display"
+
+[types.error_code]
+type = "ErrorCode (registry code) and the generated ErrorCodes object"
+use = "the ViewModel and ErrorMessageMapper key on the code; the message is error_{code_lower}, never the backend's message field"
+never = "an error code compared as a numeric status, a raw String code invented in the app, a message shown from SdkError"
+
+[types.language]
+type = "LanguageTag (BCP-47; sr-Latn is the Latin-script variant)"
+use = """
+the first-run SdkConfig.languageTag, the current Account.language the picker shows and sets
+through Account.setLanguage(tag), a per-loan language tag, and Account.supportedLanguages for the
+picker list; the display name is a
+resource keyed by tag or Locale.getDisplayName
+"""
+never = "an app enum of languages, a compiled-in supported list, a lower-cased tag"
+
+[types.duration]
+type = "DurationMillis"
+use = "a duration the SDK reports (a resend delay) stays typed until a formatter turns it into text"
+never = "a raw Long 'seconds' field, a duration recomputed in the app when the SDK supplies it"
+
+[types.booleans]
+rule = "A Boolean in a UiState is allowed only for an independent flag (isLoading, canRetry, hasMore). An exclusive state is a sealed variant, never two booleans or a nullable."
+example = "Loaded / Loading / Empty / Error are four variants of a sealed UiState, not isLoading + isEmpty + errorMessage."
+
+# ============================================================
+# THE TWO EDGES
+# ============================================================
+
+[edges.navigation]
+kind = "a @Serializable route key's constructor parameters"
+allowed = "String, Int, Long, Boolean (primitives and String only; a route key is a data object without arguments when the screen needs none)"
+rule = "The route key carries the id's text or a flag, never a kernel type; @Serializable on a kernel value class would put the kernel's serialization form into the app's navigation contract."
+re_wrap = "The Navigation 3 entry/Route re-wraps the primitive once (`ApprovalId(key.approvalId)`, `LoanId(key.loanId)`) for the Route. The generated Hilt factory takes the primitive value, which the ViewModel wraps before use."
+example = "@Serializable public data class RenewalDetailKey(public val approvalId: String) : NavKey"
+
+[edges.saved_state]
+kind = "SavedStateHandle entries (saveable form/UI state, never Navigation 3 NavKey arguments)"
+allowed = "String, Int, Long, Boolean, StringArrayList"
+rule = "The keys are constants (e.g. RenewalsPresentationConstants.KEY_REVIEWED); values are stored as primitives and restored in the ViewModel."
+never_saved = "an OTP, a device token, a payment credential, a receipt, a transcript or any PII (security-and-privacy.toml); a large object graph"
+process_death = "What is saved must be enough to restore the screen: an id to re-read from the SDK, plus what the user typed. No SDK model is saved."
+
+# ============================================================
+# UI MODELS AND UI STATE
+# ============================================================
+
+[ui_models]
+display_strings = "A UiModel holds display-ready Strings: formatted money, a localized status label, a relative time, a masked identifier."
+stable_keys = "A lazy list item's key is the id's value as a String: stable across refreshes and process death."
+no_kernel_in_ui_model = "A UiModel does not hold a kernel type that still needs a formatter, and does not hold a surface type."
+immutable = "@Immutable on every UiModel and UiState; collections as ImmutableList/ImmutableMap."
+
+[ui_state]
+typed_where_shown = "A UiState may hold a kernel type when the screen renders it through a formatter it injects (a Money field in a top-up form). It may not hold a surface model."
+no_optional_primitive = "A nullable String that means 'absent' is null and not \"\"; a Long that means 'unset' is a sealed variant or a default, never -1."
+unknown_values = "An UNKNOWN kernel enum entry is rendered generically; never mapped to a guessed variant (shared-vocabularies.toml [unknown_rule])."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this value typed, or did I unwrap it?"
+check = """
+✅ A surface call takes the kernel type: Circulation.approveStep(approvalId), Circulation.denyStep(approvalId)
+✅ A formatter takes the kernel type and returns a String; the UiModel holds the String
+✅ A NavKey carries primitives (wrapped at the entry and in the assisted ViewModel); SavedStateHandle carries saveable primitives
+✅ A UiState Boolean is an independent flag; exclusive states are sealed variants
+✅ An id's value is a stable key; never re-parsed or composed in the UI
+❌ Never: minorUnits: Long in a UiModel, a raw Long timestamp in a UiState, two ids in one String,
+   a String language enum, an error message shown from SdkError
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// The NavKey and the assisted factory carry text; the ViewModel wraps it in ApprovalId.
+@Serializable
+public data class RenewalDetailKey(public val approvalId: String) : NavKey
+
+@HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
+internal class RenewalDetailViewModel @AssistedInject constructor(
+    @Assisted approvalId: String,
+    private val agent: Circulation,
+    private val mapper: RenewalUiMapper,
+    private val errorMessages: ErrorMessageMapper,
+    private val logger: Logger,
+) : ViewModel() {
+
+    @AssistedFactory
+    internal interface Factory {
+        fun create(approvalId: String): RenewalDetailViewModel
+    }
+
+    private val approvalId: ApprovalId = ApprovalId(approvalId)
+
+    /** The content state - one variant per ApprovalKind, plus Loading, Expired and Failed */
+    private val contentState =
+        MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+
+    /** The decision guard - its own flow, so a content emission cannot clear it */
+    private val submitting = MutableStateFlow(false)
+
+    val uiState: StateFlow<RenewalDetailUiState> = combine(contentState, submitting) {
+            state,
+            submitting,
+        ->
+        state.withSubmitting(submitting)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        RenewalDetailUiState.Loading,
+    )
+
+    fun onEvent(event: RenewalDetailUiEvent) {
+        when (event) {
+            RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
+            RenewalDetailUiEvent.HoldConfirmed -> confirm()
+            RenewalDetailUiEvent.DenyClicked -> deny()
+            RenewalDetailUiEvent.RetryClicked -> observe()
+        }
+    }
+
+    private fun markReviewed() {
+        contentState.update { state -> state.withReviewed() }
+    }
+
+    private fun confirm() {
+        if (!submitting.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                when (val result = agent.approveStep(approvalId)) {
+                    is Outcome.Ok -> Unit
+                    is Outcome.Err -> contentState.update { state ->
+                        state.withError(errorMessages.toUiText(result.error))
+                    }
+                }
+            } finally {
+                submitting.value = false
+            }
+        }
+    }
+}
+
+// The UiModel holds what the screen shows, not the kernel value it came from.
+@Immutable
+internal data class RenewalAmountUiModel(
+    val amountText: String,          // formatted by MoneyFormatter, never built by concatenation
+    val payeeText: String,
+    val maskedIdentifier: String,
+)
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+]
+
+[data]
+market = ".code-generation-config/product/contracts/market.toml"
+required_market = ["market.formatting_locale"]

@@ -1,0 +1,156 @@
+# ============================================================
+# CROSS-CUTTING RULE: Native libraries
+# ============================================================
+# Applies to: android/sdk/shared/ffi/infrastructure/ and the packaging of lib{project}_core.so.
+# Authority: stack/_blueprints/kotlin-sdk.md §2.2, §5.1, §7.2 `native-libraries`, §10 D13/D14;
+# _cross_target folder-structures/generated/artefacts.toml [android] and its [[artefacts]] row
+# for the native libraries.
+# The `.so` is a build input, never a committed file: CI builds it, Gradle packages it, and
+# checkNativeLibraries checks its size, its alignment and its ABI set.
+# ============================================================
+
+[metadata]
+rule_id = "native-libraries"
+category = "ffi"
+severity = "error"
+applies_to = ["infrastructure", "gradle"]
+version = "1.0.0"
+
+[rule]
+name = "One native library per ABI, built outside Gradle, 16 KB-aligned, size-budgeted"
+description = """
+`just build-sdk-android` runs `cargo ndk` in `sdk/` and writes
+`android/sdk/shared/ffi/infrastructure/src/main/jniLibs/{abi}/lib{project}_core.so` for each ABI. The file is
+git-ignored and CI-built; Gradle only packages it, and no `rust-android-gradle` plugin or
+bindgen runs at build time. `checkNativeLibraries` (part of `just lint`'s android fan-out)
+asserts the per-ABI size budgets, the 16 KB page alignment of every packaged `.so` including JNA's,
+and that only the declared ABIs are present. `NativeCore.load()` compares the version and maps
+a mismatch to `SDK_API_MISMATCH`.
+"""
+
+# ============================================================
+# THE BUILD
+# ============================================================
+
+[build]
+recipe = "just build-sdk-android"
+command = "cd sdk && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 -o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs build --release -p {project}-core"
+owner = "sdk/ (rust-sdk); kotlin-sdk consumes the output"
+abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+emulator_only = ["x86_64"]
+never = ["a Gradle task that invokes cargo", "a committed .so", "a second native library", "an ABI not in the list"]
+gitignore = ".gitignore ignores jniLibs/, never *.so"
+
+[layout]
+path = "android/sdk/shared/ffi/infrastructure/src/main/jniLibs/{abi}/lib{project}_core.so"
+packaging = "the {project}.sdk.ffi plugin's jniLibs block; no other project packages native code"
+name = "lib{project}_core.so, from sdk/uniffi.toml's cdylib_name = \"{project}_core\""
+first_load = "NativeCore.load() touches the generated library handle once, during NativeLibraryPhase"
+
+[checks]
+task = "checkNativeLibraries ({project}.sdk.ffi), run by just lint and the android CI job"
+size = "so_size_budget_bytes cited by key from generated/artefacts.toml [android] (per-ABI hard-gate table for stripped lib{project}_core.so with SQLCipher, L-14 amended on 28th-Oct-2026; never restated as local byte literals — a re-budget is a ledger change in artefacts.toml, and each ABI is measured against its own entry)"
+alignment = "page_alignment_bytes cited from generated/artefacts.toml [android] (16 KB); every packaged .so, JNA's included, reports LOAD alignment 0x4000"
+jna = "the JNA release pinned in the catalog is 16 KB-aligned (5.17 or later)"
+abis = "exactly the three declared ABIs; a stray ABI fails"
+not_commit = "a committed .so fails the check and the drift CI"
+command = "llvm-readelf -l lib{project}_core.so | grep LOAD -> alignment 0x4000 on every segment"
+
+[version]
+function = "sdkApiVersion()"
+expected = "EXPECTED_SDK_API_VERSION in NativeCore.kt"
+failure = "ErrorCodes.SDK_API_MISMATCH -> CoreError.Incompatible -> SdkState.Failed(SdkError.CoreIncompatible)"
+drift = "just check-drift compares the Rust SDK_API_VERSION with the Kotlin expectation"
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "no-committed-so"
+pattern = '\.so$|\.a$'
+scope = "tracked files"
+command = "git ls-files | grep -E '\\.so$|\\.a$'"
+expectation = "no hit: built libraries are never committed"
+
+[[scan_greps]]
+id = "gitignore-output-paths"
+pattern = 'jniLibs|c/lib'
+scope = ".gitignore"
+command = "grep -n 'jniLibs\\|c/lib' .gitignore"
+expectation = "both output paths are ignored; no *.so pattern"
+
+[[scan_greps]]
+id = "no-gradle-native-build"
+pattern = 'externalNativeBuild|rust-android-gradle|uniffi-bindgen'
+scope = "android/sdk/**/build.gradle.kts, android/build.gradle.kts"
+command = "grep -rnE 'externalNativeBuild|rust-android-gradle|uniffi-bindgen' android --include='*.kts'"
+expectation = "no hit: Gradle packages jniLibs, it does not build them"
+
+[[scan_greps]]
+id = "alignment-check-present"
+pattern = 'page_alignment_bytes|0x4000|alignment'
+scope = "build-logic/convention/src/main/kotlin/sdk/**"
+command = "grep -rnE 'page_alignment_bytes|0x4000|alignment' android/build-logic/convention/src/main/kotlin/sdk --include='*.kt'"
+expectation = "checkNativeLibraries asserts the alignment on every packaged .so, JNA included"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // a .so committed to the repo
+android/sdk/shared/ffi/infrastructure/src/main/jniLibs/arm64-v8a/lib{project}_core.so
+❌ // a Gradle plugin that builds Rust at configuration time
+plugins { id("org.mozilla.rust-android-gradle.rust-android") }
+❌ // a fourth ABI
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 -o ... build
+❌ // a local size budget in a module
+val maxSize = 4 * 1024 * 1024
+"""
+
+good = """
+✅ // the one recipe, outside Gradle
+✅ cd sdk && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \\
+✅     -o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs build --release -p {project}-core
+✅ // the plugin only packages
+✅ android { packaging { jniLibs { useLegacyPackaging = false } } }
+✅ // the check reads each ABI's budget entry
+✅ val budget = artefacts.android.soSizeBudgetBytes.getValue(abi)   // per-ABI (L-14)
+✅ check(strippedSize <= budget) { "lib{project}_core.so over its $abi budget" }
+"""
+
+[examples.packaging]
+code = """
+// android/sdk/shared/ffi/infrastructure/src/main/jniLibs/ (git-ignored, CI-built)
+//   arm64-v8a/lib{project}_core.so
+//   armeabi-v7a/lib{project}_core.so
+//   x86_64/lib{project}_core.so        (emulator only)
+//
+// checkNativeLibraries: three ABIs, each at or under its own so_size_budget_bytes entry, each LOAD
+// segment 0x4000-aligned, JNA's own .so aligned too, and no .so tracked by git.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is the `.so` built only by just build-sdk-android, never by Gradle?
+✅ Are exactly the three declared ABIs packaged in jniLibs/{abi}/?
+✅ Is each ABI's size budget cited from artefacts.toml [android], as decided (L-14)?
+✅ Is every packaged .so, JNA included, 16 KB page-aligned?
+✅ Is no .so or .a committed, and does .gitignore name both output paths?
+✅ Does NativeCore.load() compare sdkApiVersion() with the expectation?
+✅ Does just check-drift compare the Rust and Kotlin version constants?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+]

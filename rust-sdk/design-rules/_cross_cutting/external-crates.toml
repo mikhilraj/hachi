@@ -1,0 +1,422 @@
+# ============================================================
+# CROSS-CUTTING RULE: External Crates
+# ============================================================
+# Applies to: ALL LAYERS
+#
+# The per-layer lists below are expressed in OWNER terms: an external crate is
+# named only inside its owner crate (crates/shared/{capability}/{layer}/, package
+# shared-{capability}-{layer}); every other crate imports the owner's first-party
+# facade (shared_{capability}_{layer}::...). The three named exceptions are
+# thiserror (any crate), uniffi (presentation crates and the root only) and
+# wasm-bindgen (crates/shared/wasm/presentation only, S1). The firewall itself
+# is external-dependency-wrapping's, cited, never restated.
+
+[metadata]
+rule_id = "external-crates"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "External Crate Restrictions by Layer"
+description = """
+Each layer has a strict external dependency rule, and every external crate has
+exactly one owner crate in this workspace (gated in crates/shared/{capability}/infrastructure/
+behind domain ports and application bridges, S-65). Domain names no external crate
+but thiserror; application adds only shared-{capability}-{domain,application} ports
+(never infrastructure and never serde); infrastructure may reach any capability owner;
+presentation adds uniffi (or wasm-bindgen in shared-wasm-presentation only); the root
+adds uniffi for setup_scaffolding!. A raw crate name outside its owner, or a banned
+crate anywhere, fails `cargo xtask check`.
+"""
+firewall = """
+external-dependency-wrapping.toml is authoritative for every layer (a _cross_target rule is
+cited by path, never copied). Its invariant: the only `use <external>` and the only Cargo.toml
+entry for it live in that crate's owner; the three named exceptions are thiserror, uniffi and
+wasm-bindgen.
+"""
+pinning = """
+Every external version is pinned once in sdk/Cargo.toml [workspace.dependencies]; an owner's
+Cargo.toml takes it as `<crate>.workspace = true`.
+"""
+
+# ============================================================
+# BY LAYER (owner terms)
+# ============================================================
+
+[domain]
+allowed = ["thiserror", "shared-kernel-domain", "shared-api-domain", "shared-{module}-domain", "shared-{capability}-domain (domain ports only, e.g. shared-secrets-domain, L-145)"]
+forbidden = [
+    "any *-infrastructure or *-presentation crate (including shared-secrets-infrastructure)",
+    "shared-serialization-presentation, shared-serialization-infrastructure",
+    "shared-api-application, shared-api-infrastructure, shared-api-presentation",
+    "any raw external crate except thiserror",
+]
+rationale = """
+Domain is pure std/core/alloc device logic. Its only non-std dependencies are
+thiserror (derive), shared-kernel-domain (Timestamp, Money, Clock, IdFactory, BoxFuture,
+KernelError), shared-api-domain (the read-only vocabulary and the ERR_*
+registry), other shared-{module}-domain crates and shared-{capability}-domain ports
+(never any *-infrastructure crate). Ids are [u8; 16] newtypes minted through the
+kernel IdFactory; time is Timestamp read through Clock; money is integer minor
+units. Fingerprinting is application work because its digest comes through the injected
+shared_hash_domain::ContentHasher port (implemented by shared-hash-infrastructure).
+"""
+
+[application]
+allowed = [
+    "thiserror",
+    """
+domain ports and application bridges only: shared-async-{domain,application}, shared-id-{domain,application},
+shared-observability-{domain,application}, shared-hash-domain, shared-secrets-{domain,application} (L-145);
+NEVER shared-serialization-* (domain/application never touch serde; S-65)
+""",
+    "shared-kernel-domain",
+    "shared-api-domain",
+    "shared-api-application",
+    "shared-{module}-domain / -application",
+]
+forbidden = [
+    """
+any *-infrastructure crate (including shared-async-infrastructure, shared-id-infrastructure,
+shared-observability-infrastructure, shared-hash-infrastructure, shared-secrets-infrastructure,
+shared-sqlite-infrastructure, shared-http-infrastructure, shared-websocket-infrastructure,
+shared-image-infrastructure, shared-codec-infrastructure, shared-signature-infrastructure,
+shared-native-infrastructure)
+""",
+    "any *-presentation crate",
+    "shared-serialization-presentation, shared-serialization-infrastructure (domain/application never touch serde; S-65)",
+    "shared-api-infrastructure, shared-api-presentation (wire crates)",
+    "any raw external crate except thiserror",
+]
+rationale = """
+Application orchestrates a use case and reaches every external capability
+strictly through domain ports and application bridges (never infrastructure and
+never serde, S-65). rules-application is the exception with no capability crate
+at all: the deterministic-policy rule allows no I/O, no clock and no
+randomness.
+"""
+
+[infrastructure]
+allowed = [
+    "thiserror",
+    "any capability crate shared-{capability}-{domain,application,infrastructure}",
+    "shared-kernel-domain",
+    "shared-api-domain",
+    "shared-api-application",
+    "shared-serialization-infrastructure",
+    "shared-api-infrastructure (ONLY in shared-gateway-infrastructure; same-layer infrastructure -> infrastructure, S-66)",
+    "shared-{module}-domain / -application / -infrastructure",
+]
+forbidden = [
+    "any raw external crate except thiserror outside its owner",
+    "any *-presentation crate (including shared-api-presentation and shared-serialization-presentation; zero infrastructure -> presentation exceptions, S-66)",
+    "shared-api-infrastructure outside shared-gateway-infrastructure",
+    "uniffi, wasm-bindgen",
+]
+rationale = """
+Infrastructure implements I/O but under the firewall each external crate still
+has one owner. A module's infrastructure uses the facade
+(shared_sqlite_infrastructure::rusqlite::..., shared_http_infrastructure::reqwest::..., shared_async_infrastructure::tokio::...)
+and never the crate. The one wire-crate importer is
+shared-gateway-infrastructure (layer-dependencies.toml [wire_contract_crate]).
+"""
+
+[presentation]
+allowed = [
+    "thiserror",
+    "uniffi (the second named exception: UniFFI presentation crates and root only)",
+    "wasm-bindgen (the third named exception: shared-wasm-presentation ONLY, S1)",
+    "shared-common-presentation",
+    "shared-serialization-presentation (in shared-cabi-presentation ONLY, for C-ABI UTF-8 JSON records)",
+    "shared-async-application",
+    "shared-id-application",
+    "shared-observability-application",
+    "shared-secrets-application (credential fields, L-145, and the Secret through which shared-cabi-presentation's {c_prefix}_buf_free zeroizes a released buffer, L-83)",
+    "shared-api-application",
+    "{module}-application and shared-{module}-application (strict presentation -> application ONLY; NEVER any *-domain or *-infrastructure crate, S-65)",
+]
+forbidden = [
+    "any *-domain crate ({module}-domain, shared-kernel-domain, shared-api-domain, shared-*-domain)",
+    "any *-infrastructure crate (including shared-*-infrastructure and shared-serialization-infrastructure)",
+    "shared-api-presentation, shared-api-infrastructure",
+    "any other raw external crate",
+]
+rationale = """
+A presentation crate adapts the FFI to the application. uniffi is allowed because
+its macros expand to ::uniffi:: paths and each exporting crate runs its own
+setup_scaffolding!. shared-cabi-presentation (the C ABI) is the one presentation crate
+without uniffi: it never names it, never names libc (core::ffi supplies the C
+integer types), and imports every {module}-application facade but no
+infrastructure crate.
+"""
+
+[root]
+allowed = ["thiserror", "uniffi"]
+forbidden = [
+    "any contracts crate in its own [dependencies]",
+    "any other raw external crate",
+]
+rationale = """
+The root package {project}-core uses uniffi for
+uniffi::setup_scaffolding!("{project}_core") and the {Project}Core object in
+src/core.rs, and thiserror for BootstrapError. Every other dependency is a
+first-party sdk crate; the six consumed contracts crates are reached only through
+re-exports (shared-api-presentation is never declared or imported in sdk/, S-66). Owner crates are first-party and the composition root is one of
+their named consumers (folder-structures/dependency_owner.toml [structure]
+consumers): bootstrap builds the async runtime and installs the crypto
+provider and the log subscriber through them, so the root may name an owner
+crate, never the external crate it wraps (L-141).
+"""
+
+# ============================================================
+# OWNER CRATES (rust-sdk §5)
+# ============================================================
+# Every capability is a DDD shared module crates/shared/{capability}/{domain,infrastructure}/ (plus application/ when presentation consumes it; S-65). Its infrastructure/ crate is
+# the single place its external crates are named, and it wraps them behind the
+# declared facade; consumers use the facade only.
+
+[owners]
+shared-async-infrastructure = """
+tokio (rt-multi-thread, sync, time, macros) and tokio-util: the one runtime, channels, timers,
+spawn_blocking, CancellationToken
+"""
+shared-id-infrastructure = """
+uuid (v4, getrandom): [u8; 16] id minting and hyphenated parse/format; UuidIdFactory is the
+one IdFactory implementation
+"""
+shared-sqlite-infrastructure = """
+rusqlite (bundled-sqlcipher-vendored-openssl): the encrypted store, repositories and
+migrations
+"""
+shared-http-infrastructure = """
+reqwest (no default features; rustls-tls-webpki-roots, gzip, json, multipart; no http2): the HTTPS
+backend client
+"""
+shared-websocket-infrastructure = """
+tokio-tungstenite (no default features; connect, rustls-tls-webpki-roots) and futures-util (its
+StreamExt): the instruction stream
+"""
+shared-observability-infrastructure = """
+tracing and tracing-subscriber: spans, the redacting layer, the LogSink forwarding and the
+bounded redacted ring
+"""
+shared-image-infrastructure = """
+image (no default features; jpeg for the encoder only): resize, crop, line drawing, glyph
+blit, JPEG encode of host pixels; no decoders
+"""
+shared-codec-infrastructure = """
+audiopus (the encoder feature; libopus vendored at the native build layer under
+LIBOPUS_STATIC=1) and ogg: Opus-in-Ogg encoding of 16 kHz mono PCM at 48 kHz internally
+"""
+shared-hash-infrastructure = """
+blake3: the stable ScreenFingerprint, route keys and decision-cache keys; never an idempotency
+key
+"""
+shared-secrets-infrastructure = """
+zeroize: Secret<T> for the database key and the device_token wherever infrastructure holds it
+"""
+shared-signature-infrastructure = """
+ed25519-dalek 3.0.0, verification only (`alloc`, no signing keys, no key generation): verifies a
+route certificate against a compiled ROUTE_ROOT_KEYS slot and a route body signature over the
+canonical bytes. The crate is pinned once in sdk/Cargo.toml [workspace.dependencies]; the owner
+exposes `verify_ed25519(public_key, message, signature) -> bool` and the two compiled root
+slots, and never re-exports a dalek type
+"""
+shared-native-infrastructure = """
+cc ([build-dependencies]) compiling c/src/**; DEFERRED, created at the first hot-path
+admission of hand-written C (L-82)
+"""
+note = """
+Owner names are not shared with rust-backend except where both wrap the same crate behind the
+same facade core: shared-async-infrastructure, shared-id-infrastructure, shared-observability-infrastructure and shared-http-infrastructure.
+shared-sqlite-infrastructure, shared-websocket-infrastructure, shared-image-infrastructure, shared-codec-infrastructure, shared-hash-infrastructure, shared-secrets-infrastructure and
+shared-signature-infrastructure exist only here. shared-signature-infrastructure is a tier-1 owner (verify only), added by the
+agent-split; it is neither a DDD module nor a place for signing code.
+"""
+
+[not_owners]
+thiserror = """
+a named exception: direct dependency of any crate in any layer, because its derive output
+references ::thiserror:: paths
+"""
+uniffi = """
+a named exception scoped to UniFFI presentation crates and the root: its macros expand to ::uniffi::
+paths and cannot be redirected through a facade
+"""
+wasm-bindgen = """
+a named exception scoped to crates/shared/wasm/presentation (shared-wasm-presentation) ONLY: its
+#[wasm_bindgen] attribute expands to ::wasm_bindgen:: paths and cannot be redirected through a facade (S1)
+"""
+note = """
+cbindgen, wasm-bindgen-cli, wasm-opt and uniffi's cli feature are tool dependencies of sdk/xtask,
+not ownership: no product crate names them.
+"""
+
+[never_re_exported]
+items = [
+    "the image crate and any image codec (shared-image-infrastructure returns its own Image and ImageError)",
+    "tungstenite and rustls types (shared-websocket-infrastructure exposes WsStream, WsMessage and WsError)",
+    "audiopus and ogg types (shared-codec-infrastructure exposes OpusEncoder, OggWriter and CodecError)",
+    "blake3 (shared-hash-domain exposes the pure-std ContentHasher port; shared-hash-infrastructure implements Blake3ContentHasher plus digest32 and Hasher)",
+]
+rule = """
+An owner that re-exports a wrapped crate's types leaks the dependency across the firewall; the
+facade surface in external-dependency-wrapping.toml [owner_facades] is exhaustive.
+"""
+
+# ============================================================
+# EXCLUDED FROM THE FIREWALL SCAN
+# ============================================================
+
+[excluded]
+sdk_xtask = """
+sdk/xtask/ is a workspace member and a dependency of nothing: it names cbindgen, uniffi
+(feature cli), toml and walkdir directly, and is outside the firewall's scan roots.
+"""
+sdk_fuzz = """
+sdk/fuzz/ is the cargo-fuzz package (its own [workspace], excluded from the members): it names
+libfuzzer-sys, a dependency of nothing, and stays in the compliance scan roots as test code.
+"""
+contracts = """
+../contracts/ is another workspace with its own config; the sdk consumes it only through the
+six [workspace.dependencies] path entries (contracts/ holds seven crates; shared-api-presentation
+is backend/xtask-only and never declared or imported in sdk/, S-66).
+"""
+
+# ============================================================
+# BANNED ANYWHERE IN sdk/
+# ============================================================
+
+[banned]
+items = [
+    "anyhow (errors are thiserror enums)",
+    "async-trait (async traits use RPITIT; BoxFuture from shared-kernel-domain where dyn is needed)",
+    "jni, ndk, ndk-glue, android_logger (no Android framework access from Rust)",
+    "log named directly (structured logging goes through shared-observability-infrastructure)",
+    """
+openssl, native-tls, aws-lc-rs named directly (the vendored OpenSSL inside rusqlite's feature
+is never named)
+""",
+    "rustls-native-certs, rustls-platform-verifier (TLS trust is the bundled webpki-roots, D25)",
+    "rayon (the one tokio runtime and its blocking pool are the only threads)",
+    "lazy_static, once_cell (std LazyLock / OnceLock)",
+    "tokio with the full feature",
+    "reqwest with its default features",
+    "image with its default features",
+    "serde or serde_json outside contracts/ (infrastructure uses shared_serialization_infrastructure; shared-cabi-presentation uses shared_serialization_presentation; domain and application never touch serde)",
+    "a second uniffi.toml (sdk/uniffi.toml is the one bindings config)",
+    "f32 or f64 in any UniFFI record or C payload",
+    "a [features] table outside sdk/Cargo.toml (the one feature is the root cabi)",
+    "async_runtime = on any export (the owned runtime dispatches, never async-compat's)",
+    """
+std::thread::spawn outside shared-async-infrastructure, and libc outside an owner (shared-cabi-presentation uses
+core::ffi)
+""",
+    """
+an exported extern \"C\" function outside shared-cabi-presentation, or an unsafe extern \"C\"
+import block outside shared-native-infrastructure (deferred, L-82)
+""",
+]
+model_provider = """
+any model-provider or AI SDK crate: the words are not respelled here. The scan reads
+_cross_target model-opacity.toml [grep_patterns] provider_words, its single owner; the
+provider list is product data (product/contracts/providers.toml).
+"""
+banned_names = [
+    "DeviceSigner",
+    "refresh_token",
+    "SUPPORTED_LANGUAGE_TAGS",
+    "ERR_CODE_",
+    "ENDPOINT_",
+    "ENVIRONMENT_BASE_URLS",
+    "shared-transport",
+]
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+command = "cargo xtask check"
+checks = """
+- grep every Cargo.toml and .rs under sdk/ for a crate name outside its owner
+  (thiserror, uniffi and wasm-bindgen excepted at their sanctioned sites)
+- validate sdk/dependency-owners.toml against the manifests, external_owners
+  included (../contracts/crates/shared/serialization/presentation and
+  ../contracts/crates/shared/serialization/infrastructure)
+- fail a banned crate or name anywhere in the scan roots
+- fail a raw crate name in a domain, application or presentation crate
+- skip sdk/xtask/ and sdk/fuzz/ (a dev tool and a fuzz package, neither a
+  dependency of the product)
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "May this crate be named here?"
+checks = """
+domain: anything other than std/core/alloc, thiserror, shared-kernel-domain,
+  shared-api-domain, shared-{module}-domain or shared-{capability}-domain? ❌ FORBIDDEN
+application: naming any raw external crate except thiserror, or naming ANY *-infrastructure
+  crate, *-presentation crate, shared-serialization-*, shared-api-infrastructure or
+  shared-api-presentation? ❌ Use shared-{capability}-{domain,application} ports only
+infrastructure: naming an external crate (except thiserror) outside its owner, or naming
+  ANY *-presentation crate (including shared-api-presentation and shared-serialization-presentation)?
+  ❌ Use shared_{capability}_infrastructure::... and shared_serialization_infrastructure
+presentation: naming any *-domain crate, any *-infrastructure crate, shared-serialization-infrastructure,
+  shared-api-presentation, shared-api-infrastructure, or an external crate other than thiserror,
+  uniffi (or wasm-bindgen in shared-wasm-presentation only)? ❌ FORBIDDEN
+root: naming a raw external crate (other than thiserror/uniffi) or declaring a contracts crate
+  in its own [dependencies]? ❌ Reach contracts through sdk re-exports
+anywhere: a banned crate or a re-exported image/codec/tungstenite/audiopus/
+  blake3 type? ❌ FORBIDDEN
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+infrastructure_reaches_serde_through_the_owner = """
+❌ FORBIDDEN — an infrastructure crate naming serde directly (or an application crate touching
+   serde at all):
+// sdk/crates/shared/gateway/infrastructure/src/adapters/https_gateway_adapter.rs
+use serde::Serialize;
+
+✅ REQUIRED — infrastructure reaches serde strictly through the contracts owner's facade
+// (and application NEVER touches serde or shared-serialization-*, S-65):
+// sdk/crates/shared/gateway/infrastructure/src/adapters/https_gateway_adapter.rs
+use shared_serialization_infrastructure::Encode;
+"""
+
+domain_reaches_ids_through_the_kernel = """
+❌ FORBIDDEN — a domain crate naming uuid or tokio:
+// sdk/crates/circulation/domain/src/models/aggregates/circulation_run.rs
+use uuid::Uuid;
+use tokio::time::Instant;
+
+✅ REQUIRED — the kernel contracts:
+use shared_kernel_domain::{IdFactory, LoanId, Timestamp};
+// RunId is minted through IdFactory; time arrives as Timestamp from Clock.
+"""
+
+owner_wraps_its_crate = """
+❌ FORBIDDEN — leaking a wrapped type across the seam:
+// sdk/crates/shared/hash/infrastructure/src/lib.rs
+pub use blake3::Hasher;
+
+✅ REQUIRED — a first-party facade:
+// sdk/crates/shared/hash/infrastructure/src/lib.rs
+pub fn digest32(bytes: &[u8]) -> [u8; 32] { /* blake3 inside */ }
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+]

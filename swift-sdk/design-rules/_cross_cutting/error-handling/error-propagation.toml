@@ -1,0 +1,379 @@
+# ============================================================
+# CROSS-CUTTING RULE: ERROR PROPAGATION
+# ============================================================
+# Applies to: every call edge from the domain to a surface, and the one edge from Swift to Rust.
+# swift-sdk.md section 3.4, section 4.5; L-29; the error-code registry.
+# Authority: stack/_blueprints/swift-sdk.md section 3.4, section 4.4, section 4.5 and section 9;
+# _cross_target contracts/uniffi-contract.toml [errors] and contracts/error-code-registry.toml.
+# One direction, one mapping per step, and the registry code unchanged from the Rust error to
+# the host's SdkError. A generated error never leaves the bridge, a CoreError never leaves the
+# domain/application seam (SharedCoreApplication maps CoreError -> CoreFailure, S-68), no *Domain
+# error ever reaches an *Api target, and a host never sees a message the SDK built.
+# The Kotlin rule's Gradle project names and its sealed-class and companion-object form have no
+# Swift twin: a SwiftPM target path and an enum case replace them, and nothing else changes.
+
+[metadata]
+
+rule_id = "error-propagation"
+
+layer = "cross_cutting"
+
+category = "error-handling"
+
+severity = "error"
+
+applies_to = ["domain", "application", "infrastructure", "api", "kernel"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+
+]
+
+[rule]
+
+name = "Result inside, throws at the public edge, codes unchanged at every hop"
+
+description = '''
+Internally there is one result type: Swift `Result<T, E>`. A domain operation returns
+`Result<T, {Module}Error>`, a technical contract returns `Result<T, PortError>`, an application
+call returns `Result<T, ApplicationError>`, and a public api member is `async throws -> T` and
+throws `SdkError`, never `SdkResult`. `SdkResult<T>` is a typealias a host may store, not the
+calling convention. `CancellationError` always propagates and is never mapped. The strict
+non-skipping mapping chain (S-68) is generated error -> `CoreError` (`SharedCoreDomain`, the only
+place that sees a generated error) -> `CoreFailure` (`SharedCoreApplication`) -> `ApplicationError`
+(`{Module}Application`, never exposing `{Module}Error` or `CoreError` on its cases) -> `SdkError`
+(`{Module}Api`); a registry code travels unchanged, and the one error Swift raises toward Rust is
+the generated controller error.
+
+A failure raised in Rust crosses the bridge as a generated error case. The bridge's error mapper
+turns it into `CoreError`; `{swift_module_prefix}SharedCoreApplication` maps `CoreError` into
+`CoreFailure`; the module application wraps `CoreFailure` in `ApplicationError` (and maps
+`{Module}Error` inside `ApplicationError.from(_:)` into application-owned cases using only Kernel
+and Application types); the module api's error mapper turns `ApplicationError` into the public
+`SdkError` without importing any `*Domain` target; the surface throws it. In the other direction
+the only error Swift raises toward Rust is the generated controller error, from the one callback
+adapter. A code is never translated, only read: `ErrorCode` is the identity of the failure on both
+sides. A message is decoration and is never compared. Each layer may add meaning, never a code.
+'''
+
+[layers]
+
+domain = "`Result<T, {Module}Error>`"
+
+technical = "`Result<T, PortError>`"
+
+kernel = "`Result<T, KernelError>` for contract misuse and an invalid kernel value"
+
+application = "`Result<T, ApplicationError>`"
+
+api = "`async throws -> T`, throwing `SdkError`; a surface never returns `SdkResult`"
+
+bridge = "the generated `ControllerError` toward Rust; a `PortError` maps onto `denied`, `unsupported`, `interrupted`, `timedOut`, `unexpected`"
+
+[error_flow]
+
+step_1 = "the core raises a generated error case with its registry code and named payload"
+
+step_2 = "`UniffiErrorMapper` reads the case once and returns `CoreError` (`SharedCoreDomain`), one case per generated case, code kept"
+
+step_3 = "`CoreFailure.from(_:)` (`SharedCoreApplication`) projects `CoreError` to `CoreFailure` and the handler maps `CoreError` / `{Module}Error` via `ApplicationError.from(_:)` at the application boundary, code and payload kept with zero `*Domain` error types exposed on `ApplicationError` (S-68)"
+
+step_4 = "`{Module}ErrorMapper` (`{Module}Api`) reads `ApplicationError` (and `CoreFailure` from `SharedCoreApplication`, never `CoreError` or `{Module}Error`) and returns the `SdkError` case, code and retryable kept"
+
+step_5 = "the surface throws the `SdkError`; a host stores an `SdkResult` only when it wants to"
+
+[flow]
+
+diagram = '''
+rust-sdk {Object}Error                  (registry code + named payload)
+        | UniFFI, one generated error case per object
+        v
+CoreError                               (SharedCoreDomain; mapped once by UniffiErrorMapper)
+        | CoreFailure.from(_:), in SharedCoreApplication (S-68)
+        v
+CoreFailure                             (SharedCoreApplication; pure Kernel/Application payloads)
+        | ApplicationError.from(_:), at the module application boundary
+        v
+ApplicationError                        ({Module}Application; ZERO *Domain error types exposed)
+        | {Module}ErrorMapper: ApplicationError -> SdkError, code kept (ZERO *Domain imports)
+        v
+SdkError                                (CommonApi, built in {Module}Api)
+        |
+        v
+the public surface                      (async throws -> T; SdkResult<T> only as a stored alias)
+
+The reverse edge, the only one:
+the callback adapter -> the generated ControllerError -> the core
+'''
+
+[layer_by_layer.bridge]
+sees = "the generated error case and the seven `PortError` causes of a platform call"
+does = "maps the generated case to `CoreError` in `UniffiErrorMapper`; maps a platform error to `PortError` at the adapter boundary"
+never = "lets a generated type or a platform error escape the target"
+
+[layer_by_layer.domain]
+sees = "a typed kernel id, a registry code and its own business variants"
+does = "returns `Result<T, {Module}Error>` and names the fact it refuses"
+never = "holds a generated error, a `PortError` or a message string"
+
+[layer_by_layer.application]
+sees = "`CoreError` (mapped via `CoreFailure.from(_:)`), `CoreFailure`, `PortError`, `{Module}Error` (mapped into application-owned cases), `ValidationError`"
+does = "maps `{Module}Error` into application-owned cases using only Kernel/Application types and wraps `CoreFailure` in `ApplicationError`, preserving code and payload (S-68)"
+never = "exposes `{Module}Error` or `CoreError` on `ApplicationError`'s cases, writes a message, re-labels a code, or turns a failure into a default value"
+
+[layer_by_layer.api]
+sees = "`ApplicationError` (`{Module}Application`) and `CoreFailure` (`SharedCoreApplication`) only — ZERO `*Domain` targets (S-68)"
+does = "turns the meaning into the public `SdkError` case, carrying the registry code and retryable"
+never = "imports `{Module}Domain` or `SharedCoreDomain`, or names `CoreError`, `{Module}Error`, `ApplicationError`, `PortError` or a generated error in a public signature"
+
+[layer_by_layer.surface]
+sees = "`SdkError`"
+does = "throws it from an `async throws` member; a passive stream reports it and continues"
+never = "throws for an expected failure that the host must branch on"
+
+[rules]
+
+codes = "a registry code travels unchanged from the core to the host; a message string is never the identity"
+
+cancellation = "`CancellationError` propagates and is never mapped to `SdkError`"
+
+unknown = "an unlisted core code becomes `codeRefused` with that code, not `internal`"
+
+rejected = "`CoreFailure.rejected` (mapped from `CoreError.rejected` in `SharedCoreApplication`, S-68) is split by code at the api boundary exactly as section 4.4 states"
+
+no_catch_all = "no `catch { throw SdkError.codeRefused(code: ErrorCodes.internal) }` swallowing a specific code; every hop maps or rethrows"
+
+one_per_step = "one mapping per step, in one named mapper; a surface never pattern-matches a lower error"
+
+no_relabel = "a mapper may change the case, never the code; the detail code inside `invalidInput` is the registry code"
+
+refused_before_core = "a gate refusal is made before the core call, so it can never carry a `CoreError` or `CoreFailure`"
+
+retryable = "only `.unavailable` is retryable; a host's retry affordance reads that flag, never the message"
+
+[sdk_error]
+
+home = "the shared api target, `errors/SdkError.swift`"
+
+shape = "`public enum SdkError: Error, Sendable, Equatable`; a computed `public var code: ErrorCode` and `public var retryable: Bool`"
+
+retryable = "true for `.unavailable` only (offline, rate limited, backend, decision or platform unavailable); false otherwise"
+
+constructors = "each refusal case carries the registry `ErrorCode`; `SdkError` is a `public enum` in `{swift_module_prefix}CommonApi`, and by convention only a module's `{Module}ErrorMapper` (`package enum` in `{swift_module_prefix}{Module}Api`) constructs one"
+
+[sdk_error.map]
+validation = "`invalidInput(code:)`"
+invalid_config = "`invalidInput(code:)`"
+not_found = "`notFound(code:)`"
+conflict = "`conflict(code:)`"
+unauthenticated = "`codeRefused(code:)`"
+code_refused = "`codeRefused(code:)`"
+unavailable = "`unavailable(code:)`"
+policy_blocked = "`policyBlocked(code:reason:)`"
+budget_exhausted = "`codeRefused(code:)`"
+consent_required = "`consentRequired(code:scope:)`"
+update_required = "`updateRequired(code:minAppVersion:)`"
+protocol_mismatch = "`updateRequired(code:minAppVersion:)` (with `PROTOCOL_UNSUPPORTED` code)"
+shut_down = "`shutDown`"
+internal = "`codeRefused(code:)`"
+store_locked = "`codeRefused(code:)` with the `STORE_LOCKED` code"
+store_schema_too_new = "`codeRefused(code:)` with the `STORE_SCHEMA_TOO_NEW` code"
+reentrant = "`codeRefused(code:)` with `ErrorCodes.reentrantCall` (`REENTRANT_CALL`)"
+incompatible = "`coreIncompatible`"
+
+[sdk_error.rejected_split]
+
+rule = '''
+`CoreFailure.rejected` (projected from `CoreError.rejected` in `SharedCoreApplication`, S-68)
+carries a registry code and no closer case. The api mapper splits it by the registry's c_status
+group, following rust-sdk's error-mapping groups. Every code of a group maps to that group's
+`SdkError` case, so every server- or both-origin NOT_FOUND code becomes `.notFound`. Device-origin
+codes never arrive here: each has its own `CoreError` / `CoreFailure` variant (invalid_config,
+policy_blocked, budget_exhausted, unavailable, store_locked, store_schema_too_new, shut_down;
+INTERNAL_PANIC arrives as internal), so none appears in the table below.
+'''
+
+not_found = "every server- or both-origin `*_NOT_FOUND` code of the group (the loan's, the member's, the approval's, the fine receipt's, the reading note's, the plan's and the plan step's) -> `.notFound`"
+
+conflict = "the app's expired-approval and already-decided-approval codes, IDEMPOTENCY_CONFLICT and the other conflict-group codes -> `.conflict`"
+
+validation = "VALIDATION_FAILED, PAYLOAD_TOO_LARGE -> `.invalidInput(code:)`"
+
+unauthenticated = "UNAUTHENTICATED, TOKEN_EXPIRED -> `.codeRefused(code:)`"
+
+policy = "the app's plan-quota code -> `.policyBlocked(code:reason:)`"
+
+update_required = "APP_UPDATE_REQUIRED, PROTOCOL_UNSUPPORTED -> `.updateRequired(code:minAppVersion:)` (with `minAppVersion: \"\"` when the rejection carries no version string; `retryable == false`)"
+
+unavailable = "RATE_LIMITED, BACKEND_UNAVAILABLE, DECISION_UNAVAILABLE -> `.unavailable(code:)`"
+
+internal = "INTERNAL -> `.codeRefused(code:)`"
+
+other = "`.codeRefused(code:)` (the conservative default, keeping the code verbatim so the failure stays visible)"
+
+[cancellation]
+
+rule = "`CancellationError` is rethrown at every boundary and is never wrapped in a `CoreError`, a `CoreFailure`, an `ApplicationError` or an `SdkError`"
+
+why = "Swift's structured concurrency depends on it; a wrapped cancellation leaks a task and breaks the parent's cancellation"
+
+where = "the adapter boundary, the handler, the surface"
+
+[toward_rust]
+
+type = "the generated controller error, generated from the controller's error enum"
+
+producer = "the one controller adapter, the only place Swift raises toward Rust"
+
+mapping = "denied, unsupported, interrupted and timedOut to their namesakes; unavailable and conflict to interrupted; notFound to the perform outcome's missing-target case (interrupted for the two read-only calls)"
+
+never = "a foreign error reaches the Rust thread unmapped; a vanished target is an outcome, not an error"
+
+budget = "the adapter returns inside `callbackTimeoutMillis - callbackMarginMillis`; a late answer is worse than an error"
+
+[reentrancy]
+
+rule = "an adapter never calls an exported method on the callback's own stack: it posts to the SDK's serial executor"
+
+refusal = "the core returns `REENTRANT_CALL` for reentry, and Swift preserves it as `ErrorCodes.reentrantCall`"
+
+[codes]
+
+identity = "`ErrorCode` is the failure's identity; a message is decoration and is never compared"
+
+unchanged = "the code crosses Rust -> generated case -> `CoreError` -> `CoreFailure` -> `ApplicationError` -> `SdkError` unchanged (S-68)"
+
+generated = "`ErrorCodes` comes from `just export-error-codes`; a mapper reads a constant, never a literal"
+
+retired = "a retired code stays in the registry with retired = true; Swift keeps rendering it generically"
+
+no_literal = "a `switch` on a code compares `ErrorCodes` members, never a string"
+
+[unknown_values]
+
+wire_enum = "a wire enum value this SDK does not know becomes its unknown case and is passed through; it never fails a stream"
+
+record = "an unknown record variant becomes the unknown case and is absorbed"
+
+action = "an unknown action never executes"
+
+consent = "an unknown consent purpose is never granted"
+
+never_protocol_unsupported = "PROTOCOL_UNSUPPORTED is only the protocol-version answer, never a conversion result"
+
+[no_throwable]
+
+rule = "no public signature names a generated error type, an `NSError` or a Foundation error as its thrown type"
+
+checked = "the api digest fails a public function whose return type or a parameter names one"
+
+[quick_check]
+
+check = '''
+✅ Is the internal type `Result` and the public edge `async throws`?
+✅ Is `SdkResult` only a typealias, never a surface return type?
+✅ Does `CancellationError` propagate untouched?
+✅ Does every registry code arrive unchanged?
+✅ Is there exactly one target that sees a generated error?
+✅ Does `CoreFailure.rejected` (projected from `CoreError.rejected` in `SharedCoreApplication`) split
+  by its code, following the group table, with ZERO `*Domain` imports in `*Api` (S-68)?
+✅ Is `.unavailable` the only retryable `SdkError`?
+✅ Does a gate refusal happen before the core call?
+✅ Is the only error raised toward Rust the generated controller error, inside the callback budget?
+✅ Is no generated type, `NSError` or Foundation error named in a public signature?
+'''
+
+[examples.bad]
+code = '''
+❌ func list() async -> SdkResult<[Loan]> { ... }     // the alias becomes the convention
+❌ catch { throw SdkError.internal(code: .internal) }  // a swallowed code
+❌ case .failure(let error): return []                 // the failure becomes a default
+❌ try? await core.renew(loanId)                       // the code is discarded
+❌ if code == "LOAN_RECORD_NOT_FOUND" { ... }                 // a literal is the identity
+'''
+[examples.good]
+code = '''
+✅ package func settleFine(_ command: SettleFineCommand) async throws -> Receipt {
+✅     let result = await handler.receipt(for: command.fineId, command: command)
+✅     switch result {
+✅     case .success(let dto):
+✅         return DeskReceipt(
+✅             receiptNumber: dto.receiptNumber, loanId: dto.loanId, amount: dto.amount,
+✅             issuedAt: dto.issuedAt, correlationId: dto.correlationId
+✅         )
+✅     case .failure(let error):
+✅         throw LendingErrorMapper.toSdkError(error)
+✅     }
+✅ }
+✅
+✅ // one mapping per step, code kept, zero *Domain types in Api (S-68)
+✅ package func toApplicationError(_ error: CoreError) -> ApplicationError {
+✅     .core(CoreFailure.from(error))
+✅ }
+✅ package func toSdkError(_ error: ApplicationError) -> SdkError {
+✅     switch error {
+✅     case .core(let failure): return LendingErrorMapper.map(failure)
+✅     case .domainRefusal(let code): return .codeRefused(code: code)
+✅     case .renewalLimitReached: return .conflict(code: ErrorCodes.invalidLoanTransition)
+✅     case .port(let port): return LendingErrorMapper.map(port)
+✅     case .validation(let validation): return .invalidInput(code: validation.code)
+✅     case .notInitialised: return .notInitialised
+✅     case .shutDown: return .shutDown
+✅     case .gateRefused(let reason): return GateMapper.map(reason)
+✅     case .capabilityUnsupported(let capability): return .capabilityUnsupported(capability)
+✅     }
+✅ }
+'''
+
+[examples.flow]
+code = '''
+// The five files a failure passes through, one mapping each (zero *Api -> *Domain edges, S-68):
+// 1. Sources/{swift_module_prefix}SharedCoreInfrastructure/Adapters/UniffiErrorMapper.swift generated case
+// -> CoreError
+// 2. Sources/{swift_module_prefix}SharedCoreApplication/Errors/CoreFailure.swift CoreError -> CoreFailure
+// 3. Sources/{swift_module_prefix}LendingApplication/Errors/ApplicationError.swift CoreError / LendingError
+// -> ApplicationError
+// 4. Sources/{swift_module_prefix}LendingApi/Errors/LendingErrorMapper.swift ApplicationError -> SdkError
+// 5. Sources/{swift_module_prefix}LendingApi/Surface/DefaultFines.swift async throws -> Receipt
+//
+// Each file returns the same ErrorCode. A step that changes a code breaks the host's
+// error_{code_lower} string lookup and the retryable flag, so it is a defect, not a style.
+// A loan id is a typed LoanId throughout: LN-1042 is the value, never the identity.
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

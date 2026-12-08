@@ -1,0 +1,369 @@
+# ============================================================
+# CROSS-CUTTING RULE: Errors (the media worker)
+# ============================================================
+# Applies to: ALL LAYERS
+
+[metadata]
+rule_id = "worker-errors"
+category = "error-handling"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "One typed exception tree, one code per failure, no message carrying call data"
+description = """
+The worker fails in a small number of named ways: the control request was malformed, the session
+does not exist or is already closed, the media transport failed, the speech provider refused or did
+not answer, the backend webhook was refused, the shared secret was missing, the protocol version
+mismatched. Each is a class, each carries a `code` constant, and each is raised at the point that
+knows it and translated once, at the api boundary, into an HTTP status and a JSON body.
+
+An error message never carries call data: no transcript text, no audio, no phone number, no
+secret, no provider response body. The detail a support engineer needs goes to the log as an
+allow-listed field (observability/logging.toml), not into the message (L-111, §9.2.7).
+"""
+
+# ============================================================
+# THE TREE
+# ============================================================
+
+[taxonomy]
+root = "src/{worker_package}/application/errors.py defines WorkerError(Exception), the root of every failure the worker raises. Code catches WorkerError, never bare Exception, for a failure it can name."
+session = "SessionError(WorkerError): SessionNotFoundError, SessionLimitReachedError, IllegalSessionTransitionError — the lifecycle failures the service and the registry own. A retried start after a terminal session returns its view and a stop of STARTING returns the failed view, so there is no already-active or closed class (L-124, L-127)."
+port = "PortError(WorkerError): PortUnavailableError, PortRejectedError, PortTimeoutError — raised by an adapter and raised again, unchanged, by the service. One port error family for every port; there is no per-provider error class."
+speech = "SpeechError(PortError): SpeechRefusedError, SpeechUnsupportedLanguageError, SpeechUnavailableError — the speech failures an adapter can name. Only SpeechRefusedError and the generic PortError family are raised by the shipped adapter; SpeechUnavailableError stays for a fake and a future adapter."
+telephony = "TelephonyError(PortError): MediaLegFailedError — the media transport's typed failure. The shipped adapter raises the generic PortError family; there is no unavailable or closed class (the handlers for them would be unreachable)."
+tool = "ToolError(WorkerError): ToolInputRejectedError, ToolTooLargeError, ToolUnavailableError, ToolTimeoutError and ToolRefusedError — the five server-tool failures (organization/server-tools.toml [errors]), each with its WORKER_TOOL_* code from constants/errors.py. No adapter raises a provider exception across a tool port."
+signing = "SigningError(WorkerError): ControlAuthenticationError — the HMAC failure (§11: the secret comes from a {PROJECT}_* key). A missing secret is a ConfigurationError at start-up, so no second signing class exists."
+configuration = "ConfigurationError(WorkerError): MissingSettingError, InvalidSettingError — raised while settings are validated, before the app serves a request (D15). A pydantic validator itself raises ValueError, which pydantic reports as a validation error at construction."
+protocol = "ProtocolMismatchError(WorkerError): the backend's WORKER_PROTOCOL_VERSION and the worker's differ; verify_control_call reports it as 503 WORKER_PROTOCOL_MISMATCH before any route body runs (L-92)."
+control_auth = "ControlAuthenticationError(SigningError): the L-120 HMAC check refused a control call (missing, stale or mismatched); the api boundary answers 401 WORKER_CONTROL_UNAUTHENTICATED before any session work."
+observability = "LogFieldRejectedError(WorkerError): log_event refused an event name or a field outside the allow-list; it lives in application/errors.py and observability/logging_setup.py imports it, so the logging surface has no error class of its own."
+validation = "RequestValidationError is NOT declared here: a malformed control body is rejected by the schema layer (pydantic) and mapped by the api handler. CorrelationIdInvalidError is the one worker validation class, for a malformed HEADER_CORRELATION_ID in verify_control_call (L-127(3)); it carries WORKER_REQUEST_INVALID and maps to 422."
+control_body = "ControlBodyTooLargeError(WorkerError): a control body passed MAX_CONTROL_BODY_BYTES while the api layer's ControlRoute was still receiving it; it is raised before the body is parsed or its signature checked, carries WORKER_REQUEST_TOO_LARGE and maps to 413."
+
+[rules]
+one_code = "Every class carries CODE: ClassVar[str], a WORKER_* constant from src/{worker_package}/constants/errors.py. The code is stable, machine-readable, and is what the log line and the backend's mapping use."
+messages_are_constant = "A message is a constant phrase describing the failure class, never a formatted payload: `\"speech provider refused the request\"`, not the provider's body."
+chaining = "Re-raise with `raise PortUnavailableError() from error` so the cause stays reachable in-process; the cause is never rendered into the log (its text may hold call data)."
+no_bare_raise = "`raise WorkerError(...)` for a case that deserves its own class, `raise NotImplementedError`, and a bare `except Exception: pass` outside the two sanctioned broad catches are all rejected."
+no_silent_swallow = "An ignored failure is explicit: `contextlib.suppress(MediaLegFailedError)` with a comment saying why, or the failure propagates."
+broad_catch = "Exactly two broad catches are sanctioned, each because the failure is any exception rather than a named port error and each names why: `start_session` catches `(Exception, asyncio.CancelledError)` so a cancelled or failed start releases the legs it attached before the error propagates (L-126(3)), and `_run_relay` catches `Exception` after `CancelledError` so any speech-stream failure while LIVE goes through `_fail_session` (L-130(2)); the exception text is never logged because it may quote call data. Neither swallows silently: the start re-raises after releasing or returns the terminal view L-127(2) requires, and the relay fails the session or leaves a stopping or terminal one to its own path."
+no_assert = "`assert` is not runtime validation (it disappears under -O). A precondition raises the typed error."
+one_translation = "The api layer translates once, in its exception handlers (api/_api_layer_rules.toml [error_mapping]); application and infrastructure never build an HTTP status."
+
+# ============================================================
+# MAPPING AT THE API BOUNDARY
+# ============================================================
+
+[error_mapping]
+malformed_body = "422 with error_code WORKER_REQUEST_INVALID — the schema layer rejected the body; the answer carries a constant opaque message, never echoing a field value."
+not_found = "404 with error_code WORKER_SESSION_NOT_FOUND."
+idempotent_retry = "A repeated start for a call_id that already has a starting, live, stopping or terminal session answers 200 with that session's view (L-124, L-127(1)); a retried start never answers 409, and a start racing a stop answers the terminal view (L-127(2)). A repeated stop of a known id returns 200 with its stopping view while the first stop closes it, or its terminal (closed or failed) view once it has closed, without a second release or log line; the backend re-sends the same idempotent stop with the L-135 backoff until it sees a terminal answer, and any stop 404 counts as done because a restart holds no session. Only an unknown or evicted id is 404 WORKER_SESSION_NOT_FOUND."
+capacity = "429 with error_code WORKER_SESSION_LIMIT_REACHED."
+port_unavailable = "502 with error_code WORKER_PORT_UNAVAILABLE; a speech adapter may narrow it to WORKER_SPEECH_UNAVAILABLE, never to a provider body."
+port_timeout = "504 with error_code WORKER_PORT_TIMEOUT; there is one timeout code, not a per-port copy."
+port_rejected = "502 with error_code WORKER_PORT_REJECTED, or WORKER_SPEECH_REFUSED when the speech adapter narrows it."
+tool_errors = "422 with WORKER_TOOL_INPUT_REJECTED, 413 with WORKER_TOOL_TOO_LARGE, 502 with WORKER_TOOL_UNAVAILABLE, 504 with WORKER_TOOL_TIMEOUT, and 502 with WORKER_TOOL_REFUSED (organization/server-tools.toml [errors])."
+signing_or_config = "503 with error_code WORKER_SIGNING_UNAVAILABLE or WORKER_CONFIGURATION_INVALID — a deployment fault, not a client fault."
+control_auth = "401 with error_code WORKER_CONTROL_UNAUTHENTICATED — the L-120 signature check failed; no session work runs."
+correlation = "422 with error_code WORKER_REQUEST_INVALID — HEADER_CORRELATION_ID is not the 8-64 character token rule the schemas use; verify_control_call refuses it after the signature and protocol checks and before any session work (L-127(3))."
+control_body = "413 with error_code WORKER_REQUEST_TOO_LARGE — the control body passed MAX_CONTROL_BODY_BYTES while it was still arriving; it is refused before it is parsed or its signature is checked, and no more of it is read."
+protocol_mismatch = "503 with error_code WORKER_PROTOCOL_MISMATCH, answered on the health call; no session is accepted afterwards."
+unexpected = "500 with error_code WORKER_INTERNAL. The handler logs the code and status, plus correlation_id only when HEADER_CORRELATION_ID passes the token check verify_control_call applies (never the exception type, traceback or args), because the allow-list admits no free-form value."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Grep workers/{worker_package}/src/ for `raise ` and `except `: every raised class must be in the
+   application/errors.py tree, every caught class must be named (no bare `except Exception`, no
+   `except:`) except the two sanctioned broad catches of [rules] broad_catch, and no handler may
+   swallow silently.
+2. Grep for `assert ` outside tests/, for `raise NotImplementedError`, and for `except Exception`.
+3. Grep for an error message that interpolates a value that could carry call data: an f-string in a
+   raise, a provider response body, an audio buffer, a phone number, a transcript segment, a secret.
+4. Check every class against src/{worker_package}/constants/errors.py: one WORKER_* CODE constant each, and
+   no class without one.
+5. Check the api layer's exception handlers: one handler per family, an explicit status per family,
+   and no status built anywhere outside api/.
+6. Report file:line for each finding.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this failure named, coded and safe to log?"
+check = """
+✅ raise SessionNotFoundError() — a class with CODE = WORKER_SESSION_NOT_FOUND
+✅ raise PortUnavailableError() from error — the cause stays reachable in-process
+✅ except MediaLegFailedError: ... — a named class, handled deliberately
+✅ the log line carries error_code=... and status=..., nothing else about the failure
+✅ the api exception handler answers 502 with WORKER_SPEECH_UNAVAILABLE
+❌ raise WorkerError("speech said: 400 invalid audio payload")
+❌ raise Exception("boom") / raise NotImplementedError
+❌ except Exception: pass outside the two sanctioned broad catches of [rules] broad_catch
+❌ logger.exception("transcribe failed") — the traceback renders local values, which may be call data
+❌ a JSONResponse(status_code=...) built in application/ or infrastructure/
+❌ a per-provider error class such as SpeechVendorError
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+# src/{worker_package}/constants/errors.py — one WORKER_* constant per failure class
+"""Stable WORKER_* error codes for the media worker."""
+
+from __future__ import annotations
+
+from typing import Final
+
+WORKER_INTERNAL: Final[str] = "WORKER_INTERNAL"
+WORKER_REQUEST_INVALID: Final[str] = "WORKER_REQUEST_INVALID"
+WORKER_REQUEST_TOO_LARGE: Final[str] = "WORKER_REQUEST_TOO_LARGE"
+WORKER_SESSION_NOT_FOUND: Final[str] = "WORKER_SESSION_NOT_FOUND"
+WORKER_SESSION_LIMIT_REACHED: Final[str] = "WORKER_SESSION_LIMIT_REACHED"
+WORKER_SESSION_ILLEGAL_TRANSITION: Final[str] = "WORKER_SESSION_ILLEGAL_TRANSITION"
+WORKER_PORT_UNAVAILABLE: Final[str] = "WORKER_PORT_UNAVAILABLE"
+WORKER_PORT_REJECTED: Final[str] = "WORKER_PORT_REJECTED"
+WORKER_PORT_TIMEOUT: Final[str] = "WORKER_PORT_TIMEOUT"
+WORKER_SPEECH_UNAVAILABLE: Final[str] = "WORKER_SPEECH_UNAVAILABLE"
+WORKER_SPEECH_REFUSED: Final[str] = "WORKER_SPEECH_REFUSED"
+WORKER_SPEECH_UNSUPPORTED_LANGUAGE: Final[str] = "WORKER_SPEECH_UNSUPPORTED_LANGUAGE"
+WORKER_MEDIA_LEG_FAILED: Final[str] = "WORKER_MEDIA_LEG_FAILED"
+WORKER_CONTROL_UNAUTHENTICATED: Final[str] = "WORKER_CONTROL_UNAUTHENTICATED"
+WORKER_MISSING_SETTING: Final[str] = "WORKER_MISSING_SETTING"
+WORKER_INVALID_SETTING: Final[str] = "WORKER_INVALID_SETTING"
+WORKER_CONFIGURATION_INVALID: Final[str] = "WORKER_CONFIGURATION_INVALID"
+WORKER_PROTOCOL_MISMATCH: Final[str] = "WORKER_PROTOCOL_MISMATCH"
+WORKER_LOG_FIELD_REJECTED: Final[str] = "WORKER_LOG_FIELD_REJECTED"
+WORKER_SIGNING_UNAVAILABLE: Final[str] = "WORKER_SIGNING_UNAVAILABLE"
+WORKER_TOOL_INPUT_REJECTED: Final[str] = "WORKER_TOOL_INPUT_REJECTED"
+WORKER_TOOL_TOO_LARGE: Final[str] = "WORKER_TOOL_TOO_LARGE"
+WORKER_TOOL_UNAVAILABLE: Final[str] = "WORKER_TOOL_UNAVAILABLE"
+WORKER_TOOL_TIMEOUT: Final[str] = "WORKER_TOOL_TIMEOUT"
+WORKER_TOOL_REFUSED: Final[str] = "WORKER_TOOL_REFUSED"
+
+# src/{worker_package}/application/errors.py — the one typed tree
+"""The one typed exception tree of the media worker."""
+
+from __future__ import annotations
+
+from typing import ClassVar
+
+from {worker_package}.constants import errors as codes
+
+
+class WorkerError(Exception):
+    """Root of every failure the worker raises."""
+
+    CODE: ClassVar[str] = codes.WORKER_INTERNAL
+
+
+class SessionError(WorkerError):
+    """A lifecycle failure the service or the registry owns."""
+
+
+class SessionNotFoundError(SessionError):
+    """The requested session id is unknown or has been evicted."""
+
+    CODE = codes.WORKER_SESSION_NOT_FOUND
+
+
+class SessionLimitReachedError(SessionError):
+    """The configured live-session limit is reached."""
+
+    CODE = codes.WORKER_SESSION_LIMIT_REACHED
+
+
+class IllegalSessionTransitionError(SessionError):
+    """A lifecycle transition is not in the one legal transition table."""
+
+    CODE = codes.WORKER_SESSION_ILLEGAL_TRANSITION
+
+
+class PortError(WorkerError):
+    """A port failed; the adapter raised it and the service passed it on unchanged."""
+
+
+class PortUnavailableError(PortError):
+    """The peer could not be reached on every attempt."""
+
+    CODE = codes.WORKER_PORT_UNAVAILABLE
+
+
+class PortRejectedError(PortError):
+    """The peer refused the request."""
+
+    CODE = codes.WORKER_PORT_REJECTED
+
+
+class PortTimeoutError(PortError):
+    """The peer timed out on every attempt."""
+
+    CODE = codes.WORKER_PORT_TIMEOUT
+
+
+class SpeechError(PortError):
+    """A failure of the speech leg."""
+
+
+class SpeechUnavailableError(SpeechError):
+    """The speech provider is unavailable."""
+
+    CODE = codes.WORKER_SPEECH_UNAVAILABLE
+
+
+class SpeechRefusedError(SpeechError):
+    """The speech provider refused the request."""
+
+    CODE = codes.WORKER_SPEECH_REFUSED
+
+
+class SpeechUnsupportedLanguageError(SpeechError):
+    """The speech provider does not support the session's language."""
+
+    CODE = codes.WORKER_SPEECH_UNSUPPORTED_LANGUAGE
+
+
+class TelephonyError(PortError):
+    """A failure of the telephony media leg."""
+
+
+class MediaLegFailedError(TelephonyError):
+    """The media leg failed to attach, detach or carry the stream."""
+
+    CODE = codes.WORKER_MEDIA_LEG_FAILED
+
+
+class ToolError(WorkerError):
+    """A failure of a server tool (render, extract or OCR)."""
+
+
+class ToolInputRejectedError(ToolError):
+    """The server-tool request failed scheme, media-type, encoding or bound validation."""
+
+    CODE = codes.WORKER_TOOL_INPUT_REJECTED
+
+
+class ToolTooLargeError(ToolError):
+    """The server-tool document or page count exceeded its declared cap."""
+
+    CODE = codes.WORKER_TOOL_TOO_LARGE
+
+
+class ToolUnavailableError(ToolError):
+    """The server-tool runtime or executable is not installed in this deployment."""
+
+    CODE = codes.WORKER_TOOL_UNAVAILABLE
+
+
+class ToolTimeoutError(ToolError):
+    """The server-tool runtime or subprocess exceeded its time bound."""
+
+    CODE = codes.WORKER_TOOL_TIMEOUT
+
+
+class ToolRefusedError(ToolError):
+    """The server-tool runtime rejected the input or exited non-zero."""
+
+    CODE = codes.WORKER_TOOL_REFUSED
+
+
+class SigningError(WorkerError):
+    """An HMAC failure."""
+
+    CODE = codes.WORKER_SIGNING_UNAVAILABLE
+
+
+class ControlAuthenticationError(SigningError):
+    """The L-120 HMAC check refused a control call."""
+
+    CODE = codes.WORKER_CONTROL_UNAUTHENTICATED
+
+
+class ConfigurationError(WorkerError):
+    """A start-up configuration failure."""
+
+    CODE = codes.WORKER_CONFIGURATION_INVALID
+
+
+class MissingSettingError(ConfigurationError):
+    """A required environment key is absent at start-up."""
+
+    CODE = codes.WORKER_MISSING_SETTING
+
+
+class InvalidSettingError(ConfigurationError):
+    """A configured value fails its validator at start-up."""
+
+    CODE = codes.WORKER_INVALID_SETTING
+
+
+class ProtocolMismatchError(WorkerError):
+    """The backend's and the worker's protocol versions differ."""
+
+    CODE = codes.WORKER_PROTOCOL_MISMATCH
+
+
+class LogFieldRejectedError(WorkerError):
+    """log_event refused an event name or a field outside the allow-list."""
+
+    CODE = codes.WORKER_LOG_FIELD_REJECTED
+
+
+class CorrelationIdInvalidError(WorkerError):
+    """HEADER_CORRELATION_ID is not the schema's token (L-127(3))."""
+
+    CODE = codes.WORKER_REQUEST_INVALID
+
+
+class ControlBodyTooLargeError(WorkerError):
+    """A control body passed MAX_CONTROL_BODY_BYTES while it was still being received."""
+
+    CODE = codes.WORKER_REQUEST_TOO_LARGE
+
+
+# A caller in infrastructure/speech/ catches PortError (never OSError) and raises the
+# speech family's typed error, so the adapter's detail never escapes.
+'''
+incorrect = '''
+❌ the provider's answer pasted into the message, and into the log
+raise WorkerError(f"speech refused: {response.text}")
+logger.exception("transcribe failed")          # the traceback shows the audio buffer
+
+❌ a swallowed failure with no reason recorded
+try:
+    await self._backend.send(event)
+except Exception:
+    pass
+
+❌ an HTTP status built inside the adapter
+if response.status_code != 200:
+    raise HTTPException(status_code=502, detail=response.text)
+
+❌ a per-provider class and a raw runtime check
+class SpeechVendorError(Exception): ...
+assert session is not None
+'''
+
+[cross_cutting]
+inherit_from = [
+  "../layer-dependencies.toml",
+  "../constants-placement.toml",
+  "../observability/logging.toml",
+]
+must_read = [
+  "../organization/worker-contract.toml",
+  "../configuration/env.toml",
+  "../../api/_api_layer_rules.toml",
+  "../../../../_cross_target/design-rules/contracts/error-code-registry.toml",
+]

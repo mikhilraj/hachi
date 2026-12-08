@@ -1,0 +1,172 @@
+# ============================================================
+# DESIGN RULE: Snapshot store: one file, atomic, protected and deleted on sign-out
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 4.2, section 7.2,
+# section 8, section 9.3; D20, D21; .code-generation-config/stack/_cross_target/design-rules/
+# security/security-privacy.toml.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "relay-store"
+layer = "relay"
+category = "relay/store"
+severity = "error"
+applies_to = ["relay"]
+version = "1.0.0"
+
+[rule]
+name = "Snapshot store: one file, atomic, protected and deleted on sign-out"
+description = """
+SnapshotStoring is the read/save/delete port; SnapshotStore is the watch's only persisted value:
+one file in the watch App Group, written atomically with .complete protection, excluded from
+backup and deleted on sign-out. A read of a missing file is nil,
+never an error. The store is a Sendable value and the only file-writing type in the target.
+"""
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/watchos-app/design-rules/relay/_relay_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/security-and-privacy.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/relay-contract.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/performance.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/error-handling.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]
+
+[store_rules]
+protocol = "SnapshotStoring is the read/save/delete port; SnapshotStore is its one live implementation and FakeSnapshotStore the test one"
+one_file = "one file, group.{bundle_id}.watchkitapp/snapshot.json; no second file, manifest or index"
+atomic = "a temporary file in the same container, then replace; a reader never sees a partial snapshot"
+protection = ".completeFileProtection, set at creation; a device without the capability is a store error, not a silent downgrade"
+backup = "excluded from backup; the snapshot is a cache of the phone's state"
+deletion = "deleted on sign-out; a read after deletion is nil"
+missing = "a missing file is nil; the app opens on the empty snapshot state, never an error screen"
+cap = "not checked by the store: the file holds a WatchSnapshot and the 16 KiB RelayContract.maxEnvelopeBytes cap is checked by RelayCodec on the envelope"
+no_second_store = "no UserDefaults, Keychain, database or second file (D20)"
+reader = "the widget reads through the same type; the UI never touches FileManager"
+
+[stability_rules]
+value = "SnapshotStoring is a Sendable protocol and SnapshotStore is its Sendable struct; the methods are synchronous and return a value or throw SnapshotStoreError"
+no_cache = "the store holds no in-memory copy; a cache would be a second store"
+idempotent = "save(_:) twice with the same snapshot leaves one complete file; delete() twice succeeds"
+errors = "SnapshotStoreError is containerUnavailable, readFailed, writeFailed or protectionUnavailable; a read of a missing file is not an error"
+
+[isolation_rules]
+none = "the store is not actor-isolated; the shell calls it from the main actor and the timeline provider from its own context"
+file_only = "the only side effect is the file; a log call in the store is a finding because the shell logs the error"
+no_network = "the store never fetches and never syncs"
+
+[unknown_rules]
+version = "the store writes a WatchSnapshot with no contract_version field; a version mismatch is RelayError.versionMismatch on the envelope, decided by the codec before a body is decoded"
+decode = "a malformed stored file throws SnapshotStoreError.readFailed and leaves the file in place; the shell treats the read as nil and never renders a corrupt snapshot"
+test = "SnapshotStoreTests asserts atomic replace, protection, backup exclusion, sign-out deletion and the missing-file nil"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = "SnapshotStore.live().save(snapshot) writes one .complete file and returns Void."
+forbidden = "A second UserDefaults store and a store that logs."
+
+[enforcement]
+compliance_scan = "Read SnapshotStore and SnapshotStoreError. Flag a second file or store, a non-atomic write, a missing protection or backup exclusion, a deletion path that is absent, a missing-file throw and a log call. Report file:line and the write or delete path that must change."
+
+[quick_check]
+check = """
+✅ Is there exactly one file in the watch App Group?
+✅ Is every write atomic?
+✅ Is the file .complete and excluded from backup?
+✅ Is it deleted on sign-out?
+✅ Is a missing file nil?
+✅ Is there no second store and no cache?
+"""
+
+[test_expectations]
+files = ["Tests/{Project}WatchRelayTests/Store/SnapshotStoreTests.swift"]
+rule = "the suite asserts the atomic replace, the protection attribute, the backup exclusion, deletion and the missing-file nil"
+
+[example]
+code = '''
+// Sources/{Project}WatchRelay/Store/SnapshotStoring.swift
+public protocol SnapshotStoring: Sendable {
+    func load() throws -> WatchSnapshot?
+    func save(_ snapshot: WatchSnapshot) throws
+    func delete() throws
+}
+
+// Sources/{Project}WatchRelay/Store/SnapshotStore.swift
+public struct SnapshotStore: SnapshotStoring, Sendable {
+    private let containerURL: URL?
+
+    public init(containerURL: URL) {
+        self.containerURL = containerURL
+    }
+
+    private init(containerURL: URL?) {
+        self.containerURL = containerURL
+    }
+
+    public static func live() -> SnapshotStore {
+        SnapshotStore(
+            containerURL: FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: "group.{bundle_id}.watchkitapp",
+            ),
+        )
+    }
+
+    private func fileURL() throws -> URL {
+        guard let containerURL else { throw SnapshotStoreError.containerUnavailable }
+        return containerURL.appending(path: "snapshot.json")
+    }
+
+    public func load() throws -> WatchSnapshot? {
+        let url = try fileURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(WatchSnapshot.self, from: data)
+        } catch {
+            throw SnapshotStoreError.readFailed
+        }
+    }
+
+    public func save(_ snapshot: WatchSnapshot) throws {
+        let url = try fileURL()
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(snapshot)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var resourceURL = url
+            try resourceURL.setResourceValues(values)
+        } catch {
+            throw SnapshotStoreError.writeFailed
+        }
+    }
+
+    public func delete() throws {
+        let url = try fileURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            throw SnapshotStoreError.writeFailed
+        }
+    }
+}
+
+public enum SnapshotStoreError: Error, Sendable, Equatable {
+    case containerUnavailable
+    case readFailed
+    case writeFailed
+    case protectionUnavailable
+}
+'''

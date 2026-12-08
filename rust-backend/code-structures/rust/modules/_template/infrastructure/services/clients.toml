@@ -1,0 +1,1018 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "clients"
+layer = "infrastructure"
+description = "Client implementations for external services and APIs"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Service}Client"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({config}) -> Self"
+description = "Creates a new client instance"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: redis only through shared_cache_infrastructure, reqwest only through
+# shared_http_infrastructure, tracing only through shared_observability_infrastructure. Client methods that
+# back a domain contract return its technical-free RepositoryError; the
+# technical error is logged here and never placed in a variant.
+[imports]
+std = ["std::sync::Arc"]
+external = [
+    "shared_cache_infrastructure::redis::{self, AsyncCommands}",
+    "shared_http_infrastructure::reqwest",
+    "shared_observability_infrastructure::tracing",
+    "{module}_domain::errors::RepositoryError",
+]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/services/clients/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/infrastructure/src/services/clients/redis_client.rs
+use std::sync::Arc;
+
+use shared_cache_infrastructure::redis::{self, AsyncCommands};
+use shared_http_infrastructure::reqwest;
+use shared_observability_infrastructure::tracing;
+use user_domain::errors::RepositoryError;
+
+use crate::constants::LOG_REDIS_OPERATION_FAILED;
+
+/// Maps a redis error onto the technical-free port error, logging the detail.
+fn map_redis_error(operation: &'static str, error: redis::RedisError) -> RepositoryError {
+    tracing::error!(operation, error = %error, "{}", LOG_REDIS_OPERATION_FAILED);
+    RepositoryError::Unavailable
+}
+
+/*
+Description: Low-level client for the Redis cache, reached only through the
+shared_cache_infrastructure owner
+crate. It holds one `redis::Client` that the composition root opens and injects, and offers
+string set, get, delete and exists operations with a default time to live. It implements no
+domain contract itself: the cache adapters wrap it behind CachePort. Every Redis failure is
+logged here and reported as the technical-free RepositoryError::Unavailable.
+
+Implements: N/A - a standalone client; RedisCacheAdapter wraps it behind CachePort
+
+Technical Details:
+Service: Redis key-value store, used as the cache backend
+Protocol: RESP over TCP through a multiplexed async connection
+Authentication: The credentials of the redis:// URL the composition root opens
+Endpoint: The redis:// URL of the injected `redis::Client`
+
+Request/Response Mapping: Keys and values stay plain strings. SET EX carries the time to live
+in seconds; a GET reply decodes into `Option<String>` and an EXISTS reply into `bool`, with no
+intermediate model.
+
+Performance Considerations:
+- `Arc<redis::Client>` makes clones cheap; every clone shares one client
+- A multiplexed connection pipelines concurrent commands over one socket
+- One round trip per operation, with no client-side cache
+
+Error Handling: Every `redis::RedisError` goes through `map_redis_error`, which logs the
+operation and the error through shared_observability_infrastructure and returns
+RepositoryError::Unavailable;
+no technical detail reaches the variant.
+
+Fields: `client`: the shared Redis client handle, `default_ttl`: the time to live in seconds
+used when a caller gives none
+
+Methods:
+`new`: Wraps an injected Redis client with a default time to live
+`set`: Stores a key-value pair with a time to live (SET EX)
+`get`: Reads the value of a key (GET)
+`delete`: Removes a key (DEL)
+`exists`: Reports whether a key is present (EXISTS)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct RedisClient {
+    /// Redis client handle
+    client: Arc<redis::Client>,
+
+    /// Default TTL in seconds
+    default_ttl: u64,
+}
+
+/*
+Description: Inherent methods of RedisClient: the constructor and the four cache commands. Each
+command opens a multiplexed connection from the shared client, sends one Redis command and
+translates any failure through `map_redis_error`, so callers only ever see the technical-free
+RepositoryError. No domain trait is implemented here; the cache adapters build on these methods.
+
+External Operations:
+- SET key value EX ttl for writes
+- GET key for reads
+- DEL key for deletes
+- EXISTS key for presence checks
+
+Transaction Management: N/A - every operation is one atomic Redis command; SET EX, DEL and
+EXISTS are idempotent, and no MULTI/EXEC transaction is used
+
+Data Mapping Strategy: Keys and values pass through as strings; replies decode straight into
+`()`, `Option<String>` or `bool` through the AsyncCommands return types, with no intermediate
+model.
+
+Connection Management: The private `connection` helper opens a multiplexed async connection
+from the shared `Arc<redis::Client>` for each call; the multiplexer pipelines concurrent
+commands over one socket, and the connection is dropped when the call ends.
+
+Error Translation:
+- redis::RedisError (connect) → RepositoryError::Unavailable
+- redis::RedisError (command or reply decode) → RepositoryError::Unavailable
+
+Performance Optimizations:
+- One round trip per operation
+- Cheap clones through the shared `Arc`
+- The default time to live is applied locally, with no extra command
+
+Methods Overview:
+`new`: Wraps the injected client; opens no connection
+`set`: SET EX with the given or the default time to live
+`get`: GET, `None` when the key is absent
+`delete`: DEL of one key
+`exists`: EXISTS of one key
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl RedisClient {
+    /*
+    Description: Creates a RedisClient around a `redis::Client`
+    (shared_cache_infrastructure::redis::Client)
+    that the composition root (src/server/user_wiring.rs) opens once and injects, together
+    with the default time to live in seconds. The client is wrapped in an `Arc` so that clones
+    share it; no connection is opened until the first command runs.
+
+    Algorithm: Straightforward implementation - wraps the client in an `Arc` and stores the
+    default time to live
+
+    External Operations: None at construction; a connection opens when a command runs
+
+    Data Mapping: None - both arguments are stored as given
+
+    Validation Steps: None here - the composition root validated the redis:// URL when it
+    opened the client
+
+    Side Effects: None - no I/O at construction
+
+    Technical Errors: None - construction cannot fail
+
+    Domain Errors: None - returns `Self`
+
+    Pre/Post Conditions:
+    Pre: `client` was opened by the composition root from a valid redis:// URL
+    Post: A RedisClient sharing that client, with `default_ttl` as its fallback time to live
+
+    Performance: O(1); one `Arc` allocation.
+
+    Thread Safety: The returned client is `Clone`, `Send` and `Sync`; clones share the `Arc`.
+
+    Transaction Handling: N/A - no Redis command is sent
+
+    Technical Standards: N/A
+
+    Parameters:
+    `client`: the Redis client opened by the composition root, moved in
+    `default_ttl`: the fallback time to live in seconds
+
+    Returns: The new RedisClient
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn new(client: redis::Client, default_ttl: u64) -> Self {
+        Self {
+            client: Arc::new(client),
+            default_ttl,
+        }
+    }
+
+    /// Opens a multiplexed connection
+    async fn connection(&self) -> Result<redis::aio::MultiplexedConnection, RepositoryError> {
+        self.client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|e| map_redis_error("connect", e))
+    }
+
+    /*
+    Description: Stores a string value under a key with a time to live, falling back to the
+    client's default when the caller passes `None`. The cache adapters call it to fulfil
+    CachePort::set. The write is one SET EX command, so the value and its expiry are stored
+    together and a failure never leaves a key without a time to live.
+
+    Algorithm:
+    1. Resolve the time to live: `ttl`, else `default_ttl`
+    2. Open a multiplexed connection
+    3. Send SET key value EX ttl and map any failure through `map_redis_error`
+
+    External Operations:
+    - SET key value EX ttl
+
+    Data Mapping: `key` and `value` are sent as Redis strings and the time to live as whole
+    seconds; the OK reply decodes into `()`.
+
+    Validation Steps:
+    1. No local check: Redis rejects an expire time of 0, and that error is mapped too
+
+    Side Effects:
+    - The key is created or overwritten in Redis with the new expiry
+
+    Technical Errors:
+    - redis::RedisError (connect) - the connection could not be opened
+    - redis::RedisError (command) - Redis refused or dropped the SET
+
+    Domain Errors:
+    - RepositoryError::Unavailable - any technical error above (detail logged)
+
+    Pre/Post Conditions:
+    Pre: The Redis server named by the client's URL is reachable
+    Post: The key holds `value` and expires after the resolved time to live
+
+    Performance: O(1) on the server; one network round trip.
+
+    Thread Safety: Thread-safe: takes `&self` and opens its own connection, so concurrent calls
+    share no mutable state.
+
+    Transaction Handling: SET EX is atomic and idempotent; repeating it stores the same value
+    and restarts the expiry.
+
+    Technical Standards: Redis SET command semantics with the EX option
+
+    Parameters:
+    `&self`: the client, holding the shared Redis client and the default time to live
+    `key`: the cache key, borrowed
+    `value`: the value to store, borrowed
+    `ttl`: the time to live in seconds, `None` for the client default
+
+    Returns: `Ok(())` once Redis stored the value; `Err(RepositoryError::Unavailable)` when the
+    connection or the command failed (detail logged)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn set(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: Option<u64>,
+    ) -> Result<(), RepositoryError> {
+        let ttl = ttl.unwrap_or(self.default_ttl);
+        let mut conn = self.connection().await?;
+
+        conn.set_ex::<_, _, ()>(key, value, ttl)
+            .await
+            .map_err(|e| map_redis_error("set", e))
+    }
+
+    /*
+    Description: Reads the string value stored under a key. The cache adapters call it to
+    fulfil CachePort::get. A missing or expired key is not an error: it comes back as
+    `Ok(None)`, so callers treat a cache miss as a normal outcome and fall back to the source of
+    truth, while a failed connection or command is still reported as an error.
+
+    Algorithm: Straightforward implementation - opens a connection and sends GET, decoding the
+    reply into `Option<String>`
+
+    External Operations:
+    - GET key
+
+    Data Mapping: A bulk string reply becomes `Some(String)` and a nil reply `None`; a reply of
+    another type fails to decode and is mapped like any other error.
+
+    Validation Steps:
+    1. The reply type is checked by the decode into `Option<String>`
+
+    Side Effects: None - read-only operation
+
+    Technical Errors:
+    - redis::RedisError (connect) - the connection could not be opened
+    - redis::RedisError (command or decode) - GET failed or returned a non-string value
+
+    Domain Errors:
+    - RepositoryError::Unavailable - any technical error above (detail logged)
+
+    Pre/Post Conditions:
+    Pre: The Redis server named by the client's URL is reachable
+    Post: The current value is returned, or `None` when the key is absent or expired
+
+    Performance: O(1) on the server; one network round trip.
+
+    Thread Safety: Thread-safe: takes `&self` and opens its own connection, so concurrent calls
+    share no mutable state.
+
+    Transaction Handling: N/A - a single read with no side effects
+
+    Technical Standards: Redis GET command semantics
+
+    Parameters:
+    `&self`: the client, holding the shared Redis client
+    `key`: the cache key, borrowed
+
+    Returns: `Ok(Some(value))` when the key exists, `Ok(None)` when it does not, and
+    `Err(RepositoryError::Unavailable)` when the connection or the command failed (detail
+    logged)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn get(&self, key: &str) -> Result<Option<String>, RepositoryError> {
+        let mut conn = self.connection().await?;
+
+        conn.get(key).await.map_err(|e| map_redis_error("get", e))
+    }
+
+    /*
+    Description: Removes a key from Redis. The cache adapters call it to fulfil
+    CachePort::delete when a cached value is invalidated. Deleting a key that does not exist is
+    not an error: DEL then reports zero removed keys, so the call is safe to repeat after a
+    partial failure or a retry.
+
+    Algorithm: Straightforward implementation - opens a connection and sends DEL, discarding
+    the count of removed keys
+
+    External Operations:
+    - DEL key
+
+    Data Mapping: The integer reply (the number of keys removed) decodes into `()` and is
+    discarded.
+
+    Validation Steps:
+    1. No local check: an absent key is a successful no-op
+
+    Side Effects:
+    - The key and its expiry are removed from Redis
+
+    Technical Errors:
+    - redis::RedisError (connect) - the connection could not be opened
+    - redis::RedisError (command) - Redis refused or dropped the DEL
+
+    Domain Errors:
+    - RepositoryError::Unavailable - any technical error above (detail logged)
+
+    Pre/Post Conditions:
+    Pre: The Redis server named by the client's URL is reachable
+    Post: The key is absent from Redis
+
+    Performance: O(1) on the server for a string value; one network round trip.
+
+    Thread Safety: Thread-safe: takes `&self` and opens its own connection, so concurrent calls
+    share no mutable state.
+
+    Transaction Handling: DEL is atomic and idempotent; a repeated call removes nothing and
+    still succeeds.
+
+    Technical Standards: Redis DEL command semantics
+
+    Parameters:
+    `&self`: the client, holding the shared Redis client
+    `key`: the cache key, borrowed
+
+    Returns: `Ok(())` once the key is gone; `Err(RepositoryError::Unavailable)` when the
+    connection or the command failed (detail logged)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn delete(&self, key: &str) -> Result<(), RepositoryError> {
+        let mut conn = self.connection().await?;
+
+        conn.del::<_, ()>(key)
+            .await
+            .map_err(|e| map_redis_error("delete", e))
+    }
+
+    /*
+    Description: Reports whether a key is currently present in Redis without reading its value.
+    The cache adapters call it to fulfil CachePort::exists. An expired key counts as absent,
+    because Redis never reports expired keys, and a failed connection or command is reported as
+    an error rather than as `false`.
+
+    Algorithm: Straightforward implementation - opens a connection and sends EXISTS, decoding
+    the reply into `bool`
+
+    External Operations:
+    - EXISTS key
+
+    Data Mapping: The integer reply (1 or 0) decodes into `true` or `false`.
+
+    Validation Steps:
+    1. The reply type is checked by the decode into `bool`
+
+    Side Effects: None - read-only operation
+
+    Technical Errors:
+    - redis::RedisError (connect) - the connection could not be opened
+    - redis::RedisError (command or decode) - EXISTS failed or returned a non-integer value
+
+    Domain Errors:
+    - RepositoryError::Unavailable - any technical error above (detail logged)
+
+    Pre/Post Conditions:
+    Pre: The Redis server named by the client's URL is reachable
+    Post: `true` exactly when the key was present when Redis answered
+
+    Performance: O(1) on the server; one network round trip.
+
+    Thread Safety: Thread-safe: takes `&self` and opens its own connection, so concurrent calls
+    share no mutable state.
+
+    Transaction Handling: N/A - a single read with no side effects
+
+    Technical Standards: Redis EXISTS command semantics
+
+    Parameters:
+    `&self`: the client, holding the shared Redis client
+    `key`: the cache key, borrowed
+
+    Returns: `Ok(true)` when the key exists, `Ok(false)` when it does not, and
+    `Err(RepositoryError::Unavailable)` when the connection or the command failed (detail
+    logged)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn exists(&self, key: &str) -> Result<bool, RepositoryError> {
+        let mut conn = self.connection().await?;
+
+        conn.exists(key)
+            .await
+            .map_err(|e| map_redis_error("exists", e))
+    }
+}
+
+/*
+Description: Low-level client for the deployment's object store; the vendor and the region are
+product data (`product/contracts/privacy.toml [residency]`), and the endpoint, the bucket and the
+region are deployment values of the {PROJECT}_BLOB_* keys; HTTP goes through reqwest, reached only
+through the shared_http_infrastructure owner crate. It stores the endpoint, the bucket and the
+region, builds the path-style object URL and offers upload, download and delete of whole objects.
+It implements no domain contract itself: a storage adapter wraps it. Every transport failure is
+logged here and reported as the technical-free RepositoryError::Unavailable.
+
+Implements: N/A - a standalone client; a storage adapter wraps it behind its port
+
+Technical Details:
+Service: the deployment's object store, reached through its object-store API
+Protocol: HTTPS REST (the S3 API): PUT, GET and DELETE of one object
+Authentication: Signature Version 4 (SigV4) on each request, the scheme S3-compatible stores accept
+Endpoint: {endpoint}/{bucket}/{key} (path style; the endpoint from {PROJECT}_BLOB_ENDPOINT)
+
+Request/Response Mapping: The object key goes into the URL path and the bytes into the request
+body with the caller's content type; a download returns the body bytes, and a missing object
+becomes `None`.
+
+Performance Considerations:
+- One pooled `reqwest::Client` shared through an `Arc`, so clones reuse connections
+- Whole-object transfers; large files belong to multipart uploads
+
+Error Handling: A `reqwest::Error` or an error status is logged through
+shared_observability_infrastructure
+with the object key and reported as RepositoryError::Unavailable; a 404 on download is
+`Ok(None)`, not an error.
+
+Fields: `endpoint`: the store's base URL, `bucket`: the bucket name, `region`: the region of the
+bucket (the SigV4 signing scope), `client`: the pooled HTTP client
+
+Methods:
+`new`: Creates a client for one bucket at one endpoint and region
+`upload`: Stores an object and returns its URL
+`download`: Reads an object, `None` when it is absent
+`delete`: Removes an object
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct S3Client {
+    /// Base URL of the store ({PROJECT}_BLOB_ENDPOINT)
+    endpoint: String,
+
+    /// Bucket name
+    bucket: String,
+
+    /// Region of the bucket (the SigV4 signing scope)
+    region: String,
+
+    /// HTTP client
+    client: Arc<reqwest::Client>,
+}
+
+/*
+Description: Inherent methods of S3Client: the constructor and the three object operations.
+Each operation builds the object URL from the endpoint, the bucket and the key, sends one HTTPS
+request through the pooled client and, on a transport failure, logs it and returns
+RepositoryError::Unavailable. No domain trait is implemented here; a storage adapter builds on
+these methods.
+
+External Operations:
+- PUT object for uploads
+- GET object for downloads
+- DELETE object for deletes
+
+Transaction Management: N/A - the store applies each single-object PUT and DELETE atomically; no
+multi-object transaction is used
+
+Data Mapping Strategy: Bytes go out as the request body and come back as `Vec<u8>`; the object
+URL is the only derived value, formatted from the endpoint, the bucket and the key.
+
+Connection Management: One `reqwest::Client`, created by `new` and shared through an `Arc`;
+its pool keeps HTTPS connections alive across requests and clones.
+
+Error Translation:
+- reqwest::Error (connect, timeout or body) → RepositoryError::Unavailable
+- HTTP 403 or 5xx → RepositoryError::Unavailable
+- HTTP 404 on download → `Ok(None)`, not an error
+
+Performance Optimizations:
+- Connection reuse through the shared pool
+- No buffering beyond the one request or response body
+
+Methods Overview:
+`new`: Builds the pooled HTTP client for a bucket at an endpoint and a region
+`upload`: PUT of the bytes, returning the object URL
+`download`: GET of the bytes, `None` when the object is absent
+`delete`: DELETE of the object
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl S3Client {
+    /*
+    Description: Creates an S3Client for one bucket at one endpoint and region and builds the
+    pooled `reqwest::Client` (through the shared_http_infrastructure owner crate) that every request
+    of this client and of its clones shares. No request is sent here; the endpoint, the bucket and
+    the region are only stored, the first two to be formatted into each object URL and the region to
+    scope each request's signature.
+
+    Algorithm: Straightforward implementation - stores the endpoint, the bucket and the region
+    and wraps a new pooled HTTP client in an `Arc`
+
+    External Operations: None at construction; the object operations send the requests
+
+    Data Mapping: None - the three arguments are stored as given
+
+    Validation Steps: None here - a wrong endpoint, bucket or region surfaces as an error status
+    on the first request
+
+    Side Effects: None - no I/O at construction
+
+    Technical Errors: None - construction cannot fail
+
+    Domain Errors: None - returns `Self`
+
+    Pre/Post Conditions:
+    Pre: `bucket` names an existing bucket in `region`
+    Post: A client whose object URLs point at that bucket
+
+    Performance: O(1); one HTTP client and one `Arc` allocation.
+
+    Thread Safety: The returned client is `Clone`, `Send` and `Sync`; clones share the pool.
+
+    Transaction Handling: N/A - no request is sent
+
+    Technical Standards: N/A
+
+    Parameters:
+    `endpoint`: the store's base URL ({PROJECT}_BLOB_ENDPOINT), moved in
+    `bucket`: the bucket name, moved in
+    `region`: the region of the bucket, moved in
+
+    Returns: The new S3Client
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn new(endpoint: String, bucket: String, region: String) -> Self {
+        Self {
+            endpoint,
+            bucket,
+            region,
+            client: Arc::new(reqwest::Client::new()),
+        }
+    }
+
+    /*
+    Description: Uploads one object: the bytes are sent with the caller's content type to the
+    object URL, and the URL of the stored object is returned so that callers can record where
+    the file lives. A transport failure or an error status is logged with the key and reported
+    as RepositoryError::Unavailable.
+
+    Algorithm:
+    1. Build the object URL from the endpoint, the bucket and `key`
+    2. Send PUT with the Content-Type header and `data` as the body
+    3. On a transport error or an error status, log it and return RepositoryError::Unavailable
+    4. Return the object URL
+
+    External Operations:
+    - PUT {endpoint}/{bucket}/{key}
+    - Headers: Content-Type from `content_type`, plus the Signature Version 4 authorization
+
+    Data Mapping: `data` becomes the request body unchanged; the returned URL is formatted from
+    the endpoint, the bucket and the key.
+
+    Validation Steps:
+    1. The response status must be a success (2xx); any other status is a failure
+
+    Side Effects:
+    - The object is created or replaced in the bucket
+    - A failure is logged through shared_observability_infrastructure
+
+    Technical Errors:
+    - reqwest::Error (connect or timeout) - the request never completed
+    - HTTP 403 or 5xx - the store refused or failed the PUT
+
+    Domain Errors:
+    - RepositoryError::Unavailable - any technical error above (detail logged)
+
+    Pre/Post Conditions:
+    Pre: The bucket exists and the credentials may write to it
+    Post: The object holds `data` and the returned URL addresses it
+
+    Performance: O(n) in the object size; one HTTPS round trip plus the transfer time.
+
+    Thread Safety: Thread-safe: takes `&self`; the pooled client serves concurrent requests.
+
+    Transaction Handling: A single-object PUT is atomic: readers see the old object or the new
+    one, never a partial upload, and repeating it is idempotent.
+
+    Technical Standards: S3 REST API PutObject over HTTPS
+
+    Parameters:
+    `&self`: the client, holding the endpoint, the bucket, the region and the pooled HTTP client
+    `key`: the object key, borrowed
+    `data`: the object bytes, borrowed for the request body
+    `content_type`: the MIME type sent as Content-Type
+
+    Returns: `Ok(url)` with the URL of the stored object; `Err(RepositoryError::Unavailable)`
+    when the upload failed (detail logged)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn upload(
+        &self,
+        key: &str,
+        data: &[u8],
+        content_type: &str,
+    ) -> Result<String, RepositoryError> {
+        // S3 upload logic (self.client); on a reqwest::Error:
+        //     tracing::error!("{}", LOG_S3_UPLOAD_FAILED);
+        //     return Err(RepositoryError::Unavailable);
+        let _ = (&self.client, data, content_type);
+        let url = format!("{}/{}/{}", self.endpoint, self.bucket, key);
+        Ok(url)
+    }
+
+    /*
+    Description: Downloads one object and returns its bytes. A missing object is a normal
+    outcome and comes back as `Ok(None)`, so callers can tell absence from failure; a transport
+    failure or an unexpected status is logged with the key and reported as
+    RepositoryError::Unavailable.
+
+    Algorithm:
+    1. Build the object URL from the endpoint, the bucket and `key`
+    2. Send GET
+    3. Map HTTP 404 to `Ok(None)` and a success status to the body bytes
+    4. On any other failure, log it and return RepositoryError::Unavailable
+
+    External Operations:
+    - GET {endpoint}/{bucket}/{key}
+
+    Data Mapping: The response body becomes `Vec<u8>` unchanged; HTTP 404 becomes `None`.
+
+    Validation Steps:
+    1. The status must be 2xx (bytes) or 404 (absent); any other status is a failure
+
+    Side Effects: None - read-only operation
+
+    Technical Errors:
+    - reqwest::Error (connect, timeout or body) - the transfer never completed
+    - HTTP 403 or 5xx - the store refused or failed the GET
+
+    Domain Errors:
+    - RepositoryError::Unavailable - any technical error above (detail logged)
+
+    Pre/Post Conditions:
+    Pre: The credentials may read from the bucket
+    Post: The bytes of the object as stored, or `None` when no object has that key
+
+    Performance: O(n) in the object size; one HTTPS round trip plus the transfer time.
+
+    Thread Safety: Thread-safe: takes `&self`; the pooled client serves concurrent requests.
+
+    Transaction Handling: N/A - a single read with no side effects
+
+    Technical Standards: S3 REST API GetObject over HTTPS
+
+    Parameters:
+    `&self`: the client, holding the endpoint, the bucket, the region and the pooled HTTP client
+    `key`: the object key, borrowed
+
+    Returns: `Ok(Some(data))` when the object exists, `Ok(None)` when it does not, and
+    `Err(RepositoryError::Unavailable)` when the download failed (detail logged)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn download(&self, key: &str) -> Result<Option<Vec<u8>>, RepositoryError> {
+        // S3 download logic
+        let _ = key;
+        Ok(None)
+    }
+
+    /*
+    Description: Deletes one object from the bucket. An S3-compatible store answers the delete of
+    a missing key with success, so the call is idempotent and safe to repeat after a partial
+    failure; a transport failure or an error status is logged with the key and reported as
+    RepositoryError::Unavailable.
+
+    Algorithm: Straightforward implementation - sends DELETE to the object URL and maps a
+    failure to RepositoryError::Unavailable
+
+    External Operations:
+    - DELETE {endpoint}/{bucket}/{key}
+
+    Data Mapping: None - the request carries only the key, in the URL path
+
+    Validation Steps:
+    1. The response status must be 2xx (the store answers 204 No Content)
+
+    Side Effects:
+    - The object is removed from the bucket
+
+    Technical Errors:
+    - reqwest::Error (connect or timeout) - the request never completed
+    - HTTP 403 or 5xx - the store refused or failed the DELETE
+
+    Domain Errors:
+    - RepositoryError::Unavailable - any technical error above (detail logged)
+
+    Pre/Post Conditions:
+    Pre: The credentials may delete from the bucket
+    Post: No object is stored under `key`
+
+    Performance: O(1); one HTTPS round trip.
+
+    Thread Safety: Thread-safe: takes `&self`; the pooled client serves concurrent requests.
+
+    Transaction Handling: DELETE is atomic and idempotent; deleting an absent key succeeds.
+
+    Technical Standards: S3 REST API DeleteObject over HTTPS
+
+    Parameters:
+    `&self`: the client, holding the endpoint, the bucket, the region and the pooled HTTP client
+    `key`: the object key, borrowed
+
+    Returns: `Ok(())` once the object is gone; `Err(RepositoryError::Unavailable)` when the
+    deletion failed (detail logged)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn delete(&self, key: &str) -> Result<(), RepositoryError> {
+        // S3 deletion logic
+        let _ = key;
+        Ok(())
+    }
+}
+"""
+
+
+client_and_phantom_examples = """
+// The fine payment client adapter (design-rules/infrastructure/services/clients.toml)
+// and the phantom-typed database connection
+// (design-rules/_cross_cutting/type-system/phantom-types.toml).
+pub struct FinePaymentClient {
+    client: reqwest::Client,
+    api_key: String,
+}
+
+pub struct Disconnected;
+
+pub struct Connected;
+
+pub struct DatabaseConnection<State> {
+    config: DatabaseConfig,
+    pool: Option<PgPool>,
+    _state: PhantomData<State>,
+}
+
+impl DatabaseConnection<Disconnected> {
+    pub fn new(config: DatabaseConfig) -> Self {
+        Self {
+            config,
+            pool: None,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl DatabaseConnection<Connected> {
+    pub async fn execute(&self, query: &str) -> Result<(), DbError> {
+        let _ = (self.pool.as_ref(), query);
+        Ok(())
+    }
+}
+"""

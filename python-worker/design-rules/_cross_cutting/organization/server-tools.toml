@@ -1,0 +1,171 @@
+# ============================================================
+# CROSS-CUTTING RULE: Server tools in the worker (render, extract, OCR)
+# ============================================================
+# Applies to: api, application, infrastructure (the whole package)
+
+[metadata]
+rule_id = "worker-server-tools"
+category = "organization"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Render, extract and OCR are backend-owned work behind signed control routes and named ports"
+description = """
+The product's chosen render, extraction and OCR runtimes run inside this backend-owned worker (the
+runtime set is product data, `product/contracts/providers.toml`). The backend is the only caller: the three routes live under
+`/internal/worker/tools/{render,extract,ocr}`, sit behind the same `verify_control_call` as the
+media routes (L-120, L-121), and answer a bounded JSON body. No client, no `/api/v1` path and no
+fourth surface exists.
+
+Each runtime sits behind one application Protocol (`PageRendererPort`, `DocumentExtractorPort`,
+`OcrPort`). Playwright and Docling are never imported at module load: the render and extraction
+adapters import them lazily inside their own modules. OCR is no Python import at all: its adapter
+runs the Tesseract executable as one fixed-argv subprocess (`TESSERACT_ARGV`). A missing runtime,
+or an executable that cannot start, is `ToolUnavailableError` (502 `WORKER_TOOL_UNAVAILABLE`)
+rather than an import crash. The worker stays a relay: it renders, extracts and reads text; it never
+interprets what it read and never calls a model (L-111).
+"""
+
+# ============================================================
+# THE THREE SURFACES
+# ============================================================
+
+[surfaces]
+render = "POST CONTROL_PATH_TOOL_RENDER -> RenderResponse { final_url, title, text, outline }. The request carries the URL the backend already checked, the wait and script bounds, and the backend-checked address (`checked_address`) the render is pinned to (validated and never logged). The address is required for a DNS host: only a URL whose host is itself an IP literal may omit it, and a DNS host without one is ToolInputRejectedError before anything starts, so nothing in a render resolves a name. Each render runs in a fresh helper process ([adapters] render) that launches headless Chromium in a fresh context behind its own loopback egress proxy ([egress_proxy]), so the browser process itself can reach the checked upstream and nothing else; it accepts no download, aborts every navigation to a URL other than the checked one (compared in its browser-equivalent form: the host by UTS 46 nontransitional IDNA as WHATWG writes it, an xn-- label kept only when its Punycode decodes to a label UTS 46 accepts, a joiner kept only where IDNA's ContextJ rule allows it at its position (UTS 46 CheckJoiners, decoded xn-- labels included), a host that ends in a number written as the IPv4 dotted quad WHATWG parses (a final dot, hexadecimal, octal and short forms included) or refused where that parser fails, compressed IP, explicit port, no dot segment, the WHATWG percent-encode sets with ^ in the path set) and every non-http(s) request, leaves the page no non-HTTP network API, worker, new window or payment request (WebSocket, WebSocketStream, WebTransport, WebRTC peer connections, workers, window.open and PaymentRequest are removed before any page script runs), and returns final_url, title, text and outline only: the title, text and outline are capped in an isolated world of the page before they leave the browser, and the final URL is read once after them, checked against the checked URL (an empty query or fragment marker counts, so `/report`, `/report?` and `/report#` are three URLs; network request matching ignores the fragment, which a browser never sends), and that same value answered. Every public text field writes a lone surrogate as U+FFFD, so the answer is always UTF-8 JSON. The wait is bounded by MAX_TOOL_WAIT_MS and the script time by MAX_TOOL_SCRIPT_MS; the worker enforces script_time_ms plus wait_ms over the whole page (navigation, wait, reading and page.evaluate, which has no timeout of its own) by killing and reaping the helper. A crash, timeout or empty page is a failure, never a fallback to a raw fetch."
+extract = "POST CONTROL_PATH_TOOL_EXTRACT -> ExtractResponse { text, tables, pages }. The request carries an admitted media type, standard-base64 bytes, and a page bound. A document (PDF, HTML or plain text) goes through Docling over a `DocumentStream`; an image (PNG, JPEG, GIF or WebP) goes through the OCR port. The byte cap is MAX_TOOL_DOCUMENT_BYTES, the page cap MAX_TOOL_PAGES and the table cap MAX_TOOL_TABLE_ROWS by MAX_TOOL_TABLE_COLUMNS, and all of a document's tables share one budget of MAX_TOOL_TABLE_CELLS cells and MAX_TOOL_TABLE_TEXT_CHARS characters, spent in document order; a row with no cell and a table with no row are dropped, never kept for free. The Markdown is written item by item in Docling's reading order and kept only up to MAX_TOOL_TEXT_CHARS: an item's Docling label tells whether it carries text before that text is read, directly, so a table or picture is skipped unread and a text item whose text fails to read is a failure, never a dropped item; a numbered list item keeps its own marker (4. stays 4.) and indents each later line to that marker's width, so a second paragraph stays in the item, a list item's text starts at its first line that is not blank, so no blank line after its marker leaves its paragraphs outside it, and a task box ([ ], [x] or [X]) opening a list item stays text, the space or tab after it written as a character reference, a title or heading stays one line, each run of its line breaks folded into a space, code is fenced with more backticks than it holds, a mark, an ordinal (digits, one letter or a Roman numeral, as pandoc's Markdown numbers a list) before a dot or a parenthesis, or indentation that would open a heading, quote, list, fence, table or other block at the start of any line of text is escaped or dropped, and every character that opens inline Markdown (a backslash, a backtick, *, _, [, <, &, ~, ^, $, @, |, { or #) is escaped wherever it stands, so literal text gains no link, emphasis, code, HTML, math or citation, while the writer's own marks stay unescaped; every character written, marks, escapes, indents and fences included, counts against the cap, an item's marks and its closing fence are reserved before its text is cut, so a cut item still closes its block, a cut code item keeps its longest prefix whose own fences fit the room left, a cut never parts a backslash from what it escapes or splits a character reference, no item is read once the cap is reached and each text is cut to the room its marks leave before it is copied, so neither a long document nor one long paragraph is ever written out whole; a table cell's text is checked to be a string before any of it is copied, and every Docling step, a lookup, attribute or type failure included, is ToolRefusedError. No temporary file and no caller-controlled path exists."
+ocr = "POST CONTROL_PATH_TOOL_OCR -> OcrResponse { text }. The request carries an admitted image type and standard-base64 bytes. Tesseract runs as a CLI over stdin/stdout with TESSERACT_TIMEOUT_SECONDS, the CHILD_ENV_NAMES environment only, no shell, no file and no caller-controlled argument; its stdout is read within TESSERACT_MAX_OUTPUT_BYTES and its stderr discarded. A CLI that cannot start (missing, not executable or any other OSError) is 502 WORKER_TOOL_UNAVAILABLE, a timeout 504 WORKER_TOOL_TIMEOUT and a non-zero exit 502 WORKER_TOOL_REFUSED."
+
+[signed_control]
+rule = "All three routes sit behind `verify_control_call`, the one dependency that verifies the L-121 canonical message (METHOD, full PATH, TIMESTAMP, DELIVERY_ID, BODY) with `{PROJECT}_WORKER_CONTROL_SECRET`, then `HEADER_PROTOCOL_VERSION`, then the correlation-id token. Before any of it, the routers' route class ControlRoute receives the body within MAX_CONTROL_BODY_BYTES (the largest tool body: MAX_TOOL_BASE64_CHARS plus its framing) and refuses a longer one with 413 WORKER_REQUEST_TOO_LARGE while it still arrives, so no body is buffered whole before a size check, and the accepted bytes are the ones parsed and signed. A failed signature is 401 WORKER_CONTROL_UNAUTHENTICATED, a protocol difference 503 WORKER_PROTOCOL_MISMATCH, a malformed body 422 WORKER_REQUEST_INVALID. The backend reuses the media control secret and headers; there is no second signing scheme and no tool-specific key. A delivery id is minted once per call and reused on every retry."
+paths = "The paths are CONTROL_PATH_TOOL_RENDER, CONTROL_PATH_TOOL_EXTRACT and CONTROL_PATH_TOOL_OCR in constants/worker_contract.py. The backend's worker_contract_constants.rs (backend/crates/{worker_contract_module}/infrastructure/src/constants/worker_contract_constants.rs, read via pytest --backend-constant) carries the same three values and the contract test compares them; a path typed in a decorator is a finding."
+
+# ============================================================
+# THE PORTS AND THE ADAPTERS
+# ============================================================
+
+[ports]
+render = "PageRendererPort.render(RenderInput { url, wait_ms, script_time_ms, checked_address }) -> RenderedContent { final_url, title, text, outline }, one Protocol in application/ports/page_renderer_port.py."
+extract = "DocumentExtractorPort.extract(DocumentInput { content_type, data, max_pages }) -> ExtractedContent { text, tables, pages }, one Protocol in application/ports/document_extractor_port.py."
+ocr = "OcrPort.recognize(OcrInput { content_type, data }) -> OcrResult { text }, one Protocol in application/ports/ocr_port.py."
+models = "RenderInput, RenderedContent, DocumentInput, ExtractedTable, ExtractedContent, OcrInput and OcrResult are frozen dataclasses in application/models/tool_models.py; no raw dict and no provider object crosses a port."
+
+[adapters]
+render = "infrastructure/browser/playwright_renderer.py -> PlaywrightRenderer (satisfies PageRendererPort structurally). The one module that calls Playwright. PlaywrightRenderer.render validates the checked URL and address, then starts one helper process per render with asyncio.create_subprocess_exec: this interpreter with a fixed argv (-B -P -s -c and a bootstrap that imports this module and calls run_render_helper), its request as JSON on stdin and its replies as JSON lines on stdout. The helper's environment is infrastructure/config/settings.py child_environment(), the seven inherited CHILD_ENV_NAMES (HOME, LANG, LC_ALL, PATH, PLAYWRIGHT_BROWSERS_PATH, TMPDIR, XDG_CACHE_HOME), plus PYTHONPATH, a helper-only import root derived from the module's own location and never inherited; so no {PROJECT}_ key and neither signing secret reaches the helper, the Playwright driver it starts or Chromium, which is launched with child_environment() alone (the seven names, no PYTHONPATH). Each request and reply is one ensure_ascii=False UTF-8 JSON line, valid UTF-8 throughout because a lone surrogate is written as its JSON escape, and RENDER_HELPER_MAX_REQUEST_BYTES and RENDER_HELPER_MAX_REPLY_BYTES are derived from that encoding's worst case (six bytes per character, plus framing) for a URL of MAX_TOOL_URL_CHARS and an answer at every cap; a request past its bound starts no helper. The worker bounds the launch by RENDER_LAUNCH_TIMEOUT_SECONDS until the helper replies that it is navigating, then the page by script_time_ms plus wait_ms; past either bound it kills the helper and reaps it (the driver then closes Chromium when its pipe closes) and raises ToolTimeoutError. A helper that answered gets RENDER_HELPER_EXIT_SECONDS to exit before it is killed and reaped; the kill and the reap run in finally, and the reap runs as its own task that holds a cancellation back until the helper has exited, so a render cancelled at any point, the exit grace and the reap itself included, never leaves its helper running and never reports the cancellation first. Inside the helper, `_render_blocking` imports Playwright with importlib, starts the per-render egress proxy ([egress_proxy]), launches Chromium with the five `_launch_args` flags, reads the page's content in an isolated world where the caps apply before transfer, answers before the browser and the proxy wind down, and always ends the proxy in `finally` after the browser has gone. The heavy work never runs in the worker process or its event loop."
+extract = "infrastructure/extraction/docling_extractor.py -> DoclingExtractor (satisfies DocumentExtractorPort structurally). The one module that calls Docling; it wraps the bytes in a `DocumentStream`, reads markdown, the page count and each table grid within the shared table budget, and runs through asyncio.to_thread. Every Docling step, from the stream construction to the page count, sits inside one boundary that turns a Docling, OS, runtime or value error into ToolRefusedError; a runtime that cannot be imported is ToolUnavailableError."
+ocr = "infrastructure/ocr/tesseract_ocr.py -> TesseractOcr (satisfies OcrPort structurally). The one module that runs the Tesseract CLI; the argv is fixed in infrastructure/ocr/constants.py and the process is an asyncio subprocess started with child_environment() alone, the same allow-list the render helper inherits. The image is fed to stdin while stdout is read, kept up to TESSERACT_MAX_OUTPUT_BYTES and drained past it; stderr goes to DEVNULL. Past TESSERACT_TIMEOUT_SECONDS, or when the call is cancelled, the CLI is killed and reaped in finally."
+wiring = "main.py constructs the three adapters and one ToolService; api/dependencies.py resolves that service from app.state with no logic. An adapter constructed in a route, or a heavy import at module load, is a finding."
+
+# ============================================================
+# THE RENDER EGRESS PROXY
+# ============================================================
+
+[egress_proxy]
+why = "A page's own requests pass the renderer's CDP guard, but the browser process also fetches on its own: a speculation-rules prefetch or prerender, a federated sign-in (`navigator.credentials.get` with an identity provider), a payment-method check (`PaymentRequest.canMakePayment`) and a three-argument `document.open` popup each opened a connection the guard never saw. So every byte the browser sends goes through one forward proxy the render adapter owns, and that proxy can reach one upstream."
+lifetime = "One proxy per render, inside its helper: a standard-library listener (socket, selectors and threading; no third-party package) bound to 127.0.0.1 port 0, an ephemeral port, created inside the ToolUnavailableError boundary (socket.create_server closes a socket that cannot bind or listen). It starts before Chromium launches. Every accepted browser socket, every upstream socket and every handler thread is tracked, and teardown in `finally` stops accepting, shuts every tracked socket and joins every handler within RENDER_PROXY_SHUTDOWN_SECONDS, so no accepted connection outlives its render; a connection that finishes connecting after teardown began sends nothing upstream. A proxy socket that cannot be created, bound or listened on is ToolUnavailableError."
+upstream = "The only address the proxy ever dials is fixed before launch from the validated request: `checked_address`, or the URL's own IP literal when the URL names no DNS host, with the checked URL's port; the proxy connects to that IP literal itself, so it resolves no name. Nothing in a proxied request can change it. A host that is an IP literal must equal `checked_address` when both are given; a DNS host without `checked_address`, and a malformed URL, host or address, is ToolInputRejectedError before any process starts."
+http = "For an `http://` render the proxy accepts only an absolute-URI request whose browser-equivalent origin (scheme, IDNA ASCII host or compressed IP, explicit port) is the checked origin. It refuses a request whose `Sec-Purpose` or `Purpose` header names `prefetch` or `prerender` (so even a same-origin speculation-rules load stops here), any `Upgrade` header, a chunked body, an ambiguous `Content-Length` and every `CONNECT`. An accepted request is rewritten to origin form with the proxy's own `Host`, `Content-Length` (from the validated body length, when the browser declared one) and `Connection: close` lines; every hop-by-hop field (`Connection`, `Keep-Alive`, `TE`, `Trailer`, `Proxy-*`) and every field any `Connection` header nominates stays behind. It is relayed with exactly its declared body: one request per connection. A browser that half-closes after the complete body still receives the whole answer, up to the upstream's end or the relay bound; a body cut short by a half-close ends the connection."
+https = "For an `https://` render the proxy accepts only `CONNECT host:port` whose canonical host and port are the checked ones and whose head meets the common header grammar of [egress_proxy] refusal (no refused header, no Content-Length but zero, Connection options that are tokens), dials the same fixed upstream and relays bytes both ways with `selectors` under the relay timeout. It refuses every plain request. The bytes inside an accepted tunnel are the browser's TLS: they are outside the proxy's checks ([egress_proxy] residual)."
+refusal = "Everything else is answered `403 Forbidden` and closed, and no upstream socket is opened for it. The request head is bounded by RENDER_PROXY_MAX_HEADER_BYTES and RENDER_PROXY_HEADER_TIMEOUT_SECONDS and parsed strictly: one malformed request line or header line refuses the whole request, a field value may hold only HTAB, SP, visible ASCII and obs-text (any other control byte refuses it), a Connection option must be a token, and Content-Length is trimmed of SP and HTAB only. This grammar, and the refusal of an Upgrade, a Transfer-Encoding and a prefetch or prerender purpose, applies to every request head, a CONNECT's included, before the tunnel or forward branch is chosen. An upstream that cannot be reached, and a connection idle past RENDER_PROXY_RELAY_TIMEOUT_SECONDS, is closed without an invented answer, so the browser reports its own failed load."
+launch = "Chromium is launched with exactly these five flags, in this order: `--proxy-server=http://127.0.0.1:<proxy port>`; `--proxy-bypass-list=<-loopback>`, which removes Chromium's implicit loopback and link-local bypass; `--disable-quic`; `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`; and `--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`, so the browser resolves nothing but the proxy's own literal. No host and no address is written into a flag."
+layers = "The proxy is one layer, not the only one. The init script still removes the nine page globals, the context WebSocket route still isolates a WebSocket, the browser-level CDP Fetch guard still fails every cross-origin request, every foreign document and every redirect, and the target guard still closes and refuses every secondary target except Chromium's own `browser_ui` ones. UDP never passes through an HTTP proxy, and the WebRTC UDP policy flag is not honoured by every Chromium build (the headless shell honours it, full headless Chromium does not), so the removal of `RTCPeerConnection` and `webkitRTCPeerConnection` is the layer that keeps WebRTC off the network."
+residual = "Inside an `https://` tunnel the proxy sees no header, so a same-origin prefetch or prerender of an https page still reaches its own checked origin; it reaches nothing else."
+
+# ============================================================
+# CAPS AND ERRORS
+# ============================================================
+
+[caps]
+values = "MAX_TOOL_TEXT_CHARS, MAX_TOOL_DOCUMENT_BYTES, MAX_TOOL_BASE64_CHARS, MAX_CONTROL_BODY_BYTES, MAX_TOOL_PAGES, MAX_TOOL_WAIT_MS, MAX_TOOL_SCRIPT_MS, MAX_TOOL_URL_CHARS, MAX_TOOL_ADDRESS_CHARS, MAX_TOOL_FINAL_URL_CHARS, MAX_TOOL_OUTLINE_ITEMS, MAX_TOOL_TABLE_ROWS, MAX_TOOL_TABLE_COLUMNS, MAX_TOOL_TABLE_CELLS, MAX_TOOL_TABLE_TEXT_CHARS, TESSERACT_TIMEOUT_SECONDS and TESSERACT_MAX_OUTPUT_BYTES live only in constants/tools.py; the media-type allow-lists are DOCUMENT_CONTENT_TYPES and IMAGE_CONTENT_TYPES there. The render egress proxy's bounds live there too: RENDER_PROXY_MAX_HEADER_BYTES, RENDER_PROXY_CHUNK_BYTES, RENDER_PROXY_HEADER_TIMEOUT_SECONDS, RENDER_PROXY_RELAY_TIMEOUT_SECONDS, RENDER_PROXY_POLL_SECONDS and RENDER_PROXY_SHUTDOWN_SECONDS, the two timeouts derived from MAX_TOOL_SCRIPT_MS and MAX_TOOL_WAIT_MS rather than typed again; and so do the render helper's: RENDER_LAUNCH_TIMEOUT_SECONDS, RENDER_HELPER_EXIT_SECONDS, RENDER_HELPER_JSON_BYTES_PER_CHAR, RENDER_HELPER_FRAMING_BYTES, RENDER_HELPER_MAX_REQUEST_BYTES and RENDER_HELPER_MAX_REPLY_BYTES, the last two derived from the character caps (MAX_TOOL_URL_CHARS, MAX_TOOL_ADDRESS_CHARS, MAX_TOOL_FINAL_URL_CHARS, MAX_TOOL_TEXT_CHARS, MAX_TOOL_OUTLINE_ITEMS) and the JSON worst case. A literal cap or a retyped value is a finding (constants-placement.toml)."
+enforcement = "The service checks the decoded byte length, the requested page bound, the reported page count, the render wait and script bounds, the URL scheme and the media type before it calls a port, and caps every output after the port returns. The adapter caps again at the boundary where it can, while the output is still being read: the page's title, text and outline inside the browser and again in the helper, OCR stdout up to TESSERACT_MAX_OUTPUT_BYTES, and the tables within the shared cell and text budget, which the service applies once more, because the service must not trust a heavy library's answer."
+
+[errors]
+taxonomy = "ToolError(WorkerError) in application/errors.py: ToolInputRejectedError, ToolTooLargeError, ToolRefusedError, ToolUnavailableError and ToolTimeoutError, each with its WORKER_TOOL_* code from constants/errors.py. No adapter raises a provider exception across the port boundary; no message carries the URL, the bytes, the document text or the provider's answer. In the render adapter a URL or address the egress proxy cannot be pinned to (a DNS host without `checked_address` included) is ToolInputRejectedError before any process starts; a helper that cannot start or dies without an answer, a proxy socket that cannot be created or bound and a browser that cannot launch (its executable missing included) are ToolUnavailableError; a launch or a page past its bound is ToolTimeoutError after the helper is killed and reaped; and a request the proxy refuses or an upstream it cannot reach surfaces as the browser's own failed load (ToolRefusedError or ToolTimeoutError), never as a proxy-specific error."
+mapping = "main.py registers one handler per class: 422 WORKER_TOOL_INPUT_REJECTED, 413 WORKER_TOOL_TOO_LARGE, 502 WORKER_TOOL_UNAVAILABLE, 504 WORKER_TOOL_TIMEOUT and 502 WORKER_TOOL_REFUSED. A route builds no status."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Grep src/ for a heavy import at module level: `import playwright`, `from playwright`, `import
+   docling`, `from docling`. A hit outside its one adapter, or outside an importlib call inside the
+   adapter method, is a finding.
+2. Grep for a provider name in a file, class, port, log line or error message; the port and the
+   constants are purpose-named.
+3. Read api/routes/tool_routes.py: exactly three POST routes, each from CONTROL_PATH_TOOL_*, each
+   behind verify_control_call, each one service call and one response model.
+4. Read application/services/tool_service.py: every cap from constants/tools.py is applied, an
+   image is routed to OCR and a document to Docling, and no third-party import appears.
+5. Read the three adapters: one port each, constructed only in main.py, no file written, no shell,
+   no caller-controlled path, no download, no foreign navigation, no non-HTTP network API, worker,
+   new window or payment request left to a rendered page, and a bounded subprocess. The render
+   adapter starts one helper per render with child_environment() plus the helper's own derived
+   PYTHONPATH import root (never inherited), and the OCR adapter its CLI with child_environment()
+   alone; the render adapter bounds the helper's launch and page time and kills and reaps it in
+   finally, past either bound or on cancellation; every output is bounded while it is read.
+6. Read the render adapter's egress proxy against [egress_proxy]: bound to 127.0.0.1 port 0, its
+   connections tracked and ended in `finally`; the five launch flags all present and no host or
+   address written into one; the upstream an IP taken only from the validated request, never from
+   a proxied request; every refusal answered before any upstream socket opens; hop-by-hop and
+   Connection-nominated fields dropped; the request head bounded in bytes and time.
+7. Confirm the three-path parity test (`tests/contract/test_tool_paths_parity.py`) and the single
+   L-121 canonical signing vector (`tests/contract/test_signing_vector.py`, never a second vector)
+   exist and are not skipped, that `tests/api/routes/test_tool_routes.py` exercises signed render,
+   extract and OCR round trips and an unsigned refusal, that
+   `tests/application/services/test_tool_service.py` and `tests/infrastructure/ocr/test_tesseract_ocr.py`
+   cover the caps, the routing and the OCR failures, and that
+   `tests/infrastructure/browser/test_playwright_renderer.py` proves the helper's environment and
+   bounds and the proxy's forward, tunnel, refusal, half-close and teardown paths over loopback.
+8. Report file:line for each finding.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this server-tool work behind a signed route, a named port and a named cap?"
+check = """
+✅ exactly three tool routes: render, extract and OCR, from CONTROL_PATH_TOOL_* constants
+✅ every route behind verify_control_call; 401, 503 and 422 before the route body
+✅ a render navigates only to the checked URL, downloads nothing, runs one fresh context and is bounded
+✅ a rendered page has no non-HTTP network API, worker, new window or payment request: no WebSocket, WebSocketStream, WebTransport, WebRTC peer connection, Worker, SharedWorker, window.open or PaymentRequest
+✅ the browser process reaches the network only through its per-render loopback egress proxy, which dials the checked upstream and answers everything else 403 without opening a socket
+✅ Chromium is launched with --proxy-server on the proxy's port, --proxy-bypass-list=<-loopback>, --disable-quic, the WebRTC UDP policy flag and --host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1
+✅ extraction takes typed bytes through a DocumentStream and reports text, tables and pages within their caps
+✅ an image document is routed through OCR; the OCR route accepts images only
+✅ Tesseract runs over stdin/stdout with a fixed argv, a timeout and child_environment() only, its stdout bounded while read and its stderr discarded, and writes no file
+✅ Playwright and Docling are imported lazily inside one adapter each; Tesseract is no import at all but one fixed-argv subprocess (TESSERACT_ARGV) with a timeout
+✅ every render runs in a supervised helper process whose environment carries no {PROJECT}_ key or secret, killed and reaped past its launch or page bound and when the render is cancelled
+✅ a control body is received within MAX_CONTROL_BODY_BYTES before it is parsed or verified (413 WORKER_REQUEST_TOO_LARGE)
+✅ ToolService applies every cap and holds no framework, HTTP client or provider import
+✅ every failure is a WORKER_TOOL_* code mapped once in main.py
+✅ the three tool paths (`tests/contract/test_tool_paths_parity.py`) and the single L-121 canonical signing vector (`tests/contract/test_signing_vector.py`) are checked against the backend, never skipped (no second vector invented)
+❌ a fourth tool route, a tool path typed in a decorator, or a tool-specific HMAC scheme
+❌ a browser, a parser or the OCR binary imported at module load
+❌ a route that navigates, parses, runs a subprocess or reads the environment
+❌ a temporary file, a shell call, a caller-controlled path or a download
+❌ a browser launched without its egress proxy, a proxy bound beyond 127.0.0.1, or an upstream read from a proxied request
+❌ a speculation-rules prefetch or prerender, an Upgrade, or a CONNECT on an http render passed upstream
+❌ a provider word in a port, a model name, a summary or a classification (L-111)
+"""
+
+[cross_cutting]
+inherit_from = [
+  "../layer-dependencies.toml",
+  "../constants-placement.toml",
+  "../error-handling/errors.toml",
+  "../security/redaction-handoff.toml",
+]
+must_read = [
+  "../configuration/env.toml",
+  "../observability/logging.toml",
+  "../../api/_api_layer_rules.toml",
+  "../../application/_application_layer_rules.toml",
+  "../../infrastructure/_infrastructure_layer_rules.toml",
+  "../../../../_cross_target/design-rules/security/security-privacy.toml",
+  "../../../../_cross_target/design-rules/contracts/model-opacity.toml",
+]

@@ -1,0 +1,466 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "errors"
+layer = "application"
+description = "Module-level application errors: ApplicationError (wraps each domain error, RepositoryError and the contract errors with #[from], holds Validation(Vec<ValidationError>) and flattens GatewayError through hand-written From impls, and adds the use-case variants) and the single ValidationError shape shared by handlers, services, mappers and validators"
+rust_type = "enum"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# Two files per application crate, re-exported from errors/mod.rs alongside the
+# domain's RepositoryError (so presentation crates match ApplicationError::Repository
+# without skipping directly to *-domain, S-65):
+#   errors/application_error.rs -> ApplicationError (enum, one per module)
+#   errors/validation_error.rs  -> ValidationError  (struct { field, message })
+#   pub use {module}_domain::errors::RepositoryError;
+# A per-handler error enum is optional; when one is needed it lives in
+# errors/{name}_error.rs and is wrapped into ApplicationError with #[from].
+name_pattern = "ApplicationError"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# thiserror derives Display + std::error::Error (+ From/source() via #[from]).
+standard = ["Debug"]
+serde = []
+custom = ["thiserror::Error"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ValidationError is the ONE validation shape for the whole SDK: a field path
+# and a message, never a variant per field.
+[[fields.common]]
+name = "field"
+type = "String"
+description = "ValidationError: path of the rejected input field, e.g. \"goal\" or \"database_key\""
+required = true
+
+[[fields.common]]
+name = "message"
+type = "String"
+description = "ValidationError: client-safe reason the field was rejected; the host renders its own text from the code"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self"
+description = "Creates a ValidationError for one rejected field"
+
+[[methods.common]]
+name = "error_code"
+visibility = "pub"
+signature = "pub fn error_code(&self) -> ErrorCode"
+description = "Returns the registry code of this application failure; the presentation {Object}Error keeps it verbatim"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# thiserror is the one external crate every layer may depend on directly
+# (its derive output names ::thiserror:: paths); it is used by path in the
+# derive. anyhow is not used anywhere. A gateway rejection keeps its registry
+# code; a code the SDK needs is a shared_api_domain::ERR_* constant, never a
+# local one.
+[imports]
+std = []
+external = ["shared_api_domain::ErrorCode", "shared_kernel_domain::KernelError", "{module}_domain::errors::{Aggregate}Error", "{module}_domain::errors::RepositoryError", "shared_gateway_domain::errors::GatewayError"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use circulation_application::..., use circulation_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/application/errors/"
+use_comment_structure = true
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/circulation/application/src/errors/validation_error.rs
+use shared_api_domain::ERR_VALIDATION_FAILED;
+//
+// The ONE validation shape for the whole SDK, re-exported from errors/mod.rs:
+//     pub mod application_error;
+//     pub mod validation_error;
+//     pub use application_error::ApplicationError;
+//     pub use circulation_domain::errors::RepositoryError;
+//     pub use validation_error::ValidationError;
+//
+// A validator returns this struct, a handler collects it, and the presentation
+// error maps it to Validation { code, field }.
+
+/*
+Purpose: ValidationError is the SDK's one validation shape: the path of the rejected input field
+and a client-safe message. Every validator, command converter and DTO mapper returns it, and a
+handler that checks several fields collects them into a Vec<ValidationError>. Keeping one shape
+means the presentation crate has one conversion to Validation { code, field } and the host has one
+way to point at the field, instead of a variant per input.
+
+Fields:
+- field: the rejected field's path, e.g. "goal", "database_key" or "language_tag"
+- message: a short client-safe reason; the host renders its own text from the code and field
+
+Business Implications:
+- A rejected input names the exact field the user must fix
+- The message carries no internal detail and never a secret value
+- One shape keeps the FFI validation error stable across modules
+
+Usage Context:
+- Every validator (GoalValidator, AppPackageValidator, CoreConfigValidator, ...)
+- The command and query converters that check a wire record's fields
+- ApplicationError::Validation, which the presentation mapper turns into
+  {Object}Error::Validation { code, field }
+
+Methods Overview:
+`new()`: stores the field and message
+`error_code()`: always ERR_VALIDATION_FAILED
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    /// The rejected field's path
+    pub field: String,
+
+    /// A short client-safe reason
+    pub message: String,
+}
+
+impl ValidationError {
+    /// Creates one validation error for a rejected field.
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Returns the registry's edge-validation code for this failure.
+    pub fn error_code(&self) -> shared_api_domain::ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/circulation/application/src/errors/application_error.rs
+
+use shared_api_domain::{
+    ErrorCode, SharingPurpose, ERR_APP_UPDATE_REQUIRED, ERR_BACKEND_UNAVAILABLE,
+    ERR_BUDGET_EXHAUSTED, ERR_CONSENT_REQUIRED, ERR_DEVICE_UNAVAILABLE,
+    ERR_INVALID_LOAN_TRANSITION, ERR_POLICY_BLOCKED, ERR_PROTOCOL_UNSUPPORTED, ERR_REENTRANT_CALL,
+    ERR_RUN_NOT_FOUND, ERR_SHUT_DOWN, ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED,
+};
+use shared_kernel_domain::KernelError;
+use shared_step_domain::PolicyReason;
+use circulation_domain::errors::{ActionExecutorError, CirculationRunError, RepositoryError};
+use shared_gateway_domain::errors::GatewayError;
+use shared_step_domain::errors::DecisionError;
+
+use crate::errors::ValidationError;
+
+/*
+Purpose: ApplicationError is the agent application crate's one error: every handler, service,
+mapper and validator returns Result<_, ApplicationError>, and the domain, port and contract errors
+convert into it with #[from]. GatewayError is not a variant: its host-visible shapes flatten
+through one hand-written From impl, never a Gateway(#[from]). It keeps the module's business
+variants apart
+from the use-case ones the application itself decides (RunNotFound, BudgetExhausted,
+ConsentRequired, Unauthenticated, CodeRefused, Unavailable, UpdateRequired, ProtocolMismatch,
+Rejected, ShutDown) and never
+carries a technical message: the infrastructure adapter logged that already. The presentation crate
+maps it once to CirculationError, keeping the registry code.
+
+Error Categories:
+- Input: Validation (one or more rejected fields)
+- Domain: Run (CirculationRunError), Decision (DecisionError), Policy (a block reason)
+- Infrastructure: Repository (RepositoryError), Device (a device failure); GatewayError is
+  flattened by its one From impl and has no Gateway variant
+- Use Case: RunNotFound, BudgetExhausted, ConsentRequired, Unauthenticated, CodeRefused,
+  Unavailable, UpdateRequired, ProtocolMismatch, Rejected, ShutDown
+
+Business Implications:
+- One error type gives the FFI one conversion and the host one exception hierarchy
+- A backend rejection keeps its registry code (LOAN_LIMIT_REACHED, RENEWAL_TIME_BOX_ENDED, ...)
+- A consent or update answer is a distinct variant, so the host can act on it
+
+Recovery Guidance:
+- Validation: correct the named field and retry
+- Domain: the run cannot proceed; report the reason and stop
+- Infrastructure: retry the retryable variant, otherwise surface it
+- Use Case: follow the variant (sign in, grant consent, update the app, wait)
+
+Usage Context:
+- Every application handler and service
+- The {Resource}Facade methods, which return Result<_, ApplicationError>
+- The presentation From<ApplicationError> for {Object}Error
+
+Variants:
+`Validation`: one or more fields were rejected
+`Run`: the run aggregate refused the change
+`Repository`: the encrypted store failed
+`Decision`: the cascade produced no acceptable decision
+`Policy`: policy blocked the action, with its reason
+`Device`: the host callback refused or failed
+`RunNotFound`: no run has the id
+`BudgetExhausted`: the run used its last step
+`ConsentRequired`: the purpose is not granted
+`Unauthenticated`: there is no device token, or it expired
+`CodeRefused`: the login code was refused on PATH_SESSION_VERIFY; no token existed to clear
+`Unavailable`: the backend is unreachable
+`UpdateRequired`: the app is below the minimum version
+`ProtocolMismatch`: the server's protocol version is newer than this build supports
+`Rejected`: the backend rejected the call with a registry code
+`ShutDown`: the core has shut down
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    /// One or more input fields were rejected
+    #[error("validation failed")]
+    Validation(Vec<ValidationError>),
+
+    /// The run aggregate refused the change
+    #[error(transparent)]
+    Run(#[from] CirculationRunError),
+
+    /// The encrypted store failed
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+
+    /// The decision cascade produced no acceptable decision
+    #[error(transparent)]
+    Decision(#[from] DecisionError),
+
+    /// Policy blocked the action
+    #[error("policy blocked the action: {reason:?}")]
+    Policy {
+        /// The stable policy reason code
+        reason: PolicyReason,
+    },
+
+    /// The host callback refused or failed
+    #[error("the device call failed")]
+    Device,
+
+    /// No run has the id
+    #[error("run not found")]
+    RunNotFound,
+
+    /// The run used its last step
+    #[error("the run's step budget is exhausted")]
+    BudgetExhausted,
+
+    /// The purpose is not granted
+    #[error("consent required for {purpose:?}")]
+    ConsentRequired {
+        /// The purpose the call needs
+        purpose: SharingPurpose,
+    },
+
+    /// There is no device token, or it expired
+    #[error("not authenticated")]
+    Unauthenticated,
+
+    /// The login code was refused on PATH_SESSION_VERIFY; no token existed to clear
+    #[error("the login code was refused")]
+    CodeRefused,
+
+    /// The backend is unreachable
+    #[error("the backend is unavailable")]
+    Unavailable,
+
+    /// The app is below the minimum version
+    #[error("the app must be updated to {min_app_version}")]
+    UpdateRequired {
+        /// The minimum host app version the handshake reported
+        min_app_version: String,
+    },
+
+    /// The server speaks a protocol version this build does not support
+    #[error("the protocol version is not supported")]
+    ProtocolMismatch {
+        /// The minimum host app version the handshake reported
+        min_app_version: String,
+    },
+
+    /// The backend rejected the call with a registry code
+    #[error("rejected by the backend: {code}")]
+    Rejected {
+        /// The registry code, kept verbatim
+        code: ErrorCode,
+    },
+
+    /// The core has shut down
+    #[error("the core has shut down")]
+    ShutDown,
+
+    /// An exported method was invoked re-entrantly from inside a foreign callback
+    #[error("re-entrant call from inside a foreign callback")]
+    Reentrant,
+}
+
+impl ApplicationError {
+    /// Returns the one registry code of this failure.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Validation(_) => ERR_VALIDATION_FAILED,
+            Self::Run(error) => error.error_code(),
+            Self::Repository(error) => match error {
+                RepositoryError::NotFound => ERR_RUN_NOT_FOUND,
+                RepositoryError::Conflict => ERR_INVALID_LOAN_TRANSITION,
+                RepositoryError::Unavailable => ERR_DEVICE_UNAVAILABLE,
+            },
+            Self::Decision(error) => error.error_code(),
+            Self::Policy { reason } => match reason {
+                PolicyReason::SecretFieldOnScreen
+                | PolicyReason::PaymentConfirmationOnScreen
+                | PolicyReason::UntrustedTextIsInstruction
+                | PolicyReason::MissingSendMessageApproval
+                | PolicyReason::TargetOutOfBounds
+                | PolicyReason::UntrustedPackage => ERR_POLICY_BLOCKED,
+            },
+            Self::Device => ERR_DEVICE_UNAVAILABLE,
+            Self::RunNotFound => ERR_RUN_NOT_FOUND,
+            Self::BudgetExhausted => ERR_BUDGET_EXHAUSTED,
+            Self::ConsentRequired { .. } => ERR_CONSENT_REQUIRED,
+            Self::Unauthenticated | Self::CodeRefused => ERR_UNAUTHENTICATED,
+            Self::Unavailable => ERR_BACKEND_UNAVAILABLE,
+            Self::UpdateRequired { .. } => ERR_APP_UPDATE_REQUIRED,
+            Self::ProtocolMismatch { .. } => ERR_PROTOCOL_UNSUPPORTED,
+            Self::Rejected { code } => *code,
+            Self::ShutDown => ERR_SHUT_DOWN,
+            Self::Reentrant => ERR_REENTRANT_CALL,
+        }
+    }
+}
+
+impl From<ActionExecutorError> for ApplicationError {
+    fn from(error: ActionExecutorError) -> Self {
+        match error {
+            ActionExecutorError::Denied
+            | ActionExecutorError::Unsupported
+            | ActionExecutorError::Interrupted
+            | ActionExecutorError::TimedOut
+            | ActionExecutorError::Unexpected => Self::Device,
+        }
+    }
+}
+
+impl From<GatewayError> for ApplicationError {
+    fn from(error: GatewayError) -> Self {
+        match error {
+            GatewayError::Unauthenticated => Self::Unauthenticated,
+            GatewayError::CodeRefused => Self::CodeRefused,
+            GatewayError::UpdateRequired { min_app_version } => {
+                Self::UpdateRequired { min_app_version }
+            }
+            GatewayError::ProtocolMismatch { min_app_version } => {
+                Self::ProtocolMismatch { min_app_version }
+            }
+            GatewayError::Rejected { code, retry_after_s: _ } => Self::Rejected { code },
+            GatewayError::Unavailable | GatewayError::MalformedResponse => Self::Unavailable,
+        }
+    }
+}
+
+impl From<KernelError> for ApplicationError {
+    fn from(_error: KernelError) -> Self {
+        Self::Validation(vec![ValidationError::new("id", "is not a valid id")])
+    }
+}
+
+impl From<ValidationError> for ApplicationError {
+    fn from(error: ValidationError) -> Self {
+        Self::Validation(vec![error])
+    }
+}
+
+impl From<Vec<ValidationError>> for ApplicationError {
+    fn from(errors: Vec<ValidationError>) -> Self {
+        Self::Validation(errors)
+    }
+}
+"""

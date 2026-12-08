@@ -1,0 +1,271 @@
+# ============================================================
+# graphics_api_version Code Structure
+# ============================================================
+# One #[wasm_bindgen] export: its JS signature, its worker-only rule and its device-loss path.
+# Source: stack/_blueprints/graphics.md section 13.2;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "webgpu"
+layer = "binding"
+description = """
+One #[wasm_bindgen] export: its JS signature, its worker-only rule and its device-loss path.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "function"
+file_pattern = "crates/webgpu/presentation/src/exports/{api_version,session,resize,scene,scene_builder,play,frame,stats,dispose}.rs"
+primary_export = "graphics_api_version"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/binding/_template/webgpu/"
+use_comment_structure = true
+elements = ["module", "struct", "function"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §13.2"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/web/worker-exports.toml",
+  ".code-generation-config/stack/graphics/design-rules/web/webgpu-renderer.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/webgpu/presentation/src/exports/api_version.rs
+/// The ABI version the worker compares with its committed expectation on start.
+#[wasm_bindgen]
+pub fn graphics_api_version() -> u32 {
+    graphics_application::constants::GRAPHICS_API_VERSION
+}
+
+// graphics/crates/webgpu/presentation/src/exports/frame.rs
+/*
+Purpose:
+One frame in the worker: steps the engine at the page's time, renders into the OffscreenCanvas,
+and returns the status with bit 16 set when idle. It is the only export the worker calls per frame.
+
+JS Signature:
+`frame(timeMs: number): number`, the low bits a GraphicsStatus and bit 16 the idle flag.
+
+Worker Only:
+It touches the transferred OffscreenCanvas and the device; no main-thread call exists.
+
+Device Loss:
+A lost device returns DEVICE_LOST on this and every later frame; the worker's on_device_lost
+function has already run when device.lost resolved, idle or not, and packages/wasm-graphics
+recreates once and then degrades.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[wasm_bindgen]
+impl WebGpuSession {
+    /// Steps and renders one frame at the page's time; the status carries IDLE_BIT when idle.
+    #[wasm_bindgen]
+    pub fn frame(&mut self, time_ms: f64) -> u32 {
+        let Ok(now) = FrameTime::try_from_millis(time_ms) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let mut guard = self.session.borrow_mut();
+        let Some(port) = guard.as_mut() else {
+            return STATUS_INVALID_HANDLE;
+        };
+        match port.step_and_render(now) {
+            Ok(outcome) => outcome.encoded_status(),
+            Err(GraphicsApplicationError::Renderer { reason: "device_lost" }) => STATUS_DEVICE_LOST,
+            Err(GraphicsApplicationError::Core(_)) => STATUS_LIMIT_EXCEEDED,
+            Err(_) => STATUS_UNSUPPORTED,
+        }
+    }
+}
+
+// graphics/crates/webgpu/presentation/src/exports/scene_builder.rs
+#[wasm_bindgen]
+impl WebSceneBuilder {
+    /// Replaces a node's interleaved points from a Float32Array; a failure is a typed JS error.
+    #[wasm_bindgen]
+    pub fn set_points(
+        &mut self,
+        node_id: u64,
+        points: &[f32]
+    ) -> Result<(), wasm_bindgen::JsValue> {
+        let mut guard = self.session.borrow_mut();
+        let port = guard.as_mut().ok_or_else(crate::errors::disposed_js_error)?;
+        port.set_points(node_id, points)
+            .map_err(crate::errors::to_js_error)
+    }
+}
+
+// graphics/crates/webgpu/presentation/src/exports/dispose.rs
+#[wasm_bindgen]
+impl WebGpuSession {
+    /// Drops the session and its GPU resources; later calls return INVALID_HANDLE.
+    #[wasm_bindgen]
+    pub fn dispose(&mut self) {
+        if let Some(mut port) = self.session.borrow_mut().take() {
+            port.dispose();
+        }
+    }
+}
+
+'''
+
+supporting_types_example = '''
+/*
+# WebGPU session and application session port
+The one wasm-bindgen object the exports live on: WebGpuSession shares an application-layer session
+port (`Rc<RefCell<Option<Box<dyn SessionPort>>>>` from graphics-application, wired by
+graphics/webgpu-cdylib/ with a WebGpuRenderer factory hook) with `WebSceneBuilder` so `dispose()`
+can take and drop the session even when a builder holds a cloned `Rc`; it never imports
+graphics-domain, webgpu-infrastructure, web-sys or js-sys (S-65). `create(canvas, on_device_lost)`
+passes both opaque `wasm_bindgen::JsValue`s to the factory hook registered by webgpu-cdylib, which
+validates the `OffscreenCanvas` (or null, for a headless compute session) and the worker's
+device-loss function inside webgpu-infrastructure; the renderer calls that function as soon as
+device.lost resolves, even while no frame is requested. `WebSceneBuilder::set_points` takes
+`&[f32]` (bridged directly from `Float32Array` by wasm-bindgen without js-sys).
+
+Architecture Layer: presentation
+Bounded Context: webgpu
+
+Properties:
+- `session`: the shared graphics-application `Rc<RefCell<Option<Box<dyn SessionPort>>>>` facade
+  wired by webgpu-cdylib
+- `FrameOutcome`: status code and idle flag returned by `SessionPort::step_and_render`
+- `IDLE_BIT`: bit 16 of an encoded frame status, the one Rust value export-kotlin writes into
+  GraphicsAbi.kt
+
+Invariants:
+One session per worker and one canvas per session; a call after free traps; a lost device is a
+status,
+never a panic; presentation depends strictly on graphics-application ONLY.
+
+Thread Safety:
+Not Send: every call is on the dedicated worker's one thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// Bit 16 of an encoded frame status, set on an idle frame (graphics-application constants/);
+/// cargo xtask export-kotlin writes this value into GraphicsAbi.kt as GraphicsAbi.IDLE_BIT.
+pub const IDLE_BIT: u32 = 1 << 16;
+
+/// Status and idle flag returned by graphics-application's session facade for one rendered frame.
+pub struct FrameOutcome {
+    /// The GraphicsStatus code.
+    pub status: u32,
+    /// Whether the frame was idle.
+    pub idle: bool,
+}
+
+impl FrameOutcome {
+    /// The status with IDLE_BIT set on an idle frame.
+    pub const fn encoded_status(&self) -> u32 {
+        if self.idle { self.status | IDLE_BIT } else { self.status }
+    }
+}
+
+/// Platform-neutral application-layer session facade port consumed by presentation crates without
+/// touching domain or infrastructure directly (S-65). Wired by android-cdylib and webgpu-cdylib.
+/// Platform-specific surface attachment (such as Android's `AcquiredWindow`) lives on a
+/// presentation-owned subtrait (e.g. `AndroidSessionPort: SessionPort`), never via raw pointers in
+/// `#![forbid(unsafe_code)]` `graphics-application`.
+pub trait SessionPort {
+    /// Resizes the surface to physical pixels.
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), GraphicsApplicationError>;
+    /// Decodes and applies one encoded scene update (the Android path).
+    fn apply_scene_bytes(&mut self, bytes: &[u8]) -> Result<(), GraphicsApplicationError>;
+    /// Adds a node of a NodeKind tag and returns its packed NodeId.
+    fn add_node(&mut self, parent: Option<u64>, kind: u8) -> Result<u64, GraphicsApplicationError>;
+    /// Replaces a node's solid paint.
+    fn set_paint(&mut self, node_id: u64, rgba: [f32; 4]) -> Result<(), GraphicsApplicationError>;
+    /// Replaces a node's transform.
+    fn set_transform(
+        &mut self,
+        node_id: u64,
+        matrix: [f32; 6]
+    ) -> Result<(), GraphicsApplicationError>;
+    /// Replaces a node's interleaved points.
+    fn set_points(&mut self, node_id: u64, points: &[f32]) -> Result<(), GraphicsApplicationError>;
+    /// Removes a node and its descendants.
+    fn remove_node(&mut self, node_id: u64) -> Result<(), GraphicsApplicationError>;
+    /// Starts a sweep timeline at the host's time.
+    fn play(&mut self, start: FrameTime, duration_ms: u32) -> Result<(), GraphicsApplicationError>;
+    /// Steps the engine and renders one frame.
+    fn step_and_render(&mut self, now: FrameTime) -> Result<FrameOutcome, GraphicsApplicationError>;
+    /// The last frame's timings.
+    fn frame_stats(&self) -> FrameStats;
+    /// Frees memory the session can rebuild.
+    fn trim_memory(&mut self, level: i32) -> Result<(), GraphicsApplicationError>;
+    /// Drops the session's renderer and scene.
+    fn dispose(&mut self);
+}
+
+/// The one wasm-bindgen object a worker creates, steps and disposes (JS `.free()` via `Drop`).
+#[wasm_bindgen]
+pub struct WebGpuSession {
+    pub(crate) session: std::rc::Rc<std::cell::RefCell<Option<Box<dyn SessionPort>>>>,
+}
+
+/// Scene-patching handle exported to the dedicated worker with typed-array slice setters.
+#[wasm_bindgen]
+pub struct WebSceneBuilder {
+    pub(crate) session: std::rc::Rc<std::cell::RefCell<Option<Box<dyn SessionPort>>>>,
+}
+
+'''
+
+[quick_check]
+check = """
+Is every export one #[wasm_bindgen] item in its own file?
+Is a bulk input a typed array, with no JSON or binary codec?
+Does a failure throw a typed JS error and leave panics to trap?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §13.2",
+  "design-rules/web/worker-exports.toml",
+  "comment-structures/binding/_template/webgpu/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

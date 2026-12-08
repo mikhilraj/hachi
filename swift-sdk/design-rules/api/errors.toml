@@ -1,0 +1,233 @@
+# ============================================================
+# SDKERROR
+# ============================================================
+# Applies to: `SdkError.swift` in `shared/common/api` and one `{Module}ErrorMapper.swift` per module api target.
+# swift-sdk.md section 4; the rules of the owning layer file; kotlin-sdk's api/errors rule
+# translated to Swift.
+# Kotlin-only constructs in the reference (a sealed-class family and build source-set paths)
+# have no Swift twin and are not carried over.
+
+[metadata]
+rule_id = "api-errors"
+layer = "api"
+category = "errors"
+severity = "error"
+applies_to = ["api"]
+version = "1.0.0"
+binds = ["swift-sdk"]
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/swift-sdk/design-rules/api/_api_layer_rules.toml"]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml"]
+
+[rule]
+name = "The one public error enum and the one mapper per module"
+description = '''
+`SdkError` is `public enum SdkError: Error, Sendable, Equatable` with one case per refusal kind, a `code: ErrorCode` on each case that names a refusal, and `retryable` true only for `unavailable`. A module's `{Module}ErrorMapper` is the only place an `ApplicationError` (wrapping `CoreFailure` from `{swift_module_prefix}SharedCoreApplication`, never `CoreError` or `{Module}Error` — ZERO `*Domain` imports, S-68) becomes an `SdkError`; `CoreFailure.rejected` is split by its code exactly as the blueprint states, and an unlisted code becomes `codeRefused` with that code. A surface throws the error and a handler never builds one. Every case and every public property carries a `Since:` note; a new case is a minor release and a removed case or a changed code is a MAJOR release. The mapper is `package` (internal to the SDK package) and has no second entry point.
+'''
+
+[rules]
+
+[rules.cases]
+rule = '''
+`invalidInput(code:)`, `notInitialised`, `shutDown`, `notFound(code:)`, `conflict(code:)`,
+`unavailable(code:)`
+'''
+detail = [
+  "`policyBlocked(code:reason:)`, `consentRequired(code:scope:)`, `updateRequired(code:minAppVersion:)`",
+  "`capabilityUnsupported(Capability)` (S-5)",
+  "`coreIncompatible`, `codeRefused(code:)`",
+]
+
+[rules.mapping]
+rule = '''
+`CoreFailure.rejected` (projected from `CoreError.rejected` in `{swift_module_prefix}SharedCoreApplication`, S-68) is split by code: every server- or both-origin `NOT_FOUND` code (the loan's, the member's, the approval's, the fine receipt's, the reading note's, the plan's and the plan step's) -> `notFound(code:)`; a device-origin code never arrives here, because each has its own `CoreFailure` variant (`invalidConfig`, `policyBlocked`, `budgetExhausted`, `unavailable`, `storeLocked`, `storeSchemaTooNew`, `shutDown`; `internalPanic` arrives as `internal`); the app's expired-approval code, the app's already-decided-approval code, `IDEMPOTENCY_CONFLICT` and the app's other conflict-group codes -> `conflict`
+'''
+detail = [
+  "`rateLimited`/`backendUnavailable`/`decisionUnavailable` -> `unavailable`",
+  "`LOAN_LIMIT_REACHED` -> `policyBlocked`; `PAYLOAD_TOO_LARGE`/`VALIDATION_FAILED` -> `invalidInput`",
+  "`consentRequired` -> `consentRequired`; `appUpdateRequired`/`protocolUnsupported` -> `updateRequired`",
+  "an unlisted code -> `codeRefused(code:)` with the code unchanged",
+  "a message is never identity and a code is never minted or renamed",
+]
+
+[rules.rules]
+rule = '''
+`retryable` is true only for `unavailable`
+'''
+detail = [
+  "the host's Retry control reads `retryable`, never the code",
+  "`CancellationError` is never mapped",
+  "a surface throws it; a handler never does",
+  "no `NSError` bridge and no generated exception type is named in the api layer",
+]
+
+[[rules.per_case]]
+case = "invalidInput"
+carries = "code"
+retryable = false
+use = "a bad page size on a loan search, or a payload over the limit"
+
+[[rules.per_case]]
+case = "conflict"
+carries = "code"
+retryable = false
+use = "the renewal approval for loan LN-1042 that was already decided"
+
+[[rules.per_case]]
+case = "unavailable"
+carries = "code"
+retryable = true
+use = "a decision call that could not reach the backend"
+
+[[rules.decision_flow]]
+step = 1
+action = "receive ApplicationError (wrapping CoreFailure from SharedCoreApplication, never CoreError or {Module}Error, S-68) at the module api edge"
+result = "the error still names the registry code with zero *Domain imports"
+
+[[rules.decision_flow]]
+step = 2
+action = "group the rejected code by the registry's c_status value"
+result = "one group maps to one SdkError case and keeps the code"
+
+[[rules.decision_flow]]
+step = 3
+action = "fall through an unknown code to codeRefused"
+result = "the code is kept and the host can still branch on it"
+
+[[rules.constants]]
+name = "SdkError"
+location = "Sources/{swift_module_prefix}CommonApi/Errors/SdkError.swift"
+owner = "the api layer"
+
+[[rules.constants]]
+name = "{Module}ErrorMapper"
+location = "Sources/{swift_module_prefix}{Module}Api/Errors/{Module}ErrorMapper.swift"
+owner = "one per module api target"
+
+[quick_check]
+check = '''
+✅ Is `SdkError` the only public error enum?
+✅ Does every case that names a refusal carry a registry code?
+✅ Is `retryable` true only for `unavailable`?
+✅ Is `CoreFailure.rejected` split by code, with an unlisted code kept?
+✅ Does `{Module}ErrorMapper` map strictly `ApplicationError` and `CoreFailure` with ZERO `*Domain`
+  imports (S-68)?
+✅ Does only a `{Module}ErrorMapper` build an `SdkError`?
+✅ Does the mapper keep each registry code verbatim?
+✅ Is `CancellationError` left unmapped?
+✅ Does a surface throw the error and a handler stay free of it?
+✅ Does every case and public property carry a `Since:` note?
+'''
+
+[example]
+code = '''
+public enum SdkError: Error, Sendable, Equatable {
+    case invalidInput(code: ErrorCode)
+    case notInitialised
+    case shutDown
+    case notFound(code: ErrorCode)
+    case conflict(code: ErrorCode)
+    case unavailable(code: ErrorCode)
+    case policyBlocked(code: ErrorCode, reason: String)
+    case consentRequired(code: ErrorCode, scope: String)
+    case updateRequired(code: ErrorCode, minAppVersion: String)
+    case capabilityUnsupported(Capability)   // (S-5)
+    case coreIncompatible
+    case codeRefused(code: ErrorCode)
+}
+
+extension SdkError {
+    /// Since: 1.0.0
+    public var retryable: Bool {
+        if case .unavailable = self { return true }
+        return false
+    }
+}
+
+package enum LoanErrorMapper {
+    package static func map(_ error: CoreFailure) -> SdkError {
+        switch error {
+        case .validation(let code, _), .invalidConfig(let code, _):
+            return .invalidInput(code: code)
+        case .notFound(let code):
+            return .notFound(code: code)
+        case .conflict(let code):
+            return .conflict(code: code)
+        case .unauthenticated(let code), .codeRefused(let code), .budgetExhausted(let code),
+             .reentrant(let code), .storeLocked(let code), .storeSchemaTooNew(let code),
+             .internal(let code):
+            return .codeRefused(code: code)
+        case .unavailable(let code):
+            return .unavailable(code: code)
+        case .policyBlocked(let code, let reason):
+            return .policyBlocked(code: code, reason: reason)
+        case .consentRequired(let code, let scope):
+            return .consentRequired(code: code, scope: scope)
+        case .updateRequired(let code, let minAppVersion),
+             .protocolMismatch(let code, let minAppVersion):
+            return .updateRequired(code: code, minAppVersion: minAppVersion)
+        case .rejected(let code):
+            return mapRejected(code)
+        case .shutDown:
+            return .shutDown
+        case .incompatible:
+            return .coreIncompatible
+        }
+    }
+
+    // A renewal approval for loan LN-1042 whose window closed; e.g. the library example's codes
+    // (stack/examples/library/product/contracts/error-codes.toml). Device-origin codes never
+    // reach this split: each has its own CoreFailure variant (projected from CoreError inside
+    // SharedCoreApplication: invalidConfig, policyBlocked, budgetExhausted, unavailable,
+    // storeLocked, storeSchemaTooNew, shutDown; internalPanic arrives as internal, S-68), so
+    // none is listed below.
+    private static func mapRejected(_ code: ErrorCode) -> SdkError {
+        switch code {
+        case ErrorCodes.loanRecordNotFound, ErrorCodes.memberNotFound,
+             ErrorCodes.renewalRequestNotFound, ErrorCodes.receiptNotFound,
+             ErrorCodes.readingNoteNotFound, ErrorCodes.loanPlanNotFound,
+             ErrorCodes.loanPlanStepNotFound:
+            return .notFound(code: code)
+        case ErrorCodes.renewalTimeBoxEnded, ErrorCodes.renewalRequestAlreadyDecided,
+             ErrorCodes.invalidLoanTransition, ErrorCodes.itemNotAvailable,
+             ErrorCodes.fineAlreadyPaid, ErrorCodes.tillClosed,
+             ErrorCodes.idempotencyConflict:
+            return .conflict(code: code)
+        case ErrorCodes.validationFailed, ErrorCodes.payloadTooLarge:
+            return .invalidInput(code: code)
+        case ErrorCodes.consentRequired:
+            return .consentRequired(code: code, scope: "lending")
+        case ErrorCodes.loanLimitReached:
+            return .policyBlocked(code: code, reason: "plan")
+        case ErrorCodes.appUpdateRequired, ErrorCodes.protocolUnsupported:
+            return .updateRequired(code: code, minAppVersion: "")
+        case ErrorCodes.rateLimited, ErrorCodes.backendUnavailable,
+             ErrorCodes.decisionUnavailable:
+            return .unavailable(code: code)
+        case ErrorCodes.internal:
+            return .codeRefused(code: code)
+        default:
+            return .codeRefused(code: code)
+        }
+    }
+}
+'''
+
+[agent_instructions]
+write = "Write only the declarations this category owns; the layer file and the code-structures template are the shape."
+never = "Never add a rule of another layer, a third-party package or an expanded project name."
+cite = "The layer file, the code-structures template of this category and the cited _cross_target rule own the detail."

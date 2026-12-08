@@ -1,0 +1,657 @@
+# ============================================================
+# CODE STRUCTURE: viewmodels
+# ============================================================
+# The Swift shape of one category (swift-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example. Depth reference: rust-backend's matching category template
+# (section 8) translated to Swift.
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 2.3, section 3.2,
+# section 4, section 7.3, section 8; _cross_target comment-structures/_element_map.toml.
+
+[metadata]
+category = "viewmodels"
+layer = "presentation"
+description = """
+An @Observable @MainActor final class: surfaces and ports in init, private(set) var state, one
+effects AsyncStream and func onEvent. It calls the SDK's surfaces directly (D4), maps every
+SdkError through ErrorMessageMapper and logs once with the correlation id and the error code.
+It is the only mutating entry point of a screen: a view calls onEvent and never writes state. One
+intent performs at most one surface call, and a long read is cancelled by the Route's .task. The
+model owns no navigation: an effect tells the Route what to do, and the Route decides. It owns no
+view and no UIKit type, so a test drives it without a renderer.
+"""
+swift_type = "final class with @Observable and @MainActor"
+file_pattern = "{Screen}ViewModel.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+Order inside the class: the public state, the effects stream, the injected dependencies, the
+private stream machinery, then init, onEvent, the one method per intent and the private helpers.
+Every stored dependency is `private let`; only `state` is `private(set) var`. Each method takes
+one DocC paragraph: what it calls, what it assigns and which effect it emits. A `switch` over the
+event enum has no `default`, so a new intent is a compile error.
+"""
+
+[template]
+access = "internal"
+name_pattern = "{Screen}ViewModel"
+mutability = "mutable state behind private(set)"
+body = """
+@Observable @MainActor
+final class {Screen}ViewModel {
+    private(set) var state: {Screen}UiState = .loading
+    var effects: AsyncStream<{Screen}UiEffect> { effectStream }
+
+    private let surface: {Surface}
+    private let messages: ErrorMessageMapper
+    private let logger: Logger
+
+    @ObservationIgnored private let effectStream: AsyncStream<{Screen}UiEffect>
+    @ObservationIgnored private let effectContinuation:
+        AsyncStream<{Screen}UiEffect>.Continuation
+
+    init(surface: {Surface}, messages: ErrorMessageMapper, logger: Logger) {
+        self.surface = surface
+        self.messages = messages
+        self.logger = logger
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: {Screen}UiEffect.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        self.effectStream = stream
+        self.effectContinuation = continuation
+    }
+
+    isolated deinit {
+        effectContinuation.finish()
+    }
+
+    func onEvent(_ event: {Screen}UiEvent) async throws {
+        switch event {
+        case .retryClicked: try await load()
+        case .approveConfirmed: try await approve()
+        case .disappeared: effectContinuation.finish()
+        }
+    }
+}
+"""
+notes = """
+One class per screen, one file. `state` is `private(set)`: the view reads it and only `onEvent`
+and its helpers write it, so a state change has one cause. `effects` is a computed property over
+a stored stream, so a subscriber cannot replace it. The stream is created in `init` with an
+explicit one-element buffer; the continuation is stored exactly once. The injected fields are
+`private let` and typed as the surface protocol, the error table and the logger; no field is
+optional and no field is a singleton. `isolated deinit` finishes `effectContinuation` so an
+observer stops cleanly when the view model is released (matching `observation.toml`), and the
+Route's `.task` cancels any in-flight work on disappear.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = ["@Observable"]
+sendable = ["Sendable"]
+notes = """
+`@Observable` is on the class so a SwiftUI view re-renders when `state` changes; `@ObservationIgnored`
+is on the stream and its continuation, which are not view state. `@MainActor` is on the class:
+every assignment to `state` happens on the main actor, and the SDK call is awaited from it without
+blocking the UI. The class is `final` so the observation macro's generated members are complete
+and no subclass can widen the state. No `@State` and no `@Binding`: those belong to the view.
+"""
+
+[properties]
+visibility = "internal"
+state = "private(set) var state; written only by onEvent and its private helpers"
+effects = "one AsyncStream with a stated buffering policy; the continuation is stored once"
+dependencies = "let fields typed as surface protocols and app ports"
+observation = "@ObservationIgnored on the stream and continuation only"
+notes = """
+`state` starts at the screen's first case, never at an optional that a view unwraps. The stream's
+buffer is one element: an effect is one-shot, and a slow Route should see the latest message, not
+a backlog. A dependency is read once in the method that needs it; the class does not cache a
+surface result, because a cache would have to be invalidated on an approval decision. The class
+holds no task: the Route owns the `.task` that calls `load()` and cancels it on disappear.
+"""
+
+[methods]
+constructor = "init(surface:messages:logger:) with every dependency injected"
+constructor_pattern = "three required parameters, no defaults except in the feature's dependencies struct"
+
+[[methods.common]]
+name = "onEvent"
+visibility = "internal"
+signature = "func onEvent(_ event: {Screen}UiEvent) async throws"
+returns = "Void"
+description = "The only mutating entry point; one SDK call per intent; rethrows CancellationError"
+edge_cases = "an intent that arrives while a read is in flight is handled after the read, never interleaved"
+notes = "one entry point; one surface call per intent"
+
+[[methods.common]]
+name = "load"
+visibility = "internal"
+signature = "func load() async throws"
+returns = "Void"
+description = "Reads the surface once and moves state to content or failed; rethrows CancellationError"
+edge_cases = "a cancellation leaves the state untouched and emits no effect"
+notes = "one entry point; one surface call per intent"
+
+[[methods.common]]
+name = "approve"
+visibility = "private"
+signature = "private func approve() async throws"
+returns = "Void"
+description = "Sends the decision with the correlation id, then emits dismiss or a failure"
+edge_cases = "a second approve before the first finishes is ignored because state is no longer content"
+
+[[methods.common]]
+name = "fail"
+visibility = "private"
+signature = "private func fail(_ error: Error)"
+returns = "Void"
+description = "Maps an error to a UiText, logs code and correlation id once and sets the failed case"
+edge_cases = "CancellationError is rethrown; any other error becomes retryable text"
+
+[[methods.common]]
+name = "apply"
+visibility = "private"
+signature = "private func apply(_ event: {Screen}UiEvent)"
+returns = "Void"
+description = "Local state transitions with no SDK call, such as acknowledging the review"
+edge_cases = "an event that does not apply to the current case leaves the state unchanged"
+notes = "one entry point; one surface call per intent"
+
+[dependency_injection]
+style = "initialiser injection from the feature's dependencies struct"
+implementations = [
+    "the live model: the SDK surface, the app's error table and the app's logger",
+    "the preview model: the SDK's surface fake, the preview table and a RecordingLogger",
+    "the test model: hand-built fakes, one of which can fail on the next call",
+]
+wiring = "{Feature}Dependencies.makeViewModel(callbacks:) constructs it; the Route owns the instance with @State and passes it into the Screen"
+notes = """
+The view model never constructs a dependency and never reads one from the environment. A test
+builds it with three fakes and no renderer, which is the point of keeping UIKit and SwiftUI out of
+this file. The feature's dependencies struct is the single factory, so a new dependency reaches
+one place. A callback the model must call (a cross-feature move) arrives as a closure in `init`,
+not through a global router.
+"""
+
+[concurrency]
+isolation = "@MainActor; a background call is an explicit nonisolated decision"
+cancellation = "the Route's .task cancels the read; CancellationError is rethrown"
+sendable = "the class is main-actor isolated; its state value is Sendable"
+notes = """
+Every method is main-actor isolated, and an SDK call is awaited from there; the SDK performs its
+own work off the actor, so awaiting does not block the UI. A long map is the only reason to leave
+the actor, and then the mapping type is `Sendable` and the result returns to the actor before
+`state` is assigned. `load()` calls `Task.checkCancellation()` before the surface call and after
+it returns; a cancelled task does not overwrite a newer state. The model never uses
+`Task.detached`: a detached task would outlive the Route and could assign after disappear.
+"""
+
+[imports]
+ordering = "alphabetical; @testable imports last in a test; no import groups"
+ordering_rules = ["Foundation, then the SDK, then the first-party modules", "one lexicographic block", "@testable import after Testing"]
+notes = """
+The file imports the SDK's public surface protocol and error type, the app's logger and error
+table, and Foundation for cancellation. It must not import SwiftUI or UIKit: a model that renders
+cannot be tested without a renderer. It must not import the feature's Screens or Components,
+because the dependency direction is Screen to model, never back.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "import {Project}Sdk for the surface protocol and SdkError; never a generated binding"
+foundation = "import Foundation for CancellationError and the logger's types"
+first_party = "{Project}CoreCommon for Logger, {Project}CoreUI for ErrorMessageMapper and UiText"
+test_only = "import Testing and @testable import {Project}Feature{Feature}"
+forbidden = "SwiftUI, UIKit, a view, a Task.detached and a concrete surface implementation"
+
+[documentation]
+comment_structure_ref = "comment-structures/features/_template/presentation/viewmodels/"
+use_comment_structure = true
+elements = ["file", "class", "method", "property"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Provides",
+    "UI State (the state type and its first case)",
+    "Events Handled (one entry per event)",
+    "Effects Emitted (one entry per effect)",
+    "Surfaces Used (one entry per surface call)",
+    "Isolation (the actor and the cancellation rule)",
+    "Cancellation (what a cancelled call leaves behind)",
+]
+notes = """
+The class DocC names the screen and its one mutating entry point. `UI State:` names the type and
+the initial case; `Events Handled:` lists every event and the call it makes; `Effects Emitted:`
+lists every effect and when the Route sees it. `Surfaces Used:` is the reviewable statement of
+what the screen touches. `Isolation:` and `Cancellation:` state the actor and what a cancelled
+call leaves behind, which is the pair a flaky test usually finds missing.
+"""
+
+[shape]
+responsibility = "one screen's state machine over the SDK's surfaces"
+collaborators = "the surface protocols, the error table, the logger and the Route that owns its lifetime"
+forbidden = "a view, a navigation decision, a second source of truth and a Task.detached"
+state = "private(set) var state, one effect stream and the injected dependencies"
+error_handling = "every SdkError becomes a UiText through ErrorMessageMapper; CancellationError is rethrown"
+test_double = "the SDK's surface fake through {Project}CoreTesting and the app port's fake"
+
+[testing]
+unit = "a Swift Testing suite builds the model with fakes and asserts state and effects"
+snapshot = "every visual state is rendered through SnapshotHarness in the preview matrix"
+architecture = "the category's placement, name and imports are scanned by {Project}ArchitectureTests"
+review = "a test that needs a live surface or a device is a finding"
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests (imports, naming, placement, firewall or templates)"
+script = "ios/swift-app/scripts/check-manifests.sh for a manifest; check-boundaries.sh for an import edge"
+review = "a file outside the category, a missing declared section or an inline literal is a blocking review finding"
+
+[test_expectations]
+files = ["ViewModels/{Screen}ViewModelTests.swift covers every event, effect and failure", "SnapshotTests cover every state the model can produce"]
+unit = "approve on a content state emits dismiss; a failed read sets .failed with the mapped text"
+architecture = "a SwiftUI import, a Task.detached or a state setter outside the model fails the scan"
+review = "each event has a test and each effect has a recorded assertion"
+
+[ui_state]
+state = "private(set) var state: {Screen}UiState, written only by onEvent and its helpers"
+effects = "one AsyncStream<{Screen}UiEffect> with a stated buffering policy"
+on_event = "func onEvent(_:) is the only mutating entry point"
+surfaces = "init parameters typed as the SDK's surface protocols and the app's ports"
+error_handling = "every SdkError becomes a UiText through ErrorMessageMapper"
+
+[edge_cases]
+double_approve = "a second approve while the first is in flight is ignored: state is no longer content"
+cancelled_load = "a cancelled load leaves the previous state and emits no effect"
+expired = "the surface returning an expired renewal moves to .expired, not to .failed"
+effect_buffer = "the one-element buffer keeps the latest message; a dismissed effect is not replayed"
+logging = "one error line with the code and correlation id; a success line has the ids only"
+retry = "a retry calls load again from .failed; the state returns to .loading first"
+
+[examples]
+output_example = """
+//
+// # Renewal Detail View Model
+// Owns the state of the renewal detail screen and turns one intent into one SDK call.
+//
+// ## Provides
+// - `RenewalDetailViewModel`: the screen's only mutating entry point
+// - `effects`: the one-off effects the Route consumes
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}FeatureRenewals
+// ## Team: AI Developer
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
+
+/// The renewal detail screen's state machine.
+///
+/// Purpose: owns every value the Screen renders and every effect the Route consumes. The model
+/// reads through the approvals surface, maps each failure through the feature's error table and
+/// logs one line per failure with the code and correlation id. No view, no navigation and no
+/// second source of truth live here.
+///
+/// UI State: `RenewalDetailUiState`, starting at `.loading`.
+///
+/// Events Handled:
+/// - `reviewAcknowledged`: sets the review flag on the content case, no SDK call
+/// - `approveConfirmed`: one decision call, then `.dismiss`
+/// - `denyClicked`: one decision call with the deny outcome, then `.dismiss`
+/// - `retryClicked`: reads the renewal again from `.failed`
+/// - `disappeared`: finishes the effect stream
+///
+/// Effects Emitted:
+/// - `openCheckout`: after a decision that leaves a fine to pay
+/// - `showMessage`: a non-blocking failure the screen keeps showing
+/// - `dismiss`: after a decision the Route pops the screen
+///
+/// Surfaces Used: `ApprovalsSurface.listApprovals()`, `.approveStep(_:)` and `.denyStep(_:)`.
+///
+/// Isolation: `@MainActor`; an SDK call is awaited, never dispatched to a detached task.
+///
+/// Cancellation: the Route's `.task` cancels `load()`; a cancelled read leaves the state as it
+/// was and emits nothing.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+@Observable @MainActor
+final class RenewalDetailViewModel {
+    /// Everything the Screen renders.
+    private(set) var state: RenewalDetailUiState = .loading
+
+    /// The one-off effects; each is delivered once.
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+
+    private let detail: RenewalDetailSource
+    private let mapper: RenewalsUiMapper
+    private let messages: RenewalsErrorMessages
+    private let logger: Logger
+    private var currentId: ApprovalId?
+
+    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
+    @ObservationIgnored private let effectContinuation:
+        AsyncStream<RenewalDetailUiEffect>.Continuation
+
+    /// Builds the model over the feature's dependencies.
+    ///
+    /// Parameters:
+    /// - `circulation`: The SDK surface the screen calls.
+    /// - `mapper`: The pure UI mapper with injected formatters.
+    /// - `messages`: The feature's error table.
+    /// - `logger`: The app's logging port.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    convenience init(
+        circulation: ApprovalsSurface,
+        mapper: RenewalsUiMapper = .live,
+        messages: RenewalsErrorMessages,
+        logger: Logger
+    ) {
+        self.init(
+            detail: RenewalDetailSource(circulation: circulation),
+            mapper: mapper,
+            messages: messages,
+            logger: logger
+        )
+    }
+
+    init(
+        detail: RenewalDetailSource,
+        mapper: RenewalsUiMapper = .live,
+        messages: RenewalsErrorMessages,
+        logger: Logger
+    ) {
+        self.detail = detail
+        self.mapper = mapper
+        self.messages = messages
+        self.logger = logger
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: RenewalDetailUiEffect.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        self.effectStream = stream
+        self.effectContinuation = continuation
+    }
+
+    isolated deinit {
+        effectContinuation.finish()
+    }
+
+    /// Handles one intent from the Screen.
+    ///
+    /// Parameters:
+    /// - `event`: The control the librarian used.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func onEvent(_ event: RenewalDetailUiEvent) async throws {
+        switch event {
+        case .reviewAcknowledged:
+            state = state.reviewed()
+        case .retryClicked:
+            guard let id = currentId else { return }
+            try await load(id: id)
+        case .approveConfirmed:
+            try await decide(.approved)
+        case .denyClicked:
+            try await decide(.denied)
+        case .disappeared:
+            effectContinuation.finish()
+        }
+    }
+
+    /// Reads the renewal and moves the state to content, expired or failed.
+    ///
+    /// Parameters:
+    /// - `id`: The renewal the Route was opened with.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func load(id: ApprovalId) async throws {
+        try Task.checkCancellation()
+        currentId = id
+        let previousState = state
+        state = .loading
+        do {
+            let review = try await detail.read(id)
+            try Task.checkCancellation()
+            guard let review else {
+                state = .expired
+                return
+            }
+            state = .content(mapper.map(id: id, review: review))
+        } catch let error as CancellationError {
+            state = previousState
+            throw error
+        } catch {
+            fail(error)
+        }
+    }
+
+    /// Sends one decision and emits the effect the Route consumes.
+    ///
+    /// Parameters:
+    /// - `outcome`: The decision the librarian confirmed.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func decide(_ outcome: ApprovalDecision) async throws {
+        guard case .content(let renewal) = state else { return }
+        if outcome == .approved, !renewal.reviewed { return }
+        try Task.checkCancellation()
+        let previousState = state
+        state = .loading
+        do {
+            let receipt = try await detail.decide(renewal.id, outcome)
+            let actionKind = outcome == .approved ? "approve" : "deny"
+            try Task.checkCancellation()
+            logger.info(LogEvents.approvalDecisionSent, [
+                .actionKind(actionKind),
+                .correlationId(receipt.correlationId),
+            ])
+            if let handoff = receipt.handoff {
+                effectContinuation.yield(.openCheckout(handoff))
+            } else {
+                effectContinuation.yield(.dismiss)
+            }
+        } catch let error as CancellationError {
+            state = previousState
+            throw error
+        } catch {
+            fail(error)
+        }
+    }
+
+    /// Maps a failure, logs it once and moves to the failed, expired or already-decided state.
+    ///
+    /// Parameters:
+    /// - `error`: The error the surface threw.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func fail(_ error: Error) {
+        let sdkError = error as? SdkError
+        let code = sdkError?.code ?? ErrorCodes.internal
+        logger.error(LogEvents.approvalDecisionFailed, [
+            .errorCode(code),
+        ])
+        if code == ErrorCodes.renewalTimeBoxEnded {
+            state = .expired
+            return
+        }
+        if code == ErrorCodes.renewalRequestAlreadyDecided {
+            state = .alreadyDecided
+            return
+        }
+        let text = messages.text(for: code)
+        state = .failed(message: text, retryable: sdkError?.retryable ?? false)
+    }
+}
+
+/// The renewals list's view model; the dependencies value is the feature's only view of the SDK.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+@Observable
+@MainActor
+final class RenewalsListViewModel {
+    private let circulation: ApprovalsSurface
+    private let messages: RenewalsErrorMessages
+    private let logger: Logger
+    private let callbacks: RenewalsCallbacks
+
+    init(
+        circulation: ApprovalsSurface,
+        messages: RenewalsErrorMessages,
+        logger: Logger,
+        callbacks: RenewalsCallbacks
+    ) {
+        self.circulation = circulation
+        self.messages = messages
+        self.logger = logger
+        self.callbacks = callbacks
+    }
+}
+
+
+"""
+
+receipts_output_example = """
+// Sources/{Project}FeatureReceipts/ViewModels/ReceiptDetailViewModel.swift
+// # ReceiptDetailViewModel.swift
+//
+// ## Swift Package: {Project}FeatureReceipts
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Observation
+import {Project}Sdk
+
+/// The receipt detail screen's state; the receipt id stays typed as `ReceiptId`.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+struct ReceiptDetailUiState: Equatable, Sendable {
+    var receiptId: ReceiptId?
+}
+
+/// The receipt detail screen's one intent.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+enum ReceiptDetailUiEvent: Sendable {
+    case load
+}
+
+/// The receipt detail's view model.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+@Observable
+@MainActor
+final class ReceiptDetailViewModel {
+    private(set) var state: ReceiptDetailUiState = .init()
+
+    func onEvent(_ event: ReceiptDetailUiEvent) async throws {}
+
+    func load() async throws {
+        try await onEvent(.load)
+    }
+}
+"""

@@ -1,0 +1,322 @@
+# ============================================================
+# CROSS-CUTTING RULE: Log redaction
+# ============================================================
+# Applies to: EVERY crate under sdk/, the composition root and the two FFI seams.
+# A log line is the easiest place for a screen text, a phone number or an OTP to leave the
+# device without passing redaction. This rule closes that path.
+
+[metadata]
+rule_id = "log-redaction"
+category = "security"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Logs carry allow-listed structured fields only, after redaction"
+description = """
+A log record is structured: a level plus fields named by the observability allow-list, never a
+formatted sentence built from device text. Every value that may carry personal data travels as
+`Redacted<T>` (whose `Debug` and `Display` print `<redacted>`) or as a coarse bucket, every
+PII-bearing type has a hand-written redacting `Debug`, and the domain `DeviceToken` newtype
+prints `<redacted>` and has no `Display` at all. The sdk emits through
+`shared_observability_infrastructure::tracing` only; `println!`, `eprintln!` and `dbg!` are denied by clippy.
+Logs reach the host through `LogSink::emit(record)`, with the level inside `LogRecord`, and, on
+request, through `{Project}Core::export_redacted_logs()`, which returns at most
+`LOG_RING_CAPACITY` of the most recent redacted records from the one ring Rust owns. Redaction
+happens before either path; a release build contains no `debug` or `trace` call at all.
+"""
+
+# ============================================================
+# THE TWO PATHS A RECORD CAN TAKE
+# ============================================================
+
+[log_paths]
+sink = """
+`LogSink::emit(record: LogRecord)` is the live path. `LogRecord { level, fields }` carries the
+level inside the record (`_cross_target` `uniffi-contract.toml [callback_interfaces.LogSink]`);
+the sdk never passes a level beside it and never passes a preformatted message.
+"""
+export = """
+`{Project}Core::export_redacted_logs() -> Vec<LogRecord>` is the request path: at most
+`LOG_RING_CAPACITY` of the most recent redacted records, read through
+`shared_observability_infrastructure::recent_records(max)`. It is an abandon-safe query
+(`ffi-async-runtime.toml [dispatch_classes]`).
+"""
+ring_ownership = """
+Rust owns exactly one exportable, already-redacted ring. `shared-observability-infrastructure` holds it beside
+the `LogSink` forwarding, and the root sizes it by the capacity it passes to
+`init_with_sink(level, sink, ring_capacity)`; the capacity constant is `LOG_RING_CAPACITY` in
+`crates/shared/common/application/src/constants/`. No second ring, buffer or file exists.
+"""
+host_ownership = """
+The host owns logcat and its own "Report a problem" bundle and merges the export into it. The
+sdk writes no log file (no `tracing_appender`, no `OpenOptions`, no `std::fs` for logs), keeps
+no log directory and uploads no log body: telemetry is `sync`'s separate path under
+the app's telemetry consent (`observability-correlation.toml`).
+"""
+guarantee = """
+Redaction is guaranteed in Rust before either path: the record is built from allow-listed
+fields whose text-bearing values are `Redacted<T>`, so the sink and the ring receive the same
+already-redacted record. Neither path is allowed to redact later, in Kotlin or in the export.
+"""
+
+# ============================================================
+# FIELDS
+# ============================================================
+
+[fields]
+allowlist = """
+The field set is the product's `[log_field_allowlist]` fields (`product/contracts/observability.toml`,
+read through `observability-correlation.toml [data] log_values`) and nothing else; this rule retypes
+no field name. The canonical set is 13 fields, `task_id` and `dropped_segments` included. A new field
+joins that list first, with its reason, and then the logger; the sdk adds none on its own.
+"""
+correlation_id = """
+Every record an operation emits carries `correlation_id`; every span the sdk opens records it,
+so a host reference id and the backend's span agree (`observability-correlation.toml`).
+"""
+text_values = """
+Screen text, typed text, notification text and a transcript reach a log only inside
+`Redacted<T>`; a person name, a phone number, a member card number, an account number and every other task
+identifier reach it only as its placeholder. The render is `<redacted>` for a non-tokenised value
+and `<CLASS_n>` for a tokenised one, and the field name stays an allow-listed one (there is no
+free-text field).
+"""
+amounts = """
+An amount is never logged as a number. Money appears as `amount_bucket`, a coarse range label
+(`amount_bucket = "500_to_2000"`); a `Money` inside a debugged value is `Redacted<Money>`.
+"""
+lengths = """
+A text length is not an allow-listed field and never ships. It is measured only inside a
+`debug` or `trace` line, which a release build compiles out; a shipping `info` record carries
+the redacted value or nothing, never a length beside it.
+"""
+levels = """
+`error`, `warn` and `info` are the shipping levels. the root `sdk/Cargo.toml [workspace.dependencies]` enables tracing's
+`release_max_level_info` and the observability owner inherits that entry, so `debug!` and `trace!` are compiled out of a release build: no
+call-site `cfg(debug_assertions)` guard and no runtime level check is needed.
+"""
+messages = """
+A log message is a `LOG_{ACTION}_{CONTEXT}` constant (`no-inline-literals.toml`), never a
+`format!` of device text, a goal, a notification body or a phone number.
+"""
+
+# ============================================================
+# REDACTION POINTS (cited, never restated)
+# ============================================================
+
+[redaction_points]
+point_1 = """
+The device point is `redaction.toml [redaction_points].device`: the `policy` module's pure
+`Redactor` runs before any outline, label set, transcript, event or telemetry leaves the
+device. Logs are a second consumer of the same classes.
+"""
+secrets = """
+`PiiClass`'s `is_secret` group (`product/contracts/vocabularies.toml [vocabulary.pii_class_groups]`,
+read through `redaction.toml [class_rules].secrets`) becomes `<SECRET>` with no mapping kept; such a
+value is never a log field.
+"""
+task_identifiers = """
+Every class of the product's `is_task_identifier` group (`product/contracts/vocabularies.toml
+[vocabulary.pii_class_groups]`, read through `redaction.toml [class_rules].task_identifiers`) is
+tokenised to numbered placeholders recorded in the task's `PlaceholderMap`; a log line carries the
+placeholder, and the raw value stays in the encrypted store for the task's lifetime (`redaction.toml
+[tokenisation_rules]`, L-97 amended, L-129). A task identifier is never model input: no
+`[pii_allowlist]` may list it, and no outline sent for a decision carries it raw.
+"""
+otp_stays = """
+An OTP read from a notification or a screen is a secret class and stays on the device; the one
+OTP that leaves is the user's own login OTP, in `VerifyOtpRequest`, and it is never logged.
+"""
+
+# ============================================================
+# DEBUG IMPLEMENTATIONS
+# ============================================================
+
+[debug_impls]
+rule = """
+A type that holds PII gets a hand-written `impl fmt::Debug` that prints `<redacted>` for that
+field; it does not derive `Debug`. The type is never `Display`-able either: a `Display` impl on
+a PII-bearing type is how text slips into a `format!`.
+"""
+pii_types = [
+    "LendingItem (its notification text and the notification key)",
+    "Transaction (counterparty and account hints)",
+    "ScreenedCall (the caller's number)",
+    "NotificationKey (may embed the sender's number; the drafting feature of product/features/feature-scope.toml)",
+    "DeviceToken (the client credential)",
+    "DeviceTokenModel and every persistence model that holds the token",
+]
+device_token = """
+`DeviceToken` is a domain newtype in `shared-gateway-domain` with a hand-written
+`impl fmt::Debug` that prints `<redacted>` and **no `Display` impl**. Infrastructure holds it
+as `Secret<String>`; no log record, event, error detail or exported record ever receives
+it (`storage-encryption.toml [device_token]`).
+"""
+redacted_type = """
+`Redacted<T>` is the [api] wrapper: its `Debug` and `Display` print `<redacted>`
+(`redaction.toml [untrusted_text].debug`). `Redacted<UntrustedText>` is the only way a screen,
+notification or page text enters a log statement.
+"""
+no_derive = """
+`#[derive(Debug)]` is allowed only on a type whose fields are ids, enums, timestamps, counts or
+already-redacted values. A derived `Debug` on a raw text, number or token field is a finding.
+"""
+
+# ============================================================
+# FORBIDDEN
+# ============================================================
+
+[forbidden]
+stdout = """
+❌ `println!`, `eprintln!`, `dbg!` in production code. Clippy denies `print_stdout`,
+`print_stderr` and `dbg_macro` workspace-wide (`ffi-panic-safety.toml [clippy_deny]`), so the
+build fails before review does.
+"""
+file_logging = """
+❌ A log file, a rolling appender or a log directory written by Rust. The host owns logcat and
+its bundle; the sdk owns no path on disk for logs.
+"""
+raw_text = """
+❌ A raw screen, notification, transcript or typed value in a field, a message or an error
+detail, even at `debug`. A value that must be carried for diagnosis is `Redacted<T>`.
+"""
+credential = """
+❌ The `device_token`, the database key or any part of the key hex in a log line, an error
+detail, a panic report or a telemetry event.
+"""
+model_words = """
+❌ A prompt, model, provider or tier word in a message or a field (`sdk-model-opacity.toml`,
+which cites the one `[grep_patterns]` word list).
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every field on `observability-correlation.toml [log_field_allowlist]`, and none invented?
+✅ Does every text-bearing value travel as `Redacted<T>`, and every amount as `amount_bucket`?
+✅ Does every PII-bearing type have a hand-written `Debug` printing `<redacted>`, and no `Display`?
+✅ Does `DeviceToken` print `<redacted>` and appear in no record, event, error or log?
+✅ Are `debug!`/`trace!` the only place a length or an extra value is measured, and are they gone
+   from a release build?
+✅ Does every record an operation emits carry `correlation_id`, and every span record it?
+✅ Does the record reach the host only through `LogSink::emit` or `export_redacted_logs()`?
+✅ No `println!`, no `dbg!`, no log file, no appender, no second ring?
+"""
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[scan_greps]
+command = "Run from the repo root; scan roots sdk/crates, sdk/src and sdk/tests."
+production_lints = "cargo clippy --manifest-path sdk/Cargo.toml --workspace --exclude xtask --lib --bins -- -D clippy::print_stdout -D clippy::print_stderr -D clippy::dbg_macro"
+must_not_match = [
+    "grep -rnE 'tracing_appender|env_logger|log::(info|warn|error)!' sdk/",
+    "grep -rn 'Field::new(\"text\"' sdk/crates --include='*.rs'",
+]
+must_match = [
+    "grep -rn 'recent_records' sdk/crates/shared/observability/infrastructure/src/",
+    "grep -rn 'export_redacted_logs' sdk/src/core.rs",
+    "grep -rn 'LOG_RING_CAPACITY' sdk/src/bootstrap/observability.rs",
+    "grep -rnE 'impl (std::)?fmt::Debug for DeviceToken' sdk/crates/shared/gateway/domain/src/",
+    "grep -n 'release_max_level_info' sdk/Cargo.toml",
+    "grep -rn 'device_token' sdk/crates/shared/common/presentation/src/records/core_config_record.rs",
+]
+counts = """
+Exactly one `init_with_sink` call, in `src/bootstrap/observability.rs`; one ring, read by the one
+export; zero `println!`/`eprintln!`/`dbg!` outside test code; zero `DeviceToken` mention outside
+`SqliteDeviceTokenRepository`, `CoreConfigRecord`'s conversion and the newtype's own module.
+"""
+test_code = """
+The `[test_code]` exemption of `formatting.toml` applies to `sdk/tests/` and `#[cfg(test)]`
+modules: a test may print to stdout and may name a token in an assertion, but it still may not
+write one into a fixture that ships.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad_log = """
+// ❌ The raw screen text and the caller's number reach the host's logcat and the ring.
+shared_observability_infrastructure::tracing::info!(
+    "line: {}, phone: {}",
+    screen.text.as_str(),
+    caller_number.as_str(),
+);
+"""
+
+good_log = """
+// ✅ A structured record of allow-listed fields; the text stays wrapped.
+let text: Redacted<UntrustedText> = Redacted::new(screen.line.clone());
+shared_observability_infrastructure::tracing::debug!(
+    "{} {:?}",
+    LOG_OUTLINE_LINE_READ,
+    text, // Debug prints <redacted>; a release build drops this line entirely
+);
+shared_observability_infrastructure::tracing::trace!(
+    "{} text_len={}",
+    LOG_OUTLINE_LINE_READ,
+    line.chars().count(), // dev-only: the release build contains no trace! call
+);
+log_sink.emit(LogRecord {
+    level: LogLevelRecord::Info,
+    fields: vec![
+        field("correlation_id", correlation_id.to_hyphenated()),
+        field("task_id", task_id.to_hyphenated()),
+        field("step_index", step_index.to_string()),
+        field("action_kind", "tap"),
+        field("status", "running"),
+        field("duration_ms", elapsed_ms.to_string()),
+    ],
+});
+// A count of characters is measured only in the trace line above; it never ships.
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before writing a log statement:
+1. Pick the record shape: `LogRecord` for the host, `tracing` for the sdk's own operation.
+2. Name each field from `[log_field_allowlist]`; a field you cannot name is not logged.
+3. Wrap every text, name, number or amount in `Redacted<T>`, or log `amount_bucket` instead.
+4. Give every PII-bearing type a hand-written `Debug` printing `<redacted>` and no `Display`.
+5. Never format a `DeviceToken`, a key or a token into a message or an error detail.
+"""
+
+when_reviewing = """
+When reviewing a log statement:
+1. Read the sink record first: does every field appear in the allowlist?
+2. Follow each value back: is it `Redacted<T>`, an id, an enum, a count or a bucket?
+3. Search for `derive(Debug)` on the type that holds it; replace it with a manual impl.
+4. Search for a file path, appender or second buffer that could outlive the ring.
+"""
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+[local_notes]
+where = """
+`shared-observability-infrastructure` owns the `LogEmitter` facade and the ring; the workspace
+tracing dependency sets `release_max_level_info`; `shared-common-presentation` owns `LogRecord`; `src/bootstrap/observability.rs` calls
+`init_with_sink`; `src/core.rs` exports `export_redacted_logs()`; `shared-gateway-domain` owns
+`DeviceToken`'s manual `Debug`.
+"""

@@ -1,0 +1,121 @@
+# ============================================================
+# CROSS-CUTTING RULE: Logging and correlation
+# ============================================================
+# Applies to: platform/logging.rs, core callbacks, commands and every event.
+# Source: desktop.md section 1 (never contain), section 3, section 4 row 18, section 7.2;
+# _cross_target observability/observability-correlation.toml.
+
+[metadata]
+rule_id = "logging-and-correlation"
+category = "observability"
+severity = "error"
+applies_to = ["app", "commands", "core", "platform", "ipc"]
+version = "1.0.0"
+
+[rule]
+name = "One local shell log, allow-listed fields and a correlation id on every operation"
+description = """
+The shell writes one local rolling log for shell errors through ShellLog. It logs allow-listed
+fields only: `level`, `correlation_id`, `action_kind`, `status`, `error_code` and `duration_ms`. It
+never logs a command payload, a token, the database key, a notification body or user text. The
+core owns the redacted log ring and export_redacted_logs; the shell has no second ring, no
+telemetry, no analytics and no crash reporting. Every operation event and every response type that
+declares a correlation_id carries the correlation id of its operation.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+[log_home]
+facade = "crates/shared/logging/domain (ShellLog, ShellLogLine, LogField, LogLevel), crates/shared/logging/application (presentation re-export bridge) and crates/shared/logging/infrastructure (init_log(path, level, max_files, max_bytes) over tracing)"
+file = "the app's log directory under Paths; the one rolling file, no stdout sink in a packaged build"
+format = "one line per record: timestamp and the allow-listed fields `level`, `correlation_id`, `action_kind`, `status`, `error_code` and `duration_ms`; no free-form payload. The one file layer is enabled only for the shell's dedicated tracing target (SHELL_LOG_TARGET), so a dependency's events, an event message and span fields never reach the file"
+rotation = "LOG_MAX_FILES and LOG_MAX_BYTES are named constants; the oldest file is removed first; a record is bounded to LOG_MAX_BYTES before rotating, and a failed rotation or reopen is returned and retried by the next record, never acknowledged as written"
+flush = "flush on shutdown after the core's shutdown and before exit; a failed flush is logged once and the process still exits"
+bridge = "the core's on_log record reaches the same file through LogSink; the two sinks never write two files"
+
+[allowed_fields]
+items = ["level", "correlation_id", "action_kind", "status", "error_code", "duration_ms"]
+never = [
+  "a command request or response body",
+  "a device token, the database key or any credential",
+  "a user's text, a phone number, an address or a notification body",
+  "a screen tree, an image or an extracted value",
+  "a provider, model, prompt or routing word",
+  "a stack trace in a user-visible place; a local file may hold one with no payload",
+]
+rule = "an unknown field is dropped at the call site, not added to LogField"
+
+[correlation]
+minted = "the core mints the id for a network-backed operation; the adapter mints a fresh random one at entry to each local read that has none (list_loans, get_loan, list_fines, export_logs), from the platform randomness owner (never a counter that restarts with the process), so a failed read carries the same id in its error and its log line"
+carried = "every operation event carries it, and so does every command response type that declares a correlation_id field (LoginResponse, SessionResponse, SignOutResponse, PlaceHoldResponse, CancelHoldResponse, PayFineResponse, LoanListResponse, HoldListResponse, FineListResponse, ExportLogsResponse and the ErrorPayload of IpcError, a failed local read included); GetLoanResponse (a one-row local read) and the eight-field DecideApprovalResponse, which mirrors the SDK and React approval record, declare none and are not widened for it; the UI shows it in a diagnostics view"
+logged = "a log line carries it whenever one exists; a startup line before any operation omits it"
+never = "a correlation id is never reused for a second operation and never derived from a token or a user value"
+
+[layer_rules]
+commands = "log through ShellLog with LogField; never format the request or the response with {:?}"
+core = "the adapter logs the mapped code and the operation; the callback bridge copies the record's fields and nothing else"
+platform = "the adapter logs the OS error kind, never the OS message, a path outside the app folders or a key"
+app = "the composition root logs startup, the core version and the shutdown order; it logs no command"
+ipc = "ipc has no logging; it is data"
+
+[forbidden]
+telemetry = "telemetry, analytics, crash reporting, a third-party sink or a remote log shipper"
+second_ring = "a second log ring, a second file or a memory buffer beside the core's"
+payload = "a command payload, a token, a key, a notification body or user text"
+provider = "a provider, model, prompt or routing word"
+stdout = "stdout as the packaged log sink; a debug build may print, a release build writes the file"
+
+[enforcement]
+xtask = "cargo xtask check greps for a tracing field outside LogField, a println! in a release path and a second subscriber"
+test = "a redaction test writes FORBIDDEN_LOG_VALUES (token=, phone_number, user_text, authorization) through the formatter and asserts none appears in the file while valid registry codes such as TOKEN_EXPIRED remain preserved"
+review = "a new LogField is a shared-logging-domain change with a test (re-exported through shared-logging-application), not a string at a call site"
+
+[quick_check]
+check = """
+- Is there exactly one local rolling log, through ShellLog?
+- Is every logged field in the LogField allow-list?
+- Is the correlation id present on every operation and event?
+- Is no payload, token, key, notification body or user text in the log?
+- Is there no telemetry, analytics, crash reporting or second ring?
+- Does the core's on_log record reach the same file through LogSink?
+"""
+
+[anti_patterns]
+payload = "❌ tracing::debug!(?request) -> ✅ the action_kind, the error_code and the duration_ms"
+token = "❌ the device token in a field -> ✅ never log it"
+stdout = "❌ println! in a release build -> ✅ ShellLog"
+second = "❌ a second file or a remote sink -> ✅ the one rolling file"
+provider = "❌ a model or provider word in a log -> ✅ the outcome and the code"
+correlation = "❌ an event without a correlation id -> ✅ every operation carries one"
+
+[example]
+code = '''
+// crates/shell/presentation/src/commands/loans.rs (excerpt)
+let started = Instant::now();
+let result = state.list_loans(request.into()).await;
+let error_code = match result.as_ref().err() {
+    Some(ShellError::Core(CoreError::Internal { code, .. })) => code.as_str(),
+    Some(_) => "INTERNAL",
+    None => "OK",
+};
+state.log().log(ShellLogLine {
+    action_kind: Some(crate::ipc::commands::LIST_LOANS.to_owned()),
+    duration_ms: Some(started.elapsed().as_millis() as u64),
+    error_code: Some(error_code.to_owned()),
+    level: LogLevel::Info,
+    ..ShellLogLine::empty()
+});
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 1 (must never contain) and section 4 row 18",
+  "_cross_target observability/observability-correlation.toml",
+]
+do = ["log the action_kind, the error_code, the duration_ms and the correlation_id", "keep one rolling file", "redact what the formatter writes"]
+never = ["log a payload, a token, a key or user text", "add a telemetry or crash sink", "add a second log ring"]

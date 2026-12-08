@@ -1,0 +1,454 @@
+# ============================================================
+# CROSS-CUTTING RULE: No Inline String Literals
+# ============================================================
+# Applies to: ALL LAYERS
+# Priority: HIGH — check this rule before writing any code
+
+[metadata]
+rule_id = "no-inline-literals"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation", "composition_root"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "NEVER Use Inline String Literals"
+description = """
+Every string, code, table name, PRAGMA, wire path, header name, log template
+and migration statement is a named constant in the constants/ folder of the
+crate that owns it. The sdk adds the kinds the source model did not need: FFI
+error-code strings, C status codes, SQLite table names, the PRAGMAs that open
+the encrypted store, wire path and header names, log templates and migration
+SQL.
+
+This rule exists to keep the wire, the store and the C ABI single-sourced:
+a respelled path or table name drifts silently, and a respelled registry code
+breaks the contract the host renders text from.
+"""
+
+# ============================================================
+# FORBIDDEN PATTERNS
+# ============================================================
+
+[forbidden]
+inline_string_literals = """
+❌ FORBIDDEN:
+if value == "" { ... }
+let default = "".to_string();
+return Err(ApplicationError::from(ValidationError {
+    field: "goal".to_string(),
+    message: "goal cannot be empty".to_string(),
+}));
+
+✅ REQUIRED:
+use shared_common_application::constants::EMPTY_STRING;
+use crate::constants::{FIELD_GOAL, MSG_GOAL_EMPTY};
+if value == EMPTY_STRING { ... }
+return Err(ApplicationError::from(ValidationError {
+    field: FIELD_GOAL.to_string(),
+    message: MSG_GOAL_EMPTY.to_string(),
+}));
+
+Note: String::new() is acceptable while building a mutable String, and as an
+empty default in domain code; domain tests emptiness with str::is_empty() and
+cannot depend on shared-common-application.
+"""
+
+ffi_code_strings = """
+❌ FORBIDDEN — a handwritten code in a presentation error:
+// sdk/crates/circulation/presentation/src/errors/circulation_error.rs
+Internal { code: "INTERNAL".to_string() }
+
+✅ REQUIRED — the registry constant via shared_api_application (re-exported from shared-api-domain so presentation never skips directly to domain, S-65):
+use shared_api_application::constants::ERR_INTERNAL;
+Internal { code: ERR_INTERNAL.as_str().to_string() }
+
+The code string of every {Object}Error variant is ErrorCode::as_str() from
+shared-api-domain's one registry (re-exported by shared-api-application for
+presentation; error-code-registry.toml [registry_rules]).
+No ERR_* constant is defined under sdk/.
+"""
+
+c_status_codes = """
+❌ FORBIDDEN — a bare integer as a C status:
+return 0;
+return 13;
+
+✅ REQUIRED — the C ABI's status constants:
+return {C_PREFIX}_STATUS_OK;
+return {C_PREFIX}_STATUS_INTERNAL;
+
+The 14 codes and their numbers are c-abi-contract.toml [status_table], cited,
+never renumbered; the constants live in shared-cabi-presentation/constants/.
+"""
+
+table_names = """
+❌ FORBIDDEN — a table name spelled in a repository:
+let sql = "SELECT * FROM routes";
+
+✅ REQUIRED — the module's TABLE_* constant:
+use crate::constants::TABLE_ROUTES;
+let sql = format!("SELECT * FROM {TABLE_ROUTES}");
+
+TABLE_ROUTES lives in crates/catalogue/infrastructure/src/constants/; a shared
+table name would live in crates/shared/common/infrastructure/src/constants/.
+"""
+
+pragmas = """
+❌ FORBIDDEN — the key PRAGMA and its hex built inline:
+conn.execute_batch("PRAGMA key = \\"x'<64 hex>'\\";")?;
+conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+
+✅ REQUIRED — open through `shared_sqlite_infrastructure::open_encrypted`, which applies the
+PRAGMA name/value constants via `pragma_update` (with `Secret<String>` for the raw key):
+let conn = shared_sqlite_infrastructure::open_encrypted(config.path(), config.key())?;
+
+// Inside shared-sqlite-infrastructure::open_encrypted. The common infrastructure crate
+// re-exports the constants; it opens the store through this function.
+conn.pragma_update(None, PRAGMA_KEY_NAME, pragma_key.expose().as_str())?;
+conn.pragma_update(None, PRAGMA_CIPHER_PAGE_SIZE_NAME, CIPHER_PAGE_SIZE)?;
+conn.pragma_update(None, PRAGMA_CIPHER_MEMORY_SECURITY_NAME, PRAGMA_CIPHER_MEMORY_SECURITY_VALUE)?;
+conn.pragma_update(None, PRAGMA_JOURNAL_MODE_NAME, PRAGMA_JOURNAL_MODE_VALUE)?;
+conn.pragma_update(None, PRAGMA_CACHE_SIZE_NAME, PRAGMA_CACHE_SIZE_VALUE)?;
+conn.pragma_update(None, PRAGMA_FOREIGN_KEYS_NAME, PRAGMA_FOREIGN_KEYS_VALUE)?;
+
+No inline SQL string containing `PRAGMA key` ever appears in any `.rs` file (storage-encryption.toml
+`must_not_match`), and `PRAGMA_ORDER` pins the six PRAGMA names in order.
+"""
+
+wire_paths_and_headers = """
+❌ FORBIDDEN — a wire path or header respelled:
+let url = format!("{}{}", base_url, "/api/v1/handshake");
+headers.insert("X-Correlation-Id", correlation_id);
+
+✅ REQUIRED — the shared-api-application protocol constants:
+use shared_api_application::constants::{HEADER_CORRELATION_ID, PATH_HANDSHAKE};
+let url = format!("{}{}", base_url, PATH_HANDSHAKE);
+headers.insert(HEADER_CORRELATION_ID, correlation_id);
+
+PATH_* and HEADER_* live once in shared-api-application::constants and are never
+defined under sdk/; only shared-gateway-infrastructure imports outbound wire DTOs
+from shared-api-infrastructure (NO sdk crate imports shared-api-presentation, S-66).
+"""
+
+log_templates = """
+❌ FORBIDDEN — a log message inline:
+shared_observability_infrastructure::tracing::warn!("route replay failed");
+
+✅ REQUIRED — a LOG_* template in the logging crate's constants:
+use crate::constants::LOG_ROUTE_REPLAY_FAILED;
+shared_observability_infrastructure::tracing::warn!("{}", LOG_ROUTE_REPLAY_FAILED);
+
+The template is structured text with redacted fields only; a value is a field,
+never string-concatenated into the message (security/log-redaction.toml).
+"""
+
+migration_sql = """
+❌ FORBIDDEN — SQL in the migration runner:
+conn.execute_batch("CREATE TABLE routes (id BLOB PRIMARY KEY, key BLOB)")?;
+
+✅ REQUIRED — one include_str! constant per file:
+// crates/catalogue/infrastructure/src/constants/migration_constants.rs
+pub const MIGRATION_0001_ROUTES: &str =
+    include_str!("../../migrations/0001_routes.sql");
+
+bootstrap/storage.rs collects each crate's MIGRATIONS list and applies it in
+order; a test pins each file's hash.
+"""
+
+inline_error_messages = """
+❌ FORBIDDEN — a message or a code inline:
+return Err(RouteError::NotFound("route not found".to_string()));
+meets.write_error("ROUTE_NOT_FOUND");
+
+✅ REQUIRED — the registry code, and a MSG_* only for text:
+use shared_api_domain::ERR_VALIDATION_FAILED;  // the registry is its one home
+return Err(RouteError::NotFound(ERR_VALIDATION_FAILED.as_str().to_string()));
+
+Illustrative only: when the sdk needs a code the registry does not have, the
+code is added in contracts/crates/shared/api/domain first (error-code-registry
+allows additions, never deletions); no ERR_* constant is defined under sdk/.
+The registry already owns every code this target names, e.g.
+ERR_RUN_NOT_FOUND, ERR_STORE_LOCKED, ERR_SHUT_DOWN.
+"""
+
+inline_config_keys = """
+Not applicable, and deliberately so: the sdk reads no file and no environment
+variable. Configuration arrives once as CoreConfigRecord, is validated by
+CoreConfigValidator and becomes DatabaseConfig/GatewayConfig. There is no
+ENV_* or CONFIG_* key family under sdk/, and no key is read by name.
+"""
+
+inline_json_keys = """
+❌ FORBIDDEN — hand-built JSON keys:
+shared_serialization_infrastructure::json!({"loan_id": loan_id, "goal": goal})
+
+✅ REQUIRED — a typed DTO or a named key constant:
+// The only JSON under sdk/ is (a) a wire DTO's serde field names, owned by
+// shared-api-infrastructure, and (b) the C ABI's record crossing, whose keys are
+// the record's field names. A hand-built body uses JSON_KEY_* constants from
+// the crate that builds it.
+use crate::constants::JSON_KEY_TASK_ID;
+shared_serialization_infrastructure::json!({JSON_KEY_TASK_ID: task_id})
+"""
+
+no_endpoint_family = """
+No ENDPOINT_* family exists anywhere under sdk/. A wire path is PATH_* (one
+home, shared-api-application::constants); a store location is a constant of the adapter's
+constants/; a base URL is BASE_URL_PRODUCTION/BASE_URL_STAGING in
+shared-common-domain. ENDPOINT_ in a name is a violation (scan grep).
+"""
+
+# ============================================================
+# CONSTANT LOCATIONS
+# ============================================================
+
+[constant_locations]
+module_business_tables = """
+Location: crates/{module}/domain/src/constants/
+Contains:
+  - device caps DEVICE_MAX_* (tighter than, and asserted <=, the [api] MAX_*)
+  - business limits MAX_*, messages MSG_*, field names FIELD_*
+  - the language-keyed rule tables: NOTIFICATION_CATEGORY_RULES (the lending module),
+    TRANSACTION_PATTERNS (fines), SPAM_CALLER_RULES (holds),
+    SECRET_FIELD_HINT_WORDS and PAYMENT_CONFIRM_WORDS (screen)
+Example: MAX_RETRIES_PER_STEP, SETTLE_DELAY_MS, MSG_ROUTE_STEP_MISSING
+"""
+
+shared_technical = """
+Location: crates/shared/common/application/src/constants/
+Contains:
+  - EMPTY_STRING, cross-module messages, shared field names, JSON_KEY_* for a
+    body two or more modules build
+  - LOG_RING_CAPACITY (read by the root and passed to shared-observability-infrastructure)
+Example: EMPTY_STRING, LOG_RING_CAPACITY, JSON_KEY_TASK_ID
+"""
+
+error_codes = """
+Location: contracts/crates/shared/api/domain/src/constants/error_code_constants.rs
+Contains: every ERR_* constant and ALL_ERROR_CODES, the one registry
+Rule: error codes ONLY there. No ERR_* constant is defined under sdk/; a code
+the sdk needs is added to the registry first, never invented locally.
+"""
+
+device_caps = """
+Location: the domain constants/ of the module that enforces them
+Rule: a cap with an imported [api] counterpart sits beneath it:
+  DEVICE_MAX_TREE_NODES / DEVICE_MAX_TREE_DEPTH   (screen; device-only)
+  DEVICE_MAX_OUTLINE_ENTRIES / DEVICE_MAX_OUTLINE_BYTES  under MAX_OUTLINE_*
+  DEVICE_MAX_STEPS_PER_RUN                        under MAX_STEPS_PER_TASK
+The [api] MAX_OUTLINE_ENTRIES, MAX_OUTLINE_BYTES, MAX_OUTLINE_TEXT_CHARS and
+MAX_STEPS_PER_TASK are imported from shared-api-domain and never redefined.
+"""
+
+c_status_and_abi = """
+Location: crates/shared/cabi/presentation/src/constants/
+Contains: the 14 {C_PREFIX}_STATUS_* constants and {C_PREFIX}_ABI_VERSION
+Rule: numbered once in c-abi-contract.toml [status_table] and [abi_version],
+cited, never renumbered under sdk/; the version is exposed through
+{c_prefix}_abi_version().
+"""
+
+sdk_api_version = """
+Location: crates/shared/common/presentation/src/constants/
+Contains: SDK_API_VERSION
+Rule: exposed to the host only through the free function sdk_api_version();
+a UniFFI record carries no constant. Its bump rule is
+versioning-compatibility.toml's.
+"""
+
+callback_timeout = """
+Location: contracts/crates/shared/api/domain/src/constants/limit_constants.rs
+Rule: CALLBACK_TIMEOUT_MS = 5 000 ms is defined once in shared-api-domain and
+re-exported by shared-api-application::constants; its one home for both seams
+(uniffi-contract.toml [callback_interfaces], c-abi-contract.toml [callbacks]).
+Presentation crates import it strictly from shared_api_application::constants
+(never shared_api_domain directly, S-65). It is never defined under sdk/, and a
+local const CALLBACK_TIMEOUT_MS fails the scan.
+"""
+
+wire_limits = """
+Location: contracts/crates/shared/api/application/src/constants/
+Rule: imported/re-exported from shared-api-application::constants and never
+defined under sdk/ (never from shared-api-presentation, and never from
+shared-api-infrastructure outside shared-gateway-infrastructure; S-66):
+  WS_PING_INTERVAL_MS, WS_IDLE_TIMEOUT_MS, DECISION_TIMEOUT_MS,
+  MAX_GRID_IMAGE_BYTES, MAX_AUDIO_CHUNK_BYTES, MAX_PAGE_SIZE, OTP_CODE_LENGTH
+The sdk's own HTTP_TIMEOUT_MS is the one timeout it defines, for every other
+call; the three decision calls use the re-exported DECISION_TIMEOUT_MS. The
+sdk's own retry constants are MAX_ATTEMPTS, RETRY_BUDGET_MS, RETRY_BASE_MS and
+RETRY_CAP_MS, beside HTTP_TIMEOUT_MS: no retry count or delay is an inline
+literal in HttpsBackendClient.
+"""
+
+user_code = """
+Location: contracts/crates/shared/api/domain/src/constants/limit_constants.rs
+Contains: USER_CODE_LENGTH = 8 and USER_CODE_ALPHABET
+Rule: the wire vocabulary owns the device-authorization user-code shape (S-54,
+W5); the backend and the sdk re-export it through shared-api-domain and never
+redeclare the length or the alphabet. A local USER_CODE_* value outside that
+file is a second definition, not a module limit.
+"""
+
+base_urls = """
+Location: crates/shared/common/domain/src/constants/ (beside Environment)
+Contains: BASE_URL_PRODUCTION, BASE_URL_STAGING, read by Environment::base_url()
+Values: {base_url_production} and {base_url_staging}, empty until set before
+scaffold; the values are product data (L-03).
+No constant table keyed by the Environment enum exists, because its Local
+variant carries its own base URL (decision 24).
+"""
+
+runtime_values = """
+Location: sdk/src/bootstrap/runtime.rs
+Contains: RUNTIME_WORKER_THREADS = 2, RUNTIME_MAX_BLOCKING_THREADS = 4,
+RUNTIME_THREAD_KEEP_ALIVE_MS = 60_000, RUNTIME_THREAD_STACK_BYTES = 1_048_576
+Rule: runtime values are constants in the composition root, not in a member
+crate and not in a RuntimeConfig type (there is none).
+"""
+
+wire_paths_headers = """
+Location: contracts/crates/shared/api/application/src/constants/
+Contains: PATH_*, HEADER_*, PROTOCOL_VERSION, MAX_*, the FEATURE_* flag names
+Rule: imported directly from shared-api-application::constants (and re-exported by
+shared-gateway-infrastructure if needed); never from shared-api-presentation in sdk/,
+never respelled, never given an ENDPOINT_* alias (S-66).
+"""
+
+migrations = """
+Location: crates/{module}/infrastructure/migrations/{NNNN}_{name}.sql
+Contains: one file per migration, loaded with include_str! into
+MIGRATION_{NNNN}_{NAME} in the crate's constants/
+Rule: SQL lives only in a migration file or a constant that includes it, never
+inline in a repository or in bootstrap/storage.rs.
+"""
+
+# ============================================================
+# NAMING CONVENTIONS
+# ============================================================
+
+[naming_conventions]
+error_messages = """
+MSG_{CONTEXT}_{DESCRIPTION} (e.g. MSG_GOAL_EMPTY); ERR_ names only the registry's ErrorCode
+constants (ERR_{CODE}, imported from shared-api-domain, never defined under sdk/)
+"""
+c_status_codes = """
+{C_PREFIX}_STATUS_{NAME} (e.g. {C_PREFIX}_STATUS_OK, {C_PREFIX}_STATUS_NULL_POINTER)
+"""
+table_names = "TABLE_{NAME_PLURAL} (e.g. TABLE_ROUTES, TABLE_TRANSACTIONS, TABLE_LENDING_ITEMS)"
+pragmas = "PRAGMA_{NAME}_NAME (e.g. PRAGMA_KEY_NAME, PRAGMA_JOURNAL_MODE_NAME, PRAGMA_FOREIGN_KEYS_NAME)"
+migrations = """
+MIGRATION_{NNNN}_{NAME} (e.g. MIGRATION_0001_ROUTES), one per file, listed in the crate's
+MIGRATIONS
+"""
+runtime_values = "RUNTIME_{NAME} (e.g. RUNTIME_WORKER_THREADS) in src/bootstrap/runtime.rs"
+device_caps = "DEVICE_MAX_{NAME} (e.g. DEVICE_MAX_TREE_NODES, DEVICE_MAX_OUTLINE_BYTES)"
+log_messages = "LOG_{ACTION}_{CONTEXT} (e.g. LOG_ROUTE_REPLAY_FAILED, LOG_STORE_OPENED)"
+field_names = "FIELD_{NAME} (e.g. FIELD_GOAL, FIELD_TASK_ID), used in a ValidationError"
+api_paths = """
+PATH_{RESOURCE}; headers HEADER_{NAME} — both imported from shared_api_application::constants,
+never redefined
+"""
+no_endpoint_family = """
+no ENDPOINT_* name exists anywhere under sdk/; no ENV_* or CONFIG_* key family exists either
+(config arrives as a record)
+"""
+
+# ============================================================
+# EXCEPTIONS
+# ============================================================
+
+[exceptions]
+allowed = """
+The following MAY use inline literals (a constant is still preferred):
+
+1. Test code — assertions may spell an expected value for clarity; a test may
+   also spell a fixture path relative to sdk/fixtures/
+2. fixtures/ — golden screen outlines, policy cases, lending-desk rule cases
+   and audio samples are data files, not code
+3. Static English text returned by {c_prefix}_status_message: the 14 status
+   texts are the C ABI's fixed strings and live with the status constants;
+   the message is keyed by the status value, never formatted from user content
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Am I using a literal directly in code?"
+check = """
+Before writing ANY literal, ask:
+1. A registry code? → ERR_* from shared-api-domain (error-code-registry.toml)
+2. A C status? → {C_PREFIX}_STATUS_* from shared-cabi-presentation/constants/
+3. A table name or SQL fragment? → TABLE_* in that module's infrastructure
+4. A PRAGMA? → PRAGMA_* in shared-common-infrastructure/constants/
+5. A wire path or header? → PATH_* / HEADER_* from shared_api_application::constants
+6. A log message? → LOG_* in the constants of the crate that logs it
+7. A migration statement? → a .sql file plus MIGRATION_* include_str!
+8. A message or field name? → MSG_* / FIELD_* in the owning layer's constants
+
+If YES to any → CREATE THE CONSTANT FIRST, then use it.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+domain_constants = """
+// sdk/crates/catalogue/domain/src/constants/route_constants.rs
+
+/// Maximum steps a recorded route may keep
+pub const MAX_ROUTE_STEPS: usize = 200;
+
+/// Field name: key (used in ValidationError.field)
+pub const FIELD_ROUTE_KEY: &str = "route_key";
+
+/// Error: the recorded route no longer matches the screen
+pub const MSG_ROUTE_STALE: &str = "the recorded route does not match this screen";
+"""
+
+infrastructure_constants = """
+// sdk/crates/catalogue/infrastructure/src/constants/route_constants.rs
+
+/// Table holding recorded routes
+pub const TABLE_ROUTES: &str = "routes";
+
+/// Table holding one step of a route
+pub const TABLE_ROUTE_STEPS: &str = "route_steps";
+
+/// Log: a route replay failed and fell through to the decision cascade
+pub const LOG_ROUTE_REPLAY_FAILED: &str = "route replay failed";
+
+/// Migration 0001: routes and route_steps
+pub const MIGRATION_0001_ROUTES: &str =
+    include_str!("../../migrations/0001_routes.sql");
+"""
+
+forbidden_vs_required = """
+❌ FORBIDDEN — a table name, a path, a status and a code spelled inline:
+let sql = "SELECT * FROM routes";
+let url = "/api/v1/handshake";
+return 0;
+return Err(RouteError::NotFound("route not found".to_string()));
+
+✅ REQUIRED — each constant in its one home:
+use shared_api_application::constants::PATH_HANDSHAKE;
+use shared_api_domain::ERR_VALIDATION_FAILED;
+use crate::constants::TABLE_ROUTES;
+let sql = format!("SELECT * FROM {TABLE_ROUTES}");
+let url = format!("{}{}", base_url, PATH_HANDSHAKE);
+return {C_PREFIX}_STATUS_OK;
+return Err(RouteError::NotFound(ERR_VALIDATION_FAILED.as_str().to_string()));
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+]

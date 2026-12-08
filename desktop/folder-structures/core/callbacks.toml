@@ -1,0 +1,101 @@
+# ============================================================
+# FOLDER STRUCTURE: core / callbacks
+# ============================================================
+# The five extern "C" callbacks, user_data -> CallbackSink (the EventPump and LogSink), the
+# copy rules, the UNSUPPORTED answers and the panic guard.
+# Source: desktop.md section 3 rule 10, section 4 row 8, section 7.1; c-abi-contract [callbacks].
+
+[category]
+name = "callbacks"
+layer = "core"
+description = """
+The five callback trampolines of the C ABI, and nothing else. Each is an extern "C" function
+whose user_data points at the one CallbackSink, which holds the EventPump and LogSink wired at
+startup. on_event copies the borrowed payload and submits it to EventPump; on_log copies the
+allow-listed fields and queues them on EventPump, whose task writes them through LogSink, so no file
+I/O runs on the core's thread; read_screen, take_screenshot and perform answer UNSUPPORTED because
+a Windows or Linux shell cannot read another application's screen or act in it. Every body is
+wrapped in catch_unwind. A report-only panic is swallowed after a best-effort diagnostic enqueue
+via EventPump::submit_log.
+"""
+
+[paths]
+folder = "crates/shell/infrastructure/src/core/"
+files = ["callbacks.rs"]
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+callbacks_table = "{c_prefix}_core_callbacks_t (five Option<unsafe extern \"C\" fn> members and user_data first)"
+
+[files]
+main_file = "callbacks.rs"
+struct = "pub struct CallbackSink { pub pump: EventPump, pub log: Arc<dyn LogSink> }"
+functions = ["on_event", "on_log", "read_screen", "take_screenshot", "perform", "CallbackSink::to_ffi(self: &Arc<Self>) -> {c_prefix}_core_callbacks_t", "CabiCore::install_callbacks(sink: Arc<CallbackSink>) -> Result<(), CoreError>"]
+members = ["on_event (report-only)", "on_log (report-only)", "read_screen (request/response, UNSUPPORTED)", "take_screenshot (request/response, UNSUPPORTED)", "perform (request/response, UNSUPPORTED)"]
+sink_pointer = "user_data is the Arc<CallbackSink> as a raw pointer, valid until _set_callbacks(NULL) drains the table; the sink lives in Mutex<Option<Arc<CallbackSink>>> owned by CabiCore and is detached in both shutdown() and Drop; a failed clear retains the installed user_data through free"
+
+[structure]
+creates_directory = false
+requires_mod_file = false
+nesting_level = 0
+exactly_five = "exactly the five members of the contract; a sixth callback is a new contract decision, never a local addition"
+copy_rules = "on_event and on_log copy every field they keep before returning; no borrowed view is stored, sent or logged after the call"
+unsupported = "read_screen, take_screenshot and perform return {C_PREFIX}_STATUS_UNSUPPORTED and write nothing; a NULL out parameter is accepted only as the contract says"
+panic_guard = "catch_unwind(AssertUnwindSafe(|| ...)) around every body; a panic is queued as one log line on EventPump and swallowed"
+timeout = "every callback returns within CALLBACK_TIMEOUT_MS (5 000 ms, shared-api-domain); a request/response member answers at once because it is UNSUPPORTED"
+no_abi_call = "a callback never calls a {c_prefix}_* verb; a re-entrant call is refused by the core and is a bug here too"
+no_long_call = "no callback blocks on the network, a lock held across an await or a filesystem read"
+thread = "callbacks arrive on the core's delivering thread; on_event and on_log copy fields, enqueue and return; no callback spawns its own thread"
+
+[rules]
+unsafe = "the trampolines are unsafe extern \"C\" fns; each dereferences user_data and the payload inside one unsafe block with // SAFETY:"
+log_redaction = "on_log queues the record's allow-listed fields for LogSink with a bounded non-blocking send; it never formats the payload with {:?} and never adds a token or user text"
+event_order = "on_event submits the copied AgentEventRecord to EventPump in arrival order; the pump resolves completions before emitting CoreEvent to EventSink"
+no_tauri = "this file names no tauri type; the app's EventSink implementation is the adapter"
+null_user_data = "a NULL user_data returns the contract's status or does nothing; it is never dereferenced"
+
+[tests]
+unit = "an inline test calls each trampoline with a fake payload and a recording sink: two copies, three UNSUPPORTED answers, one panic swallowed"
+panic = "a test triggers a panic inside a report-only trampoline, asserts it returns normally and checks that the pump writes the queued diagnostic"
+lifetime = "a test asserts no payload is read after the callback returns (the sink records only owned values)"
+
+[examples]
+event = '''
+unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const {c_prefix}_agent_event_t) {
+    if user_data.is_null() || event.is_null() {
+        return;
+    }
+    // SAFETY: the installed sink and the borrowed event are live throughout the callback.
+    let sink = unsafe { &*(user_data as *const CallbackSink) };
+    if catch_unwind(AssertUnwindSafe(|| {
+        let record = unsafe { copy_agent_event(&*event) };
+        let _ = sink.pump.submit(record);
+    }))
+    .is_err()
+    {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = sink.pump.submit_log(ShellLogLine {
+                level: LogLevel::Error,
+                action_kind: Some("on_event".to_owned()),
+                status: Some("panic".to_owned()),
+                error_code: Some("INTERNAL_PANIC".to_owned()),
+                ..ShellLogLine::empty()
+            });
+        }));
+    }
+}'''
+unsupported = '''
+unsafe extern "C" fn read_screen(
+    _user_data: *mut c_void,
+    _out: *mut {c_prefix}_bytes_t,
+) -> {c_prefix}_status_t {
+    {C_PREFIX}_STATUS_UNSUPPORTED
+}'''
+table = '''
+let table = {c_prefix}_core_callbacks_t {
+    user_data: Arc::as_ptr(&sink).cast_mut().cast(),
+    on_event: Some(on_event),
+    on_log: Some(on_log),
+    read_screen: Some(read_screen),
+    take_screenshot: Some(take_screenshot),
+    perform: Some(perform),
+};'''
+rule = "design-rules/core/callbacks-and-events.toml"

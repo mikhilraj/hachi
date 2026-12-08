@@ -1,0 +1,132 @@
+# ============================================================
+# DESIGN RULE: The wasm-redactor package
+# ============================================================
+# Path: packages/wasm-redactor/ (react-web.md section 4.2, 10.6). One lazy module Worker around the
+# built redactor crate; the client, the typed protocol, the version check and the fail-closed
+# path. The placeholder map lives in the worker's memory only.
+
+[metadata]
+rule_id = "wasm-redactor-package"
+layer = "packages"
+category = "wasm"
+severity = "error"
+applies_to = ["packages"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; the redaction rule is cited by path"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the Rust crate and its closure are rust-sdk's; the package wraps the built output"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "One worker, one version check, one in-memory placeholder map, fail closed"
+description = """
+The package lazily creates one module Worker on the first text submission, instantiates the
+redactor wasm with streaming compilation, checks wasm_api_version() against the committed
+expectation and answers redact(text, loanId?) and detokenise(text, loanId). The per-loan
+placeholder map lives only in the worker's memory and is dropped on sign-out. If the worker, the
+module or the version check fails, the composer refuses to send and shows the error with its
+reference id: no unredacted text leaves the browser.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/security-privacy.toml",
+  "../wasm/redactor.toml",
+]
+
+[package_rules]
+lazy = "The worker is created on the first redact call; the staff console never imports the package."
+one_worker = "One worker per tab; the client reuses it and terminates it on sign-out."
+version = "The page passes the committed EXPECTED_WASM_API_VERSION as expectedApiVersion in the init request; the worker compares it with wasm_api_version() before any text and a mismatch is SDK_API_MISMATCH."
+protocol = "A typed discriminated union: init, redact, detokenise, clear, signOut; ready, result, cleared, signed-out, error; a result carries RedactResult ({ readonly text: string }), never the map; no worker-RPC library."
+map = "The placeholder map lives in the worker's memory only; the page never receives it and no storage holds it."
+fail_closed = "A worker, module, message or version failure rejects with WasmLoadError and blocks the send; a raw-text fallback is a blocking finding."
+one_in_flight = "One request per loan at a time keeps the ordinals deterministic: RedactorClient queues every redact, detokenise and clear by loan id, a second request for the same loan starts only after the earlier one settles (resolved or rejected), and signOut invalidates the queued requests of the ended sign-in, which reject with the same AbortError without reaching a worker."
+sign_out = "signOut clears every loan's map through clear(loan_id), drops the tracked ids, terminates the worker and leaves no placeholder for the next sign-in. It first ends the client's sign-in generation: every outstanding request of that generation rejects with an AbortError DOMException, and a request sends only to the worker its own handshake initialised, so none resumes on a second, uninitialised worker or leaves one alive."
+pkg = "pkg/ is built, git-ignored and size-gated; the page never imports it directly."
+create_redactor = "new RedactorClient({ expectedApiVersion, workerUrl? }) is the one entry point (S-17, RE-1): the web app passes EXPECTED_WASM_API_VERSION and may omit workerUrl (defaulting internally to the bundled worker: `import redactorWorkerUrl from \"../worker/redactor.worker.ts?worker&url\"`, resolved with new URL(redactorWorkerUrl, import.meta.url) and passed through the Trusted Types helper, so the build emits a JS worker bundle, never the raw .ts file), while browser-extension passes its offscreen/background workerUrl and expectedApiVersion directly (no workerFactory wrapper and no second redactor wrapper)."
+
+[enforcement]
+build = "just build-wasm-redactor builds, optimises, gates the size and copies into pkg/."
+test = "Vitest covers the protocol, the version mismatch and the fail-closed path; wasm-bindgen-test in sdk/ covers the crate against the native cases."
+review = "a TypeScript PII rule, a stored map, an eager import or a raw-text fallback is blocking."
+
+[quick_check]
+check = """
+- Is the worker created lazily and once per tab?
+- Is the wasm API version checked first?
+- Does the map stay in the worker?
+- Does a load failure block the send?
+- Is pkg/ ignored and size-gated?
+"""
+
+[example]
+code = '''
+// packages/wasm-redactor/src/client/RedactorClient.ts
+async redact(text: string, loanId?: string): Promise<RedactResult> {
+  const signal = this.generation.signal;
+  const worker = await this.ensureReady();
+  if (signal.aborted) {
+    throw new DOMException("The redactor client was signed out", "AbortError");
+  }
+  const response = await request<RedactorResponse>(
+    worker,
+    { kind: "redact", id: nextId(), text, ...(loanId === undefined ? {} : { loanId }) },
+    signal,
+  );
+  return this.resultOf(response);
+}
+
+// One request per loan at a time: a later one waits until the earlier one settles either way;
+// signOut replaces loanQueues and aborts the generation, so queued requests reject unsent.
+private request(request: RedactorRequest): Promise<RedactorResponse> {
+  const signal = this.generation.signal;
+  const loanId = "loanId" in request ? request.loanId : undefined;
+  if (loanId === undefined) {
+    return this.run(request, signal);
+  }
+  const queues = this.loanQueues;
+  const previous = queues.get(loanId) ?? Promise.resolve();
+  const response = previous.then(() => this.run(request, signal));
+  const settled = response.then(
+    () => undefined,
+    () => undefined,
+  );
+  queues.set(loanId, settled);
+  void settled.then(() => {
+    if (queues.get(loanId) === settled) {
+      queues.delete(loanId);
+    }
+  });
+  return response;
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.6",
+  "_cross_target design-rules/security/redaction.toml",
+  "folder-structures/packages/wasm-redactor.toml",
+]
+do = [
+  "keep the worker lazy and one per tab",
+  "check the version before any text",
+  "fail closed",
+]
+never = [
+  "add a TypeScript PII detector",
+  "store the placeholder map",
+  "send unredacted text on a worker failure",
+]

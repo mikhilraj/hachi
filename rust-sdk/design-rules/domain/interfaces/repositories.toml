@@ -1,0 +1,142 @@
+# ============================================================
+# DESIGN RULE: Repository Interfaces
+# ============================================================
+# Path: crates/{module}/domain/src/interfaces/repositories/
+# Shared path: crates/shared/{module}/domain/src/interfaces/repositories/
+
+[metadata]
+rule_id = "repository-interfaces"
+layer = "domain"
+category = "interfaces"
+subcategory = "repositories"
+applies_to = "domain"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Repository Interfaces"
+description = """
+A repository trait is the domain's collection-like view of one aggregate root, declared in the
+module's domain crate and implemented over the encrypted SQLite store in its infrastructure crate.
+It speaks typed ids, aggregates and the one port error RepositoryError; it knows no SQL, no row
+type and no owner crate. Every persisted byte passes here, so the encrypted store stays the only
+persistence path on the device.
+"""
+
+[cross_cutting]
+inherit_from = ["../_domain_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/patterns/repository-pattern.toml",
+    "../../_cross_cutting/security/storage-encryption.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# REPOSITORY-SPECIFIC RULES
+# ============================================================
+
+[repository_rules]
+one_per_aggregate_root = "One repository per aggregate root, never per entity or value object: ReceivedRouteRepository, CirculationRunRepository, UploadQueueRepository, MemoryFactRepository, DecisionCacheRepository, ConsentRepository, LoanViewRepository, PlanProgressRepository, RecordingRepository, DeviceTokenRepository, LanguagePreferenceRepository, LendingItemRepository, TransactionRepository, FineAlertRepository, ScreeningListRepository, ScreenedCallRepository, UsageLimitRepository, FocusScheduleRepository"
+interface_in_domain = "The trait lives in crates/{module}/domain/src/interfaces/repositories/ (or the shared module's domain crate)"
+implementation_in_infrastructure = "The implementation lives in crates/{module}/infrastructure/src/repositories/ as Sqlite{Name}Repository"
+domain_types_only = "Use RouteId and ReceivedRoute, never a row type, a String id or a raw [u8; 16] in the signature"
+domain_errors_only = "Return RepositoryError (NotFound, Conflict, Unavailable), never a rusqlite error and never AdapterError::Infrastructure(String)"
+save_by_reference = "save takes the aggregate by reference: fn save(&self, route: &ReceivedRoute)"
+collection_like_interface = "find_by_id, save, delete where an aggregate can be deleted, and a bounded list query where the use case needs one; no query builder, no SQL fragment, no filter struct with a private shape"
+rpitit = "Async methods are RPITIT: fn find_for_step(&self, scope: &RouteScope) -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>> + Send; never async-trait"
+encrypted_only = "Every implementation opens the one encrypted database through shared_sqlite_infrastructure::open_encrypted; a second store, a plain file or a platform preference is forbidden"
+device_token_repository = "DeviceTokenRepository stores the opaque device_token and the install's DeviceId; it is the only repository with a credential, its implementation holds the token as Secret<String> built from DeviceToken::as_str(), and its clear() removes the persisted row when HttpsBackendClient clears both copies on a 401"
+language_preference_repository = """
+LanguagePreferenceRepository is the one-row preference port: load() returns the stored LanguageTag
+or None, and save(&LanguageTag) upserts the one row. It is not an aggregate and the encrypted store
+is its only home; SetLanguageHandler writes through it, and the core reads it at start as the
+default task language, falling back to CoreConfigRecord.language_tag only when no row exists
+(first run).
+"""
+lending_desk_stays = "The lending-desk repositories (LendingItem, Transaction, FineAlert, ScreeningList, ScreenedCall, UsageLimit, FocusSchedule) have no wire route in phase 1; their data never leaves the device"
+bounded_lists = "A list method carries a limit or a page cursor and a bound derived from an application constant; a repository never returns an unbounded Vec"
+delete_semantics = "A wipe or erasure method removes rows for the whole install; a per-aggregate delete removes one row. Neither is a soft delete unless the aggregate models one"
+no_clock_in_signature = "The caller passes a Timestamp read through Clock when a row needs one; a repository never reads the clock itself"
+
+[forbidden]
+no_sql_in_interface = "No SQL string, no table name and no column name in a trait method or its doc"
+no_infrastructure_types = "No rusqlite::Row, Connection, Transaction or PgPool in a trait"
+no_entity_repositories = "No RouteStepRepository when RouteStep is part of ReceivedRoute; the aggregate owns it"
+no_technical_strings = "No String-carrying technical error in the returned type"
+no_serialization = "No Encode/Decode bound on an aggregate parameter"
+
+[quick_check]
+check = """
+✅ One repository per aggregate root?
+✅ Declared in the module's domain crate, implemented in its infrastructure crate?
+✅ Domain types and typed ids only, with RepositoryError returned?
+✅ save(&ReceivedRoute) takes the aggregate by reference?
+✅ RPITIT, never async-trait?
+✅ No SQL, table name, row type or owner crate in the signature?
+✅ Does the lending-desk repository add no wire route?
+✅ Does LanguagePreferenceRepository load/save one row and stay out of the config record?
+"""
+
+[async_pattern]
+style = "rpitit"
+
+[example]
+code = """
+// crates/catalogue/domain/src/interfaces/repositories/received_route_repository.rs
+use std::future::Future;
+
+use shared_step_domain::models::value_objects::RouteScope;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::ReceivedRoute;
+
+pub trait ReceivedRouteRepository: Send + Sync {
+    fn find_for_step(
+        &self,
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>> + Send;
+
+    fn save(&self, route: &ReceivedRoute)
+        -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    fn delete_for_step(&self, scope: &RouteScope)
+        -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+// crates/circulation/domain/src/interfaces/repositories/circulation_run_repository.rs
+use std::future::Future;
+
+use shared_common_domain::models::types::identifiers::RunId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::CirculationRun;
+
+pub trait CirculationRunRepository: Send + Sync {
+    fn find_by_id(
+        &self,
+        id: RunId,
+    ) -> impl Future<Output = Result<Option<CirculationRun>, RepositoryError>> + Send;
+
+    fn save(&self, run: &CirculationRun)
+        -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+// crates/members/domain/src/interfaces/repositories/language_preference_repository.rs
+use std::future::Future;
+
+use shared_kernel_domain::LanguageTag;
+
+use crate::errors::RepositoryError;
+
+pub trait LanguagePreferenceRepository: Send + Sync {
+    fn load(&self) -> impl Future<Output = Result<Option<LanguageTag>, RepositoryError>> + Send;
+
+    fn save(&self, tag: &LanguageTag) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""
+
+[anti_patterns]
+entity_repository = "❌ RouteStepRepository -> ✅ ReceivedRouteRepository, with RouteStep inside ReceivedRoute"
+sql = "❌ fn by_package(&self, package: &str) -> ... -> ✅ fn find_for_step(&self, scope: &RouteScope) -> ..."
+technical_error = "❌ Result<ReceivedRoute, rusqlite::Error> -> ✅ Result<ReceivedRoute, RepositoryError>"
+unbounded = "❌ fn all(&self) -> Vec<ReceivedRoute> -> ✅ fn list_recent(&self, limit: u32) -> Vec<ReceivedRoute>"

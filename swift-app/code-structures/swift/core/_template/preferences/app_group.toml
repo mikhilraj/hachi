@@ -1,0 +1,523 @@
+# ============================================================
+# CODE STRUCTURE: app_group
+# ============================================================
+# The Swift shape of one category (swift-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example. Depth reference: rust-backend's matching category template
+# (section 8) translated to Swift.
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 2.3, section 3.2,
+# section 4, section 7.3, section 8; _cross_target comment-structures/_element_map.toml.
+# Updated_on: 10th-Nov-2026
+
+[metadata]
+category = "app_group"
+layer = "preferences"
+description = """
+The store writes a versioned Codable user-configuration snapshot into the App Group: atomic,
+.complete protection, excluded from backup, read by the owning extension and, for bookkeeping, the
+feature's snapshot store, scheduler and reconciler. It carries no agent data and no screen renders it back
+(S-6 Q9). The envelope is versioned so an extension built against an older schema can refuse a
+newer file rather than misread it; the envelope carries the schema version and the payload only,
+with no writtenOn and no checksum. The app writes, the extension and the feature's bookkeeping read.
+"""
+swift_type = "Sendable store and Codable snapshot structs"
+file_pattern = "AppGroupStore.swift and AppGroupSnapshot.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+expression_body_for_one_line = true
+
+[template]
+access = "public"
+name_pattern = "AppGroupStore, AppGroupSnapshot"
+mutability = "immutable envelope; a store with write/read"
+body = """
+nonisolated public struct AppGroupSnapshot<Value: Codable & Sendable>: Codable, Sendable {
+    public static var currentSchemaVersion: Int { 1 }
+    public let schemaVersion: Int
+    public let value: Value
+
+    public init(value: Value) {
+        self.schemaVersion = Self.currentSchemaVersion
+        self.value = value
+    }
+}
+
+nonisolated public struct AppGroupStore: Sendable {
+    private let container: URL
+
+    public init(container: URL) {
+        self.container = container
+    }
+
+    public func write(_ data: Data, for key: String) throws {
+        var url = container.appending(path: key)
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+    }
+
+    public func read(for key: String) throws -> Data? {
+        let url = container.appending(path: key)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try Data(contentsOf: url)
+    }
+}
+"""
+notes = """
+The envelope is generic over the payload and carries the schema version, so a future field is a new
+version and an old reader can detect it. `currentSchemaVersion` is a `static let`, not a literal at
+each call site: the writer stamps the version, the reader compares it, and one edit moves both.
+
+The store takes the container URL, never a file path: the App Group container is resolved once by
+the composition root through `FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`.
+The write is atomic because an extension may read the file while the app rewrites it, and the
+`.completeFileProtection` option means the file is unreadable while the device is locked. The
+backup exclusion is set as a resource value on the URL, because it is not a `Data.WritingOptions`
+member.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable"]
+notes = """
+The envelope carries a Sendable payload. The nonisolated store holds only its container URL.
+
+No `@Observable`, no property wrapper and no actor. The store is a small synchronous file writer;
+an actor would add a hop without adding a guarantee, because the atomic write already serialises
+the visible file.
+"""
+
+[properties]
+visibility = "public"
+content = "user configuration only"
+protection = ".complete and excluded from backup"
+version = "one schema version on the envelope beside the payload; no writtenOn and no checksum; a newer file is refused, not migrated"
+container = "the App Group container URL, injected once"
+stored = "the container URL; no cached snapshot"
+notes = """
+The store has no cached payload: a read returns the file's current bytes, so a change written by the
+app is visible to the extension immediately. Tests inject a temporary container URL. The envelope's `value` is
+the only payload; the store never adds a timestamp, a device name or an account identifier, because
+the extension needs none of them and each would be data at rest outside the app's own store.
+"""
+
+[methods]
+constructor = "init(container:)"
+
+[[methods.common]]
+name = "write"
+signature = "func write(_ data: Data, for key: String) throws"
+returns = "Void"
+notes = "atomic with complete file protection, then excludes the newly replaced file from iCloud backup immediately after the atomic rename (S-6 Q9)"
+
+[[methods.common]]
+name = "read"
+signature = "func read(for key: String) throws -> Data?"
+returns = "Data?"
+notes = "the extension's and the feature snapshot store's read: a missing file is nil; a corrupt file or an unknown schema version throws, so the Call Directory target cancels and a DeviceActivity callback applies nothing (S-10)"
+
+[[methods.common]]
+name = "remove"
+signature = "func remove(for key: String) throws"
+returns = "Void"
+notes = """
+Deletes the snapshot when the user turns the sharing feature off. Removal is idempotent: a missing
+file is not an error, so the caller can call it on every launch.
+"""
+
+[[methods.common]]
+name = "encode"
+signature = "func encode<Value: Codable & Sendable>(_ value: Value) throws -> Data"
+returns = "the versioned bytes"
+notes = """
+Wraps the value in `AppGroupSnapshot`, encodes with sorted keys and an ISO 8601 date strategy, so
+two runs with the same value produce the same bytes and a diff is meaningful.
+"""
+
+[[methods.common]]
+name = "decode"
+signature = "func decode<Value: Codable & Sendable>(_ type: Value.Type, from data: Data) throws -> Value"
+returns = "the payload"
+notes = """
+Reads the schema header before decoding the payload, refusing `schemaVersion > currentSchemaVersion`
+with `.unsupportedSchemaVersion`. Both readers use the writer's ISO 8601 date format. An older
+version is read field by field with defaults, never by a blind `JSONDecoder` into the newest type.
+"""
+
+[concurrency]
+isolation = "nonisolated; the app owns writes and extensions only read"
+cancellation = "none"
+sendable = "the envelope is Sendable when its value is"
+notes = """
+The store holds an immutable container URL. The app writes a complete snapshot in one atomic
+operation. Extension callbacks read it from their own isolation context.
+"""
+
+[dependency_injection]
+style = "constructor injection of the container URL"
+container = "resolved once at the composition root; a missing entitlement fails loudly in Debug"
+file_manager = "FileManager.default operates on the injected container URL"
+notes = """
+`AppDependencies.live()` resolves the App Group container with
+`FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)` and passes it to this
+initialiser. A nil container is a missing entitlement, which is a build configuration error, not a
+runtime condition: the Debug build crashes with a clear message and the Release build logs one
+field and disables the feature.
+
+The extension constructs the same store from the same container and only calls `read`; the feature's
+snapshot store also reads and writes it for bookkeeping, so the app is the single writer. A test
+passes a temporary directory and exercises the write/read/remove cycle without an entitlement.
+"""
+
+[imports]
+ordering = "alphabetical; @testable imports last in a test; no import groups. One framework import and no first-party import: the store knows no app type."
+reasoning = """
+The import list is the sharing boundary. The store imports Foundation only, so it can be linked by
+the extension without the app's UI, models or SDK. It does not import `{Project}CorePreferences`
+either: the envelope is the contract, and the extension decodes it with its own copy of the same
+Codable type. A JSON file is chosen over a database because the payload is small, the writer is one
+process and the reader needs one read at launch.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "import {Project}Sdk (or {Project}SdkKernel in {Project}CoreCommon); never a submodule or a generated binding"
+foundation = "import Foundation supplies FileManager, URL, Data, JSONEncoder and JSONDecoder"
+app_group = "the container is resolved by FileManager; no path literal and no `.standard` suite fallback"
+forbidden = "no UIKit, no UserDefaults and no third-party archive format"
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/preferences/app_group/"
+use_comment_structure = true
+elements = ["file", "struct", "method", "property"]
+role = "preferences_storage"
+sections = [
+    "Purpose (minimum 70 words)",
+    "Implements: the App Group contract and what the store adds",
+    "Keys: (every file key and the payload type it carries)",
+    "Protection: (file protection class, backup exclusion and the lock behaviour)",
+    "Threading: (minimum 15 words: who writes, who reads and when)",
+]
+notes = """
+The file header names the extension and the feature's snapshot store as the readers, because the
+sharing contract is the reason the category exists. The `Protection` section states the class
+explicitly, `.complete`, and that the file is unreadable while the device is locked; the `Threading`
+section states that the app is the single writer. The extension's and the feature store's reads are
+documented in their own files, not here.
+"""
+
+[shape]
+contract = "Round-trip a protected snapshot in a temporary container and reject an unknown schema."
+
+[testing]
+verification = "Round-trip a protected snapshot in a temporary container and reject an unknown schema."
+architecture = "the category's placement, name and imports are scanned by {Project}ArchitectureTests"
+review = "a test that needs a live surface or a device is a finding"
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests (imports, naming, placement, firewall or templates)"
+script = "ios/swift-app/scripts/check-manifests.sh for a manifest; check-boundaries.sh for an import edge"
+review = "a file outside the category, a missing declared section or an inline literal is a blocking review finding"
+
+[test_expectations]
+checks = ["Round-trip a protected snapshot in a temporary container and reject an unknown schema."]
+
+[edge_cases]
+cases = [
+    "the App Group container is nil when the entitlement is missing; Debug fails with a named error",
+    "the file is missing on the extension's first launch; read returns nil and the extension shows its default",
+    "the file was written by a newer schema; decode throws unsupportedSchemaVersion and the extension keeps its last good value",
+    "the device is locked; a .complete file cannot be read, and the extension retries on the next refresh",
+    "a write is interrupted; the atomic write leaves the old file intact",
+    "the user disables sharing; remove deletes the file and a second remove is a no-op",
+]
+notes = """
+The newer-schema case is why the envelope exists: an extension must never guess at a field it does
+not know. The lock case is the one that surprises a test on a simulator, where file protection is
+not enforced; the device test covers it. The interrupted-write case is the reason for `.atomic`
+rather than a plain `Data.write`.
+"""
+
+[examples]
+output_example = """
+//
+// # App Group Store
+// The app-group file store the extension snapshots use, user configuration only.
+//
+// ## Provides
+// - `AppGroupStore`: the atomic, protected store
+// - `AppGroupSnapshot`: the versioned envelope
+// - `AppGroupStoreError`: the two failures a reader must handle
+//
+// ## Architecture Layer: Preferences
+// ## Bounded Context: app preferences
+// ## Swift Package: {Project}CorePreferences
+// ## Team: AI Developer
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+
+/// One versioned snapshot of user configuration.
+///
+/// Purpose: The envelope written to the App Group. It carries the schema version beside the
+/// payload, so the extension can tell a file it understands from one written by a newer build. The
+/// payload is the user's own configuration only: a theme, a locale, the notification switch. No
+/// loan, no identifier and no agent data is ever written here.
+///
+/// Keys: one file per snapshot (`configuration.json`); the envelope adds `schemaVersion` and the
+/// payload only, with no `writtenOn` and no checksum.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct AppGroupSnapshot<Value: Codable & Sendable>: Codable, Sendable {
+    /// The version this build writes and understands.
+    public static var currentSchemaVersion: Int { 1 }
+
+    /// The version the file was written with.
+    public let schemaVersion: Int
+
+    /// The shared user configuration.
+    public let value: Value
+
+    /// Wraps a payload at the current version.
+    ///
+    /// Parameters:
+    /// - `value`: the configuration the extension needs.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public init(value: Value) {
+        self.schemaVersion = Self.currentSchemaVersion
+        self.value = value
+    }
+}
+
+/// The failures a reader distinguishes.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public enum AppGroupStoreError: Error, Equatable, Sendable {
+    /// The file was written by a newer build; the reader keeps its last good value.
+    case unsupportedSchemaVersion(found: Int)
+    /// The App Group container is not available; the entitlement is missing.
+    case containerUnavailable
+}
+
+/// Reads the version without decoding the payload.
+nonisolated private struct SchemaVersionHeader: Decodable {
+    let schemaVersion: Int
+}
+
+/// Rejects newer snapshots before decoding the value with the writer's date format.
+nonisolated private func decodeSnapshot<Value: Codable & Sendable>(
+    _ type: Value.Type,
+    from data: Data,
+) throws -> Value {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let header = try decoder.decode(SchemaVersionHeader.self, from: data)
+    guard header.schemaVersion <= AppGroupSnapshot<Value>.currentSchemaVersion else {
+        throw AppGroupStoreError.unsupportedSchemaVersion(found: header.schemaVersion)
+    }
+    return try decoder.decode(AppGroupSnapshot<Value>.self, from: data).value
+}
+
+/// The app-group file store: one atomic, protected file per key.
+///
+/// Purpose: Shares user configuration with the extension without a database and without the app's
+/// SDK. The store writes one JSON file atomically with complete file protection, marks it excluded
+/// from backup and reads it back as bytes. It carries no loan and no identifier.
+///
+/// Protection: `.complete` file protection, excluded from backup with a URL resource value; the
+/// file
+/// is unreadable while the device is locked and is not restored to a new device.
+///
+/// Threading: the app is the single writer; the extension and the feature's snapshot store are the
+/// readers; the store is `Sendable` and its write is synchronous and small.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct AppGroupStore: Sendable {
+    private let container: URL
+
+    /// Opens the store over one App Group container.
+    ///
+    /// Parameters:
+    /// - `container`: the container URL resolved from the group identifier.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public init(container: URL) {
+        self.container = container
+    }
+
+    /// Writes one payload atomically, then marks the newly written file excluded from iCloud
+    /// backup.
+    ///
+    /// Parameters:
+    /// - `value`: the configuration to share.
+    /// - `key`: the file name, from `AppGroupKeys`.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func write<Value: Codable & Sendable>(_ value: Value, for key: String) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(AppGroupSnapshot(value: value))
+        var url = container.appending(path: key)
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+    }
+
+    /// Reads one payload, refusing a newer schema.
+    ///
+    /// Parameters:
+    /// - `type`: the payload type the caller expects.
+    /// - `key`: the file name, from `AppGroupKeys`.
+    ///
+    /// Returns: the payload, or nil when the file does not exist.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func read<Value: Codable & Sendable>(
+        _ type: Value.Type,
+        for key: String,
+    ) throws -> Value? {
+        let url = container.appending(path: key)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data = try Data(contentsOf: url)
+        return try decodeSnapshot(type, from: data)
+    }
+
+    /// Removes one snapshot; a missing file is not an error.
+    ///
+    /// Parameters:
+    /// - `key`: the file name, from `AppGroupKeys`.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func remove(for key: String) throws {
+        let url = container.appending(path: key)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try FileManager.default.removeItem(at: url)
+    }
+}
+
+/// The device-activity snapshot payload; user configuration only (S-10).
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct HoldReminderConfiguration: Codable, Sendable {
+    public static let currentSchema = 1
+    public let enabled: Bool
+    public let reminderMinutes: Int
+
+    public init(enabled: Bool, reminderMinutes: Int) {
+        self.enabled = enabled
+        self.reminderMinutes = reminderMinutes
+    }
+}
+
+/// Reads one stored snapshot payload and rejects an unknown schema version.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct SnapshotReader: Sendable {
+    private let data: Data
+
+    public init(data: Data) {
+        self.data = data
+    }
+
+    public func read<Value: Codable & Sendable>(_ type: Value.Type) throws -> Value {
+        try decodeSnapshot(type, from: data)
+    }
+}
+"""

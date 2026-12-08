@@ -1,0 +1,1488 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "aggregates"
+layer = "domain"
+description = "Aggregate roots that own their invariants: Route (a recorded replay sequence) and CirculationRun (the device portion of one task's run, holding the task's PlaceholderMap and StepBudget)"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One aggregate per file: models/aggregates/{aggregate_name}.rs ->
+# {AggregateName}, re-exported from models/aggregates/mod.rs.
+# The aggregate's fields are private; every read goes through a getter, every
+# write through a method that enforces the invariant.
+name_pattern = "{AggregateName}"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# Domain crates: std/core/alloc + thiserror + shared_kernel_domain +
+# shared_api_domain + lower shared crates only. NO serde derives on domain
+# types (nor on application DTOs or SQLite persistence models — serialization
+# happens ONLY in shared-gateway-infrastructure wire codecs via
+# shared_serialization_infrastructure and shared-cabi-presentation C-ABI JSON
+# via shared_serialization_presentation; S-65). PartialEq lets tests compare an
+# aggregate round-tripped through the store.
+standard = ["Clone", "PartialEq"]
+serde = []
+custom = ["Implement Debug manually for any type carrying secret text, image bytes, tokens or keys; print <redacted> for that field"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "created_at"
+type = "Timestamp"
+description = "shared_kernel_domain::Timestamp (unix millis) when the aggregate was created; read from the shared_kernel_domain::Clock contract by the caller, never from a system call in the aggregate"
+required = true
+
+[[fields.common]]
+name = "updated_at"
+type = "Timestamp"
+description = "shared_kernel_domain::Timestamp (unix millis) when the aggregate was last changed; supplied by the caller from the Clock contract"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "validated"
+constructor_returns = "Result<Self, {Aggregate}Error>"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({params}, now: Timestamp) -> Result<Self, {Aggregate}Error>"
+description = "Creates a new aggregate from validated values; the only constructor, and it enforces the creation invariants"
+
+[[methods.common]]
+name = "id"
+visibility = "pub"
+signature = "pub fn id(&self) -> {AggregateId}"
+description = "Returns the aggregate's identity (RouteKey or RunId), never a mutable reference to it"
+
+[[methods.common]]
+name = "updated_at"
+visibility = "pub"
+signature = "pub fn updated_at(&self) -> Timestamp"
+description = "Returns the last change time the caller supplied"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain,
+# shared_api_domain and lower shared crates. NO serde, uuid, chrono, regex,
+# once_cell, derive_builder or derive_more. Ids arrive already minted by the
+# shared_kernel_domain::IdFactory contract and time from the Clock contract, both
+# passed in by the application handler.
+[imports]
+std = []
+external = ["shared_kernel_domain::{LoanId, Timestamp}", "shared_api_domain::StepIndex", "shared_common_domain::{RunId, RunStatus}", "shared_step_domain::{PlaceholderMap, StepBudget}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use catalogue_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/domain/models/aggregates/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/catalogue/domain/src/models/aggregates/route.rs
+//
+// One aggregate per file, re-exported from models/aggregates/mod.rs:
+//     pub mod route;
+//     pub use route::Route;
+//
+// The fields are private. Every read goes through a getter; every change
+// goes through a method that enforces the invariant. The aggregate never
+// reads a clock, mints an id or touches the store.
+
+use shared_common_domain::models::value_objects::RouteKey;
+use shared_kernel_domain::Timestamp;
+use shared_screen_domain::constants::DEVICE_MAX_STEPS_PER_RUN;
+use shared_step_domain::errors::RouteError;
+use shared_step_domain::models::entities::RouteStep;
+use shared_step_domain::models::types::collections::RouteSteps;
+
+/*
+Purpose: Route is the routes module's aggregate root: a recorded, ordered sequence of steps for
+one app package, app version and screen fingerprint, kept so a later run can replay the sequence
+instead of asking the backend for a decision. It owns its invariants: a route has at least one
+step, at most DEVICE_MAX_STEPS_PER_RUN steps, and its steps are indexed 0, 1, 2, ... with no gap.
+A replayed step that no longer matches the screen is a normal miss at replay, not a route error,
+so the aggregate never has to know the current screen. The key bundling package, version and
+fingerprint makes a route valid only for the exact screen it was recorded on.
+
+Aggregate Identity:
+- `RouteKey { app_package, app_version_code, screen_fingerprint }`: the route's identity and its
+  storage key; a new screen or app version is a distinct route
+
+Invariants:
+- steps is never empty (Empty)
+- steps never exceeds DEVICE_MAX_STEPS_PER_RUN (TooManySteps)
+- the appended step's index equals the current length (NonContiguousStepIndex)
+
+Business Implications:
+- A replay can walk the route without re-checking each index
+- A route cannot grow without bound in the encrypted store
+- Recording an exact screen keeps a stale route from acting on a different one
+
+Usage Context:
+- ReplayRouteApplicationService, which loads a route and walks its steps
+- RecordRouteApplicationService, which builds and appends steps
+- RouteRepository, which persists and restores the aggregate
+
+Fields:
+- key: the route's identity
+- steps: the ordered RouteSteps collection
+- recorded_at: when the first step was recorded
+- last_used_at: when replay last reached the route, updated by touch
+- version: bumped on every change, the store's optimistic-lock value
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    /// The route's identity and storage key
+    key: RouteKey,
+
+    /// The ordered steps, never empty
+    steps: RouteSteps,
+
+    /// When the first step was recorded
+    recorded_at: Timestamp,
+
+    /// When replay last reached this route
+    last_used_at: Timestamp,
+
+    /// The optimistic-lock version, bumped on every change
+    version: u32,
+}
+
+/*
+Purpose: Inherent impl of Route holding its validated constructor, the one append method, the
+read-only touch that records a use, and the getters the application and the persistence mapper
+need. Every mutation takes the current Timestamp from the caller, so the aggregate stays free of
+a clock; every failure is a RouteError, never a technical error.
+
+Construction Rules:
+- `new` refuses an empty first step (RouteError::Empty) and a count above the device limit
+- `append_step` refuses a step whose index is not the next one and a route at its limit
+- `touch` changes only last_used_at and version; it cannot fail
+
+Methods Overview:
+`new()`: builds a route from its key and first step, stamped with `now`
+`rehydrate()`: rebuilds a saved route from its stored parts, for the repository
+`append_step()`: appends the next indexed step, or refuses it
+`touch()`: records that replay used the route
+`key()`, `steps()`, `recorded_at()`, `last_used_at()`, `version()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl Route {
+    /*
+    Purpose: Builds a route from its key and its first step. The first step must exist and must
+    be indexed zero; a route with no step can never be replayed, so it is refused at construction
+    rather than left empty in the store. The caller supplies the timestamp from its Clock.
+
+    Parameters:
+    - `key: RouteKey`: the route's identity
+    - `first_step: RouteStep`: the step at index 0
+    - `now: Timestamp`: the recording time, from the Clock contract
+
+    Returns:
+    Ok(Route) with one step, or Err(RouteError::Empty) when the step is absent (the caller built
+    a route without one) or Err(RouteError::NonContiguousStepIndex { index }) when it is not 0.
+
+    Error Handling: The two refusals are RouteError variants; nothing is logged here.
+
+    Side Effects: None
+
+    Pre/Post Conditions:
+    Pre: the key was computed from the recorded screen
+    Post: steps has exactly one entry at index 0
+
+    Performance: O(1) - one move into the collection
+
+    Thread Safety: Takes its arguments by value; the result is Send + Sync
+
+    Testing Support: Tests pass a fixed key and step and compare the aggregate value for value
+
+    Visibility: pub - the recorder and the repository mapper call it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(key: RouteKey, first_step: RouteStep, now: Timestamp) -> Result<Self, RouteError> {
+        if first_step.index() != 0 {
+            return Err(RouteError::NonContiguousStepIndex {
+                index: first_step.index(),
+            });
+        }
+
+        let steps = RouteSteps::new(vec![first_step])?;
+
+        Ok(Self {
+            key,
+            steps,
+            recorded_at: now,
+            last_used_at: now,
+            version: 0,
+        })
+    }
+
+    /*
+    Purpose: Rebuilds a saved route from its stored parts, for the repository mapper only. It
+    restores the version and the timestamps the store kept, and it re-checks the two invariants a
+    corrupted row could break: a route has at least one step and at most the device limit. It is
+    the one constructor that does not stamp `now`, because the times are the saved ones.
+
+    Parameters:
+    - `key: RouteKey`: the stored key
+    - `steps: RouteSteps`: the stored steps, in index order
+    - `recorded_at: Timestamp`: the stored recording time
+    - `last_used_at: Timestamp`: the stored last-use time
+    - `version: u32`: the stored optimistic-lock version
+
+    Returns:
+    Ok(Route), or Err(RouteError::Empty) when the row has no step, or
+    Err(RouteError::TooManySteps { max }) when it exceeds the device limit.
+
+    Error Handling: Both refusals leave nothing half-built; the repository maps them to
+    RepositoryError::Unavailable and logs the row.
+
+    Side Effects: None
+
+    Pre/Post Conditions:
+    Pre: the repository loaded every step of the route
+    Post: the aggregate equals the one that was saved
+
+    Performance: O(steps)
+
+    Thread Safety: Takes its arguments by value; the result is Send + Sync
+
+    Testing Support: The save/load round trip compares the rebuilt aggregate with the original
+
+    Visibility: pub - the repository mapper calls it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn rehydrate(
+        key: RouteKey,
+        steps: RouteSteps,
+        recorded_at: Timestamp,
+        last_used_at: Timestamp,
+        version: u32,
+    ) -> Result<Self, RouteError> {
+        if steps.is_empty() {
+            return Err(RouteError::Empty);
+        }
+        if steps.len() > DEVICE_MAX_STEPS_PER_RUN as usize {
+            return Err(RouteError::TooManySteps {
+                max: DEVICE_MAX_STEPS_PER_RUN,
+            });
+        }
+        Ok(Self {
+            key,
+            steps,
+            recorded_at,
+            last_used_at,
+            version,
+        })
+    }
+
+    /*
+    Purpose: Appends the next step of the route. The step's index must equal the current step
+    count, so the replay loop can walk 0, 1, 2, ... without gaps; a route at
+    DEVICE_MAX_STEPS_PER_RUN refuses another step. It bumps the version, which the store uses for
+    its optimistic check.
+
+    Parameters:
+    - `step: RouteStep`: the next step, already indexed by the recorder
+    - `now: Timestamp`: the change time, from the Clock contract
+
+    Returns:
+    Ok(()) when the step was appended, or Err(RouteError::TooManySteps { max }) at the limit or
+    Err(RouteError::NonContiguousStepIndex { index }) for a wrong index.
+
+    Error Handling: Both refusals leave the aggregate unchanged; the caller records nothing.
+
+    Side Effects: Appends one step and bumps version.
+
+    Pre/Post Conditions:
+    Pre: the step was recorded on this route's screen
+    Post: steps.len() grew by one and the last index is steps.len() - 1
+
+    Performance: O(1) amortized; the collection is capped
+
+    Thread Safety: Takes &mut self, so the caller serializes changes
+
+    Testing Support: Append a step and assert the index sequence; append past the cap and assert
+    TooManySteps
+
+    Visibility: pub - the recorder calls it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn append_step(&mut self, step: RouteStep, now: Timestamp) -> Result<(), RouteError> {
+        let next_index = self.steps.len() as u32;
+        if step.index() != next_index {
+            return Err(RouteError::NonContiguousStepIndex {
+                index: step.index(),
+            });
+        }
+        if next_index >= DEVICE_MAX_STEPS_PER_RUN {
+            return Err(RouteError::TooManySteps {
+                max: DEVICE_MAX_STEPS_PER_RUN,
+            });
+        }
+
+        self.steps.push(step)?;
+        self.last_used_at = now;
+        self.version = self.version.saturating_add(1);
+        Ok(())
+    }
+
+    /*
+    Purpose: Records that replay reached this route, without changing its steps. The store uses
+    last_used_at to order routes for eviction; touch is the only write a successful replay makes.
+
+    Parameters:
+    - `now: Timestamp`: the use time, from the Clock contract
+
+    Side Effects: Sets last_used_at and bumps version.
+
+    Returns: Nothing; it cannot fail.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn touch(&mut self, now: Timestamp) {
+        self.last_used_at = now;
+        self.version = self.version.saturating_add(1);
+    }
+
+    /// Returns the route's identity.
+    pub fn key(&self) -> &RouteKey {
+        &self.key
+    }
+
+    /// Returns the route's ordered steps.
+    pub fn steps(&self) -> &RouteSteps {
+        &self.steps
+    }
+
+    /// Returns when the route was first recorded.
+    pub fn recorded_at(&self) -> Timestamp {
+        self.recorded_at
+    }
+
+    /// Returns when replay last used the route.
+    pub fn last_used_at(&self) -> Timestamp {
+        self.last_used_at
+    }
+
+    /// Returns the optimistic-lock version.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+// crates/circulation/domain/src/models/aggregates/circulation_run.rs
+
+use shared_api_domain::{StepIndex, StepOutcome};
+use shared_common_domain::{RunId, RunStatus};
+use shared_kernel_domain::{LoanId, Timestamp};
+use shared_step_domain::{PlaceholderMap, StepBudget};
+
+use crate::errors::CirculationRunError;
+use crate::models::entities::ApprovalRequest;
+
+/*
+Purpose: CirculationRun is the lending module's aggregate root for the device portion of one task's
+run:
+the run's status, its StepBudget, the task's PlaceholderMap and the index of the step it is on. It
+owns the run lifecycle on the device (Running, AwaitingApproval, AwaitingInput, AwaitingExternal,
+Done, Failed, Cancelled) and the budget that bounds the observe-decide-act loop. It never
+transitions the backend's task state: the run is the device's execution of one task, and the
+tasks cache follows the backend's stream separately. The PlaceholderMap lives inside the
+aggregate, so the encrypted CirculationRunRepository persists it for the task's lifetime without a
+separate store.
+
+Aggregate Identity:
+- `RunId`: the run's own identity, minted through IdFactory; `loan_id` is the backend task it
+  executes
+
+Invariants:
+- the remaining budget never increases and never goes below zero
+- a finished, failed or cancelled run accepts no further step
+- a step index advances by exactly one per recorded step
+
+Business Implications:
+- A looping screen cannot run a task's battery down: the budget ends the run
+- The backend's task state is never contradicted by the device's run status
+- Placeholders survive a process restart inside the encrypted store
+
+Usage Context:
+- RunCirculationApplicationService, which drives the loop and records each step
+- DecideApprovalHandler, which resumes a AwaitingApproval run
+- CirculationRunRepository, which persists and restores the aggregate
+
+Fields:
+- run_id: the run's identity
+- loan_id: the backend task the run executes
+- status: the device run lifecycle
+- budget: the remaining StepBudget
+- placeholders: the task's placeholder map
+- current_step: the index of the step in flight, or None before the first
+- approval: the pending approval request while AwaitingApproval, cleared when the run leaves it
+- started_at, updated_at: Clock-supplied times
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct CirculationRun {
+    /// The run's own identity
+    run_id: RunId,
+
+    /// The backend task this run executes
+    loan_id: LoanId,
+
+    /// The device run lifecycle
+    status: RunStatus,
+
+    /// The remaining step budget
+    budget: StepBudget,
+
+    /// The task's placeholder map, persisted with the run
+    placeholders: PlaceholderMap,
+
+    /// The index of the step in flight, or None before the first
+    current_step: Option<StepIndex>,
+
+    /// The pending approval request while the run is AwaitingApproval, or None otherwise
+    approval: Option<ApprovalRequest>,
+
+    /// When the run started
+    started_at: Timestamp,
+
+    /// When the run last changed
+    updated_at: Timestamp,
+}
+
+/*
+Purpose: Inherent impl of CirculationRun holding its constructor, the step recording and the status
+transition. The constructor takes an already minted RunId and the budget the application built;
+record_step consumes one budget unit and refuses a run that is no longer Running; transition
+refuses an illegal lifecycle move. Every method takes the current Timestamp from the caller.
+
+Construction Rules:
+- `new` starts Running with the caller's budget and placeholder map
+- `record_step` only on Running; it consumes one unit and advances the step index
+- `transition` follows the one allowed lifecycle graph; Done, Failed and Cancelled are terminal
+
+Methods Overview:
+`new()`: creates a Running run
+`record_step()`: consumes budget and records the step's outcome
+`transition()`: moves to a new status when the graph allows it and clears the pending approval
+`park_on_approval()`: stores the pending request and enters AwaitingApproval
+`status()`, `budget()`, `placeholders()`, `loan_id()`, `current_step()`, `approval()`: read-only
+access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl CirculationRun {
+    /*
+    Purpose: Starts a run for one backend task with the budget the application computed and the
+    task's placeholder map. The RunId was minted through IdFactory by the caller; the aggregate
+    only stores it. The run starts Running.
+
+    Parameters:
+    - `run_id: RunId`: the run's identity
+    - `loan_id: LoanId`: the backend task
+    - `budget: StepBudget`: the remaining steps, from DEFAULT_STEP_BUDGET or the task's plan
+    - `placeholders: PlaceholderMap`: the task's placeholder map
+    - `now: Timestamp`: the start time
+
+    Returns: Self, always; a new run cannot be invalid.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(
+        run_id: RunId,
+        loan_id: LoanId,
+        budget: StepBudget,
+        placeholders: PlaceholderMap,
+        now: Timestamp,
+    ) -> Self {
+        Self {
+            run_id,
+            loan_id,
+            status: RunStatus::Running,
+            budget,
+            placeholders,
+            current_step: None,
+            approval: None,
+            started_at: now,
+            updated_at: now,
+        }
+    }
+
+    /*
+    Purpose: Records one finished step: it consumes one budget unit, advances current_step and
+    stamps the change. Only a Running run accepts a step; a AwaitingApproval or terminal run
+    refuses it, because a resumed run re-enters through an explicit transition. An exhausted
+    budget refuses the step with BudgetExhausted and leaves the run for the application to end.
+
+    Parameters:
+    - `step_index: StepIndex`: the index of the step that finished
+    - `outcome: StepOutcome`: its [api] outcome
+    - `now: Timestamp`: the change time
+
+    Returns:
+    Ok(StepOutcome) with a copy of the outcome for the caller's report, or
+    Err(CirculationRunError::NotRunning { status }) or Err(CirculationRunError::BudgetExhausted).
+
+    Error Handling: Both refusals leave the run unchanged.
+
+    Side Effects: Consumes one budget unit and advances the step index.
+
+    Pre/Post Conditions:
+    Pre: the run is Running and has budget left
+    Post: budget decreased by one and current_step is the recorded index
+
+    Performance: O(1)
+
+    Thread Safety: Takes &mut self; the caller serializes changes
+
+    Testing Support: Record up to the budget and assert the next call is BudgetExhausted; record
+    on a AwaitingApproval run and assert NotRunning
+
+    Visibility: pub - RunCirculationApplicationService calls it after each iteration.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn record_step(
+        &mut self,
+        step_index: StepIndex,
+        outcome: StepOutcome,
+        now: Timestamp,
+    ) -> Result<StepOutcome, CirculationRunError> {
+        if self.status != RunStatus::Running {
+            return Err(CirculationRunError::NotRunning {
+                status: self.status,
+            });
+        }
+        if !self.budget.consume() {
+            return Err(CirculationRunError::BudgetExhausted);
+        }
+
+        self.current_step = Some(step_index);
+        self.updated_at = now;
+        Ok(outcome)
+    }
+
+    /*
+    Purpose: Moves the run to a new status when the lifecycle graph allows it: Running may become
+    AwaitingApproval, AwaitingInput, AwaitingExternal, Done, Failed or Cancelled; a waiting status
+    may
+    return to Running or end; a terminal status accepts no move. The application announces the
+    change through RunFinishedEvent when the new status is terminal.
+
+    Parameters:
+    - `next: RunStatus`: the requested status
+    - `now: Timestamp`: the change time
+
+    Returns: Ok(()) when the move is legal, or Err(CirculationRunError::InvalidTransition { from, to
+    }).
+
+    Error Handling: An illegal move leaves the status unchanged.
+
+    Side Effects: Sets status and updated_at, and clears the pending approval.
+
+    Pre/Post Conditions:
+    Pre: the run exists
+    Post: status is `next` and no budget changed
+
+    Performance: O(1)
+
+    Thread Safety: Takes &mut self
+
+    Testing Support: Assert every legal edge and one illegal edge (Done -> Running)
+
+    Visibility: pub - RunCirculationApplicationService and DecideApprovalHandler call it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn transition(
+        &mut self,
+        next: RunStatus,
+        now: Timestamp,
+    ) -> Result<(), CirculationRunError> {
+        if !self.status.can_transition_to(next) {
+            return Err(CirculationRunError::InvalidTransition {
+                from: self.status,
+                to: next,
+            });
+        }
+        self.status = next;
+        self.approval = None;
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /*
+    Purpose: Parks the run on one approval: only a Running run may enter AwaitingApproval, and the
+    request is kept so a decided view can carry its amount, summary and expiry after the wire
+    answer, which has no such fields. The run leaves the wait through transition(), which clears
+    the request.
+
+    Parameters:
+    - `approval: ApprovalRequest`: the pending approval the run waits on
+    - `now: Timestamp`: the change time
+
+    Returns: Ok(()) when the run was Running, or Err(CirculationRunError::NotRunning { status }).
+
+    Error Handling: A refusal leaves the run unchanged.
+
+    Side Effects: Sets status to AwaitingApproval, stores the request and stamps updated_at.
+
+    Pre/Post Conditions:
+    Pre: the run is Running
+    Post: status is AwaitingApproval and approval() returns the request
+
+    Performance: O(1)
+
+    Thread Safety: Takes &mut self; the caller serializes changes
+
+    Testing Support: Park a Running run and assert approval(); park twice and assert NotRunning
+
+    Visibility: pub - DecideApprovalHandler calls it when a policy verdict returns RequireApproval.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn park_on_approval(
+        &mut self,
+        approval: ApprovalRequest,
+        now: Timestamp,
+    ) -> Result<(), CirculationRunError> {
+        if self.status != RunStatus::Running {
+            return Err(CirculationRunError::NotRunning {
+                status: self.status,
+            });
+        }
+        self.transition(RunStatus::AwaitingApproval, now)?;
+        self.approval = Some(approval);
+        Ok(())
+    }
+
+    /// Returns the run's identity.
+    pub fn run_id(&self) -> RunId {
+        self.run_id
+    }
+
+    /// Returns the backend task this run executes.
+    pub fn loan_id(&self) -> LoanId {
+        self.loan_id
+    }
+
+    /// Returns the device run status.
+    pub fn status(&self) -> RunStatus {
+        self.status
+    }
+
+    /// Returns the remaining step budget.
+    pub fn budget(&self) -> StepBudget {
+        self.budget
+    }
+
+    /// Returns the task's placeholder map.
+    pub fn placeholders(&self) -> &PlaceholderMap {
+        &self.placeholders
+    }
+
+    /// Returns the index of the step in flight, if any.
+    pub fn current_step(&self) -> Option<StepIndex> {
+        self.current_step
+    }
+
+    /// Returns the pending approval request while the run is AwaitingApproval.
+    pub fn approval(&self) -> Option<&ApprovalRequest> {
+        self.approval.as_ref()
+    }
+
+    pub fn started_at(&self) -> Timestamp { self.started_at }
+    pub fn updated_at(&self) -> Timestamp { self.updated_at }
+
+    /// Resumes a parked run through its validated transition table.
+    pub fn resume(&mut self, now: Timestamp) -> Result<(), CirculationRunError> {
+        self.transition(RunStatus::Running, now)
+    }
+}
+"""
+
+[received_route]
+note = """
+The agent-split replaces the learned Route aggregate with ReceivedRoute: one verified signed
+route for one (loan_id, step_id). It is never built, extended or shared by the device; it is
+stored after RouteVerifier admits it and deleted at step end, task end, expiry and wipe. Its id
+is the route_id inside the signed body, so construction and rehydration read it
+from the verified body, and the store keeps a copy in its own column beside the canonical bytes.
+"""
+example = """
+// crates/catalogue/domain/src/models/aggregates/received_route.rs
+use shared_api_domain::{
+    RouteBody, RouteId, RouteStep, RouteVerdict, ScreenFingerprint, MAX_ROUTE_STEPS,
+};
+use shared_kernel_domain::Timestamp;
+use shared_step_domain::errors::RouteError;
+use shared_step_domain::models::value_objects::RouteScope;
+
+pub struct ReceivedRoute {
+    id: RouteId,
+    scope: RouteScope,
+    body: RouteBody,
+    verdict: RouteVerdict,
+    received_at: Timestamp,
+}
+
+impl ReceivedRoute {
+    pub fn verified(
+        body: RouteBody,
+        scope: RouteScope,
+        received_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        if body.steps().len() > MAX_ROUTE_STEPS as usize {
+            return Err(RouteError::TooManySteps {
+                max: MAX_ROUTE_STEPS,
+            });
+        }
+        // The signed [api] vocabulary calls this task_id; locally the same id is LoanId.
+        if body.task_id() != scope.loan_id() || body.step_id() != scope.step_id() {
+            return Err(RouteError::WrongBinding);
+        }
+        Ok(Self {
+            // The id the signature covers: route_id inside the verified body.
+            id: body.route_id(),
+            scope,
+            body,
+            verdict: RouteVerdict::Used,
+            received_at,
+        })
+    }
+
+    /// Restores a stored route through the same binding and size validation.
+    pub fn rehydrate(
+        body: RouteBody,
+        scope: RouteScope,
+        verdict: RouteVerdict,
+        received_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        let mut route = Self::verified(body, scope, received_at)?;
+        route.verdict = verdict;
+        Ok(route)
+    }
+
+    pub fn id(&self) -> RouteId { self.id }
+    pub fn body(&self) -> &RouteBody { &self.body }
+    pub fn verdict(&self) -> &RouteVerdict { &self.verdict }
+    pub fn received_at(&self) -> Timestamp { self.received_at }
+
+    pub fn scope(&self) -> &RouteScope {
+        &self.scope
+    }
+
+    /// A mismatch ends replay for this signed route, even if a later fingerprint matches.
+    pub fn next_matching_step(
+        &mut self,
+        position: u32,
+        observed: &ScreenFingerprint,
+    ) -> Option<RouteStep> {
+        if !matches!(self.verdict, RouteVerdict::Used) {
+            return None;
+        }
+        let index = u16::try_from(position).ok()?;
+        let step = self.body.steps().get(usize::from(index))?;
+        if step.expect() == observed {
+            return Some(step.clone());
+        }
+        self.mark_diverged(index);
+        None
+    }
+
+    pub fn mark_diverged(&mut self, index: u16) {
+        self.verdict = RouteVerdict::Diverged { diverged_at: index };
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE SCREEN SNAPSHOT AND THE RESOLVED ACTION
+# ============================================================
+[examples.screen_and_action]
+example = """
+// crates/shared/screen/domain/src/models/aggregates/screen_snapshot.rs
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use shared_api_domain::{ElementId, FieldClass, ScreenFingerprint};
+
+use crate::models::types::collections::UiNodeTree;
+
+/*
+Purpose: ScreenSnapshot is the screen module's aggregate: one bounded UiNodeTree, the index of
+its root, the deterministic ScreenFingerprint and the field-class / payment-confirmation sets
+derived for the tree at one moment. It owns no behaviour beyond construction and read-only access;
+UiNodeTree and the outline builder already enforce the device caps, so a snapshot that exists is a
+valid tree. The mapper builds it from the current accessibility tree and every later stage reads
+it by reference, never a second copy of the screen.
+
+Fields:
+- tree: the bounded accessibility tree
+- root: the root node's [api] ElementId
+- fingerprint: the deterministic screen fingerprint
+- field_classes: the derived FieldClass per node id
+- payment_confirmations: node ids marked as final payment confirmations
+
+Business Implications:
+- The outline and the fingerprint always describe the same screen the user sees
+- A malformed or oversized tree cannot become a snapshot
+
+Usage Context:
+- AccessibilityTreeMapper builds it
+- OutlineBuilder::build, FingerprintMapper and NoCaptureOnSecretScreenSpecification read it
+- The screen service returns it to the policy stage
+
+Methods Overview:
+`new()`: stores the tree, root, fingerprint and classifications; it cannot fail
+`tree()`, `root()`, `fingerprint()`: read-only access
+`field_class()`, `is_payment_confirmation()`: per-node classification lookups
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenSnapshot {
+    /// The bounded accessibility tree
+    tree: UiNodeTree,
+
+    /// The root node's [api] ElementId
+    root: ElementId,
+
+    /// The deterministic screen fingerprint
+    fingerprint: ScreenFingerprint,
+
+    /// The derived FieldClass per node id
+    field_classes: BTreeMap<ElementId, FieldClass>,
+
+    /// Node ids marked as final payment confirmations
+    payment_confirmations: BTreeSet<ElementId>,
+}
+
+impl ScreenSnapshot {
+    /// Builds a snapshot from a bounded tree, its root index, fingerprint and classifications.
+    pub fn new(
+        tree: UiNodeTree,
+        root: ElementId,
+        fingerprint: ScreenFingerprint,
+        field_classes: BTreeMap<ElementId, FieldClass>,
+        payment_confirmations: BTreeSet<ElementId>,
+    ) -> Self {
+        Self {
+            tree,
+            root,
+            fingerprint,
+            field_classes,
+            payment_confirmations,
+        }
+    }
+
+    /// Returns the bounded accessibility tree.
+    pub fn tree(&self) -> &UiNodeTree {
+        &self.tree
+    }
+
+    /// Returns the root node's label.
+    pub fn root(&self) -> ElementId {
+        self.root
+    }
+
+    /// Returns the deterministic screen fingerprint.
+    pub fn fingerprint(&self) -> ScreenFingerprint {
+        self.fingerprint
+    }
+
+    /// Returns the derived FieldClass for one node id, defaulting to Unknown.
+    pub fn field_class(&self, id: ElementId) -> FieldClass {
+        self.field_classes
+            .get(&id)
+            .copied()
+            .unwrap_or(FieldClass::Unknown)
+    }
+
+    /// Returns true when the node is marked as a final payment confirmation.
+    pub fn is_payment_confirmation(&self, id: ElementId) -> bool {
+        self.payment_confirmations.contains(&id)
+    }
+}
+
+// crates/shared/actions/domain/src/models/aggregates/resolved_action.rs
+
+use shared_api_domain::{Action, ActionKind, Placeholder};
+use shared_common_domain::models::types::primitives::NotificationKey;
+use shared_screen_domain::models::entities::UiNode;
+
+/*
+Purpose: ResolvedAction is the execution vocabulary's one value: an [api] Action bound either to
+the UiNode it targets on the current screen, or, for a reply action, to the NotificationKey its
+task is bound to. Its Placeholders are the [api] Placeholder values, already de-tokenised. The
+policy stage, the executor and the redaction service all take it by reference; it is never a wire
+type and never a UniFFI record.
+
+Fields:
+- action: the [api] action to perform
+- target: the screen node or the notification the action is bound to
+- placeholders: the de-tokenised [api] Placeholder values
+
+Business Implications:
+- An action always names its target, so a vanished target is an outcome not a guess
+- A reply action never carries screen text in place of its notification key
+
+Usage Context:
+- PolicyService::evaluate, RedactionService::redact and ActionExecutor::perform
+- ActionRecord at the FFI, built by the callbacks mapper
+
+Methods Overview:
+`new()`: stores the action, its target and the placeholders
+`action()`, `target()`, `placeholders()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq)]
+pub struct ResolvedAction {
+    /// The [api] action to perform
+    action: Action,
+
+    /// The screen node or the notification the action is bound to
+    target: ActionTarget,
+
+    /// The de-tokenised [api] Placeholder values
+    placeholders: Vec<Placeholder>,
+}
+
+impl std::fmt::Debug for ResolvedAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAction")
+            .field("action", &"<redacted>")
+            .field("target", &self.target)
+            .field("placeholders", &self.placeholders)
+            .finish()
+    }
+}
+
+/*
+Purpose: ActionTarget is the resolved target of one action: the screen node it was resolved
+against, or the device-local notification key of a reply task. It keeps the two bindings apart, so
+no caller can pass a screen node where a notification key is required.
+
+Variants:
+- UiNode(UiNode): the screen node the action targets
+- Notification(NotificationKey): the device-local key the reply action is bound to
+
+Business Implications:
+- A reply action is bound to the notification the host posted
+- The notification key never leaves the device
+
+Usage Context:
+- ResolvedAction::target
+- The redaction service and the action executor
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionTarget {
+    /// An action such as Back that carries no UI or notification target.
+    Untargeted,
+    /// The screen node the action targets
+    UiNode(UiNode),
+
+    /// The device-local key the reply action is bound to
+    Notification(NotificationKey),
+}
+
+impl ResolvedAction {
+    pub fn on_screen(
+        action: Action,
+        screen: &shared_screen_domain::models::aggregates::ScreenSnapshot,
+    )
+        -> Option<Self> {
+        let target = match action.target() {
+            Some(id) => ActionTarget::UiNode(screen.tree().iter_in_tree_order()
+                .find(|node| node.id() == id)?.clone()),
+            None => ActionTarget::Untargeted,
+        };
+        Some(Self::new(action, target, Vec::new()))
+    }
+
+    /// Builds one resolved action from its three parts.
+    pub fn new(action: Action, target: ActionTarget, placeholders: Vec<Placeholder>) -> Self {
+        Self {
+            action,
+            target,
+            placeholders,
+        }
+    }
+
+    /// Returns the action to perform.
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
+    /// Returns the target the action is bound to.
+    pub fn target(&self) -> &ActionTarget {
+        &self.target
+    }
+
+    /// Returns the de-tokenised placeholders.
+    pub fn placeholders(&self) -> &[Placeholder] {
+        &self.placeholders
+    }
+
+    /// Returns true when the action captures screen pixels or labels.
+    pub fn is_capture(&self) -> bool {
+        matches!(self.action.kind(), ActionKind::Capture)
+    }
+}
+"""
+# ============================================================
+# EXAMPLES: THE CONSENT AGGREGATE
+# ============================================================
+[examples.consent_aggregate]
+example = """
+// crates/members/domain/src/models/aggregates/consent.rs
+use shared_api_domain::SharingPurpose;
+use shared_common_domain::models::types::primitives::NoticeVersion;
+use shared_kernel_domain::{LanguageTag, Timestamp};
+
+/*
+Purpose: Consent is the account module's aggregate for one purpose-specific, versioned consent
+grant: the purpose, whether it is granted, the notice version the user saw, when the decision was
+recorded and the language it was shown in. A withdrawal is the same aggregate with granted false,
+so the row keeps the grant's history and the notice it referred to.
+
+Fields:
+- purpose: the sharing purpose
+- granted: whether the purpose is granted
+- notice_version: the notice the user saw
+- recorded_at: when the decision was recorded
+- language_tag: the language the notice was shown in
+
+Business Implications:
+- A missing or stale notice version refuses the grant
+- Withdrawal stops the next side effect immediately
+- The store holds no consent field in any other aggregate
+
+Usage Context:
+- GrantConsentHandler and WithdrawConsentHandler
+- The consent repository and the in-memory snapshot
+
+Methods Overview:
+`granted()`: builds a granted consent at the recorded time
+`withdrawn()`: builds a withdrawn consent
+`is_granted()`: reads the flag
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consent {
+    /// The sharing purpose
+    purpose: SharingPurpose,
+
+    /// Whether the purpose is granted
+    granted: bool,
+
+    /// The notice the user saw
+    notice_version: NoticeVersion,
+
+    /// When the decision was recorded
+    recorded_at: Timestamp,
+
+    /// The language the notice was shown in
+    language_tag: LanguageTag,
+}
+
+impl Consent {
+    /// Builds a granted consent at the recorded time.
+    pub fn granted(
+        purpose: SharingPurpose,
+        notice_version: NoticeVersion,
+        recorded_at: Timestamp,
+        language_tag: LanguageTag,
+    ) -> Self {
+        Self {
+            purpose,
+            granted: true,
+            notice_version,
+            recorded_at,
+            language_tag,
+        }
+    }
+
+    /// Builds a withdrawn consent for the same purpose.
+    pub fn withdrawn(&self, recorded_at: Timestamp) -> Self {
+        Self {
+            purpose: self.purpose,
+            granted: false,
+            notice_version: self.notice_version,
+            recorded_at,
+            language_tag: self.language_tag.clone(),
+        }
+    }
+
+    /// Answers whether the purpose is granted.
+    pub fn is_granted(&self) -> bool {
+        self.granted
+    }
+
+    pub fn purpose(&self) -> SharingPurpose { self.purpose }
+    pub fn notice_version(&self) -> NoticeVersion { self.notice_version }
+    pub fn recorded_at(&self) -> Timestamp { self.recorded_at }
+    pub fn language_tag(&self) -> &LanguageTag { &self.language_tag }
+}
+"""
+# ============================================================
+# EXAMPLES: THE NOTIFICATION ITEM AGGREGATE
+# ============================================================
+[examples.lending_item_aggregate]
+example = """
+// crates/lending/domain/src/models/aggregates/lending_item.rs
+use std::fmt;
+
+use shared_api_domain::UntrustedText;
+use shared_common_domain::models::types::{identifiers::LendingItemId, primitives::NotificationKey};
+use shared_kernel_domain::{LoanId, Timestamp};
+
+use crate::errors::LendingItemError;
+
+/*
+Purpose: LendingItem is the notification module's aggregate for one stored notification item: the
+accepted text, when the host observed it and the optional reply task. classify accepts domain text
+(never a UniFFI presentation record) and lets the aggregate's constructor enforce the empty-text
+and vocabulary checks, so a stored item always carries accepted text. Manual fmt::Debug prints
+<redacted> for the notification text so PII never reaches a log line.
+
+Fields:
+- text: the accepted notification text
+- received_at: when the host observed the notification
+- reply_loan_id: the optional task a reply binds to
+
+Business Implications:
+- One observed notification yields one item
+- A refused text never reaches the store
+- The item's text is device-local and redacted before it is logged
+
+Usage Context:
+- ClassifyNotificationHandler
+- The notification item repository and the app's digest read
+
+Methods Overview:
+`classify()`: accepts domain notification text and builds the item
+`text()` and `reply_loan_id()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct LendingItem {
+    id: LendingItemId,
+    key: NotificationKey,
+
+    /// The accepted notification text
+    text: UntrustedText,
+
+    /// When the host observed the notification
+    received_at: Timestamp,
+
+    /// The optional task a reply binds to
+    reply_loan_id: Option<LoanId>,
+}
+
+impl fmt::Debug for LendingItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LendingItem")
+            .field("id", &self.id)
+            .field("key", &"<redacted>")
+            .field("text", &"<redacted>")
+            .field("received_at", &self.received_at)
+            .field("reply_loan_id", &self.reply_loan_id)
+            .finish()
+    }
+}
+
+impl LendingItem {
+    /// Accepts domain notification text from an observed notification event and builds the item.
+    pub fn classify(
+        id: LendingItemId,
+        key: NotificationKey,
+        text: UntrustedText,
+        received_at: Timestamp,
+    ) -> Result<Self, LendingItemError> {
+        if text.expose_for_projection().trim().is_empty() {
+            return Err(LendingItemError::EmptyNotificationText);
+        }
+        Ok(Self {
+            id, key, text, received_at,
+            reply_loan_id: None,
+        })
+    }
+
+    pub fn id(&self) -> LendingItemId { self.id }
+    pub fn key(&self) -> &NotificationKey { &self.key }
+
+    /// Returns the accepted text.
+    pub fn text(&self) -> &UntrustedText {
+        &self.text
+    }
+
+    /// Returns the optional reply task.
+    pub fn reply_loan_id(&self) -> Option<LoanId> {
+        self.reply_loan_id
+    }
+
+    pub fn received_at(&self) -> Timestamp { self.received_at }
+}
+"""

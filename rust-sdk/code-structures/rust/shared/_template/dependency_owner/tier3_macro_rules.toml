@@ -1,0 +1,115 @@
+# Dependency-owner crate — TIER 3 (hand-written / declarative macro).
+# No derive. A macro_rules! helper (or hand-written impls). Zero
+# proc-macro machinery, full ownership, no third-party trait anywhere.
+# Best for trivial sugar or a small hand-written wrapper.
+# NOT for errors: every error type in every layer derives thiserror::Error
+# directly (thiserror has no owner, because its derive output references
+# ::thiserror:: paths). No define_error! macro, no anyhow.
+# See design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml
+#
+# Shape: strictly DDD-layered capability module crates/shared/{capability}/{domain,application,infrastructure}/
+# (Cargo.toml + src/lib.rs; package "shared-{capability}-{layer}", lib "shared_{capability}_{layer}",
+# no mod.rs at the crate root; S-65). Third-party crates live ONLY in infrastructure/. Consumers of
+# shared-secrets-infrastructure are infrastructure and the composition root; domain uses
+# shared-secrets-domain, and application/presentation use shared-secrets-application (NEVER *-infrastructure).
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+[metadata]
+category = "dependency_owner"
+layer = "shared"
+tier = 3
+tier_kind = "handwritten-macro-rules"
+rust_type = "crate"
+description = "Tier 3 owner crate: no derive. A first-party macro_rules! helper or hand-written trait impls. Full ownership, no proc-macro crate, no third-party trait. Weakness: no field/variant introspection, so you enumerate fields yourself. Not used for error types."
+
+[template]
+name_pattern = "crates/shared/{capability}/{layer}"    # e.g. crates/shared/secrets/infrastructure (package shared-secrets-infrastructure, lib shared_secrets_infrastructure): owner of zeroize ONLY
+owner_of = "zeroize in v1; no derive_more, no thiserror"
+consumers = "infrastructure (the database adapter, the token repository, the HTTPS and WebSocket clients) and the composition root; domain uses shared-secrets-domain and application/presentation use shared-secrets-application (NEVER shared-secrets-infrastructure, S-65)"
+
+[when_to_use]
+use_when = "Trivial, small-surface impls with no field/variant introspection needed: the Secret<T> newtype with a zeroizing Drop, or newtype conveniences. Never error types: those use #[derive(Debug, thiserror::Error)] directly."
+weakness = "You enumerate fields/variants yourself (a macro_rules! cannot introspect a type). Natural for a small wrapper; painful for serialization."
+v1_owners = "shared-secrets-infrastructure is the one tier-3 owner in v1: it wraps zeroize and exposes Secret<T> with expose(), a zeroizing Drop and no Debug or Display. shared-sqlite-infrastructure is tier 1, not tier 3, and exposes open_encrypted plus the rusqlite re-export."
+
+[facade_surface]
+Secret = "pub struct Secret<T: Zeroize> { value: T }"
+new = "Secret::new(value: T) -> Self"
+expose = "Secret::expose(&self) -> &T"
+display = "none: Security by default. A Secret has no Debug and no Display; its hand-written Clone exists only when T: Zeroize + Clone, so a cloned credential is itself zeroized. A log line prints a literal, never the value."
+drop = "impl<T: Zeroize> Drop for Secret<T> zeroizes the value in place; the bound is on the struct and on the inherent impl too (E0367)"
+sites = "the database key (Secret<[u8; 32]>) and the client credential (Secret<String> built from DeviceToken::as_str(), so no foreign Zeroize impl is needed)"
+
+[examples.owner_module]
+example = '''
+// crates/shared/secrets/infrastructure/src/lib.rs   (package "shared-secrets-infrastructure", lib
+// shared_secrets_infrastructure)
+// The ONLY place `zeroize` is named. Tier 3: a hand-written newtype and its
+// Drop, no derive macro, no third-party trait on the public API.
+
+use zeroize::Zeroize;
+
+/// A value that is zeroized on drop and never printed. Use expose() to read
+/// it; there is no Debug and no Display. Clone exists only for a cloneable
+/// value, so a cloned credential is zeroized in its turn.
+pub struct Secret<T: Zeroize> {
+    value: T,
+}
+
+impl<T: Zeroize> Secret<T> {
+    /// Wraps a value that must not be printed.
+    pub fn new(value: T) -> Self {
+        Self { value }
+    }
+
+    /// Returns a shared reference to the value; the caller must not print it.
+    pub fn expose(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: Zeroize + Clone> Clone for Secret<T> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+        }
+    }
+}
+
+impl<T: Zeroize> Drop for Secret<T> {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+'''
+
+[examples.consumer]
+example = '''
+// crates/shared/common/infrastructure/src/adapters/encrypted_database_adapter.rs
+// (infrastructure and composition root only; domain uses shared-secrets-domain;
+// application and presentation use shared-secrets-application, S-65)
+use shared_secrets_infrastructure::Secret;
+
+pub fn open(
+    path: &str,
+    key: &Secret<[u8; 32]>,
+) -> Result<(), shared_sqlite_infrastructure::SqliteError> {
+    let _connection = shared_sqlite_infrastructure::open_encrypted(path, key)?;
+    Ok(())
+}
+
+// Error types do NOT use an owner - they derive thiserror directly:
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("the database key must be 32 bytes")]
+    InvalidKey,
+}
+'''
+
+[documentation]
+rule_ref = "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml"

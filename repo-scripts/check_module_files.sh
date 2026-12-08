@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+# Enforce L-148: a module file only names its children.
+#
+# Rust:    `mod.rs` holds `mod`/`pub mod`/`pub(crate) mod` declarations, `use`/`pub use`
+#          re-exports, comments, doc comments, attributes and blank lines. `lib.rs` holds the
+#          same, plus one `uniffi::setup_scaffolding!` line. Thin single-file capability
+#          facade layer crates at `<workspace>/crates/shared/<capability>/<layer>/src/lib.rs`
+#          (strict 4-layer DDD, S-65) stay single-file facades and are exempt.
+# Python:  `__init__.py` holds imports, `__all__ = [...]`, a module docstring and comments.
+# Kotlin:  a `.kt` file declares at most one top-level non-private class/interface/object/enum.
+#          A typealias and a private helper may share the file. Generated UniFFI banners and
+#          files under a `generated/` folder are excluded.
+#
+# Runs over `git ls-files` and reports `file:line`. Plain bash/awk only: no Python.
+# Self-contained (reads no stack files; accepts HACHI_STACK_ROOT when invoked by `hachi module-files`, S-67).
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+violations=0
+
+report() {
+    printf '%s\n' "$1"
+    violations=$((violations + 1))
+}
+
+# Rust mod.rs / lib.rs. Arguments: path, kind (mod|lib).
+check_rust() {
+    local file=$1
+    local kind=$2
+    local out
+    out=$(awk -v file="$file" -v kind="$kind" '
+        BEGIN { inblock = 0; instr = 0; inraw = 0; raw_end = ""; attr_depth = 0; inuse = 0; setup = 0; reported = 0 }
+        {
+            sub(/\r$/, "")
+            line = $0
+            out = ""
+            i = 1
+            n = length(line)
+            while (i <= n) {
+                c = substr(line, i, 1)
+                two = substr(line, i, 2)
+                if (inblock > 0) {
+                    if (two == "/*") { inblock++; i += 2 }
+                    else if (two == "*/") {
+                        inblock--
+                        i += 2
+                        if (inblock == 0 && attr_depth == 0) { out = out " " }
+                    } else { i++ }
+                    continue
+                }
+                if (inraw) {
+                    if (substr(line, i, length(raw_end)) == raw_end) {
+                        if (attr_depth == 0) { out = out raw_end }
+                        i += length(raw_end)
+                        inraw = 0
+                        raw_end = ""
+                    } else {
+                        if (attr_depth == 0) { out = out c }
+                        i++
+                    }
+                    continue
+                }
+                if (instr) {
+                    if (c == "\\" && i < n) {
+                        if (attr_depth == 0) { out = out substr(line, i, 2) }
+                        i += 2
+                    } else {
+                        if (attr_depth == 0) { out = out c }
+                        if (c == "\"") { instr = 0 }
+                        i++
+                    }
+                    continue
+                }
+                if (two == "/*") {
+                    inblock = 1
+                    i += 2
+                    continue
+                }
+                if (two == "//") {
+                    break
+                }
+                if ((c == "r" || ((c == "b" || c == "c") && substr(line, i + 1, 1) == "r")) &&
+                    (i == 1 || substr(line, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
+                    rpos = (c == "r" ? i + 1 : i + 2)
+                    hashes = ""
+                    while (rpos <= n && substr(line, rpos, 1) == "#") {
+                        hashes = hashes "#"
+                        rpos++
+                    }
+                    if (rpos <= n && substr(line, rpos, 1) == "\"") {
+                        inraw = 1
+                        raw_end = "\"" hashes
+                        if (attr_depth == 0) { out = out substr(line, i, rpos - i + 1) }
+                        i = rpos + 1
+                        continue
+                    }
+                }
+                if (c == "\047") {
+                    # Mask Rust char literals (escaped or single-char, incl. closing bracket)
+                    # without consuming lifetimes.
+                    if (substr(line, i + 1, 1) == "\\") {
+                        ch_next = substr(line, i + 2, 1)
+                        if (ch_next == "x" || ch_next == "u") {
+                            ch_end = index(substr(line, i + 2), "\047")
+                            if (ch_end > 0) {
+                                ch_len = ch_end + 2
+                                if (attr_depth == 0) { out = out substr(line, i, ch_len) }
+                                i += ch_len
+                                continue
+                            }
+                        } else if (i + 3 <= n && substr(line, i + 3, 1) == "\047") {
+                            if (attr_depth == 0) { out = out substr(line, i, 4) }
+                            i += 4
+                            continue
+                        }
+                    } else if (i + 2 <= n && substr(line, i + 1, 1) != "\047" && substr(line, i + 2, 1) == "\047") {
+                        if (attr_depth == 0) { out = out substr(line, i, 3) }
+                        i += 3
+                        continue
+                    }
+                }
+                if (c == "\"") {
+                    instr = 1
+                    if (attr_depth == 0) { out = out c }
+                    i++
+                    continue
+                }
+                if (attr_depth > 0) {
+                    if (c == "[") { attr_depth++ }
+                    else if (c == "]") { attr_depth-- }
+                    i++
+                    continue
+                }
+                if (out ~ /^[ \t]*$/) {
+                    if (substr(line, i, 3) == "#![") {
+                        attr_depth = 1
+                        i += 3
+                        continue
+                    }
+                    if (two == "#[") {
+                        attr_depth = 1
+                        i += 2
+                        continue
+                    }
+                }
+                out = out c
+                i++
+            }
+            l = out
+            gsub(/^[ \t]+|[ \t]+$/, "", l)
+            while (l != "") {
+                if (inuse) {
+                    semi = index(l, ";")
+                    if (semi == 0) {
+                        l = ""
+                        break
+                    }
+                    inuse = 0
+                    l = substr(l, semi + 1)
+                    gsub(/^[ \t]+/, "", l)
+                    continue
+                }
+                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?mod[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*;/) {
+                    semi = index(l, ";")
+                    l = substr(l, semi + 1)
+                    gsub(/^[ \t]+/, "", l)
+                    continue
+                }
+                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?use([ \t]|::)/) {
+                    semi = index(l, ";")
+                    if (semi == 0) {
+                        inuse = 1
+                        l = ""
+                        break
+                    }
+                    l = substr(l, semi + 1)
+                    gsub(/^[ \t]+/, "", l)
+                    continue
+                }
+                if (kind == "lib" && l ~ /^uniffi::setup_scaffolding!\([^)]*\)[ \t]*;/) {
+                    setup++
+                    semi = index(l, ";")
+                    l = substr(l, semi + 1)
+                    gsub(/^[ \t]+/, "", l)
+                    continue
+                }
+                if (!reported) {
+                    print file ":" FNR ": " l
+                    reported = 1
+                }
+                break
+            }
+        }
+        END {
+            if (attr_depth > 0 && !reported) {
+                print file ":0: unclosed Rust attribute"
+            }
+            if (setup > 1) {
+                print file ":0: more than one uniffi::setup_scaffolding!"
+            }
+        }
+    ' "$file")
+    if [[ -n "$out" ]]; then
+        while IFS= read -r line; do
+            report "$line"
+        done <<< "$out"
+    fi
+}
+
+# Python __init__.py.
+check_python() {
+    local file=$1
+    local out
+    out=$(awk -v file="$file" '
+        BEGIN { doc = ""; inimport = 0; inall = 0; reported = 0; seen = 0 }
+
+        function trim(s) {
+            gsub(/^[ \t]+|[ \t]+$/, "", s)
+            return s
+        }
+
+        function strip_py_comment(s,    i, n, c, three, q) {
+            q = ""; n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                three = substr(s, i, 3)
+                if (q != "") {
+                    if (length(q) == 3) {
+                        if (c == "\\") { i++; continue }
+                        if (three == q) { q = ""; i += 2 }
+                    } else {
+                        if (c == "\\") { i++; continue }
+                        if (c == q) { q = "" }
+                    }
+                } else if (three == "\"\"\"" || three == "\047\047\047") {
+                    q = three; i += 2
+                } else if (c == "\"" || c == "\047") {
+                    q = c
+                } else if (c == "#") {
+                    return substr(s, 1, i - 1)
+                }
+            }
+            return s
+        }
+
+        function find_unquoted_char(s, target,    i, n, c, three, q) {
+            q = ""; n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                three = substr(s, i, 3)
+                if (q != "") {
+                    if (length(q) == 3) {
+                        if (c == "\\") { i++; continue }
+                        if (three == q) { q = ""; i += 2 }
+                    } else {
+                        if (c == "\\") { i++; continue }
+                        if (c == q) { q = "" }
+                    }
+                } else if (three == "\"\"\"" || three == "\047\047\047") {
+                    q = three; i += 2
+                } else if (c == "\"" || c == "\047") {
+                    q = c
+                } else if (c == target) {
+                    return i
+                }
+            }
+            return 0
+        }
+
+        function find_close_delim(s, delim,    i, n, c) {
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") { i++; continue }
+                if (substr(s, i, 3) == delim) { return i }
+            }
+            return 0
+        }
+
+        function fail_line(txt) {
+            if (!reported) {
+                print file ":" FNR ": " txt
+                reported = 1
+            }
+        }
+
+        {
+            sub(/\r$/, "")
+            line = $0
+            if (doc != "") {
+                cpos = find_close_delim(line, doc)
+                if (cpos == 0) { next }
+                doc = ""
+                tail = trim(strip_py_comment(substr(line, cpos + 3)))
+                if (tail != "") { fail_line(tail) }
+                next
+            }
+            raw = trim(line)
+            if (seen == 0 && !inimport && !inall &&
+                (raw ~ /^[rRuUbBfF]{0,2}\"\"\"/ || raw ~ /^[rRuUbBfF]{0,2}\047\047\047/)) {
+                if (raw ~ /^[rRuUbBfF]{0,2}\"\"\"/) { delim = "\"\"\"" } else { delim = "\047\047\047" }
+                pos = index(raw, delim)
+                rest = substr(raw, pos + 3)
+                cpos = find_close_delim(rest, delim)
+                seen = 1
+                if (cpos == 0) {
+                    doc = delim
+                } else {
+                    tail = trim(strip_py_comment(substr(rest, cpos + 3)))
+                    if (tail != "") { fail_line(tail) }
+                }
+                next
+            }
+            l = trim(strip_py_comment(line))
+            if (l == "") { next }
+            if (inimport == 2) {
+                cpos = find_unquoted_char(l, ")")
+                if (cpos > 0) {
+                    inimport = 0
+                    tail = trim(substr(l, cpos + 1))
+                    if (tail != "") { fail_line(tail) }
+                }
+                next
+            }
+            if (inimport == 1) {
+                if (find_unquoted_char(l, ";") > 0) {
+                    fail_line(l)
+                    inimport = 0
+                    next
+                }
+                if (l !~ /\\$/) { inimport = 0 }
+                next
+            }
+            if (inall) {
+                cpos = find_unquoted_char(l, "]")
+                if (cpos > 0) {
+                    inall = 0
+                    tail = trim(substr(l, cpos + 1))
+                    if (tail != "") { fail_line(tail) }
+                }
+                next
+            }
+            if (find_unquoted_char(l, ";") > 0) {
+                fail_line(l)
+                next
+            }
+            if (l ~ /^import[ \t]/ || l ~ /^from[ \t]+[^ \t]+[ \t]+import[ \t]/) {
+                if (find_unquoted_char(l, "(") > 0) {
+                    cpos = find_unquoted_char(l, ")")
+                    if (cpos == 0) {
+                        inimport = 2
+                    } else {
+                        tail = trim(substr(l, cpos + 1))
+                        if (tail != "") { fail_line(tail) }
+                    }
+                } else if (l ~ /\\$/) {
+                    inimport = 1
+                }
+                seen = 1
+                next
+            }
+            if (l ~ /^__all__[ \t]*=[ \t]*\[/) {
+                cpos = find_unquoted_char(l, "]")
+                if (cpos == 0) {
+                    inall = 1
+                } else {
+                    tail = trim(substr(l, cpos + 1))
+                    if (tail != "") { fail_line(tail) }
+                }
+                seen = 1
+                next
+            }
+            fail_line(l)
+        }
+    ' "$file")
+    if [[ -n "$out" ]]; then
+        while IFS= read -r line; do
+            report "$line"
+        done <<< "$out"
+    fi
+}
+
+# Kotlin .kt file: at most one top-level non-private type declaration.
+check_kotlin() {
+    local file=$1
+    # Generated artefacts: the UniFFI banner files and any generated/ folder.
+    case "$file" in
+        */generated/*) return 0 ;;
+    esac
+    if head -n 12 "$file" | grep -qiE 'uniffi' &&
+       head -n 12 "$file" | grep -qiE 'autogenerated|automatically generated|generated by'; then
+        return 0
+    fi
+
+    local out
+    out=$(awk -v file="$file" '
+        BEGIN { depth = 0; inblock = 0; pending_priv = 0; count = 0; sp = 0 }
+
+        function scan(line,    i, c, two, three, out, mode) {
+            out = ""
+            i = 1
+            while (i <= length(line)) {
+                c = substr(line, i, 1)
+                two = substr(line, i, 2)
+                three = substr(line, i, 3)
+                if (!inblock && (sp == 0 || st_mode[sp] == "expr") && c == "`" &&
+                    match(substr(line, i), /^`[^`]*`/)) {
+                    if (sp == 0) { out = out "_" }
+                    i += RLENGTH
+                } else if (inblock > 0) {
+                    if (two == "/*") { inblock++; i += 2 }
+                    else if (two == "*/") { inblock--; if (inblock == 0 && sp == 0) { out = out " " }; i += 2 }
+                    else { i++ }
+                } else if (sp > 0) {
+                    mode = st_mode[sp]
+                    if (mode == "raw") {
+                        if (two == "${") {
+                            sp++; st_mode[sp] = "expr"; st_brace[sp] = 1; i += 2
+                        } else if (three == "\"\"\"") {
+                            while (substr(line, i, 4) == "\"\"\"\"") { i++ }
+                            sp--; i += 3
+                        } else {
+                            i++
+                        }
+                    } else if (mode == "str") {
+                        if (c == "\\") { i += 2 }
+                        else if (two == "${") {
+                            sp++; st_mode[sp] = "expr"; st_brace[sp] = 1; i += 2
+                        } else if (c == "\"") {
+                            sp--; i++
+                        } else {
+                            i++
+                        }
+                    } else {
+                        # Inside ${...} interpolation expression inside a string literal.
+                        if (two == "//") { break }
+                        else if (two == "/*") { inblock++; i += 2 }
+                        else if (three == "\"\"\"") { sp++; st_mode[sp] = "raw"; i += 3 }
+                        else if (c == "\"") { sp++; st_mode[sp] = "str"; i++ }
+                        else if (c == "\047") {
+                            i++
+                            while (i <= length(line)) {
+                                if (substr(line, i, 1) == "\\") { i += 2; continue }
+                                if (substr(line, i, 1) == "\047") { i++; break }
+                                i++
+                            }
+                        } else if (c == "{") { st_brace[sp]++; i++ }
+                        else if (c == "}") {
+                            st_brace[sp]--
+                            if (st_brace[sp] == 0) { sp-- }
+                            i++
+                        } else {
+                            i++
+                        }
+                    }
+                } else if (two == "//") {
+                    break
+                } else if (two == "/*") {
+                    inblock++
+                    i += 2
+                } else if (three == "\"\"\"") {
+                    sp++; st_mode[sp] = "raw"
+                    i += 3
+                } else if (c == "\"") {
+                    sp++; st_mode[sp] = "str"
+                    i++
+                } else if (c == "\047") {
+                    i++
+                    while (i <= length(line)) {
+                        if (substr(line, i, 1) == "\\") { i += 2; continue }
+                        if (substr(line, i, 1) == "\047") { i++; break }
+                        i++
+                    }
+                } else {
+                    out = out c
+                    i++
+                }
+            }
+            # Regular Kotlin double-quoted strings cannot span lines; unwind any unclosed str frames.
+            while (sp > 0 && st_mode[sp] == "str") { sp-- }
+            return out
+        }
+
+        function check_segment(seg, ln,    is_priv) {
+            gsub(/^[ \t]+|[ \t]+$/, "", seg)
+            if (seg == "") { return }
+            if (pending_decl_kw != "") {
+                seg = pending_decl_kw " " seg
+                pending_decl_kw = ""
+            }
+            is_priv = pending_priv
+            while (seg != "") {
+                gsub(/^[ \t]+/, "", seg)
+                if (seg ~ /^private([ \t]|$)/) {
+                    is_priv = 1
+                    sub(/^private/, "", seg)
+                    continue
+                }
+                if (seg ~ /^(public|internal|protected|open|abstract|sealed|data|enum|annotation|value|fun|expect|actual|final|inline|external|tailrec|operator|infix|suspend|const|lateinit|override|companion)([ \t]|$)/) {
+                    sub(/^(public|internal|protected|open|abstract|sealed|data|enum|annotation|value|fun|expect|actual|final|inline|external|tailrec|operator|infix|suspend|const|lateinit|override|companion)/, "", seg)
+                    continue
+                }
+                break
+            }
+            if (seg == "") {
+                pending_priv = is_priv
+                return
+            }
+            if (seg ~ /^(class|interface|object)$/) {
+                pending_decl_kw = seg
+                pending_priv = is_priv
+                return
+            }
+            pending_priv = 0
+            if (!is_priv && seg ~ /^(class|interface|object)[ \t]+[A-Za-z_`]/) {
+                count++
+                if (count == 2) {
+                    print file ":" ln ": more than one top-level non-private type declaration"
+                }
+            }
+        }
+
+        {
+            sub(/\r$/, "")
+            code = scan($0)
+            seg = ""
+            for (i = 1; i <= length(code); i++) {
+                c = substr(code, i, 1)
+                # Consume an annotation before its arguments can split a declaration
+                # at a brace, semicolon or newline. scan() already masks strings.
+                if (depth == 0) {
+                    if (ann_depth) {
+                        if (c == ann_open) ann_depth++
+                        if (c == ann_close && !(c == ">" && substr(code, i-1, 1) == "-")) ann_depth--
+                        if (!ann_depth) seg = seg " "
+                        continue
+                    }
+                    if ((ann_head || ann_next) && c ~ /[ \t]/) continue
+                    if (ann_head && match(substr(code, i), /^([A-Za-z_][A-Za-z0-9_]*|`[^`]+`)/)) {
+                        # Only the first segment after @ can be a use-site target.
+                        ann_next = (ann_head == "@" ? ":.<(" : ".<(")
+                        ann_head = ""
+                        i += RLENGTH - 1
+                        continue
+                    }
+                    ann_head = ""
+                    if ((c == ":" || c == ".") && index(ann_next, c)) {
+                        ann_head = c
+                        ann_next = (c == ":" ? "[" : "")
+                        continue
+                    }
+                    if ((c == "[" || c == "<" || c == "(") && index(ann_next, c)) {
+                        ann_open = c
+                        ann_close = (c == "[" ? "]" : (c == "<" ? ">" : ")"))
+                        ann_depth = 1
+                        ann_next = (c == "<" ? "(" : "")
+                        continue
+                    }
+                    ann_next = ""
+                    if (c == "@") {
+                        seg = seg " "
+                        ann_head = "@"
+                        ann_next = "["
+                        continue
+                    }
+                }
+                if (c == "{") {
+                    if (depth == 0) {
+                        check_segment(seg, FNR)
+                        seg = ""
+                        pending_priv = 0
+                        pending_decl_kw = ""
+                    }
+                    depth++
+                } else if (c == "}") {
+                    if (depth > 0) { depth-- }
+                    if (depth == 0) { seg = ""; pending_priv = 0 }
+                } else if (c == ";" && depth == 0) {
+                    check_segment(seg, FNR)
+                    seg = ""
+                    pending_priv = 0
+                    pending_decl_kw = ""
+                } else if (depth == 0) {
+                    seg = seg c
+                }
+            }
+            if (depth == 0 && seg != "") {
+                check_segment(seg, FNR)
+            }
+        }
+    ' "$file")
+    if [[ -n "$out" ]]; then
+        while IFS= read -r line; do
+            report "$line"
+        done <<< "$out"
+    fi
+}
+
+while IFS= read -r file; do
+    case "$file" in
+        .code-generation-config/*)
+            continue
+            ;;
+        */mod.rs)
+            check_rust "$file" mod
+            ;;
+        */lib.rs)
+            # Thin single-file capability facade layer crates (strict 4-layer DDD, S-65)
+            # may hold their facade re-exports/helpers directly in src/lib.rs (L-148).
+            if [[ "$file" =~ ^[^/]+/crates/shared/(serialization|web|tauri|json|id|time|persistence|http|async|observability|crypto|cache|regex|supervision|oidc|errors|sqlite|websocket|image|codec|hash|secrets|signature|native|platform|logging|math|testing)/(domain|application|infrastructure|presentation)/src/lib\.rs$ ]]; then
+                continue
+            fi
+            check_rust "$file" lib
+            ;;
+        */__init__.py)
+            check_python "$file"
+            ;;
+        *.kt)
+            check_kotlin "$file"
+            ;;
+    esac
+done < <(git ls-files)
+
+if ((violations > 0)); then
+    printf 'check_module_files: %d violation(s); a module file only names its children (L-148)\n' "$violations" >&2
+    exit 1
+fi
+
+printf 'check_module_files: no violations\n'

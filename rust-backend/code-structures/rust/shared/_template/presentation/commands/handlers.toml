@@ -1,0 +1,494 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "handlers"
+layer = "presentation"
+description = "Command-line entry points ({CommandName}CliHandler, one per command): convert the parsed args, delegate to the application, print the result"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One handler per command: commands/handlers/{command_name}_cli_handler.rs ->
+# {CommandName}CliHandler, re-exported from commands/handlers/mod.rs. Same
+# {command_name} as the args type ({CommandName}Args); the CliHandler suffix
+# keeps it apart from the application's {HandlerName}Handler of the same use
+# case, so the composition root imports both without aliases.
+name_pattern = "{CommandName}CliHandler"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "service"
+type = "Arc<{ApplicationService}>"
+description = "Application service (or a generic bounded by the application's use-case trait), handed out ready-built by {Module}Wiring::{command_name}_cli_handler() in src/server/{module}_wiring.rs"
+required = true
+
+[[fields.common]]
+name = "cancellation"
+type = "C: {CancellationContract}"
+description = "Cancellation contract for a long-running command (a domain/shared technical contract), built by {Module}Wiring::for_command over the shutdown token the binary armed with the Ctrl-C / SIGTERM watcher; omitted for short commands"
+required = false
+
+[[fields.common]]
+name = "{output_name}_printer"
+type = "{OutputName}Printer<..> (a port printer)"
+description = "Only when a use case takes a report-only port per call: the port printer the wiring built (format from the command line, over stdout), passed to the use case like the cancellation contract"
+required = false
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(service: Arc<{ApplicationService}>) -> Self"
+description = "Creates the handler; called only by src/server/{module}_wiring.rs"
+
+[[methods.common]]
+name = "run"
+visibility = "pub"
+signature = "pub async fn run<W: Write>(&self, args: {CommandName}Args, out: W) -> Result<(), CliError>"
+description = "The one entry point: reads the terminal options, builds the result printer(s) over out, converts the args with into_command()? / into_query()?, calls the application, prints what it returned and returns Ok(()). A long-running command then asks the cancellation contract: Err(CliError::Interrupted) if the signal tripped (after printing an Ok result, or instead of converting an Err). CliError's From impls own every other exit code; the binary turns the result into an ExitCode"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: tokio only through shared_async_application (a handler normally
+# needs none: the binary's main is the runtime). No infrastructure crate, no
+# owner of an I/O capability (shared_persistence_infrastructure, shared_http_infrastructure, ...): every
+# service, port printer and contract arrives ready-built from the
+# composition root.
+# Output goes through crate::commands::printers, stdin through
+# crate::commands::readers; no println!/eprintln! in a handler.
+[imports]
+std = ["std::io::Write", "std::sync::Arc"]
+external = ["{module}_application::orchestration::services::{ApplicationService}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::..., use shared_api_application::...), shared_api_presentation,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/presentation/commands/handlers/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/lending/presentation/src/commands/handlers/cancel_loans_cli_handler.rs
+use std::io::Write;
+use std::sync::Arc;
+
+use lending_application::orchestration::services::CancelLoansUseCase;
+use lending_application::ports::CancellationSignal;
+
+use crate::commands::args::CancelLoansArgs;
+use crate::commands::errors::CliError;
+use crate::commands::printers::CancelledLoanPrinter;
+use crate::commands::readers::ConfirmationReader;
+use crate::constants::cancel_loans_command_constants::{MSG_CONFIRM_CANCEL, MSG_YES_REQUIRED};
+
+/*
+Purpose: Runs cancel_loans: cancels one loan, or every open loan of an account, after asking
+for confirmation unless --yes was given. It converts CancelLoansArgs into a CancelLoansCommand,
+delegates to the bulk CancelLoansUseCase::cancel_loans with the composition root's cancellation
+signal, and
+prints each cancelled loan through CancelledLoanPrinter as a plain line or a LoanResponse
+JSON line. It holds no business rules: which loans may be cancelled is decided by the Loan
+aggregate.
+
+Command: bin cancel_loans (src/bin/cancel_loans.rs), args CancelLoansArgs
+
+Service Dependencies:
+- `CancelLoansUseCase`: cancel_loans(command, &cancellation) -> the cancelled loans
+- `C: CancellationSignal`: tripped by Ctrl-C / SIGTERM
+
+Command Flow: (1) read --jsonl and --yes, build CancelledLoanPrinter, (2) into_command()?
+(exit 2 on rejected values), (3) without --yes: require a terminal (else Usage with
+MSG_YES_REQUIRED) and ask through ConfirmationReader (declined: printer.declined(), exit 0),
+(4) CancelLoansUseCase::cancel_loans(command, &cancellation).await, (5) an Err while the signal
+tripped is Interrupted, any other Err its CliError, (6) print each cancelled loan,
+(7) Interrupted when the signal tripped.
+
+Output: stdout: one line per cancelled loan - 'cancelled <id>  <status>' or, with --jsonl, one
+LoanResponse JSON object; 'nothing cancelled' in plain mode when the person declined. Errors are
+printed by the binary through CliError::into_exit_code.
+
+Input: One yes/no answer through ConfirmationReader (MSG_CONFIRM_CANCEL), only without --yes
+
+Exit Codes:
+- 0: every cancelled loan printed, or the person declined
+- 1: a business rule refused the cancellation, storage unavailable, internal error
+- 2: usage error, rejected value, unknown loan, --yes missing without a terminal
+- 130: Ctrl-C or SIGTERM during the run
+
+Cancellation: The signal is passed to the use case, which stops between loans; once it returns,
+the handler prints the loans already cancelled and then returns CliError::Interrupted (130) if
+the signal tripped (an Err returned while it tripped is Interrupted too)
+
+Wiring: Built by LoanWiring::cancel_loans_cli_handler() in src/server/loan_wiring.rs (after
+LoanWiring::for_command(config, shutdown)); run by src/bin/cancel_loans.rs
+
+Thread Safety: Send + Sync - immutable fields (Arc services, a shareable signal); run takes &self
+
+Testing Support: Construct with an in-memory CancelLoansUseCase and a never-tripping signal, run
+with --yes and a Vec<u8>, assert the printed lines; run without --yes under a non-terminal stdin and
+assert CliError::Usage.
+
+Fields Overview: cancel: the Arc<dyn CancelLoansUseCase> the command delegates to; cancellation: the
+signal the wiring built over the binary's shutdown token. Both private, set once by new().
+
+Generics: C: CancellationSignal - the composition root's signal (real in the binary, fake in tests)
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub struct CancelLoansCliHandler<C: CancellationSignal> {
+    /// The bulk cancellation use case, built by src/server/loan_wiring.rs
+    cancel: Arc<dyn CancelLoansUseCase>,
+
+    /// Tripped by Ctrl-C / SIGTERM (armed by the composition root)
+    cancellation: C,
+}
+
+/*
+Purpose: Construction and execution of CancelLoansCliHandler: new() is called only by
+src/server/loan_wiring.rs with ready-built dependencies, and run() executes one cancel_loans
+command from parsed args to printed results. run() returns Result<(), CliError>, which the binary
+turns into its exit code through CliError::into_exit_code.
+
+Methods Overview:
+- `new(service, cancellation)`: stores the injected dependencies
+- `run(&self, args, out)`: convert, confirm, delegate, print
+
+Run Pattern: Terminal options read before into_command consumes the args; every fallible step
+uses ? or into() so CliError's From impls pick the exit code; results are handed to the printer
+in the order the use case returned them.
+
+Service Integration: self.cancel.cancel_loans(command, &self.cancellation).await - one call per
+run; no retries (a retryable failure is reported as Unavailable, exit 1, and the user runs the
+command again)
+
+Error Handling Strategy: Returns Result<(), CliError>. Vec<ValidationError> -> Validation (2),
+ApplicationError -> the mapping in From<ApplicationError> (1 or 2), a declined confirmation is
+Ok(()), a missing --yes without a terminal is Usage (2), a tripped signal is Interrupted (130). No
+error is printed here: the binary calls into_exit_code.
+
+Async Processing: run is async (awaits the use case); the binary's
+#[shared_async_infrastructure::tokio::main(crate = "shared_async_infrastructure::tokio")]
+drives it. The handler never builds a runtime or spawns tasks.
+
+Thread Safety: run takes &self; the handler can be shared, but a process runs one command
+
+Testing Approach: Inject fakes through new(), call run with parsed args and a Vec<u8>, assert
+output and CliError variant.
+
+Generics: C: CancellationSignal
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl<C: CancellationSignal> CancelLoansCliHandler<C> {
+    /*
+    Purpose: Creates the handler from the dependencies the composition root built. Called only by
+    LoanWiring::cancel_loans_cli_handler() in src/server/loan_wiring.rs, which passes the
+    shared bulk-cancellation use case and the signal built over the binary's shutdown token.
+
+    Command Operation: cancel_loans - new builds the handler; run executes the command
+
+    Args Conversion: Not done here: run converts the args with into_command()
+
+    Service Delegation: Stores the CancelLoansUseCase for run; no use case is called here
+
+    Output: Nothing is printed
+
+    Input: None
+
+    Exit Codes:
+    - None: new cannot fail; the exit codes come from run
+
+    Side Effects: None - stores the two dependencies
+
+    Parameters:
+    - `cancel`: the shared Arc<dyn CancelLoansUseCase> the wiring built
+    - `cancellation`: the signal tripped by Ctrl-C / SIGTERM, built over the shutdown token
+
+    Returns: The handler, ready to run.
+
+    Panics: None - never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Testing Support: Tests build the handler with an in-memory CancelLoansUseCase and a
+    never-tripping signal.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: API Architect
+    Related_tickets: N/A
+    */
+    pub fn new(cancel: Arc<dyn CancelLoansUseCase>, cancellation: C) -> Self {
+        Self {
+            cancel,
+            cancellation,
+        }
+    }
+
+    /*
+    Purpose: Runs one cancel_loans command: converts the parsed args into a CancelLoansCommand, asks
+    for confirmation when needed, delegates to CancelLoansUseCase and prints every cancelled loan to
+    out. Called by src/bin/cancel_loans.rs inside the runtime.
+
+    Command Operation: cancel_loans --account ID [--loan ID] [--reason TEXT] [--yes] [--jsonl]
+    [--config PATH]
+
+    Args Conversion: args.into_command()? after reading --jsonl and --yes; rejected values end the
+    run with CliError::Validation (2)
+
+    Service Delegation: CancelLoansUseCase::cancel_loans(command, &self.cancellation).await
+
+    Output: CancelledLoanPrinter on out (stdout): one line per cancelled loan, or the plain-mode
+    'nothing cancelled' line when declined
+
+    Input: ConfirmationReader::confirm(MSG_CONFIRM_CANCEL) without --yes
+
+    Exit Codes:
+    - `Validation` (2): malformed id or reason
+    - `Usage` (2): --yes missing without a terminal
+    - `NotFound` (2): the loan does not exist
+    - `Failed` (1): the aggregate refused the cancellation
+    - `Unavailable` (1): storage unavailable
+    - `Interrupted` (130): Ctrl-C / SIGTERM, after the loans already cancelled are printed
+
+    Side Effects: Loans are cancelled through the use case (state change in storage); lines are
+    written to out; a question is written to the terminal when asking.
+
+    Parameters:
+    - `args`: the parsed CancelLoansArgs (consumed)
+    - `out`: the result stream (std::io::stdout() in the binary, a Vec<u8> in tests)
+
+    Returns: Ok(()) when the run completed (or was declined); the CliError that decides the exit
+    code otherwise.
+
+    Panics: None - never panics
+
+    Generics: W: Write - the result stream
+    Lifetimes: None
+
+    Testing Support: Run with fakes and a Vec<u8>; assert the lines and the returned CliError.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: API Architect
+    Related_tickets: N/A
+    */
+    pub async fn run<W: Write>(&self, args: CancelLoansArgs, out: W) -> Result<(), CliError> {
+        // Terminal-only options first: into_command consumes the args
+        let mut printer = if args.jsonl {
+            CancelledLoanPrinter::jsonl(out)
+        } else {
+            CancelledLoanPrinter::plain(out)
+        };
+        let confirmed = args.yes;
+
+        // Vec<ValidationError> -> CliError::Validation (exit 2)
+        let command = args.into_command()?;
+
+        if !confirmed {
+            let mut reader = ConfirmationReader::from_stdin();
+            if !reader.is_interactive() {
+                return Err(CliError::Usage(MSG_YES_REQUIRED.to_owned()));
+            }
+            if !reader.confirm(MSG_CONFIRM_CANCEL) {
+                printer.declined();
+                return Ok(());
+            }
+        }
+
+        // The one way to Interrupted: ask the signal once the use case has returned
+        let outcome = self.cancel.cancel_loans(command, &self.cancellation).await;
+        let interrupted = self.cancellation.is_cancelled();
+        let cancelled = match outcome {
+            Ok(cancelled) => cancelled,
+            Err(_) if interrupted => return Err(CliError::Interrupted),
+            // ApplicationError -> CliError (exit 1 or 2)
+            Err(error) => return Err(error.into()),
+        };
+
+        // What was cancelled before the signal is printed, never discarded
+        for loan in &cancelled {
+            printer.print(loan);
+        }
+        if interrupted {
+            return Err(CliError::Interrupted);
+        }
+        Ok(())
+    }
+}
+
+// crates/lending/presentation/src/commands/handlers/mod.rs
+//     pub mod cancel_loans_cli_handler;
+//     pub mod list_loans_cli_handler;
+//
+//     pub use cancel_loans_cli_handler::CancelLoansCliHandler;
+//     pub use list_loans_cli_handler::ListLoansCliHandler;
+
+// src/server/loan_wiring.rs (composition root, code-structures/rust/composition_root/main.toml
+// module_wiring_example): for_command takes the --config path and the shutdown token the binary
+// armed, builds the lending use cases once over the loan store (one LoanUseCases behind both the
+// LoanApplicationService and the CancelLoansUseCase), and each {command_name}_cli_handler() hands
+// out a ready-built handler:
+//     pub fn cancel_loans_cli_handler(&self) -> CancelLoansCliHandler<TokenCancellationSignal> {
+//         CancelLoansCliHandler::new(Arc::clone(&self.cancel), self.cancellation.clone())
+//     }
+
+// src/bin/cancel_loans.rs (composition root) stays thin: parse, start, wire, run, exit
+//     #[shared_async_infrastructure::tokio::main(crate = "shared_async_infrastructure::tokio")]
+//     async fn main() -> ExitCode {
+//         let args = match CancelLoansArgs::parse(std::env::args().skip(1)) {
+//             Ok(args) => args,
+//             Err(error) => return error.into_exit_code(),
+//         };
+//         // Logging over the log filter alone: --config is the one database source, so a run
+//         // with a config file needs no database environment variables
+//         if let Err(error) = bootstrap::observability::init_for_command() {
+//             return CliError::Startup(error.to_string()).into_exit_code();
+//         }
+//         let shutdown = bootstrap::serve::cancel_on_signal();
+//         let config = args.config.as_deref().map(Path::new);
+//         let wiring = match LoanWiring::for_command(config, shutdown).await {
+//             Ok(wiring) => wiring,
+//             Err(error) => return CliError::from(error).into_exit_code(),
+//         };
+//         match wiring.cancel_loans_cli_handler().run(args, std::io::stdout()).await {
+//             Ok(()) => ExitCode::SUCCESS,
+//             Err(error) => error.into_exit_code(),
+//         }
+//     }
+"""
+
+
+list_loans_cli_handler_example = """
+// The list-loans command handler its binary runs
+// (design-rules/presentation/commands/handlers.toml [example]): the command-line twin of the
+// loan controller's list route, over the same LoanApplicationService.
+// crates/lending/presentation/src/commands/handlers/list_loans_cli_handler.rs
+use std::io::Write;
+use std::sync::Arc;
+
+use lending_application::orchestration::services::LoanApplicationService;
+
+use crate::commands::args::ListLoansArgs;
+use crate::commands::errors::CliError;
+use crate::commands::printers::LoanPrinter;
+
+pub struct ListLoansCliHandler {
+    service: Arc<LoanApplicationService>,
+}
+
+impl ListLoansCliHandler {
+    pub fn new(service: Arc<LoanApplicationService>) -> Self {
+        Self { service }
+    }
+
+    pub async fn run<W: Write>(&self, args: ListLoansArgs, out: W) -> Result<(), CliError> {
+        let mut printer = if args.jsonl {
+            LoanPrinter::jsonl(out)
+        } else {
+            LoanPrinter::plain(out)
+        };
+        // Convert (Vec<ValidationError> -> exit 2), delegate (ApplicationError -> CliError)
+        let query = args.into_query()?;
+        let page = self.service.list_loans(query).await?;
+        for loan in &page.loans {
+            printer.print(loan);
+        }
+        printer.finish(page.loans.len());
+        Ok(())
+    }
+}
+"""

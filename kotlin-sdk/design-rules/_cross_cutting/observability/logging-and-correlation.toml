@@ -1,0 +1,184 @@
+# ============================================================
+# CROSS-CUTTING RULE: Logging and correlation
+# ============================================================
+# Applies to: every class that logs, the observability owner, the bridge's log sink and the
+# public Diagnostics surface.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.2-§3.3, §4.4, §5.4, §9, §10 D24; _cross_target
+# observability/observability-correlation.toml. One logger, one redactor, one correlation id,
+# and no third-party telemetry: a crash report goes through SdkLog, never to a vendor.
+# ============================================================
+
+[metadata]
+rule_id = "logging-and-correlation"
+category = "observability"
+severity = "error"
+applies_to = ["application", "infrastructure", "api", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "SdkLog only, structured allow-listed keys, redacted, correlated"
+description = """
+Every log line goes through `SdkLog` (`:sdk:shared:observability:application`) with a `LogEvent` and a
+`Map<LogField, String>`: no formatted message, no `android.util.Log` outside
+`bootstrap/LogcatSink.kt`, no `println`. Every text value passes `Redactor` before it is
+stored. The `CorrelationId` is the core's, minted when an operation starts, returned in every
+state-changing result and carried by every `AgentEvent` and every log line. The redacted ring
+buffer is exportable by the user only through `Diagnostics.exportRedactedLogs()`; a host logs
+only through `Diagnostics.log(HostLogEntry)` with the allow-listed `LogField`s. There is no
+core telemetry export: device telemetry is rust-sdk `sync`'s, and uncaught reports go through
+`SdkLog`.
+"""
+
+# ============================================================
+# THE LOGGER
+# ============================================================
+
+[sdk_log]
+home = ":sdk:shared:observability:application (kotlin(\"jvm\"), bridging :sdk:shared:observability:domain to application & api; S-68)"
+api = "SdkLog.info(event, fields), warn, error, debug (debug only while SdkConfig.logcat is true); one Map<LogField, String>"
+event = "a LogEvent constant, never a string at the call site"
+field = "LogField, the kernel enum projecting the allow-list; no field outside it"
+level = "LogLevel in the kernel; the sink decides where it goes"
+sinks = ["LogcatSink (root bootstrap, when SdkConfig.logcat is true)", "the redacted RingBuffer (always)", "UniffiLogSinkAdapter (Rust tracing output in)"]
+never = ["android.util.Log outside LogcatSink.kt", "println", "a formatted message", "a third-party logging facade or telemetry SDK"]
+domain = "domain does not log: it returns Outcome and the application logs the outcome"
+
+[allow_list]
+fields = "the product's [log_field_allowlist] fields (product/contracts/observability.toml), unchanged snake_case; this table lists no names of its own"
+amount = "money appears only as amount_bucket, never as an amount"
+never = ["screen text", "notification text", "transcripts", "person names", "phone numbers", "payment handles", "card numbers", "OTPs", "the device_token", "a provider or model name", "a prompt"]
+new_field = "a new field joins the product's [log_field_allowlist] fields first, then the kernel's LogField, then the call site; the Kotlin list is the product's list unchanged and a field outside it is a finding (observability-correlation.toml [log_field_allowlist] naming)"
+
+[redactor]
+home = ":sdk:shared:observability:domain"
+rule = "every free text a log line carries is passed through Redactor; its output is a placeholder, never the value"
+classes = "phone, OTP, card, payment handle, account id, a device token, a notification key"
+never = "a raw value in a field whose name is safe; the class, not the field name, decides"
+
+[correlation]
+minted_by = "the core, when an operation starts; a host may pass one it already holds and the core uses it unchanged"
+carried = "every request, every retry, the backend span, every log line, every AgentEvent, every C event"
+scope = "CorrelationScope puts the id on every line a service emits; the callback adapter sets it from the event it is handling"
+surface = "every state-changing result returns the correlationId; the app shows it as the reference id in Report a problem"
+never = "a second id minted in Kotlin, an id derived from a phone number or a task text, or an id in an ErrorResponse body"
+
+[ring_buffer]
+home = ":sdk:shared:observability:infrastructure"
+bound = "a fixed-size ring buffer of redacted entries; the oldest is evicted"
+export = "Diagnostics.exportRedactedLogs(): the core's exportRedactedLogs bundle plus the Kotlin ring buffer (RedactedLogBundle)"
+privacy = "the export is user-triggered, redacted, and never uploaded by Kotlin"
+retention = "in memory for the process; the user's export is the only persistence"
+
+[diagnostics]
+surface = ":sdk:{surface_module}:api, Diagnostics (the one public logging surface; kotlin-app K2)"
+members = ["exportRedactedLogs(): RedactedLogBundle", "log(entry: HostLogEntry)", "lastCrash(): CrashReport?"]
+host_entry = "HostLogEntry(level: LogLevel, event: String, fields: Map<LogField, String>): only the allow-listed keys, each value redacted"
+never = "a host that imports any :sdk:shared:observability:* project, a free-text message, a vendor SDK"
+
+[uncaught]
+reporter = "UncaughtExceptionReporter (:sdk:shared:observability:infrastructure) writes the redacted crash report through SdkLog into the ring buffer"
+scope = "installed by ObservabilityPhase as the SDK scope's CoroutineExceptionHandler and as the default uncaught handler"
+never = "an upload, a second crash SDK, or a core telemetry path (L-26)"
+
+[telemetry]
+rule = "there is no core telemetry export from Kotlin; device telemetry is rust-sdk sync's over PATH_TELEMETRY under the telemetry consent purpose (L-26)"
+never = ["a Kotlin batch of events", "an analytics call", "a crash upload", "a remote-config fetch"]
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "no-android-log"
+pattern = 'android\.util\.Log|println\('
+scope = "android/sdk/**/src/main/kotlin/**"
+command = "grep -rnE 'android\\.util\\.Log|println\\(' android/sdk --include='*.kt'"
+expectation = "the only hit is bootstrap/LogcatSink.kt in :sdk:runtime"
+
+[[scan_greps]]
+id = "no-raw-field-keys"
+pattern = 'SdkLog\.(info|warn|error|debug)\("'
+scope = "android/sdk/**"
+command = "grep -rnE 'SdkLog\\.(info|warn|error|debug)\\(\"' android/sdk --include='*.kt'"
+expectation = "no hit: the first argument is a LogEvent constant"
+
+[[scan_greps]]
+id = "no-telemetry-sdk"
+pattern = 'FirebaseAnalytics|Crashlytics|Sentry|AppCenter|Mixpanel|Amplitude'
+scope = "android/sdk/**"
+command = "grep -rnE 'FirebaseAnalytics|Crashlytics|Sentry|AppCenter|Mixpanel|Amplitude' android/sdk --include='*.kt'"
+expectation = "no hit"
+
+[[scan_greps]]
+id = "correlation-on-events"
+pattern = 'correlationId'
+scope = "android/sdk/**/api/models/**"
+command = "grep -rn 'correlationId' android/sdk --include='*.kt'"
+expectation = "every AgentEvent subtype and every state-changing result carries it"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ android.util.Log.d("Sdk", "starting run for $goal")
+❌ SdkLog.info("run started for task $taskId")
+❌ SdkLog.info(LogEvent.RUN_STARTED, mapOf(LogField.STATUS to screenText))
+❌ SdkLog.info(LogEvent.RUN_STARTED, mapOf("task_id" to taskId.value))       // a raw key
+❌ analytics.track("run_started")
+"""
+
+good = """
+✅ SdkLog.info(
+✅     LogEvent.RUN_STARTED,
+✅     mapOf(
+✅         LogField.TASK_ID to taskId.value,
+✅         LogField.CORRELATION_ID to correlationId.value,
+✅         LogField.AMOUNT_BUCKET to amountBucket,
+✅         LogField.LANGUAGE to language.value,
+✅     ),
+✅ )
+✅ // a crash report through the one logger
+✅ UncaughtExceptionReporter(log = SdkLog).install(scope)
+✅ // the host's only logging entry
+✅ diagnostics.log(HostLogEntry(LogLevel.INFO, "checkout_opened", mapOf(LogField.TASK_ID to id)))
+"""
+
+[examples.correlation]
+code = """
+// One operation, one id, on every line:
+when (val started = core.startRun(goal, correlationId = null)) {
+    is Outcome.Ok -> withCorrelation(started.value.correlationId) {
+        SdkLog.info(LogEvent.RUN_STARTED, mapOf(LogField.RUN_ID to started.value.runId.value))
+        agent.approveStep(approvalId)   // the result carries the same id, and the event stream too
+    }
+    is Outcome.Err -> SdkLog.warn(
+        LogEvent.RUN_START_FAILED,
+        mapOf(LogField.ERROR_CODE to started.error.code.value),
+    )
+}
+// The app shows the id as the reference id; the export never uploads it.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every log line SdkLog with a LogEvent and a Map<LogField, String>?
+✅ Is android.util.Log absent outside LogcatSink.kt?
+✅ Is every text passed through Redactor, and is money only an amount_bucket?
+✅ Is the correlation id the core's, carried on every line, event and result?
+✅ Is the ring buffer bounded, redacted and exported only through Diagnostics?
+✅ Does every uncaught report go through SdkLog, with no upload?
+✅ Is there no third-party analytics, crash or remote-config SDK?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+]

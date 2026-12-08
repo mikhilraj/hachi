@@ -1,0 +1,421 @@
+# ============================================================
+# CODE STRUCTURE: core / handle
+# ============================================================
+# The RAII CoreHandle: NonNull, Send + Sync, Drop (_shutdown then _free), the null check.
+# Source: desktop.md section 3 rule 5, section 4 row 7, section 7.3;
+# folder-structures/core/handle.toml; design-rules/core/port-and-adapter.toml.
+# Depth reference: stack/c-lib/code-structures/c/modules/_template/abi/handles.toml (section 8).
+
+[metadata]
+category = "handle"
+layer = "core"
+description = """
+The one owning wrapper around the opaque C core handle. CoreHandle is constructed only by the
+adapter's successful _core_new, through a pub(super) unsafe adopting constructor whose safety
+contract is unique ownership of that live handle. It is Send + Sync because c-abi-contract.toml
+guarantees the core handle's verbs are internally synchronized for concurrent cross-thread calls
+while Arc ownership ensures Drop runs _core_shutdown then _core_free exclusively after all shared
+references end. It exposes no raw pointer to a caller, is never cloned, and runs the two FFI calls
+exactly once.
+"""
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+line_length = 100
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # the struct and impls take /* */; fields and private helpers take /// (comment-conventions/formatting.toml [usage])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+file = "crates/shell/infrastructure/src/core/handle.rs"
+name_pattern = "CoreHandle"
+companion = "HandleAbi (the function-pointer table adapter.rs fills), the two unsafe impls and the Drop impl"
+mutability = "immutable"
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+mod_rule = "mod.rs declares handle with the other core modules; handle.rs declares no module"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+note = "CoreHandle derives nothing: a derived Clone would create a second owner of the pointer, and a derived Debug would print it"
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "pub(crate) accessor"
+
+[[fields.common]]
+name = "ptr"
+type = "NonNull<{c_prefix}_core_t>"
+description = "The one non-null core pointer from _core_new; freed exactly once in Drop"
+
+[[fields.common]]
+name = "shutdown"
+type = "AtomicBool"
+description = "Set by shutdown(); a second _core_shutdown is skipped and Drop still runs _core_free once"
+
+[[fields.common]]
+name = "abi"
+type = "HandleAbi"
+description = "The shutdown/free function-pointer table supplied by adapter.rs (or a recording table in unit tests)"
+
+[[fields.common]]
+name = "retained"
+type = "Mutex<Vec<Arc<CallbackSink>>>"
+description = "The user_data of a callback table whose NULL clear failed; kept until _core_free returns, then released (never leaked)"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "fallible"
+constructor_returns = "Result<Self, CoreError>"
+
+[[methods.common]]
+name = "new"
+visibility = "pub(super)"
+signature = "pub(super) unsafe fn new(ptr: *mut {c_prefix}_core_t, abi: HandleAbi) -> Result<Self, CoreError>"
+description = "Adopts the live, uniquely owned handle a successful _core_new wrote (the # Safety contract; only adapter.rs calls it, inside an unsafe block with a SAFETY comment); rejects a null pointer with CoreError::Internal and never stores it"
+
+[[methods.common]]
+name = "retain_until_free"
+visibility = "pub(crate)"
+signature = "pub(crate) fn retain_until_free(&self, sink: Arc<CallbackSink>)"
+description = "CabiCore hands over the sink of a table whose NULL clear failed; Drop releases it after _core_free, when the C contract guarantees no callback is running"
+
+[[methods.common]]
+name = "as_ptr"
+visibility = "pub(crate)"
+signature = "pub(crate) fn as_ptr(&self) -> *mut {c_prefix}_core_t"
+description = "The one raw-pointer accessor; pub(crate) so no caller outside core/ holds a pointer"
+
+[[methods.common]]
+name = "shutdown"
+visibility = "pub"
+signature = "pub fn shutdown(&self) -> Option<{c_prefix}_status_t>"
+description = "Calls _core_shutdown once, sets the flag and returns Some(status) on a first non-OK shutdown so CabiCore::shutdown can log it before ShellLog flushes (None when OK or already shut down); idempotent and never panics"
+
+[[methods.common]]
+name = "drop"
+visibility = "private"
+signature = "impl Drop for CoreHandle"
+description = "Calls let _ = self.shutdown(); then _core_free exactly once; log-free because Drop runs after state.log().flush()"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "constructor injection of the raw pointer; the adapter owns the one CoreHandle"
+note = """
+CabiCore::new calls unsafe { CoreHandle::new(raw, abi) } once, at the successful _core_new ownership
+transfer; safe code cannot adopt a pointer, so no two CoreHandles own one core. ProcessGuards in
+src-tauri/src/app/composition_root.rs shares the handle as an Arc so the composition root can drop
+its reference in the shutdown order; the last Arc runs Drop. No test constructs a CoreHandle from a
+fabricated pointer except the handle's own unit test, which records the call order.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# handle.rs names the opaque C type and its status type; the two FFI functions are declared in
+# adapter.rs and arrive through the function-pointer table the adapter fills, which a test replaces.
+[imports]
+std = [
+    "std::ptr::NonNull",
+    "std::sync::atomic::{AtomicBool, Ordering}",
+    "std::sync::{Arc, Mutex}",
+]
+external = [
+    "{project}_core::cabi::{c_prefix}_core_t",
+    "{project}_core::cabi::{c_prefix}_status_t",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_OK",
+    "shell_domain::port::CoreError",
+]
+crate = [
+    "crate::core::callbacks::CallbackSink",
+]
+
+[imports.rules]
+scope = "crates/shell/infrastructure/ (package shell-infrastructure, lib shell_infrastructure); core/handle.rs is a module"
+cross_layer = "shell_domain::port for CoreError (S-66)"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+no_public_raw = "as_ptr is pub(crate); a caller outside core/ uses CorePort, never a pointer"
+no_safe_adoption = "new is pub(super) unsafe fn: only core/ can adopt a pointer, and only by upholding the unique-ownership contract"
+no_clone = "CoreHandle is not Clone; a second owner would be a second core"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/core/handle/"
+use_comment_structure = true
+rule_ref = "design-rules/core/port-and-adapter.toml"
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/desktop/design-rules/core/_core_layer_rules.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/error-handling/core-errors-and-propagation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''
+// crates/shell/infrastructure/src/core/handle.rs
+//
+// The one owning wrapper around the opaque core pointer. It is created only after a non-null
+// _core_new and frees the core exactly once: _core_shutdown, then _core_free.
+
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use {project}_core::cabi::{C_PREFIX}_STATUS_OK;
+use {project}_core::cabi::{c_prefix}_core_t;
+use {project}_core::cabi::{c_prefix}_status_t;
+
+use shell_domain::port::CoreError;
+
+use crate::core::callbacks::CallbackSink;
+
+/// The two FFI calls Drop makes; adapter.rs fills the production table and the unit test uses a
+/// recording one. Keeping the declarations in adapter.rs leaves this file with no extern block.
+#[derive(Clone, Copy)]
+pub struct HandleAbi {
+    /// Calls _core_shutdown once.
+    pub shutdown: unsafe extern "C" fn(*mut {c_prefix}_core_t) -> {c_prefix}_status_t,
+
+    /// Calls _core_free once.
+    pub free: unsafe extern "C" fn(*mut {c_prefix}_core_t),
+}
+
+/*
+Purpose: CoreHandle owns the one opaque {c_prefix}_core_t pointer. It is constructed only from a
+non-null pointer, is Send + Sync because c-abi-contract.toml guarantees the core synchronizes verb
+calls internally across threads while Arc ownership ensures Drop (_core_shutdown, then _core_free)
+runs only once no shared reference remains. The type exposes no public raw pointer and is never
+cloned, so exactly one owner frees the core.
+
+Responsibilities:
+- Adopt only the live handle _core_new wrote, through the unsafe constructor; reject null
+- Run _core_shutdown once, then _core_free once, in that order
+- Give the adapter a pub(crate) pointer without handing one to a command
+- Return a first non-OK shutdown status from shutdown() so CabiCore::shutdown can log it before
+  flush, while keeping Drop log-free
+- Keep a CallbackSink whose NULL clear failed alive until _core_free returns, then release it
+
+Collaborators:
+- CabiCore, which owns the one CoreHandle and shares it with ProcessGuards as an Arc
+- The C ABI's _core_shutdown and _core_free, declared in adapter.rs
+
+Invariants:
+- The pointer is non-null, came from _core_new and is owned by this CoreHandle alone
+- Drop runs once; a second shutdown is a no-op
+- No clone, no public raw pointer and no second free
+
+Thread Safety: Send + Sync per c-abi-contract.toml: the C ABI internally synchronizes concurrent
+verb calls across threads, shutdown() is guarded by an AtomicBool, and Arc guarantees Drop (_free)
+runs exclusively after all shared verb borrows have completed.
+
+Error Handling: new() maps a null pointer to CoreError::Internal. shutdown() returns
+Some(status) on a first non-OK _core_shutdown so CabiCore::shutdown can log it via LogSink before
+state.log().flush(), while Drop discards the return value without logging and still calls
+_core_free.
+
+Performance Considerations: Two FFI calls at shutdown and none on the command path.
+
+Drop Order:
+let _ = self.shutdown(); then _core_free(ptr), exactly once; then the retained CallbackSinks drop,
+because _core_free returns only after every admitted callback has returned; log-free because Drop
+runs after flush.
+
+Examples:
+// SAFETY: raw is the live handle the successful _core_new just wrote; nothing else owns it.
+let handle = unsafe { CoreHandle::new(raw, abi) }?; // both come from adapter.rs
+drop(handle); // _core_shutdown then _core_free, once
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct CoreHandle {
+    /// The one non-null core pointer; freed exactly once in Drop.
+    ptr: NonNull<{c_prefix}_core_t>,
+
+    /// Set when shutdown() ran, so a second call skips _core_shutdown.
+    shutdown: AtomicBool,
+
+    /// The two FFI calls; production uses the C ABI, a test uses its recording table.
+    abi: HandleAbi,
+
+    /// The user_data of a callback table whose NULL clear failed: the core may still call it, so
+    /// it lives until _core_free returns and the C contract guarantees no callback is running.
+    retained: Mutex<Vec<Arc<CallbackSink>>>,
+}
+
+// SAFETY: c-abi-contract.toml guarantees {c_prefix}_core_t is safe to transfer across threads,
+// CoreHandle is not Clone so ownership is unique, and Arc ensures Drop (_free) runs once.
+unsafe impl Send for CoreHandle {}
+
+// SAFETY: c-abi-contract.toml guarantees the core internally synchronizes concurrent verb calls
+// across threads, shutdown() is AtomicBool-guarded and idempotent, and Arc prevents _free from
+// running concurrently with any shared borrow.
+unsafe impl Sync for CoreHandle {}
+
+impl CoreHandle {
+    /// Adopts the one owning pointer and the adapter's function table; a null pointer is refused
+    /// with CoreError::Internal before it is stored.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be null or the live handle a successful `_core_new` call just wrote, owned by no
+    /// other CoreHandle and freed by no other path, so this value's Drop is its only `_core_free`;
+    /// `abi` must hold the `_core_shutdown` and `_core_free` of the library that created it.
+    pub(super) unsafe fn new(
+        ptr: *mut {c_prefix}_core_t,
+        abi: HandleAbi,
+    ) -> Result<Self, CoreError> {
+        let ptr = NonNull::new(ptr).ok_or_else(|| CoreError::internal("INTERNAL"))?;
+        Ok(Self {
+            ptr,
+            shutdown: AtomicBool::new(false),
+            abi,
+            retained: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Keeps the user_data of a table the core may still call (its NULL clear failed) until this
+    /// handle's _core_free has returned; the sink is released then, never leaked.
+    pub(crate) fn retain_until_free(&self, sink: Arc<CallbackSink>) {
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(sink);
+    }
+
+    /// The one raw-pointer accessor; pub(crate) so no caller outside core/ holds a pointer.
+    pub(crate) fn as_ptr(&self) -> *mut {c_prefix}_core_t {
+        self.ptr.as_ptr()
+    }
+
+    /*
+    Purpose: shutdown() calls _core_shutdown once and records it. It is idempotent: a second call
+    does nothing, and Drop still runs _core_free exactly once.
+
+    Side Effects: Stops the core and drains its actors.
+
+    Error Handling: Returns Some(status) on the first non-OK _core_shutdown so CabiCore::shutdown
+    can log it via LogSink before ShellLog flushes, and None on OK or subsequent calls; never
+    panics.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn shutdown(&self) -> Option<{c_prefix}_status_t> {
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: the pointer came from _core_new and is live until Drop. Returning a non-OK
+        // status lets CabiCore::shutdown log it via LogSink before state.log().flush(), while Drop
+        // discards the return value without logging and still runs _core_free.
+        let status = unsafe { (self.abi.shutdown)(self.ptr.as_ptr()) };
+        if status == {C_PREFIX}_STATUS_OK {
+            None
+        } else {
+            Some(status)
+        }
+    }
+}
+
+/*
+Purpose: Drop runs the fixed order _core_shutdown then _core_free, exactly once, and only then
+releases a retained CallbackSink: _core_free returns after every admitted callback has returned, so
+no callback can reach the released user_data. It never panics: a panic in Drop during an unwind
+aborts the process.
+
+Ownership: The Box the C ABI allocated is released by _core_free; the handle holds no second copy.
+
+Panic Safety: The body does not unwrap, allocate, log or panic; Drop runs after state.log().flush()
+and always proceeds directly to _core_free.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+impl Drop for CoreHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+        // SAFETY: the pointer came from _core_new, is non-null, and this is the one owner; the
+        // shutdown call above has already run, so the core is drained before it is freed.
+        unsafe { (self.abi.free)(self.ptr.as_ptr()) };
+        // _core_free has returned: no callback can run any more, so a retained user_data may go.
+        let retained = std::mem::take(self.retained.get_mut().unwrap_or_else(|e| e.into_inner()));
+        drop(retained);
+    }
+}
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+- Is CoreHandle constructed only through the pub(super) unsafe new, from the non-null pointer a successful _core_new wrote?
+- Is Drop's order _core_shutdown then _core_free, exactly once, with a retained CallbackSink released only after _core_free?
+- Is the handle not Clone and is as_ptr pub(crate)?
+- Are the two unsafe impls justified by the C ABI's threading rule?
+- Does shutdown skip a second call and return Option<{c_prefix}_status_t> so CabiCore::shutdown logs non-OK before flush while Drop stays log-free?
+- Does the file declare no ABI function and take its function table from adapter.rs?
+"""

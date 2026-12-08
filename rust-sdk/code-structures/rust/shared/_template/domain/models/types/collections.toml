@@ -1,0 +1,658 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "collections"
+layer = "domain"
+description = "Bounded collections fed by the device: UiNodeTree (max nodes and depth), OutlineLines (max entries and bytes), RouteSteps, AudioFrames and PixelBuffer (width x stride checked against length)"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One collection per file: models/types/collections/{collection_name}.rs ->
+# {CollectionName}, re-exported from models/types/collections/mod.rs.
+name_pattern = "{CollectionName}"
+mutability = "mutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# Domain crates: std/core/alloc + thiserror + shared_kernel_domain +
+# shared_api_domain + lower shared crates only. NO serde derives. A
+# collection that wraps a Vec is Clone but not Copy; PartialEq compares the
+# items, which is what a mapper test needs.
+standard = ["Clone", "PartialEq"]
+serde = []
+custom = ["Implement Debug manually for any type carrying secret text, image bytes, tokens or keys; print <redacted> for that field"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "items"
+type = "Vec<{ItemType}>"
+description = "The collection's items, always within the category's cap"
+required = true
+
+[[fields.common]]
+name = "max_items"
+type = "usize"
+description = "The cap the collection enforces; a constant of the module's domain constants, never a caller's choice"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new() -> Self"
+description = "Creates an empty collection with its module's cap"
+
+[[methods.common]]
+name = "add"
+visibility = "pub"
+signature = "pub fn add(&mut self, item: {ItemType}) -> Result<(), {Aggregate}Error>"
+description = "Adds one item when the cap allows it; refusing is an error, never a silent drop"
+
+[[methods.common]]
+name = "len"
+visibility = "pub"
+signature = "pub fn len(&self) -> usize"
+description = "Returns the number of items"
+
+[[methods.common]]
+name = "is_empty"
+visibility = "pub"
+signature = "pub fn is_empty(&self) -> bool"
+description = "Returns true when the collection has no item"
+
+[[methods.common]]
+name = "iter"
+visibility = "pub"
+signature = "pub fn iter(&self) -> impl Iterator<Item = &{ItemType}>"
+description = "Returns an iterator over the items"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain,
+# shared_api_domain and lower shared crates. The caps are module constants
+# (DEVICE_MAX_*), each asserted <= its [api] MAX_* counterpart. No serde,
+# uuid or chrono. A collection refuses an item past its cap; it never grows
+# unbounded and never truncates silently.
+[imports]
+std = []
+external = ["shared_api_domain::{Bounds, ElementId, ElementRole, UntrustedText}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use shared_screen_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/models/types/collections/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/screen/domain/src/models/types/collections/ui_node_tree.rs
+//
+// One collection per file, re-exported from models/types/collections/mod.rs:
+//     pub mod ui_node_tree;
+//     pub use ui_node_tree::UiNodeTree;
+//
+// A collection fed by the device owns its cap. UiNodeTree enforces both the
+// node count and the depth; a tree over either cap is refused, never trimmed.
+
+use crate::constants::{DEVICE_MAX_TREE_DEPTH, DEVICE_MAX_TREE_NODES};
+use crate::errors::ScreenSnapshotError;
+use crate::models::entities::UiNode;
+
+/*
+Purpose: UiNodeTree is the screen module's bounded collection of accessibility nodes: it wraps the
+root nodes the host returned and enforces the two device caps, DEVICE_MAX_TREE_NODES in total and
+DEVICE_MAX_TREE_DEPTH from a root to a leaf. A tree over either cap is refused with a
+ScreenSnapshotError, because silently trimming a real screen would make the outline and the
+fingerprint describe something the user is not looking at. It exposes a stable in-tree iteration
+order, so the outline builder and the fingerprint mapper walk the same sequence.
+
+Invariants:
+- the total node count never exceeds DEVICE_MAX_TREE_NODES
+- no root-to-leaf path exceeds DEVICE_MAX_TREE_DEPTH
+- iteration order is depth-first, children in host order
+
+Business Implications:
+- One hostile or broken host cannot exhaust the device's memory
+- The outline and the fingerprint are computed from the same bounded tree
+- A refusal is a step error, not a silently wrong screen
+
+Usage Context:
+- AccessibilityTreeMapper, which builds the tree from ScreenTreeDto
+- OutlineBuilder and FingerprintMapper, which walk it
+- ScreenSnapshot, which owns it
+
+Methods Overview:
+`new()`: empty tree with the module caps
+`add_root()`: adds a root subtree after checking both caps
+`iter_in_tree_order()`: depth-first iterator over every node
+`len()`, `depth()`, `is_empty()`: cap and shape checks
+
+Generics: None
+Lifetimes: The iterator borrows the tree for its lifetime.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UiNodeTree {
+    /// The root nodes, in host order
+    roots: Vec<UiNode>,
+
+    /// The total node count, kept so a cap check is O(1)
+    node_count: usize,
+}
+
+impl UiNodeTree {
+    /// Creates an empty tree; the caps are the module constants.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /*
+    Purpose: Adds one root subtree after checking both device caps. The method walks the subtree
+    iteratively with an explicit stack and stops as soon as either cap is exceeded, so a hostile
+    deep tree can never overflow the call stack and a refused tree is left unchanged. The mapper
+    adds roots in host order, which is the order the outline and the fingerprint walk.
+
+    Parameters:
+    - `root: UiNode`: the subtree to add
+
+    Returns:
+    Ok(()) when the tree stays within both caps, or Err(ScreenSnapshotError::TooManyNodes) or
+    Err(ScreenSnapshotError::TooDeep).
+
+    Error Handling: Both refusals leave the tree as it was; the mapper reports the step error.
+
+    Side Effects: Appends one root and updates the node count.
+
+    Pre/Post Conditions:
+    Pre: the mapper built the subtree from one host response
+    Post: node_count <= DEVICE_MAX_TREE_NODES and depth() <= DEVICE_MAX_TREE_DEPTH
+
+    Performance: O(subtree size) iterative scan bounded by the device caps
+
+    Thread Safety: Takes &mut self; the caller serializes construction
+
+    Testing Support: Build a subtree one node over the cap and assert TooManyNodes; build one
+    with depth + 1 and assert TooDeep
+
+    Visibility: pub - AccessibilityTreeMapper calls it.
+
+    Panics: None - iterative traversal bounded by DEVICE_MAX_TREE_NODES and DEVICE_MAX_TREE_DEPTH
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn add_root(&mut self, root: UiNode) -> Result<(), ScreenSnapshotError> {
+        let subtree_nodes = measure_subtree(&root, self.node_count)?;
+
+        self.node_count = self.node_count.saturating_add(subtree_nodes);
+        self.roots.push(root);
+        Ok(())
+    }
+
+    /// Returns every node depth-first, a parent before its children.
+    pub fn iter_in_tree_order(&self) -> impl Iterator<Item = &UiNode> {
+        self.roots.iter().flat_map(|root| walk(root))
+    }
+
+    /// Returns the total number of nodes in the tree.
+    pub fn len(&self) -> usize {
+        self.node_count
+    }
+
+    /// Returns true when the tree has no node.
+    pub fn is_empty(&self) -> bool {
+        self.node_count == 0
+    }
+
+    /// Returns the depth of the deepest root-to-leaf path.
+    pub fn depth(&self) -> usize {
+        self.roots.iter().map(depth_of).max().unwrap_or(0)
+    }
+
+    /// Returns the root nodes in host order.
+    pub fn roots(&self) -> &[UiNode] {
+        &self.roots
+    }
+}
+
+/// Iteratively validates both node count and depth caps for a subtree without recursing.
+fn measure_subtree(root: &UiNode, existing_nodes: usize) -> Result<usize, ScreenSnapshotError> {
+    let mut stack = vec![(root, 1_usize)];
+    let mut count = 0_usize;
+    while let Some((node, depth)) = stack.pop() {
+        if depth > DEVICE_MAX_TREE_DEPTH {
+            return Err(ScreenSnapshotError::TooDeep {
+                actual: depth,
+                max: DEVICE_MAX_TREE_DEPTH,
+            });
+        }
+        count = count.saturating_add(1);
+        // The current children and every pending sibling already belong to the tree.
+        // Reject a wide node before allocating work entries for its children.
+        let known_nodes = existing_nodes.saturating_add(count)
+            .saturating_add(stack.len()).saturating_add(node.children().len());
+        if known_nodes > DEVICE_MAX_TREE_NODES {
+            return Err(ScreenSnapshotError::TooManyNodes {
+                actual: known_nodes,
+                max: DEVICE_MAX_TREE_NODES,
+            });
+        }
+        for child in node.children().iter().rev() {
+            stack.push((child, depth.saturating_add(1)));
+        }
+    }
+    Ok(count)
+}
+
+/// Returns a subtree depth-first iteratively, a node before its children.
+fn walk(root: &UiNode) -> Vec<&UiNode> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        nodes.push(node);
+        for child in node.children().iter().rev() {
+            stack.push(child);
+        }
+    }
+    nodes
+}
+
+/// Returns a subtree's depth iteratively, counting the node itself as one level.
+fn depth_of(root: &UiNode) -> usize {
+    let mut deepest = 0_usize;
+    let mut stack = vec![(root, 1_usize)];
+    while let Some((node, depth)) = stack.pop() {
+        deepest = deepest.max(depth);
+        for child in node.children() {
+            stack.push((child, depth.saturating_add(1)));
+        }
+    }
+    deepest
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE ROUTE STEP AND PIXEL COLLECTIONS
+# ============================================================
+[examples.route_and_pixel_collections]
+example = """
+// crates/shared/step/domain/src/models/types/collections/route_steps.rs
+use shared_api_domain::MAX_ROUTE_STEPS;
+
+use crate::errors::RouteError;
+use crate::models::entities::RouteStep;
+
+/*
+Purpose: RouteSteps is the bounded list of the steps one received route body carries. It refuses a
+list over MAX_ROUTE_STEPS on construction and on push, and exposes len, is_empty and an iterator,
+so no caller can grow it past the cap. The cap is the imported wire limit, not a caller's choice.
+
+Fields:
+- items: the ordered RouteStep rows, within the cap
+- max_items: the cap the collection enforces
+
+Business Implications:
+- A hostile route cannot make the device replay an unbounded number of steps
+- A refusal is a typed RouteError, never a silent truncation
+
+Usage Context:
+- ReceivedRoute and its route mapper
+- RouteVerifier and RouteWithinLimitsSpecification
+
+Methods Overview:
+`new()`: validates the step count and stores the rows
+`push()`: appends one step while within the cap
+`len()`, `is_empty()`: the count
+`iter()`: read-only iteration in step order
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteSteps {
+    /// The ordered step rows, within the cap
+    items: Vec<RouteStep>,
+
+    /// The cap the collection enforces
+    max_items: u32,
+}
+
+impl RouteSteps {
+    /// Validates the step count and stores the rows.
+    pub fn new(steps: Vec<RouteStep>) -> Result<Self, RouteError> {
+        if steps.len() > MAX_ROUTE_STEPS as usize {
+            return Err(RouteError::TooManySteps {
+                max: MAX_ROUTE_STEPS,
+            });
+        }
+        Ok(Self {
+            items: steps,
+            max_items: MAX_ROUTE_STEPS,
+        })
+    }
+
+    /// Appends one step if the collection is still below its cap.
+    pub fn push(&mut self, step: RouteStep) -> Result<(), RouteError> {
+        if self.items.len() >= self.max_items as usize {
+            return Err(RouteError::TooManySteps {
+                max: self.max_items,
+            });
+        }
+        self.items.push(step);
+        Ok(())
+    }
+
+    /// Returns the number of steps.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns true when the route has no steps.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Iterates the steps in route order.
+    pub fn iter(&self) -> impl Iterator<Item = &RouteStep> {
+        self.items.iter()
+    }
+}
+
+// crates/shared/screen/domain/src/models/types/collections/pixel_buffer.rs
+use std::fmt;
+
+use crate::errors::ScannerError;
+use crate::models::types::enums::PixelFormat;
+
+/*
+Purpose: PixelBuffer is the screen module's bounded screenshot buffer: width, height, stride, the
+capture format and the raw bytes. Construction checks stride against width x bytes_per_pixel and
+the byte length against stride x height, so the host's declared geometry can never make Rust read
+past the buffer. Manual fmt::Debug prints <redacted> for the raw pixel bytes so screenshots never
+leak into logs.
+
+Fields:
+- width, height: the declared geometry in pixels
+- stride: the declared row stride in bytes
+- format: the capture format, which fixes bytes_per_pixel
+- pixels: exactly stride x height bytes
+
+Business Implications:
+- A malformed screenshot is refused before any encoder reads it
+- The host cannot make the device allocate on a declared size it did not send
+
+Usage Context:
+- ScreenshotMapper::to_domain
+- The scanner service, which encodes the gridded JPEG
+
+Methods Overview:
+`new()`: validates the stride and the byte length
+`width()`, `height()`, `stride()`, `format()`, `pixels()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct PixelBuffer {
+    /// The declared width in pixels
+    width: u32,
+
+    /// The declared height in pixels
+    height: u32,
+
+    /// The declared row stride in bytes
+    stride: u32,
+
+    /// The capture format
+    format: PixelFormat,
+
+    /// Exactly stride x height bytes
+    pixels: Vec<u8>,
+}
+
+impl fmt::Debug for PixelBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PixelBuffer")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("format", &self.format)
+            .field("pixels", &"<redacted>")
+            .finish()
+    }
+}
+
+impl PixelBuffer {
+    /// Validates the stride and the byte length before a buffer exists.
+    pub fn new(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        pixels: Vec<u8>,
+    ) -> Result<Self, ScannerError> {
+        let minimum_stride = width.checked_mul(format.bytes_per_pixel())
+            .ok_or(ScannerError::BufferSizeOverflow)?;
+        if stride < minimum_stride {
+            return Err(ScannerError::BadStride { stride, width });
+        }
+        let expected = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or(ScannerError::BufferSizeOverflow)?;
+        if pixels.len() != expected {
+            return Err(ScannerError::WrongBufferLength {
+                actual: pixels.len(),
+                expected,
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            stride,
+            format,
+            pixels,
+        })
+    }
+
+    /// Returns the width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the row stride in bytes.
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    /// Returns the capture format.
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    /// Returns the raw bytes.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+"""
+# ============================================================
+# EXAMPLES: THE BOUNDED OUTLINE COLLECTION
+# ============================================================
+[examples.bounded_outline_collection]
+example = """
+// crates/shared/screen/domain/src/models/types/collections/outline_lines.rs
+use shared_api_domain::constants::MAX_OUTLINE_TEXT_CHARS;
+
+use crate::constants::{DEVICE_MAX_OUTLINE_BYTES, DEVICE_MAX_OUTLINE_ENTRIES};
+use crate::errors::OutlineError;
+use crate::models::types::primitives::OutlineLine;
+
+/*
+Purpose: OutlineLines is the bounded list of outline lines one screen produces: it caps the entry
+count, each line's text and the serialized byte total before the outline is attached to a decide
+request. It is a typed collection, so no caller carries a bare Vec<OutlineLine>.
+
+Fields:
+- 0: the bounded lines
+
+Business Implications:
+- A hostile tree cannot grow the decide request without a cap
+- The outline's byte total is measured before it leaves the device
+
+Usage Context:
+- OutlineBuilder and DecisionRequestMapper
+- The golden outline fixtures
+
+Methods Overview:
+`new()`: checks the entry, text and byte caps
+`lines()`: returns the bounded lines
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineLines(Vec<OutlineLine>);
+
+impl OutlineLines {
+    /// Caps the entries, each line's text and the serialized bytes.
+    pub fn new(lines: Vec<OutlineLine>) -> Result<Self, OutlineError> {
+        if lines.len() > DEVICE_MAX_OUTLINE_ENTRIES {
+            return Err(OutlineError::TooManyEntries {
+                actual: lines.len(),
+                max: DEVICE_MAX_OUTLINE_ENTRIES,
+            });
+        }
+        let mut total_bytes = 0usize;
+        for line in &lines {
+            total_bytes = total_bytes.saturating_add(line.serialized_len());
+            if line.text().chars().count() > MAX_OUTLINE_TEXT_CHARS {
+                return Err(OutlineError::TextTooLong {
+                    max: MAX_OUTLINE_TEXT_CHARS,
+                });
+            }
+        }
+        if total_bytes > DEVICE_MAX_OUTLINE_BYTES {
+            return Err(OutlineError::TooManyBytes {
+                actual: total_bytes,
+                max: DEVICE_MAX_OUTLINE_BYTES,
+            });
+        }
+        Ok(Self(lines))
+    }
+
+    /// Returns the bounded lines.
+    pub fn lines(&self) -> &[OutlineLine] {
+        &self.0
+    }
+}
+"""

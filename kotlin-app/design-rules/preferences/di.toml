@@ -1,0 +1,118 @@
+# ============================================================
+# DESIGN RULE: Preferences DI
+# ============================================================
+# Path: core/preferences/src/main/kotlin/{project_package_path}/core/preferences/di/.
+# Files: PreferencesProvidesModule.kt (object), PreferencesBindsModule.kt (abstract class).
+
+[metadata]
+rule_id = "preferences-di"
+layer = "preferences"
+category = "di"
+severity = "error"
+applies_to = ["preferences"]
+version = "1.0.0"
+
+[rule]
+name = "Preferences Hilt modules"
+description = """
+Exactly two @Module @InstallIn(SingletonComponent::class) modules: an object that @Provides the
+DataStore<Preferences> instance, and an abstract class that @Binds the port to its implementation.
+Two files avoid a companion object and keep @Provides concrete and @Binds abstract. Nothing else is
+provided here.
+"""
+
+[cross_cutting]
+inherit_from = ["_preferences_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  "../_cross_cutting/layer-dependencies.toml",
+]
+
+[di_rules]
+two_modules = """
+PreferencesProvidesModule is an object (concrete @Provides methods); PreferencesBindsModule is an
+abstract class (abstract @Binds methods). One module holding both would need a companion object,
+which Hilt allows but which mixes two lifetimes and two test surfaces.
+"""
+binds_port = """
+PreferencesBindsModule declares @Binds @Singleton abstract fun bindsPreferencesRepository(
+    impl: DataStorePreferencesRepository
+): PreferencesRepository. The implementation is constructor-injected; the binding is the only place
+the port and the implementation meet.
+"""
+provides_datastore_instance = """
+PreferencesProvidesModule declares @Provides @Singleton fun providesPreferencesDataStore(
+    @ApplicationContext context: Context,
+    @Dispatcher({Project}Dispatchers.IO) ioDispatcher: CoroutineDispatcher,
+    logger: Logger,
+): DataStore<Preferences> using PreferenceDataStoreFactory.create(
+    corruptionHandler = ReplaceFileCorruptionHandler { ... },
+    scope = CoroutineScope(ioDispatcher + SupervisorJob()),
+    produceFile = { context.preferencesDataStoreFile(PreferenceKeys.FILE_NAME) },
+). A Context property delegate (`by preferencesDataStore(...)`) is forbidden; the factory builds the
+singleton here and nowhere else.
+"""
+singleton_component = """
+Both modules install in SingletonComponent: one DataStore per process, one repository per process.
+A feature-scoped component would create a second DataStore over the same file, which DataStore
+refuses; the install site is not negotiable.
+"""
+nothing_else = """
+No third @Module in :core:preferences and no binding for a dispatcher, a Logger, a Clock or an SDK
+surface here. Those are :app/di's; this module owns only the DataStore and the preferences port.
+"""
+no_service_locator = """
+A consumer injects PreferencesRepository; it never calls a static provider, a companion getter or
+EntryPointAccessors to reach the DataStore. The two modules exist so Hilt can inject, not so code
+can look the graph up.
+"""
+test_replacement = """
+A test replaces the port with FakePreferencesRepository from :core:testing, not these modules. The
+DataStore module itself is exercised only by the datastore test's temp-file instance, so a test
+never installs the real DataStore graph.
+"""
+
+[quick_check]
+check = """
+✅ Exactly two modules: an object for @Provides, an abstract class for @Binds?
+✅ @Binds binds DataStorePreferencesRepository to PreferencesRepository?
+✅ The DataStore instance is provided once, with the injected IO dispatcher?
+✅ Both install in SingletonComponent?
+✅ No third module; no dispatcher, Logger, Clock or surface binding here?
+"""
+
+[example]
+code = '''
+// PreferencesProvidesModule.kt
+@Module
+@InstallIn(SingletonComponent::class)
+object PreferencesProvidesModule {
+    @Provides
+    @Singleton
+    fun providesPreferencesDataStore(
+        @ApplicationContext context: Context,
+        @Dispatcher({Project}Dispatchers.IO) ioDispatcher: CoroutineDispatcher,
+        logger: Logger,
+    ): DataStore<Preferences> = PreferenceDataStoreFactory.create(
+        corruptionHandler = ReplaceFileCorruptionHandler {
+            logger.warn(LogEvents.PREFERENCES_CORRUPTED)
+            emptyPreferences()
+        },
+        scope = CoroutineScope(ioDispatcher + SupervisorJob()),
+        produceFile = { context.preferencesDataStoreFile(PreferenceKeys.FILE_NAME) },
+    )
+}
+
+// PreferencesBindsModule.kt
+@Module
+@InstallIn(SingletonComponent::class)
+abstract class PreferencesBindsModule {
+    @Binds
+    @Singleton
+    internal abstract fun bindsPreferencesRepository(
+        impl: DataStorePreferencesRepository,
+    ): PreferencesRepository
+}
+'''

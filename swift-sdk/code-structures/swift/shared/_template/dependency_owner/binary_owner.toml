@@ -1,0 +1,256 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "binary_owner"
+layer = "dependency_owner"
+description = '''
+The binary infrastructure owner `{swift_module_prefix}SharedFFIInfrastructure` (S-68): the only target that touches the generated bindings, the Clang module and the XCFramework. `NativeCore.load()` is the one facade: it compares the `UInt32` that `sdkApiVersion()` returns with `expectedSdkApiVersion`, maps a mismatch to the SDK_API_MISMATCH code and returns a kernel `Result`. `Exports.swift` re-exports the 12 generated `{swift_module_prefix}FFI{Namespace}` targets with `@_exported import` (never re-exporting `{Project}CoreFFI`), so `{swift_module_prefix}SharedCoreInfrastructure` sees them through this target and no other target imports them.
+
+Nothing else in the package may name a generated type or call a generated function. That is the point of the owner: when the generated surface changes, exactly one file fails to compile and the rest of the SDK keeps a kernel-shaped API. Bootstrap calls `load()` before `create` and reports an API-version mismatch as `SDK_API_MISMATCH` at launch.
+
+Edge cases the owner owns. A core built for an older API answers a lower number: `SDK_API_MISMATCH`, and the desk keeps the hold queue closed instead of writing a renewal the core cannot read. A core whose checksum does not match its bindings traps inside UniFFI's own initialization (Swift cannot catch that trap; `just check-drift` prevents mismatches before build time), so the API version comparison is the one recoverable check. A missing symbol never reaches a caller as a dynamic-linker crash because the framework is linked by the package, not loaded by name. A second `load()` re-runs the comparison and returns the same result; it never caches a failure as success.
+'''
+swift_type = "enum"
+file_pattern = "NativeCore.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+
+[template]
+visibility = "package"
+declaration = "enum"
+name_pattern = "NativeCore"
+body = '''
+package enum NativeCore {
+    /// Loads the generated bindings and checks the core's API version.
+    package static func load() -> Result<Void, ErrorCode> {
+        // UniFFI's Swift initialization traps on a checksum mismatch; the version is the one
+        // recoverable comparison.
+        let version: UInt32 = sdkApiVersion()
+        guard version == expectedSdkApiVersion else {
+            return .failure(ErrorCodes.sdkApiMismatch)
+        }
+        return .success(())
+    }
+
+    /// The API version this build of the SDK expects; one literal, drift-checked.
+    package static let expectedSdkApiVersion: UInt32 = 3
+}
+'''
+notes = '''
+An `enum` namespace with one `static func` and one `static let` placed last (`static_let_last = true`); `sdkApiVersion()` is compared directly and a version mismatch maps to `ErrorCodes.sdkApiMismatch`. `Exports.swift` is a second file of the same target with only `@_exported import` lines and a file header. Those two files are the only place a generated name appears, which is what makes the dependency direction checkable by grep.
+
+`load()` is not a lazy singleton and stores nothing. It calls the generated `sdkApiVersion() -> UInt32` function, compares the `UInt32` it returns with the `expectedSdkApiVersion` literal and returns. The version literal is the only place a number is written, and `just check-drift` compares it with the rust-sdk value, so a bump on one side without the other fails before a device does. UniFFI's Swift generator reports a checksum mismatch by trapping inside its own initialization, which Swift cannot catch, so the version comparison is the one recoverable failure; no `do`/`catch` is written around `sdkApiVersion()`.
+'''
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+None needed: the namespace is caseless and holds no instance, so conformance is satisfied by construction. The entry stays `required` because the generated target it wraps is not `Sendable`; `load()` returns a value and never stores the handle. No actor and no lock: two calls in the same launch compare the same literal and cannot disagree.
+'''
+
+[owner]
+target = "{swift_module_prefix}SharedFFIInfrastructure"
+kind = "binary (strict DDD infrastructure target, S-68)"
+wraps = "the XCFramework, the Clang module and the 12 generated Swift targets"
+consumed_by = "{swift_module_prefix}SharedCoreInfrastructure and, through `UniffiCoreFactory`, the facade"
+never = "a generated type never leaves {swift_module_prefix}SharedCoreInfrastructure; flat `{swift_module_prefix}SharedFFI` without `Infrastructure` suffix is forbidden (S-68)"
+
+[only_importer]
+rule = "Only `{swift_module_prefix}SharedFFIInfrastructure` and the 12 generated namespace targets import `{Project}CoreFFI`; `{swift_module_prefix}SharedCoreInfrastructure` is `{swift_module_prefix}SharedFFIInfrastructure`'s sole library consumer (S-68)."
+why = "one compile boundary around the generated surface means one file changes when the bindings change, and the generated types cannot leak into a public signature."
+
+[rules]
+load = "one call comparing `sdkApiVersion()` against `expectedSdkApiVersion`, returning `Result<Void, ErrorCode>` (no `do`/`catch`, since `sdkApiVersion()` is non-throwing and checksum mismatch traps in UniFFI)"
+version = "`sdkApiVersion()` against `expectedSdkApiVersion`; a mismatch is `SDK_API_MISMATCH`; a checksum failure traps inside UniFFI's own initialization"
+exports = "`@_exported import` of the 12 generated targets, in one file, in the target's dependency order"
+checksum = "UniFFI's checksum check runs on the first generated call and traps on mismatch; `just check-drift` guards against drift before build time"
+idempotent = "a second `load()` re-runs the same comparison and returns the same result; it never caches a failure as success"
+escape = "no generated type appears in a public signature outside this target"
+
+[properties]
+default_visibility = "package"
+val_only = "true"
+notes = '''
+`expectedSdkApiVersion` is the one stored value and it is a `package static let` of type `UInt32`: package-visible inside the SwiftPM package (never public API) and immutable because a runtime edit would defeat the check. The Kotlin reference has no direct twin for a caseless namespace with a static literal; Swift has no companion object, so the constant sits on the enum itself and the note is made once here. No instance property exists, so there is nothing to protect with a lock.
+'''
+
+[methods]
+
+notes = '''
+`load()` is the one method; no other target constructs the generated handle. It is static, synchronous and side-effect free, so a phase can call it before the first suspension point and a test can call it twice.
+'''
+
+[[methods.common]]
+name = "load"
+signature = "package static func load() -> Result<Void, ErrorCode>"
+returns = "Result<Void, ErrorCode>"
+description = '''
+Loads the generated bindings and checks the API version; a failure is a code, never a crash.
+'''
+parameters = '''
+None: the expected version is the compiled literal and the actual version comes from the core.
+'''
+error_path = '''
+`.failure(ErrorCodes.sdkApiMismatch)` for a lower or higher core version (a UniFFI checksum mismatch traps inside UniFFI initialization and is prevented before build time by `just check-drift`). The caller shows one launch message; it does not retry, because the same pair cannot start matching.
+'''
+threading = '''
+Called once by `NativeLibraryPhase` on the facade's task, before any store open. Safe to call twice; no state is shared and no generated handle is retained.
+'''
+notes = '''
+The check is deliberately cheap and runs before the first generated type is used. A version check placed after the first call would already have crossed the generated boundary, so a stale core could trap before the comparison ran.
+'''
+
+[imports]
+foundation = ["Foundation"]
+first_party = ["{swift_module_prefix}Kernel", "{swift_module_prefix}FFICore"]
+
+[imports.rules]
+groups = ["foundation", "first_party"]
+no_wildcards = true
+forbidden = ["a module or api target", "another dependency owner", "a direct `dlopen` of the framework"]
+notes = '''
+`Foundation` for the few value types the check touches, then `{Project}CoreFFI` and the generated targets; nothing else. `NativeCore.swift` imports `{swift_module_prefix}FFICore` for `sdkApiVersion()` and `{swift_module_prefix}Kernel` for the error code. `Exports.swift` repeats its import row for all 12 generated targets. No module, api target or owner is imported, because the owner is the bottom of the package and everything above it depends on this target, not the reverse.
+'''
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "enum", "method", "static-let"]
+notes = '''
+`enum.toml`, `method.toml` and `static-let.toml` from the composition-root set; the file header takes the owner role and states the version obligation. `method.toml` carries `Returns:` and the one failure code, and `static-let.toml` records why the literal is drift-checked. `Exports.swift` takes `file.toml` only, because an import list has nothing to document.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}SharedFFIInfrastructure/NativeCore.swift
+//
+// ## Provides
+// NativeCore.load() and the expected API version.
+//
+// ## Architecture Layer: infrastructure (capability owner, S-68)
+// ## SwiftPM Target: {swift_module_prefix}SharedFFIInfrastructure
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import {swift_module_prefix}FFICore
+import {swift_module_prefix}Kernel
+
+/// The one facade over the generated bindings.
+///
+/// Purpose:
+/// Loads the bindings and checks that the core's API version matches this build. A version
+/// mismatch becomes `SDK_API_MISMATCH`, never a silently wrong binding (a UniFFI checksum
+/// mismatch traps inside UniFFI init and is prevented by `just check-drift`). The desk calls
+/// this once at launch, before it reads the hold queue or renews LN-1042.
+///
+/// Isolation:
+/// none; `load()` runs once in `NativeLibraryPhase` on the facade's task.
+package enum NativeCore {
+    /// Loads the bindings and checks the API version.
+    ///
+    /// Returns:
+    /// `.success` when the core's version matches, otherwise the registry's
+    /// `sdkApiMismatch` code.
+    package static func load() -> Result<Void, ErrorCode> {
+        // UniFFI's Swift initialization traps on a checksum mismatch; the version is the one
+        // recoverable comparison.
+        let version: UInt32 = sdkApiVersion()
+        guard version == expectedSdkApiVersion else {
+            return .failure(ErrorCodes.sdkApiMismatch)
+        }
+        return .success(())
+    }
+
+    /// The API version this build expects; `just check-drift` compares it with rust-sdk's.
+    package static let expectedSdkApiVersion: UInt32 = 3
+}
+
+// Sources/{swift_module_prefix}SharedFFIInfrastructure/Exports.swift
+//
+// ## Provides
+// The 12 generated targets, re-exported for the shared core infrastructure.
+//
+// ## Architecture Layer: infrastructure (capability owner, S-68)
+// ## SwiftPM Target: {swift_module_prefix}SharedFFIInfrastructure
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+// The 12 generated UniFFI namespace targets, in the package manifest's dependency order.
+// `{Project}CoreFFI` is NEVER `@_exported`: the raw C module stays confined to this target.
+// Expand this row once for each of the 12 generated namespaces in the manifest, including Core.
+// The set must equal the 12 generated target dependencies; no hard-coded feature shortlist.
+@_exported import {swift_module_prefix}FFI{Namespace}
+
+// Sources/{swift_module_prefix}SharedFFIInfrastructure/NativeCoreStatus.swift
+import {swift_module_prefix}Kernel
+
+/// Formats the native-core load outcome (`struct NativeLibraryPhase` itself lives in the
+/// composition root).
+package enum NativeCoreStatus {
+    /// Maps the load result to the line the launch diagnostics show.
+    package static func describe(_ result: Result<Void, ErrorCode>) -> String {
+        switch result {
+        case .success:
+            return "core ready; holds, renewals and fines open"
+        case .failure(let code):
+            return "core refused (\(code.rawValue)); no receipt is printed for the 4,500-pence fine"
+        }
+    }
+}
+
+// Tests/{swift_module_prefix}SharedFFIInfrastructureTests/NativeCoreTests.swift
+import Testing
+import {swift_module_prefix}Kernel
+@testable import {swift_module_prefix}SharedFFIInfrastructure
+
+@Suite("NativeCore version check")
+struct NativeCoreTests {
+    /// The matched pair returns success, so the desk can open the hold queue for LN-1042.
+    @Test func loadSucceedsOnMatchedCore() {
+        if case .failure(let code) = NativeCore.load() {
+            Issue.record("expected a matched core, got \(code.rawValue)")
+        }
+    }
+
+    /// An API-version mismatch returns one code. The launch line names the fine receipt
+    /// that is not printed.
+    @Test func mismatchIsOneCode() {
+        let line = NativeCoreStatus.describe(.failure(ErrorCodes.sdkApiMismatch))
+        #expect(
+            line
+                == "core refused (SDK_API_MISMATCH); no receipt is printed for the 4,500-pence fine"
+        )
+    }
+}
+'''

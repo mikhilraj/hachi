@@ -1,0 +1,147 @@
+# ============================================================
+# CROSS-CUTTING RULE: Context and lifecycle
+# ============================================================
+# Applies to: every class that touches a Context, the composition root, the components and the
+# SDK's process lifecycle.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.2, §4.3, §10 D9/D33; the source's
+# context-and-lifecycle.toml, adapted for an Android library. The SDK outlives an Activity, is
+# started by an Application, and can be bound by the system before the app starts.
+# ============================================================
+
+[metadata]
+rule_id = "context-and-lifecycle"
+category = "android"
+severity = "error"
+applies_to = ["infrastructure", "api", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "applicationContext only, no Activity, no saved instance state, survive process death"
+description = """
+`{Project}Sdk` stores `context.applicationContext` and nothing else; a `Context` parameter is
+used for one call and dropped (`Access.settingsIntent(context, kind)`), never stored. No class
+holds an Activity, a View, a Fragment or a Dialog. The SDK has no `onSaveInstanceState`: its
+state is the core's, and a new process rebuilds the graph from `Application.onCreate`. A
+component the system binds without the app is handled by the empty-slot path, never by a crash
+or a null dereference.
+"""
+
+# ============================================================
+# CONTEXT RULES
+# ============================================================
+
+[context]
+store = "applicationContext only, in {Project}Sdk"
+parameters = "a Context is a parameter when the platform call needs one (settingsIntent, a notification builder, a WindowManager); it is never a field"
+never_store = ["an Activity", "a View", "a Fragment", "a Dialog", "a Service instance outside its registry", "a Context wrapper"]
+leak = "a stored Activity leaks the whole view tree for the process lifetime; Konsist and the grep below fail it"
+components = "a component reaches the platform through itself (the service is the Context); the adapter takes the service, not an Application"
+application_singleton = "{Project}Sdk is the only sanctioned global; a module-level `object` holding a Context is a violation"
+
+[lifecycle]
+initialise = "initialize(context, config) from Application.onCreate; it returns SdkResult<Unit> and starts the asynchronous phases"
+state = "SdkState.Starting -> Ready | Failed(error), observed by the host; CoreIncompatible is an SdkError payload of Failed, not a fourth variant"
+process_death = "nothing is restored from a Bundle: the host re-initialises, the core opens its encrypted store, and the surfaces rebuild from the core"
+configuration_change = "the SDK is not recreated: the host keeps one process-scoped instance, and the overlay is re-attached by the component, not by an Activity"
+shutdown = "shutdown() cancels the scope, detaches the four components and closes the core; a second initialize returns SdkError.Conflict"
+background = "the foreground service keeps a run alive; an Activity going to the background does not pause the SDK"
+
+[components_without_the_app]
+rule = "a system-bound component starts before Application.onCreate completes; the registry is filled by ComponentsPhase before initialize returns"
+empty_slot = "log, ServiceState.NotInitialised, and disableSelf/requestUnbind/stopSelf; call screening answers allow"
+never = ["a throw from a component callback", "a blocking wait for the SDK", "a null assertion on the registry", "a static Context"]
+
+[no_ui]
+rule = "the SDK holds no UI beyond the overlay, the block screen and its notifications"
+never = ["a Fragment or Activity in the SDK", "a Dialog", "a Compose tree", "a navigation graph", "a theme"]
+overlay = "the overlay is a window of the accessibility service, not an Activity"
+strings = "the overlay and notification strings are the SDK's own resources, overridable by the host"
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "no-stored-activity"
+pattern = 'private val .*Context|private var .*Context|val activity: Activity|context as Activity'
+scope = "android/sdk/**/src/main/kotlin/**"
+command = "grep -rnE 'private val .*Context|private var .*Context|val activity: Activity|context as Activity' android/sdk --include='*.kt'"
+expectation = "a stored Context field is the applicationContext in {Project}Sdk, or a component's own service; no cast to Activity"
+
+[[scan_greps]]
+id = "application-context"
+pattern = 'applicationContext'
+scope = "android/sdk/runtime/src/main/kotlin/**"
+command = "grep -rn 'applicationContext' android/sdk/runtime --include='*.kt'"
+expectation = "{Project}Sdk stores context.applicationContext once"
+
+[[scan_greps]]
+id = "no-saved-state"
+pattern = 'onSaveInstanceState|onRestoreInstanceState|SavedStateHandle|rememberSaveable'
+scope = "android/sdk/**"
+command = "grep -rnE 'onSaveInstanceState|onRestoreInstanceState|SavedStateHandle|rememberSaveable' android/sdk --include='*.kt'"
+expectation = "no hit: the SDK keeps no UI state"
+
+[[scan_greps]]
+id = "no-second-global"
+pattern = '(^|\s)(internal\s+|public\s+)?object\s+\w+'
+scope = "android/sdk/**/src/main/kotlin/**"
+command = "grep -rnE '^(internal |public )?object [A-Z]' android/sdk --include='*.kt'"
+expectation = "objects are constants holders, registries, ErrorCodes, NotificationExtras or LogcatSink; no object holds a Context"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ class OverlayService(private val activity: Activity)          // an Activity outlives nothing
+❌ object Graph { lateinit var context: Context }                 // a static Context
+❌ override fun onSaveInstanceState(outState: Bundle) { ... }    // the SDK has no UI state
+❌ override fun onServiceConnected() { registry.service!!.onConnected() }
+"""
+
+good = """
+✅ // the one stored context
+✅ private val appContext: Context = context.applicationContext
+✅ // a Context parameter, used once
+✅ override fun settingsIntent(context: Context, kind: PermissionKind): Intent =
+✅     settingsIntentAdapter.intentFor(kind, context.packageName)
+✅ // a component with no graph
+✅ override fun onServiceConnected() {
+✅     val service = registry.service
+✅     if (service == null) { disableSelf(); return }
+✅     registry.attach(this)
+✅ }
+"""
+
+[examples.shutdown]
+code = """
+// The lifecycle in one place:
+// Application.onCreate -> {Project}Sdk.initialize(applicationContext, config)
+// Application.onTerminate / the host's sign-out -> {Project}Sdk.shutdown()
+// A component bound at boot -> the registry slot (filled by ComponentsPhase before return)
+// Process death -> nothing restored; the host re-initialises and the core reopens its store
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is applicationContext the only stored Context?
+✅ Is a Context parameter used once and never stored?
+✅ Is there no Activity, View, Fragment, Dialog or Compose tree in the SDK?
+✅ Does the SDK keep no saved instance state?
+✅ Does a component survive being started before the SDK, with the empty-slot path?
+✅ Is initialize called in Application.onCreate, and shutdown cancels everything?
+✅ Is {Project}Sdk the only global?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+]

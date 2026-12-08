@@ -1,0 +1,151 @@
+# ============================================================
+# DESIGN RULE: The Route/Screen split
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 2.3, section 4.1,
+# section 7.2, section 8; D6, D7.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "screens"
+layer = "presentation"
+category = "presentation/screens"
+severity = "error"
+applies_to = ["presentation"]
+version = "1.0.0"
+
+[rule]
+name = "The Route/Screen split"
+description = """
+A screen is a pair. The Route is the stateful entry: it builds the model with
+@State(initialValue:), starts the one .task, forwards the reply and passes the navigation
+callbacks. The Screen is stateless: it renders one {Screen}UiState and reports events. The split
+keeps SwiftUI code testable and keeps the session, the store and the navigation path out of the
+Screen. The category also owns `WatchRoute`, the one public typed destination enum the shell's
+`[WatchRoute]` path carries; the shell owns the path, not the enum.
+"""
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/watchos-app/design-rules/presentation/_presentation_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/layer-dependencies.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/separation-of-concerns.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/patterns/observation.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/patterns/navigation-pattern.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/glance-ux.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[screens_rules]
+route_screen_split = "{Screen}Route.swift holds the stateful view and {Screen}Screen.swift the stateless one; one pair per surface"
+route_home = "WatchRoute.swift holds the public WatchRoute enum; the shell carries [WatchRoute] and declares no case, so presentation never imports Shell"
+route_owns_model = "the Route creates the model with @State(initialValue:) from the ports the builder passes; the Screen receives a value"
+task_on_appear = "the Route's one .task asks for the snapshot on appear and is cancelled with the view; a second .task is a finding"
+screen_is_stateless = "the Screen holds no model, no store and no session; every value comes from the state and every action leaves through onEvent or a callback"
+callbacks_not_path = "navigation callbacks are parameters; a screen never holds a NavigationPath or pushes a WatchRoute itself"
+four_states = "every screen renders loading, content, empty where it applies, and a failure with Retry when retryable"
+reply_forwarding = "the Route forwards the shell's last reply to the model's onReply(_:); the Screen never sees a WatchReply"
+no_decode = "a Route and a Screen decode nothing and format nothing; the mapper and the formatter do"
+preview_per_state = "every screen has a #Preview per state in the previews category"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = "RenewalDetailRoute owns RenewalDetailViewModel and passes state plus onEvent to RenewalDetailScreen."
+forbidden = "RenewalDetailScreen starts its own task, decodes a reply and pushes a route."
+
+[enforcement]
+compliance_scan = "Scan every {Screen}Route.swift and {Screen}Screen.swift. Check the split, the model ownership, the one task, statelessness, callbacks, the four states, reply forwarding and the preview. Report file:line and the missing half of the pair."
+
+[quick_check]
+check = """
+✅ Is the Route stateful and the Screen stateless?
+✅ Does the Route own the model with @State?
+✅ Is there exactly one .task on the Route?
+✅ Are navigation callbacks used instead of a path in a screen?
+✅ Are loading, content, empty and failure rendered?
+✅ Is the reply forwarded to onReply(_:)?
+"""
+
+[test_expectations]
+files = ["Tests/{Project}WatchUITests/PresentationScreensTests.swift", "Tests/{Project}WatchArchitectureTests/PlacementTests.swift"]
+rule = "the architecture suite asserts the split for all four pairs; the view-model suite asserts the states a Route can present"
+
+[example]
+code = '''
+// Sources/{Project}WatchUI/Screens/RenewalDetailRoute.swift
+public struct RenewalDetailRoute: View {
+    @State private var model: RenewalDetailViewModel
+    private let lastReply: WatchReply?
+    private let onNavigate: (WatchRoute) -> Void
+    private let onBack: () -> Void
+
+    public init(
+        argument: ApprovalId,
+        relay: any WatchRelaying,
+        clock: any AppClock,
+        logger: any Logger,
+        lastReply: WatchReply?,
+        onNavigate: @escaping WatchNavigation,
+        onBack: @escaping () -> Void,
+    ) {
+        _model = State(
+            initialValue: RenewalDetailViewModel(
+                argument: argument,
+                relay: relay,
+                clock: clock,
+                logger: logger,
+            ),
+        )
+        self.lastReply = lastReply
+        self.onNavigate = onNavigate
+        self.onBack = onBack
+    }
+
+    public var body: some View {
+        RenewalDetailScreen(
+            state: model.state,
+            onEvent: { event in Task { await model.onEvent(event) } },
+            onNavigate: onNavigate,
+        )
+            .task { await model.load() }
+            .onChange(of: lastReply) { _, reply in
+                guard let reply else { return }
+                Task { await model.onReply(reply) }
+            }
+    }
+}
+
+// Sources/{Project}WatchUI/Screens/RenewalDetailScreen.swift
+struct RenewalDetailScreen: View {
+    @Environment(\.watchTheme) private var theme
+    let state: RenewalDetailUiState
+    let onEvent: (RenewalDetailUiEvent) -> Void
+    let onNavigate: (WatchRoute) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.sm) {
+            switch state {
+            case .loading: ProgressView()
+            case .content(let renewal):
+                Text(renewal.label).font(theme.typography.body)
+                Text(renewal.deadline).font(theme.typography.caption)
+            case .empty: EmptyState(message: .detailEmpty)
+            case .waiting: ProgressView()
+            case .decided(let outcome): Text(ErrorMessageMapper.live.text(for: outcome))
+            case .failed(let message, let retryable):
+                Text(message)
+                if retryable {
+                    {Project}WatchButton(title: .coreRetry) { onEvent(.retryTapped) }
+                }
+            }
+        }
+        .accessibilityIdentifier(RenewalDetailTags.screen)
+    }
+}
+'''

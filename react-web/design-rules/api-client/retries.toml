@@ -1,0 +1,117 @@
+# ============================================================
+# DESIGN RULE: Retries and the rate limits
+# ============================================================
+# Path: packages/api-client/src/retry/ (react-web.md section 10.5, 9.1; L-137). A GET retries on
+# network loss only; an idempotency-keyed POST retries on 429, 503 and network loss with jitter,
+# honours Retry-After and keeps its key. A 401, a 403, a 409 and every other 4xx are final.
+
+[metadata]
+rule_id = "api-retries"
+layer = "packages"
+category = "api-client"
+severity = "error"
+applies_to = ["packages"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; the wire rule and L-137 are cited by path"
+rust-backend = "section 9.3: web/ is a browser client; the backend enforces the limits"
+rust-sdk = "L-149: the sdk's retry policy is rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "Retry only what is safe, with the same key and the server's delay"
+description = """
+A GET retries on a network failure with jittered exponential backoff. A POST retries only when it
+has an Idempotency-Key, and only on 429, 503 and network loss; it reuses the key and the body.
+The client delegates to the one withRetry loop, whose isRetryable covers network loss, 429 and 503;
+the method and key condition stays in that loop. Retry-After on a 429 is the minimum wait, not a
+hint, and toApiError keeps it in retryAfterMs. A 401, a 403, a 404, a 409, a 413, a 426 and
+every other 4xx are final and go to the caller. The cap is a named constant, the attempts are
+bounded, and the final failure is the ApiError the app shows. The client owns retries; TanStack
+Query's retry is false so there is one policy, not two. L-137's limits are the server's: 5 wrong
+OTP codes spend the challenge, and 120 requests a minute per user elsewhere.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/error-handling.toml",
+  "idempotency.toml",
+  "errors.toml",
+]
+
+[retry_rules]
+get = "A GET retries on network loss only; a 5xx is returned, not retried, unless the rule says 503 for a keyed call."
+post = "A POST retries on 429, 503 and network loss only with an Idempotency-Key; without one it is final."
+same_key = "A retry reuses the operation's Idempotency-Key and body; the retry policy never mints."
+retry_after = "A 429's Retry-After seconds become retryAfterMs and are the floor of the wait; the UI does not count down a different value. A wait longer than the platform timer limit (2_147_483_647 ms, about 24.8 days) is chained in cancellable steps of at most that length, so the server's full delay is kept and never overflows into an immediate retry."
+backoff = "Exponential with full jitter, a base, a cap and a bounded attempt count; all four are named constants."
+final = "401, 403, 404, 409, 413, 426 and every other 4xx return to the caller without a retry."
+cancel = "An AbortSignal cancels a pending backoff and the request; the result is aborted. ApiClient links the caller's signal to the session generation, so a sign-in, sign-out or expiry cancels the wait and the retry never runs under the next session's bearer or device id."
+one_policy = "TanStack Query sets retry: false on every query and mutation; the api-client is the one retry policy."
+no_timeout = "The client does not invent a request timeout beyond the operation's AbortSignal; the backend owns the decision timeout."
+otp = "A wrong OTP is a 401 and is never retried automatically; five wrong codes spend the challenge and the UI starts a new login (L-137)."
+
+[enforcement]
+test = "the test asserts a GET retried on network loss, a POST retried on 429 with the same key and Retry-After as the floor, a 409 not retried, an abort during backoff, a 30-day Retry-After that is still pending after the first timer step, a session change during backoff that resends nothing, and the bounded attempts."
+eslint = "a local rule fails a second retry setting in a query or mutation hook."
+review = "a retried 401 or 409, a new key on retry, a polling loop or a client timeout is blocking."
+
+[quick_check]
+check = """
+- Does a GET retry only on network loss?
+- Does a POST retry only with a key, on 429, 503 and network loss?
+- Is Retry-After honoured and the key reused?
+- Are 401, 403, 404, 409, 413 and 426 final?
+- Is there one retry policy, with TanStack retry false?
+"""
+
+[example]
+code = '''
+// packages/api-client/src/retry/withRetry.ts
+export async function withRetry<T>(
+  operation: () => Promise<T>,
+  context: RetryContext,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error: unknown) {
+      if (
+        !isApiError(error) ||
+        !canRetry(error, context) ||
+        attempt >= MAX_ATTEMPTS - 1
+      ) {
+        throw error;
+      }
+      await delay(waitMs(attempt, error), context.signal);
+    }
+  }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.5",
+  "_cross_target design-rules/contracts/wire-contract.toml",
+  "idempotency.toml",
+  "errors.toml",
+]
+do = [
+  "retry only a safe GET or a keyed POST",
+  "honour Retry-After and reuse the key",
+  "bound the attempts and cancel on abort",
+]
+never = [
+  "retry a 401, 403, 409 or 413",
+  "mint a new key on retry",
+  "add a second retry policy in a hook",
+]

@@ -1,0 +1,248 @@
+# ============================================================
+# CROSS-CUTTING RULE: The worker contract (transport, protocol version, relay duty)
+# ============================================================
+# Applies to: api, application, infrastructure (the whole package)
+
+[metadata]
+rule_id = "worker-contract"
+category = "organization"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "One contract: HTTP control in, HMAC-signed webhooks out, WORKER_PROTOCOL_VERSION in parity"
+description = """
+The worker has exactly one peer, the backend, and exactly one transport: L-92. The backend starts and
+stops a media session for a call session over HTTP control; the worker reports transcript segments
+and session lifecycle back over HMAC-signed webhooks. There is no WebSocket stream from the backend
+to the worker, no listener the backend connects into beyond these two surfaces, and no other shape
+of call.
+
+The contract is a version. Both sides carry WORKER_PROTOCOL_VERSION; the backend checks the worker's
+version on its health call at wiring time, the worker checks its own against the backend's constant
+in a pytest parity assertion, and a mismatch fails the session before any audio flows.
+"""
+
+# ============================================================
+# THE TWO DIRECTIONS
+# ============================================================
+
+[inbound_control]
+shape = "HTTP requests from the backend to the worker, one route per action: a health call, a start of a media session for a call session, a stop of it, and the three server-tool actions render, extract and OCR (organization/server-tools.toml [surfaces], L-120). Nothing else: the app serves no schema or documentation route either (FastAPI's openapi_url, docs_url and redoc_url are None), and no redirect (redirect_slashes is False), so a contract path with a slash added or removed answers 404, never a 307, and every route it answers is signed."
+owning_files = "Route modules under src/{worker_package}/api/routes/ (media_session_routes.py, tool_routes.py); request and response models under src/{worker_package}/api/schemas/ (media_session_schemas.py, tool_schemas.py); the path segments are CONTROL_PATH_* and CONTROL_PATH_TOOL_* constants of src/{worker_package}/constants/worker_contract.py."
+identity = "The backend carries the correlation id on every control call (HEADER_CORRELATION_ID) and the worker keeps it for the session. A start mints the worker's MediaSessionId and returns it as session_id; the backend keeps that session_id and sends it on the stop path. The stop path id is the worker-minted media session id, never the backend's call session id. Every control call is HMAC-verified and protocol-checked before any session work; the exact scheme is stated once in security/redaction-handoff.toml [signed_handoff] (L-121) and this file cites it."
+idempotence = "L-124/L-127: a repeated start for a call_id that already has a starting, live, stopping or terminal session answers 200 with that session's view and opens no second media leg, so a retry after a lost answer learns the session_id and a start after a terminal session returns that terminal view (L-127(1)); a start that loses a race with a stop answers the terminal view, never 500 (L-127(2)). A repeated stop of a known session id answers 200 with its current view, the stopping view while the first stop closes it or the terminal (closed or failed) view once it has closed (L-126(2)), and does not detach twice or re-emit the lifecycle event; the backend re-sends the same idempotent stop with the L-135 backoff while that answer is stopping, so a terminal answer is always observed. Only an unknown session id answers 404 WORKER_SESSION_NOT_FOUND. The registry remembers at most MAX_REMEMBERED_TERMINAL_SESSIONS = 64 terminal sessions and keeps each call_id link through that memory, so a stop of an id evicted from it answers 404 WORKER_SESSION_NOT_FOUND, and any stop 404 counts as done, because the worker may have restarted and hold no session (L-126). The worker has no replay cache for control calls."
+answer_shape = "A control answer is a small JSON object of identifiers and the session state (state: starting, live, stopping, closed or failed) — never audio, never a transcript, never a provider payload. The start and stop answers both carry the worker's session_id and the backend's call_id, and the lifecycle webhook uses the same state field and values. A start answer whose state is closed or failed is a failed start, even though it is 200: the backend reports the failure and sends no stop (L-130(1))."
+
+[control_auth]
+rule = "L-120: the backend signs every control call and the worker verifies it before any session work. It uses the one scheme and the separate {PROJECT}_WORKER_CONTROL_SECRET of security/redaction-handoff.toml [signed_handoff] (L-121); this file cites it and does not restate the message."
+signed_fields = "The signed message is the one in [signed_handoff]: METHOD, the FULL request PATH, TIMESTAMP, DELIVERY_ID and the exact BODY. The worker rebuilds it from what it received with the same signing function; it never re-serialises the body and never signs a relative PATH_HOOK_*."
+headers = "HEADER_SIGNATURE, HEADER_SIGNATURE_TIMESTAMP, HEADER_DELIVERY_ID, HEADER_CORRELATION_ID and HEADER_PROTOCOL_VERSION, all from constants/worker_contract.py. The backend mints HEADER_DELIVERY_ID once per start, stop or health call and reuses it on every retry. The worker keeps no replay cache for control calls (L-124): idempotence is by call_id on start and by session_id on stop, while delivery-id de-duplication belongs to the webhook direction only."
+secret = "The control secret is {PROJECT}_WORKER_CONTROL_SECRET through Settings.worker_control_secret (a SecretStr); the webhook secret is the separate {PROJECT}_WORKER_WEBHOOK_SECRET through Settings.worker_webhook_secret. One direction never verifies with the other direction's key."
+protocol = "The control-call dependency verify_control_call checks HEADER_PROTOCOL_VERSION against WORKER_PROTOCOL_VERSION after the signature and answers 503 WORKER_PROTOCOL_MISMATCH, for a missing header as for a different one, before the route body runs. It is the one placement of that check; no route and no service repeats it. The health route sits behind the same dependency."
+skew = "SIGNATURE_TOLERANCE_SECONDS = 300 bounds the timestamp in both directions. Every control body is first received by the routers' ControlRoute within MAX_CONTROL_BODY_BYTES: a longer one answers 413 WORKER_REQUEST_TOO_LARGE while it still arrives, before it is parsed or its signature examined, and the accepted bytes are the very bytes parsed and signed. On a route that declares a body schema (start and the three tool routes), FastAPI then parses a body typed as JSON (application/json or an application/*+json media type) before the signature check, so such a body that is not readable JSON (malformed, not UTF-8, UTF-16 or UTF-32 text, nested past the parser's depth, or holding an integer past Python's digit limit) answers 422 WORKER_REQUEST_INVALID before the signature is examined, never FastAPI's 400; a body of any other media type or with none, and the body of a route that declares no schema (stop and health), reach the signature check undecoded, and an authenticated body that does not meet its schema answers 422 after the checks. The statuses then follow one order. 401 WORKER_CONTROL_UNAUTHENTICATED comes first, before the route body runs: a call outside the window, a missing authentication header (HEADER_SIGNATURE, HEADER_SIGNATURE_TIMESTAMP, HEADER_DELIVERY_ID or HEADER_CORRELATION_ID), a non-numeric timestamp, a malformed or non-ASCII digest, or a body that does not re-sign to the received digest. 503 WORKER_PROTOCOL_MISMATCH comes next, for a call whose authentication is valid but whose HEADER_PROTOCOL_VERSION is missing or different ([control_auth] protocol), never 401. 422 WORKER_REQUEST_INVALID comes last, for a HEADER_CORRELATION_ID that is present but malformed on an authenticated call with the right protocol ([control_auth] correlation); a malformed correlation id is never 401."
+constant_time = "The comparison is hmac.compare_digest, never ==."
+failure = "A failed verification, a health call's included, is logged by main.py's control_request_failed with status=\"failed\" and error_code, plus correlation_id only when HEADER_CORRELATION_ID passes the token check verify_control_call applies; a missing or malformed id is omitted, and the body, the signature and the secret never reach a log line."
+correlation = "HEADER_CORRELATION_ID is validated in verify_control_call after the signature and the protocol check: a value shorter than 8, longer than 64 or outside the URL-safe token characters answers 422 WORKER_REQUEST_INVALID before any session work (L-127(3))."
+
+[outbound_events]
+shape = "HMAC-signed HTTP webhooks from the worker to the backend: transcript segments, and session lifecycle (opened, closed, failed). Every transcript-segment body carries the backend's call_id as well as the worker's session_id, exactly as every lifecycle body does, so a segment that arrives before the start answer can still be linked to its call (L-130(3), L-131(1)). No other event kind."
+owning_files = "The port is src/{worker_package}/application/ports/backend_event_port.py; the adapter is src/{worker_package}/infrastructure/signing/ or a sibling module that signs and posts through the http owner; the path segments are WEBHOOK_PATH_* constants of constants/worker_contract.py."
+signing = "Every delivery uses the one canonical message of security/redaction-handoff.toml [signed_handoff] (L-121); this file cites it. An unsigned or stale delivery is never sent. The delivery id is minted once per event, signed with the other fields and reused on every retry, while the timestamp is fresh on each attempt (L-135), so the backend de-duplicates a retry instead of recording it twice."
+ordering = "Segments carry their step_index so the backend can order them; a retry preserves the delivery id and the segment's step_index and does not duplicate it silently."
+retry = "A webhook is retried with the budget of security/redaction-handoff.toml [signed_handoff.retry_budget] (L-126(5), L-135): a 5xx, a 429 and a transport error are retried with the same delivery id and a fresh signature timestamp, while any other 4xx is not. A lifecycle webhook that still fails is logged and dropped and never fails the start or stop; a transcript webhook raises its typed PortError (L-126(4))."
+no_other_receiver = "There is no second outbound destination: no direct write to the backend's database, no queue, no analytics host."
+
+[both]
+one_contract_module = "src/{worker_package}/constants/worker_contract.py is the single place the worker spells a shared value: WORKER_PROTOCOL_VERSION, the CONTROL_PATH_*, CONTROL_PATH_TOOL_* and WEBHOOK_PATH_* segments, HEADER_CORRELATION_ID, HEADER_SIGNATURE, HEADER_SIGNATURE_TIMESTAMP, HEADER_DELIVERY_ID, HEADER_PROTOCOL_VERSION, HMAC_ALGORITHM, SIGNATURE_TOLERANCE_SECONDS and LIFECYCLE_ANSWER_WAIT_SECONDS. The two secret keys live in infrastructure/config/constants.py as ENV_WORKER_WEBHOOK_SECRET and ENV_WORKER_CONTROL_SECRET; neither is a value in this module."
+no_client_wire = "The worker speaks no client wire contract: no /api/v1 path, no shared wire vocabulary, no import from a contracts folder or a client SDK. Those belong to the clients and the backend (§11)."
+peer_named = "The contract names the backend as its peer and the concept (a media session for a call session), never a provider or a model."
+
+# ============================================================
+# THE PROTOCOL VERSION
+# ============================================================
+
+[protocol_version]
+constant = "WORKER_PROTOCOL_VERSION: Final[str] in src/{worker_package}/constants/worker_contract.py. It is a code constant: never from the environment, never from a file, never optional."
+health_reports_it = "The health route answers the version and a status, so the backend's wiring-time check has something to compare (the backend holds the same constant, backend-owned)."
+parity_test = "workers/{worker_package}/tests/contract/test_protocol_version_parity.py asserts equality between the worker's constant and the backend's. It reads the backend's constant from the path its fixture receives (a setting the CI fan-out provides), and a mismatch — or a missing backend checkout in an environment that declares one — fails the test with both values printed. A skip is not acceptable: a skipped parity test is the failure this rule exists to prevent."
+mismatch_behaviour = "On the worker side, verify_control_call refuses a health or control call that presents a different version with 503 WORKER_PROTOCOL_MISMATCH before the route body runs, logged with status=\"failed\" and error_code, plus correlation_id only when the call carries one that passes the HEADER_CORRELATION_ID token check; a missing or malformed id is omitted, never logged. No media session starts on a mismatched contract."
+bump = "A change to the contract shape bumps the constant on both sides in one change, and the parity test is what proves it."
+
+# ============================================================
+# THE RELAY DUTY
+# ============================================================
+
+[relay_duty]
+no_model = "The worker calls no model, anywhere, ever (L-111). It does not summarise, classify, decide or repair a transcript. A model call is a defect that a scan and a review must both catch."
+redaction_is_downstream = "A transcript leaves the worker unredacted for the backend's redaction subsystem, which processes it before any decision or log use. The worker does not pre-redact and does not post-process."
+speech_is_transport = "Speech-to-text is I/O: the worker streams audio to a speech endpoint and reads the transcript back. That is the media leg, not a decision."
+decision_lives_in_backend = "What the call should do next is decided in the backend and arrives as control, never inferred in the worker."
+drain_on_stop = "L-136: a stop stops taking new segments, then lets the relay deliver what is already queued for at most RELAY_DRAIN_SECONDS (2 s, a code constant in application/sessions/transcript.py) before it cancels; whatever is still queued or in flight after that is dropped and counted in the closed event's log line as dropped_segments. Shutdown and failure paths cancel without draining."
+temporary_component = "The media-pipeline library may be replaced; the contract, the version and this rule are what stay. That is why the contract lives in its own module and the adapters behind ports."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Grep the package for a WebSocket: `websocket`, `WebSocket`, `ws://`, `wss://`. A hit outside
+   `infrastructure/telephony/` is a finding: L-92 bans the backend<->worker stream, not the
+   telephony media leg, which may legitimately open one provider WebSocket to the media endpoint.
+   A stream that terminates at the backend is still a finding. The render adapter
+   (`infrastructure/browser/playwright_renderer.py`) names the browser's WebSocket APIs only to
+   remove them from a rendered page (organization/server-tools.toml [surfaces]); that is not a
+   stream.
+2. Grep for an outbound request whose destination is not one of: the backend webhook base, the speech
+   endpoint, the telephony media endpoint. Every other host is a finding. The render adapter's
+   per-render egress proxy dials only the backend-checked render upstream, on its own browser's
+   behalf (organization/server-tools.toml [egress_proxy]); that is the render tool's checked
+   page, not a destination of the worker's own.
+3. Grep for `/api/v1`, for an import from a contracts folder or a client SDK, for a path string
+   typed outside constants/worker_contract.py.
+4. Read src/{worker_package}/constants/worker_contract.py: WORKER_PROTOCOL_VERSION present, typed Final, not
+   read from the environment; every path and header name the code uses is here.
+5. Check the health route answers the version and sits behind verify_control_call, and that every
+   control route refuses a mismatch with 503 WORKER_PROTOCOL_MISMATCH in that one dependency.
+6. Check every control route is behind verify_control_call: it rebuilds the canonical message of
+   [signed_handoff], uses SIGNATURE_TOLERANCE_SECONDS = 300, compares with hmac.compare_digest and
+   answers 401 WORKER_CONTROL_UNAUTHENTICATED before any service call.
+7. Check workers/{worker_package}/tests/contract/test_protocol_version_parity.py exists, compares the two
+   constants, and fails (rather than skips) on a mismatch.
+8. Grep for a model call: read the identifier list from
+   .code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml
+   [grep_patterns] identifiers and the provider word list from the product file that rule's
+   [data] providers names (.code-generation-config/product/contracts/providers.toml
+   [grep_patterns] provider_words), and match both over the package; do not retype a word in the
+   report.
+9. Report file:line for each finding.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this the one contract, in its one module, at one version?"
+check = """
+✅ media control routes: health, start, stop; tool control routes: render, extract, OCR — all from CONTROL_PATH_* constants
+✅ every control call HMAC-verified with the canonical message of [signed_handoff]; 401 on failure
+✅ verify_control_call checks HEADER_PROTOCOL_VERSION and answers 503 WORKER_PROTOCOL_MISMATCH
+✅ the stop path id is the worker's session_id returned by start, never the backend's call id
+✅ a retried start answers 200 with the existing session; a repeated stop of a known id answers 200 with its stopping or terminal view; only an unknown id is 404
+✅ outbound: signed transcript-segment and session-lifecycle webhooks from WEBHOOK_PATH_* constants
+✅ WORKER_PROTOCOL_VERSION in constants/worker_contract.py, reported by the health route
+✅ a pytest parity assertion against the backend's constant, failing on a mismatch
+✅ the correlation id the backend sent is kept for the session, validated in the guard and echoed on every in-session line and webhook (a line with no valid id carries none)
+✅ a retried start after a terminal session answers its view and opens no second leg (L-127)
+✅ a start answer whose state is closed or failed is a failed start, and the backend sends no stop (L-130(1))
+✅ a start or stop answer waits for its lifecycle delivery only up to LIFECYCLE_ANSWER_WAIT_SECONDS [confirm] (L-134), then answers the session's real view while the delivery continues
+✅ the delivery id is minted once per webhook or control call and reused on retry; the backend de-duplicates webhooks on it, while control calls are idempotent by call_id or session_id (L-124)
+✅ every transcript-segment and lifecycle body carries call_id and session_id, so the backend can link an event or a segment that arrives before the start answer (L-130(3), L-131(1))
+✅ the speech port yields segments for the life of the leg; a timeout or an empty answer polls again, an explicit close ends the LIVE session as closed with status completed, and any other end or error fails it (L-130(2), L-131(2), L-133(1))
+✅ a stop drains already-queued segments for at most RELAY_DRAIN_SECONDS and logs the dropped count, while shutdown and failure do not drain (L-136)
+✅ the worker relays: it transcribes and forwards — it decides nothing
+❌ a WebSocket route, a backend<->worker stream, or a wss:// client to the backend
+✅ a telephony WebSocket only inside infrastructure/telephony/ (the media leg, L-92)
+❌ a fourth control action on either surface invented in the worker
+❌ a model call, a summary or a classification of the transcript (L-111)
+❌ WORKER_PROTOCOL_VERSION from the environment, or a hard-coded copy in a second module
+❌ the parity test marked skip when the backend checkout is missing
+❌ a webhook path string typed in the signing module
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+# src/{worker_package}/constants/worker_contract.py — the whole contract, in one module
+"""The worker contract constants: paths, headers, HMAC and protocol version."""
+
+from __future__ import annotations
+
+from typing import Final
+
+WORKER_PROTOCOL_VERSION: Final[str] = "1"
+CONTROL_PATH_HEALTH: Final[str] = "/internal/worker/health"
+CONTROL_PATH_START: Final[str] = "/internal/worker/media-sessions"
+CONTROL_PATH_STOP: Final[str] = "/internal/worker/media-sessions/{session_id}"
+CONTROL_PATH_TOOL_RENDER: Final[str] = "/internal/worker/tools/render"
+CONTROL_PATH_TOOL_EXTRACT: Final[str] = "/internal/worker/tools/extract"
+CONTROL_PATH_TOOL_OCR: Final[str] = "/internal/worker/tools/ocr"
+WEBHOOK_PATH_TRANSCRIPT_SEGMENT: Final[str] = "/hooks/media-worker/transcript-segment"
+WEBHOOK_PATH_SESSION_LIFECYCLE: Final[str] = "/hooks/media-worker/session-lifecycle"
+HEADER_CORRELATION_ID: Final[str] = "X-Correlation-Id"
+HEADER_SIGNATURE: Final[str] = "X-Worker-Signature"
+HEADER_SIGNATURE_TIMESTAMP: Final[str] = "X-Worker-Signature-Timestamp"
+HEADER_DELIVERY_ID: Final[str] = "X-Worker-Delivery-Id"
+HEADER_PROTOCOL_VERSION: Final[str] = "X-Worker-Protocol-Version"
+HMAC_ALGORITHM: Final[str] = "sha256"
+SIGNATURE_TOLERANCE_SECONDS: Final[int] = 300
+# [confirm] (L-134): the bound on the wait for the opened or closed/failed webhook before the
+# start or stop answer; the backend's control-call timeout is longer than this bound.
+LIFECYCLE_ANSWER_WAIT_SECONDS: Final[float] = 5.0
+
+# src/{worker_package}/api/routes/health_routes.py — read by the backend's wiring check
+from {worker_package}.constants.worker_contract import (
+    CONTROL_PATH_HEALTH,
+    WORKER_PROTOCOL_VERSION,
+)
+
+router = APIRouter(
+    tags=["health"],
+    dependencies=[Depends(verify_control_call)],
+    route_class=ControlRoute,
+)
+
+@router.get(CONTROL_PATH_HEALTH, response_model=HealthResponse)
+async def health() -> HealthResponse:
+    """Report the protocol version so the backend can compare it with its own constant."""
+    return HealthResponse(status="ok", protocol_version=WORKER_PROTOCOL_VERSION)
+
+# workers/{worker_package}/tests/contract/test_protocol_version_parity.py
+def test_worker_protocol_version_matches_backend(backend_constant: str) -> None:
+    """A mismatch means the two sides cannot talk; fail loudly rather than skip."""
+    assert WORKER_PROTOCOL_VERSION == backend_constant, (
+        f"worker {WORKER_PROTOCOL_VERSION} != backend {backend_constant}"
+    )
+'''
+incorrect = '''
+❌ a stream the backend would have to hold open
+@router.websocket("/media/{session_id}")
+async def media_stream(websocket: WebSocket) -> None: ...
+
+❌ the version duplicated, and overridable
+WORKER_PROTOCOL_VERSION = os.environ.get("{PROJECT}_WORKER_PROTOCOL_VERSION", "1")   # in settings
+
+❌ the worker deciding something about the call (L-111)
+summary = await model.summarise(transcript)
+intent = classify(segment.text)
+
+❌ a second outbound destination and a hand-typed path
+await client.post("https://analytics.example/events", json=payload)
+await self._http.post("/hooks/media-worker/transcript-segment", body)  # path not a constant
+
+❌ the parity test that never fails
+@pytest.mark.skip(reason="backend checkout not available")
+def test_parity() -> None: ...
+'''
+
+[cross_cutting]
+inherit_from = [
+  "../layer-dependencies.toml",
+  "../constants-placement.toml",
+  "../security/redaction-handoff.toml",
+  "../error-handling/errors.toml",
+]
+must_read = [
+  "../observability/logging.toml",
+  "../configuration/env.toml",
+  "../../api/_api_layer_rules.toml",
+  "../../application/_application_layer_rules.toml",
+  "../../../../_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  "../../../../_cross_target/design-rules/contracts/wire-contract.toml",
+]

@@ -1,0 +1,150 @@
+# ============================================================
+# CROSS-CUTTING RULE: Constraint validation
+# ============================================================
+# Applies to: value objects, value classes and the constants that bound them.
+# Authority: stack/_blueprints/kotlin-sdk.md §4.1, §4.3, §5.4, §10 D25; the source's
+# constraint-validation.toml. A constraint is a fact about one value and lives with that value:
+# an E.164 number, a BCP-47 tag, a per-mille confidence, a goal's length, an OTP's digit count,
+# and the rust-sdk decision 27 caps on the screen records.
+
+[metadata]
+rule_id = "constraint-validation"
+category = "validation"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure"]
+version = "1.0.0"
+
+[rule]
+name = "One constraint, one value object, one bound constant"
+description = """
+A constraint on a single value is enforced where the value is constructed: an `init` block for
+a rule the compiler can prove, or `companion object.of(raw): Outcome<T, E>` for a fallible
+parse. The bound is a named constant, never a literal (no-inline-literals.toml). A constraint
+that needs a second value or a repository is a specification (business-validation.toml), not a
+constructor rule. The caps that protect the device — 1,500 nodes, depth 40, the text length,
+the 768 px screenshot edge, the audio buffer — are checked before the data reaches the FFI.
+"""
+
+# ============================================================
+# THE CONSTRAINTS
+# ============================================================
+
+[string_constraints]
+phone = "PhoneNumber: E.164, `+` then 8 to 15 digits, digits only after the plus"
+language = "LanguageTag: BCP-47 syntax only; `sr-Latn` is the Latin-script variant; the supported set is server-owned (D12, L-08)"
+currency = "CurrencyCode: ISO-4217 alpha-3, upper-case"
+code = "ErrorCode: SCREAMING_SNAKE, an ErrorCodes value"
+goal = "GoalText: trimmed, non-empty, at most MAX_GOAL_CHARS"
+otp = "OtpCode (kernel): exactly CoreConstants.OTP_CODE_LENGTH ASCII digits, nothing else"
+id = "every {Name}Id: hyphenated uuid text"
+entry = "a text-entry string: non-empty and at most MAX_TEXT_ENTRY_CHARS"
+rule = "a regex is a named constant in the value object's companion; no pattern at a call site"
+
+[numeric_constraints]
+confidence = "Confidence: 0..1000 per mille, with PER_MILLE_MAX named"
+timestamp = "Timestamp: non-negative unix milliseconds"
+duration = "DurationMillis: non-negative"
+pixels = "Pixels: positive; the screenshot long edge is at most MAX_LONG_EDGE_PX = 768"
+node_count = "a ScreenTree: at most MAX_NODES = 1500 nodes"
+node_depth = "a ScreenTree: at most MAX_DEPTH = 40"
+node_text = "a node's text: truncated at MAX_NODE_TEXT_CHARS before it crosses"
+frames = "an audio read: FRAMES_PER_READ frames of 20 ms each"
+rule = "a cap is a constant with the rust-sdk decision that set it in its KDoc; a new cap is added to the core constant projection first"
+
+[collection_constraints]
+rule = "a list is bounded where it crosses a contract: pending approvals, messages and receipts are paginated by the core, and Kotlin never grows an unbounded local list"
+empty = "an empty list is a valid value; a null list is not (use emptyList())"
+duplicate = "an id appears once in a list; a duplicate is a contract violation, not a user error"
+
+[date_time_constraints]
+rule = "time is Timestamp (UTC unix millis); a display string is formed by the host, never by the SDK"
+future = "a due date may be in the future; a checked-at time may not be in the future"
+duration = "DurationMillis is a length, never an instant"
+rule_of_thumb = "a comparison of two timestamps is a domain predicate, not a constructor rule"
+
+[scope]
+construct = "a value class, a value object, a record the bridge builds"
+check = "a cap before the FFI in the adapter that produces the data"
+not_here = "a business decision (business-validation.toml) and a command's own completeness (input-validation.toml)"
+
+[error]
+shape = """
+Outcome.Err(ValidationError(field, reason)) for a command field; Outcome.Err({Module}Error) for a
+value object; Outcome.Err(KernelError) for a kernel value
+"""
+reason = "ValidationReason.EMPTY, TOO_LONG, NOT_DIGITS, INVALID_FORMAT, OUT_OF_RANGE, MISSING_PURPOSE"
+no_message = "the reason enum is the whole message; the host renders it"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ fun enter(text: String) { require(text.length <= 500) }   // a literal cap, a throw
+❌ // a screen tree accepted unchecked
+core.pushScreen(tree)                                        // 20k nodes cross the FFI
+❌ val otpPattern = Regex("\\d{6}")                          // a literal pattern at a call site
+❌ data class GoalText(val value: String)                      // no trim, no cap
+"""
+
+good = """
+✅ @JvmInline value class GoalText private constructor(val value: String) {
+✅     companion object {
+✅         fun of(raw: String): Outcome<GoalText, LendingError> {
+✅             val trimmed = raw.trim()
+✅             return when {
+✅                 trimmed.isEmpty() -> Outcome.Err(LendingError.GoalBlank)
+✅                 trimmed.codePointCount(0, trimmed.length) >
+✅                     CirculationConstants.MAX_GOAL_CHARS ->
+✅                     Outcome.Err(LendingError.GoalTooLong(CirculationConstants.MAX_GOAL_CHARS))
+✅                 else -> Outcome.Ok(GoalText(trimmed))
+✅             }
+✅         }
+✅     }
+✅ }
+✅ @JvmInline value class OtpCode private constructor(val value: String) {
+✅     override fun toString(): String = "<redacted>"
+✅     companion object {
+✅         fun parse(raw: String): Outcome<OtpCode, KernelError> {
+✅             val digitsOnly = raw.isNotEmpty() && raw.all { it in '0'..'9' }
+✅             val valid = digitsOnly && raw.length == CoreConstants.OTP_CODE_LENGTH
+✅             return if (valid) Outcome.Ok(OtpCode(raw))
+✅             else Outcome.Err(KernelError.InvalidInput("code"))
+✅         }
+✅     }
+✅ }
+✅ // the cap is enforced before the FFI, in the adapter that copies the tree
+✅ if (nodes.size > DeviceConstants.MAX_NODES) return Outcome.Err(PortError.Unsupported)
+"""
+
+[examples.caps]
+code = """
+// The caps that protect a 2-3 GB phone, all named constants:
+//   ScreenTree  : MAX_NODES = 1500, MAX_DEPTH = 40, MAX_NODE_TEXT_CHARS
+//   Screenshot  : MAX_LONG_EDGE_PX = 768, raw RGBA_8888 or RGB_565, downscaled in Kotlin
+//   Audio       : 16 kHz mono PCM16, FRAMES_PER_READ frames of 20 ms
+// A value over a cap is refused before it crosses JNA; it is never trimmed silently.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every single-value constraint enforced in the value class or value object?
+✅ Is every bound a named constant with its source in KDoc?
+✅ Is a fallible constraint expressed as Outcome, never a throw?
+✅ Is the screen tree capped before the FFI (nodes, depth, text)?
+✅ Is the screenshot downscaled to 768 px before it crosses?
+✅ Is the OTP length CoreConstants.OTP_CODE_LENGTH, never a literal 6?
+✅ Is a cross-value rule a specification, not a constructor?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]

@@ -1,0 +1,682 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "handlers"
+layer = "presentation"
+description = "HTTP endpoint handlers for routes and middleware integration"
+rust_type = "impl"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{handler_name}"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: axum only through shared_web_presentation (use shared_web_presentation::axum::...).
+[imports]
+std = ["std::sync::Arc"]
+external = ["shared_web_presentation::axum::{extract::State, http::StatusCode, Json, Router, routing}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::..., use shared_api_application::...), shared_api_presentation,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/presentation/endpoints/handlers/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/presentation/src/endpoints/handlers/user_routes.rs
+use std::sync::Arc;
+
+use shared_api_presentation::constants::{PATH_HEALTH, PATH_USER, PATH_USERS};
+use shared_api_presentation::responses::ApiResponse;
+use shared_id_application::IdFactory;
+use shared_time_application::Clock;
+use shared_web_presentation::axum::extract::rejection::{JsonRejection, QueryRejection};
+use shared_web_presentation::axum::extract::{Path, Query, State};
+use shared_web_presentation::axum::middleware::from_fn_with_state;
+use shared_web_presentation::axum::{Json, Router, http::StatusCode, routing};
+use user_application::ports::UserRepository;
+
+use crate::constants::server_constants::READINESS_CHECK_PATH;
+use crate::endpoints::controllers::UserController;
+use crate::extractors::{AuthenticatedUser, Pagination};
+use crate::middleware::{
+    AuthMiddleware, RateLimitMiddleware, auth_middleware, rate_limit_middleware,
+};
+use crate::requests::{CreateUserRequest, ListUsersRequest, UpdateUserRequest};
+use crate::responses::errors::ApiError;
+use crate::responses::responses::{CreateUserResponse, UserListResponse, UserResponse};
+
+/*
+Purpose: Application state of the user module's routes (endpoints/handlers/user_routes.rs): the one
+value axum hands to every user handler through State<AppState>. It carries the Arc<UserController>
+the handler functions forward to, so the router owns a single shared controller instead of each
+handler building one. AppState processes no request itself: it is cloned into each request (a cheap
+Arc clone), holds no per-request or per-connection data, and is built once by the composition root
+before user_routes and create_router receive it.
+
+Handler Type: Shared router state for plain HTTP request/response handlers (axum State), not a
+protocol handler: no WebSocket, SSE or streaming.
+
+Protocol Specifics: HTTP request/response through axum; axum clones the state into each request,
+which is why Router::with_state requires S: Clone and the struct derives Clone.
+
+Connection Lifecycle: N/A - plain request/response state with no connection
+
+Message Processing: It processes no message: each handler function takes State(state) and calls one
+method of state.user_controller, which converts the request and answers it.
+
+Event Broadcasting: N/A - the user handlers broadcast no events
+
+Service Dependencies:
+- `UserController`: held as Arc<UserController>; every user handler delegates to one of its methods
+  (create_user, list_users, get_user, update_user, delete_user)
+
+State Management: Immutable after construction: one Arc<UserController> shared by all requests;
+cloning AppState clones the Arc, never the controller.
+
+Authentication & Authorization: None of its own: create_router layers auth_middleware over the
+user routes, so every handler that receives this state runs only after the bearer was verified
+and the Principal inserted
+
+Error Handling: It raises no error; the handlers it serves return the controller's
+Result<_, ApiError> unchanged.
+
+Thread Safety: Clone, Send and Sync, because its only field is an Arc of a Send + Sync controller,
+so axum hands a copy to requests on any worker thread.
+
+Testing Support: Tests build AppState { user_controller: Arc::new(UserController::new(service)) }
+and an AuthMiddleware over a stub SessionVerifier, pass both to create_router and send requests
+with and without a known bearer
+over in-memory repositories, pass it to user_routes and send requests to the resulting Router.
+
+Usage Context: The composition root (src/server/user_wiring.rs) builds it and passes it to
+create_router; user_routes installs it with with_state, and every user handler receives it.
+
+Protocol Extensions: None
+
+Security Considerations: It holds no secret and no per-user data, so sharing it across requests
+cannot leak one client's state to another.
+
+Monitoring & Observability: N/A - no monitoring or metrics of its own
+
+Fields Overview: user_controller: Arc<UserController<R, I, C>>, the controller every user handler
+forwards to.
+
+Generics: R: UserRepository, I: IdFactory and C: Clock, the parameters of the UserController (and
+of UserApplicationService) it holds, named through their application re-exports; the composition
+root fixes them to the concrete adapters.
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub struct AppState<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    /// User controller
+    pub user_controller: Arc<UserController<R, I, C>>,
+}
+
+/*
+Purpose: Clone for AppState, written by hand: cloning the state clones the Arc and never the
+controller, so R, I and C need not be Clone (a derive would demand it of every parameter).
+
+Protocol Handled: N/A - state plumbing; axum clones the state into each request.
+
+Message Handler Methods: `clone()`: a new AppState holding another Arc of the same controller
+
+Connection Lifecycle: N/A - no connection
+
+State Management: Both copies share the one controller.
+
+Event Broadcasting: N/A - none
+
+Service Integration: N/A - the controller is shared, not called
+
+Error Handling Strategy: N/A - infallible
+
+Authentication & Authorization: N/A - none
+
+Thread Safety: Arc::clone is an atomic increment, safe from any request task.
+
+Performance Characteristics: O(1), one atomic increment.
+
+Testing Approach: A cloned state answers through the same controller as the original.
+
+Generics: R: UserRepository, I: IdFactory, C: Clock, as on the struct.
+Lifetimes: None
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl<R, I, C> Clone for AppState<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    fn clone(&self) -> Self {
+        Self {
+            user_controller: Arc::clone(&self.user_controller),
+        }
+    }
+}
+
+/*
+Description: Builds the router of the user resource from the wire crate's full PATH_* constants:
+POST and GET on PATH_USERS (/api/v1/users), and GET, PUT and DELETE on PATH_USER
+(/api/v1/users/{id}, axum 0.8 {id} syntax, never :id), each mapped to its handler function through
+shared_web_presentation's axum routing, then installs the AppState every handler receives. Because
+each client route already carries its full /api/v1/... wire constant (constants-placement.toml
+[api_paths]), create_router merges user_routes directly at root without .nest("/api/v1", ...).
+
+Parameters:
+`state` - the AppState holding the shared UserController, installed with with_state
+
+Returns: The Router of the five user routes, with its state installed.
+
+Errors: None - infallible
+
+Side Effects: None - builds values only
+
+Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
+composition root to the concrete adapters
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub fn user_routes<R, I, C>(state: AppState<R, I, C>) -> Router
+where
+    R: UserRepository + 'static,
+    I: IdFactory + 'static,
+    C: Clock + 'static,
+{
+    Router::new()
+        .route(PATH_USERS, routing::post(create_user_handler::<R, I, C>))
+        .route(PATH_USERS, routing::get(list_users_handler::<R, I, C>))
+        .route(PATH_USER, routing::get(get_user_handler::<R, I, C>))
+        .route(PATH_USER, routing::put(update_user_handler::<R, I, C>))
+        .route(PATH_USER, routing::delete(delete_user_handler::<R, I, C>))
+        .with_state(state)
+}
+
+/*
+Description: Handles POST PATH_USERS: takes the AppState, the authenticated principal (L-138) and
+the CreateUserRequest body as axum's Result extractor, turns a body that does not decode into
+ApiError with ?, and forwards the principal and decoded body to UserController::create_user, which
+converts it, calls the application service and answers 201 Created with the user.
+
+Parameters:
+`state` - the AppState, extracted with State; its user_controller serves the request
+`user` - the AuthenticatedUser extracted from the verified bearer session; supplies owner_id (L-138)
+`body` - the request body as Result<Json<CreateUserRequest>, JsonRejection>; a body that is not
+  JSON of that shape, or is over the route's DefaultBodyLimit, leaves through ApiError's
+  From<JsonRejection> as 400 VALIDATION_FAILED or 413 PAYLOAD_TOO_LARGE in the error envelope
+
+Returns: The controller's answer unchanged: 201 Created with ApiResponse<CreateUserResponse>,
+or the ApiError.
+
+Errors: ApiError from the controller, unchanged: Validation (400) for rejected fields,
+BadRequest (400) for another broken rule and ServiceUnavailable (503) when the user store cannot
+be reached (phone-OTP user creation is an upsert keyed by phone_hash, so duplicates never answer
+409 Conflict).
+
+Side Effects: None of its own; the controller's service call stores or upserts the user.
+
+Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
+composition root to the concrete adapters
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub async fn create_user_handler<R, I, C>(
+    State(state): State<AppState<R, I, C>>,
+    user: AuthenticatedUser,
+    body: Result<Json<CreateUserRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<CreateUserResponse>>), ApiError>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    state.user_controller.create_user(user, body?).await
+}
+
+/*
+Description: Handles GET PATH_USERS: takes the AppState, the authenticated principal (L-138), the
+Pagination extractor (cursor and page_size, checked against the wire limits) and the decoded
+ListUsersRequest filters, and forwards them to UserController::list_users, which answers 200 OK
+with one cursor page of the principal's users.
+
+Parameters:
+`state` - the AppState, extracted with State; its user_controller serves the request
+`user` - the AuthenticatedUser extracted from the verified bearer session; scopes the query to
+  owner_id (L-138)
+`pagination` - the cursor page, extracted as Pagination; a page_size of 0 or above MAX_PAGE_SIZE is
+  answered 400 VALIDATION_FAILED before the handler runs
+`query` - the filters of the query string as Result<Query<ListUsersRequest>, QueryRejection>; a
+  query that does not decode leaves through ApiError's From<QueryRejection> as 400
+  VALIDATION_FAILED
+
+Returns: The controller's answer unchanged: 200 OK with ApiResponse<UserListResponse> and the next
+cursor in ResponseMetadata, or the ApiError.
+
+Errors: ApiError from the controller, unchanged: Validation (400) for a cursor the backend did not
+mint, ServiceUnavailable (503) when the user store cannot be reached.
+
+Side Effects: None of its own; the controller's service call only reads one page.
+
+Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
+composition root to the concrete adapters
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub async fn list_users_handler<R, I, C>(
+    State(state): State<AppState<R, I, C>>,
+    user: AuthenticatedUser,
+    pagination: Pagination,
+    query: Result<Query<ListUsersRequest>, QueryRejection>,
+) -> Result<Json<ApiResponse<UserListResponse>>, ApiError>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    state
+        .user_controller
+        .list_users(user, pagination, query?)
+        .await
+}
+
+/*
+Description: Handles GET PATH_USER: takes the AppState, the authenticated principal (L-138) and
+the {id} path segment as text and forwards them to UserController::get_user, which parses the id
+through shared_id_application, reads the principal's user through the application service and
+answers 200 OK with it.
+
+Parameters:
+`state` - the AppState, extracted with State; its user_controller serves the request
+`user` - the AuthenticatedUser extracted from the verified bearer session; enforces L-138 ownership
+`path` - the {id} path segment as text, extracted as Path<String>
+
+Returns: The controller's answer unchanged: 200 OK with ApiResponse<UserResponse>, or the ApiError.
+
+Errors: ApiError from the controller, unchanged: Validation (400) for a malformed id, NotFound (404)
+when no user owned by this principal has the id, ServiceUnavailable (503) when the user store cannot
+be reached.
+
+Side Effects: None of its own; the controller's service call only reads the user.
+
+Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
+composition root to the concrete adapters
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub async fn get_user_handler<R, I, C>(
+    State(state): State<AppState<R, I, C>>,
+    user: AuthenticatedUser,
+    path: Path<String>,
+) -> Result<Json<ApiResponse<UserResponse>>, ApiError>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    state.user_controller.get_user(user, path).await
+}
+
+/*
+Description: Handles PUT PATH_USER: takes the AppState, the authenticated principal (L-138), the
+{id} path segment and the decoded UpdateUserRequest body and forwards them to
+UserController::update_user, which parses the id, converts the body into UpdateUserCommand with
+owner_id and answers 200 OK with the updated user.
+
+Parameters:
+`state` - the AppState, extracted with State; its user_controller serves the request
+`user` - the AuthenticatedUser extracted from the verified bearer session; supplies owner_id (L-138)
+`path` - the {id} path segment as text, extracted as Path<String>
+`body` - the request body as Result<Json<UpdateUserRequest>, JsonRejection>; it comes last
+  because it consumes the body, and a body that does not decode leaves through ApiError's
+  From<JsonRejection> in the error envelope
+
+Returns: The controller's answer unchanged: 200 OK with ApiResponse<UserResponse>, or the ApiError.
+
+Errors: ApiError from the controller, unchanged: Validation (400) for a malformed id or body,
+NotFound (404) for an unknown or unowned id, Conflict (409) when the user was changed concurrently,
+ServiceUnavailable (503) when the user store cannot be reached.
+
+Side Effects: None of its own; the controller's service call saves the changed user.
+
+Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
+composition root to the concrete adapters
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub async fn update_user_handler<R, I, C>(
+    State(state): State<AppState<R, I, C>>,
+    user: AuthenticatedUser,
+    path: Path<String>,
+    body: Result<Json<UpdateUserRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<UserResponse>>, ApiError>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    state.user_controller.update_user(user, path, body?).await
+}
+
+/*
+Description: Handles DELETE PATH_USER: takes the AppState, the authenticated principal (L-138) and
+the {id} path segment as text and forwards them to UserController::delete_user, which parses the
+id, soft-deletes the principal's user through the application service and answers 204 No Content
+with no body.
+
+Parameters:
+`state` - the AppState, extracted with State; its user_controller serves the request
+`user` - the AuthenticatedUser extracted from the verified bearer session; enforces L-138 ownership
+`path` - the {id} path segment as text, extracted as Path<String>
+
+Returns: The controller's answer unchanged: StatusCode::NO_CONTENT, or the ApiError.
+
+Errors: ApiError from the controller, unchanged: Validation (400) for a malformed id, NotFound (404)
+when no live user owned by this principal has the id, ServiceUnavailable (503) when the user store
+cannot be reached.
+
+Side Effects: None of its own; the controller's service call deletes the user.
+
+Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
+composition root to the concrete adapters
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub async fn delete_user_handler<R, I, C>(
+    State(state): State<AppState<R, I, C>>,
+    user: AuthenticatedUser,
+    path: Path<String>,
+) -> Result<StatusCode, ApiError>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    state.user_controller.delete_user(user, path).await
+}
+
+/*
+Description: Builds the router of the two probes, GET PATH_HEALTH (liveness) and GET
+READINESS_CHECK_PATH (/ready, readiness), each mapped to its handler through
+shared_web_presentation's axum routing; it needs no state, and create_router merges it at root.
+
+Parameters: None
+
+Returns: The Router of the two probe routes, without state.
+
+Errors: None - infallible
+
+Side Effects: None - builds values only
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub fn health_routes() -> Router {
+    Router::new()
+        .route(PATH_HEALTH, routing::get(health_check_handler))
+        .route(READINESS_CHECK_PATH, routing::get(readiness_check_handler))
+}
+
+/*
+Description: Handles GET /health, the liveness probe: it answers 200 OK with no body whenever the
+process can serve a request at all, so an orchestrator restarts the service only when it stops
+answering.
+
+Parameters: None
+
+Returns: StatusCode::OK.
+
+Errors: None - infallible
+
+Side Effects: None - builds values only
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub async fn health_check_handler() -> StatusCode {
+    StatusCode::OK
+}
+
+/*
+Description: Handles GET /ready, the readiness probe: it answers 200 OK with no body. In this
+example it checks nothing yet (see the inline comment); a real version checks the database
+connection and the other dependencies before it answers, so traffic arrives only when the service
+can serve it.
+
+Parameters: None
+
+Returns: StatusCode::OK.
+
+Errors: None - infallible
+
+Side Effects: None - builds values only
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub async fn readiness_check_handler() -> StatusCode {
+    // Check database connection, etc.
+    StatusCode::OK
+}
+
+/*
+Description: Builds the module router: user_routes behind auth_middleware (registered with
+from_fn_with_state over the AuthMiddleware the composition root built around the session
+verifier) and, inside it, rate_limit_middleware, which runs after the bearer check and so reads
+the verified Principal to charge the per-user bucket (RATE_LIMIT_AUTHENTICATED_PER_MINUTE, 429
+with Retry-After past it); merged at root with health_routes, which stay outside both layers so
+orchestrators probe without a bearer (no .nest("/api/v1", ...): every client route already
+registers its full PATH_* wire constant). A request with a valid bearer reaches the controller with
+its Principal inserted once its user is within budget, and one without answers 401 before any
+handler runs. The composition root builds it (src/server/user_wiring.rs) and
+src/bootstrap/router.rs merges the module routers at root and wraps them in the correlation
+middleware.
+
+Parameters:
+`state` - the AppState passed on to user_routes
+`auth` - the AuthMiddleware holding the Arc<dyn SessionVerifier>, the state of auth_middleware
+`rate_limit` - the process's one RateLimitMiddleware, the state of rate_limit_middleware
+
+Returns: The Router of the user module: the authenticated full-path user routes and the two
+probes.
+
+Errors: None - infallible
+
+Side Effects: None - builds values only
+
+Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
+composition root to the concrete adapters
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+pub fn create_router<R, I, C>(
+    state: AppState<R, I, C>,
+    auth: AuthMiddleware,
+    rate_limit: Arc<RateLimitMiddleware>,
+) -> Router
+where
+    R: UserRepository + 'static,
+    I: IdFactory + 'static,
+    C: Clock + 'static,
+{
+    // The last layer added runs first: the bearer check, then the per-user limiter, which reads
+    // the Principal the check inserted. Both wrap the user routes only; the probes stay outside.
+    let authenticated = user_routes(state)
+        .layer(from_fn_with_state(rate_limit, rate_limit_middleware))
+        .layer(from_fn_with_state(auth, auth_middleware));
+    Router::new().merge(authenticated).merge(health_routes())
+}
+"""

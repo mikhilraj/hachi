@@ -1,0 +1,484 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "module_wiring"
+layer = "composition_root"
+description = '''
+`{Module}Wiring` builds ONE module: its adapters, its application services, its handlers, its surfaces and the wiring it hands `SdkGraph`. A wiring is a `struct` built once; it never starts a task and never holds a reference to another module's wiring, because cross-module facts travel through `shared/gate`.
+
+The wiring is the only place a module's concrete adapter and `Default{Noun}` are named. The rest of the composition root sees the surface protocol, never the implementation. One construction site per module keeps the dependency order reviewable on one screen.
+
+Rules that follow from that:
+- one wiring per module, built by the graph, never by another wiring;
+- adapters first, then application services, then handlers, then surfaces;
+- a port owned by another module arrives as a gate contract on `SdkGraph`, not as that module's wiring;
+- a wiring stores no configuration value, no process-wide handle and no task;
+- a module with two surfaces exposes both from one wiring, so the graph has one construction point.
+
+Edge cases:
+- a module with no adapter still gets a wiring, because its surface must be built somewhere;
+- a surface that needs a value read at Ready takes that value in the initialiser, not from a global;
+- a test builds the wiring with a stub graph, so the body must not require a running core;
+- a module that notifies takes the notification port explicitly; one that does not omits the parameter.
+'''
+swift_type = "struct"
+file_pattern = "{Module}Wiring.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+
+[template]
+visibility = "internal"
+declaration = "struct"
+name_pattern = "{Module}Wiring"
+body = '''
+struct FinesWiring: Sendable {
+    /// The module's one public surface, built once.
+    let surface: Fines
+
+    /// Builds the module's objects in dependency order.
+    ///
+    /// Parameters:
+    /// - `inputs`: the lending dependencies; the wiring reads only the parts it needs.
+    /// - `notifications`: the local notification port the handler calls.
+    init(inputs: LendingWiringInputs, notifications: LocalNotificationContract) {
+        let handler = SettleFineHandler(
+            core: inputs.core,
+            gates: inputs.consent,
+            postReceipt: { number in await notifications.postReceipt(number) }
+        )
+        self.surface = DefaultFines(
+            balance: { member in
+                await inputs.lendingGate.fineOwed(for: member).mapError(ApplicationError.from)
+            },
+            settle: { id in
+                switch await inputs.settlementCommand(id) {
+                case .failure(let error): return .failure(error)
+                case .success(let command): return await handler.receipt(for: id, command: command)
+                }
+            }
+        )
+    }
+}
+'''
+notes = '''
+One `struct` with one or two `let` fields and one initialiser; the objects are built in dependency order inside the initialiser. An adapter is built here, never in the facade.
+
+The body is deliberately boring: no branching, no `do/catch`, no `await` and no stored `Task`. A wiring that needs a condition belongs in a factory function or in the graph, not here.
+
+The initialiser takes the narrowest inputs it can. A module that needs only the core takes `inputs.core`; a module that notifies takes the port explicitly. Passing the whole graph to a helper is allowed, storing it is not.
+
+For a module with two surfaces, keep one `let` per surface and add a `Surfaces` value:
+
+    struct Surfaces: Sendable {
+        let desk: Desk
+        let receipts: Receipts
+    }
+
+    var surfaces: Surfaces { Surfaces(desk: desk, receipts: receipts) }
+
+The accessor builds a small value; it does not build the surfaces again. A module with three or more surfaces is usually two modules and should be split before the wiring grows.
+'''
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+Every field is a `Sendable` surface or service. The wiring adds no other conformance: it is not `Equatable`, not `Codable` and not `Observable`.
+
+Why `Sendable`: the graph is built on one task and its surfaces are read from many. A `struct` whose stored properties are all `Sendable` conforms without `@unchecked`, so the compiler proves the hand-off.
+
+Per member:
+- `surface`: the surface protocol is declared `Sendable`; `Default{Noun}` is a `package struct` with `let` state or a `package actor`, so the existential is safe.
+- `desk`, `receipts`: the same rule, one conformance per surface protocol.
+- `Surfaces`: a small `Sendable` struct of surfaces, never a cache.
+
+Never write `@unchecked Sendable` on a wiring. If a stored property is not `Sendable`, that property is the bug: replace it with a gate contract or read it inside the surface call.
+'''
+
+[attributes]
+standard = []
+availability = "the wiring carries none; each surface carries the module's @available floor"
+notes = '''
+No `@MainActor`: the graph builds wirings off the main actor and each surface hops to the actor it needs. Marking the wiring would force every construction onto the main actor and hide a blocking read.
+
+No `@frozen` and no `@inlinable`: a wiring is an internal composition detail, not a public ABI. `public` here means visible to the graph's target, and the graph is the only caller.
+
+`@available` belongs on the surface and on the gate contracts, not on the constructor. A wiring that needs a newer OS asks the adapter for it; the adapter owns the fallback.
+
+No property wrapper, no result builder and no macro on a wiring.
+'''
+
+[rules]
+one_module = "a wiring builds its own module only; the graph composes wirings"
+no_task = "no `Task`, no `Task.detached`, no `start()` in a wiring"
+inject = "a port from another module is a gate contract, injected through `SdkGraph`"
+order = "adapters, then services, then handlers, then surfaces"
+no_globals = "no singleton, no static mutable state, no service locator"
+no_config_read = "a value read at Ready is passed in; the wiring does not read configuration"
+
+[properties]
+default_visibility = "internal"
+val_only = "true"
+surface_property = "one `let` per surface, typed as the surface protocol"
+no_service_leak = "no adapter, handler or service is stored publicly"
+notes = '''
+`let` only: one property per surface the module publishes, plus the private parts read while building. No adapter or service is exposed; a wiring that would expose one has leaked its construction.
+
+Visibility:
+- the wiring itself is `internal` to the composition-root target; `public` in the scaffold is narrowed by the module's access control;
+- each surface property is `public` because the graph reads it;
+- every helper, handler and adapter is a local in the initialiser, so it has no visibility at all.
+
+Naming: the property is the surface noun (`fines`, `loans`, `holds`, `desk`, `receipts`), never `defaultFines` and never `finesSurface`. The type is the protocol, never `DefaultFines`.
+
+A computed property is allowed only for `surfaces`, and it returns a stored-value view, not a newly built service.
+'''
+
+[methods]
+notes = '''
+`init(inputs:notifications:)` is the one build door, plus a `surfaces` accessor when a module has more than one surface. A wiring with more than one public method is doing application work and should be a service.
+
+`init` takes the graph, the cross-module gates it needs and the ports it calls; it builds adapters, services, handlers and the surface in that order, assigns the surface, and returns. It never launches a task and never awaits.
+
+Kotlin's `companion object` factory has no Swift equivalent; the initialiser is the one build door, and a `static func make` is added only when a caller cannot name the initialiser. No other static member belongs on a wiring.
+
+Per member:
+- adapters: built first, because services depend on them;
+- services: built from adapters and gate contracts;
+- handlers: built from services and the core;
+- surfaces: built last, from handlers and the relay.
+
+Edge cases:
+- a throwing initialiser is a design smell; validate in the graph and keep the wiring non-throwing;
+- a surface that needs a stored value read at Ready takes it as a parameter;
+- a test may call the initialiser with a stub graph; nothing in the body may require a live core.
+'''
+
+[[methods.common]]
+name = "init"
+signature = "init(inputs: LendingWiringInputs, notifications: LocalNotificationContract)"
+returns = "-"
+description = '''
+Builds the module's objects in dependency order.
+
+Parameters:
+- `inputs`: the lending dependencies. The wiring reads `core`, `gates` and `relay`; it stores none of them.
+- `notifications`: the local notification port. A module that does not notify omits the parameter.
+
+The initialiser is synchronous and non-throwing. It performs no I/O, starts no task and reads no configuration file. Every dependency it needs is already on the graph or passed in.
+
+After it returns, the surface is complete: a caller can invoke any surface method without a second build step.
+'''
+
+[[methods.common]]
+name = "surfaces"
+signature = "var surfaces: Surfaces { get }"
+returns = "Surfaces"
+description = '''
+Returns the module's surfaces as one `Sendable` value when the module publishes more than one.
+
+The accessor reads the stored `let` properties and builds a small struct. It does not construct a service, start a task or cache anything. A single-surface module omits it and exposes `surface` only.
+'''
+
+[imports]
+foundation = ["Foundation"]
+first_party = ["{swift_module_prefix}Kernel", "{swift_module_prefix}SharedGateDomain", "{swift_module_prefix}{Module}Api", "{swift_module_prefix}{Module}Application", "{swift_module_prefix}{Module}Infrastructure"]
+
+[imports.rules]
+module_targets_only = "import this module's api, application and infrastructure targets (to wire concrete adapters and `Default{Noun}`), plus Kernel and SharedGateDomain"
+no_sibling_infra = "never import another module's infrastructure or domain target; cross-module facts arrive via SharedGateDomain"
+no_sibling_wiring = "never import another module's wiring; the graph composes them"
+no_ui_framework = true
+no_wildcards = true
+notes = '''
+The wiring lives inside the composition root (`{swift_module_prefix}`) and imports its own module's `Api`, `Application` and `Infrastructure` targets — because the wiring is the single place that constructs the module's concrete adapters and `Default{Noun}` — plus `Kernel` for value types and `SharedGateDomain` for cross-module gate contracts. It never imports another module's infrastructure, domain or wiring; the graph composes module wirings and supplies cross-module gate ports.
+
+`Foundation` is imported only when a signature names a Foundation type (`URL`, `Data`); drop unused imports. Unused imports fail review even when the compiler accepts them.
+'''
+
+[imports.ordering]
+groups = ["foundation", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "actor", "enum", "extension", "protocol", "method", "function", "property", "case", "static-let"]
+notes = '''
+`struct.toml`, `property.toml` and `method.toml`; the file header states the single-module rule.
+
+Per element:
+- file: role, layer, module, what the wiring builds and what it never does;
+- struct: `Dependencies:` lists the graph parts and the ports, `Usage Context:` names the graph build and the surface reader;
+- property: each `let` gets one sentence saying which surface it is and that it is built once;
+- method: `init` documents parameters, the dependency order and the no-task rule; `surfaces` says it builds a view, not services;
+- extension, enum, protocol, actor, function, case, static-let: present only when the module already has that shape, and then the matching comment structure applies.
+
+The DocC comments are part of the generated file, so they use the same tokens and the same date format as the rest of the target.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}/Wiring/LendingWiringInputs.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}SharedCoreApplication
+import {swift_module_prefix}SharedGateDomain
+
+/// Built before the graph from the lending adapter and the shared dependencies.
+struct LendingWiringInputs: Sendable {
+    let core: any LoansCoreContract
+    let consent: any ConsentGateContract
+    let relay: CoreEventRelayService
+    let lendingGate: any LendingGateContract
+    let settlementCommand: @Sendable (FineId) async -> Result<SettleFineCommand, ApplicationError>
+    let loanDesk: SdkStateStream<Loadable<[LoanSummary]>>
+    let loanEvents: SdkEventStream<{swift_module_prefix}LendingApi.LoanEvent>
+}
+
+// Sources/{swift_module_prefix}/Wiring/FinesWiring.swift
+//
+// Role: composition root, one module
+// Builds: Fines
+// Reads: the lending core adapter, consent gate and event relay
+// Starts: nothing
+
+import {swift_module_prefix}DeviceDomain
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}LendingApplication
+
+/// Builds the fines module's one surface.
+///
+/// Purpose:
+/// Constructs the settle handler, the notification port and the default surface in
+/// dependency order. It starts no task and reads no other module's wiring.
+///
+/// The surface is the only thing the graph keeps. The handler, the gate bundle and the
+/// core are locals, so no caller can reach around the surface.
+///
+/// Note: Money is integer minor units via `Money(minorUnits:currency:)`. The wiring converts no
+/// currency and rounds nothing.
+struct FinesWiring: Sendable {
+    /// The module's public surface, built once.
+    let surface: Fines
+
+    /// Builds the module from the graph and the notification port.
+    ///
+    /// Parameters:
+    /// - `inputs`: the lending dependencies; only `core`, `consent` and `relay` are read.
+    /// - `notifications`: the local notification port used when a fine is settled.
+    init(inputs: LendingWiringInputs, notifications: LocalNotificationContract) {
+        let handler = SettleFineHandler(
+            core: inputs.core,
+            gates: inputs.consent,
+            postReceipt: { number in await notifications.postReceipt(number) }
+        )
+        self.surface = DefaultFines(
+            balance: { member in
+                await inputs.lendingGate.fineOwed(for: member).mapError(ApplicationError.from)
+            },
+            settle: { id in
+                switch await inputs.settlementCommand(id) {
+                case .failure(let error): return .failure(error)
+                case .success(let command): return await handler.receipt(for: id, command: command)
+                }
+            }
+        )
+    }
+}
+
+// Sources/{swift_module_prefix}/Wiring/LoansWiring.swift
+//
+// Role: composition root, one module
+// Builds: Loans
+// Reads: the lending core adapter, consent gate and event relay
+// Starts: nothing
+
+import {swift_module_prefix}DeviceDomain
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}LendingApplication
+
+/// Builds the loans module's one surface.
+///
+/// Purpose:
+/// Builds the renewal handler from the core and the consent gate, then the
+/// default surface. A renewal due on 31st-Oct-2026 is computed by the handler from the
+/// loan's own due date; the wiring adds no date arithmetic of its own.
+///
+/// Dependencies:
+/// - `inputs.core`: the loan ledger and the member record
+/// - `inputs.consent`: the gate that allows a renewal
+/// - `inputs.relay`: the shared relay used for cross-feature notifications
+struct LoansWiring: Sendable {
+    /// The module's public surface, built once.
+    let surface: Loans
+
+    /// Builds the renewal handler, then the surface.
+    init(inputs: LendingWiringInputs) {
+        let renew = RenewLoanHandler(core: inputs.core, gates: inputs.consent)
+        self.surface = DefaultLoans(
+            renewLoan: renew, desk: inputs.loanDesk, events: inputs.loanEvents
+        )
+    }
+}
+
+// Sources/{swift_module_prefix}/Wiring/DeskWiring.swift
+//
+// Role: composition root, one module with two surfaces
+// Builds: Desk, Receipts
+// Reads: the lending core adapter, consent gate and event relay
+// Starts: nothing
+
+import {swift_module_prefix}DeviceDomain
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}LendingApplication
+
+/// Builds the desk module's two surfaces from one construction point.
+///
+/// Purpose:
+/// Constructs the desk service and the receipt service, then the two default surfaces.
+/// Both surfaces share the desk service, so a loan issued at the desk and the receipt
+/// printed for it see the same loan id. The wiring stores no desk session and no
+/// selected member; those belong to the surface call.
+struct DeskWiring: Sendable {
+    /// The two surfaces as one `Sendable` value.
+    struct Surfaces: Sendable {
+        /// The desk surface, where loans are issued and returned.
+        let desk: Desk
+        /// The receipt surface, where a settled payment is printed.
+        let receipts: Receipts
+    }
+
+    /// The desk surface, built once.
+    let desk: Desk
+
+    /// The receipts surface, built once.
+    let receipts: Receipts
+
+    /// Builds the shared services and both surfaces.
+    init(inputs: LendingWiringInputs) {
+        let deskService = DeskService(core: inputs.core, gates: inputs.consent)
+        let receiptService = ReceiptService(core: inputs.core, desk: deskService)
+        self.desk = DefaultDesk(service: deskService, relay: inputs.relay)
+        self.receipts = DefaultReceipts(service: receiptService)
+    }
+
+    /// Returns both surfaces without rebuilding either one.
+    var surfaces: Surfaces {
+        Surfaces(desk: desk, receipts: receipts)
+    }
+}
+
+// Sources/{swift_module_prefix}/Composition/SdkGraph+Modules.swift
+import {swift_module_prefix}DeviceDomain
+
+extension SdkGraph {
+    static func surfaces(
+        inputs: LendingWiringInputs, notifications: any LocalNotificationContract
+    ) -> SdkSurfaces {
+        let fines = FinesWiring(inputs: inputs, notifications: notifications)
+        let loans = LoansWiring(inputs: inputs)
+        let desk = DeskWiring(inputs: inputs)
+        return SdkSurfaces(
+            fines: fines.surface, loans: loans.surface,
+            desk: desk.surfaces.desk, receipts: desk.surfaces.receipts
+        )
+    }
+}
+
+// Tests/{swift_module_prefix}Tests/FinesWiringTests.swift
+//
+// A test builds the wiring with a stub graph. Nothing in the wiring may need a live core.
+
+import Testing
+import {swift_module_prefix}DeviceDomain
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}SharedCoreApplication
+import {swift_module_prefix}Testing
+@testable import {swift_module_prefix}
+
+/// No operating-system notification is scheduled by a wiring test.
+struct SilentNotifications: LocalNotificationContract {
+    func postReceipt(_ number: ReceiptNumber) async {}
+}
+
+func lendingInputs(
+    amount: Money, payment: Result<{swift_module_prefix}LendingDomain.Receipt, PortError>
+) -> LendingWiringInputs {
+    LendingWiringInputs(
+        core: FakeLendingCore(payment: payment), consent: FakeConsentGate(.granted),
+        relay: CoreEventRelayService(channel: BroadcastChannel(buffer: 1)),
+        lendingGate: StubLendingGate(answer: .failure(.unavailable), fine: .success(amount)),
+        settlementCommand: { id in
+            .success(SettleFineCommand(fineId: id, amount: amount, tender: .cash, receiptId: nil))
+        },
+        loanDesk: SdkStateSource<Loadable<[LoanSummary]>>(.loaded([])).stream,
+        loanEvents: SdkEventStream { AsyncStream { $0.finish() } }
+    )
+}
+
+/// A settled fine returns a receipt whose amount is the paid minor units, unchanged.
+@Test func settleFineReturnsReceiptInMinorUnits() async throws {
+    let amount = Money(minorUnits: 2_500, currency: try #require(CurrencyCode(alpha3: "GBP")))
+    let issued = try {swift_module_prefix}LendingDomain.Receipt(
+        number: ReceiptNumber(rawValue: "R-77"), loan: LoanId(validating: "LN-1042"),
+        amount: amount, paidOn: CalendarDay(2026, 10, 31), desk: DeskId(validating: "desk-3"),
+        issuedAt: Timestamp(unixMillis: 0), correlationId: CorrelationId(validating: "call-77")
+    )
+    let payment = try #require(issued)
+    let inputs = lendingInputs(amount: amount, payment: .success(payment))
+    let wiring = FinesWiring(inputs: inputs, notifications: SilentNotifications())
+    let fineId = try FineId(validating: "fine-31st-Oct-2026-01")
+    let receipt = try await wiring.surface.settle(fineID: fineId)
+
+    #expect(receipt.amount.minorUnits == 2_500)
+}
+
+/// Error path: settling an already settled fine throws `SdkError` and prints no receipt.
+@Test func settlingASettledFineThrows() async throws {
+    let amount = Money(minorUnits: 2_500, currency: try #require(CurrencyCode(alpha3: "GBP")))
+    let inputs = lendingInputs(
+        amount: amount, payment: .failure(.conflict(code: ErrorCodes.invalidLoanTransition))
+    )
+    let wiring = FinesWiring(inputs: inputs, notifications: SilentNotifications())
+    let fineId = try FineId(validating: "fine-31st-Oct-2026-01")
+
+    await #expect(throws: SdkError.conflict(code: ErrorCodes.invalidLoanTransition)) {
+        _ = try await wiring.surface.settle(fineID: fineId)
+    }
+}
+
+/// Error path: a non-positive amount fails validation before any receipt is built.
+@Test func invalidFineIsRejected() async throws {
+    let amount = Money(minorUnits: 0, currency: try #require(CurrencyCode(alpha3: "GBP")))
+    let inputs = lendingInputs(amount: amount, payment: .failure(.unavailable))
+    let wiring = FinesWiring(inputs: inputs, notifications: SilentNotifications())
+    let fineId = try FineId(validating: "fine-31st-Oct-2026-02")
+
+    await #expect(throws: SdkError.invalidInput(code: ErrorCodes.validationFailed)) {
+        _ = try await wiring.surface.settle(fineID: fineId)
+    }
+}
+'''

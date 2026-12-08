@@ -1,0 +1,162 @@
+# ============================================================
+# DESIGN RULE: Fakes
+# ============================================================
+# Path: core/testing/src/main/kotlin/{project_package_path}/core/testing/fakes/.
+# Files: FakePreferencesRepository.kt, FakeClock.kt, RecordingLogger.kt.
+
+[metadata]
+rule_id = "fakes"
+layer = "testing"
+category = "fakes"
+severity = "error"
+applies_to = ["testing"]
+version = "1.0.0"
+
+[rule]
+name = "Fakes"
+description = """
+The app's own doubles implement its public ports in memory: FakePreferencesRepository (the
+preferences port), FakeClock (the kernel Clock) and RecordingLogger (the Logger, named for what it
+records). They hold MutableStateFlow state and a failNextWith switch, and no logic. The SDK's
+surface fakes are kotlin-sdk's, re-exported by :core:testing; the app writes none of them (L-50).
+"""
+
+[cross_cutting]
+inherit_from = ["_testing_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  "../_cross_cutting/patterns/sdk-access.toml",
+  "../_cross_cutting/layer-dependencies.toml",
+]
+
+[fakes_rules]
+app_ports_only = """
+A fake implements an app-owned port only: PreferencesRepository, Logger, the kernel Clock. The
+SDK surfaces are not app ports: their fakes (FakeCirculation, FakeTasks, FakeNotices, FakeAccess,
+FakeAccount, FakeOverlay, FakeDiagnostics and the lending-desk ones) belong to kotlin-sdk's
+:sdk:testing-android and are re-exported, never reimplemented (L-50).
+"""
+implements_public_interface = """
+A fake implements the same public interface a production class implements, with the Implements:
+section of class.toml naming it. A fake of an internal helper is a sign the helper should be tested
+through its public caller instead.
+"""
+mutable_state_flow_backing = """
+State is a MutableStateFlow the test can set and read, exposed through the interface's Flow or
+StateFlow. A fake that emits from a Channel or a callback makes the test time-dependent; the state
+is a value the test writes and the production code collects.
+"""
+fail_next_with = """
+A fake that can fail exposes `public fun failNextWith(error: Throwable)` for throwing ports such as
+`PreferencesRepository` (never `SdkError`, which is not a `Throwable`; SDK surface fakes in
+`:sdk:testing-android` return `Outcome.Err(SdkError)` instead). It arms the next call and then
+clears itself, driving the error path without a mocking framework so success resumes automatically.
+"""
+no_logic = """
+A fake returns what it was given and records what was called; it has no branching on business
+state, no retry, no delay and no second implementation of a rule. If a test needs behaviour, the
+test arranges the state; the fake stays a recorder.
+"""
+sdk_testing_android_reexported = """
+:core:testing declares api(project(":sdk:testing-android")) in its main source set, so a feature's
+testImplementation(:core:testing) sees the SDK's surface fakes without declaring
+:sdk:testing-android itself. The app never declares :sdk:testing, and no module outside
+:core:testing declares :sdk:testing-android in main (monorepo-layout.toml
+[forbidden_edges.core_testing_exception]).
+"""
+
+[test_expectations]
+files = ["FakePreferencesRepository.kt", "FakeClock.kt", "RecordingLogger.kt"]
+used_by = [
+  "viewmodels/*ViewModelTest.kt",
+  "datastore tests",
+  "mappers/formatters that take a Clock or Logger",
+]
+
+[quick_check]
+check = """
+✅ Implements only an app-owned port (preferences, Logger, Clock)?
+✅ No app-owned Fake{Surface}; the SDK fakes are re-exported (L-50)?
+✅ State is MutableStateFlow-backed and set by the test?
+✅ failNextWith arms exactly one call and clears itself?
+✅ No logic, no delay, no retry in the fake?
+✅ :core:testing declares :sdk:testing-android api; no other main source set does?
+"""
+
+[example]
+code = '''
+public class FakePreferencesRepository(
+    initial: AppPreferences = AppPreferences(),
+) : PreferencesRepository {
+
+    private val state = MutableStateFlow(initial)
+    override val preferences: Flow<AppPreferences> = state.asStateFlow()
+
+    private var nextFailure: Throwable? = null
+
+    public fun failNextWith(error: Throwable) {
+        nextFailure = error
+    }
+
+    override suspend fun setThemeMode(mode: ThemeMode) {
+        nextFailure?.let { nextFailure = null; throw it }
+        state.update { it.copy(themeMode = mode) }
+    }
+
+    override suspend fun setEnrolmentCompleted(completed: Boolean) {
+        nextFailure?.let { nextFailure = null; throw it }
+        state.update { it.copy(enrolmentCompleted = completed) }
+    }
+
+    override suspend fun setHapticsEnabled(enabled: Boolean) {
+        nextFailure?.let { nextFailure = null; throw it }
+        state.update { it.copy(hapticsEnabled = enabled) }
+    }
+
+    override suspend fun setLastTopLevelDestination(destination: TopLevelDestination) {
+        nextFailure?.let { nextFailure = null; throw it }
+        state.update { it.copy(lastTopLevelDestination = destination) }
+    }
+}
+
+public class RecordingLogger : Logger {
+
+    /** One recorded line; `fields` keeps the caller's order. */
+    public data class Entry(
+        val level: Level,
+        val event: String,
+        val fields: List<AppLogField>,
+    )
+
+    /** The four levels, so a test names the one it expects. */
+    public enum class Level { DEBUG, INFO, WARN, ERROR }
+
+    private val recorded = mutableListOf<Entry>()
+
+    /** The recorded entries, in call order. */
+    public fun entries(): List<Entry> = recorded.toList()
+
+    /** Empties the record between assertions. */
+    public fun clear() {
+        recorded.clear()
+    }
+
+    override fun debug(event: String, vararg fields: AppLogField) {
+        recorded += Entry(Level.DEBUG, event, fields.toList())
+    }
+
+    override fun info(event: String, vararg fields: AppLogField) {
+        recorded += Entry(Level.INFO, event, fields.toList())
+    }
+
+    override fun warn(event: String, vararg fields: AppLogField) {
+        recorded += Entry(Level.WARN, event, fields.toList())
+    }
+
+    override fun error(event: String, vararg fields: AppLogField) {
+        recorded += Entry(Level.ERROR, event, fields.toList())
+    }
+}
+'''

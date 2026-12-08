@@ -1,0 +1,213 @@
+# ============================================================
+# DESIGN RULE: Application Errors
+# ============================================================
+# Path: crates/{module}/application/src/errors/
+# Shared path: crates/shared/{module}/application/src/errors/
+# Files: application_error.rs -> ApplicationError, validation_error.rs -> ValidationError
+
+[metadata]
+rule_id = "application-error-types"
+layer = "application"
+category = "errors"
+applies_to = "application"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Application Errors"
+description = """
+One ApplicationError per module wraps the domain, port and contract errors with #[from] and adds
+the use-case outcomes the domain cannot know: RunNotFound, BudgetExhausted, ConsentRequired,
+Unauthenticated, CodeRefused, Unavailable, UpdateRequired, ProtocolMismatch, Rejected { code },
+Device, Policy { reason } and ShutDown. GatewayError is flattened by one hand-written From impl,
+never a Gateway(#[from]) variant. ValidationError is
+the one input-error shape, { field, message }, and Validation(Vec<ValidationError>) is the one
+input-failure variant. Every variant answers a registry code, and the presentation layer maps the
+error to one {Object}Error with the code kept verbatim.
+"""
+
+[cross_cutting]
+inherit_from = ["_application_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/error-handling/application-errors.toml",
+    "../_cross_cutting/error-handling/error-propagation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]
+
+# ============================================================
+# ERROR-SPECIFIC RULES
+# ============================================================
+
+[error_rules]
+module_level_error = "One ApplicationError per module in errors/application_error.rs; every handler, service, mapper and validator returns it"
+wraps_domain_errors = "#[from] for each {Aggregate}Error of the module and for RepositoryError, DecisionError and ActionExecutorError, so ? converts a domain or port error; GatewayError is not wrapped, its six host-visible shapes flatten through one hand-written From<GatewayError> for ApplicationError (application-errors.toml [not_wrapped])"
+wraps_validation = "The one input-failure variant is Validation(Vec<ValidationError>), with hand-written From<ValidationError> and From<Vec<ValidationError>> impls; a failed input check is a Validation, never a Rejected or an Internal"
+one_validation_shape = "Exactly one ValidationError shape: pub struct ValidationError { pub field: String, pub message: String } in errors/validation_error.rs, with ValidationError::new(field, message); there is no enum and no Vec<String>"
+use_case_variants = "RunNotFound, BudgetExhausted, ConsentRequired { purpose: SharingPurpose }, Unauthenticated (no device_token or an authenticated-route 401; the host runs login), CodeRefused (a PATH_SESSION_VERIFY 401: the host asks for the code again, never re-runs login), Unavailable, UpdateRequired { min_app_version }, ProtocolMismatch { min_app_version }, Rejected { code: ErrorCode } (a backend rejection kept verbatim: LOAN_LIMIT_REACHED, INVALID_LOAN_TRANSITION, RATE_LIMITED, ...) and ShutDown"
+error_code = "Every variant answers one registry constant through pub fn error_code(&self) -> ErrorCode; no ERR_* constant is defined under sdk/, and no variant carries a code invented locally"
+no_per_handler_enums = "A per-handler error enum co-located in a handler file is not required; add a variant to ApplicationError only when a use case needs one"
+derive_error = "Use #[derive(Debug, thiserror::Error)]; no anyhow, no Box<dyn Error>, no manual source chain"
+no_technical_strings = "No String variant carrying infrastructure text: a technical failure arrives already mapped to RepositoryError, DecisionError or ActionExecutorError, and a gateway failure is flattened by its one From impl"
+no_panic = "No unwrap, expect, panic!, unreachable! or slice indexing in an error path; a refused input returns Err"
+decision_internal = "DecisionError stays inside the cascade: the agent falls through or retries and never exports it; a run that cannot decide reports DECISION_UNAVAILABLE in its events"
+gateway_keeps_code = "GatewayError::Rejected { code } is preserved as Rejected { code }, so no business rejection collapses into Internal"
+unauthenticated = "A 401 TOKEN_EXPIRED or UNAUTHENTICATED outside PATH_SESSION_VERIFY makes the client clear both token copies and arrives as Unauthenticated; the host runs login again, and there is no refresh. On PATH_SESSION_VERIFY there is no token: the 401 is GatewayError::CodeRefused, kept as the distinct ApplicationError::CodeRefused with registry code UNAUTHENTICATED, and the host asks for the code again or starts a new login"
+update_required = "GatewayError::UpdateRequired becomes UpdateRequired { min_app_version } with code APP_UPDATE_REQUIRED, and GatewayError::ProtocolMismatch becomes the distinct ProtocolMismatch { min_app_version } with code PROTOCOL_UNSUPPORTED"
+
+[quick_check]
+check = """
+✅ One module-level ApplicationError, with #[from] for every domain and port error?
+✅ Is ValidationError the struct { field, message } and nothing else?
+✅ Does every variant answer a registry code through error_code()?
+✅ Is GatewayError::Rejected { code } kept verbatim?
+✅ Is DecisionError internal and never exported?
+✅ No anyhow, no Box<dyn Error>, no technical String and no panic?
+"""
+
+[example]
+code = """
+// crates/circulation/application/src/errors/application_error.rs
+use shared_api_domain::constants::{
+    ERR_APP_UPDATE_REQUIRED, ERR_BACKEND_UNAVAILABLE, ERR_BUDGET_EXHAUSTED, ERR_CONSENT_REQUIRED,
+    ERR_DEVICE_UNAVAILABLE, ERR_INVALID_LOAN_TRANSITION, ERR_POLICY_BLOCKED,
+    ERR_PROTOCOL_UNSUPPORTED,
+    ERR_RUN_NOT_FOUND, ERR_SHUT_DOWN, ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED,
+};
+use shared_api_domain::models::types::enums::SharingPurpose;
+use shared_gateway_domain::errors::GatewayError;
+use shared_kernel_domain::ErrorCode;
+use shared_step_domain::errors::DecisionError;
+use shared_step_domain::PolicyReason;
+
+use crate::errors::ValidationError;
+use circulation_domain::errors::{ActionExecutorError, CirculationRunError, RepositoryError};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("invalid input")]
+    Validation(Vec<ValidationError>),
+
+    #[error("a run rule was violated")]
+    Run(#[from] CirculationRunError),
+
+    #[error("storage failed")]
+    Repository(#[from] RepositoryError),
+
+    #[error("the decision cascade produced no acceptable decision")]
+    Decision(#[from] DecisionError),
+
+    #[error("policy blocked the action: {reason:?}")]
+    Policy {
+        reason: PolicyReason,
+    },
+
+    #[error("the host could not perform the action")]
+    Device,
+
+    #[error("the run does not exist")]
+    RunNotFound,
+
+    #[error("the step budget is exhausted")]
+    BudgetExhausted,
+
+    #[error("the consent purpose is not granted")]
+    ConsentRequired { purpose: SharingPurpose },
+
+    #[error("offline")]
+    Unavailable,
+
+    #[error("not authenticated")]
+    Unauthenticated,
+
+    #[error("the login code was refused")]
+    CodeRefused,
+
+    #[error("the app must be updated to {min_app_version}")]
+    UpdateRequired { min_app_version: String },
+
+    #[error("the protocol version is not supported")]
+    ProtocolMismatch { min_app_version: String },
+
+    #[error("rejected by the backend: {code}")]
+    Rejected { code: ErrorCode },
+
+    #[error("the core has shut down")]
+    ShutDown,
+}
+
+impl ApplicationError {
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            ApplicationError::Validation(_) => ERR_VALIDATION_FAILED,
+            ApplicationError::Run(error) => error.error_code(),
+            ApplicationError::Repository(error) => match error {
+                RepositoryError::NotFound => ERR_RUN_NOT_FOUND,
+                RepositoryError::Conflict => ERR_INVALID_LOAN_TRANSITION,
+                RepositoryError::Unavailable => ERR_DEVICE_UNAVAILABLE,
+            },
+            ApplicationError::Decision(error) => error.error_code(),
+            ApplicationError::Policy { reason } => match reason {
+                PolicyReason::SecretFieldOnScreen
+                | PolicyReason::PaymentConfirmationOnScreen
+                | PolicyReason::UntrustedTextIsInstruction
+                | PolicyReason::MissingSendMessageApproval
+                | PolicyReason::TargetOutOfBounds
+                | PolicyReason::UntrustedPackage => ERR_POLICY_BLOCKED,
+            },
+            ApplicationError::Device => ERR_DEVICE_UNAVAILABLE,
+            ApplicationError::RunNotFound => ERR_RUN_NOT_FOUND,
+            ApplicationError::BudgetExhausted => ERR_BUDGET_EXHAUSTED,
+            ApplicationError::ConsentRequired { .. } => ERR_CONSENT_REQUIRED,
+            ApplicationError::Unavailable => ERR_BACKEND_UNAVAILABLE,
+            ApplicationError::Unauthenticated | ApplicationError::CodeRefused => {
+                ERR_UNAUTHENTICATED
+            }
+            ApplicationError::UpdateRequired { .. } => ERR_APP_UPDATE_REQUIRED,
+            ApplicationError::ProtocolMismatch { .. } => ERR_PROTOCOL_UNSUPPORTED,
+            ApplicationError::Rejected { code } => *code,
+            ApplicationError::ShutDown => ERR_SHUT_DOWN,
+        }
+    }
+}
+
+impl From<GatewayError> for ApplicationError {
+    fn from(error: GatewayError) -> Self {
+        match error {
+            GatewayError::Unauthenticated => Self::Unauthenticated,
+            GatewayError::CodeRefused => Self::CodeRefused,
+            GatewayError::UpdateRequired { min_app_version } => {
+                Self::UpdateRequired { min_app_version }
+            }
+            GatewayError::ProtocolMismatch { min_app_version } => {
+                Self::ProtocolMismatch { min_app_version }
+            }
+            GatewayError::Rejected { code, retry_after_s: _ } => Self::Rejected { code },
+            GatewayError::Unavailable | GatewayError::MalformedResponse => Self::Unavailable,
+        }
+    }
+}
+
+impl From<ActionExecutorError> for ApplicationError {
+    fn from(_error: ActionExecutorError) -> Self {
+        Self::Device
+    }
+}
+
+impl From<ValidationError> for ApplicationError {
+    fn from(error: ValidationError) -> Self {
+        Self::Validation(vec![error])
+    }
+}
+
+impl From<Vec<ValidationError>> for ApplicationError {
+    fn from(errors: Vec<ValidationError>) -> Self {
+        Self::Validation(errors)
+    }
+}
+"""
+
+[anti_patterns]
+anyhow = "❌ fn handle(&self) -> anyhow::Result<()> -> ✅ Result<(), ApplicationError>"
+string_variant = "❌ Infrastructure(String) -> ✅ Repository(RepositoryError) and a redacted log in infrastructure"
+handler_enum = "❌ enum StartRunError { ... } -> ✅ ApplicationError, unless a use case truly needs a new variant"
+panic = "❌ .expect(\"must exist\") -> ✅ .ok_or(ApplicationError::RunNotFound)?"

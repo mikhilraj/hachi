@@ -1,0 +1,168 @@
+# ============================================================
+# CROSS-CUTTING RULE: Constants Placement
+# ============================================================
+# Applies to: ALL LAYERS (abi, native, verification, examples) and the toolchain pseudo-layer
+# Source: c-lib §7.2 (constants-placement), §4.7 (toolchain), §6.4 (no policy constants in C),
+# §2.1 (toolchain files are the one place for flags and pins).
+
+[metadata]
+rule_id = "constants-placement"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Every constant has one home chosen by what it constrains"
+description = """
+A constant is placed by the thing it constrains, not by where it is used. A value a host can
+see is a public #define rendered from a Rust `pub const` in `shared-cabi-presentation`. A
+compiler flag, a sanitizer flag or a tool pin is a line in `c/toolchain/` and nowhere else. A
+number a native feature uses is in that feature's constants header (deferred), a shared
+native constant is in a common support header, a test limit is in the harness, and a value an
+example demonstrates is a `static const` in that example. Duplicating a value, or defining a
+second constant for the same thing, is a violation even when the two agree today.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/folder-structures/repo.toml",
+]
+
+# ============================================================
+# PLACEMENT BY KIND
+# ============================================================
+
+[placement]
+public_define = """
+Kind: a status value, a vocabulary value, a limit, a field name or the ABI version that the C
+ABI exposes.
+Home: a Rust `pub const` in `shared-cabi-presentation`, spelled as the C name; cbindgen renders it
+as `#define {C_PREFIX}_{NAME} value` in `c/include/{project}_core.h`.
+Rule: never hand-write the #define, never write the number at a call site, and never declare
+a second constant in C for the same value.
+"""
+
+toolchain_lists = """
+Kind: compiler flags, sanitizer flags, C++ flags, warning sets and tool pins.
+Home: `c/toolchain/cflags.txt`, `cflags_werror.txt`, `cflags_sanitize.txt`, `cxxflags.txt`,
+`cflags_msvc.txt`, `cflags_msvc_werror.txt`, `ldflags_msvc.txt`, `cxxflags_msvc.txt`,
+`cflags_msvc_sanitize.txt`, `versions.txt`; the CMake minimum is `cmake_minimum_required` in
+`c/CMakeLists.txt`.
+Rule: one flag per line (dependencies/toolchain.toml [file_format]); a reader never filters a
+flag out of a list; no flag is spelled in a Rust or CMake source file.
+"""
+
+native_constants = """
+Kind: a frame size, a table length, a threshold, a Q-format shift or a coefficient used by
+one admitted feature (deferred).
+Home: `c/src/{feature}/{c_prefix}_native_{feature}_constants.h`.
+Rule: an integer as an anonymous `enum`, a native float as `static const float` with an `f`
+suffix (c/src only; no float or double crosses the ABI), a macro only when the preprocessor must
+see it; every number of the feature lives here.
+"""
+
+native_common = """
+Kind: a support value two or more features or units need (deferred).
+Home: the fixed common support headers `{c_prefix}_native_{support}.h` with `{support}` in
+status, span, compiler, checked, assert.
+Rule: a helper moves here only when a second feature needs it (organization/shared-vs-modules.toml);
+common never holds feature knowledge such as a sample rate, a frame size or a codec constant.
+"""
+
+verification = """
+Kind: a test limit, a case-specific value or a vector.
+Home: `c/tests/support/{c_prefix}_test.h` for a shared limit; the test file's own `static const`
+or a `static const` array for a vector.
+Rule: a vector literal is the data under test and may be written out; it is never a recording
+of real user data.
+"""
+
+examples = """
+Kind: a value or a key an example demonstrates.
+Home: a `static const` in the example's `main.c`; the `{PROJECT}_*` environment key names are
+read once into a static const.
+Rule: no credential, path, phone number or other PII; no limit that the header already defines.
+"""
+
+toolchain_versions = """
+Kind: a tool pin held neither by a lockfile nor by the file the tool itself reads.
+Home: `c/toolchain/versions.txt` (`clang_format_major`, `clang_tidy_major`, `msvc_major`,
+`windows_sdk`) and, for the CMake minimum, `cmake_minimum_required` in `CMakeLists.txt`.
+Rule: cbindgen is pinned by `sdk/Cargo.lock`, the NDK by the `_cross_target` generated/artefacts
+table; neither is repeated here (dependencies/toolchain-versions.toml).
+"""
+
+# ============================================================
+# DUPLICATION CHECKS
+# ============================================================
+
+[duplication_checks]
+one_home = "A value has one definition; a second #define, enum member or static const for it is a violation even when the values match."
+public_and_native = "A value that the ABI exposes is never redefined in c/src/; native code that needs it includes the public header? No: native code never includes the public header, so the value is passed in as a parameter or is part of the native feature's own constants, never a copy of an ABI constant."
+header_and_tests = "A test asserts against the header's #define, never against a copied number; test_layout.c's literal 16 and 8 are the assertion, not a second definition."
+toolchain_and_sources = "No C flag appears in a Rust source, a CMake source or a Makefile; both readers read the lists."
+version_and_readme = "A pin is not repeated in a README, a comment or a second file; the file the reader reads is the one source."
+divergence = "When two copies of a value are found, delete one and point every use at the survivor; never keep both in step by hand."
+
+[naming]
+public = "{C_PREFIX}_{NAME} (the Rust const has the same spelling; #[allow(non_upper_case_globals)])"
+native = "{C_PREFIX}_NATIVE_{FEATURE}_{NAME}"
+common = "{C_PREFIX}_NATIVE_{SUPPORT}_{NAME}"
+field = "Rust-side `const FIELD_{NAME}: &str` in shared-cabi-presentation (written into `{c_prefix}_error_detail_t.field`, a Rust-owned `{c_prefix}_buf_t`; never a C `#define`)"
+example = "lower-case snake_case for a static const; an upper-case #define only when the preprocessor must see it"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Where does this constant belong?"
+check = """
+✅ a host can see it -> public #define rendered from shared-cabi-presentation, never hand-written
+✅ it is a compiler, sanitizer or C++ flag -> c/toolchain/*.txt, one flag per line
+✅ it is a tool pin -> c/toolchain/versions.txt or cmake_minimum_required in CMakeLists.txt
+✅ one feature uses it -> that feature's constants header (deferred)
+✅ two features need it -> a common support header, only then
+✅ a test needs it -> the harness or the test file
+✅ an example shows it -> a static const in that example
+❌ the same value is defined twice
+❌ a status or vocabulary number is written in a body
+❌ a policy or business threshold is in C at all
+❌ a flag is spelled in Rust or CMake source
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ public: one Rust const in shared-cabi-presentation, rendered by cbindgen. */
+pub const {C_PREFIX}_ABI_VERSION: u32 = 2;
+/* c/include/{project}_core.h: #define {C_PREFIX}_ABI_VERSION 2 */
+
+/* ✅ field name: Rust-side const in shared-cabi-presentation, written into last_error_detail. */
+const FIELD_GOAL: &str = "goal";
+
+/* ✅ toolchain: the flag has one home. */
+/* c/toolchain/cflags.txt */
+-fvisibility=hidden
+
+/* ✅ native (deferred): the feature's constants header owns its numbers. */
+enum { {C_PREFIX}_NATIVE_VAD_FRAME_BYTES = 960 };
+
+/* ✅ example: a value the example demonstrates. */
+static const uint32_t max_frames = 50U;
+
+/* ❌ a second definition of the ABI version, in C. */
+#define {C_PREFIX}_ABI_VERSION 2
+
+/* ❌ a flag spelled in CMake source instead of read from the list. */
+add_compile_options(-Werror)
+
+/* ❌ a test copies a header limit instead of using it. */
+#define MAX_OUTLINE 262144
+'''

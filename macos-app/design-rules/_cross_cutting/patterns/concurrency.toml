@@ -1,0 +1,100 @@
+# ============================================================
+# DESIGN RULE: Main actor by default, structured tasks and cancellation that reaches the SDK
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.7, section 4.1,
+# section 5.3, section 7.2, section 8; S-4, D7; the blueprint's section 7.2 rule keys.
+# The scope: binds = ["macos-app"]; the cross-target naming rule is cited by path.
+
+[metadata]
+rule_id = "concurrency"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root", "testing"]
+version = "1.0.0"
+binds = ["macos-app"]
+
+[rule]
+name = "Main actor by default, structured tasks and cancellation that reaches the SDK"
+description = """
+The app and UI libraries default to MainActor. The Xcode UITests target uses nonisolated with
+explicit @MainActor XCTestCase subclasses. Background calls have explicit isolation. Work is structured: the Route's
+.task owns the model's task, and cancellation propagates from the view's lifetime to the SDK call.
+The SDK's two dispatch classes are honoured: an async surface is awaited in the model's task, and
+an AsyncSequence is consumed in a .task that ends with the view. Task.detached, DispatchQueue and
+an unstructured Task are banned, and every value crossing an isolation boundary is Sendable.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[isolation]
+default = "the app and UI libraries default to MainActor; the Xcode UITests target defaults to nonisolated and annotates XCTestCase subclasses @MainActor"
+explicit = "a nonisolated function is a decision with a reason; a background read uses an SDK surface that is already off the main actor"
+sendable = "a value crossing an isolation boundary is Sendable; @unchecked Sendable is banned"
+no_global = "no mutable global and no nonisolated(unsafe) state"
+
+[structured]
+owner = "the Route's .task starts the model's work and cancels it when the view disappears"
+child = "a child task is awaited in the same scope; a detached task has no cancellation path"
+no_detached = "Task.detached and DispatchQueue.* are banned"
+no_unstructured = "an unstructured Task is banned unless its handle is stored and cancelled by TestLifetime or the Route"
+timeout = "{Project}CoreCommon's withTimeout wraps a call that can hang; a bare Task.sleep is not a timeout"
+
+[task_lifetime]
+launch = "the model's first load starts in .task, not in init"
+cancel = "a cancelled read abandons its reply; it never assigns a stale state"
+late = "a late result after cancellation is dropped; the model compares its generation token"
+effect = "the effects stream is consumed in a second .task that ends with the view"
+
+[async_sequence]
+one_consumer = "an effects stream has one consumer; a state stream may have one observer in the shell"
+buffering = "the buffer policy is stated: .bufferingNewest(1) for a state, .unbounded for a one-shot effect"
+finish = "a stream finishes when its owner deinits; a leaked continuation is a finding"
+
+[sdk_dispatch]
+async_surface = "an async throws surface is awaited in the model's task; the model never wraps it in a continuation"
+stream_surface = "an SDK AsyncSequence is consumed with for await in the model's .task; no polling and no timer"
+no_actor = "the app creates no actor over an SDK surface; the SDK's actor is the actor"
+
+[invariant]
+statement = """
+A detached task, a DispatchQueue, an unstructured task with no cancellation, an @unchecked Sendable
+or a cancellation that does not reach the SDK call is a defect.
+"""
+
+[enforcement]
+compliance_scan = "Read every file under Sources and App for Task.detached, DispatchQueue, an unstructured Task, Task.sleep as a poll, @unchecked Sendable and a nonisolated declaration without a reason. Report the file and line."
+architecture_tests = "UnitTestShapeTests checks unit test structure and concurrency restrictions"
+review = "a nonisolated function is justified in the change, not in a comment"
+
+[quick_check]
+check = """
+✅ Is the UI target MainActor by default?
+✅ Is every task structured and cancellable?
+✅ Does cancellation reach the SDK call?
+✅ Is Task.detached absent?
+✅ Is every cross-boundary value Sendable?
+"""
+
+[example]
+code = '''
+func load() async {
+    state = .loading
+    do {
+        let renewal = try await loans.renew(loanId, days: days)
+        try Task.checkCancellation()
+        state = .review(mapper.map(renewal), acknowledged: false)
+    } catch is CancellationError {
+        return
+    } catch let error as SdkError {
+        state = .failed(message: ErrorMessageMapper().map(error), retryable: error.retryable)
+    } catch {
+        state = .failed(message: CoreUIStrings.genericError, retryable: false)
+    }
+}
+'''

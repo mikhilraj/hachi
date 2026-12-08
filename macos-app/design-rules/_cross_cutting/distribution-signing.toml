@@ -1,0 +1,132 @@
+# ============================================================
+# DESIGN RULE: Two release configurations, one app, no secret in the repo
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.8, section 7.2,
+# section 8; S-19, S-26; the rule key list of the blueprint's section 7.2.
+# The scope: binds = ["macos-app"]; the cross-target generated-artefact rule is cited by path.
+
+[metadata]
+rule_id = "distribution-signing"
+layer = "cross_cutting"
+category = "distribution-signing"
+severity = "error"
+applies_to = ["distribution", "composition_root"]
+version = "1.0.0"
+binds = ["macos-app"]
+
+[rule]
+name = "Two release configurations, one app, no secret in the repo"
+description = """
+Developer ID ships first and the Mac App Store configuration is designed from day one. Both
+release configurations use the same PRODUCT_BUNDLE_IDENTIFIER because a product ships one at a
+time; the MAS build is the same app with the sandbox entitlement and device control compiled out.
+The Developer ID flow archives, exports, submits with notarytool, waits, staples, and verifies with
+codesign and spctl. The MAS flow archives, exports with its own ExportOptions.plist and uploads
+with altool. Identities, team, profile, notary profile and the App Store Connect key are
+environment values; a script fails with a clear message when one is absent and never embeds a
+value.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]
+
+[configurations]
+debug = "Debug: Automatic signing with Apple Development; unhardened and unsandboxed; device control compiled in; a local .app"
+developer_id = "Release-DeveloperID: Developer ID Application; hardened runtime; secure timestamp; unsandboxed with the Apple Events exception; device control compiled in"
+mas = "Release-MAS: Apple Distribution; hardened runtime; the MAS provisioning profile; sandboxed; device control compiled out"
+same_identity = "all three write PRODUCT_BUNDLE_IDENTIFIER = {bundle_id}; the MAS build is the same app, not a second id"
+no_repo_secret = "a certificate, a profile, a team id, an API key and a password are never committed"
+
+[developer_id_flow]
+1 = """xcodebuild archive -configuration Release-DeveloperID with the workspace, scheme \
+and archive path"""
+2 = """xcodebuild -exportArchive with Distribution/DeveloperID/ExportOptions.plist \
+to produce build/export/{Project}.app"""
+3 = """ditto -c -k --keepParent build/export/{Project}.app build/notary-upload.zip \
+to create a temporary submission zip"""
+4 = """xcrun notarytool submit build/notary-upload.zip \
+--keychain-profile "${{PROJECT}_NOTARY_PROFILE}" --wait"""
+5 = """xcrun stapler staple build/export/{Project}.app (stapler supports .app/.dmg/.pkg only, \
+never .zip), then ditto -c -k --keepParent build/export/{Project}.app build/{Project}.zip \
+to produce the final stapled distributable archive"""
+6 = """codesign --verify --deep --strict and spctl --assess --type execute on \
+build/export/{Project}.app"""
+7 = "verify-release.sh records the result and fails a missing staple or a wrong bundle id"
+
+[mas_flow]
+1 = "xcodebuild archive -configuration Release-MAS"
+2 = "xcodebuild -exportArchive with Distribution/MAS/ExportOptions.plist and the provisioned profile"
+3 = "xcrun altool --upload-app with the App Store Connect API key id, issuer and .p8 path from the environment"
+4 = "no notarization: App Review performs the distribution checks"
+5 = "the account values are filled at scaffold/release time  [confirm] (S-26)"
+
+[signing_values]
+team = "{PROJECT}_DEVELOPMENT_TEAM, read by the xcconfig and the scripts"
+developer_identity = "Developer ID Application"
+distribution_identity = "Apple Distribution"
+notary_profile = "{PROJECT}_NOTARY_PROFILE"
+mas_profile = "{PROJECT}_MAS_PROFILE  # [confirm] (S-26)"
+asc_key = "{PROJECT}_ASC_KEY_ID, {PROJECT}_ASC_ISSUER_ID and {PROJECT}_ASC_KEY_PATH  # [confirm] (S-26)"
+no_log = "a script never echoes a key, a profile or a password; a failure names the missing variable, not its value"
+
+[release_gates]
+download_url = "{Project}DownloadURL is filled from {PROJECT}_DOWNLOAD_URL; empty by default  # [confirm] (S-26)"
+app_store_id = "{Project}AppStoreID is filled from {PROJECT}_APP_STORE_ID; empty by default  # [confirm] (S-26)"
+empty = "with both empty the update gate shows the minimum version and no action, and logs one field"
+tag = "a release tag runs release-devid.sh; a manual dispatch runs release-mas.sh; a failed gate stops the release"
+verify = "verify-release.sh checks the signature, the staple, the bundle id and the version before an upload"
+
+[notarization]
+developer_id = "xcrun notarytool submit --keychain-profile {PROJECT}_NOTARY_PROFILE --wait, then xcrun stapler staple"
+mas = "none: App Review performs the distribution checks"
+verify = "codesign --verify --deep --strict and spctl --assess --type execute"
+profile = "{PROJECT}_NOTARY_PROFILE, stored in the login keychain; never in the repo"
+
+[entitlements]
+developer_id = "com.apple.security.automation.apple-events = true only"
+mas = "only the four sandbox keys; Apple Events is forbidden"
+home = "folder-structures/build_logic.toml [entitlements]; sandbox-and-entitlements.toml states the behaviour"
+
+
+[invariant]
+statement = """
+A secret in the repo, a second bundle id, a release that skips the staple or a MAS upload that
+notarizes is a defect. The two scripts are the only release entry points.
+"""
+
+[enforcement]
+compliance_scan = "Read Config/, Distribution/ and scripts/. Report a committed secret, a second bundle id, a missing verification step, an identity in the wrong configuration and an unguarded notarization. Report the file and line."
+script = "scripts/verify-release.sh is the mechanical gate; scripts/release-devid.sh and release-mas.sh are the two flows"
+architecture_tests = "EntitlementTests checks the bundle id and the entitlement pair; the release scripts are reviewed"
+
+[quick_check]
+check = """
+✅ Are there exactly three configurations with one bundle id?
+✅ Does the Developer ID flow notarize, staple and verify?
+✅ Does the MAS flow upload without notarizing?
+✅ Is every secret an environment value?
+✅ Are the two release gates empty until configured?
+"""
+
+[example]
+code = '''
+#!/bin/zsh
+set -euo pipefail
+: "${{PROJECT}_NOTARY_PROFILE:?{PROJECT}_NOTARY_PROFILE must name the keychain profile}"
+xcodebuild archive -workspace {Project}.xcworkspace -scheme {project} \
+  -configuration Release-DeveloperID -archivePath build/{Project}.xcarchive
+xcodebuild -exportArchive -archivePath build/{Project}.xcarchive \
+  -exportOptionsPlist Distribution/DeveloperID/ExportOptions.plist \
+  -exportPath build/export
+ditto -c -k --keepParent build/export/{Project}.app build/notary-upload.zip
+xcrun notarytool submit build/notary-upload.zip \
+  --keychain-profile "${{PROJECT}_NOTARY_PROFILE}" --wait
+xcrun stapler staple build/export/{Project}.app
+rm -f build/notary-upload.zip
+ditto -c -k --keepParent build/export/{Project}.app build/{Project}.zip
+'''

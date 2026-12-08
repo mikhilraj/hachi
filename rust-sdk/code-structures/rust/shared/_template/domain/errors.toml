@@ -1,0 +1,1864 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "errors"
+layer = "domain"
+description = "Domain error types: one {Aggregate}Error per aggregate (business rule violations only), the module's technical-free port error RepositoryError, and the contract errors a stage returns; no error ever carries technical text"
+rust_type = "enum"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One enum per aggregate: errors/{aggregate}_error.rs -> {Aggregate}Error,
+# re-exported from errors/mod.rs (pub use {aggregate}_error::{Aggregate}Error;).
+# The port error lives beside it: errors/repository_error.rs -> RepositoryError.
+# A contract error lives in the module that owns the contract:
+# errors/decision_error.rs -> DecisionError.
+# A single catch-all DomainError is an anti-pattern and is never generated.
+name_pattern = "{Aggregate}Error"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# thiserror derives Display + std::error::Error. No serde derives on
+# domain errors: the gateway maps to DTOs, and the presentation crate maps to
+# the UniFFI {Object}Error. No Clone bound is added here: an error that
+# names a repository failure is not required to be Clone.
+standard = ["Debug", "PartialEq", "Eq"]
+serde = []
+custom = ["thiserror::Error"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "error_code"
+visibility = "pub"
+signature = "pub fn error_code(&self) -> ErrorCode"
+description = "Returns the one registry code of this variant (shared_api_domain::ERR_*, never a local constant); present on every client-observable aggregate and contract error"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain and
+# shared_api_domain / shared_{module}_domain crates. thiserror is the one
+# external crate every layer may depend on directly (its derive output names
+# ::thiserror:: paths, so it cannot sit behind an owner crate); it is used by
+# path in the derive. ErrorCode and the ERR_* constants come from
+# shared_api_domain; no ERR_* constant is defined under sdk/.
+[imports]
+std = []
+external = ["shared_api_domain::{ErrorCode, ERR_DECISION_UNAVAILABLE, ERR_BACKEND_UNAVAILABLE, ERR_VALIDATION_FAILED}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use catalogue_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/errors/"
+use_comment_structure = true
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/step/domain/src/errors/route_error.rs
+//
+// One {Aggregate}Error per aggregate, re-exported from errors/mod.rs:
+//     pub mod repository_error;
+//     pub mod route_error;
+//
+//     pub use repository_error::RepositoryError;
+//     pub use route_error::RouteError;
+//
+// RouteError lives in shared-step-domain beside RouteSteps so shared-step-domain
+// and catalogue-domain share one route-invariant vocabulary without any
+// shared -> business crate inversion. Business variants only: no technical or
+// infrastructure variant and no variant carrying a technical message String.
+// Persistence failures are the port error RepositoryError
+// (errors/repository_error.rs), never a variant of RouteError. thiserror derives
+// Display and std::error::Error; `#[from]` on a wrapped error also provides
+// source() chaining.
+
+use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
+
+/*
+Purpose: RouteError is the single error enum of the Route aggregate
+(errors/route_error.rs in the routes module's domain crate, derived with thiserror::Error): a
+saved route is built, replayed and appended to, and every operation that would break one of its
+rules returns Result<T, RouteError>. It names each way a route can be malformed: it has no step,
+it has more steps than the device may replay, or its step indices are not the contiguous sequence
+the replay loop walks. Keeping the error in the routes module means CirculationRunError never grows
+route variants and each module owns its own failure vocabulary; a missing route is not an error
+at all (RouteRepository::find_by_key returns Ok(None)), so no NotFound variant exists here.
+
+Error Categories:
+- Missing Content: The route has no step (Empty)
+- Size Limits: The route would hold more steps than a device run may replay (TooManySteps)
+- Ordering Invariants: The step indices are not contiguous from zero
+  (NonContiguousStepIndex)
+
+Business Implications:
+- Keeps an empty or padded route out of the encrypted store
+- Bounds the replay work one recorded route can ask of a later run
+- Guarantees that a replayed route has a step for every index the loop asks for
+- Leaves screen mismatches to replay as a normal miss, never as an error
+
+Recovery Guidance:
+- Missing content: Record at least one step before saving the route
+- Size limits: Split the route, or let the server-side task drive the screen instead
+- Ordering invariants: Re-record the route; appending a step is the only supported edit
+
+Usage Context:
+- Route::new and Route::append_step, the aggregate's only constructors
+- RouteRepository::save, which stores a route only after the aggregate accepted it
+- The routes application service, which wraps the error in its ApplicationError
+
+Variants:
+`Empty`: The route has no step - a route that replays nothing is refused
+`TooManySteps`: The route would exceed the device replay limit - carries the limit (max)
+`NonContiguousStepIndex`: A step index breaks the 0, 1, 2, ... sequence - carries the index
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RouteError {
+    /// The route has no step
+    #[error("a route needs at least one step")]
+    Empty,
+
+    /// The route would hold more steps than a device run may replay
+    #[error("a route may hold at most {max} steps")]
+    TooManySteps { max: u32 },
+
+    /// A step index breaks the contiguous sequence
+    #[error("route step indices must be contiguous from zero, got {index}")]
+    NonContiguousStepIndex { index: u32 },
+
+    /// The route body does not match the offered task and step binding
+    #[error("route binding does not match the offered task and step")]
+    WrongBinding,
+}
+
+/*
+Purpose: Gives every RouteError variant the one registry code a client may observe next to the
+message thiserror derives from its #[error] attribute. The three variants are all edge-validation
+failures of a malformed route, so each returns the registry's VALIDATION_FAILED code, whose
+constant is shared_api_domain::ERR_VALIDATION_FAILED; the message says which rule broke. Codes
+are stable and never deleted: rewording a message changes nothing, and a client renders its text
+from this code through its own string resources (D13). The impl adds no data: the variant's
+fields are all a caller needs to build a corrected route.
+
+Error Context:
+- TooManySteps carries the limit and NonContiguousStepIndex the index, so a caller can report
+  the exact rule
+- The code names the failure class without any user content, so it is safe to log
+
+Conversion Logic:
+- Display and std::error::Error are derived by thiserror from each variant's #[error] message
+- catalogue-application's ApplicationError wraps RouteError with #[from], keeping the variant and
+  its code
+- No HTTP status mapping here: the SDK has no HTTP server; the code reaches the host only
+  through the presentation error
+
+User Messaging:
+- Messages state the broken rule in plain words and carry no id, storage or stack-trace text
+- The host renders its text from the code, never from the message
+
+Methods Overview:
+`error_code()`: Returns ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl RouteError {
+    /*
+    Purpose: Returns the stable registry code of this route failure for logs, the presentation error
+    and the host's choice of message. The code identifies the failure class independently of the
+    message text, so operators can count malformed routes and rewording changes nothing; it is a
+    registry constant shared with every other target, never a string spelled here.
+
+    Algorithm: One match arm per variant; every arm returns ERR_VALIDATION_FAILED
+
+    Error Handling: Cannot fail - returns a registry constant for every variant
+
+    Side Effects: None - read-only operation
+
+    Pre/Post Conditions:
+    Pre: a RouteError value exists
+    Post: the returned code depends only on the failure class, never on the variant's data
+
+    Performance: O(1) - simple pattern match, no allocation
+
+    Parameters:
+    `&self`: The error whose code is requested
+
+    Returns:
+    `ErrorCode`: ERR_VALIDATION_FAILED, the registry's edge-validation code
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Empty
+            | Self::TooManySteps { .. }
+            | Self::NonContiguousStepIndex { .. }
+            | Self::WrongBinding => ERR_VALIDATION_FAILED,
+        }
+    }
+}
+
+// crates/catalogue/domain/src/errors/repository_error.rs
+//
+// The module's domain-owned, technical-free port error (one per module).
+// Repository traits return Result<T, RepositoryError>; the module's other
+// infrastructure-implemented contracts reuse it. Infrastructure maps the
+// database error onto these three variants and logs the technical detail
+// through shared_observability_infrastructure - it never puts technical text into a variant.
+// The application layer wraps it with #[from] (ApplicationError::Repository).
+
+/*
+Purpose: RepositoryError is the routes module's one port error
+(errors/repository_error.rs): the failure of a repository or of another infrastructure-implemented
+port, free of technical detail. It belongs to no aggregate; repository traits return
+Result<T, RepositoryError>, and a missing route is Ok(None), not a variant. Its three variants say
+only what the domain can act on: the record does not exist, the record changed by another write,
+or the store cannot be reached. The SQLite adapter maps rusqlite and SQLCipher errors onto them and
+logs the technical detail through shared_observability_infrastructure, so no variant ever carries
+technical text.
+It deliberately has no error_code method: the registry has no generic not-found, conflict or
+unavailable code, and a port failure is not client-observable; the application maps it to the
+registry code of the operation that failed.
+
+Error Categories:
+- Missing Data: The requested record does not exist (NotFound)
+- Concurrency Conflicts: The record changed by another write (Conflict)
+- Availability Failures: The store could not be reached or the operation could not complete
+  (Unavailable)
+
+Business Implications:
+- Keeps technical failures out of the business error enums
+- Lets a use case answer "not found" or "conflict" without knowing the database
+- Keeps SQL, table names and driver messages out of user-visible errors
+
+Recovery Guidance:
+- Missing data: Report the record as not found; retrying does not help
+- Concurrency conflicts: Reload the record and repeat the change
+- Availability failures: Retry later; the adapter's log holds the technical cause
+
+Usage Context:
+- Every repository trait of the routes module (find, save, delete)
+- The module's other infrastructure-implemented ports
+- Application services, which wrap it as ApplicationError::Repository
+
+Variants:
+`NotFound`: The requested record does not exist
+`Conflict`: The record changed by another write (an optimistic-concurrency loss)
+`Unavailable`: The backing store could not be reached or the operation could not complete
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    /// The requested record does not exist
+    #[error("record not found")]
+    NotFound,
+
+    /// The record changed by another write (an optimistic-concurrency loss)
+    #[error("record was changed by another write")]
+    Conflict,
+
+    /// The backing store could not be reached or the operation could not complete
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+
+/*
+Purpose: Names the three port failures for the application layer's mapping and for a log line,
+without inventing a registry code the registry does not define. The application maps NotFound,
+Conflict and Unavailable to the code of the operation that failed (for example RUN_NOT_FOUND for a
+missing run, the app's refused-transition code for a concurrent write, OFFLINE for an unreachable
+store); this impl only
+classifies the failure and never logs the technical cause, which the adapter already logged.
+
+Error Context:
+- The variants carry no data: the adapter logs the technical detail and keeps it out of the error
+- The classification is all the layers above receive
+
+Conversion Logic:
+- Display and std::error::Error come from #[derive(thiserror::Error)] and the #[error] messages
+- The application ApplicationError wraps it with #[from]
+- The application's one mapping chooses an operation-specific registry code
+
+User Messaging:
+- Messages are short and neutral ("record not found", "storage is unavailable")
+- No query, table name, connection string or driver text ever reaches a message
+
+Methods Overview:
+`kind()`: Returns "not_found", "conflict" or "unavailable" for logs and the application mapping
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl RepositoryError {
+    /*
+    Purpose: Returns a stable lower-case kind for the application's error mapping and for the one
+    redacted log line an adapter may add. The kind is a classification, not a registry code: the
+    registry has no generic port code, so the application chooses the code of the operation that
+    failed. Keeping the kind here means no caller matches on the three variants to build a log
+    field.
+
+    Algorithm: One match arm per variant returning a static string
+
+    Error Handling: Cannot fail - returns a static string for every variant
+
+    Side Effects: None - read-only operation
+
+    Pre/Post Conditions:
+    Pre: a RepositoryError value exists
+    Post: the kind is one of "not_found", "conflict" or "unavailable"
+
+    Performance: O(1) - simple pattern match, no allocation
+
+    Parameters:
+    `&self`: The port error whose kind is requested
+
+    Returns:
+    `&'static str`: "not_found", "conflict" or "unavailable"
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+// crates/shared/step/domain/src/errors/decision_error.rs
+//
+// A contract error: the failure of DecisionService, the stage that turns a
+// screen, an outline and the recent steps into one Decision. It lives beside
+// the contract, in shared-step-domain, so the trait can name it. It is internal to
+// the decision cascade - the agent falls through to the next tier or retries -
+// and is never exported as such; a run that cannot decide ends with the
+// registry code DECISION_UNAVAILABLE.
+
+use shared_api_domain::{ErrorCode, ERR_BACKEND_UNAVAILABLE, ERR_DECISION_UNAVAILABLE};
+
+/*
+Purpose: DecisionError is the failure of the DecisionService contract
+(errors/decision_error.rs in shared-step-domain, beside the trait): the cascade could produce no
+decision, it produced one below the acceptance confidence, or the backend tier could not be
+reached. The type is internal to the cascade. The agent treats NoDecision and LowConfidence as a
+fall-through to the next tier, and Unavailable as a retryable backend failure; a run that exhausts
+the cascade ends with the registry code DECISION_UNAVAILABLE and never exports this error. Keeping
+the variant list here, next to the contract, means no other module reconstructs the cascade's
+failure vocabulary.
+
+Error Categories:
+- No Answer: No tier produced a decision (NoDecision)
+- Low Confidence: The best answer fell below the acceptance threshold (LowConfidence)
+- Availability: The backend decision route could not be reached (Unavailable)
+
+Business Implications:
+- A run never executes an action the cascade was not confident about
+- A backend outage delays a run instead of guessing
+- The host sees one code, DECISION_UNAVAILABLE, never an internal cascade state
+
+Recovery Guidance:
+- No answer: Let the agent try the next tier, then report DECISION_UNAVAILABLE
+- Low confidence: Fall through; never lower the threshold to force an answer
+- Availability: Retry with backoff; the run stays Running until its budget ends
+
+Usage Context:
+- DecisionService implementations (cache, rule, route and backend tiers)
+- DecideStepApplicationService, which composes the tiers
+- RunCirculationApplicationService, which falls through or ends the run
+
+Variants:
+`NoDecision`: No tier produced a decision
+`LowConfidence`: The best answer was below CONFIDENCE_ACCEPT_PER_MILLE
+`Unavailable`: The backend decision route could not be reached
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DecisionError {
+    /// No tier produced a decision
+    #[error("no decision could be produced")]
+    NoDecision,
+
+    /// The best answer was below the acceptance threshold
+    #[error("the best decision was below the confidence threshold")]
+    LowConfidence,
+
+    /// The backend decision route could not be reached
+    #[error("the decision backend is unavailable")]
+    Unavailable,
+}
+
+/*
+Purpose: Gives the cascade's two terminal failures their registry code and keeps an unavailable
+backend distinguishable from a confident miss. NoDecision and LowConfidence both end a run as
+DECISION_UNAVAILABLE, because the host needs one code for "the run could not decide" and not the
+cascade's internal state; Unavailable maps to BACKEND_UNAVAILABLE, which tells the agent to retry
+until the run's budget ends. The code is read only after the cascade is exhausted, so the agent
+can fall through without mapping anything.
+
+Error Context:
+- No variant carries data: the cascade's per-tier reasons are logged as allow-listed fields
+- The registry code is chosen at the end of the cascade, not on every step
+
+Conversion Logic:
+- Display and std::error::Error come from #[derive(thiserror::Error)] and the #[error] messages
+- the consuming application's ApplicationError wraps DecisionError with #[from]
+- The run's terminal event carries DECISION_UNAVAILABLE, never this error's Display text
+
+User Messaging:
+- Messages are internal diagnostics; the host renders its text from the registry code
+- No screen content, element id or backend body ever reaches a message
+
+Methods Overview:
+`error_code()`: Returns ERR_DECISION_UNAVAILABLE for NoDecision and LowConfidence, and
+ERR_BACKEND_UNAVAILABLE for Unavailable
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl DecisionError {
+    /*
+    Purpose: Returns the registry code of this cascade failure: DECISION_UNAVAILABLE for a
+    confident miss and BACKEND_UNAVAILABLE for an unreachable backend, so the agent can retry the
+    retryable case and end the run on the terminal one. The mapping is here, beside the contract,
+    so no caller reconstructs it from the variants.
+
+    Algorithm: One match arm per variant; two share ERR_DECISION_UNAVAILABLE
+
+    Error Handling: Cannot fail - returns a registry constant for every variant
+
+    Side Effects: None - read-only operation
+
+    Pre/Post Conditions:
+    Pre: a DecisionError value exists
+    Post: the code depends only on the variant
+
+    Performance: O(1) - simple pattern match, no allocation
+
+    Parameters:
+    `&self`: The cascade error whose code is requested
+
+    Returns:
+    `ErrorCode`: ERR_DECISION_UNAVAILABLE or ERR_BACKEND_UNAVAILABLE
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::NoDecision | Self::LowConfidence => ERR_DECISION_UNAVAILABLE,
+            Self::Unavailable => ERR_BACKEND_UNAVAILABLE,
+        }
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE SDK's CONTRACT AND DEVICE ERRORS
+# ============================================================
+[examples.contract_and_device_errors]
+example = """
+// crates/shared/gateway/domain/src/errors/gateway_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{
+    ERR_APP_UPDATE_REQUIRED, ERR_BACKEND_UNAVAILABLE, ERR_PROTOCOL_UNSUPPORTED, ERR_UNAUTHENTICATED,
+};
+
+/*
+Purpose: GatewayError is the one error the gateway's ports return to the application: the backend
+is unreachable, refused the login code, demands an app update or a protocol match, rejected the
+request with a registry code, answered without a token, or sent a body that could not be decoded.
+It carries no reqwest type, status code or header map; those are the adapter's and it logs them
+redacted. Rejected keeps the backend's ErrorCode verbatim.
+
+Variants:
+- Unauthenticated: no device token is stored, or the backend answered 401
+- CodeRefused: PATH_SESSION_VERIFY refused the login code; no token existed to clear
+- Rejected { code, retry_after_s }: any other registry code, kept verbatim; retry_after_s is
+  Some only for a 429 with Retry-After
+- Unavailable: the backend is unreachable
+- UpdateRequired { min_app_version }: the 426 APP_UPDATE_REQUIRED answer
+- ProtocolMismatch { min_app_version }: the 426 PROTOCOL_UNSUPPORTED answer
+- MalformedResponse: the body could not be decoded
+
+Business Implications:
+- A rejection is never collapsed into a transport error
+- The two 426 meanings stay apart, so the host shows the right screen
+
+Usage Context:
+- SessionGateway, DecisionGateway, LoanGateway, MembersGateway, PlanGateway and ReportGateway
+- HttpsBackendClient and the gateway adapters
+- The presentation From<ApplicationError> maps it to the object error
+
+Methods Overview:
+`error_code()`: the one registry code of the variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GatewayError {
+    /// No device token is stored, or the backend answered 401
+    #[error("no device token is stored")]
+    Unauthenticated,
+
+    /// PATH_SESSION_VERIFY refused the login code; no token existed to clear
+    #[error("the login code was refused")]
+    CodeRefused,
+
+    /// Any other registry code the backend sent, kept verbatim
+    #[error("the server rejected the request with {code}")]
+    Rejected {
+        /// The registry code the backend sent, verbatim
+        code: ErrorCode,
+        /// The Retry-After of a 429, when the backend sent one
+        retry_after_s: Option<u32>,
+    },
+
+    /// The backend is unreachable
+    #[error("the backend is unreachable")]
+    Unavailable,
+
+    /// The app must be updated
+    #[error("the app must be updated")]
+    UpdateRequired {
+        /// The minimum app version the handshake stored
+        min_app_version: String,
+    },
+
+    /// The protocol version is not supported
+    #[error("the protocol version is not supported")]
+    ProtocolMismatch {
+        /// The minimum app version the handshake stored
+        min_app_version: String,
+    },
+
+    /// The response body could not be decoded
+    #[error("the response could not be decoded")]
+    MalformedResponse,
+}
+
+impl GatewayError {
+    /// Returns the one registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Unauthenticated | Self::CodeRefused => ERR_UNAUTHENTICATED,
+            Self::Rejected { code, .. } => *code,
+            Self::Unavailable | Self::MalformedResponse => ERR_BACKEND_UNAVAILABLE,
+            Self::UpdateRequired { .. } => ERR_APP_UPDATE_REQUIRED,
+            Self::ProtocolMismatch { .. } => ERR_PROTOCOL_UNSUPPORTED,
+        }
+    }
+}
+
+// crates/circulation/domain/src/errors/action_executor_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_DEVICE_UNAVAILABLE, ERR_INTERNAL, ERR_UNAUTHENTICATED};
+
+/*
+Purpose: ActionExecutorError is the error of both ScreenSource and ActionExecutor: the five
+business failures of the host's KioskControllerError, mirrored variant for variant as fieldless
+domain variants so the adapter maps one-for-one, logs any redacted technical detail in
+infrastructure/wiring, and invents no information. A vanished target is
+ActionOutcome::TargetMissing,
+never an error.
+
+Variants:
+- Denied: the host lacks the permission the action needs
+- Unsupported: the capability does not exist on this device or API level
+- Interrupted: the service or window was momentarily unavailable
+- TimedOut: the callback did not return within CALLBACK_TIMEOUT_MS
+- Unexpected: a foreign exception crossed the callback boundary
+
+Business Implications:
+- A vanished target never fails the run
+- A host failure is typed, so the run reports it without inventing text
+
+Usage Context:
+- ScreenSource::capture and ActionExecutor::perform
+- KioskControllerAdapter maps KioskControllerError one-for-one
+
+Methods Overview:
+`error_code()`: the one registry code of the variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActionExecutorError {
+    /// The host lacks the permission the action needs
+    #[error("the host denied the action")]
+    Denied,
+
+    /// The capability does not exist on this device or API level
+    #[error("the capability is unsupported on this device")]
+    Unsupported,
+
+    /// The service or window was momentarily unavailable
+    #[error("the action was interrupted")]
+    Interrupted,
+
+    /// The callback did not return within CALLBACK_TIMEOUT_MS
+    #[error("the host callback timed out")]
+    TimedOut,
+
+    /// A foreign exception crossed the callback boundary
+    #[error("the host failed unexpectedly")]
+    Unexpected,
+}
+
+impl ActionExecutorError {
+    /// Returns the one registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Denied => ERR_UNAUTHENTICATED,
+            Self::Unsupported | Self::Interrupted | Self::TimedOut => ERR_DEVICE_UNAVAILABLE,
+            Self::Unexpected => ERR_INTERNAL,
+        }
+    }
+}
+
+// crates/circulation/domain/src/errors/circulation_run_error.rs
+use shared_api_domain::{
+    ErrorCode, ERR_BUDGET_EXHAUSTED, ERR_INVALID_LOAN_TRANSITION, ERR_POLICY_BLOCKED,
+    ERR_VALIDATION_FAILED,
+};
+use shared_common_domain::errors::GoalTextError;
+use shared_common_domain::models::types::enums::RunStatus;
+
+/*
+Purpose: CirculationRunError is the one error CirculationRun raises: the run is not in Running
+status, a requested status transition is invalid, the step budget is exhausted, the policy blocked
+the action, or the run goal failed GoalText validation.
+
+Variants:
+- NotRunning { status }: the run is not currently in Running status
+- InvalidTransition { from, to }: the requested lifecycle transition is not allowed
+- BudgetExhausted: the step budget is exhausted
+- PolicyBlocked: the policy blocked the action
+- InvalidGoal(GoalTextError): the run goal failed GoalText validation
+
+Business Implications:
+- A run that cannot continue says why, without a technical string
+- PolicyBlocked carries the policy stage's outcome, never screen text
+
+Usage Context:
+- CirculationRun's start, transition, park_on_approval and record_step methods
+- ApplicationError::Run(#[from] CirculationRunError)
+
+Methods Overview:
+`error_code()`: the one registry code of the variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CirculationRunError {
+    /// The run is not in Running status
+    #[error("run is not Running (it is {status:?})")]
+    NotRunning {
+        /// The current run status
+        status: RunStatus,
+    },
+
+    /// The requested lifecycle transition is not allowed
+    #[error("a run cannot move from {from:?} to {to:?}")]
+    InvalidTransition {
+        /// The current run status
+        from: RunStatus,
+        /// The requested target status
+        to: RunStatus,
+    },
+
+    /// The step budget is exhausted
+    #[error("the step budget is exhausted")]
+    BudgetExhausted,
+
+    /// The policy blocked the action
+    #[error("the policy blocked the action")]
+    PolicyBlocked,
+
+    /// The run goal failed GoalText validation
+    #[error("the run goal is invalid")]
+    InvalidGoal(#[from] GoalTextError),
+}
+
+impl CirculationRunError {
+    /// Returns the one registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::NotRunning { .. } | Self::InvalidTransition { .. } => ERR_INVALID_LOAN_TRANSITION,
+            Self::BudgetExhausted => ERR_BUDGET_EXHAUSTED,
+            Self::PolicyBlocked => ERR_POLICY_BLOCKED,
+            Self::InvalidGoal(_) => ERR_VALIDATION_FAILED,
+        }
+    }
+}
+
+// crates/shared/screen/domain/src/errors/screen_snapshot_error.rs
+use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
+
+/*
+Purpose: ScreenSnapshotError is the screen module's one error: a tree over the node cap or the
+depth cap, an empty tree, a child index outside the node list, or an outline over its entry or
+byte cap. A refusal keeps the tree unchanged; nothing is trimmed silently.
+
+Variants:
+- TooManyNodes { actual, max }: the node count crossed DEVICE_MAX_TREE_NODES
+- EmptyTree: the host returned no nodes
+- TooDeep { actual, max }: a root-to-leaf path crossed DEVICE_MAX_TREE_DEPTH
+- InvalidChildIndex { index }: a child index does not name a node in the host list
+- OutlineOverflow: the outline crossed its entry or byte cap
+
+Business Implications:
+- One hostile or broken host cannot exhaust the device's memory
+- The outline and the fingerprint always describe the screen the user sees
+
+Usage Context:
+- UiNodeTree, UiNodeTree::add_root and OutlineBuilder
+- AccessibilityTreeMapper maps it to an application error
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScreenSnapshotError {
+    /// The node count crossed DEVICE_MAX_TREE_NODES
+    #[error("the tree has {actual} nodes, above the cap of {max}")]
+    TooManyNodes {
+        /// The observed node count
+        actual: usize,
+        /// The device cap
+        max: usize,
+    },
+
+    /// The host returned no nodes
+    #[error("the screen tree is empty")]
+    EmptyTree,
+
+    /// A root-to-leaf path crossed DEVICE_MAX_TREE_DEPTH
+    #[error("the tree is {actual} levels deep, above the cap of {max}")]
+    TooDeep {
+        /// The observed depth
+        actual: usize,
+        /// The device cap
+        max: usize,
+    },
+
+    /// A child index does not name a node in the host list
+    #[error("child index {index} is outside the host node list")]
+    InvalidChildIndex {
+        /// The out-of-range child index
+        index: u16,
+    },
+
+    /// The outline crossed its entry or byte cap
+    #[error("the outline crossed its device cap")]
+    OutlineOverflow,
+}
+
+impl ScreenSnapshotError {
+    /// Returns the registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/shared/screen/domain/src/errors/scanner_error.rs
+use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
+
+/*
+Purpose: ScannerError is the scanner module's one error: a screenshot over the long-edge cap, a
+stride below the format's pixel width, a geometry multiplication that overflows, or a byte length
+that does not match the declared geometry. ScreenshotMapper owns the long-edge check because the
+cap is shared with the callback that instructs the host; PixelBuffer owns the geometry check.
+
+Variants:
+- ImageTooLarge { long_edge, max }: the long edge crossed MAX_SCREENSHOT_LONG_EDGE_PX
+- BadStride { stride, width }: the stride is below width x bytes_per_pixel
+- BufferSizeOverflow: stride x height overflowed usize
+- WrongBufferLength { actual, expected }: the byte length does not match the geometry
+
+Business Implications:
+- A malformed screenshot is refused before Rust allocates on its declared size
+- The host gets a typed reason, never a panic
+
+Usage Context:
+- ScreenshotMapper and PixelBuffer::new
+- The scanner service's caller, which reports the error as a step error
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScannerError {
+    /// The long edge crossed MAX_SCREENSHOT_LONG_EDGE_PX
+    #[error("the screenshot's long edge is {long_edge} px, above the cap of {max}")]
+    ImageTooLarge {
+        /// The observed long edge in pixels
+        long_edge: u32,
+        /// The cap in pixels
+        max: u32,
+    },
+
+    /// The stride is below width x bytes_per_pixel
+    #[error("the stride {stride} is below the width {width} times the pixel width")]
+    BadStride {
+        /// The declared stride
+        stride: u32,
+        /// The declared width
+        width: u32,
+    },
+
+    /// Stride x height overflowed usize
+    #[error("the declared buffer size overflows")]
+    BufferSizeOverflow,
+
+    /// The byte length does not match the declared geometry
+    #[error("the buffer has {actual} bytes, expected {expected}")]
+    WrongBufferLength {
+        /// The observed byte length
+        actual: usize,
+        /// The declared stride x height
+        expected: usize,
+    },
+}
+
+impl ScannerError {
+    /// Returns the registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: VALUE-OBJECT, TREE, STORAGE AND SAMPLE ERRORS
+# ============================================================
+[examples.value_object_and_tree_errors]
+example = """
+// crates/shared/common/domain/src/errors/goal_text_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: GoalTextError is the one error GoalText::new returns: empty text, text over the character
+cap, a control character, or a Unicode bidi override. The variants mirror the checks in
+GoalText::new and carry only what a caller can act on, so a refused goal never becomes a String
+error.
+
+Variants:
+- Empty: the trimmed text is empty
+- TooLong { max }: the text crossed MAX_GOAL_CHARS
+- ControlCharacter: the text carries a forbidden control character
+- BidiOverride: the text carries a Unicode bidi override or isolate
+
+Business Implications:
+- A goal is always bounded and single-line before a run starts
+- A refused goal is reported by rule, never by a technical message
+
+Usage Context:
+- GoalText::new and the command and instruction boundaries that build a goal
+- RunCirculationApplicationService, which maps it through CirculationRunError
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GoalTextError {
+    /// The trimmed text is empty
+    #[error("goal text is empty")]
+    Empty,
+
+    /// The text crossed the character cap
+    #[error("goal text is longer than {max} chars")]
+    TooLong {
+        /// The character cap
+        max: usize,
+    },
+
+    /// The text carries a forbidden control character
+    #[error("goal text carries a control character")]
+    ControlCharacter,
+
+    /// The text carries a Unicode bidi override or isolate
+    #[error("goal text carries a bidi override")]
+    BidiOverride,
+}
+
+impl GoalTextError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/shared/screen/domain/src/errors/outline_line_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: OutlineLineError is the one error OutlineLine::new returns: an empty line, a line over
+the outline text cap, or a line carrying a control character. One screen node contributes one
+single-line bounded text, so a refused line is a typed reason and never a truncated value.
+
+Variants:
+- Empty: the trimmed line is empty
+- TooLong { max }: the line crossed MAX_OUTLINE_TEXT_CHARS
+- ControlCharacter: the line carries a line break or another control character
+
+Business Implications:
+- An outline can never carry a whole node's text
+- A refused line is reported by rule and never panics a tree walk
+
+Usage Context:
+- OutlineLine::new and OutlineBuilder, when it copies a node's visible text
+- The golden outline fixtures, compared byte for byte
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OutlineLineError {
+    /// The trimmed line is empty
+    #[error("outline line is empty")]
+    Empty,
+
+    /// The line crossed the character cap
+    #[error("outline line is longer than {max} chars")]
+    TooLong {
+        /// The character cap
+        max: usize,
+    },
+
+    /// The line carries a line break or another control character
+    #[error("outline line carries a control character")]
+    ControlCharacter,
+}
+
+impl OutlineLineError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/shared/common/domain/src/errors/notification_key_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: NotificationKeyError is the one error NotificationKey::new returns: an empty host key or
+a key over the key cap. The key is device-local and may embed the posting app's tag, so a refused
+key is reported by rule and the raw value is never logged.
+
+Variants:
+- Empty: the key is empty
+- TooLong: the key crossed NotificationKey::MAX_CHARS
+
+Business Implications:
+- A notification key is always bounded before the notification module stores it
+- The raw key never appears in the error
+
+Usage Context:
+- NotificationKey::new and the notification handler that reads the host's key
+- ReplyTargetService, which answers the key bound to a reply task
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotificationKeyError {
+    /// The key is empty
+    #[error("the notification key is empty")]
+    Empty,
+
+    /// The key crossed the character cap
+    #[error("the notification key is over its cap")]
+    TooLong,
+}
+
+impl NotificationKeyError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/shared/step/domain/src/errors/route_rejection.rs
+use shared_api_domain::RouteId;
+use crate::models::types::enums::RouteCheck;
+
+/*
+Purpose: RouteRejection is the one typed failure of RouteVerifier::verify: the certificate root,
+window or signature, the time, the binding, the observed app, the entry, the limits or the revoked
+set refused an offered route. It carries the failed check and the offered route id, so the loop can
+continue on the decide path and log one typed reason instead of a boolean or a String.
+
+Fields:
+- check: the RouteCheck that refused the route
+- route_id: the id of the offered route
+
+Business Implications:
+- A refused route never reaches the executor as a replayable step
+- The decide path stays available: a rejection is not a run failure
+
+Usage Context:
+- SignedRouteVerifierAdapter and the route stage contract
+- The run loop, which continues on the decide path
+
+Methods Overview:
+`new()`: groups the check and the route id
+`check()` and `route_id()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRejection {
+    /// The failed check
+    check: RouteCheck,
+
+    /// The id of the offered route
+    route_id: RouteId,
+}
+
+impl RouteRejection {
+    /// Groups the failed check and the offered route id.
+    pub fn new(check: RouteCheck, route_id: RouteId) -> Self {
+        Self { check, route_id }
+    }
+
+    /// Returns the failed check.
+    pub fn check(&self) -> RouteCheck {
+        self.check
+    }
+
+    /// Returns the offered route id.
+    pub fn route_id(&self) -> &RouteId {
+        &self.route_id
+    }
+}
+
+// crates/shared/screen/domain/src/errors/tree_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: TreeError is the one error a tree node lookup returns when the requested child index is
+outside the node list. The caller turns it into a step outcome or a refused tree; it is never an
+unwrap on host data.
+
+Variants:
+- MissingNode { index }: the child index names no node
+
+Business Implications:
+- A malformed tree is a typed device condition, not a panic
+- The caller can report the exact index it could not resolve
+
+Usage Context:
+- UiNodeTree's node lookup and every tree walker that follows a child index
+- AccessibilityTreeMapper, when it validates the host's indices
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TreeError {
+    /// The child index names no node
+    #[error("the tree has no node at index {index}")]
+    MissingNode {
+        /// The requested child index
+        index: u16,
+    },
+}
+
+impl TreeError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/shared/common/domain/src/errors/storage_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: StorageError is the one error the ByteSize constructor returns when a byte count would
+not fit the i64 the encrypted store uses. The wrapper refuses the value instead of letting a later
+cast truncate it.
+
+Variants:
+- SizeOverflow: the byte count is above i64::MAX
+
+Business Implications:
+- A stored byte count always fits the column it is written to
+- A caller can report the refusal without a technical message
+
+Usage Context:
+- ByteSize::new and the upload and outline size checks
+- The offline queue, when it compares a body with MAX_QUEUE_BYTES
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StorageError {
+    /// The byte count is above i64::MAX
+    #[error("the byte count overflows the stored size")]
+    SizeOverflow,
+}
+
+impl StorageError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/receipts/domain/src/errors/sample_rate_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: SampleRateError is the one error SampleRate::new returns when the requested audio rate is
+zero. The capture rate is a measured quantity with a unit, so a bad rate is a typed domain refusal
+and never a bare number the audio adapter would divide by.
+
+Variants:
+- ZeroSampleRate: the requested rate is zero
+
+Business Implications:
+- The audio adapter never computes with a zero rate
+- A refused rate is reported by rule, not by a technical message
+
+Usage Context:
+- SampleRate::new, at the audio capture boundary
+- OpusEncoderAdapter, which reads the capture rate
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SampleRateError {
+    /// The requested rate is zero
+    #[error("the audio sample rate is zero")]
+    ZeroSampleRate,
+}
+
+impl SampleRateError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/lending/domain/src/errors/lending_item_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: LendingItemError is the notification item aggregate's one error: an empty notification
+text, or a text the vocabulary check refuses. The aggregate owns the check, so every item that
+exists carries a bounded, accepted text.
+
+Variants:
+- EmptyNotificationText: the notification text is empty after trimming
+- Vocabulary: the vocabulary primitive refused the text
+
+Business Implications:
+- A notification item always carries accepted text
+- A refused text never reaches the classifier
+
+Usage Context:
+- LendingItem::classify and the notification handler
+- The notification item repository, which never stores a refused item
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LendingItemError {
+    /// The notification text is empty after trimming
+    #[error("the notification text is empty")]
+    EmptyNotificationText,
+
+    /// The vocabulary primitive refused the text
+    #[error("the notification text is not accepted")]
+    Vocabulary,
+}
+
+impl LendingItemError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/replication/domain/src/errors/offline_queue_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_POLICY_BLOCKED, ERR_VALIDATION_FAILED};
+
+/*
+Purpose: OfflineQueueError is the offline queue aggregate's one error: the queue is full, an
+upload body is over its cap, or a backoff policy the builder composed is out of range. The
+builder's variants are the ones the builder rule shows; the queue's own caps map here too.
+
+Variants:
+- QueueFull { cap }: the queue reached its maximum entry count
+- UploadBodyOverCap { bytes, cap }: the upload body exceeds the byte limit
+- BackoffMissingBase: the builder was not given a base delay
+- BackoffZeroBase: the base delay is zero
+- BackoffCapBelowBase { base_ms, cap_ms }: the cap is below the base
+- BackoffJitterOutOfRange { jitter }: the jitter is above 1000 per mille
+- BackoffNoAttempts: the attempt count is zero
+
+Business Implications:
+- The flush actor never runs with an invalid backoff policy
+- A refused policy is reported by rule, not by a technical message
+
+Usage Context:
+- BackoffPolicyBuilder::build and the upload flush actor's wiring
+- The offline queue aggregate, when it enforces its caps
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every builder variant and ERR_POLICY_BLOCKED for a cap
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OfflineQueueError {
+    /// The queue reached its maximum entry count.
+    #[error("the offline queue is full at {cap} entries")]
+    QueueFull {
+        /// The maximum number of entries.
+        cap: usize,
+    },
+
+    /// The upload body exceeds the byte limit.
+    #[error("the upload body is {bytes} bytes, over the cap of {cap} bytes")]
+    UploadBodyOverCap {
+        /// The size of the upload body in bytes.
+        bytes: usize,
+        /// The maximum size of an upload body in bytes.
+        cap: usize,
+    },
+
+    /// The builder was not given a base delay
+    #[error("the backoff policy has no base delay")]
+    BackoffMissingBase,
+
+    /// The base delay is zero
+    #[error("the backoff base delay is zero")]
+    BackoffZeroBase,
+
+    /// The cap is below the base
+    #[error("the backoff cap {cap_ms} is below the base {base_ms}")]
+    BackoffCapBelowBase {
+        /// The first retry delay
+        base_ms: u32,
+        /// The ceiling
+        cap_ms: u32,
+    },
+
+    /// The jitter is above 1000 per mille
+    #[error("the backoff jitter {jitter} is over 1000 per mille")]
+    BackoffJitterOutOfRange {
+        /// The jitter in per mille
+        jitter: u16,
+    },
+
+    /// The attempt count is zero
+    #[error("the backoff policy allows no attempt")]
+    BackoffNoAttempts,
+}
+
+impl OfflineQueueError {
+    /// Returns the registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::QueueFull { .. } | Self::UploadBodyOverCap { .. } => ERR_POLICY_BLOCKED,
+            Self::BackoffMissingBase
+            | Self::BackoffZeroBase
+            | Self::BackoffCapBelowBase { .. }
+            | Self::BackoffJitterOutOfRange { .. }
+            | Self::BackoffNoAttempts => ERR_VALIDATION_FAILED,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ERR_POLICY_BLOCKED, ERR_VALIDATION_FAILED, OfflineQueueError};
+
+    #[test]
+    fn queue_caps_are_policy_blocks() {
+        let errors = [
+            OfflineQueueError::QueueFull { cap: 100 },
+            OfflineQueueError::UploadBodyOverCap { bytes: 1025, cap: 1024 },
+        ];
+        for error in errors {
+            assert_eq!(error.error_code(), ERR_POLICY_BLOCKED);
+        }
+    }
+
+    #[test]
+    fn invalid_backoff_settings_are_validation_failures() {
+        let errors = [
+            OfflineQueueError::BackoffMissingBase,
+            OfflineQueueError::BackoffZeroBase,
+            OfflineQueueError::BackoffCapBelowBase { base_ms: 20, cap_ms: 10 },
+            OfflineQueueError::BackoffJitterOutOfRange { jitter: 1001 },
+            OfflineQueueError::BackoffNoAttempts,
+        ];
+        for error in errors {
+            assert_eq!(error.error_code(), ERR_VALIDATION_FAILED);
+        }
+    }
+}
+
+// crates/circulation/domain/src/errors/step_limits_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: StepLimitsError is the one error StepLimitsBuilder::build returns when a cap is missing
+or outside the device bounds. The builder checks every cap before a StepLimits exists, so a run
+never starts unbounded.
+
+Variants:
+- BudgetMissingStepCap: the builder was not given a step cap
+- BudgetMissingStepTimeout: the builder was not given a per-step timeout
+- BudgetStepCapOutOfRange { requested, max }: the step cap is zero or over the device cap
+- BudgetStepTimeoutOutOfRange { requested, max }: the timeout is zero or over the [api] cap
+
+Business Implications:
+- A run always starts with a bounded step cap and timeout
+- A refused budget is reported by rule, not by a technical message
+
+Usage Context:
+- StepLimitsBuilder::build and RunCirculationApplicationService
+- The task-start handler, which composes the run's limits
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StepLimitsError {
+    /// The builder was not given a step cap
+    #[error("the step budget has no step cap")]
+    BudgetMissingStepCap,
+
+    /// The builder was not given a per-step timeout
+    #[error("the step budget has no per-step timeout")]
+    BudgetMissingStepTimeout,
+
+    /// The step cap is zero or over the device cap
+    #[error("the step cap {requested} is outside 1..={max}")]
+    BudgetStepCapOutOfRange {
+        /// The requested cap
+        requested: u32,
+        /// The device cap
+        max: u32,
+    },
+
+    /// The timeout is zero or over the [api] cap
+    #[error("the per-step timeout {requested} ms is outside 1..={max}")]
+    BudgetStepTimeoutOutOfRange {
+        /// The requested timeout
+        requested: u32,
+        /// The [api] cap
+        max: u32,
+    },
+}
+
+impl StepLimitsError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+
+// crates/receipts/domain/src/errors/utterance_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_DEVICE_UNAVAILABLE, ERR_VALIDATION_FAILED};
+
+/*
+Purpose: UtteranceError is the audio module's aggregate error: a host frame that is not exactly
+one 20 ms PCM frame. The audio aggregate owns the check, so an utterance never carries a buffer
+the host could grow without a cap.
+
+Variants:
+- WrongFrameLength { actual, expected }: the sample count does not match the frame cap
+- UnsupportedRate: the capture sample rate is not supported by the codec
+- EncodingFailed: the audio encoder could not encode the frame or finish the stream
+
+Business Implications:
+- Every captured frame is exactly 20 ms
+- A refused frame or codec failure is reported by rule, not by a panic or a leaked owner error
+
+Usage Context:
+- AudioFrame::new, AudioEncoder (OpusEncoderAdapter) and the audio push-frames handler
+- The utterance aggregate, when it appends a frame
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for frame/rate mismatches, ERR_DEVICE_UNAVAILABLE for encoding
+failures
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UtteranceError {
+    /// The sample count does not match the frame cap
+    #[error("the frame has {actual} samples, expected {expected}")]
+    WrongFrameLength {
+        /// The observed sample count
+        actual: usize,
+        /// The fixed frame sample count
+        expected: usize,
+    },
+
+    /// The capture sample rate is not supported by the encoder
+    #[error("the audio sample rate is not supported")]
+    UnsupportedRate,
+
+    /// The audio encoder could not encode the frame or finish the stream
+    #[error("the audio frame could not be encoded")]
+    EncodingFailed,
+}
+
+impl UtteranceError {
+    /// Returns the registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::WrongFrameLength { .. } | Self::UnsupportedRate => ERR_VALIDATION_FAILED,
+            Self::EncodingFailed => ERR_DEVICE_UNAVAILABLE,
+        }
+    }
+}
+
+// crates/shared/screen/domain/src/errors/outline_error.rs
+use shared_kernel_domain::ErrorCode;
+use shared_api_domain::constants::{ERR_VALIDATION_FAILED};
+
+/*
+Purpose: OutlineError is the one error OutlineLines::new returns: too many entries, a line over
+the text cap, or a serialized outline over the byte cap. The outline is bounded before it is
+attached to a decide request, so a host cannot grow it without a cap.
+
+Variants:
+- TooManyEntries { actual, max }: the entry count crossed the device cap
+- TextTooLong { max }: one line crossed the text cap
+- TooManyBytes { actual, max }: the serialized byte total crossed the device cap
+
+Business Implications:
+- The decide request carries a compact, bounded outline
+- A refused outline is reported by rule, not by a truncated payload
+
+Usage Context:
+- OutlineLines::new and OutlineBuilder
+- DecisionRequestMapper, before the outline leaves the device
+
+Methods Overview:
+`error_code()`: ERR_VALIDATION_FAILED for every variant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OutlineError {
+    /// The entry count crossed the device cap
+    #[error("the outline has {actual} entries, above the cap of {max}")]
+    TooManyEntries {
+        /// The observed entry count
+        actual: usize,
+        /// The device cap
+        max: usize,
+    },
+
+    /// One line crossed the text cap
+    #[error("one outline line is longer than {max} chars")]
+    TextTooLong {
+        /// The text cap
+        max: usize,
+    },
+
+    /// The serialized byte total crossed the device cap
+    #[error("the outline has {actual} bytes, above the cap of {max}")]
+    TooManyBytes {
+        /// The observed byte total
+        actual: usize,
+        /// The device cap
+        max: usize,
+    },
+}
+
+impl OutlineError {
+    /// Returns the registry code of every variant.
+    pub fn error_code(&self) -> ErrorCode {
+        ERR_VALIDATION_FAILED
+    }
+}
+"""
+
+[examples.device_step_result_error]
+example = """
+// crates/shared/gateway/domain/src/errors/device_step_result_error.rs
+use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DeviceStepResultError {
+    #[error("a failure requires a code and a completion carries none")]
+    InconsistentErrorCode,
+    #[error("extracted values exceed the contract limit")]
+    TooManyExtractedValues,
+}
+
+impl DeviceStepResultError {
+    pub fn error_code(&self) -> ErrorCode { ERR_VALIDATION_FAILED }
+}
+"""

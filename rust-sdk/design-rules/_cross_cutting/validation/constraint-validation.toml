@@ -1,0 +1,400 @@
+# ============================================================
+# VALIDATION: DEVICE CONSTRAINT CAPS
+# ============================================================
+# Everything the screen, the microphone or the host hands Rust is bounded
+# before it becomes a domain value: tree, outline, text, frame, pixels.
+
+[metadata]
+rule_id = "constraint-validation"
+category = "validation"
+severity = "error"
+applies_to = "sdk/crates/**/domain/ (collections and primitives fed by the device)"
+version = "1.0.0"
+description = "Caps on device-fed data at construction, and again when it becomes a DTO"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+[rule]
+name = "Constraint Validation"
+description = """
+Every collection, string, audio frame and pixel buffer that arrives from the device is capped at
+construction. The caps are the DEVICE_MAX_* constants; each is asserted, by a unit test and a
+compile-time comparison, to be <= its imported [api] counterpart. The same checks run again in
+into_dto, because a record crosses the FFI at a different moment from the domain value and the
+two must not disagree. An oversized input is a typed error, never a truncation and never a
+panic. There is no unbounded collection fed by the screen.
+"""
+
+[core_principles]
+constraints_in_types = "The type system enforces what it can; the constructor enforces the rest"
+validate_at_construction = "Caps are checked when the value is created, not when it is used"
+immutable_value_objects = """A capped collection is immutable after construction, or
+re-checked on mutation"""
+explicit_constraints = "The cap is a named DEVICE_MAX_* constant with its [api] bound beside it"
+check_at_both_edges = """Checked at construction and again in into_dto; a record is not
+trusted more than a domain value"""
+
+# ============================================================
+# THE DEVICE CAPS
+# ============================================================
+[device_caps]
+table = """
+| Cap                           | Value | Bound / meaning                  |
+|-------------------------------|-------|----------------------------------|
+| DEVICE_MAX_TREE_NODES         | 1_500 | nodes in one UiNodeTree          |
+| DEVICE_MAX_TREE_DEPTH         | 40    | depth of that tree               |
+| DEVICE_MAX_OUTLINE_ENTRIES    | 120   | entries; <= MAX_OUTLINE_ENTRIES  |
+| DEVICE_MAX_OUTLINE_BYTES      | 6_144 | serialized; <= MAX_OUTLINE_BYTES |
+| DEVICE_MAX_OUTLINE_TEXT_CHARS | equal | <= MAX_OUTLINE_TEXT_CHARS        |
+| DEVICE_MAX_STEPS_PER_RUN      | 12    | tighter than MAX_STEPS_PER_TASK (60), never above |
+| DEVICE_FRAME_SAMPLES          | 320   | 20 ms at 16 kHz mono             |
+| DEVICE_MAX_FRAME_BYTES        | 640   | one i16 mono frame               |
+| MAX_SCREENSHOT_LONG_EDGE_PX   | 768   | host-downscaled long edge        |
+"""
+
+definitions = """
+// crates/shared/screen/domain/src/constants/device_screen_constants.rs
+/// Maximum nodes in one accessibility tree the host hands over.
+pub const DEVICE_MAX_TREE_NODES: usize = 1_500;
+/// Maximum depth of that tree; recursion is bounded by it.
+pub const DEVICE_MAX_TREE_DEPTH: usize = 40;
+/// Maximum entries in one outline (tighter than the [api] MAX_OUTLINE_ENTRIES).
+pub const DEVICE_MAX_OUTLINE_ENTRIES: usize = 120;
+/// Maximum serialized outline size (tighter than the [api] MAX_OUTLINE_BYTES).
+pub const DEVICE_MAX_OUTLINE_BYTES: usize = 6 * 1024;
+/// One outline entry's text; never looser than the [api] value.
+pub const DEVICE_MAX_OUTLINE_TEXT_CHARS: usize = shared_api_domain::MAX_OUTLINE_TEXT_CHARS;
+
+// crates/shared/screen/domain/src/constants/device_screen_constants.rs
+pub const DEVICE_MAX_STEPS_PER_RUN: u32 = 12; // the decided per-run budget (rust-sdk decision 27; <= MAX_STEPS_PER_TASK)
+
+// crates/receipts/domain/src/constants/audio_constants.rs
+/// 20 ms of 16 kHz mono PCM i16.
+pub const AUDIO_FRAME_MS: u32 = 20;
+pub const DEVICE_FRAME_SAMPLES: usize = 320;
+pub const DEVICE_MAX_FRAME_BYTES: usize = DEVICE_FRAME_SAMPLES * 2;
+
+// crates/shared/screen/application/src/constants/screenshot_constants.rs
+/// The host downscales to this long edge before the pixels cross; 768 px.
+pub const MAX_SCREENSHOT_LONG_EDGE_PX: u32 = 768;
+"""
+
+cap_relationship = """
+EVERY device cap is <= its [api] counterpart, and a test asserts it:
+
+// crates/shared/screen/domain/src/constants/device_screen_constants.rs (unit test)
+#[test]
+fn device_caps_are_tighter_than_the_api_caps() {
+    assert!(DEVICE_MAX_OUTLINE_ENTRIES <= shared_api_domain::MAX_OUTLINE_ENTRIES);
+    assert!(DEVICE_MAX_OUTLINE_BYTES <= shared_api_domain::MAX_OUTLINE_BYTES);
+    assert!(DEVICE_MAX_OUTLINE_TEXT_CHARS <= shared_api_domain::MAX_OUTLINE_TEXT_CHARS);
+}
+
+// crates/shared/screen/domain/src/constants/device_screen_constants.rs (unit test)
+#[test]
+fn step_cap_is_tighter_than_the_api_cap() {
+    assert!(DEVICE_MAX_STEPS_PER_RUN <= shared_api_domain::MAX_STEPS_PER_TASK);
+}
+
+The [api] constants are imported and never redefined. A device value that is not tighter is a
+rule violation, not a tuning choice: the backend's emission check and the device must agree.
+"""
+
+why_tighter = """
+The device caps exist because the screen is unbounded input: a hostile or broken accessibility
+tree can be thousands of nodes deep, and an outline can be megabytes. The [api] caps protect the
+wire; the device caps protect the phone before the wire is reached. A device cap equal to an
+[api] cap is allowed; a device cap looser than one is not.
+"""
+
+# ============================================================
+# CONSTRUCTION CHECKS
+# ============================================================
+[checked_at_construction]
+tree = """
+// crates/shared/screen/domain/src/models/types/collections/ui_node_tree.rs
+// UiNodeTree::add_root performs the iterative node/depth validation before appending.
+// AccessibilityTreeMapper validates every host child index and cycles before building UiNode.
+let mut tree = UiNodeTree::new();
+for root in validated_roots {
+    tree.add_root(root)?;
+}
+// add_root returns ScreenSnapshotError::TooManyNodes / TooDeep without changing the tree.
+// EmptyTree is checked at the ScreenSnapshot boundary, where an observation must be nonempty.
+
+✅ No recursive pre-validation walk; both work and stack are capped.
+✅ Malformed indices and cycles fail before a domain subtree is constructed.
+"""
+
+outline = """
+// crates/shared/screen/domain/src/models/types/collections/outline_lines.rs
+impl OutlineLines {
+    /// Caps the entries, the serialized bytes and each entry's text.
+    pub fn new(lines: Vec<OutlineLine>) -> Result<Self, OutlineError> {
+        if lines.len() > DEVICE_MAX_OUTLINE_ENTRIES {
+            return Err(OutlineError::TooManyEntries {
+                actual: lines.len(),
+                max: DEVICE_MAX_OUTLINE_ENTRIES,
+            });
+        }
+        let mut total_bytes = 0usize;
+        for line in &lines {
+            total_bytes = total_bytes.saturating_add(line.serialized_len());
+            if line.text().chars().count() > DEVICE_MAX_OUTLINE_TEXT_CHARS {
+                return Err(OutlineError::TextTooLong {
+                    max: DEVICE_MAX_OUTLINE_TEXT_CHARS,
+                });
+            }
+        }
+        if total_bytes > DEVICE_MAX_OUTLINE_BYTES {
+            return Err(OutlineError::TooManyBytes {
+                actual: total_bytes,
+                max: DEVICE_MAX_OUTLINE_BYTES,
+            });
+        }
+        Ok(Self(lines))
+    }
+}
+
+✅ Counted in characters, not bytes, for the text bound.
+✅ Byte total uses saturating_add, so a huge input cannot wrap.
+"""
+
+audio_frame = """
+// crates/receipts/domain/src/models/aggregates/audio_frame.rs
+impl AudioFrame {
+    /// One 20 ms PCM frame: 320 i16 samples, 640 bytes.
+    pub fn new(samples: Vec<i16>) -> Result<Self, UtteranceError> {
+        if samples.len() != DEVICE_FRAME_SAMPLES {
+            return Err(UtteranceError::WrongFrameLength {
+                actual: samples.len(),
+                expected: DEVICE_FRAME_SAMPLES,
+            });
+        }
+        Ok(Self(samples))
+    }
+}
+
+✅ The host cannot push an arbitrary buffer: a frame is exactly 20 ms.
+❌ A Vec<i16> growable by the host without a cap.
+"""
+
+pixel_buffer = """
+// crates/scanner/application/src/transformation/mappers/screenshot_mapper.rs
+impl ScreenshotMapper {
+    /// Checks the long edge before a PixelBuffer exists.
+    pub fn to_domain(dto: ScreenshotDto) -> Result<PixelBuffer, ScannerError> {
+        let long_edge = dto.width.max(dto.height);
+        if long_edge > MAX_SCREENSHOT_LONG_EDGE_PX {
+            return Err(ScannerError::ImageTooLarge {
+                long_edge,
+                max: MAX_SCREENSHOT_LONG_EDGE_PX,
+            });
+        }
+        PixelBuffer::new(dto.width, dto.height, dto.stride, dto.format, dto.pixels)
+    }
+}
+
+// crates/scanner/domain/src/models/types/collections/pixel_buffer.rs
+impl PixelBuffer {
+    /// Checks the stride and that the byte length matches the declared geometry.
+    pub fn new(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        bytes: Vec<u8>,
+    ) -> Result<Self, ScannerError> {
+        if stride < width.saturating_mul(format.bytes_per_pixel()) {
+            return Err(ScannerError::BadStride { stride, width });
+        }
+        let expected = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or(ScannerError::BufferSizeOverflow)?;
+        if bytes.len() != expected {
+            return Err(ScannerError::WrongBufferLength {
+                actual: bytes.len(),
+                expected,
+            });
+        }
+        Ok(Self { width, height, stride, format, bytes })
+    }
+}
+
+✅ The mapper owns the 768 px check, because the cap is shared with the callback that instructs
+   the host; the domain owns the geometry/length check.
+✅ checked_mul prevents an overflow from turning a huge declared size into a small allocation.
+"""
+
+# ============================================================
+# CHECKED AGAIN IN into_dto
+# ============================================================
+[checked_again_in_into_dto]
+rule = """
+An inbound record is not trusted more than a domain value. Every record's into_dto re-runs the
+cap checks before it constructs the domain type, and returns Vec<ValidationError> so the FFI
+boundary can report one Validation { code, field }:
+
+// crates/circulation/presentation/src/records/screen_tree_record.rs
+impl ScreenTreeRecord {
+    pub fn into_dto(self) -> Result<ScreenTreeDto, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+        if self.nodes.len() > DEVICE_MAX_TREE_NODES {
+            errors.push(ValidationError::new(
+                "nodes",
+                format!("at most {} nodes are allowed", DEVICE_MAX_TREE_NODES),
+            ));
+        }
+        if self.root as usize >= self.nodes.len() {
+            errors.push(ValidationError::new("root", "must index an existing node"));
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(ScreenTreeDto::from(self))
+    }
+}
+
+Why twice: a C host can hand a record straight to a verb, bypassing no domain check but crossing
+a different boundary; and a record field is additive over time, so the second check catches a
+field the first constructor did not see.
+"""
+
+outbound = """
+The outbound direction checks its own shape before it crosses: GridImageDto is at most
+MAX_GRID_IMAGE_BYTES ([api], 512 KiB, L-20), an audio upload chunk is at most
+MAX_AUDIO_CHUNK_BYTES, and an outline DTO is re-serialized and measured against
+MAX_OUTLINE_BYTES before it is attached to a decide request. A failed check is an
+ApplicationError::Validation, never a truncated payload.
+"""
+
+# ============================================================
+# TYPED ERRORS, NO PANICS
+# ============================================================
+[typed_errors]
+rule = """
+Every cap has a named variant carrying what the caller needs (the actual value and the max):
+
+TooManyNodes { actual, max }
+TooDeep { actual, max }
+TooManyEntries { actual, max }
+TooManyBytes { actual, max }
+TextTooLong { max }
+WrongFrameLength { actual, expected }
+ImageTooLarge { long_edge, max }
+BadStride { stride, width }
+WrongBufferLength { actual, expected }
+
+❌ assert!(nodes.len() <= MAX)              // a panic across the FFI
+❌ truncate to the cap and continue          // silent data loss, and the backend sees a lie
+✅ return the typed error; presentation maps it to Validation { code, field }
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+[anti_patterns]
+unbounded_collection = """
+❌ pub struct UiNodeTree { pub nodes: Vec<UiNode> }     // the screen decides the size
+❌ pub struct OutlineLines(pub Vec<OutlineLine>);        // no cap, no byte total
+
+✅ Private fields, a constructor that checks DEVICE_MAX_* and returns the typed error.
+"""
+
+trusting_the_host = """
+❌ The host says the image is 768 px, so the sdk skips the check.
+
+✅ ScreenshotMapper checks the long edge; PixelBuffer::new checks the stride and byte length.
+"""
+
+panic_on_oversize = """
+❌ if nodes.len() > DEVICE_MAX_TREE_NODES { panic!("too many nodes") }
+
+✅ return ScreenSnapshotError::TooManyNodes { actual, max }.
+"""
+
+truncation = """
+❌ let text = text.chars().take(MAX).collect::<String>();   // silent loss
+
+✅ OutlineError::TextTooLong { max } - the caller decides, not the sdk silently.
+"""
+
+cap_not_tied = """
+❌ const DEVICE_MAX_OUTLINE_ENTRIES: usize = 5_000;   // looser than MAX_OUTLINE_ENTRIES
+
+✅ assert!(DEVICE_MAX_OUTLINE_ENTRIES <= shared_api_domain::MAX_OUTLINE_ENTRIES);
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ Is every device-fed collection, string, frame and pixel buffer bounded at construction?
+✅ Do the tree caps (1_500 nodes, depth 40) and null/child-index checks run before a walk?
+✅ Are the outline caps (120 entries, 6 KiB, text chars) applied, with the byte total saturating?
+✅ Is one audio frame exactly 20 ms (320 samples, 640 bytes)?
+✅ Is the pixel buffer checked for the 768 px long edge, the stride and width*height*4?
+✅ Is each DEVICE_MAX_* asserted <= its imported [api] MAX_* counterpart?
+✅ Are the same checks repeated in into_dto before a domain type is built?
+✅ Are failures typed variants with actual and max, never a panic, assert or truncation?
+✅ Is there no unbounded collection fed by the screen, the microphone or the host?
+"""
+
+[examples]
+correct = """
+✅ A tree that cannot exceed its cap:
+
+let tree = UiNodeTree::new(record.nodes, record.root)?;   // TooManyNodes / TooDeep / EmptyTree
+
+✅ An outline that cannot exceed its entries or bytes:
+
+let lines = OutlineLines::new(lines)?;                    // TooManyEntries / TooManyBytes
+
+✅ A frame that is exactly one 20 ms block:
+
+let frame = AudioFrame::new(samples)?;                    // WrongFrameLength
+
+✅ A pixel buffer checked against its own declared size:
+
+let pixels = PixelBuffer::new(width, height, stride, format, bytes)?;
+
+✅ The cap tied to the [api] bound by a test:
+
+assert!(DEVICE_MAX_OUTLINE_ENTRIES <= shared_api_domain::MAX_OUTLINE_ENTRIES);
+"""
+
+wrong = """
+❌ A growable tree from the host with no cap:
+   pub struct UiNodeTree(pub Vec<UiNode>);
+
+❌ A frame of any length:
+   pub fn push(&mut self, samples: Vec<i16>) { self.frames.push(samples); }   // ❌
+
+❌ A pixel buffer trusted at its word:
+   let image = Image::from_pixels(width, height, stride, format, bytes);       // ❌ no check
+
+❌ A panic on the boundary:
+   assert!(nodes.len() <= DEVICE_MAX_TREE_NODES);                              // ❌
+
+❌ A silent truncation:
+   let outline = lines.into_iter().take(DEVICE_MAX_OUTLINE_ENTRIES).collect(); // ❌
+
+❌ A device cap looser than the [api] one:
+   const DEVICE_MAX_OUTLINE_BYTES: usize = 64 * 1024;   // ❌ MAX_OUTLINE_BYTES is smaller
+"""
+
+[local_notes]
+sdk_use = """
+The source model's constraint rule is about typed value objects; the sdk applies it to the
+device's untrusted input: the accessibility tree, the outline, one PCM frame, one screenshot
+buffer. The two outline caps are the device-tight pair beneath the imported MAX_OUTLINE_*; the
+tree, frame and pixel caps are device-only because those values never cross the wire. The caps
+are re-checked in into_dto because a record is a second boundary. A cap is never loosened to
+fit a fixture: the fixture is regenerated or the case is rejected.
+"""

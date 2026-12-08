@@ -1,0 +1,839 @@
+# ============================================================
+# Swapchain Code Structure
+# ============================================================
+# A Vulkan object owner: an RAII handle, its create and destroy order, and its synchronisation.
+# Source: stack/_blueprints/graphics.md section 10.3, section 12.2 and section 12.3;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "vulkan"
+layer = "renderer"
+description = """
+A Vulkan object owner: an RAII handle, its create and destroy order, and its synchronisation.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "struct"
+file_pattern = "crates/vulkan/infrastructure/src/vk/{instance,device,surface,swapchain,sync,memory,pipeline,compute,commands,debug,teardown}.rs"
+primary_export = "Swapchain"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/renderer/_template/vulkan/"
+use_comment_structure = true
+elements = ["module", "struct", "impl", "method", "function", "inline-constant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §10.3, §12.2 and §12.3"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/vulkan/memory.toml",
+  ".code-generation-config/stack/graphics/design-rules/vulkan/synchronisation.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/vulkan/infrastructure/src/vk/swapchain.rs
+/*
+Purpose:
+The swapchain and its image views: the presentation targets the render pass writes. It owns the
+VkSwapchainKHR, the images' views and the per-image render-finished semaphores, and it recreates
+itself with oldSwapchain on a resize or an out-of-date acquire.
+
+Lifetime & Teardown:
+Owns the swapchain, the image views and the per-image render-finished semaphores; Drop delegates to
+the one order in vk/teardown.rs, which destroys the views and the semaphores before the swapchain,
+and the swapchain before the surface, after vkDeviceWaitIdle.
+
+GPU Synchronisation:
+- the per-image render_finished semaphores, waited by present
+- the acquire signals image_available; the submit waits on it and signals render_finished
+- no barrier is recorded here; vk/commands.rs derives every barrier from the frame's work
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+use std::sync::Arc;
+
+use ash::khr::swapchain;
+use ash::vk;
+
+use crate::vk::teardown;
+
+pub(crate) struct Swapchain {
+    device: Arc<ash::Device>,
+    loader: swapchain::Device,
+    handle: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    render_finished: Vec<vk::Semaphore>,
+    format: vk::Format,
+    extent: vk::Extent2D,
+}
+
+impl Swapchain {
+    pub(crate) fn create(
+        device: &Arc<ash::Device>,
+        loader: swapchain::Device,
+        physical: vk::PhysicalDevice,
+        surface: &Surface,
+        wanted: SurfaceSize,
+        old: Option<vk::SwapchainKHR>,
+    ) -> Result<Self, VulkanError> {
+        if wanted.width == 0 || wanted.height == 0 {
+            return Err(VulkanError::Swapchain);
+        }
+        let support = surface.query(physical)?;
+        let format = support.choose_srgb()?;
+        let caps = &support.capabilities;
+        let mut image_count = (caps.min_image_count + 1).max(3);
+        if caps.max_image_count > 0 {
+            image_count = image_count.min(caps.max_image_count);
+        }
+        let mut extent: vk::Extent2D = Default::default();
+        if caps.current_extent.width != u32::MAX {
+            extent = caps.current_extent;
+        } else {
+            extent.width = wanted.width
+                .clamp(caps.min_image_extent.width, caps.max_image_extent.width);
+            extent.height = wanted.height
+                .clamp(caps.min_image_extent.height, caps.max_image_extent.height);
+        }
+        let info = vk::SwapchainCreateInfoKHR {
+            surface: surface.handle(),
+            min_image_count: image_count,
+            image_format: format,
+            image_color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            image_extent: extent,
+            image_array_layers: 1,
+            image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+            pre_transform: surface.current_transform(),
+            composite_alpha: support.composite_alpha(),
+            present_mode: vk::PresentModeKHR::FIFO,
+            clipped: vk::TRUE,
+            old_swapchain: old.unwrap_or(vk::SwapchainKHR::null()),
+            ..Default::default()
+        };
+        // SAFETY: device, surface and old are live handles owned by this renderer, and old is null
+        // or a swapchain that is no longer presented.
+        let handle = unsafe { loader.create_swapchain(&info, None) }?;
+        // Guard the swapchain handle with RAII immediately so any ? error below runs
+        // teardown::swapchain.
+        let mut swapchain = Self {
+            device: Arc::clone(device),
+            loader,
+            handle,
+            images: Vec::new(),
+            views: Vec::new(),
+            render_finished: Vec::new(),
+            format,
+            extent,
+        };
+        // SAFETY: handle was just created on this device and has not been presented.
+        swapchain.images = unsafe { swapchain.loader.get_swapchain_images(swapchain.handle)? };
+        swapchain.views.reserve(swapchain.images.len());
+        for &image in &swapchain.images {
+            let view_info = vk::ImageViewCreateInfo {
+                image,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            };
+            // SAFETY: image belongs to the swapchain just created and format matches it.
+            swapchain.views.push(unsafe { swapchain.device.create_image_view(&view_info, None) }?);
+        }
+        swapchain.render_finished.reserve(swapchain.images.len());
+        for _ in &swapchain.images {
+            // SAFETY: the device is live and the semaphore is owned by this swapchain.
+            swapchain.render_finished.push(
+                unsafe {
+                    swapchain.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                }?,
+            );
+        }
+        Ok(swapchain)
+    }
+}
+
+impl Drop for Swapchain {
+    fn drop(&mut self) {
+        // The one teardown order, including the image views, lives in vk/teardown.rs.
+        teardown::swapchain(
+            &self.device,
+            &self.loader,
+            self.handle,
+            &self.views,
+            &self.render_finished,
+        );
+    }
+}
+
+// graphics/crates/vulkan/infrastructure/src/vk/surface.rs: the one pub unsafe fn in
+// vulkan-infrastructure.
+// Defined inside src/vk/ (the only folder in vulkan-infrastructure with unsafe) and re-exported by
+// src/lib.rs.
+/// An acquired `ANativeWindow*` the surface is built from; only the composition root makes one.
+pub struct NativeWindowHandle(*mut c_void);
+
+impl NativeWindowHandle {
+    /// # Safety
+    /// `raw` is a valid `ANativeWindow*` with an acquired reference that outlives the surface
+    /// built from it.
+    pub unsafe fn from_raw(raw: *mut c_void) -> Self { Self(raw) }
+}
+
+// graphics/crates/vulkan/infrastructure/src/vk/teardown.rs: the one destroy order of every owner.
+use ash::khr::swapchain;
+
+pub(crate) fn swapchain(
+    device: &ash::Device,
+    loader: &swapchain::Device,
+    handle: vk::SwapchainKHR,
+    views: &[vk::ImageView],
+    semaphores: &[vk::Semaphore],
+) {
+    // SAFETY: device is live; waiting idle ensures no in-flight submission references these
+    // objects.
+    let _ = unsafe { device.device_wait_idle() };
+    for &view in views {
+        // SAFETY: vkDeviceWaitIdle ran above and view belongs to this swapchain.
+        unsafe { device.destroy_image_view(view, None) };
+    }
+    for &semaphore in semaphores {
+        // SAFETY: vkDeviceWaitIdle ran above and semaphore belongs to this swapchain.
+        unsafe { device.destroy_semaphore(semaphore, None) };
+    }
+    // SAFETY: every child object is destroyed and the device is idle.
+    unsafe { loader.destroy_swapchain(handle, None) };
+}
+
+pub(crate) fn pipeline(device: &ash::Device, handle: vk::Pipeline) {
+    // SAFETY: device is live; waiting idle ensures no submission still uses the pipeline.
+    let _ = unsafe { device.device_wait_idle() };
+    // SAFETY: the pipeline was created on this device and nothing in flight uses it.
+    unsafe { device.destroy_pipeline(handle, None) };
+}
+
+pub(crate) fn shader_module(device: &ash::Device, handle: vk::ShaderModule) {
+    // SAFETY: the module was created on this device and only pipeline creation, which has
+    // returned, read it.
+    unsafe { device.destroy_shader_module(handle, None) };
+}
+
+pub(crate) fn layouts(
+    device: &ash::Device,
+    pipeline_layouts: &[vk::PipelineLayout],
+    set_layouts: &[vk::DescriptorSetLayout],
+) {
+    // SAFETY: device is live; waiting idle ensures no submission still uses a layout.
+    let _ = unsafe { device.device_wait_idle() };
+    for &layout in pipeline_layouts {
+        // SAFETY: the pipeline layout was created on this device and nothing in flight uses it.
+        unsafe { device.destroy_pipeline_layout(layout, None) };
+    }
+    for &layout in set_layouts {
+        // SAFETY: every pipeline layout over this set layout was destroyed above.
+        unsafe { device.destroy_descriptor_set_layout(layout, None) };
+    }
+}
+
+#[cfg(feature = "debug-validation")]
+pub(crate) fn debug_messenger(
+    loader: &ash::ext::debug_utils::Instance,
+    handle: vk::DebugUtilsMessengerEXT,
+) {
+    // SAFETY: the messenger was created on this instance, which is still alive: its owner drops
+    // the messenger before the instance.
+    unsafe { loader.destroy_debug_utils_messenger(handle, None) };
+}
+'''
+
+supporting_types_example = '''
+/*
+# Vulkan owner support types
+The owners and small types the Vulkan files share: ResourceClass, ResourceId and AllocationTable for
+the in-crate allocator; SampleCount and Blend for the fixed pipeline state; GraphicsPipeline with
+the builder that creates the one pipeline per kind (barriers use `vk::AccessFlags` directly); and
+DebugMessenger, the debug build's persistent VK_EXT_debug_utils messenger. They stay inside the
+renderer crate; an ash handle never appears in the public API.
+
+Architecture Layer: infrastructure
+Bounded Context: vulkan
+
+Properties:
+- `ResourceClass`: storage, uniform, vertex, index and readback blocks
+- `ResourceId`: a live allocation's slot and generation in the allocator's table; never zero
+- `AllocationTable`: the slot table that issues, accounts and releases every ResourceId
+- `SampleCount`: one or four samples per pixel
+- `Blend`: the premultiplied source and destination factors
+- `GraphicsPipeline`: a created VkPipeline of one kind, and the builder that creates it from the
+  kind's SPIR-V, layout, render pass, sample count and blend
+- `DebugMessenger`: the VkDebugUtilsMessengerEXT kept for the instance's lifetime
+
+Invariants:
+One pipeline per kind; a pipeline is created lazily and never in the frame loop, and a failed
+creation is an error, never a pipeline; every resource gets its own ResourceId from the table and
+is accounted until released; the messenger exists only when the instance enabled VK_EXT_debug_utils.
+
+Thread Safety:
+Send (required by AndroidSessionPort: SessionPort + Send for SessionTable), not Sync: every owner
+is called exclusively from the binding's one render thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+// graphics/crates/vulkan/infrastructure/src/vk/memory.rs
+/// The resource class of one device-local allocator block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceClass {
+    /// Compute inputs and outputs.
+    Storage,
+    /// Uniform blocks.
+    Uniform,
+    /// Vertex data.
+    Vertex,
+    /// Index data.
+    Index,
+    /// Host-visible readback copies.
+    Readback,
+}
+
+/// A live allocation's slot in the allocator's table and that slot's generation. Generations start
+/// at 1, so no issued id is zero, and a released id never names a later allocation of its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResourceId {
+    slot: u32,
+    generation: u32,
+}
+
+/// The in-crate allocator's table: one unique ResourceId per allocation, its accounted bytes, and
+/// the slot freed again on release.
+#[derive(Debug, Default)]
+pub struct AllocationTable {
+    slots: Vec<AllocationSlot>,
+    live_bytes: u64,
+}
+
+#[derive(Debug)]
+struct AllocationSlot {
+    generation: u32,
+    live: Option<(ResourceClass, Range<u64>)>,
+}
+
+impl AllocationTable {
+    /// Accounts `range` of a `class` block under a fresh id from a free slot.
+    pub fn account(
+        &mut self,
+        class: ResourceClass,
+        range: Range<u64>,
+    ) -> Result<ResourceId, VulkanError> {
+        let bytes = range.end.checked_sub(range.start).ok_or(VulkanError::OutOfMemory)?;
+        let live_bytes = self.live_bytes.checked_add(bytes).ok_or(VulkanError::OutOfMemory)?;
+        let index = match self.slots.iter().position(|slot| slot.live.is_none()) {
+            Some(free) => free,
+            None => {
+                self.slots.push(AllocationSlot { generation: 0, live: None });
+                self.slots.len() - 1
+            }
+        };
+        let slot = u32::try_from(index).map_err(|_| VulkanError::OutOfMemory)?;
+        let entry = &mut self.slots[index];
+        entry.generation = entry.generation.wrapping_add(1).max(1);
+        entry.live = Some((class, range));
+        let id = ResourceId { slot, generation: entry.generation };
+        self.live_bytes = live_bytes;
+        Ok(id)
+    }
+
+    /// Releases a live id and returns its range; an unknown or already released id is
+    /// VulkanError::StaleResource.
+    pub fn release(&mut self, id: ResourceId) -> Result<Range<u64>, VulkanError> {
+        let entry = usize::try_from(id.slot)
+            .ok()
+            .and_then(|index| self.slots.get_mut(index))
+            .filter(|entry| entry.generation == id.generation)
+            .ok_or(VulkanError::StaleResource)?;
+        let (_, range) = entry.live.take().ok_or(VulkanError::StaleResource)?;
+        self.live_bytes = self.live_bytes.saturating_sub(range.end - range.start);
+        Ok(range)
+    }
+
+    /// The bytes of every live allocation; the androidTest GPU-memory bound reads it.
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes
+    }
+}
+
+// graphics/crates/vulkan/infrastructure/src/vk/pipeline.rs
+// ash's pipeline-state constants this file names.
+type ShaderStageFlags = vk::ShaderStageFlags;
+type PrimitiveTopology = vk::PrimitiveTopology;
+type SampleCountFlags = vk::SampleCountFlags;
+type BlendFactor = vk::BlendFactor;
+type ColorComponentFlags = vk::ColorComponentFlags;
+type DynamicState = vk::DynamicState;
+
+/// The first word of every SPIR-V module.
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// The fixed multisample count of a pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleCount {
+    /// One sample per pixel.
+    One,
+    /// Four samples per pixel, resolved in the pass.
+    Four,
+}
+
+impl SampleCount {
+    /// The Vulkan sample-count flag.
+    pub const fn flags(self) -> vk::SampleCountFlags {
+        match self {
+            Self::One => SampleCountFlags::TYPE_1,
+            Self::Four => SampleCountFlags::TYPE_4,
+        }
+    }
+}
+
+/// The premultiplied source and destination blend factors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blend {
+    /// The source factor.
+    pub src: vk::BlendFactor,
+    /// The destination factor.
+    pub dst: vk::BlendFactor,
+}
+
+impl Blend {
+    /// src = ONE, dst = ONE_MINUS_SRC_ALPHA: premultiplied linear RGBA in.
+    pub const fn premultiplied() -> Self {
+        Self { src: BlendFactor::ONE, dst: BlendFactor::ONE_MINUS_SRC_ALPHA }
+    }
+
+    /// The one colour attachment's blend state, on every channel.
+    fn attachments(self) -> [vk::PipelineColorBlendAttachmentState; 1] {
+        let state: vk::PipelineColorBlendAttachmentState = Default::default();
+        [state
+            .blend_enable(true)
+            .src_color_blend_factor(self.src)
+            .dst_color_blend_factor(self.dst)
+            .src_alpha_blend_factor(self.src)
+            .dst_alpha_blend_factor(self.dst)
+            .color_write_mask(ColorComponentFlags::RGBA)]
+    }
+}
+
+/// One created graphics pipeline of a render kind, kept for the session and destroyed through the
+/// teardown order.
+pub struct GraphicsPipeline {
+    device: Arc<ash::Device>,
+    handle: vk::Pipeline,
+    kind: RenderKind,
+}
+
+impl GraphicsPipeline {
+    /// A builder with one sample and the premultiplied blend until set.
+    pub fn builder() -> GraphicsPipelineBuilder {
+        GraphicsPipelineBuilder {
+            kind: None,
+            layout: None,
+            render_pass: None,
+            samples: SampleCount::One,
+            blend: Blend::premultiplied(),
+            vertex: &[],
+            fragment: &[],
+        }
+    }
+
+    /// The render kind the pipeline draws.
+    pub const fn kind(&self) -> RenderKind {
+        self.kind
+    }
+
+    /// The VkPipeline a command buffer binds.
+    pub(crate) const fn handle(&self) -> vk::Pipeline {
+        self.handle
+    }
+}
+
+impl Drop for GraphicsPipeline {
+    fn drop(&mut self) {
+        teardown::pipeline(&self.device, self.handle);
+    }
+}
+
+/// The builder that fixes a pipeline's kind, layout, render pass, samples, blend and SPIR-V.
+pub struct GraphicsPipelineBuilder {
+    kind: Option<RenderKind>,
+    layout: Option<vk::PipelineLayout>,
+    render_pass: Option<vk::RenderPass>,
+    samples: SampleCount,
+    blend: Blend,
+    vertex: &'static [u8],
+    fragment: &'static [u8],
+}
+
+impl GraphicsPipelineBuilder {
+    /// The render kind.
+    pub fn kind(mut self, kind: RenderKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    /// The kind's pipeline layout, made from its declared descriptor-set layout.
+    pub fn layout(mut self, layout: vk::PipelineLayout) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    /// The render pass the pipeline draws in and its colour attachment's sample count.
+    pub fn attachment(mut self, render_pass: vk::RenderPass, samples: SampleCount) -> Self {
+        self.render_pass = Some(render_pass);
+        self.samples = samples;
+        self
+    }
+
+    /// The blend factors.
+    pub fn blend(mut self, blend: Blend) -> Self {
+        self.blend = blend;
+        self
+    }
+
+    /// The kind's committed vertex and fragment SPIR-V.
+    pub fn spirv(mut self, vertex: &'static [u8], fragment: &'static [u8]) -> Self {
+        self.vertex = vertex;
+        self.fragment = fragment;
+        self
+    }
+
+    /// Creates the pipeline through `cache`: both stage modules from their SPIR-V, the
+    /// interleaved Vertex input, a triangle list, dynamic viewport and scissor, the sample count
+    /// and the premultiplied blend. A missing part, malformed SPIR-V or a failed
+    /// vkCreateGraphicsPipelines is an error, never a pipeline.
+    pub fn build(
+        self,
+        device: &Arc<ash::Device>,
+        cache: vk::PipelineCache,
+    ) -> Result<GraphicsPipeline, VulkanError> {
+        let kind = self.kind.ok_or(VulkanError::Pipeline)?;
+        let layout = self.layout.ok_or(VulkanError::Pipeline)?;
+        let render_pass = self.render_pass.ok_or(VulkanError::Pipeline)?;
+        let vertex = StageModule::new(device, self.vertex)?;
+        let fragment = StageModule::new(device, self.fragment)?;
+        let stages = [
+            stage(ShaderStageFlags::VERTEX, vertex.handle, c"vs_main"),
+            stage(ShaderStageFlags::FRAGMENT, fragment.handle, c"fs_main"),
+        ];
+        let bindings = [vertex_binding()?];
+        let attributes = vertex_attributes()?;
+        let vertex_input: vk::PipelineVertexInputStateCreateInfo<'_> = Default::default();
+        let vertex_input = vertex_input
+            .vertex_binding_descriptions(&bindings)
+            .vertex_attribute_descriptions(&attributes);
+        let assembly: vk::PipelineInputAssemblyStateCreateInfo<'_> = Default::default();
+        let assembly = assembly.topology(PrimitiveTopology::TRIANGLE_LIST);
+        let viewport: vk::PipelineViewportStateCreateInfo<'_> = Default::default();
+        let viewport = viewport.viewport_count(1).scissor_count(1);
+        let raster: vk::PipelineRasterizationStateCreateInfo<'_> = Default::default();
+        let raster = raster.line_width(1.0);
+        let multisample: vk::PipelineMultisampleStateCreateInfo<'_> = Default::default();
+        let multisample = multisample.rasterization_samples(self.samples.flags());
+        let attachments = self.blend.attachments();
+        let blend: vk::PipelineColorBlendStateCreateInfo<'_> = Default::default();
+        let blend = blend.attachments(&attachments);
+        let dynamic_states = [DynamicState::VIEWPORT, DynamicState::SCISSOR];
+        let dynamic: vk::PipelineDynamicStateCreateInfo<'_> = Default::default();
+        let dynamic = dynamic.dynamic_states(&dynamic_states);
+        let info: vk::GraphicsPipelineCreateInfo<'_> = Default::default();
+        let info = info
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        // SAFETY: device, cache, layout, render pass and both modules are live, and every state the
+        // create info points at outlives this call.
+        let created = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
+        let handle = created
+            .map_err(|(_, result)| VulkanError::from(result))?
+            .into_iter()
+            .next()
+            .ok_or(VulkanError::Pipeline)?;
+        Ok(GraphicsPipeline { device: Arc::clone(device), handle, kind })
+    }
+}
+
+/// One stage's shader module, destroyed as soon as pipeline creation has read it.
+struct StageModule<'a> {
+    device: &'a ash::Device,
+    handle: vk::ShaderModule,
+}
+
+impl<'a> StageModule<'a> {
+    fn new(device: &'a ash::Device, spirv: &[u8]) -> Result<Self, VulkanError> {
+        let words = spirv_words(spirv)?;
+        let info: vk::ShaderModuleCreateInfo<'_> = Default::default();
+        let info = info.code(&words);
+        // SAFETY: the device is live and `words` is whole SPIR-V that outlives the call.
+        let handle = unsafe { device.create_shader_module(&info, None) }?;
+        Ok(Self { device, handle })
+    }
+}
+
+impl Drop for StageModule<'_> {
+    fn drop(&mut self) {
+        teardown::shader_module(self.device, self.handle);
+    }
+}
+
+/// The words of committed little-endian SPIR-V; a partial word or a missing magic number is
+/// VulkanError::Pipeline.
+fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, VulkanError> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(VulkanError::Pipeline);
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+        .collect();
+    if words.first() != Some(&SPIRV_MAGIC) {
+        return Err(VulkanError::Pipeline);
+    }
+    Ok(words)
+}
+
+fn stage(
+    flags: vk::ShaderStageFlags,
+    module: vk::ShaderModule,
+    entry: &'static CStr,
+) -> vk::PipelineShaderStageCreateInfo<'static> {
+    let info: vk::PipelineShaderStageCreateInfo<'static> = Default::default();
+    info.stage(flags).module(module).name(entry)
+}
+
+/// The one vertex buffer binding: graphics-domain's interleaved Vertex, per vertex.
+fn vertex_binding() -> Result<vk::VertexInputBindingDescription, VulkanError> {
+    let stride = u32::try_from(std::mem::size_of::<Vertex>()).map_err(|_| VulkanError::Pipeline)?;
+    let binding: vk::VertexInputBindingDescription = Default::default();
+    Ok(binding.binding(0).stride(stride))
+}
+
+/// Vertex's position, colour and uv at locations 0, 1 and 2.
+fn vertex_attributes() -> Result<[vk::VertexInputAttributeDescription; 3], VulkanError> {
+    let attribute = |location: u32, format: vk::Format, offset: usize| {
+        let offset = u32::try_from(offset).map_err(|_| VulkanError::Pipeline)?;
+        let described: vk::VertexInputAttributeDescription = Default::default();
+        Ok::<_, VulkanError>(described.location(location).binding(0).format(format).offset(offset))
+    };
+    Ok([
+        attribute(0, vk::Format::R32G32_SFLOAT, std::mem::offset_of!(Vertex, position))?,
+        attribute(1, vk::Format::R32G32B32A32_SFLOAT, std::mem::offset_of!(Vertex, colour))?,
+        attribute(2, vk::Format::R32G32_SFLOAT, std::mem::offset_of!(Vertex, uv))?,
+    ])
+}
+
+// graphics/crates/vulkan/infrastructure/src/vk/debug.rs
+// ash's debug-utils flag types this file names, gated with their only users, so a release build
+// without debug-validation declares no unused alias.
+#[cfg(feature = "debug-validation")]
+type DebugUtilsMessageSeverityFlagsEXT = vk::DebugUtilsMessageSeverityFlagsEXT;
+#[cfg(feature = "debug-validation")]
+type DebugUtilsMessageTypeFlagsEXT = vk::DebugUtilsMessageTypeFlagsEXT;
+
+/// The debug build's persistent VK_EXT_debug_utils messenger: the instance owner creates it right
+/// after vkCreateInstance and keeps it as a field declared before its ash::Instance, so draw and
+/// dispatch messages reach logcat for the instance's whole lifetime and teardown destroys the
+/// messenger before the instance.
+#[cfg(feature = "debug-validation")]
+pub(crate) struct DebugMessenger {
+    loader: ash::ext::debug_utils::Instance,
+    handle: vk::DebugUtilsMessengerEXT,
+}
+
+#[cfg(feature = "debug-validation")]
+impl DebugMessenger {
+    pub(crate) fn new(entry: &ash::Entry, instance: &ash::Instance) -> Result<Self, VulkanError> {
+        let loader = ash::ext::debug_utils::Instance::new(entry, instance);
+        let info = messenger_create_info();
+        // SAFETY: the instance was created with VK_EXT_debug_utils enabled and outlives the
+        // messenger, which the instance owner destroys first.
+        let handle = unsafe { loader.create_debug_utils_messenger(&info, None) }?;
+        Ok(Self { loader, handle })
+    }
+}
+
+#[cfg(feature = "debug-validation")]
+impl Drop for DebugMessenger {
+    fn drop(&mut self) {
+        teardown::debug_messenger(&self.loader, self.handle);
+    }
+}
+
+/// The Khronos validation layer the debug variant packages.
+#[cfg(feature = "debug-validation")]
+const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+/// Adds the validation layer and VK_EXT_debug_utils when the packaged layer is present.
+#[cfg(feature = "debug-validation")]
+pub(crate) fn push_validation_layers(
+    entry: &ash::Entry,
+    layers: &mut Vec<&'static CStr>,
+    extensions: &mut Vec<&'static CStr>,
+) -> Result<bool, VulkanError> {
+    // SAFETY: entry is a live loaded Vulkan entry point.
+    let available = unsafe { entry.enumerate_instance_layer_properties() }
+        .map_err(|_| VulkanError::Loader)?;
+    let present = available
+        .iter()
+        .any(|layer| layer.layer_name_as_c_str() == Ok(VALIDATION_LAYER_NAME));
+    if present {
+        layers.push(VALIDATION_LAYER_NAME);
+        extensions.push(ash::ext::debug_utils::NAME);
+    }
+    Ok(present)
+}
+
+/// Creates the instance and, only when `extensions` enables VK_EXT_debug_utils, chains the
+/// messenger info (it covers instance creation and destruction) and then creates the persistent
+/// DebugMessenger the instance owner keeps for the instance's whole lifetime.
+#[cfg(feature = "debug-validation")]
+pub(crate) fn create_instance_with_validation(
+    entry: &ash::Entry,
+    app_info: &ash::vk::ApplicationInfo<'_>,
+    layers: &[&CStr],
+    extensions: &[&CStr],
+) -> Result<(ash::Instance, Option<DebugMessenger>), VulkanError> {
+    let layer_names: Vec<*const c_char> = layers.iter().map(|name| name.as_ptr()).collect();
+    let extension_names: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
+    let debug_utils = extensions.contains(&ash::ext::debug_utils::NAME);
+    let mut chained = messenger_create_info();
+    let mut create_info = ash::vk::InstanceCreateInfo::default()
+        .application_info(app_info)
+        .enabled_layer_names(&layer_names)
+        .enabled_extension_names(&extension_names);
+    if debug_utils {
+        create_info = create_info.push_next(&mut chained);
+    }
+    // SAFETY: app_info (configured with ash::vk::API_VERSION_1_1), the name arrays and `chained`
+    // outlive create_instance, and entry outlives the returned Instance.
+    let instance = unsafe { entry.create_instance(&create_info, None) }
+        .map_err(|_| VulkanError::Instance)?;
+    if !debug_utils {
+        return Ok((instance, None));
+    }
+    match DebugMessenger::new(entry, &instance) {
+        Ok(messenger) => Ok((instance, Some(messenger))),
+        Err(error) => {
+            // SAFETY: nothing was created from the instance yet, so it is destroyed alone.
+            unsafe { instance.destroy_instance(None) };
+            Err(error)
+        }
+    }
+}
+
+/// The warning and error messages of every type, routed to `debug_callback`.
+#[cfg(feature = "debug-validation")]
+pub(crate) fn messenger_create_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'static> {
+    let info: vk::DebugUtilsMessengerCreateInfoEXT<'static> = Default::default();
+    info.message_severity(
+        DebugUtilsMessageSeverityFlagsEXT::WARNING | DebugUtilsMessageSeverityFlagsEXT::ERROR,
+    )
+    .message_type(
+        DebugUtilsMessageTypeFlagsEXT::GENERAL
+            | DebugUtilsMessageTypeFlagsEXT::VALIDATION
+            | DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+    )
+    .pfn_user_callback(Some(debug_callback))
+}
+
+/// Logs one message with its severity; the text names objects and carries no renderer data.
+#[cfg(feature = "debug-validation")]
+unsafe extern "system" fn debug_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user: *mut c_void,
+) -> u32 {
+    // The return is vk::Bool32 (a u32): FALSE, so the call that raised the message proceeds.
+    // SAFETY: the layer passes null or callback data valid for the duration of this call.
+    let data = unsafe { data.as_ref() };
+    // SAFETY: the data's message pointer is null or a NUL-terminated string the layer owns for
+    // the duration of this call.
+    let message = data.and_then(|data| unsafe { data.message_as_c_str() });
+    let text = message.map(CStr::to_string_lossy).unwrap_or_default();
+    if severity.contains(DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        log::error!("vulkan validation: {text}");
+    } else {
+        log::warn!("vulkan validation: {text}");
+    }
+    vk::FALSE
+}
+'''
+
+[quick_check]
+check = """
+Is every Vulkan object an RAII owner destroyed in vk/teardown.rs after vkDeviceWaitIdle?
+Does every unsafe block have one SAFETY line?
+Is the destruction order written once?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §10.3, §12.2 and §12.3",
+  "design-rules/vulkan/memory.toml",
+  "comment-structures/renderer/_template/vulkan/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

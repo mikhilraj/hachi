@@ -1,0 +1,405 @@
+# Presentation Error Module Comment Structure
+# Structure for HTTP error module-level comments
+
+[metadata]
+layer = "presentation"
+category = "errors"
+element_type = "module"
+comment_format = "module_comment"  # //!
+description = "Error modules contain HTTP error types mapping application/domain errors to HTTP responses"
+
+# Section 1: Purpose
+line_prefix = ""  # No asterisk on each line - clean format
+placement = "above_declaration"  # Where to place the comment relative to code element
+[[sections]]
+order = 1
+name = "Purpose"
+required = true
+type = "text"
+description = "Comprehensive explanation of what this error module provides and why it exists. Include: (1) what error conditions are represented, (2) how errors map from lower layers to HTTP responses, (3) what HTTP status codes are used, (4) how error responses are structured, (5) integration with web framework, and (6) error handling philosophy. Minimum 70 words."
+validation = "min_length:70"
+example = "HTTP error module defining ApiError (presentation/src/responses/errors/api_error.rs), the one HTTP error type of the lending module (one per presentation crate; the wire crate holds none), which maps the module-level ApplicationError (crates/{module}/application/src/errors/application_error.rs) and request validation failures to HTTP error responses, each answering a stable code of the error-code registry (a shared_api_application ERR_* constant; the backend never mints a code). Variants: BadRequest { code, message } (400, malformed input that is not a field error, or a business rule violation), Validation (400 VALIDATION_FAILED, one entry per rejected field), Unauthorized { code } (401), Forbidden { code } (403), NotFound { code } (404), Conflict { code } (409), PayloadTooLarge(u64) (413), UpgradeRequired { code } (426), TooManyRequests { retry_after_s } (429, with Retry-After), ServiceUnavailable { code } (503) and an opaque InternalServerError (500 INTERNAL, reserved for unexpected panics caught by middleware). Mapping lives in one place: an exhaustive From<ApplicationError> for ApiError (no `_ =>` wildcard arm) sends ApplicationError::Validation(ValidationError) → 400 VALIDATION_FAILED with field and message, ApplicationError::RateLimited { retry_after_s } → 429 RATE_LIMITED, ApplicationError::Unauthenticated → 401 UNAUTHENTICATED, ApplicationError::Transition(TransitionError::NotAllowed { .. }) → 409 INVALID_LOAN_TRANSITION, ApplicationError::Loan(LoanError) → 400 BadRequest { code: ERR_VALIDATION_FAILED, message }, ApplicationError::LoanNotFound → 404 LOAN_RECORD_NOT_FOUND, ApplicationError::Repository(RepositoryError::NotFound { resource }) → 404 with each NotFoundResource's registry code (Loan → LOAN_RECORD_NOT_FOUND, Approval → RENEWAL_REQUEST_NOT_FOUND, Receipt → RECEIPT_NOT_FOUND, ReadingNote → READING_NOTE_NOT_FOUND, Plan → LOAN_PLAN_NOT_FOUND, Step → LOAN_PLAN_STEP_NOT_FOUND), ApplicationError::Plan(PlanError::StepSuperseded { .. }) → 409 LOAN_PLAN_STEP_SUPERSEDED, ApplicationError::Repository(RepositoryError::Conflict) → 409 INVALID_LOAN_TRANSITION (never IDEMPOTENCY_CONFLICT, which is answered only by idempotency_middleware.rs), ApplicationError::Repository(RepositoryError::Unavailable) → 503 BACKEND_UNAVAILABLE, and every ApplicationError::Llm(LlmFailure) → 503 DECISION_UNAVAILABLE; From<Vec<ValidationError>> and From<ValidationError> cover {Name}Request::into_command() failures and malformed ids. RepositoryError is technical-free, so no implementation details can leak. The JSON body is the wire crate's ErrorResponse { code, message, details } inside ApiResponse (shared-api-presentation responses), serialized through shared_serialization_presentation. Integration with axum (via the shared_web_presentation owner facade) through IntoResponse: controllers, handlers and extractors return Result<_, ApiError> and use the ? operator - there is no generic DomainError and no second presentation error type. Philosophy: fail informative, fail safe (hide internals), fail consistent (one JSON shape), fail traceable (the correlation id in the HEADER_CORRELATION_ID response header, never in the body), fail semantic (correct status codes, registry codes). Technical causes are logged server-side via shared_observability_application."
+
+# Section 2: Error Domain
+[[sections]]
+order = 2
+name = "Error Domain"
+required = true
+type = "text"
+description = "What domain or resource these errors relate to. Specify error scope and coverage."
+common_values = [
+    "Loan errors - errors related to loan operations and lifecycle",
+    "User errors - authentication, authorization, and user management errors",
+    "FinePayment errors - fine payment processing and transaction errors",
+    "Availability errors - availability management and availability errors",
+    "Validation errors - request validation and format errors",
+    "Generic API errors - cross-cutting errors (rate limiting, server errors)"
+]
+example = "Loan errors - errors related to loan operations and lifecycle"
+
+# Section 3: Provided Error Types
+[[sections]]
+order = 3
+name = "Provided Error Types"
+required = true
+type = "list"
+item_prefix = "- "
+description = "All error types provided by this module. For each error, specify HTTP status code and when it's returned."
+example = """- `ApiError::BadRequest { code, message }` (400): Malformed input that is not a field error
+  (unreadable body, unsupported parameter combination); also {Aggregate}Error business rule
+  violations from ApplicationError::Loan(LoanError), with code ERR_VALIDATION_FAILED and the rule's
+  client-safe text
+- `ApiError::Validation(Vec<ValidationError>)` (400, VALIDATION_FAILED): One entry per rejected
+  field - from {Name}Request::into_command() (Vec<ValidationError>), from a malformed id
+  (ValidationError { field: 'loan_id', message: 'must be a valid id' }) or from
+  ApplicationError::Validation
+- `ApiError::Unauthorized { code }` (401): UNAUTHENTICATED for a missing or unknown bearer token,
+  TOKEN_EXPIRED for a revoked or expired one (bearer-auth middleware, principal extractor)
+- `ApiError::Forbidden { code }` (403): CONSENT_REQUIRED when the purpose a call needs is not
+  granted, LOAN_LIMIT_REACHED when the plan's quota is used up
+- `ApiError::NotFound { code }` (404): LOAN_RECORD_NOT_FOUND from
+  ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }) or an
+  application XxxNotFound variant (each resource's own not-found code in its module)
+- `ApiError::Conflict { code }` (409): INVALID_LOAN_TRANSITION from TransitionError::NotAllowed or
+  ApplicationError::Repository(RepositoryError::Conflict) (a duplicate or a concurrent change that
+  loses its retries); IDEMPOTENCY_CONFLICT only from idempotency_middleware.rs for the
+  idempotency-key table; the app's own state-conflict code (e.g. LOAN_PLAN_STEP_SUPERSEDED) where
+  those checks run
+- `ApiError::PayloadTooLarge(u64)` (413, PAYLOAD_TOO_LARGE): A body or part over its limit; the
+  payload is the limit in bytes
+- `ApiError::UpgradeRequired { code }` (426): APP_UPDATE_REQUIRED or PROTOCOL_UNSUPPORTED below the
+  minimums HandshakeResponse carries; the body carries no version
+- `ApiError::TooManyRequests { retry_after_s }` (429, RATE_LIMITED): Request rate exceeded;
+  into_response sets Retry-After
+- `ApiError::ServiceUnavailable { code }` (503): BACKEND_UNAVAILABLE from
+  ApplicationError::Repository(RepositoryError::Unavailable) or another dependency outage,
+  DECISION_UNAVAILABLE for every model-side failure; client may retry
+- `ApiError::InternalServerError` (500, INTERNAL): Unexpected server panics or internal failures
+  caught by middleware, opaque (no detail); never used as a `_ =>` wildcard catch-all in
+  `From<ApplicationError>`
+"""
+
+# Section 4: HTTP Status Code Mapping
+[[sections]]
+order = 4
+name = "HTTP Status Code Mapping"
+required = true
+type = "text"
+description = "How error types map to HTTP status codes. Explain status code selection rationale and RFC compliance."
+example = "HTTP status code mapping following RFC 7231 semantics, identical in every module: (1) 400 Bad Request - ApiError::Validation (ValidationError / Vec<ValidationError>, malformed ids included; VALIDATION_FAILED) and ApiError::BadRequest (malformed input, {Aggregate}Error business rule violations), (2) 401 Unauthorized - a missing, unknown, revoked or expired bearer token, (3) 403 Forbidden - consent not granted or the plan's limit reached, (4) 404 Not Found - RepositoryError::NotFound { resource: NotFoundResource::Loan } or an application XxxNotFound, (5) 409 Conflict - a refused status edge, a repository state conflict (INVALID_LOAN_TRANSITION), an idempotency-key conflict from idempotency_middleware.rs (IDEMPOTENCY_CONFLICT), or an approval decided twice or too late, (6) 413 Payload Too Large - a body or part over its limit, (7) 426 Upgrade Required - below the app or protocol minimum, (8) 429 Too Many Requests - rate limited, with Retry-After, (9) 503 Service Unavailable - RepositoryError::Unavailable or another dependency outage, and every model-side failure, retry with backoff, (10) 500 Internal Server Error - anything without a specific mapping, no internal detail. 422 is not used, and nothing answers 416. Status code selection criteria: client errors 4xx (client can fix), server errors 5xx (client can't fix), specific codes communicate error nature, and the registry code in the body names the exact case."
+
+# Section 5: Error Response Structure
+[[sections]]
+order = 5
+name = "Error Response Structure"
+required = true
+type = "text"
+description = "Common error response structure across all error types. Explain JSON schema, required fields, optional context."
+example = "Consistent error body across all variants: the wire crate's ErrorResponse { code: String, message: String, details: Vec<String> } carried inside ApiResponse { status: 'error', error } (shared-api-presentation responses/error_response.rs and api_response.rs), deriving shared_serialization_presentation::Encode. Fields: (1) code - the stable registry code in SCREAMING_SNAKE_CASE from code() ('LOAN_RECORD_NOT_FOUND', 'VALIDATION_FAILED', 'INVALID_LOAN_TRANSITION', 'BACKEND_UNAVAILABLE'), (2) message - a user-safe English description ('Not found'); clients render their own text from the code, (3) details - for ApiError::Validation, one 'field: message' entry per ValidationError, an empty list otherwise. The correlation id is the HEADER_CORRELATION_ID response header, not a body field, and an error body carries no metadata. Example: { 'status': 'error', 'error': { 'code': 'VALIDATION_FAILED', 'message': 'Validation failed', 'details': ['goal: must not be empty'] } }. Keys are snake_case. Content-Type: application/json, UTF-8."
+
+# Section 6: Error Mapping Strategy
+[[sections]]
+order = 6
+name = "Error Mapping Strategy"
+required = true
+type = "text"
+description = "How lower-layer errors map to HTTP errors. Explain From trait implementations, error chains, context preservation."
+example = "Error mapping via one exhaustive From<ApplicationError> for ApiError implementation (zero `_ =>` wildcard arms; adding a variant to ApplicationError fails compilation until mapped), every arm naming a registry ERR_* constant: (1) ApplicationError::Validation(e) → ApiError::Validation(vec![e]) (400 VALIDATION_FAILED), (2) ApplicationError::RateLimited { retry_after_s } → ApiError::TooManyRequests { retry_after_s } (429 RATE_LIMITED), ApplicationError::Unauthenticated → ApiError::Unauthorized { code: ERR_UNAUTHENTICATED } (401), ApplicationError::Transition(TransitionError::NotAllowed { .. }) → ApiError::Conflict { code: ERR_INVALID_LOAN_TRANSITION } (409), ApplicationError::Loan(e) → ApiError::BadRequest { code: ERR_VALIDATION_FAILED, message: e.to_string() } (400), ApplicationError::LoanNotFound → ApiError::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND } (404), ApplicationError::Plan(PlanError::StepSuperseded { .. }) → ApiError::Conflict { code: ERR_LOAN_PLAN_STEP_SUPERSEDED } (409), (3) ApplicationError::Repository(RepositoryError::NotFound { resource }) → ApiError::NotFound with the resource's registry code across all six NotFoundResource variants (Loan → ERR_LOAN_RECORD_NOT_FOUND, Approval → ERR_RENEWAL_REQUEST_NOT_FOUND, Receipt → ERR_RECEIPT_NOT_FOUND, ReadingNote → ERR_READING_NOTE_NOT_FOUND, Plan → ERR_LOAN_PLAN_NOT_FOUND, Step → ERR_LOAN_PLAN_STEP_NOT_FOUND), Repository(Conflict) → ApiError::Conflict { code: ERR_INVALID_LOAN_TRANSITION } (409; never ERR_IDEMPOTENCY_CONFLICT, which is produced only by idempotency_middleware.rs), Repository(Unavailable) → ApiError::ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE } (503), (4) every ApplicationError::Llm(LlmFailure) → ApiError::ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE } (503 on every route; a rejected model output is never a 400). From<Vec<ValidationError>> and From<ValidationError> build ApiError::Validation for request conversion failures and malformed ids. Because RepositoryError and LoanError carry no technical strings, nothing internal can leak; the technical cause was already logged by infrastructure via shared_observability_infrastructure. Automatic conversion: handlers use the ? operator, From converts, the framework calls IntoResponse. Example: handler.handle(query).await? → ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }) → ApiError::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND } → Response (404 JSON)."
+
+# Section 7: Error Sanitization
+[[sections]]
+order = 7
+name = "Error Sanitization"
+required = true
+type = "text"
+description = "How errors are sanitized before client exposure. Explain information hiding, security measures, production vs development."
+example = "Error sanitization preventing information disclosure: (1) Internal details hidden - database errors, SQL queries, table names, file paths, stack traces never included in client responses; RepositoryError is technical-free by design and infrastructure logs the technical cause via shared_observability_infrastructure, (2) Generic messages - only BadRequest carries text (the rule's client-safe message); every other variant carries a registry code, a limit or a retry delay, and InternalServerError carries nothing, (3) Error source stripped - the ApplicationError chain (ApplicationError → LoanError / RepositoryError / ValidationError) is logged but not exposed to clients, (4) Sensitive context filtered - PII (names, phone numbers, addresses, member card numbers) excluded from messages and details, only field names and ids, (5) Implementation hiding - messages don't reveal technology stack, framework names, library versions or a model or provider name (every model-side failure is DECISION_UNAVAILABLE). Example: ApplicationError::Repository(RepositoryError::Unavailable) → ApiError::ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE } → { 'code': 'BACKEND_UNAVAILABLE', 'message': 'Service unavailable', 'details': [] }. Security benefits: prevent technology enumeration, hide architecture details, avoid SQL injection attack hints."
+
+# Section 8: Logging Strategy
+[[sections]]
+order = 8
+name = "Logging Strategy"
+required = true
+type = "text"
+description = "How errors are logged. Explain log levels, structured fields, correlation, sampling."
+example = "Comprehensive error logging via the shared_observability_application structured-logger port surface (StructuredLogger, backed by shared_observability_infrastructure wired at the composition root — presentation never imports tracing directly): (1) Log levels - INFO for client errors (4xx - not found, validation errors), WARN for suspicious patterns (high 404 rate, repeated validation failures from same IP), ERROR for server errors (5xx - storage unavailable, unexpected failures), (2) Structured fields - error_code ('LOAN_RECORD_NOT_FOUND'), status_code (404), correlation_id, loan_id (context), user_id (from auth), endpoint (request path), http_method, (3) Error chain - log the source chain via error.source() iteration (ApplicationError → LoanError / RepositoryError / ValidationError) before it is mapped to ApiError, (4) Correlation - correlation_id links the error log to request start, middleware logs, and the infrastructure log entry that recorded the technical cause of a RepositoryError, (5) Sampling - high-frequency errors (404s, validation errors) sampled at 10-50%, rare errors always logged, (6) Sensitive data handling - redact PII, hash user ids in high-cardinality fields, exclude auth tokens. Log format: JSON structured logs for machine parsing, human-readable in development."
+
+# Section 9: Framework Integration
+[[sections]]
+order = 9
+name = "Framework Integration"
+required = true
+type = "text"
+description = "How errors integrate with web framework. Explain IntoResponse trait, error middleware, automatic conversion."
+example = "axum framework integration (through the shared_web_presentation owner facade) via the IntoResponse trait: (1) Trait implementation - ApiError implements IntoResponse::into_response(), choosing the status from status_code(), writing the wire crate's ErrorResponse body (its code from code()) inside ApiResponse via shared_web_presentation::axum::Json (the DTO derives shared_serialization_presentation::Encode) and setting Retry-After for TooManyRequests, (2) Return types - controllers, handlers and extractors (type Rejection = ApiError) return Result<_, ApiError>; on Err the framework calls into_response() automatically, (3) Error propagation - the ? operator converts ApplicationError, Vec<ValidationError> and ValidationError through ApiError's From impls, (4) Error middleware - optional global handler catches panics and wraps them in ApiError::InternalServerError (500), logging via shared_observability_application, (5) One error type everywhere - ApiError covers every case, so no Box<dyn Error> type erasure, no downcasting and no separate ExtractionError. Integration flow: handler.handle(command).await? (ApplicationError) → From → ApiError::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND } → framework → into_response() → Response (404 JSON) → client."
+
+# Section 10: Client Error Handling
+[[sections]]
+order = 10
+name = "Client Error Handling"
+required = true
+type = "text"
+description = "Guidance for client error handling. Explain error detection, retry logic, user messaging, logging."
+example = "Client error handling guidance (the client of the wire contract is rust-sdk): (1) Status code detection - 4xx client errors (don't retry, except 429), 5xx server errors (retry 503 with backoff), (2) Error code switching - parse body.error.code, a registry code ('LOAN_RECORD_NOT_FOUND', 'VALIDATION_FAILED', 'INVALID_LOAN_TRANSITION'), for error-specific handling, (3) Retry logic - don't retry 4xx, retry 429 after Retry-After, retry 503 with exponential backoff and the same Idempotency-Key (DECISION_UNAVAILABLE: fall through to the next decision tier), (4) User messaging - render text from the code through string resources, never from body.error.message (user-safe English for logs), e.g. the resource's not-found code → 'This loan no longer exists', the app's refused-transition code → 'The loan has moved on, refresh and try again', (5) Field validation - for 400 VALIDATION_FAILED read body.error.details ('field: message' entries), highlight fields in the UI, (6) Logging - log errors with the correlation id of the HEADER_CORRELATION_ID response header for support correlation, (7) Navigation - 404 to a not-found page, 403 to the consent prompt or the plan page, 401 to login, 426 to the app update. Example: a 404 whose code is the resource's not-found code removes the loan from the local cache, and the log line carries the correlation id read from the response header."
+
+# Section 11: Testing Support
+[[sections]]
+order = 11
+name = "Testing Support"
+required = true
+type = "text"
+description = "How this module supports testing. Explain test builders, error scenarios, response validation."
+example = "Comprehensive testing support: (1) From trait testing - unit tests convert ApplicationError values (Validation, Transition, Loan, Repository(NotFound/Conflict/Unavailable), Llm) into ApiError and assert the variant and its code, (2) status_code()/code() tests assert 400/401/403/404/409/413/426/429/503/500 and the registry code per variant, each an ALL_ERROR_CODES entry with an http_status, (3) IntoResponse testing - call into_response(), assert status, assert the JSON body (code, message, details), the Retry-After header of a 429 and Content-Type, (4) request conversion tests - Vec<ValidationError> from into_command() becomes ApiError::Validation with every field listed, (5) integration tests trigger error conditions through the shared_web_presentation router (unknown loan, malformed id, invalid body) and assert the response. Helpers: assert_api_error(response, expected_status, expected_code). Property tests: random ValidationError lists always yield 400 VALIDATION_FAILED with one details entry each."
+
+# Section 12: Metrics & Monitoring
+[[sections]]
+order = 12
+name = "Metrics & Monitoring"
+required = true
+type = "text"
+description = "Error metrics and monitoring. Explain counters, rates, alerting, SLO tracking."
+example = "Error metrics via Prometheus: (1) http_errors_total counter with labels {error_code, status_code, endpoint, method} counting errors by registry code, (2) error_rate gauge (errors per second) for real-time monitoring, (3) error_ratio gauge (errors / total_requests) for SLO tracking (target: <1%), (4) error_latency_seconds histogram tracking error response latency, (5) errors_by_code counter ('LOAN_RECORD_NOT_FOUND', 'VALIDATION_FAILED') identifying the most common errors. Dashboards: error rate over time, breakdown by code, ratio by endpoint. Alerts: error rate >100/sec, error ratio >5%, 500 errors >10/min, 503 spikes (BACKEND_UNAVAILABLE: storage unavailable; DECISION_UNAVAILABLE: model host unavailable). Enables incident detection, root cause analysis and SLO compliance verification."
+
+# Section 13: Error Categories
+[[sections]]
+order = 13
+name = "Error Categories"
+required = true
+type = "text"
+description = "Error categorization and hierarchy. Explain error groupings, shared behavior, category-specific handling."
+allow_none = true
+none_meaning = "Flat error structure - no categories"
+example = "Error categories: (1) Client errors (4xx) - ApiError::BadRequest and ApiError::Validation (400), Unauthorized (401), Forbidden (403), NotFound (404), Conflict (409), PayloadTooLarge (413), UpgradeRequired (426), TooManyRequests (429): caused by the client, client can fix, don't retry (except 429 after Retry-After), (2) Server errors (5xx) - ApiError::ServiceUnavailable (503, BACKEND_UNAVAILABLE from RepositoryError::Unavailable or DECISION_UNAVAILABLE from a model-side failure, retry with backoff) and ApiError::InternalServerError (500, unexpected), (3) Validation subset - ApiError::Validation built from the single ValidationError { field, message } (request conversion, malformed ids, application validation). Shared behavior: one enum deriving thiserror::Error (Debug + Display), one IntoResponse, one JSON body shape, one registry code per response. Category-specific handling: client errors logged at INFO, server errors at ERROR, validation errors include field details, authorization errors redact sensitive context."
+
+# Section 14: Related Modules
+[[sections]]
+order = 14
+name = "Related Modules"
+required = true
+type = "text"
+description = "Related modules and their relationship to errors. Explain dependencies and interactions."
+allow_none = true
+none_meaning = "No related modules - standalone"
+example = "Related modules: (1) application errors module - ApplicationError (with #[from] LoanError, TransitionError, RepositoryError, ValidationError) is the source error mapped here, (2) domain errors - LoanError (business variants) and RepositoryError { NotFound, Conflict, Unavailable } reach presentation only wrapped in ApplicationError, (3) controllers/handlers - return Result<_, ApiError> and rely on IntoResponse, (4) extractors - use type Rejection = ApiError, (5) requests - {Name}Request::into_command() returns Vec<ValidationError>, converted by From<Vec<ValidationError>> for ApiError (400), (6) the wire crate shared-api-presentation - ApiResponse and its ErrorResponse body, and shared-api-application (re-exporting shared-api-domain registry ERR_* constants), (7) middleware - panic handling wraps in ApiError::InternalServerError. Dependencies: shared_web_presentation (axum IntoResponse, StatusCode, Json, the Retry-After header), shared_serialization_presentation (Encode on the body DTO), shared_api_application (ErrorCode and ERR_* constants), shared_api_presentation (ApiResponse, ErrorResponse), thiserror (the only external crate imported directly) - no anyhow."
+
+# Section 15: Error Response DTO
+[[sections]]
+order = 15
+name = "Error Response DTO"
+required = true
+type = "text"
+description = "Shared error response DTO structure. Explain base DTO and error-specific extensions."
+example = "The error body is the wire crate's ErrorResponse { code: String, message: String, details: Vec<String> }, defined beside ApiResponse in shared-api-presentation (../contracts/crates/shared/api/presentation/src/responses/error_response.rs) and deriving shared_serialization_presentation::{Encode, Decode} with #[serde(crate = \"shared_serialization_presentation::__serde\")]; it keeps the source name, and the backend defines no second one. It is only the serialized body - never the error type (that is ApiError). ApiError::into_response() builds ApiResponse::<()>::error(message, code) or ApiResponse::<()>::error_with_details(message, code, details) with code from self.code(), where details lists 'field: message' for each ValidationError and stays empty otherwise. Clients branch on error.code (a registry code) and read error.details for field errors."
+
+# Section 16: Public API
+[[sections]]
+order = 16
+name = "Public API"
+required = true
+type = "list"
+item_prefix = "- "
+description = "Public error types and functions exported by this module."
+example = """- `ApiError`: The presentation error enum (BadRequest, Validation, Unauthorized, Forbidden,
+  NotFound, Conflict, PayloadTooLarge, UpgradeRequired, TooManyRequests, ServiceUnavailable,
+  InternalServerError), deriving thiserror::Error
+- `ApiError::status_code()`: HTTP status for each variant
+- `ApiError::code()`: The registry ErrorCode each variant answers (ERR_LOAN_RECORD_NOT_FOUND,
+  ERR_VALIDATION_FAILED, ...)
+- `impl IntoResponse for ApiError`: Renders the wire crate's ErrorResponse body inside ApiResponse
+- `impl From<ApplicationError> for ApiError`: The one application-to-HTTP mapping
+- `impl From<Vec<ValidationError>> for ApiError` / `impl From<ValidationError> for ApiError`:
+  Request conversion failures and malformed ids (400)
+"""
+
+# Section 17: Dependencies
+[[sections]]
+order = 17
+name = "Dependencies"
+required = true
+type = "list"
+item_prefix = "- "
+description = "External crate dependencies used by error module."
+example = """
+- `shared_web_presentation`: Owner facade re-exporting axum (IntoResponse trait for HTTP response
+  conversion, the Retry-After header)
+- `shared_serialization_presentation`: Owner facade for serde/serde_json (Encode derive and JSON
+  serialization of error bodies)
+- `thiserror`: Error trait derivation and Display formatting (the only external crate imported
+  directly)
+- `shared_api_application`: ErrorCode and the registry ERR_* constants (read-only vocabulary, path
+  dependency from contracts/)
+- `shared_api_presentation`: The wire crate's ApiResponse and ErrorResponse (a path dependency from
+  contracts/)
+- `shared_id_application`: Pure-std UUID formatting bridge (rendering ids as UUID strings; zero uuid
+  dependency)
+- `shared_observability_application`: Pure-std structured-logger port surface (StructuredLogger;
+  zero tracing dependency)
+"""
+
+# Section 18: Examples
+[[sections]]
+order = 18
+name = "Examples"
+required = true
+type = "text"
+description = "Example showing error usage in handlers and automatic conversion."
+example = """Handler error handling example:
+```rust
+use shared_api_application::constants::{
+    ERR_BACKEND_UNAVAILABLE, ERR_DECISION_UNAVAILABLE, ERR_INVALID_LOAN_TRANSITION,
+    ERR_LOAN_PLAN_NOT_FOUND, ERR_LOAN_PLAN_STEP_NOT_FOUND, ERR_LOAN_PLAN_STEP_SUPERSEDED,
+    ERR_LOAN_RECORD_NOT_FOUND, ERR_READING_NOTE_NOT_FOUND, ERR_RECEIPT_NOT_FOUND,
+    ERR_RENEWAL_REQUEST_NOT_FOUND, ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED,
+};
+use shared_web_presentation::axum::{extract::Path, Json};
+use lending_application::errors::ValidationError;
+use lending_presentation::constants::{FIELD_LOAN_ID, MSG_INVALID_ID};
+use lending_presentation::extractors::AuthenticatedUser;
+use lending_presentation::responses::errors::ApiError;
+
+async fn get_loan(
+    user: AuthenticatedUser,
+    Path(loan_id): Path<String>,
+) -> Result<Json<ApiResponse<LoanResponse>>, ApiError> {
+    let loan_id = shared_id_application::parse(&loan_id)
+        .map(LoanId::from_bytes)
+        // -> ApiError::Validation (400 VALIDATION_FAILED)
+        .map_err(|_| ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID))?;
+    // ApplicationError converts into ApiError via From<ApplicationError>
+    let loan = get_loan_handler
+        .handle(GetLoanQuery { owner_id: user.user_id(), loan_id })
+        .await?;
+    Ok(Json(ApiResponse::success(LoanResponse::from(loan))))
+}
+
+impl From<ApplicationError> for ApiError {
+    fn from(error: ApplicationError) -> Self {
+        match error {
+            ApplicationError::Validation(e) => Self::Validation(vec![e]),
+            ApplicationError::RateLimited { retry_after_s } => {
+                Self::TooManyRequests { retry_after_s }
+            }
+            ApplicationError::Unauthenticated => Self::Unauthorized { code: ERR_UNAUTHENTICATED },
+            ApplicationError::Transition(TransitionError::NotAllowed { .. }) => {
+                Self::Conflict { code: ERR_INVALID_LOAN_TRANSITION }
+            }
+            ApplicationError::Loan(e) => Self::BadRequest {
+                code: ERR_VALIDATION_FAILED,
+                message: e.to_string(),
+            },
+            ApplicationError::Repository(RepositoryError::NotFound { resource }) => Self::NotFound {
+                code: match resource {
+                    NotFoundResource::Loan => ERR_LOAN_RECORD_NOT_FOUND,
+                    NotFoundResource::Approval => ERR_RENEWAL_REQUEST_NOT_FOUND,
+                    NotFoundResource::Receipt => ERR_RECEIPT_NOT_FOUND,
+                    NotFoundResource::ReadingNote => ERR_READING_NOTE_NOT_FOUND,
+                    NotFoundResource::Plan => ERR_LOAN_PLAN_NOT_FOUND,
+                    NotFoundResource::Step => ERR_LOAN_PLAN_STEP_NOT_FOUND,
+                },
+            },
+            ApplicationError::Plan(PlanError::StepSuperseded { .. }) => {
+                Self::Conflict { code: ERR_LOAN_PLAN_STEP_SUPERSEDED }
+            }
+            ApplicationError::Repository(RepositoryError::Conflict) => {
+                Self::Conflict { code: ERR_INVALID_LOAN_TRANSITION }
+            }
+            ApplicationError::Repository(RepositoryError::Unavailable) => {
+                Self::ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE }
+            }
+            ApplicationError::Llm(_) => Self::ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE },
+            ApplicationError::LoanNotFound => Self::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND },
+        }
+    }
+}
+```"""
+
+# Section 19: Generics
+[[sections]]
+order = 19
+name = "Generics"
+required = true
+type = "text"
+description = "Generic error patterns used in this module. Explain generic types and their benefits."
+allow_none = true
+none_meaning = "No generic patterns"
+example = "None - ApiError is a concrete enum; NotFound and Conflict carry the registry ErrorCode of their case, so no generic error families (NotFoundError<T>, ErrorResponse<D>) are needed."
+
+# Stakeholder Metadata
+
+[[sections]]
+order = 20
+name = "Created_on"
+required = true
+type = "stakeholder_metadata"
+source = "system_datetime"
+format = "DD-MMM-YYYY"
+
+[[sections]]
+order = 21
+name = "Created_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/developer.toml:developer.name"
+mode_dependency = "development"
+
+[[sections]]
+order = 22
+name = "Updated_on"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: system_datetime"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 23
+name = "Updated_by"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: config:config/developer.toml:developer.name"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 24
+name = "Reviewed_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/reviewer.toml:reviewer.name+reviewer.title"
+format = "{name} ({title})"
+mode_dependency = "review"
+
+[[sections]]
+order = 25
+name = "Review_date"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "not_reviewed: N/A",
+    "review_mode: system_datetime"
+]
+mode_dependency = "review"
+
+[[sections]]
+order = 26
+name = "Domain_expert"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+default_placeholder = "API Architect"
+
+[[sections]]
+order = 27
+name = "Related_tickets"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+allow_na = true
+format = "TICKET-123 or N/A"

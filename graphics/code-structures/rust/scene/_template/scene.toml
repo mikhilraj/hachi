@@ -1,0 +1,945 @@
+# ============================================================
+# Scene Code Structure
+# ============================================================
+# The retained scene and its checked builder: Scene, SceneBuilder, Node, NodeKind and Paint.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6 and section 10.1;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "scene"
+layer = "core"
+description = """
+The retained scene and its checked builder: Scene, SceneBuilder, Node, NodeKind and Paint.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "struct"
+file_pattern = "crates/graphics/domain/src/scene/{mod,scene,builder,node,node_id,kind,paint,transform,update}.rs"
+primary_export = "Scene"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/scene/"
+use_comment_structure = true
+elements = ["module", "struct", "enum", "impl", "function", "inline-field", "inline-variant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6 and §10.1"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/scene.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/render-contract.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/domain/src/scene/scene.rs
+/// The retained scene: a generation-checked node arena, its roots in paint order, the mesh table
+/// and the caps every patch is checked against.
+#[derive(Debug, Clone)]
+pub struct Scene {
+    slots: Vec<Slot>,
+    roots: Vec<NodeId>,
+    meshes: Vec<Mesh>,
+    caps: Caps,
+}
+
+#[derive(Debug, Clone)]
+struct Slot {
+    generation: u32,
+    node: Option<Node>,
+}
+
+impl Scene {
+    /// An empty scene checked against `caps`.
+    pub fn new(caps: Caps) -> Self {
+        Self { slots: Vec::new(), roots: Vec::new(), meshes: Vec::new(), caps }
+    }
+
+    /// The live node `id` names, or CoreError::StaleNode.
+    pub fn node(&self, id: NodeId) -> Result<&Node, CoreError> {
+        usize::try_from(id.index())
+            .ok()
+            .and_then(|index| self.slots.get(index))
+            .filter(|slot| slot.generation == id.generation())
+            .and_then(|slot| slot.node.as_ref())
+            .ok_or(CoreError::StaleNode)
+    }
+
+    fn node_mut(&mut self, id: NodeId) -> Result<&mut Node, CoreError> {
+        usize::try_from(id.index())
+            .ok()
+            .and_then(|index| self.slots.get_mut(index))
+            .filter(|slot| slot.generation == id.generation())
+            .and_then(|slot| slot.node.as_mut())
+            .ok_or(CoreError::StaleNode)
+    }
+
+    /// The roots in paint order.
+    pub fn roots(&self) -> &[NodeId] {
+        &self.roots
+    }
+
+    /// Inserts a node under a live parent (or as a root) and returns its id; MAX_NODES is checked
+    /// before anything is written, and a freed slot is reused under its new generation.
+    pub fn insert(
+        &mut self,
+        parent: Option<NodeId>,
+        kind: NodeKind,
+        paint: Paint,
+        transform: Transform2d,
+    ) -> Result<NodeId, CoreError> {
+        if self.live_nodes() >= self.caps.max_nodes {
+            return Err(CoreError::LimitExceeded { cap: "MAX_NODES" });
+        }
+        self.stage_insert(parent, kind, paint, transform)
+    }
+
+    /// Inserts a node as one operation of an atomic update (Engine::apply): its parent is checked,
+    /// and MAX_NODES is left to check_caps on the finished staged scene, so an update that adds a
+    /// node and removes another is judged by its result, never by an intermediate state.
+    pub(crate) fn stage_insert(
+        &mut self,
+        parent: Option<NodeId>,
+        kind: NodeKind,
+        paint: Paint,
+        transform: Transform2d,
+    ) -> Result<NodeId, CoreError> {
+        if let Some(parent_id) = parent {
+            self.node(parent_id)?;
+        }
+        let node = Node { parent, kind, paint, transform };
+        let free = self.slots.iter().position(|slot| slot.node.is_none());
+        let index = free.unwrap_or(self.slots.len());
+        let id = NodeId::new(
+            u32::try_from(index).map_err(|_| CoreError::LimitExceeded { cap: "MAX_NODES" })?,
+            free.and_then(|reused| self.slots.get(reused)).map_or(0, |slot| slot.generation),
+        );
+        match self.slots.get_mut(index) {
+            Some(slot) => slot.node = Some(node),
+            None => self.slots.push(Slot { generation: id.generation(), node: Some(node) }),
+        }
+        if parent.is_none() {
+            self.roots.push(id);
+        }
+        Ok(id)
+    }
+
+    /// Replaces a live node's paint.
+    pub fn set_paint(&mut self, id: NodeId, paint: Paint) -> Result<(), CoreError> {
+        self.node_mut(id)?.paint = paint;
+        Ok(())
+    }
+
+    /// Replaces a live node's transform.
+    pub fn set_transform(&mut self, id: NodeId, transform: Transform2d) -> Result<(), CoreError> {
+        self.node_mut(id)?.transform = transform;
+        Ok(())
+    }
+
+    /// Replaces the interleaved points of a live Path (one contour), Points or Lines node once
+    /// the replacement is checked: its geometry tessellates, strokes or pairs up, and the scene's
+    /// post-tessellation vertex total with it fits MAX_VERTICES_PER_FRAME. A failed call leaves the
+    /// node as it was.
+    pub fn set_points(&mut self, id: NodeId, points: &[f32]) -> Result<(), CoreError> {
+        let (replaced, added) = self.replaced_points(id, points)?;
+        let others = self
+            .vertex_count()?
+            .checked_sub(self.vertices_of(&self.node(id)?.kind)?)
+            .ok_or(CoreError::Overflow)?;
+        let total = others.checked_add(added).ok_or(CoreError::Overflow)?;
+        if total > self.caps.max_vertices_per_frame {
+            return Err(CoreError::LimitExceeded { cap: "MAX_VERTICES_PER_FRAME" });
+        }
+        self.node_mut(id)?.kind = replaced;
+        Ok(())
+    }
+
+    /// Replaces a live node's points as one operation of a staged update (Engine::apply,
+    /// SceneBuilder): the replacement's own geometry is checked, and MAX_VERTICES_PER_FRAME is left
+    /// to check_caps on the finished staged scene, so an update that grows one node while it
+    /// shrinks or removes another is judged by its result. A failed call leaves the node as it was.
+    pub(crate) fn stage_points(&mut self, id: NodeId, points: &[f32]) -> Result<(), CoreError> {
+        let (replaced, _) = self.replaced_points(id, points)?;
+        self.node_mut(id)?.kind = replaced;
+        Ok(())
+    }
+
+    /// The node's kind with `points` in place of its own and the vertices it then draws, once that
+    /// geometry tessellates, strokes or pairs up (vertices_of); a Group, Rect or Mesh node has no
+    /// points to replace.
+    fn replaced_points(&self, id: NodeId, points: &[f32]) -> Result<(NodeKind, usize), CoreError> {
+        let mut replaced = self.node(id)?.kind.clone();
+        match &mut replaced {
+            NodeKind::Path(path) => path.contours = vec![points.to_vec()],
+            NodeKind::Points(values) => *values = points.to_vec(),
+            NodeKind::Lines(line) => line.points = points.to_vec(),
+            NodeKind::Group | NodeKind::Rect { .. } | NodeKind::Mesh(_) => {
+                let kind = GeometryError::PointCount;
+                return Err(CoreError::Geometry { at: "Scene::set_points", kind });
+            }
+        }
+        let vertices = self.vertices_of(&replaced)?;
+        Ok((replaced, vertices))
+    }
+
+    /// Removes a live node and every descendant; each removed id turns stale.
+    pub fn remove(&mut self, id: NodeId) -> Result<(), CoreError> {
+        self.node(id)?;
+        let mut doomed = vec![id];
+        let mut next = 0;
+        while let Some(&parent) = doomed.get(next) {
+            for (index, slot) in self.slots.iter().enumerate() {
+                let Some(node) = &slot.node else { continue };
+                if node.parent == Some(parent) {
+                    let index = u32::try_from(index).map_err(|_| CoreError::Overflow)?;
+                    doomed.push(NodeId::new(index, slot.generation));
+                }
+            }
+            next += 1;
+        }
+        for gone in &doomed {
+            let slot =
+                usize::try_from(gone.index()).ok().and_then(|index| self.slots.get_mut(index));
+            if let Some(slot) = slot {
+                slot.node = None;
+                slot.generation = slot.generation.wrapping_add(1);
+            }
+        }
+        self.roots.retain(|root| !doomed.contains(root));
+        Ok(())
+    }
+
+    /// Checks a mesh before it enters the mesh table (Mesh::check: the vertex cap, in-range and
+    /// non-degenerate triangles and a finite position, colour and uv on every vertex) and returns
+    /// the id a Mesh node names it by; a mesh that fails adds nothing.
+    pub fn add_mesh(&mut self, mesh: Mesh) -> Result<MeshId, CoreError> {
+        let mesh = mesh.check(self.caps.max_vertices_per_frame)?;
+        let id = u32::try_from(self.meshes.len())
+            .map_err(|_| CoreError::LimitExceeded { cap: "MAX_VERTICES_PER_FRAME" })?;
+        self.meshes.push(mesh);
+        Ok(MeshId(id))
+    }
+
+    /// The mesh `id` names, or GeometryError::UnknownMesh.
+    pub fn mesh(&self, id: MeshId) -> Result<&Mesh, CoreError> {
+        usize::try_from(id.0).ok().and_then(|index| self.meshes.get(index)).ok_or(
+            CoreError::Geometry { at: "Scene::mesh", kind: GeometryError::UnknownMesh },
+        )
+    }
+
+    /// The vertices the scene draws, each node counted by vertices_of.
+    pub fn vertex_count(&self) -> Result<usize, CoreError> {
+        let mut total: usize = 0;
+        for node in self.slots.iter().filter_map(|slot| slot.node.as_ref()) {
+            total = total.checked_add(self.vertices_of(&node.kind)?).ok_or(CoreError::Overflow)?;
+        }
+        Ok(total)
+    }
+
+    /// The vertices one node kind draws, through the geometry path that draws it: a path after
+    /// tessellation, a polyline after stroking with its own width and join (joins included), a
+    /// mesh through its table entry, a rect's rounded outline (PathData::rounded_rect) after
+    /// tessellation, a square-cornered one as its quad, and one vertex per point of an even,
+    /// finite point list.
+    fn vertices_of(&self, kind: &NodeKind) -> Result<usize, CoreError> {
+        let at = "Scene::vertex_count";
+        Ok(match kind {
+            NodeKind::Group => 0,
+            NodeKind::Rect { size, radius } => {
+                let outline = PathData::rounded_rect(*size, *radius)?;
+                if *radius == 0.0 {
+                    RECT_VERTICES
+                } else {
+                    tessellate_path(&outline)?.vertices.len()
+                }
+            }
+            NodeKind::Path(path) => tessellate_path(path)?.vertices.len(),
+            NodeKind::Points(points) => {
+                if !points.len().is_multiple_of(2) {
+                    return Err(CoreError::Geometry { at, kind: GeometryError::PointCount });
+                }
+                if !points.iter().all(|value| value.is_finite()) {
+                    return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
+                }
+                points.len() / 2
+            }
+            NodeKind::Lines(line) => {
+                stroke_polyline(&line.points, line.width, line.join)?.vertices.len()
+            }
+            NodeKind::Mesh(id) => self.mesh(*id)?.vertices.len(),
+        })
+    }
+
+    /// Checks MAX_NODES and the post-tessellation MAX_VERTICES_PER_FRAME of the whole scene.
+    pub fn check_caps(&self) -> Result<(), CoreError> {
+        if self.live_nodes() > self.caps.max_nodes {
+            return Err(CoreError::LimitExceeded { cap: "MAX_NODES" });
+        }
+        if self.vertex_count()? > self.caps.max_vertices_per_frame {
+            return Err(CoreError::LimitExceeded { cap: "MAX_VERTICES_PER_FRAME" });
+        }
+        Ok(())
+    }
+
+    fn live_nodes(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.node.is_some()).count()
+    }
+}
+
+// graphics/crates/graphics/domain/src/scene/builder.rs
+/// Builds a Scene through the checked arena calls: MAX_NODES at each insertion, each replacement's
+/// own geometry as it is staged, and the whole scene's caps once at build.
+pub struct SceneBuilder {
+    scene: Scene,
+}
+
+impl SceneBuilder {
+    /// An empty builder checked against `caps`.
+    pub fn new(caps: Caps) -> Self {
+        Self { scene: Scene::new(caps) }
+    }
+
+    /// Adds a node under a live parent (or as a root), MAX_NODES checked before anything is
+    /// written; a failed call changes nothing.
+    pub fn add(
+        &mut self,
+        parent: Option<NodeId>,
+        kind: NodeKind,
+        paint: Paint,
+        transform: Transform2d,
+    ) -> Result<NodeId, CoreError> {
+        self.scene.insert(parent, kind, paint, transform)
+    }
+
+    /// Adds a checked mesh a Mesh node can name (Scene::add_mesh).
+    pub fn add_mesh(&mut self, mesh: Mesh) -> Result<MeshId, CoreError> {
+        self.scene.add_mesh(mesh)
+    }
+
+    /// Replaces a live node's paint; a failed call changes nothing.
+    pub fn set_paint(&mut self, id: NodeId, paint: Paint) -> Result<(), CoreError> {
+        self.scene.set_paint(id, paint)
+    }
+
+    /// Replaces a live node's transform; a failed call changes nothing.
+    pub fn set_transform(&mut self, id: NodeId, transform: Transform2d) -> Result<(), CoreError> {
+        self.scene.set_transform(id, transform)
+    }
+
+    /// Replaces a live node's points once the replacement's own geometry tessellates, strokes or
+    /// pairs up; the whole scene's MAX_VERTICES_PER_FRAME is checked by build, so a builder that
+    /// grows one node while it shrinks or removes another is judged by the scene it builds. A
+    /// failed call changes nothing.
+    pub fn set_points(&mut self, id: NodeId, points: &[f32]) -> Result<(), CoreError> {
+        self.scene.stage_points(id, points)
+    }
+
+    /// Removes a live node and its descendants.
+    pub fn remove(&mut self, id: NodeId) -> Result<(), CoreError> {
+        self.scene.remove(id)
+    }
+
+    /// The scene, once its node count fits MAX_NODES and its post-tessellation vertex total fits
+    /// MAX_VERTICES_PER_FRAME (check_caps), the whole-scene check every staged call deferred to.
+    pub fn build(self) -> Result<Scene, CoreError> {
+        self.scene.check_caps()?;
+        Ok(self.scene)
+    }
+}
+
+// graphics/crates/graphics/domain/src/scene/kind.rs
+/// What a node draws.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodeKind {
+    /// A container whose transform its children inherit.
+    Group,
+    /// An axis-aligned rounded rect.
+    Rect {
+        /// The extent in physical pixels.
+        size: Size,
+        /// The corner radius in physical pixels.
+        radius: f32,
+    },
+    /// A filled path.
+    Path(PathData),
+    /// Interleaved x, y points drawn as points.
+    Points(Vec<f32>),
+    /// A polyline stroked with its own width and join.
+    Lines(Polyline),
+    /// A mesh of the scene's mesh table.
+    Mesh(MeshId),
+}
+
+/// An interleaved x, y polyline and the stroke the host chose for it; stroke_polyline draws it and
+/// the vertex cap counts that stroke.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Polyline {
+    /// The interleaved x, y points.
+    pub points: Vec<f32>,
+    /// The stroke width in physical pixels; a hairline narrower than one pixel widens to one.
+    pub width: f32,
+    /// The corner the stroke draws between two segments.
+    pub join: Join,
+}
+
+// graphics/crates/graphics/domain/src/scene/paint.rs
+/// How a node is filled: premultiplied linear RGBA the host resolved, never a colour name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Paint {
+    /// Not filled.
+    None,
+    /// One premultiplied linear RGBA colour.
+    Solid([f32; 4]),
+    /// A gradient along its start and end points.
+    LinearGradient(Gradient),
+    /// A gradient around its start point, out to its end point.
+    RadialGradient(Gradient),
+}
+
+impl Paint {
+    /// One premultiplied linear RGBA colour the host resolved.
+    pub const fn solid(rgba: [f32; 4]) -> Self {
+        Self::Solid(rgba)
+    }
+
+    /// A linear gradient over host-resolved stops, checked by Gradient::new.
+    pub const fn linear(gradient: Gradient) -> Self {
+        Self::LinearGradient(gradient)
+    }
+
+    /// A gradient paint's shape and gradient, the two its draw is lowered from
+    /// (Gradient::uniform_block, Gradient::project); None for no paint and a solid one.
+    pub const fn gradient(&self) -> Option<(GradientShape, &Gradient)> {
+        match self {
+            Self::LinearGradient(gradient) => Some((GradientShape::Linear, gradient)),
+            Self::RadialGradient(gradient) => Some((GradientShape::Radial, gradient)),
+            Self::None | Self::Solid(_) => None,
+        }
+    }
+}
+
+/// How a gradient places a point among its stops, the Gradient kind's shape word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientShape {
+    /// The place along the start-to-end line: the vertex's projected uv.x.
+    Linear,
+    /// The distance from the start point, in units of the end point's distance: length(uv).
+    Radial,
+}
+'''
+
+supporting_types_example = '''
+/*
+# Scene support types
+The names the retained scene is built and patched from beside Scene, SceneBuilder, NodeKind and
+Paint: Caps, the limits the scene checks; NodeId, the generation-checked arena index; Node, one live
+arena entry; Transform2d, the fixed 3 by 2 affine; Size, a rounded rect's extent; PathData, a
+path's contours and the ring and rounded-rect outlines; MeshId, a mesh node's table index;
+Gradient, a gradient paint's checked stops and end points; and SceneOperation / SceneUpdate, the
+pure-domain atomic patch operations Engine::apply consumes without any binary wire framing. They
+are plain data and carry no GPU handle, no string and no colour token.
+
+Architecture Layer: domain
+Bounded Context: scene
+
+Properties:
+- `Caps`: the node, vertex, upload and update caps the scene enforces
+- `Node`: the optional parent `NodeId`, kind, paint and transform of one live entry
+- `Transform2d`: the six affine coefficients and the identity
+- `Size`: the width and height of an axis-aligned rounded rect
+- `PathData`: the interleaved points of each contour, a ring sector and a rounded rect
+- `MeshId`: the index of a mesh in the scene's mesh table, never a GPU handle
+- `Polyline`: a Lines node's interleaved points and the stroke width and join the host chose
+- `Gradient`: two to MAX_GRADIENT_STOPS ordered premultiplied (offset, rgba) stops and the
+  distinct start and end points, lowered with its GradientShape into the Gradient kind's uniform
+  block and each vertex's gradient-frame uv
+- `SceneOperation` / `SceneUpdate`: pure-domain scene mutation operations decoded by
+  graphics-application::codec or built directly
+
+Invariants:
+A parent index names a live arena slot; a failed call leaves the scene unchanged; a gradient has
+two to MAX_GRADIENT_STOPS premultiplied stops with offsets rising through 0..=1; a ring's arc
+steps come from its radius and ARC_TOLERANCE, and a radius that needs more than MAX_ARC_STEPS is
+an error; a Transform2d multiplication order is fixed once.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: the builder and the scene are patched on the
+frame's one render thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The limits a Scene checks at insertion, at build and after every patch.
+#[derive(Debug, Clone, Copy)]
+pub struct Caps {
+    /// The live node limit.
+    pub max_nodes: usize,
+    /// The post-tessellation vertex limit of one frame.
+    pub max_vertices_per_frame: usize,
+    /// The upload byte limit of one frame.
+    pub max_frame_upload_bytes: u64,
+    /// The byte limit of one encoded scene update.
+    pub max_scene_update_bytes: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            max_nodes: MAX_NODES,
+            max_vertices_per_frame: MAX_VERTICES_PER_FRAME,
+            max_frame_upload_bytes: MAX_FRAME_UPLOAD_BYTES,
+            max_scene_update_bytes: MAX_SCENE_UPDATE_BYTES,
+        }
+    }
+}
+
+/// One live arena entry: its optional parent `NodeId`, kind, paint and transform.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    /// The parent, or None for a root.
+    pub parent: Option<NodeId>,
+    /// What the node draws.
+    pub kind: NodeKind,
+    /// How it is filled.
+    pub paint: Paint,
+    /// Its transform relative to the parent.
+    pub transform: Transform2d,
+}
+
+/// A fixed 3 by 2 affine transform: translation, scale and rotation in one matrix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform2d {
+    /// The coefficients a, b, c, d, tx, ty.
+    pub matrix: [f32; 6],
+}
+
+impl Transform2d {
+    /// The transform that changes nothing.
+    pub const IDENTITY: Self = Self { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+}
+
+/// The physical extent of an axis-aligned rounded rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Size {
+    /// The width in physical pixels.
+    pub width: f32,
+    /// The height in physical pixels.
+    pub height: f32,
+}
+
+/// A path's contours, each an interleaved x, y list. A contour with positive signed area is an
+/// outline; one with negative area is a hole of the outline around it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PathData {
+    /// The closed contours, each implicitly joined last point to first.
+    pub contours: Vec<Vec<f32>>,
+}
+
+impl PathData {
+    /// The ring sector of a usage ring: the band between `inner` and `outer` radii around
+    /// `centre`, swept clockwise (y down) from the top by `fraction`. A full sweep is an outline
+    /// and an opposite hole, a partial one a single outline, a zero sweep no contour; the arc
+    /// steps follow the outer radius and ARC_TOLERANCE.
+    pub fn ring(
+        centre: [f32; 2],
+        inner: f32,
+        outer: f32,
+        fraction: f32,
+    ) -> Result<Self, CoreError> {
+        let at = "PathData::ring";
+        let finite =
+            centre.iter().chain([&inner, &outer, &fraction]).all(|value| value.is_finite());
+        if !finite {
+            return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
+        }
+        if inner <= 0.0 || outer <= inner || !(0.0..=1.0).contains(&fraction) {
+            return Err(CoreError::Geometry { at, kind: GeometryError::Degenerate });
+        }
+        if fraction == 0.0 {
+            return Ok(Self::default());
+        }
+        let full_steps = arc_steps(outer)?;
+        if fraction == 1.0 {
+            let outline = arc(centre, outer, RING_START, std::f32::consts::TAU, full_steps, false);
+            let hole = arc(centre, inner, RING_START, std::f32::consts::TAU, full_steps, true);
+            return Ok(Self { contours: vec![outline, hole] });
+        }
+        let sweep = std::f32::consts::TAU * fraction;
+        let steps = step_share(full_steps, fraction);
+        let mut contour = arc_open(centre, outer, RING_START, sweep, steps);
+        contour.extend(reversed_points(&arc_open(centre, inner, RING_START, sweep, steps)));
+        Ok(Self { contours: vec![contour] })
+    }
+
+    /// An axis-aligned rect of `size` at the origin with its corners rounded by `radius`.
+    pub fn rounded_rect(size: Size, radius: f32) -> Result<Self, CoreError> {
+        let finite = [size.width, size.height, radius].iter().all(|value| value.is_finite());
+        if !finite {
+            let kind = GeometryError::NonFinite;
+            return Err(CoreError::Geometry { at: "PathData::rounded_rect", kind });
+        }
+        if size.width <= 0.0 || size.height <= 0.0 || radius < 0.0 {
+            let kind = GeometryError::Degenerate;
+            return Err(CoreError::Geometry { at: "PathData::rounded_rect", kind });
+        }
+        let radius = radius.min(size.width / 2.0).min(size.height / 2.0);
+        if radius == 0.0 {
+            let (w, h) = (size.width, size.height);
+            return Ok(Self { contours: vec![vec![0.0, 0.0, w, 0.0, w, h, 0.0, h]] });
+        }
+        let steps = step_share(arc_steps(radius)?, QUARTER_TURN);
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let (near_x, near_y) = (radius, radius);
+        let (far_x, far_y) = (size.width - radius, size.height - radius);
+        let mut contour = Vec::new();
+        for (corner, start) in [
+            ([far_x, near_y], -quarter),
+            ([far_x, far_y], 0.0),
+            ([near_x, far_y], quarter),
+            ([near_x, near_y], std::f32::consts::PI),
+        ] {
+            contour.extend(arc_open(corner, radius, start, quarter, steps));
+        }
+        Ok(Self { contours: vec![contour] })
+    }
+
+    /// The contours, outlines and holes alike.
+    pub fn contours(&self) -> &[Vec<f32>] {
+        &self.contours
+    }
+}
+
+/// The arc segments of a full turn at `radius`: the fewest whose chord sagitta,
+/// r * (1 - cos(half step)), stays within ARC_TOLERANCE, and at least MIN_ARC_STEPS, so the count
+/// is fixed for a radius. The largest half step is found in f64 through the stable form
+/// 2 * asin(sqrt(tolerance / (2 * r))), which no radius cancels to zero; a radius that needs
+/// more than MAX_ARC_STEPS is CoreError::LimitExceeded, never a coarser arc.
+fn arc_steps(radius: f32) -> Result<u32, CoreError> {
+    let share = f64::from(ARC_TOLERANCE) / (2.0 * f64::from(radius));
+    if share >= 1.0 {
+        return Ok(MIN_ARC_STEPS);
+    }
+    let half_step = 2.0 * share.sqrt().asin();
+    let wanted = (std::f64::consts::PI / half_step).ceil();
+    if !wanted.is_finite() || wanted > f64::from(MAX_ARC_STEPS) {
+        return Err(CoreError::LimitExceeded { cap: "MAX_ARC_STEPS" });
+    }
+    // Checked above: `wanted` is a whole number in 1..=MAX_ARC_STEPS, so the cast is exact.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let wanted = wanted as u32;
+    Ok(wanted.max(MIN_ARC_STEPS))
+}
+
+/// The share of `full` steps a sweep of `fraction` of a turn takes, at least one.
+fn step_share(full: u32, fraction: f32) -> u32 {
+    // `full` is at most MAX_ARC_STEPS and `fraction` at most 1, so the product fits a u32.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let share = (full as f32 * fraction).ceil() as u32;
+    share.max(1)
+}
+
+/// `steps + 1` points of the arc from `start` through `sweep` radians, interleaved x, y.
+fn arc_open(centre: [f32; 2], radius: f32, start: f32, sweep: f32, steps: u32) -> Vec<f32> {
+    (0..=steps)
+        .flat_map(|step| {
+            let angle = start + sweep * step as f32 / steps as f32;
+            [centre[0] + radius * angle.cos(), centre[1] + radius * angle.sin()]
+        })
+        .collect()
+}
+
+/// `steps` points of a closed circle, clockwise (y down) or, for a hole, reversed.
+fn arc(centre: [f32; 2], radius: f32, start: f32, sweep: f32, steps: u32, hole: bool) -> Vec<f32> {
+    let mut points = arc_open(centre, radius, start, sweep, steps);
+    points.truncate(points.len().saturating_sub(2));
+    if hole { reversed_points(&points) } else { points }
+}
+
+/// Interleaved x, y points in reverse order, each x still before its y.
+fn reversed_points(points: &[f32]) -> Vec<f32> {
+    points.chunks_exact(2).rev().flatten().copied().collect()
+}
+
+/// The index of a mesh in the scene's mesh table; an index the core assigns, never a GPU handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MeshId(pub u32);
+
+/// A gradient paint: two or more ordered (offset, rgba) stops and its start and end points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    stops: Vec<(f32, [f32; 4])>,
+    start: [f32; 2],
+    end: [f32; 2],
+}
+
+/// The word of each WGSL GradientUniforms field in a UniformBlock (shaders/render/gradient.wgsl):
+/// the clip transform, the stop offsets four to a vector, the stop colours, the stop count and the
+/// shape (0 linear, 1 radial).
+const GRADIENT_CLIP_WORD: usize = 0;
+/// See GRADIENT_CLIP_WORD.
+const GRADIENT_OFFSETS_WORD: usize = 4;
+/// See GRADIENT_CLIP_WORD.
+const GRADIENT_COLOURS_WORD: usize = 12;
+/// See GRADIENT_CLIP_WORD.
+const GRADIENT_COUNT_WORD: usize = 44;
+/// See GRADIENT_CLIP_WORD.
+const GRADIENT_SHAPE_WORD: usize = 45;
+
+impl Gradient {
+    /// Checks the host's resolved stops: two to MAX_GRADIENT_STOPS of them, offsets rising
+    /// through 0..=1, finite premultiplied colours (alpha in 0..=1 and each of red, green and blue
+    /// in 0..=alpha), and two distinct finite end points.
+    pub fn new(
+        stops: Vec<(f32, [f32; 4])>,
+        start: [f32; 2],
+        end: [f32; 2],
+    ) -> Result<Self, CoreError> {
+        let at = "Gradient::new";
+        if stops.len() < 2 {
+            return Err(CoreError::Geometry { at, kind: GeometryError::PointCount });
+        }
+        if stops.len() > MAX_GRADIENT_STOPS {
+            return Err(CoreError::LimitExceeded { cap: "MAX_GRADIENT_STOPS" });
+        }
+        let channels = stops.iter().flat_map(|(offset, rgba)| std::iter::once(offset).chain(rgba));
+        if !channels.chain(start.iter()).chain(end.iter()).all(|value| value.is_finite()) {
+            return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
+        }
+        let premultiplied = |[red, green, blue, alpha]: [f32; 4]| {
+            let colour = [red, green, blue];
+            (0.0..=1.0).contains(&alpha) && colour.iter().all(|c| (0.0..=alpha).contains(c))
+        };
+        let in_range =
+            stops.iter().all(|(offset, rgba)| (0.0..=1.0).contains(offset) && premultiplied(*rgba));
+        let rising = stops.windows(2).all(|pair| pair[0].0 <= pair[1].0);
+        if !in_range || !rising || start == end {
+            return Err(CoreError::Geometry { at, kind: GeometryError::Degenerate });
+        }
+        Ok(Self { stops, start, end })
+    }
+
+    /// The Gradient kind's parameter block for a `shape` draw on `surface`, in the WGSL
+    /// GradientUniforms layout: the physical-pixel to clip-space scale and offset (y down to y
+    /// up), the stop offsets, the premultiplied stop colours, the stop count and the shape the
+    /// fragment stage places a point by. A zero-sized surface has no clip transform and is
+    /// GeometryError::Degenerate.
+    pub fn uniform_block(
+        &self,
+        shape: GradientShape,
+        surface: SurfaceSize,
+    ) -> Result<UniformBlock, CoreError> {
+        if surface.width == 0 || surface.height == 0 {
+            let kind = GeometryError::Degenerate;
+            return Err(CoreError::Geometry { at: "Gradient::uniform_block", kind });
+        }
+        let (width, height) = (surface.width as f32, surface.height as f32);
+        let mut block = UniformBlock::ZERO;
+        let clip = [2.0 / width, -2.0 / height, -1.0, 1.0];
+        for (word, value) in clip.iter().enumerate() {
+            block.data[GRADIENT_CLIP_WORD + word] = value.to_bits();
+        }
+        for (index, (offset, rgba)) in self.stops.iter().enumerate() {
+            block.data[GRADIENT_OFFSETS_WORD + index] = offset.to_bits();
+            for (channel, value) in rgba.iter().enumerate() {
+                block.data[GRADIENT_COLOURS_WORD + index * rgba.len() + channel] = value.to_bits();
+            }
+        }
+        // Gradient::new keeps two to MAX_GRADIENT_STOPS stops, so the count fits every word above.
+        block.data[GRADIENT_COUNT_WORD] =
+            u32::try_from(self.stops.len()).map_err(|_| CoreError::Overflow)?;
+        block.data[GRADIENT_SHAPE_WORD] = match shape {
+            GradientShape::Linear => 0,
+            GradientShape::Radial => 1,
+        };
+        Ok(block)
+    }
+
+    /// Writes each vertex's displacement from the start point into its uv, in the gradient's own
+    /// frame: uv.x is the place along the line, 0 at the start point and 1 at the end, and uv.y
+    /// the signed distance across it in the same unit, so a linear draw's fragment stage maps
+    /// uv.x through the stops and a radial one length(uv), the distance from the centre in radii.
+    /// The vertices are in the physical pixels the line is in, and uv is affine in the position,
+    /// so interpolating it between a triangle's vertices is exact. Every uv is computed before any
+    /// is written: one that is not a finite f32 (an end point a hair from the start overflows
+    /// it) is GeometryError::NonFinite and leaves every vertex as it was.
+    pub fn project(&self, vertices: &mut [Vertex]) -> Result<(), CoreError> {
+        let [start_x, start_y] = self.start.map(f64::from);
+        let [end_x, end_y] = self.end.map(f64::from);
+        let (along_x, along_y) = (end_x - start_x, end_y - start_y);
+        // Non-zero: Gradient::new rejects equal end points, and the square of the smallest f32
+        // difference is a normal f64.
+        let length_squared = along_x * along_x + along_y * along_y;
+        let mut projected = Vec::with_capacity(vertices.len());
+        for vertex in vertices.iter() {
+            let [x, y] = vertex.position.map(f64::from);
+            let (dx, dy) = (x - start_x, y - start_y);
+            let place = (dx * along_x + dy * along_y) / length_squared;
+            let across = (dy * along_x - dx * along_y) / length_squared;
+            // The rounding cast is the f32 the vertex layout carries; an overflow turns infinite
+            // and is rejected below.
+            #[allow(clippy::cast_possible_truncation)]
+            let uv = [place as f32, across as f32];
+            if !uv.iter().all(|value| value.is_finite()) {
+                let kind = GeometryError::NonFinite;
+                return Err(CoreError::Geometry { at: "Gradient::project", kind });
+            }
+            projected.push(uv);
+        }
+        for (vertex, uv) in vertices.iter_mut().zip(projected) {
+            vertex.uv = uv;
+        }
+        Ok(())
+    }
+
+    /// The stops in offset order.
+    pub fn stops(&self) -> &[(f32, [f32; 4])] {
+        &self.stops
+    }
+
+    /// The start and end points in node space.
+    pub const fn line(&self) -> ([f32; 2], [f32; 2]) {
+        (self.start, self.end)
+    }
+}
+
+// graphics/crates/graphics/domain/src/scene/update.rs
+/// One pure-domain scene mutation applied atomically by Engine::apply (zero wire framing).
+pub enum SceneOperation {
+    /// Adds a node under a live parent or as a root.
+    AddNode {
+        /// The parent, or None for a root.
+        parent: Option<NodeId>,
+        /// What the node draws.
+        kind: NodeKind,
+        /// How it is filled.
+        paint: Paint,
+        /// Its transform.
+        transform: Transform2d,
+    },
+    /// Replaces a live node's paint.
+    SetPaint {
+        /// The node.
+        id: NodeId,
+        /// The new paint.
+        paint: Paint,
+    },
+    /// Replaces a live node's transform.
+    SetTransform {
+        /// The node.
+        id: NodeId,
+        /// The new transform.
+        transform: Transform2d,
+    },
+    /// Replaces a live node's points.
+    SetPoints {
+        /// The node.
+        id: NodeId,
+        /// The new interleaved x, y points.
+        points: Vec<f32>,
+    },
+    /// Removes a live node and its descendants.
+    Remove {
+        /// The node.
+        id: NodeId,
+    },
+    /// Starts a timeline at the next step.
+    PlayTimeline {
+        /// The checked timeline.
+        timeline: Timeline,
+    },
+}
+
+/// Ordered pure-domain operations one atomic scene update carries.
+/// Decoded from binary wire framing by graphics-application::codec or built directly.
+#[derive(Default)]
+pub struct SceneUpdate {
+    /// The operations, applied in order and all or none.
+    pub operations: Vec<SceneOperation>,
+}
+
+impl SceneUpdate {
+    /// Appends one operation.
+    pub fn push(&mut self, operation: SceneOperation) {
+        self.operations.push(operation);
+    }
+}
+'''
+
+node_id_example = """
+// graphics/crates/graphics/domain/src/scene/node_id.rs
+// NodeId is a generation-checked arena index: the index says which node, the generation says
+// which allocation, so a stale id is CoreError::StaleNode and never the wrong node.
+/// A generation-checked arena index: the slot and the allocation of one node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId {
+    index: u32,
+    generation: u32,
+}
+
+impl NodeId {
+    /// The id of arena slot `index` at allocation `generation`.
+    pub const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// The arena slot.
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// The allocation the id was issued for.
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+"""
+
+[quick_check]
+check = """
+Does the builder check MAX_NODES before writing and return a NodeId?
+Does the vertex cap count tessellated paths, stroked polylines and resolved meshes?
+Does a failed call, a mesh failing Mesh::check or an over-cap set_points leave the scene unchanged?
+Is Paint premultiplied linear RGBA with no colour name, red, green and blue never over alpha?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6 and §10.1",
+  "design-rules/core/scene.toml",
+  "comment-structures/core/_template/scene/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

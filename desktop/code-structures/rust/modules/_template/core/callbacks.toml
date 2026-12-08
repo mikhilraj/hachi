@@ -1,0 +1,471 @@
+# ============================================================
+# CODE STRUCTURE: core / callbacks
+# ============================================================
+# The five extern "C" callbacks, user_data -> CallbackSink (the EventPump and LogSink), the
+# copy rules, the UNSUPPORTED answers and the panic guard.
+# Source: desktop.md section 3 rule 10, section 4 row 8, section 7.3;
+# folder-structures/core/callbacks.toml; design-rules/core/callbacks-and-events.toml.
+# Depth reference: stack/c-lib/code-structures/c/modules/_template/abi/callbacks.toml (section 8).
+
+[metadata]
+category = "callbacks"
+layer = "core"
+description = """
+The five callback trampolines of the C ABI and nothing else. Each is an extern "C" function whose
+user_data points at the one CallbackSink, which holds the EventPump and LogSink wired at startup.
+on_event and on_log copy borrowed fields and enqueue their owned values via EventPump::submit
+and EventPump::submit_log on the delivering thread. PumpTask::run decodes records, resolves
+registered waiters and calls EventSink and LogSink on Tauri's Tokio blocking pool. The three
+request/response callbacks answer UNSUPPORTED. Every body uses catch_unwind, and a caught
+report-only panic is swallowed after a best-effort diagnostic enqueue.
+"""
+rust_type = "function"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+line_length = 100
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # the struct and trampolines take /* */; fields take /// (comment-conventions/formatting.toml [usage])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+file = "crates/shell/infrastructure/src/core/callbacks.rs"
+name_pattern = "on_event | on_log | read_screen | take_screenshot | perform"
+companion = "CallbackSink, to_ffi() and the five trampolines"
+mutability = "not applicable"
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+mod_rule = "mod.rs declares callbacks with the other core modules; callbacks.rs declares no module"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+note = "CallbackSink is not Clone; it is shared as Arc<CallbackSink> through user_data. The five trampolines are functions and derive nothing"
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+[[fields.common]]
+name = "pump"
+type = "EventPump"
+description = "The bounded event pump; on_event submits the copied record via sink.pump.submit(record) and on_log the copied line via sink.pump.submit_log(line), both without blocking"
+
+[[fields.common]]
+name = "log"
+type = "Arc<dyn LogSink>"
+description = "The app's log sink, the one the pump task writes on_log lines to; CabiCore::shutdown records a failed core shutdown through it"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+shape = "unsafe extern \"C\" fn name(user_data: *mut c_void, payload: *const ...) -> ..."
+exactly_five = "on_event, on_log, read_screen, take_screenshot and perform; a sixth callback is a contract change, never a local addition"
+report_only = "on_event and on_log copy, enqueue and return; they perform no blocking I/O and never call a verb"
+request_response = "read_screen, take_screenshot and perform return {C_PREFIX}_STATUS_UNSUPPORTED through the one catch_unwind-guarded unsupported() and write nothing"
+
+[[methods.common]]
+name = "on_event"
+visibility = "pub"
+signature = "unsafe extern \"C\" fn on_event(user_data: *mut c_void, event: *const {c_prefix}_agent_event_t)"
+description = "Copies the AgentEventRecord at once and submits it to EventPump; never blocks and never calls a verb"
+
+[[methods.common]]
+name = "on_log"
+visibility = "pub"
+signature = "unsafe extern \"C\" fn on_log(user_data: *mut c_void, record: *const {c_prefix}_log_record_t)"
+description = "Copies the allow-listed fields and queues them with sink.pump.submit_log, a bounded non-blocking send; the pump task writes them through LogSink, and a full queue drops the line; never formats the payload"
+
+[[methods.common]]
+name = "read_screen"
+visibility = "pub"
+signature = "unsafe extern \"C\" fn read_screen(user_data: *mut c_void, out: *mut {c_prefix}_bytes_t) -> {c_prefix}_status_t"
+description = "Answers UNSUPPORTED (produced inside catch_unwind like every body) and writes nothing; a desktop shell cannot read another app's screen"
+
+[[methods.common]]
+name = "take_screenshot"
+visibility = "pub"
+signature = "unsafe extern \"C\" fn take_screenshot(user_data: *mut c_void, max_long_edge: u32, out: *mut {c_prefix}_screenshot_t) -> {c_prefix}_status_t"
+description = "Answers UNSUPPORTED (produced inside catch_unwind like every body) and writes nothing; the desktop's own webview is not a device screen"
+
+[[methods.common]]
+name = "perform"
+visibility = "pub"
+signature = "unsafe extern \"C\" fn perform(user_data: *mut c_void, action: *const {c_prefix}_action_t, out: *mut {c_prefix}_action_outcome_t) -> {c_prefix}_status_t"
+description = "Answers UNSUPPORTED (produced inside catch_unwind like every body) and writes nothing; a desktop shell acts in no other application"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "one Arc<CallbackSink> installed as user_data by _core_set_callbacks"
+note = """
+CabiCore::install_callbacks builds the {c_prefix}_core_callbacks_t table from CallbackSink::to_ffi
+and calls _core_set_callbacks once. The sink holds the EventPump (which owns EventSink and the
+adapter's pending map) and LogSink, so the core layer still names no tauri type. The pointer stays
+valid until _set_callbacks(NULL) drains the table.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# callbacks.rs names the C ABI's borrowed views and the two ports; it never names tauri and never
+# calls a {c_prefix}_* verb back into the ABI.
+[imports]
+std = [
+    "std::ffi::c_void",
+    "std::panic::{AssertUnwindSafe, catch_unwind}",
+    "std::sync::Arc",
+]
+external = [
+    "{project}_core::cabi::{c_prefix}_action_outcome_t",
+    "{project}_core::cabi::{c_prefix}_action_t",
+    "{project}_core::cabi::{c_prefix}_agent_event_t",
+    "{project}_core::cabi::{c_prefix}_bytes_t",
+    "{project}_core::cabi::{c_prefix}_core_callbacks_t",
+    "{project}_core::cabi::{c_prefix}_log_record_t",
+    "{project}_core::cabi::{c_prefix}_screenshot_t",
+    "{project}_core::cabi::{c_prefix}_status_t",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_UNSUPPORTED",
+    "shared_logging_domain::{LogLevel, ShellLogLine}",
+    "shell_domain::port::LogSink",
+]
+crate = [
+    "crate::core::events::EventPump",
+]
+
+[imports.rules]
+scope = "crates/shell/infrastructure/ (package shell-infrastructure, lib shell_infrastructure); core/callbacks.rs is a module"
+cross_layer = "shell_domain::port for LogSink; crate::core::events::EventPump for event delivery; zero shell_presentation or ipc imports (S-66)"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+no_abi_call = "a callback never calls a {c_prefix}_* verb; the core refuses a re-entrant call (CONFLICT)"
+no_tauri = "no tauri type; the app's EventSink implementation is the adapter"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/core/callbacks/"
+use_comment_structure = true
+rule_ref = "design-rules/core/callbacks-and-events.toml"
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/desktop/design-rules/core/_core_layer_rules.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/observability/logging-and-correlation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''
+// crates/shell/infrastructure/src/core/callbacks.rs
+//
+// The five C ABI trampolines. user_data is the one Arc<CallbackSink>; every body copies what it
+// keeps, returns within CALLBACK_TIMEOUT_MS and is wrapped in catch_unwind. No trampoline calls a
+// {c_prefix}_* verb back into the core, and the three request/response members answer UNSUPPORTED.
+
+use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use {project}_core::cabi::{
+    {C_PREFIX}_STATUS_UNSUPPORTED, {c_prefix}_action_outcome_t, {c_prefix}_action_t,
+    {c_prefix}_agent_event_t, {c_prefix}_bytes_t, {c_prefix}_log_record_t, {c_prefix}_screenshot_t,
+    {c_prefix}_status_t,
+};
+
+pub use {project}_core::cabi::{c_prefix}_core_callbacks_t;
+
+use shared_logging_domain::{LogLevel, ShellLogLine};
+use shell_domain::port::LogSink;
+
+use crate::core::events::EventPump;
+
+/*
+Purpose: CallbackSink is the one object behind user_data. It holds the bounded EventPump (backed
+by the app's EventSink and the adapter's pending map) and LogSink as an Arc trait object, so a
+trampoline can copy the record and hand it on without naming tauri or any window type. CabiCore
+owns the sink in a Mutex<Option<Arc<CallbackSink>>> and passes its pointer to _set_callbacks,
+dropping the Arc after a successful NULL clear and retaining it if the table is still installed.
+
+Responsibilities:
+- Provide EventPump to the callbacks and retain LogSink for adapter shutdown
+- Hand every copied event and log line to EventPump without blocking
+- Stay alive until _set_callbacks(NULL) drains the table
+- Never grow a second field that stores a borrowed payload
+
+Collaborators:
+- CabiCore::install_callbacks, which builds the table
+- EventPump::submit, called from on_event
+- EventPump::submit_log, called from on_log and the panic guard; PumpTask writes the lines
+
+Invariants:
+- Exactly one CallbackSink per core
+- Both fields are Send + Sync
+- No borrowed view outlives a trampoline call
+
+Thread Safety: CallbackSink is Send + Sync. Trampolines enqueue owned data on the delivering
+thread. PumpTask uses the sinks on Tauri's Tokio blocking pool.
+
+Error Handling: EventPump::submit and submit_log are non-blocking and report drops via
+EventPumpError; LogSink handles its own failures on the pump task; a trampoline never returns an
+error for a report-only member.
+
+Parameters:
+- `user_data`: the Arc<CallbackSink> pointer installed by _set_callbacks
+- `event`: a library-owned record valid only for this call
+
+Returns:
+Nothing for the two report-only members; {C_PREFIX}_STATUS_UNSUPPORTED for the three
+request/response members.
+
+Errors:
+A NULL pointer or a caught panic is swallowed; no callback returns a Rust error.
+
+Examples:
+let table = sink.to_ffi(); // user_data is the Arc<CallbackSink>; five members
+// SAFETY: core is live and `sink` stays alive inside CabiCore until _set_callbacks(NULL) drains it.
+unsafe { {c_prefix}_core_set_callbacks(core.as_ptr(), &table) };
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct CallbackSink {
+    /// The bounded event pump; on_event submits every copied AgentEventRecord here without
+    /// blocking.
+    pub pump: EventPump,
+
+    /// CabiCore::shutdown uses this sink after detaching callbacks.
+    /// on_log queues copied lines through pump.submit_log.
+    pub log: Arc<dyn LogSink>,
+}
+
+impl CallbackSink {
+    /// Builds the one sink the composition root installs.
+    pub fn new(pump: EventPump, log: Arc<dyn LogSink>) -> Self {
+        Self { pump, log }
+    }
+
+    /*
+    Purpose: to_ffi builds the one callback table. user_data is the Arc's raw pointer, which stays
+    valid while CabiCore's Mutex<Option<Arc<CallbackSink>>> holds the Arc; the five members are the
+    trampolines below.
+
+    Returns: the {c_prefix}_core_callbacks_t the C ABI copies in _set_callbacks.
+
+    Safety: The pointer must not outlive the Arc; CabiCore keeps the Arc alive across every
+    _set_callbacks replacement and only drops it on a successful NULL clear. A failed clear leaves
+    the reference alive through free.
+    */
+    pub fn to_ffi(self: &Arc<Self>) -> {c_prefix}_core_callbacks_t {
+        {c_prefix}_core_callbacks_t {
+            user_data: Arc::as_ptr(self).cast_mut().cast::<c_void>(),
+            on_event: Some(on_event),
+            on_log: Some(on_log),
+            read_screen: Some(read_screen),
+            take_screenshot: Some(take_screenshot),
+            perform: Some(perform),
+        }
+    }
+}
+
+/// Queues one allow-listed error line when a callback trampoline catches a panic; the queue send
+/// never blocks, and its own `catch_unwind` keeps a second panic from unwinding across the C ABI.
+fn log_callback_panic(sink: &CallbackSink, action_kind: &str) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = sink.pump.submit_log(ShellLogLine {
+            level: LogLevel::Error,
+            action_kind: Some(action_kind.to_owned()),
+            status: Some("panic".to_owned()),
+            error_code: Some("INTERNAL_PANIC".to_owned()),
+            ..ShellLogLine::empty()
+        });
+    }));
+}
+
+/*
+Purpose: on_event copies the borrowed {c_prefix}_agent_event_t into an owned AgentEventRecord
+and queues it with EventPump::submit on the delivering thread. PumpTask::run decodes
+records, resolves PendingMap entries and emits CoreEvent through EventSink on Tauri's Tokio
+blocking pool. The trampoline uses no blocking I/O, stores no borrowed view and calls no verb.
+
+Parameters:
+- `user_data`: the Arc<CallbackSink> pointer installed by _set_callbacks; a NULL pointer does
+  nothing
+- `event`: a library-owned record valid only for this call
+
+Panic Safety: catch_unwind surrounds the body. A caught panic is swallowed after a best-effort
+EventPump::submit_log enqueue.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+/// # Safety
+///
+/// `user_data` must be null or the live `*const CallbackSink` installed via
+/// `{c_prefix}_core_set_callbacks`, and `event` must be null or a valid library-owned pointer for
+/// the duration of this call.
+pub unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const {c_prefix}_agent_event_t) {
+    if user_data.is_null() || event.is_null() {
+        return;
+    }
+    // SAFETY: user_data is the CallbackSink pointer installed by _set_callbacks, and event is
+    // library-owned for the duration of this call.
+    let sink = unsafe { &*(user_data as *const CallbackSink) };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: event was checked non-null above and is library-owned for this call.
+        let record = unsafe { crate::core::json::copy_agent_event(&*event) };
+        // Completions and failures always enqueue on the priority FIFO; only a full UI notice
+        // queue returns Dropped.
+        let _ = sink.pump.submit(record);
+    }));
+    if result.is_err() {
+        log_callback_panic(sink, "on_event");
+    }
+}
+
+/*
+Purpose: on_log copies the allow-listed fields of one log record and queues them on EventPump with
+a bounded, non-blocking send; the pump task writes them through LogSink, so file I/O and rotation
+never run on the core's thread. It never formats the payload and never adds a token, a command
+payload or user text.
+
+Panic Safety: catch_unwind; a panic is swallowed after one best-effort line.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+/// # Safety
+///
+/// `user_data` must be null or the live `*const CallbackSink` installed via
+/// `{c_prefix}_core_set_callbacks`, and `record` must be null or a valid library-owned pointer
+/// for the duration of this call.
+pub unsafe extern "C" fn on_log(user_data: *mut c_void, record: *const {c_prefix}_log_record_t) {
+    if user_data.is_null() || record.is_null() {
+        return;
+    }
+    // SAFETY: the sink pointer and the record are valid for this call; the fields are copied.
+    let sink = unsafe { &*(user_data as *const CallbackSink) };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: record was checked non-null above and is library-owned for this call.
+        let line = unsafe { crate::core::json::copy_log_line(&*record) };
+        // The pump task does the file I/O; a full log queue drops the line instead of blocking.
+        let _ = sink.pump.submit_log(line);
+    }));
+    if result.is_err() {
+        log_callback_panic(sink, "on_log");
+    }
+}
+
+/// The one answer of the three request/response members. It is produced inside catch_unwind like
+/// every other trampoline body, so no unwind can cross the C ABI from any callback; the guarded
+/// body only returns the constant, and the fallback is the same UNSUPPORTED.
+fn unsupported() -> {c_prefix}_status_t {
+    catch_unwind(|| {C_PREFIX}_STATUS_UNSUPPORTED).unwrap_or({C_PREFIX}_STATUS_UNSUPPORTED)
+}
+
+/// read_screen answers UNSUPPORTED: a desktop shell cannot read another application's screen.
+///
+/// # Safety
+///
+/// Called by the C ABI core per `{c_prefix}_core_callbacks_t`; neither pointer is dereferenced.
+pub unsafe extern "C" fn read_screen(
+    _user_data: *mut c_void,
+    _out: *mut {c_prefix}_bytes_t,
+) -> {c_prefix}_status_t {
+    unsupported()
+}
+
+/// take_screenshot answers UNSUPPORTED: the desktop's own webview is not a device screen.
+///
+/// # Safety
+///
+/// Called by the C ABI core per `{c_prefix}_core_callbacks_t`; neither pointer is dereferenced.
+pub unsafe extern "C" fn take_screenshot(
+    _user_data: *mut c_void,
+    _max_long_edge: u32,
+    _out: *mut {c_prefix}_screenshot_t,
+) -> {c_prefix}_status_t {
+    unsupported()
+}
+
+/// perform answers UNSUPPORTED: a desktop shell acts in no other application.
+///
+/// # Safety
+///
+/// Called by the C ABI core per `{c_prefix}_core_callbacks_t`; no pointer argument is dereferenced.
+pub unsafe extern "C" fn perform(
+    _user_data: *mut c_void,
+    _action: *const {c_prefix}_action_t,
+    _out: *mut {c_prefix}_action_outcome_t,
+) -> {c_prefix}_status_t {
+    unsupported()
+}
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+- Are there exactly five callbacks, in the two contract shapes?
+- Do on_event and on_log copy, enqueue without blocking and return, and do the other three answer UNSUPPORTED?
+- Is every body inside catch_unwind, with a NULL user_data never dereferenced?
+- Does a callback never call a verb, block or spawn a thread?
+- Does every borrowed view get copied before the callback returns?
+- Does the file name no tauri type and hold no borrowed payload?
+"""

@@ -1,0 +1,840 @@
+# ============================================================
+# ORGANIZATION: SDK FOLDER STRUCTURE
+# ============================================================
+# The Cargo workspace at sdk/ is the on-device core of {project}: root package
+# {project}-core, one crate per module-layer, the presentation layer hosting
+# the FFI surfaces (UniFFI, C ABI and WASM), and the six consumed contracts
+# crates as path dependencies.
+
+[metadata]
+rule_id = "folder-structure-rules"
+category = "organization"
+severity = "error"
+applies_to = "sdk/ (root package and every crate under crates/)"
+version = "1.0.0"
+description = "Rules for navigating and maintaining the sdk/ folder structure"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+    ".code-generation-config/stack/_cross_target/folder-structures/repo.toml",
+]
+
+[rule]
+name = "SDK Folder Structure Rules"
+description = """
+The sdk/ workspace is the on-device core: a Cargo workspace whose root package
+{project}-core is the composition root and whose members are one crate per module-layer.
+Business modules live at crates/{module}/{layer}/, shared DDD modules at
+crates/shared/{module}/{layer}/, capability modules (dependency owners) at
+crates/shared/{capability}/{layer}/, the C ABI in the presentation-only crate
+crates/shared/cabi/presentation/, and the WASM redactor in the presentation-only crate
+crates/shared/wasm/presentation/. The kernel, the wire vocabulary and the serde owners
+are NOT here: they are contracts/ path dependencies. Every rule below is about where a
+file goes, never about what it says; layer-dependencies.toml owns the edges.
+"""
+
+# ============================================================
+# THE WORKSPACE TREE (one crate per module-layer)
+# ============================================================
+[root_structure]
+overview = """
+CRITICAL: every DDD layer of every module is its OWN crate (crate per module-layer).
+The fourth layer is `presentation`, hosting the SDK's outer FFI surfaces (UniFFI, C ABI,
+and WASM) under strict 4-layer Hexagonal DDD (S-65).
+Business modules live at crates/{module}/{layer}/, shared DDD modules at
+crates/shared/{module}/{layer}/. Each layer crate has a Cargo.toml and a src/lib.rs,
+and its category folders sit under src/.
+
+All paths are driven from ONE placeholder root:
+    {module_root} = crates/{module}/{layer}/src              (business module)
+    {module_root} = crates/shared/{module}/{layer}/src       (shared DDD module)
+{module} is a snake_case bounded context (for example catalogue, circulation or members); {layer} is one of
+domain | application | infrastructure | presentation.
+
+<repo root>/
+└── sdk/                                 # Cargo workspace root = root package {project}-core
+    ├── Cargo.toml                       # [workspace] members + [workspace.dependencies]
+    │                                    #   (path deps on the six consumed contracts crates:
+    │                                    #   ../contracts/crates/shared/{kernel/domain,
+    │                                    #   serialization/presentation,serialization/infrastructure,
+    │                                    #   api/domain,api/application,api/infrastructure};
+    │                                    #   never shared-api-presentation, S-66; every
+    │                                    #   external crate pinned once) + the root [package]
+    │                                    #   edition = "2024", [lib] crate-type =
+    │                                    #   ["cdylib", "staticlib", "rlib"], [features]
+    │                                    #   cabi = ["dep:shared-cabi-presentation"] (ONE feature,
+    │                                    #   default off), [profile.*] panic = "unwind",
+    │                                    #   [workspace.lints]
+    ├── Cargo.lock                       # committed: the library ships as a binary artefact
+    ├── .cargo/config.toml               # [alias] xtask = "run -p xtask --"
+    ├── rust-toolchain.toml              # pinned stable channel (>= 1.85, edition 2024) plus
+    │                                    #   targets aarch64-linux-android,
+    │                                    #   armv7-linux-androideabi, x86_64-linux-android,
+    │                                    #   wasm32-unknown-unknown (and Apple/desktop triples)
+    ├── dependency-owners.toml           # owner crate -> wrapped external crates + the
+    │                                    #   external_owners entries for both contracts serde owners
+    ├── uniffi.toml                      # the ONE bindings config: [bindings.kotlin]
+    │                                    #   package_name (root) + per-namespace packages
+    │                                    #   {project_package}.sdk.shared.ffi.{namespace} (X-10),
+    │                                    #   cdylib_name = "{project}_core"; [bindings.swift] module_name
+    ├── src/
+    │   ├── lib.rs                       # uniffi::setup_scaffolding!("{project}_core");
+    │   │                                #   pub mod bootstrap; pub mod wiring; pub mod core;
+    │   │                                #   re-exports; #[cfg(feature = "cabi")]
+    │   │                                #   pub use shared_cabi_presentation::*;
+    │   ├── core.rs                      # the exported {Project}Core object (async create,
+    │   │                                #   ten accessors, export_redacted_logs, shutdown)
+    │   │                                #   + free sdk_version() and sdk_api_version();
+    │   │                                #   NO extern "C" here
+    │   ├── bootstrap/                   # start-up phases, one concern per file (9 files):
+    │   │                                #   mod.rs (pure re-exports + phase list),
+    │   │                                #   bootstrap_error.rs (BootstrapError), config.rs,
+    │   │                                #   observability.rs, runtime.rs, storage.rs,
+    │   │                                #   session.rs, events.rs, start.rs
+    │   └── wiring/                      # mod.rs, core_state.rs (runtime + every module
+    │                                    #   wiring), {module}_wiring.rs (one per module:
+    │                                    #   builds the concrete generic services and erases
+    │                                    #   them to Arc<dyn {Resource}Facade>),
+    │                                    #   events_wiring.rs (event subscriptions),
+    │                                    #   cabi_wiring.rs (cfg(feature = "cabi") only: the
+    │                                    #   C core-factory hook over bootstrap + wiring)
+    ├── xtask/                           # dev tool, workspace member, a dependency of nothing;
+    │                                    #   exactly six assigned subcommands: check,
+    │                                    #   export-bindings, export-header, route-keys,
+    │                                    #   size-gate, build-wasm (build-wasm arrives with the
+    │                                    #   web target)
+    ├── tests/                           # the ONE test program: main.rs + support/ doubles
+    │   │                                #   (pure support/mod.rs + one file per double:
+    │   │                                #   FakeKioskController, FakeAgentEventSink,
+    │   │                                #   FakeLogSink, FakeGateway, FixedClock,
+    │   │                                #   SequenceIdFactory, fixture loaders) + one file per
+    │   │                                #   scenario; cabi scenarios run under --features cabi
+    ├── fuzz/                            # cargo-fuzz package, its own [workspace], excluded
+    │                                    #   from the sdk members; libfuzzer-sys is named only
+    │                                    #   here; fuzz_targets/core_{verb}.rs, one per export
+    │                                    #   of shared-cabi-presentation
+    ├── fixtures/                        # golden data: screens/{app_package}/{screen}.tree.json
+    │                                    #   + .outline.txt + .fingerprint;
+    │                                    #   policy/{language_tag}/{case}.json;
+    │                                    #   {module}/{language_tag}/{case}.json for every module with fixtures;
+    │                                    #   audio/{sample}.pcm
+    └── crates/
+        ├── {module}/                    # one folder per (module, layer) row of
+        │                                #   product/product.toml [[modules]] (target rust-sdk)
+        │   ├── domain/                  # package "{module}-domain", lib "{module}_domain"
+        │   ├── application/             # package "{module}-application"
+        │   ├── infrastructure/          # package "{module}-infrastructure" (only when the
+        │   │   │                        #   module has adapters, repositories or actors)
+        │   │   └── migrations/          # {NNNN}_{name}.sql beside src/ (special folder)
+        │   └── presentation/            # package "{module}-presentation"; UniFFI namespace
+        │                                #   "{project}_{module}" (only when the module exports
+        │                                #   an API object or a callback interface)
+        └── shared/
+            ├── {module}/                # shared DDD modules: common, screen, actions, step,
+            │   │                        #   events, gateway, cabi, wasm
+            │   ├── domain/              # package "shared-{module}-domain"
+            │   ├── application/         # package "shared-{module}-application"
+            │   ├── infrastructure/      # package "shared-{module}-infrastructure"
+            │   │   └── migrations/      #   (+ migrations/ for common and gateway)
+            │   └── presentation/        # package "shared-{module}-presentation";
+            │                            #   shared/common has one (namespace
+            │                            #   "{project}_common"); shared/cabi has ONLY this
+            │                            #   layer: "shared-cabi-presentation", every extern "C"
+            │                            #   export and #[repr(C)] type, no UniFFI namespace,
+            │                            #   compiled only under the root feature `cabi`;
+            │                            #   shared/wasm has ONLY this layer too:
+            │                            #   "shared-wasm-presentation", the redactor's wasm-bindgen
+            │                            #   exports, wasm32-unknown-unknown, not a dependency
+            │                            #   of the root package (S1)
+            └── {capability}/            # DDD capability modules: async, id, sqlite, http,
+                │                        #   websocket, observability, image, codec, hash,
+                │                        #   secrets, signature (Ed25519 verify only);
+                │                        #   native (cc + c/src) is deferred (L-82)
+                ├── domain/              # package "shared-{capability}-domain" (ports)
+                ├── application/         # package "shared-{capability}-application" (bridges,
+                │                        #   only for async, id, observability, secrets)
+                └── infrastructure/      # package "shared-{capability}-infrastructure" (owns
+                                         #   the wrapped third-party crate)
+
+WRONG (layers without a module, flat capability crates, or single-crate layouts):
+❌ sdk/src/domain/  sdk/src/application/  sdk/src/infrastructure/  sdk/src/presentation/
+❌ sdk/crates/domain/  sdk/crates/application/
+❌ sdk/crates/shared/domain/  sdk/crates/shared/presentation/
+❌ sdk/crates/{module}/bindings/  sdk/crates/shared/{capability}/src/
+❌ sdk/src/modules/{module}/...  sdk/src/app/{module}/...
+
+CORRECT (one crate per module-layer):
+✅ sdk/crates/{module}/domain/src/
+✅ sdk/crates/{module}/application/src/
+✅ sdk/crates/shared/{module}/domain/src/
+✅ sdk/crates/shared/{module}/application/src/
+✅ sdk/crates/shared/{module}/presentation/src/
+✅ ../contracts/crates/shared/kernel/domain/src/   (the kernel: a path dependency, see [shared_kernel_domain])
+✅ sdk/crates/shared/{capability}/{layer}/src/lib.rs
+
+Not in the sdk: crates/shared/kernel/, crates/shared/serialization/, src/bin/,
+migrations/ at the workspace root, crates/shared/{capability}/macros/{layer}/ (no tier-2 owner
+exists in v1), and the deep shared form crates/shared/{module}/{submodule}/{layer}/ (the
+eight shared modules need no sub-modules; shared_deep_path does not exist).
+"""
+
+crate_naming = """
+| Crate kind          | Directory                       | Package                |
+|---------------------|---------------------------------|------------------------|
+| Module layer        | crates/{module}/{layer}/        | {module}-{layer}       |
+| Shared module layer | crates/shared/{module}/{layer}/ | shared-{module}-{layer} |
+| Kernel (contracts/) | contracts/.../shared/kernel/domain | shared-kernel-domain |
+| Wire vocab (contracts/) | contracts/.../api/domain | shared-api-domain |
+| Wire app (contracts/) | contracts/.../api/application | shared-api-application |
+| Wire infra (contracts/) | contracts/.../api/infrastructure | shared-api-infrastructure |
+| Serde pres (contracts/) | contracts/.../serialization/presentation | shared-serialization-presentation |
+| Serde infra (contracts/) | contracts/.../serialization/infrastructure | shared-serialization-infrastructure |
+| Dependency owner    | crates/shared/{capability}/{layer}/  | shared-{capability}-{layer} |
+| Root package        | ./ (src/)                       | {project}-core         |
+
+(Note: `shared-api-presentation` is the seventh contracts crate, backend/xtask-only and never
+declared or imported in `sdk/`, S-66.)
+
+Crate naming rules:
+- A module name is snake_case and never a layer name; a shared module name is never an
+  owner name, "kernel", "serialization" or "api" (see [shared_kernel_domain]).
+- Every external crate version is pinned once, in [workspace.dependencies] of sdk/Cargo.toml;
+  a member manifest names only .workspace = true entries (version-management.toml).
+- Member crates write shared-kernel-domain.workspace = true, shared-api-domain.workspace = true.
+  The root package declares none of the six consumed contracts crates in its own [dependencies];
+  it reaches them only through re-exports of sdk crates (_cross_target §3.1).
+
+Imports:
+- Across crates, ALWAYS use the lib name: use circulation_domain::..., use shared_step_domain::...,
+  use shared_kernel_domain::Timestamp, use shared_async_infrastructure::tokio::..., use shared_id_infrastructure::UuidIdFactory.
+- crate:: ONLY for paths inside the same crate (e.g. crate::models::aggregates::CirculationRun
+  inside circulation-domain).
+- Never crate::domain::, crate::application::, crate::modules::... layers are separate crates.
+"""
+
+[critical_rule]
+rule = """
+NEVER create DDD layers (domain/, application/, infrastructure/, presentation/) at the
+workspace root, directly under src/, directly under crates/, or directly under crates/shared/.
+
+ALWAYS put each DDD layer in its own crate inside a module folder:
+- crates/{module}/domain/             (package {module}-domain)
+- crates/{module}/application/        (package {module}-application)
+- crates/shared/{module}/domain/      (package shared-{module}-domain)
+- crates/shared/{module}/application/ (package shared-{module}-application)
+
+Every shared path has a REAL module segment (common, screen, events, ...). Shared technical
+constants, for example, live in crates/shared/common/application/src/constants/, never in
+crates/shared/application/constants/.
+
+Every crate under crates/shared/ is strictly DDD-layered (no flat non-layered crates exist under S-65):
+- crates/shared/{capability}/{domain,application,infrastructure}/  DDD shared capability modules (third-party crates gated in infrastructure/ behind domain/ ports)
+- crates/shared/cabi/presentation/          the C ABI presentation crate (feature `cabi`)
+- crates/shared/wasm/presentation/          the WASM presentation crate (wasm32-unknown-unknown)
+- (the kernel, api and serialization crates live in contracts/crates/shared/*/{domain,application,infrastructure,presentation}, consumed as path dependencies)
+
+The root package (src/lib.rs, src/core.rs, src/bootstrap/, src/wiring/) only composes
+modules; it contains no DDD layers and no business logic.
+"""
+
+# ============================================================
+# THE KERNEL IS EXTERNAL
+# ============================================================
+[shared_kernel_domain]
+definition = """
+The kernel lives at ../contracts/crates/shared/kernel/domain (package "shared-kernel-domain", lib
+"shared_kernel_domain"), consumed through [workspace.dependencies]; this workspace has no
+crates/shared/kernel/.
+
+NOTHING under sdk/crates/shared/ may be named kernel. The same holds for serialization and
+api: those are contracts/ crates, not sdk modules. A shared DDD module may not reuse an
+owner name either.
+
+It is a contracts/ crate: its inventory (Timestamp, Money, LanguageTag, ErrorCode,
+CorrelationId, the kernel ids, Clock, IdFactory, BoxFuture, KernelError) and its file list
+are defined once in .code-generation-config/stack/_cross_target/folder-structures/contracts/
+kernel_domain.toml; this workspace consumes it and adds nothing to it. The root Cargo.toml declares
+    shared-kernel-domain = { path = "../contracts/crates/shared/kernel/domain" }
+in [workspace.dependencies], and member crates write shared-kernel-domain.workspace = true.
+
+Dependencies: std/core/alloc + thiserror ONLY (no owner crates, no other crates).
+Domain, application and infrastructure crates may depend on it directly; presentation crates
+NEVER import shared-kernel-domain directly (they consume kernel vocabulary strictly through
+shared-api-application, S-65). Its two ports are implemented here, in the sdk:
+Clock by shared-common-infrastructure::SystemClockAdapter over std::time::SystemTime;
+IdFactory by shared-id-infrastructure::UuidIdFactory (the one crate that owns uuid).
+
+Inside src/ it uses the DOMAIN category layout, e.g.:
+    ../contracts/crates/shared/kernel/domain/src/models/types/primitives/timestamp.rs
+    ../contracts/crates/shared/kernel/domain/src/models/value_objects/money.rs
+    ../contracts/crates/shared/kernel/domain/src/interfaces/technical_contracts/box_future.rs
+and its lib.rs re-exports the vocabulary at the crate root, so consumers write
+use shared_kernel_domain::{BoxFuture, Clock, IdFactory, Money, Timestamp, LoanId};
+"""
+
+# ============================================================
+# LAYER STRUCTURE (four strict Hexagonal DDD layers)
+# ============================================================
+[layer_structure]
+domain_layer = """
+crates/{module}/domain/src/
+├── lib.rs                    # pub mod for each category below
+├── models/
+│   ├── aggregates/           # Aggregate roots (ReceivedRoute, CirculationRun, OfflineQueue, Consent, ...)
+│   ├── entities/             # Entities (RouteStep, Step, ApprovalRequest, LoanView)
+│   ├── value_objects/        # Value objects and their pure computations (StepBudget, ...)
+│   └── types/
+│       ├── identifiers/      # ID types (RouteId) as [u8; 16] newtypes
+│       ├── enums/            # Domain enums (PolicyVerdict, RunStatus)
+│       ├── primitives/       # Wrapped primitives (GoalText, OutlineLine, DurationMillis)
+│       └── collections/      # Bounded collections (UiNodeTree, OutlineLines)
+│
+├── interfaces/
+│   ├── repositories/         # Repository traits (Result<T, RepositoryError>, RPITIT)
+│   ├── services/             # Stage contracts (PolicyService, RouteService, PlanProgressService, ...)
+│   └── technical_contracts/  # Ports without suffix (ScreenSource, RouteVerifier, PlanGateway, ...)
+│
+├── events/                   # Domain events ({EventName}Event)
+├── specifications/           # Local specifications ({SpecificationName}Specification)
+├── errors/                   # {aggregate}_error.rs + repository_error.rs
+└── constants/                # Domain constants (DEVICE_MAX_*, rule tables)
+"""
+
+application_layer = """
+crates/{module}/application/src/
+├── lib.rs
+├── messages/
+│   ├── commands/             # Write operations ({Name}Command)
+│   └── queries/              # Read operations ({Name}Query)
+│
+├── orchestration/
+│   ├── handlers/             # One handler per message
+│   └── services/             # {UseCase}ApplicationService + the {Resource}Facade trait
+│
+├── transformation/
+│   ├── mappers/              # DTO <-> domain mappers
+│   └── validators/           # Input validators ({Name}Validator)
+│
+├── dtos/                     # Application DTOs (never serde, never a wire type)
+├── errors/                   # application_error.rs + validation_error.rs
+└── constants/                # Application constants (DEFAULT_STEP_BUDGET, ...)
+"""
+
+infrastructure_layer = """
+crates/{module}/infrastructure/src/
+├── lib.rs
+├── models/
+│   ├── persistence/          # Row models ({Name}Model; TryFrom -> Aggregate)
+│   └── config/               # Config models (DatabaseConfig, GatewayConfig)
+│
+├── services/
+│   └── clients/              # External clients (HttpsBackendClient, BackendWsClient)
+│
+├── adapters/                 # Adapters (EncryptedDatabaseAdapter, HttpsGatewayAdapter)
+├── repositories/             # Repository implementations (Sqlite{Name}Repository)
+├── actors/                   # Long-running actors (UploadFlushActor, ...)
+├── constants/                # MIGRATION_*, PRAGMA_*, TABLE_* constants
+└── migrations/               # {NNNN}_{name}.sql, beside src/, not inside it
+"""
+
+presentation_layer = """
+crates/{module}/presentation/src/
+├── lib.rs                    # uniffi::setup_scaffolding!("{project}_{module}") + modules
+├── exports/                  # {resource}_api.rs -> {Resource}Api over Arc<dyn ...Facade>
+├── records/                  # {record_name}_record.rs -> {RecordName}Record
+├── callbacks/                # {callback_name}_callback.rs -> foreign callback traits + DTO helpers
+├── errors/                   # {error_name}_error.rs -> {Object}Error
+└── constants/                # UniFFI namespace names, SDK_API_VERSION
+
+The C ABI is NOT a per-module presentation category: every extern "C" export and every
+#[repr(C)] type lives in crates/shared/cabi/presentation/src/cabi/ (shared-cabi-presentation),
+compiled only under the root feature `cabi`. No other crate holds a cabi/ folder.
+"""
+
+[composition_root]
+files = """
+src/lib.rs, src/core.rs, src/bootstrap/, src/wiring/ are the COMPOSITION ROOT. They are
+organised by wiring role, not by DDD layer: no domain, application, infrastructure or
+presentation folders and no business logic. Its sources live ONLY in these places:
+
+sdk/src/
+├── lib.rs             # uniffi::setup_scaffolding!("{project}_core"); pub mod bootstrap;
+│                      # pub mod wiring; pub mod core; re-exports; the cabi-gated pub use
+├── core.rs            # the {Project}Core object: #[uniffi::constructor] async fn create,
+│                      # ten accessors, export_redacted_logs(), shutdown(), and the free
+│                      # sdk_version() / sdk_api_version(); no extern "C"
+├── bootstrap/         # mod.rs, bootstrap_error.rs, config.rs, observability.rs,
+│                      # runtime.rs, storage.rs, session.rs, events.rs, start.rs
+└── wiring/            # mod.rs, core_state.rs, {module}_wiring.rs, events_wiring.rs,
+                       # cabi_wiring.rs (cfg(feature = "cabi"))
+
+Placement rules:
+- A file under src/ is allowed ONLY if it is src/lib.rs, src/core.rs, under src/bootstrap/
+  or under src/wiring/. wiring/ holds mod.rs, core_state.rs and *_wiring.rs only.
+- bootstrap/ answers "in what sequence does the library start?"; wiring/ answers "how is
+  module X assembled?". A phase never builds a module's adapters itself; it calls that
+  module's *_wiring.rs.
+- src/lib.rs and src/core.rs are the only files naming `uniffi` in the root package.
+- wiring/cabi_wiring.rs is the ONE #[unsafe(no_mangle)] item outside shared-cabi-presentation:
+  a Rust-ABI function, never extern "C".
+- If code under src/ needs a business condition, a loop over domain data or its own
+  domain/application error type, it has leaked out of a crate. Move it into the owning
+  crates/{module}/{layer}/ and call it from here.
+- The root package names NO external crate directly (except thiserror and uniffi): tokio,
+  reqwest and the rest arrive through their owners. The six consumed contracts crates are
+  reached only through sdk re-exports (and shared-api-presentation is never in sdk/).
+
+WRONG:
+❌ src/domain/  src/application/  src/presentation/  (DDD layers in the root)
+❌ src/server/  src/handlers/  src/services/         (folders outside the four places)
+❌ src/bootstrap/route.rs building a repository       (module assembly belongs in wiring/)
+❌ src/core.rs holding an extern "C" function        (the C ABI is shared-cabi-presentation)
+❌ src/main.rs                                       (a library has no process entry point)
+"""
+
+# ============================================================
+# FILE NAMING
+# ============================================================
+[file_naming_rules]
+one_concept_per_file = """Each file contains exactly one primary type (aggregate, entity,
+command, record, ...)"""
+
+file_name_matches_type = """
+✅ received_route.rs contains: pub struct ReceivedRoute { ... }
+✅ execute_device_step_command.rs contains: pub struct ExecuteDeviceStepCommand { ... }
+✅ received_route_repository.rs contains: pub trait ReceivedRouteRepository { ... }
+❌ routes.rs contains: ReceivedRoute, RouteStep, RouteScope (split into separate files)
+"""
+
+snake_case_required = """
+✅ route_repository.rs
+✅ run_circulation_application_service.rs
+❌ RouteRepository.rs
+❌ routeRepository.rs
+"""
+
+mod_rs_usage = """
+Each category folder has a mod.rs that only declares its children and re-exports the
+public types; each crate root is src/lib.rs (the root package: src/lib.rs + src/core.rs;
+bootstrap/ and wiring/ have mod.rs, with BootstrapError in bootstrap/bootstrap_error.rs).
+A lib.rs holds no type, impl or constant, except: (1) the one `uniffi::setup_scaffolding!`
+in a UniFFI presentation crate, and (2) the explicit L-148 leaf-facade exception for thin
+single-file dependency-owner crates (`crates/shared/{capability}/{domain,application,infrastructure}/src/lib.rs`),
+which hold their small first-party facade types/helpers directly in `src/lib.rs`. MIGRATIONS
+lives in constants/migrations.rs (L-148). A test support/mod.rs only declares its doubles.
+
+// sdk/crates/catalogue/domain/src/models/aggregates/mod.rs
+mod received_route;
+
+pub use received_route::ReceivedRoute;
+"""
+
+full_tree = """
+sdk/                                   # Cargo workspace root = root package {project}-core
+├── Cargo.toml                         # [workspace] members + [workspace.dependencies] +
+│                                      # root [package] edition 2024, [lib] crate-type,
+│                                      # [features] cabi (the ONE feature, default off),
+│                                      # [profile.*] panic = "unwind", [workspace.lints]
+├── Cargo.lock                         # committed
+├── .cargo/config.toml                 # [alias] xtask = "run -p xtask --"
+├── rust-toolchain.toml                # pinned channel + the Android, Apple and desktop host targets
+├── dependency-owners.toml             # owner registry + external_owners
+├── uniffi.toml                        # the ONE bindings config
+├── src/                               # lib.rs, core.rs, bootstrap/, wiring/
+├── xtask/                             # check, export-bindings, export-header, route-keys,
+│                                      #   size-gate, build-wasm
+├── tests/                             # main.rs + support/ + one file per scenario;
+│                                      #   support/mod.rs only declares (L-148)
+├── fuzz/                              # its own [workspace]; fuzz_targets/core_{verb}.rs
+├── fixtures/                          # screens/, policy/, per-module fixtures, audio/
+└── crates/                            # {module}/ and shared/{module}/ as above
+"""
+
+# ============================================================
+# PATH RESOLUTION
+# ============================================================
+[path_resolution_rules]
+
+module_root = """
+{module_root} is the one placeholder root every category path hangs from:
+    {module_root} = crates/{module}/{layer}/src            (business module)
+    {module_root} = crates/shared/{module}/{layer}/src     (shared DDD module)
+{layer} is one of domain | application | infrastructure | presentation; there is no deep shared
+form. A path such as {module_root}/models/aggregates/route.rs resolves from sdk/.
+"""
+
+finding_a_type = """
+To find where a type is defined:
+
+1. Identify the layer crate:
+   - Domain model? -> crates/{module}/domain/src/
+   - Command/Query? -> crates/{module}/application/src/messages/
+   - Repository implementation? -> crates/{module}/infrastructure/src/repositories/
+   - UniFFI record or object? -> crates/{module}/presentation/src/records/ or exports/
+   - C ABI export or #[repr(C)] type? -> crates/shared/cabi/presentation/src/cabi/
+   - Module wiring, facade erasure? -> src/wiring/{module}_wiring.rs
+
+2. Identify shared vs module:
+   - Cross-module vocabulary (Timestamp, Money, LoanId, Clock, IdFactory)? ->
+     ../contracts/crates/shared/kernel/domain/src/ (shared-kernel-domain, a path dependency)
+   - A wire path/header/limit constant -> ../contracts/crates/shared/api/application; outbound SDK wire DTO -> ../contracts/crates/shared/api/infrastructure (NEVER shared-api-presentation in sdk/, S-66)
+   - Used by multiple modules? -> crates/shared/{module}/{layer}/src/
+   - Specific to a bounded context? -> crates/{module}/{layer}/src/
+   - Wraps an external crate? -> crates/shared/{capability}/{layer}/src/
+
+3. Identify category:
+   - Aggregate? -> models/aggregates/
+   - Entity? -> models/entities/
+   - Value object (and its pure computation)? -> models/value_objects/
+   - Identifier? -> models/types/identifiers/
+   - Event? -> events/
+   - Command? -> messages/commands/
+
+4. File name = type name in snake_case
+   - ReceivedRoute -> received_route.rs
+   - RunCirculationApplicationService -> run_circulation_application_service.rs
+"""
+
+example_paths = """
+# Module-specific code (bounded context "routes")
+ReceivedRoute aggregate (one verified signed route for one task step):
+-> crates/catalogue/domain/src/models/aggregates/received_route.rs
+
+RouteId (the received route's id):
+-> crates/catalogue/domain/src/models/types/identifiers/route_id.rs
+
+PlanProgress (tasks' read model):
+-> crates/lending/domain/src/models/entities/plan_progress.rs
+
+StepCompletedEvent (shared):
+-> crates/shared/events/domain/src/events/step_completed_event.rs
+
+RunCirculationApplicationService (agent):
+-> crates/circulation/application/src/orchestration/services/run_circulation_application_service.rs
+
+CirculationFacade (the dyn-compatible companion of the run loop):
+-> crates/circulation/application/src/orchestration/services/circulation_facade.rs
+
+SqliteReceivedRouteRepository:
+-> crates/catalogue/infrastructure/src/repositories/sqlite_received_route_repository.rs
+
+CirculationApi (UniFFI object over Arc<dyn CirculationFacade>):
+-> crates/circulation/presentation/src/exports/circulation_api.rs
+
+The C handle {c_prefix}_core_t and every extern "C" verb:
+-> crates/shared/cabi/presentation/src/cabi/core_cabi.rs
+
+RouteError / RepositoryError:
+-> crates/catalogue/domain/src/errors/route_error.rs
+-> crates/catalogue/domain/src/errors/repository_error.rs
+
+The wiring that builds and erases the agent services:
+-> src/wiring/circulation_wiring.rs
+
+# Shared code (cross-module - still inside a module folder)
+Timestamp / Money / Clock / IdFactory (shared kernel, from contracts/):
+-> ../contracts/crates/shared/kernel/domain/src/models/types/primitives/timestamp.rs
+-> ../contracts/crates/shared/kernel/domain/src/models/value_objects/money.rs
+-> ../contracts/crates/shared/kernel/domain/src/interfaces/technical_contracts/clock.rs
+
+RunId / StepId / RunStatus / Environment (device-only, named by several modules):
+-> crates/shared/common/domain/src/models/types/identifiers/run_id.rs
+-> crates/shared/common/domain/src/models/types/enums/run_status.rs
+
+ShelfListing / OutlineEntry (an [api] value object, imported):
+-> ../contracts/crates/shared/api/domain/src/models/value_objects/shelf_listing.rs
+
+Shared constants (LOG_RING_CAPACITY, ...):
+-> crates/shared/common/application/src/constants/shared_constants.rs
+
+serde owner (contracts/, consumed, not built here):
+-> ../contracts/crates/shared/serialization/infrastructure/src/lib.rs
+
+# WRONG - Never do this:
+❌ src/domain/models/aggregates/route.rs                    # DDD layer at the root
+❌ crates/shared/domain/src/models/types/identifiers/run_id.rs  # No module in shared
+❌ crates/catalogue/src/models/aggregates/route.rs             # single-crate layout
+
+# CORRECT - Always a module-layer crate:
+✅ crates/catalogue/domain/src/models/aggregates/route.rs
+✅ crates/shared/common/domain/src/models/types/identifiers/run_id.rs
+✅ ../contracts/crates/shared/kernel/domain/src/models/types/identifiers/loan_id.rs
+"""
+
+# ============================================================
+# DEPENDENCY FLOW BY FOLDER
+# ============================================================
+[dependency_flow_by_folder]
+rule = "Folder (crate) structure enforces dependency rules through each crate's Cargo.toml"
+
+allowed_imports = """
+✅ {module}-domain -> shared-kernel-domain + shared-api-domain + shared-{module}-domain + shared-{capability}-domain (+ thiserror; NEVER infrastructure, NEVER serde)
+✅ {module}-application -> {module}-domain + shared-kernel-domain + shared-api-domain + shared-api-application
+   + shared-{module}-{domain,application} + shared-{capability}-{domain,application} (+ thiserror; NEVER infrastructure, NEVER presentation, NEVER serde)
+✅ {module}-infrastructure -> {module}-domain + {module}-application + shared-{capability}-{domain,application,infrastructure}
+   + shared-serialization-infrastructure (+ thiserror; shared-api-infrastructure ONLY in shared-gateway-infrastructure; NEVER shared-api-presentation (S-66))
+✅ {module}-presentation -> {module}-application + shared-api-application + shared-{module}-application
+   + shared-common-presentation + shared-{async,id,observability,secrets}-application (+ thiserror, uniffi;
+   strict presentation -> application ONLY: NEVER any *-domain crate, NEVER any *-infrastructure crate, NEVER shared-api-presentation)
+✅ shared-cabi-presentation -> every {module}-application facade + shared-api-application
+   + shared-common-presentation + shared-serialization-presentation (for C-ABI JSON) + shared-{async,id,observability}-application;
+   no *-domain crate, no *-infrastructure crate, no uniffi, no libc
+✅ shared-wasm-presentation -> rules-application + shared-api-application (+ thiserror, wasm-bindgen; no *-domain directly, no *-infrastructure)
+✅ the root package -> every first-party sdk crate (except shared-wasm-presentation); the six
+   consumed contracts crates only through sdk re-exports, never in its own [dependencies]
+
+✅ crates/circulation/application -> crates/circulation/domain            (use circulation_domain::...)
+✅ crates/circulation/application -> crates/shared/step/domain      (use shared_step_domain::...)
+✅ crates/circulation/domain -> ../contracts/crates/shared/kernel/domain    (use shared_kernel_domain::...)
+❌ crates/circulation/domain -> crates/shared/step/application
+❌ crates/circulation/application -> crates/catalogue/application      (no module-to-module edge)
+❌ crates/circulation/domain -> any external crate other than thiserror
+❌ crates/circulation/presentation -> crates/circulation/infrastructure
+"""
+
+# ============================================================
+# MAINTENANCE
+# ============================================================
+[maintenance_rules]
+
+adding_new_type = """
+1. Determine module and layer -> crates/{module}/{layer}/ (or crates/shared/{module}/{layer}/)
+2. Determine shared vs module (ask Q0 first: contracts/; then shared-vs-modules.toml)
+3. Determine category within layer
+4. Create the file under src/<category path>/
+5. Update mod.rs to export (and lib.rs if the category is new)
+6. Follow design rules for that category
+"""
+
+adding_new_crate = """
+1. Create crates/{module}/{layer}/Cargo.toml with package "{module}-{layer}"
+   (lib name "{module}_{layer}" follows automatically) and src/lib.rs
+2. Add "crates/{module}/{layer}" to [workspace] members in sdk/Cargo.toml
+3. Declare only the path dependencies the layer may use (see [dependency_flow_by_folder])
+4. Never add an external crate except thiserror, uniffi (presentation/root only) or wasm-bindgen
+   (shared-wasm-presentation only); use its capability crate crates/shared/{capability}/{layer}
+5. Never add a [features] table: the only feature is the root package's `cabi`
+"""
+
+moving_type = """
+When moving a type from one location to another:
+1. Move the file to the new location
+2. Update mod.rs in the old location (remove the export)
+3. Update mod.rs in the new location (add the export)
+4. Update all imports across the workspace (use {module}_{layer}::... across crates,
+   crate::... within one crate)
+5. Update Cargo.toml path dependencies if the type moved to another crate
+6. Run cargo check --workspace and cargo xtask check
+"""
+
+folder_should_not_exist_if = """
+❌ Empty folders - delete them
+❌ A single file that could live in its parent - flatten
+❌ Mixing concepts (aggregates + entities in one folder) - separate
+❌ A per-crate tests/ folder - inline #[cfg(test)] tests only; scenarios live in sdk/tests/
+"""
+
+# ============================================================
+# SPECIAL FOLDERS
+# ============================================================
+[special_folders]
+
+shared_special_cases = """
+../contracts/crates/shared/kernel/domain/src/
+  -> Cross-target vocabulary and ports (Timestamp, Money, LoanId, Clock, IdFactory, BoxFuture)
+  -> std/core + thiserror only; domain, application and infrastructure crates may depend on it
+     directly (presentation crates consume kernel vocabulary through shared-api-application, S-65)
+  -> A path dependency from contracts/, not a crate of this workspace
+
+crates/shared/{capability}/{domain,application,infrastructure}/src/lib.rs
+  -> DDD shared capability modules: third-party crates gated strictly inside infrastructure/ behind domain/ ports
+  -> Thin single-file facade layer crates need no mod.rs at the crate root
+
+crates/shared/common/infrastructure/src/adapters/
+  -> Generic adapters (EncryptedDatabaseAdapter, SystemClockAdapter)
+  -> NOT module-specific implementations
+"""
+
+core_rs = """
+sdk/src/core.rs
+  -> The exported {Project}Core object: #[uniffi::constructor] async fn create(config,
+     device, events, logs), the ten accessors (circulation() ... readinglog()),
+     export_redacted_logs(), shutdown(), and the free #[uniffi::export] functions
+     sdk_version() and sdk_api_version().
+  -> The two free functions live here because the host calls them before create and an
+     object exports only constructors and &self methods.
+  -> No extern "C": the C ABI is crates/shared/cabi/presentation.
+"""
+
+bootstrap = """
+sdk/src/bootstrap/
+  -> Process start-up phases, in sequence: config (CoreConfigRecord -> CoreConfigDto ->
+     CoreConfigValidator -> DatabaseConfig, GatewayConfig), observability (process-global,
+     once), runtime (the one tokio runtime), storage (open + migrate), session (the install's
+     DeviceId, the stored device_token and the stored LanguageTag; the stored tag is the default
+     task language and CoreConfigRecord.language_tag is only the first-run fallback), events (bus
+     + subscriptions), start (wiring).
+  -> A phase never builds a module's adapters itself; it calls that module's wiring.
+"""
+
+wiring = """
+sdk/src/wiring/
+  -> core_state.rs: the composed CoreState (runtime + every module wiring).
+  -> {module}_wiring.rs: one per module; builds the concrete generic services and erases
+     them to Arc<dyn {Resource}Facade> for the presentation object, and bridges foreign
+     presentation callbacks to domain technical contracts. The account wiring builds
+     SqliteLanguagePreferenceRepository, injects it into SetLanguageHandler, and the root reads
+     the same port for the default task language.
+  -> events_wiring.rs: the event bus subscriptions.
+  -> cabi_wiring.rs: cfg(feature = "cabi") only; the C core-factory hook.
+  -> Exactly one live core per process is enforced here (CORE_ALREADY_CREATED).
+"""
+
+xtask = """
+sdk/xtask/
+  -> A workspace member and a dependency of nothing (the firewall scan skips it).
+  -> Exactly six assigned subcommands: check (firewall, members, mod files, folders, tests,
+     16 KB alignment, the WASM closure), export-bindings (uniffi-bindgen library mode),
+     export-header (cbindgen over crates/shared/cabi/presentation, reading c/cbindgen.toml),
+     route-keys (Ed25519 root/signing pair for a development deployment; mode-600 seed file,
+     public root printed), size-gate, build-wasm (shared-wasm-presentation for
+     wasm32-unknown-unknown, then wasm-bindgen --target web, wasm-opt -Oz, the size gate and the
+     copy into the web package; arrives with the web target).
+  -> cbindgen, uniffi with the cli feature, wasm-bindgen-cli and wasm-opt are dependencies of
+     this crate only.
+  -> cargo xtask <subcommand> works through .cargo/config.toml [alias].
+"""
+
+cargo_dir = """
+sdk/.cargo/config.toml
+  -> [alias] xtask = "run -p xtask --" (owned by rust-sdk; _cross_target §5.1 [xtasks]).
+  -> No target-specific linker flags here: the Android build sets them through cargo ndk and
+     the NDK, and the two profiles live in sdk/Cargo.toml [profile.*].
+"""
+
+fuzz = """
+sdk/fuzz/
+  -> The cargo-fuzz package: its own [workspace], excluded from the sdk workspace members
+     and, like xtask/, from the firewall check; libfuzzer-sys is named only here.
+  -> fuzz_targets/core_{verb}.rs, one per export of shared-cabi-presentation: random bytes for
+     every view, every status reachable without a crash.
+"""
+
+fixtures = """
+sdk/fixtures/
+  -> Golden data loaded by sdk/tests/ and by crate unit tests:
+     screens/{app_package}/{screen}.tree.json + .outline.txt + .fingerprint;
+     policy/{language_tag}/{case}.json; {module}/{language_tag}/{case}.json;
+     audio/{sample}.pcm.
+  -> Synthetic data only: no real phone number, name, member card number or address.
+"""
+
+migrations = """
+crates/{module}/infrastructure/migrations/{NNNN}_{name}.sql
+  -> Beside src/, never inside it; shared modules use the same folder (common, gateway).
+  -> Loaded with include_str! into MIGRATION_{NNNN}_{NAME} constants and listed in the
+     crate's pub const MIGRATIONS, which lives in constants/migrations.rs and is re-exported
+     from constants/mod.rs and lib.rs (L-148); bootstrap/storage.rs applies them per module
+     in version sequence against a schema_version (module, version) table.
+  -> A database whose recorded version is newer than the code's fails bootstrap with
+     STORE_SCHEMA_TOO_NEW.
+  -> Only infrastructure crates hold migrations/.
+"""
+
+cabi_presentation = """
+crates/shared/cabi/presentation/  (package "shared-cabi-presentation")
+  -> The ONE crate that exports extern "C" functions and declares #[repr(C)] types.
+  -> Presentation layer only: no domain, application or infrastructure crate; no UniFFI
+     namespace; no uniffi and no libc (core::ffi provides the C types).
+  -> src/lib.rs carries the two crate-level #![allow]s and declares cabi/ and constants/.
+  -> Compiled only under the root feature `cabi`; re-exported by src/lib.rs under
+     cfg(feature = "cabi"); cbindgen parses this crate alone.
+"""
+
+# ============================================================
+# VERIFICATION
+# ============================================================
+[verification_checklist]
+check = """
+□ No empty folders
+□ Every category folder has mod.rs; every crate root has src/lib.rs
+□ Category mod.rs and ordinary lib.rs hold declarations/re-exports only; dependency-owner leaf facades may define their small API in lib.rs. MIGRATIONS is in constants/migrations.rs (L-148)
+□ Root package sources only in src/lib.rs, src/core.rs, src/bootstrap/ and src/wiring/
+□ Every layer crate has Cargo.toml, package "{module}-{layer}", and is a workspace member
+□ The fourth layer is presentation; no bindings/ folder exists under sdk/ (S-65)
+□ File names match primary type names and one primary type per file
+□ Layer dependencies flow correctly (checked in each Cargo.toml)
+□ crates/shared/ holds only the eight shared modules (including cabi and wasm) and the capability modules (all strictly DDD-layered)
+□ Nothing under crates/shared/ is named kernel, serialization or api
+□ No module-to-module edge; only consumer -> shared contract -> implementing module
+□ No per-crate tests/ folder; sdk/tests/ is the one test program
+□ Exactly one uniffi.toml, one feature (`cabi`), one test program, one fuzz package
+□ Every migration lives in the owning infrastructure crate's migrations/ folder
+"""
+
+[quick_check]
+check = """
+✅ Is the file in a module-layer crate (crates/{module}/{layer}/src/)?
+✅ Is it a shared DDD module (crates/shared/{module}/{layer}/src/) rather than a loose layer?
+✅ Is the fourth layer presentation (no bindings/ folder), and is the C ABI only in shared/cabi/presentation?
+✅ Is the root package free of DDD layers, extern "C" and its own domain error types?
+✅ Are the kernel, the wire vocabulary and serde contracts/ path dependencies?
+✅ Is the category folder's mod.rs updated, and is src/lib.rs the crate root?
+✅ Does the name match the primary type, in snake_case?
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+correct_module_layer = """
+✅ sdk/crates/catalogue/domain/src/models/aggregates/route.rs
+   (package "catalogue-domain", lib "catalogue_domain", workspace member)
+✅ sdk/crates/circulation/application/src/orchestration/services/
+   run_circulation_application_service.rs
+✅ sdk/crates/shared/step/domain/src/interfaces/services/route_service.rs
+✅ sdk/crates/shared/cabi/presentation/src/cabi/core_cabi.rs
+✅ sdk/src/wiring/circulation_wiring.rs
+"""
+
+wrong_layouts = """
+❌ sdk/src/domain/
+❌ sdk/crates/shared/domain/
+❌ sdk/crates/catalogue/src/models/aggregates/route.rs
+❌ sdk/crates/shared/kernel/
+❌ sdk/crates/catalogue/presentation/src/requests/
+❌ sdk/crates/circulation/presentation/src/cabi/core_cabi.rs
+❌ sdk/crates/circulation/infrastructure/tests/route_repository_test.rs
+"""
+
+layer_boundary = """
+❌ crates/catalogue/domain/Cargo.toml names shared-sqlite-infrastructure:
+   thiserror = { workspace = true }                     # ok
+   shared-sqlite-infrastructure = { workspace = true }  # WRONG: an owner crate in domain
+
+✅ crates/catalogue/infrastructure/Cargo.toml names it:
+   catalogue-domain = { path = "../domain" }            # ok: own module's domain crate
+   shared-sqlite-infrastructure = { workspace = true }  # ok: the repository adapter's owner
+
+❌ crates/circulation/application/Cargo.toml names catalogue-application:
+   catalogue-application = { path = "../../catalogue/application" }  # WRONG: no module edge
+
+✅ crates/circulation/application/Cargo.toml names the shared contract instead:
+   shared-step-domain = { workspace = true }            # ok: RouteService through the contract
+"""
+
+[local_notes]
+sdk_use = """
+The sdk keeps the source model's four strict DDD layers (domain, application, infrastructure,
+presentation — with presentation hosting the UniFFI, C ABI and WASM FFI surfaces instead of HTTP);
+src/core.rs replaces src/main.rs; src/wiring/ replaces src/server/; and the kernel, the wire
+vocabulary and serde are contracts/ path dependencies rather than workspace crates. The
+source's crates/example/ and its setup script do not exist here. The deep shared form and
+the tier-2 owner macro crate are dropped: the eight shared modules need no sub-modules and no
+tier-2 owner exists in v1.
+"""

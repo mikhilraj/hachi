@@ -1,0 +1,134 @@
+# ============================================================
+# DESIGN RULE: Entity parsers
+# ============================================================
+# Path: apps/{app}/src/entities/{entity}/parsers/ (react-web.md section 4.4, 10.2). The edge that
+# turns a generated DTO into an app value: the branded id is minted here, every integer is checked,
+# the unknown enum member is handled, and a malformed body becomes a ParseFailure mapped to
+# ApiError.parse() in entity queries.
+
+[metadata]
+rule_id = "entity-parsers"
+layer = "entities"
+category = "parsers"
+severity = "error"
+applies_to = ["entities"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the sdk's Rust code is rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "The one place a wire value becomes an app value"
+description = """
+The generated types are exact but TypeScript cannot check a runtime payload. The parser validates
+what the UI reads: a uuid string becomes a branded id only here, every unix-ms timestamp and every
+minor-unit amount is checked with Number.isSafeInteger, every generated enum's unknown member maps
+to
+the entity's neutral value, and an absent optional field stays absent. A malformed payload returns
+a ParseFailure ({ kind: "parse", messageId: "common.error.parse" }) that entity queries map to
+ApiError.parse(); it never throws and never logs the body. A list parser parses the page
+as a unit and carries the opaque cursor through unchanged.
+"""
+
+[cross_cutting]
+inherit_from = ["_entities_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/primitive-wrapping.toml",
+  "../_cross_cutting/error-handling.toml",
+]
+
+[parser_rules]
+brand = "The entity's dedicated parse{Entity}Id.ts mints the branded id after a strict UUID syntax test; parse{Entity}Response.ts calls it, and a cast outside parse{Entity}Id.ts is a finding."
+safe_integer = "Number.isSafeInteger on every timestamp, age and money field; a float, a string or a seconds value is a parse error."
+enum = "Every wire enum string is checked against the generated known variants so an unrecognised forward-compatible value normalises to 'unknown' at runtime; it is never thrown and never hides the row."
+nullable = "An absent optional field stays absent, not null and not a default; exactOptionalPropertyTypes enforces it."
+shape = "The parser takes `unknown` and checks the fields the UI reads, not every DTO field; a new ignored field needs no check. Before any UUID test, enum lookup or iteration it checks that a row or a page is a non-array object, that a list field is an array (Array.isArray) and that every scalar it reads has its wire type, so null, a missing field, a one-element array standing in for an id string or a missing enum field is a parse failure, never a raw TypeError or an `unknown` enum value."
+error = "A malformed payload returns { kind: 'parse' }; the message id is common.error.parse; the body is never rendered or logged."
+list = "A page parses atomically through parse{Entity}Page: a page that is not an object, an `items` field that is not an array and one invalid item each fail the page rather than producing a partial list; the cursor is opaque."
+pure = "No fetch, no hook, no clock, no Intl and no log; the parser is a pure function of the payload."
+test = "The test covers a valid payload, a malformed uuid, an unsafe integer, a missing required field and an unknown enum member."
+
+[enforcement]
+typecheck = "the parsed type is narrower than the DTO, so a consumer cannot read the raw string as a branded id."
+test = "a table-driven parser test asserts the value and each parse-error case, including a null page, `{ items: null }`, `{ items: [null] }`, an id given as a one-element array and a missing status or kind."
+review = "a cast outside the parser, a thrown parse error, a dropped invalid item or a logged body is blocking."
+
+[quick_check]
+check = """
+- Is the branded id minted only here?
+- Is every timestamp and money value a safe integer?
+- Does every enum handle unknown?
+- Does a failure return a ParseFailure rather than throw?
+- Is there no fetch, log or second cast?
+"""
+
+[example]
+code = '''
+// apps/staff-console/src/entities/loan/parsers/parseLoanResponse.ts
+const KNOWN_LOAN_STATUSES: ReadonlyMap<string, LoanStatus> = new Map([
+  ["requested", "requested"],
+  ["active", "active"],
+  ["overdue", "overdue"],
+  ["returned", "returned"],
+  ["closed", "closed"],
+  ["cancelled", "cancelled"],
+]);
+
+const KNOWN_LOAN_KINDS: ReadonlyMap<string, LoanKind> = new Map([
+  ["standard", "standard"],
+  ["print_book", "print_book"],
+  ["audiobook", "audiobook"],
+]);
+
+export function parseLoanResponse(response: unknown): OverdueLoan | ParseFailure {
+  if (typeof response !== "object" || response === null || Array.isArray(response)) {
+    return { kind: "parse", messageId: "common.error.parse" };
+  }
+  const row = response as Readonly<Partial<Record<keyof LoanResponse, unknown>>>;
+  const id = typeof row.id === "string" ? parseLoanId(row.id) : undefined;
+  if (
+    id === undefined ||
+    typeof row.age_ms !== "number" ||
+    !Number.isSafeInteger(row.age_ms) ||
+    row.age_ms < 0 ||
+    typeof row.status !== "string" ||
+    typeof row.kind !== "string"
+  ) {
+    return { kind: "parse", messageId: "common.error.parse" };
+  }
+  return {
+    id,
+    status: KNOWN_LOAN_STATUSES.get(row.status) ?? "unknown",
+    ageMs: row.age_ms,
+    kind: KNOWN_LOAN_KINDS.get(row.kind) ?? "unknown",
+  };
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 4.4 and section 10.2",
+  "_entities_layer_rules.toml",
+  "../_cross_cutting/primitive-wrapping.toml",
+]
+do = [
+  "mint the brand here",
+  "check every integer",
+  "map unknown to a neutral value",
+]
+never = [
+  "throw for a malformed payload",
+  "cast outside this file",
+  "drop an invalid item",
+]

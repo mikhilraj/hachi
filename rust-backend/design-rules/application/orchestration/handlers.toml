@@ -1,0 +1,91 @@
+# ============================================================
+# DESIGN RULE: Handlers (Command/Query)
+# ============================================================
+# Path: crates/{module}/application/src/orchestration/handlers/
+# Shared path: crates/shared/{module}/application/src/orchestration/handlers/
+
+[metadata]
+rule_id = "handlers"
+layer = "application"
+category = "orchestration"
+subcategory = "handlers"
+
+[cross_cutting]
+inherit_from = ["../_application_layer_rules.toml"]
+
+[handler_rules]
+one_handler_per_message = "CreateLoanHandler handles CreateLoanCommand"
+orchestrates_only = "Delegates to domain and services"
+inject_dependencies = "Constructor injection with generics"
+module_error = "Return the module-level ApplicationError (crate::errors::ApplicationError); per-handler error enums are not required"
+ids_via_factory = "Mint new ids with the shared_kernel_domain IdFactory contract (LoanId::from_bytes(id_factory.new_id()))"
+scheduler_job_handlers = "A scheduler job handler is also an application handler: `{JobName}JobHandler` implements `shared_scheduler_domain::interfaces::technical_contracts::JobHandler` (the object-safe `fn handle<'a>(&'a self, job: &'a Job) -> BoxFuture<'a, Result<(), RepositoryError>> + Send`), returns `job_kind() -> &'static str` from a module constant, and is idempotent because the scheduler may deliver the same job twice after a restart. `PlanStepDeadlineJobHandler` is the agent split's one (code-structures/.../application/orchestration/handlers.toml [scheduler_job_handlers])."
+event_handlers = "An event handler reacts to another module's event without importing that module: `LoanEventsHandler` subscribes to `LoanCreated`, `LoanCancelled` and `ApprovalDecided` through shared-events-domain and calls the module's own application services; it never calls the publishing module's infrastructure and never writes that module's row. It is idempotent for the same reason a job handler is (module-communication.toml pattern_1_domain_events, pattern_4_agent_split)."
+not_a_second_use_case = "A job or event handler holds no business rule of its own: it loads the aggregate, checks that the work is still needed and delegates to the same application service the HTTP route uses."
+
+[dependency_injection]
+style = "generics"
+note = "Use generics for compile-time monomorphization (RPITIT traits are not dyn-compatible)"
+
+[example]
+code = """
+use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::types::identifiers::LoanId;
+use shared_kernel_domain::{Clock, IdFactory};
+
+use crate::errors::ApplicationError;
+use crate::messages::commands::CreateLoanCommand;
+use crate::transformation::mappers::LoanItemMapper;
+use crate::transformation::validators::CreateLoanValidator;
+
+// Uses generics for zero-cost abstraction (compile-time monomorphization)
+pub struct CreateLoanHandler<R, E, F, C>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+    F: IdFactory,
+    C: Clock,
+{
+    repository: R,
+    event_bus: E,
+    id_factory: F,
+    clock: C,
+    item_mapper: LoanItemMapper,
+}
+
+impl<R, E, F, C> CreateLoanHandler<R, E, F, C>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+    F: IdFactory,
+    C: Clock,
+{
+    pub fn new(repository: R, event_bus: E, id_factory: F, clock: C) -> Self {
+        Self {
+            repository,
+            event_bus,
+            id_factory,
+            clock,
+            item_mapper: LoanItemMapper::new(),
+        }
+    }
+
+    pub async fn handle(&self, command: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        // ValidationError -> ApplicationError (#[from]); the item count includes the book
+        CreateLoanValidator::validate(&command)?;
+        // The primary book first, then the extra items, each under a minted ItemId
+        let items =
+            self.item_mapper
+                .to_domain(&self.id_factory, command.book_id, &command.items)?;
+        let loan_id = LoanId::from_bytes(self.id_factory.new_id());
+        // LoanError -> ApplicationError (#[from]); the time is the injected Clock's reading
+        let now = self.clock.now();
+        let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
+        // RepositoryError -> ApplicationError (#[from])
+        self.repository.save(command.owner_id, &loan).await?;
+        self.event_bus.publish(LoanCreated::from(&loan)).await?;
+        Ok(loan.id())
+    }
+}
+"""

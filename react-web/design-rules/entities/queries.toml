@@ -1,0 +1,161 @@
+# ============================================================
+# DESIGN RULE: Entity queries
+# ============================================================
+# Path: apps/{app}/src/entities/{entity}/queries/ (react-web.md section 4.1, 10.1). The key
+# factory, the queryOptions factory a loader reuses, and the read hooks. One resource, read only,
+# parsed before it enters the cache.
+
+[metadata]
+rule_id = "entity-queries"
+layer = "entities"
+category = "queries"
+severity = "error"
+applies_to = ["entities"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the sdk's Rust code is rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "One resource, one key factory, one queryOptions, read-only"
+description = """
+An entity's queries folder holds {entity}QueryKeys, {entity}QueryOptions and the use{Entity} /
+use{Entity}List hooks. The key factory is the only place a key is built. The options factory wraps
+queryOptions({ queryKey, queryFn, staleTime, retry: false }); its queryFn calls one api-client GET
+and passes the response through the entity's parser. Every factory takes the ApiClient as its
+first parameter, and every hook reads the one client through getApiClient(). A paged read uses
+requestPage and reads
+`page.data` plus `page.nextCursor`: the list rows live in the DTO's own field, never in a
+`response.items` the envelope does not have. A route loader calls the same factory with
+ensureQueryData, so the component reads cache and there is no waterfall. There is no mutation, no
+invalidation and no optimistic write here.
+"""
+
+[cross_cutting]
+inherit_from = ["_entities_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/layer-dependencies.toml",
+  "../_cross_cutting/primitive-wrapping.toml",
+  "parsers.toml",
+]
+
+[query_rules]
+key_factory = "The key factory is the only key builder: all(), lists(), list(filters?), overdue(filters?), detail(id); a literal key in a hook, a test or a component is a finding."
+options_factory = "queryOptions({ queryKey: {entity}QueryKeys.detail(id), queryFn, staleTime, retry: false }); one factory per read, reused by the loader and the hook, with the ApiClient as its first parameter."
+one_call = "The queryFn calls one api-client GET and passes the value through the entity's parser; no fetch, no second call and no transform outside the parser. A parameterised read builds its PATH_* with buildPath."
+paged = "A paged read uses requestPage<T> and returns { items: page.data.items.map(parse), nextCursor: page.nextCursor }; `response.items` and `response.next_cursor` are findings."
+pagination = "A list passes the opaque cursor and the generated page size; the next cursor comes from requestPage's nextCursor (the envelope's ResponseMetadata) and is never parsed or built."
+retry_false = "retry: false on every query; api-client owns the GET retry on network loss."
+client_injection = "The options factory takes the ApiClient as its first parameter; the hook reads it from getApiClient() and the route loader from context.apiClient. An import of an apiClient instance, a React context or a second client is a finding."
+stale_time = "staleTime is a named per-entity constant with a one-line reason; a list and a detail may differ."
+read_only = "No useMutation, no invalidateQueries, no setQueryData and no optimistic write in this folder."
+unknown_empty = "The hook keeps the parser's unknown value and the component renders a neutral state; the hook does not filter a row out."
+
+[enforcement]
+test = "the hook test asserts the parser rejects a malformed id, an unsafe integer and an unknown enum, and that a 404 renders not found."
+eslint = "boundaries: a query imports no feature and no second entity; a literal key is a local-rule finding."
+typecheck = "the key and parser return types keep the cache typed; a raw string where a LoanId belongs is a type error."
+review = "a mutation, a copied key factory or a second query for the same resource is blocking."
+
+[quick_check]
+check = """
+- Is every key built by the entity's key factory?
+- Does the queryFn call one api-client GET and pass the parser?
+- Does each factory take the ApiClient as its first parameter and each hook use getApiClient?
+- Does a paged read use requestPage and `page.data`, never `response.items`?
+- Is retry false and staleTime a named constant?
+- Does the route loader reuse the same queryOptions?
+- Is the folder read-only?
+"""
+
+[example]
+code = '''
+// apps/staff-console/src/entities/loan/queries/loanQueryKeys.ts
+export const loanQueryKeys = {
+  all: () => ["loans"] as const,
+  lists: () => [...loanQueryKeys.all(), "list"] as const,
+  list: (filters: OverdueFilters = {}) => [...loanQueryKeys.lists(), filters] as const,
+  overdue: (filters: OverdueFilters = {}) =>
+    [...loanQueryKeys.lists(), "overdue", filters] as const,
+  detail: (loanId: LoanId) => [...loanQueryKeys.all(), "detail", loanId] as const,
+};
+
+// apps/staff-console/src/entities/loan/queries/overdueLoansQueryOptions.ts
+export function overdueLoansQueryOptions(
+  apiClient: ApiClient,
+  filters: OverdueFilters = {},
+) {
+  return queryOptions({
+    queryKey: loanQueryKeys.overdue(filters),
+    queryFn: async ({ signal }) => {
+      const page = await apiClient.requestPage<unknown>({
+        path: PATH_LOANS,
+        query: {
+          scope: "overdue",
+          ...(filters.cursor === undefined ? {} : { cursor: filters.cursor }),
+          ...(filters.pageSize === undefined ? {} : { page_size: filters.pageSize }),
+        },
+        signal,
+      });
+      const items = parseLoanPage(page.data);
+      if (!Array.isArray(items)) {
+        throw ApiError.parse();
+      }
+      return {
+        items,
+        ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+      };
+    },
+    staleTime: OVERDUE_STALE_MS,
+    retry: false,
+  });
+}
+
+// apps/staff-console/src/entities/loan/queries/loanQueryOptions.ts
+export function loanQueryOptions(apiClient: ApiClient, loanId: LoanId) {
+  return queryOptions({
+    queryKey: loanQueryKeys.detail(loanId),
+    queryFn: async ({ signal }) => {
+      const response = await apiClient.request<unknown>({
+        path: buildPath(PATH_LOAN, { loan_id: loanId }),
+        signal,
+      });
+      const parsed = parseLoanResponse(response);
+      if ("messageId" in parsed && parsed.kind === "parse") {
+        throw ApiError.parse();
+      }
+      return parsed;
+    },
+    staleTime: LOAN_STALE_MS,
+    retry: false,
+  });
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.1",
+  "_entities_layer_rules.toml",
+  "parsers.toml",
+]
+do = [
+  "build every key in the factory",
+  "parse before caching",
+  "reuse queryOptions in the route loader",
+]
+never = [
+  "mutate or invalidate from an entity",
+  "call fetch directly",
+  "parse a cursor",
+]

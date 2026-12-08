@@ -1,0 +1,686 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "config"
+layer = "infrastructure"
+description = "Configuration models for infrastructure components"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Service}Config"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# serde is reached ONLY through the shared_serialization_infrastructure owner facade
+# (Encode = serde::Serialize, Decode = serde::Deserialize, renamed). Every
+# deriving type also carries #[serde(crate = "shared_serialization_infrastructure::__serde")]
+# so the derive expands against the facade and the crate needs no direct
+# serde dependency.
+# Never derive Debug on any config struct holding credentials, tokens, or URLs with embedded
+# secrets: non-secret configs may add Debug, while secret-bearing configs MUST hand-write a
+# redacting `impl fmt::Debug` (design-rules/infrastructure/models/config.toml).
+standard = ["Clone"]
+serde = ["Encode", "Decode"]
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "from_env"
+visibility = "pub"
+signature = "pub fn from_env() -> Result<Self, ConfigError>"
+description = "Loads configuration from environment variables"
+
+[[methods.common]]
+name = "validate"
+visibility = "pub"
+signature = "pub fn validate(&self) -> Result<(), ConfigError>"
+description = "Validates the configuration"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: serde only through shared_serialization_infrastructure. ConfigError
+# derives thiserror::Error (the one external crate every layer may use
+# directly); no hand-written Display/Error impls.
+[imports]
+std = []
+external = ["shared_serialization_infrastructure::{Decode, Encode}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/models/config/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/common/infrastructure/src/models/config/database_config.rs
+// The process-wide database configuration: bootstrap/config.rs loads it into AppConfig, and its
+// keys are the process-wide ENV_* constants of this crate (constants-placement.toml
+// [environment_keys]); a module's adapters receive it from the composition root.
+use std::fmt;
+
+use shared_serialization_infrastructure::{Decode, Encode};
+
+use crate::constants::{
+    DEFAULT_DATABASE_CONNECTION_TIMEOUT, DEFAULT_DATABASE_MAX_CONNECTIONS,
+    DEFAULT_DATABASE_MIN_CONNECTIONS, DEFAULT_MIGRATE_ON_SERVE, DEFAULT_MIGRATIONS_DIR,
+    ENV_DATABASE_CONNECTION_TIMEOUT, ENV_DATABASE_MAX_CONNECTIONS, ENV_DATABASE_MIGRATE_URL,
+    ENV_DATABASE_MIN_CONNECTIONS, ENV_DATABASE_URL, ENV_MIGRATE_ON_SERVE, ENV_MIGRATIONS_DIR,
+};
+use crate::models::config::ConfigError;
+
+/*
+Description: Configuration of the PostgreSQL runtime connection and its pool: the runtime-role
+URL, the pool limits and the connection timeout, beside the migrate-role URL and the migration
+settings that only bootstrap/migrate.rs reads. The composition root loads it from environment
+variables at start-up, validates it once and shares it (behind an `Arc`) with
+DatabaseConnectionFactory, which hands the URL to sqlx as it is: the backend never builds a URL
+from parts, so a credential holding a reserved character (percent-encoded in the URL, as the
+PostgreSQL URI format requires: a password a/b is written a%2Fb) reaches the server unchanged.
+The serde derives come from the shared_serialization_infrastructure owner crate, so the same
+struct can also be decoded from a settings file.
+
+Configuration Sources:
+- Environment variables: {PROJECT}_DATABASE_URL (the runtime role, required),
+  {PROJECT}_DATABASE_MAX_CONNECTIONS, {PROJECT}_DATABASE_MIN_CONNECTIONS,
+  {PROJECT}_DATABASE_CONNECTION_TIMEOUT, {PROJECT}_DATABASE_MIGRATE_URL (the migrate role,
+  separate from the runtime URL), {PROJECT}_MIGRATIONS_DIR and {PROJECT}_MIGRATE_ON_SERVE, each
+  read through its ENV_* constant in crate::constants
+- Built-in defaults for the optional variables, the DEFAULT_DATABASE_* constants (lowest
+  precedence)
+- Any serialized form the composition root decodes through the Encode/Decode derives
+
+Validation: `from_env` fails fast on a missing {PROJECT}_DATABASE_URL
+(ConfigError::MissingRequired), while an unparsable pool size or timeout falls back to its
+default. `validate` then requires a non-empty URL and a maximum pool size no smaller than the
+minimum (ConfigError::InvalidValue); sqlx parses the URL when the pool connects. The composition
+root runs both at start-up and refuses to start on an error.
+
+Fields: `url` (the runtime-role connection URL, credentials included, never logged),
+`max_connections` and `min_connections` (the pool bounds), `connection_timeout` (the seconds to
+wait for a connection), `migrate_url` (the migrate-role URL, None when the deployment has no
+migrate role), `migrations_dir` (the directory of *.sql files) and `migrate_on_serve` (the
+{PROJECT}_MIGRATE_ON_SERVE flag, false by default; plain serve never migrates unless it is set)
+
+Defaults:
+Development: max_connections=10, min_connections=2, connection_timeout=30 (seconds); url:
+  Required - no default
+Production: The same defaults; deployments set every variable explicitly
+
+Generics: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone, Encode, Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+pub struct DatabaseConfig {
+    /// Runtime-role database URL ({PROJECT}_DATABASE_URL); holds the credentials, never logged
+    pub url: String,
+
+    /// Maximum number of connections in the pool
+    pub max_connections: u32,
+
+    /// Minimum number of connections in the pool
+    pub min_connections: u32,
+
+    /// Connection timeout in seconds
+    pub connection_timeout: u64,
+
+    /// Migrate-role database URL; None when this deployment has no migrate role
+    pub migrate_url: Option<String>,
+
+    /// Directory holding the *.sql migrations
+    pub migrations_dir: String,
+
+    /// Run pending migrations before serve; defaults to false
+    pub migrate_on_serve: bool,
+}
+
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &"<redacted>")
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("connection_timeout", &self.connection_timeout)
+            .field(
+                "migrate_url",
+                &self.migrate_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("migrations_dir", &self.migrations_dir)
+            .field("migrate_on_serve", &self.migrate_on_serve)
+            .finish()
+    }
+}
+
+/*
+Description: Inherent methods of DatabaseConfig: loading from environment variables and
+validation of the loaded values. Loading and validation are separate steps, so a configuration
+decoded from another source is validated the same way; none of the methods touches the database
+itself, and none of them logs a value, since the URL carries the password.
+
+Methods Overview:
+`from_env`: Reads {PROJECT}_DATABASE_URL and the other database variables, applying defaults to
+  the optional ones
+`validate`: Checks the URL and the pool bounds
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl DatabaseConfig {
+    /*
+    Description: Loads the database configuration from the environment: the runtime-role URL from
+    {PROJECT}_DATABASE_URL (required, read whole and never rebuilt from parts), the migrate-role
+    URL from {PROJECT}_DATABASE_MIGRATE_URL (optional and separate), and the pool and migration
+    settings. Optional variables fall back to the DEFAULT_* constants (a pool of 2 to 10
+    connections, a 30-second timeout). The composition root calls it once at start-up, before any
+    connection is opened.
+
+    Algorithm:
+    1. Read {PROJECT}_DATABASE_URL; a missing one is MissingRequired
+    2. Read the pool bounds and the timeout; a missing or unparsable value takes its default
+    3. Read {PROJECT}_DATABASE_MIGRATE_URL; a missing one is None
+    4. Read {PROJECT}_MIGRATIONS_DIR and {PROJECT}_MIGRATE_ON_SERVE; a missing or unparsable value
+      takes its default
+
+    Validation Steps:
+    1. {PROJECT}_DATABASE_URL must be set
+
+    Side Effects: None - read-only operation (reads the process environment)
+
+    Technical Errors:
+    - std::env::VarError for {PROJECT}_DATABASE_URL - becomes ConfigError::MissingRequired
+    - A missing or unparsable pool bound, timeout or migrate-on-serve flag - replaced by its
+      default, not an error
+
+    Domain Errors: None - ConfigError is infrastructure-internal and never crosses a domain port
+
+    Pre/Post Conditions:
+    Pre: The process environment holds the {PROJECT}_DATABASE_* variables to use
+    Post: A DatabaseConfig with every field set, not yet validated
+
+    Performance: O(1): seven environment lookups and four parses.
+
+    Thread Safety: Thread-safe for reading; the environment must not be modified concurrently.
+
+    Technical Standards: N/A
+
+    Parameters: None
+
+    Returns: `Ok(DatabaseConfig)` with every field set; `Err(ConfigError::MissingRequired)`
+    naming {PROJECT}_DATABASE_URL when it is unset
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Ok(Self {
+            url: std::env::var(ENV_DATABASE_URL)
+                .map_err(|_| ConfigError::MissingRequired(ENV_DATABASE_URL.to_string()))?,
+            max_connections: std::env::var(ENV_DATABASE_MAX_CONNECTIONS)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_DATABASE_MAX_CONNECTIONS),
+            min_connections: std::env::var(ENV_DATABASE_MIN_CONNECTIONS)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_DATABASE_MIN_CONNECTIONS),
+            connection_timeout: std::env::var(ENV_DATABASE_CONNECTION_TIMEOUT)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_DATABASE_CONNECTION_TIMEOUT),
+            migrate_url: std::env::var(ENV_DATABASE_MIGRATE_URL).ok(),
+            migrations_dir: std::env::var(ENV_MIGRATIONS_DIR)
+                .unwrap_or_else(|_| DEFAULT_MIGRATIONS_DIR.to_string()),
+            // Plain serve never migrates unless {PROJECT}_MIGRATE_ON_SERVE is true.
+            migrate_on_serve: std::env::var(ENV_MIGRATE_ON_SERVE)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_MIGRATE_ON_SERVE),
+        })
+    }
+
+    /*
+    Description: Validates a loaded DatabaseConfig before the pool is built: the URL must be
+    non-empty, and the pool's maximum must not be below its minimum. It runs after `from_env`, or
+    after any other decode, so an invalid configuration stops start-up with a clear message
+    instead of failing on the first query; sqlx parses the URL itself when the pool connects.
+
+    Algorithm:
+    1. Reject an empty URL
+    2. Reject a max_connections below min_connections
+    3. Return Ok(())
+
+    Validation Steps:
+    1. `url` is non-empty
+    2. `max_connections` is at least `min_connections`
+
+    Side Effects: None - read-only operation
+
+    Technical Errors: None - the checks are pure comparisons
+
+    Domain Errors: None - ConfigError is infrastructure-internal and never crosses a domain port
+
+    Pre/Post Conditions:
+    Pre: The configuration was loaded, by `from_env` or by a decoder
+    Post: On Ok, the URL is set and the pool bounds are consistent
+
+    Performance: O(1): two comparisons.
+
+    Thread Safety: Thread-safe: reads `&self` only.
+
+    Technical Standards: N/A
+
+    Parameters:
+    `&self`: the configuration to validate
+
+    Returns: `Ok(())` when every check passes; `Err(ConfigError::InvalidValue)` naming the
+    first failed check
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.url.is_empty() {
+            return Err(ConfigError::InvalidValue(
+                "database url cannot be empty".to_string(),
+            ));
+        }
+
+        if self.max_connections < self.min_connections {
+            return Err(ConfigError::InvalidValue(
+                "max_connections must be >= min_connections".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+// crates/shared/common/infrastructure/src/models/config/config_error.rs
+/*
+Purpose: The ways loading or validating DatabaseConfig and a module's configuration (EmailConfig)
+can fail while the process starts: a required variable is unset, a loaded value fails validate, or
+a port does not parse. from_env and validate return it, so the composition root refuses to start
+before any connection is opened. It is infrastructure-internal: the root binary's bootstrap meets it
+while it loads configuration, and no domain port ever returns it.
+
+Variants:
+`MissingRequired`: a required variable ({PROJECT}_DATABASE_URL, {PROJECT}_SMTP_HOST, ...) is
+  unset; carries its name, the value of its ENV_* constant
+`InvalidValue`: validate rejected a loaded value; carries the reason ("database url cannot be
+  empty")
+`InvalidPort`: {PROJECT}_SMTP_PORT does not parse as a u16
+
+Exit Mapping: Every variant is a start-up failure: the composition root wraps ConfigError with
+#[from] in its bootstrap or wiring error type; main prints that error with Display and exits 1, and
+a binary reports it as CliError::Startup (1), since environment variables are not configuration
+named by --config.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ConfigError {
+    /// Required configuration is missing
+    #[error("Missing required config: {0}")]
+    MissingRequired(String),
+
+    /// Configuration value is invalid
+    #[error("Invalid config value: {0}")]
+    InvalidValue(String),
+
+    /// Invalid port number
+    #[error("Invalid port number")]
+    InvalidPort,
+}
+
+// crates/user/infrastructure/src/models/config/email_config.rs
+// The module's own configuration: its keys are this crate's ENV_* constants, and it reports the
+// process-wide ConfigError of shared-common-infrastructure.
+use std::fmt;
+
+use shared_common_infrastructure::models::config::ConfigError;
+use shared_serialization_infrastructure::{Decode, Encode};
+
+use crate::constants::{
+    DEFAULT_EMAIL_FROM_NAME, DEFAULT_SMTP_PORT, ENV_BASE_URL, ENV_EMAIL_FROM, ENV_EMAIL_FROM_NAME,
+    ENV_SMTP_HOST, ENV_SMTP_PASSWORD, ENV_SMTP_PORT, ENV_SMTP_USERNAME,
+};
+
+/*
+Description: Configuration of the SMTP connection and the sender identity of the email
+adapter: server host and port, credentials, the From address and name, and the application's
+base URL for the links in emails. The composition root loads it from environment variables at
+start-up, validates it once and passes it to SmtpEmailAdapter.
+
+Configuration Sources:
+- Environment variables: {PROJECT}_SMTP_HOST, {PROJECT}_SMTP_PORT, {PROJECT}_SMTP_USERNAME,
+  {PROJECT}_SMTP_PASSWORD, {PROJECT}_EMAIL_FROM, {PROJECT}_EMAIL_FROM_NAME, {PROJECT}_BASE_URL,
+  each read through its ENV_* constant in crate::constants
+- Built-in defaults for {PROJECT}_SMTP_PORT and {PROJECT}_EMAIL_FROM_NAME, the DEFAULT_SMTP_PORT
+  and DEFAULT_EMAIL_FROM_NAME constants (lowest precedence)
+- Any serialized form the composition root decodes through the Encode/Decode derives
+
+Validation: `from_env` fails fast on a missing required variable (ConfigError::MissingRequired)
+or an unparsable port (ConfigError::InvalidPort); `validate` then requires the From address to
+contain an @ (ConfigError::InvalidValue). The composition root runs both at start-up and
+refuses to start on an error.
+
+Fields: `smtp_host` and `smtp_port` (the server), `smtp_username` and `smtp_password` (the
+credentials), `from_email` and `from_name` (the sender) and `base_url` (the root of the links
+in emails)
+
+Defaults:
+Development: smtp_port=587, from_name=Application; smtp_host, smtp_username, smtp_password,
+  from_email and base_url: Required - no default
+Production: The same defaults; deployments set every variable explicitly
+
+Generics: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone, Encode, Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+pub struct EmailConfig {
+    /// SMTP server host
+    pub smtp_host: String,
+
+    /// SMTP server port
+    pub smtp_port: u16,
+
+    /// SMTP username
+    pub smtp_username: String,
+
+    /// SMTP password
+    pub smtp_password: String,
+
+    /// From email address
+    pub from_email: String,
+
+    /// From name
+    pub from_name: String,
+
+    /// Application base URL (for links in emails)
+    pub base_url: String,
+}
+
+impl fmt::Debug for EmailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_username", &self.smtp_username)
+            .field("smtp_password", &"<redacted>")
+            .field("from_email", &self.from_email)
+            .field("from_name", &self.from_name)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/*
+Description: Inherent methods of EmailConfig: loading from environment variables and
+validation of the loaded values. They run once at start-up in the composition root, so a
+missing variable or a malformed sender address stops the application before the email adapter
+is built; neither method opens an SMTP connection or sends anything.
+
+Methods Overview:
+`from_env`: Reads the {PROJECT}_SMTP_*, {PROJECT}_EMAIL_FROM* and {PROJECT}_BASE_URL variables,
+  defaulting the port and the sender name
+`validate`: Checks that the From address contains an @
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl EmailConfig {
+    /*
+    Description: Loads the email configuration from the {PROJECT}_SMTP_*, {PROJECT}_EMAIL_FROM*
+    and {PROJECT}_BASE_URL environment variables. The SMTP port defaults to 587 and the sender
+    name to Application (DEFAULT_SMTP_PORT, DEFAULT_EMAIL_FROM_NAME); every other value is
+    required. The composition root calls it once at start-up and passes the result, once
+    validated, to SmtpEmailAdapter.
+
+    Algorithm:
+    1. Read {PROJECT}_SMTP_HOST; a missing value is MissingRequired
+    2. Read {PROJECT}_SMTP_PORT (default 587) and parse it; a parse failure is InvalidPort
+    3. Read {PROJECT}_SMTP_USERNAME, {PROJECT}_SMTP_PASSWORD and {PROJECT}_EMAIL_FROM; a missing
+      one is MissingRequired
+    4. Read {PROJECT}_EMAIL_FROM_NAME, defaulting to Application
+    5. Read {PROJECT}_BASE_URL; a missing value is MissingRequired
+
+    Validation Steps:
+    1. {PROJECT}_SMTP_PORT must parse as a u16
+    2. {PROJECT}_SMTP_HOST, {PROJECT}_SMTP_USERNAME, {PROJECT}_SMTP_PASSWORD,
+      {PROJECT}_EMAIL_FROM and {PROJECT}_BASE_URL must be set
+
+    Side Effects: None - read-only operation (reads the process environment)
+
+    Technical Errors:
+    - std::env::VarError for a required variable - becomes ConfigError::MissingRequired
+    - std::num::ParseIntError for {PROJECT}_SMTP_PORT - becomes ConfigError::InvalidPort
+
+    Domain Errors: None - ConfigError is infrastructure-internal and never crosses a domain port
+
+    Pre/Post Conditions:
+    Pre: The process environment holds the variables to use
+    Post: An EmailConfig with every field set, not yet validated
+
+    Performance: O(1): seven environment lookups and one integer parse.
+
+    Thread Safety: Thread-safe for reading; the environment must not be modified concurrently.
+
+    Technical Standards: N/A
+
+    Parameters: None
+
+    Returns: `Ok(EmailConfig)` with every field set; `Err(ConfigError::MissingRequired)` naming
+    the unset variable, or `Err(ConfigError::InvalidPort)` when {PROJECT}_SMTP_PORT does not parse
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Ok(Self {
+            smtp_host: std::env::var(ENV_SMTP_HOST)
+                .map_err(|_| ConfigError::MissingRequired(ENV_SMTP_HOST.to_string()))?,
+            smtp_port: match std::env::var(ENV_SMTP_PORT) {
+                Ok(value) => value.parse().map_err(|_| ConfigError::InvalidPort)?,
+                Err(_) => DEFAULT_SMTP_PORT,
+            },
+            smtp_username: std::env::var(ENV_SMTP_USERNAME)
+                .map_err(|_| ConfigError::MissingRequired(ENV_SMTP_USERNAME.to_string()))?,
+            smtp_password: std::env::var(ENV_SMTP_PASSWORD)
+                .map_err(|_| ConfigError::MissingRequired(ENV_SMTP_PASSWORD.to_string()))?,
+            from_email: std::env::var(ENV_EMAIL_FROM)
+                .map_err(|_| ConfigError::MissingRequired(ENV_EMAIL_FROM.to_string()))?,
+            from_name: std::env::var(ENV_EMAIL_FROM_NAME)
+                .unwrap_or_else(|_| DEFAULT_EMAIL_FROM_NAME.to_string()),
+            base_url: std::env::var(ENV_BASE_URL)
+                .map_err(|_| ConfigError::MissingRequired(ENV_BASE_URL.to_string()))?,
+        })
+    }
+
+    /*
+    Description: Validates a loaded EmailConfig before the email adapter is built: the From
+    address must contain an @. The check is deliberately shallow, because the SMTP server
+    rejects a malformed sender when the first email is sent; it only catches an obviously wrong
+    setting at start-up, before any user waits for an email.
+
+    Algorithm: Straightforward implementation - one check on `from_email`, then Ok(())
+
+    Validation Steps:
+    1. `from_email` contains an @
+
+    Side Effects: None - read-only operation
+
+    Technical Errors: None - the check is a pure string search
+
+    Domain Errors: None - ConfigError is infrastructure-internal and never crosses a domain port
+
+    Pre/Post Conditions:
+    Pre: The configuration was loaded, by `from_env` or by a decoder
+    Post: On Ok, the From address contains an @
+
+    Performance: O(n) in the length of the address.
+
+    Thread Safety: Thread-safe: reads `&self` only.
+
+    Technical Standards: N/A
+
+    Parameters:
+    `&self`: the configuration to validate
+
+    Returns: `Ok(())` when the check passes; `Err(ConfigError::InvalidValue)` with the reason
+    otherwise
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.from_email.contains('@') {
+            return Err(ConfigError::InvalidValue("invalid from_email".to_string()));
+        }
+
+        Ok(())
+    }
+}
+"""

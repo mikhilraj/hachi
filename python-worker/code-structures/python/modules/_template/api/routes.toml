@@ -1,0 +1,450 @@
+# ============================================================
+# CODE STRUCTURE — api/routes
+# The FastAPI routers of the media worker's control API: thin, async, fully typed, and the one
+# place where a control request becomes a call on an application service. A route validates
+# nothing itself (pydantic does), reaches no provider itself (infrastructure does) and holds no
+# business rule (application does).
+# Source: python-worker.md §3 (layer model), §4 (api categories), §6 (docstrings), §9 (transport);
+# _cross_target §11 (the worker's binding rules); L-92 (HTTP control plus HMAC-signed webhooks),
+# L-111 (media relay, no model call), L-120/L-121 (the one signed control call), D15.
+# ============================================================
+
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "routes"
+layer = "api"
+description = "The FastAPI routers of the backend-facing control API. One router per resource, with CONTROL_PATH_* full paths and no extra prefix: health, start a media session, stop it by the worker-minted session_id. A route is async, takes its service through an Annotated[Service, Depends(...)] dependency, takes its body and path arguments as pydantic schemas, and returns a pydantic response model; it raises the application's typed errors and never builds an HTTP response, an httpx call, a transcript field or an end-user auth check by hand. Every router sits behind verify_control_call, the one dependency that verifies the L-121 signature and the WORKER_PROTOCOL_VERSION header."
+language = "python"
+python_kind = "module"
+
+# ============================================================
+# FORMATTING
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+indent_style = "spaces"
+indent_size = 4
+column_limit = 100
+quote_style = "double"
+docstring_style = "google"
+trailing_comma = "magic"
+line_ending = "lf"
+final_newline = true
+decorator_on_own_line = true
+one_route_per_function = true
+
+# ============================================================
+# PATHS
+# ============================================================
+[paths]
+# {worker_package} is the project's worker name in lowercase snake_case; the package root is
+# workers/{worker_package}/src/{worker_package} and the application package is the same name inside it.
+package_root = "workers/{worker_package}/src/{worker_package}"
+app_path = "workers/{worker_package}/src/{worker_package}/api/routes"
+test_path = "workers/{worker_package}/tests/api/routes"
+
+# ============================================================
+# FILES
+# ============================================================
+[files]
+main_file = "media_session_routes.py"
+sibling_files = ["health_routes.py"]
+package_file = "__init__.py"
+test_file = "tests/api/routes/test_media_session_routes.py"
+naming = "snake_case, resource name plus _routes (media_session_routes.py, health_routes.py); the router variable is always `router`"
+
+# ============================================================
+# STRUCTURE
+# ============================================================
+[structure]
+creates_directory = true
+requires_package_file = true
+re_export_public_names = true
+nesting_level = 2
+one_router_per_file = true
+one_route_per_function = true
+file_per_resource = true
+# CONTROL_PATH_* are full paths ("/internal/worker/..."), so neither the router nor main.py adds a prefix.
+router_prefix = ""
+openapi_tags = ["media-sessions", "health"]
+mount_point = "the app factory in main.py includes every router without a prefix; no router mounts itself"
+
+# ============================================================
+# ROUTES (the control contract of L-92)
+# ============================================================
+[routes]
+health = "GET CONTROL_PATH_HEALTH -> 200 HealthResponse, carrying WORKER_PROTOCOL_VERSION"
+session_start = "POST CONTROL_PATH_START -> 200 StartMediaSessionResponse, carrying the worker-minted session_id; a retried start for the same call_id answers the existing starting, live, stopping or terminal session and never opens a second leg (L-124, L-127(1))"
+session_stop = "DELETE CONTROL_PATH_STOP -> 200 StopMediaSessionResponse, stopping by the session_id the start answer returned; a repeated stop returns the remembered terminal view without detaching again (L-126(2))"
+three_routes = "Exactly these three media routes: health, start and stop (the three server-tool routes live in tool_routes.py, code-structures/.../tools.toml). A fourth action on either surface is a contract change (api/_api_layer_rules.toml [api_rules])."
+ids = "A start request carries the backend's call_id; the worker mints the media session_id and returns it. The stop path id is that session_id, never the backend's call id. The route reads the correlation id only from HEADER_CORRELATION_ID."
+control_auth = "Every route sits behind verify_control_call: it verifies the L-121 signature over METHOD, the FULL request PATH, TIMESTAMP, DELIVERY_ID and BODY with the control secret, then checks HEADER_PROTOCOL_VERSION, then validates HEADER_CORRELATION_ID, and answers 401 WORKER_CONTROL_UNAUTHENTICATED, 503 WORKER_PROTOCOL_MISMATCH or 422 WORKER_REQUEST_INVALID before the route body runs. The scheme is stated once in security/redaction-handoff.toml [signed_handoff]."
+protocol = "The one placement of the protocol check is verify_control_call, not a route body and not a service. The health route sits behind the same dependency, so a mismatch is 503 rather than 200."
+no_streaming = "No route streams audio and no route accepts audio: the media leg reaches the worker through the telephony media transport, not through this API (L-92)."
+
+# ============================================================
+# TEMPLATE
+# ============================================================
+[template]
+router_name = "router"
+router_annotation = "router: Final[APIRouter] = APIRouter(tags=[...], dependencies=[Depends(verify_control_call)], route_class=ControlRoute); ControlRoute receives every body within MAX_CONTROL_BODY_BYTES before FastAPI parses it (413 ControlBodyTooLargeError past it)"
+function_name_pattern = "verb_resource, such as start_media_session or stop_media_session"
+dependency_alias = "one Annotated alias per service, declared at module level: SessionService = Annotated[MediaSessionService, Depends(provide_session_service)]"
+path_alias = "the stop path is Annotated[MediaSessionId, Path(min_length=..., max_length=..., pattern=...)]; the value is the worker-minted session id"
+return_annotation = "StartMediaSessionResponse or StopMediaSessionResponse, never a dict, never a tuple and never a Response"
+body_annotation = "a pydantic request model, never a raw dict and never Request"
+decorator_arguments = "the CONTROL_PATH_* constant, status_code, response_model, summary and responses; each on its own line when the call does not fit one line"
+async_rule = "every route is `async def`; no route sleeps, blocks or opens its own httpx call"
+log_status = "map every MediaSessionState onto the logging vocabulary (L-126(1)): STARTING, LIVE and STOPPING -> running, CLOSED -> completed, FAILED -> failed, cancellation -> cancelled. The mapping is total, so a retried start or a concurrent stop never raises KeyError. Never log state.value."
+
+# ============================================================
+# DEPENDENCIES
+# ============================================================
+[dependencies]
+provider_module = "workers/{worker_package}/src/{worker_package}/api/dependencies.py"
+application_services = "one Annotated alias per service the file uses; the provider is a plain function the app factory wires"
+settings = "a route never reads settings; settings reach the service through the provider"
+state = "no module-level mutable state and no global singletons outside the provider module"
+control_auth_verifier = '''
+# api/dependencies.py — delegates control checks to ControlCallVerifierPort
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import Depends, Request
+
+from {worker_package}.application.ports.control_call_verifier_port import (
+    ControlCallVerifierPort,
+)
+from {worker_package}.constants.worker_contract import (
+    HEADER_CORRELATION_ID,
+    HEADER_DELIVERY_ID,
+    HEADER_PROTOCOL_VERSION,
+    HEADER_SIGNATURE,
+    HEADER_SIGNATURE_TIMESTAMP,
+)
+
+
+def provide_control_verifier(request: Request) -> ControlCallVerifierPort:
+    """Resolves the wired control-call verifier from app.state."""
+    verifier: ControlCallVerifierPort = request.app.state.control_verifier
+    return verifier
+
+
+async def verify_control_call(
+    request: Request,
+    verifier: Annotated[ControlCallVerifierPort, Depends(provide_control_verifier)],
+) -> None:
+    """Delegates signed control-call, protocol and correlation verification."""
+    body = await request.body()
+    verifier.verify(
+        method=request.method,
+        path=request.url.path,  # the FULL path, never a relative PATH_HOOK_*
+        body=body,
+        signature=request.headers.get(HEADER_SIGNATURE),
+        timestamp=request.headers.get(HEADER_SIGNATURE_TIMESTAMP),
+        delivery_id=request.headers.get(HEADER_DELIVERY_ID),
+        protocol_version=request.headers.get(HEADER_PROTOCOL_VERSION),
+        correlation_id=request.headers.get(HEADER_CORRELATION_ID),
+    )
+'''
+
+# ============================================================
+# ERRORS
+# ============================================================
+[errors]
+mapping = "the application layer raises typed errors (SessionNotFoundError, SessionLimitReachedError, PortError); a retried start returns 200 with the existing or terminal view and never a 409 (L-124, L-127); a malformed correlation id is 422 from the dependency; main.py registers one exception handler per reachable type and answers one body with `error_code` and a message"
+no_http_exception = "a route never raises HTTPException and never picks a status code for a failure; the handler owns the mapping"
+status_codes = "200 a started, retried or stopped session (a stop of STARTING answers the failed view and a stop of STOPPING its stopping view, L-126(2)), 401 control authentication failure, 404 not found, 422 invalid body or malformed correlation id, 429 session limit reached, 500 unexpected, 502 transport failure, 504 port timeout, 503 protocol mismatch"
+logging = "the stop route logs one media_session_stop_answered line with allow-listed fields only (correlation_id, status, action_kind); a start logs media_session_opened once inside the service only when it opens a new session, while a retried start logs nothing; status is the fixed vocabulary, never state.value; no transcript, audio or phone number (§9.2.7)"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = [
+    "from __future__ import annotations",
+    "from collections.abc import Mapping",
+    "from typing import Annotated, Final",
+]
+third_party = [
+    "from fastapi import APIRouter, Depends, Path, Request, status",
+]
+first_party = [
+    "from {worker_package}.api.dependencies import ControlRoute, provide_session_service, verify_control_call",
+    "from {worker_package}.api.schemas.health_schemas import HealthResponse",
+    "from {worker_package}.api.schemas.media_session_schemas import StartMediaSessionRequest, StartMediaSessionResponse, StopMediaSessionResponse",
+    "from {worker_package}.application.services.media_session_service import MediaSessionService",
+    "from {worker_package}.application.sessions.media_session import CallSessionId, CorrelationId, MediaSessionId, MediaSessionState",
+    "from {worker_package}.constants.worker_contract import CONTROL_PATH_HEALTH, CONTROL_PATH_START, CONTROL_PATH_STOP, HEADER_CORRELATION_ID, WORKER_PROTOCOL_VERSION",
+    "from {worker_package}.observability.logging_setup import log_event",
+]
+
+[imports.rules]
+layer = "api may import application and, in the app factory only, infrastructure; a router imports the application service, its own schemas and the log emitter"
+errors_by_name = "a route's Raises section names the application error class by its full dotted path, and the class is not imported: main.py registers the handler that maps it, so an import here would be unused (ruff F401)"
+never = "no httpx, no pydantic-settings, no telephony or speech module, no infrastructure client and no api/../.. import from application inside a router"
+cross_layer = "absolute imports from the {worker_package} package root; no relative `..` climbs across a layer"
+same_layer_sibling = "the sibling schema module is imported by name (from {worker_package}.api.schemas.media_session_schemas import StartMediaSessionResponse), never wildcard"
+
+[imports.ordering]
+groups = ["future", "stdlib", "third_party", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "alphabetical"
+secondary_sort = "path_length"
+
+# ============================================================
+# FORBIDDEN IN THIS CATEGORY
+# ============================================================
+[forbidden]
+business_logic = "a branch that decides a session may or may not start belongs to the service"
+provider_calls = "no httpx, no telephony client, no speech client call inside a route"
+audio = "no audio, no frame and no media buffer crosses this API"
+transcript = "no control schema carries transcript text; the transcript leaves as a signed webhook (L-111)"
+client_wire_contract = "no /api/v1 path and no client DTO; the worker speaks the backend's internal contract only (L-92)"
+model = "no route exists for a model call; the worker is a relay and calls no model provider (L-111)"
+auth = "the control-call HMAC dependency is the guard; network isolation is defence in depth only and is never described as the authentication (L-120)"
+prefix = "no router prefix: CONTROL_PATH_* are full paths, so a prefix or a mount prefix would double /internal/worker"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/python/modules/_template/api/routes/"
+use_comment_structure = true
+module_docstring = "the eight stakeholder lines (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets) then one sentence on the resource"
+function_docstring = "one summary line, then Args, Returns and Raises where they apply (Google style, PEP 257)"
+inline_comments = "why only; the transport rule (L-92) and the relay rule (L-111) may be cited where a reader would otherwise add a rule here"
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+health_route = '''"""Control route for the worker's health and protocol version.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-120, L-121
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+from fastapi import APIRouter, Depends, status
+
+from {worker_package}.api.dependencies import ControlRoute, verify_control_call
+from {worker_package}.api.schemas.health_schemas import HealthResponse
+from {worker_package}.constants.worker_contract import (
+    CONTROL_PATH_HEALTH,
+    WORKER_PROTOCOL_VERSION,
+)
+
+router: Final[APIRouter] = APIRouter(
+    tags=["health"],
+    dependencies=[Depends(verify_control_call)],
+    route_class=ControlRoute,
+)
+
+
+@router.get(
+    CONTROL_PATH_HEALTH,
+    status_code=status.HTTP_200_OK,
+    response_model=HealthResponse,
+    summary="Reports the worker protocol version",
+    responses={status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Protocol mismatch"}},
+)
+async def health() -> HealthResponse:
+    """Reports the contract version the backend compares with its own constant.
+
+    Returns:
+        The status and the worker protocol version.
+    """
+    return HealthResponse(status="ok", protocol_version=WORKER_PROTOCOL_VERSION)
+'''
+
+output_example = '''"""Control routes for one media session: start it and stop it by its worker-minted id.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120, L-121, D15
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Annotated, Final
+
+from fastapi import APIRouter, Depends, Path, Request, status
+
+from {worker_package}.api.dependencies import (
+    ControlRoute,
+    provide_session_service,
+    verify_control_call,
+)
+from {worker_package}.api.schemas.media_session_schemas import (
+    StartMediaSessionRequest,
+    StartMediaSessionResponse,
+    StopMediaSessionResponse,
+)
+from {worker_package}.application.services.media_session_service import MediaSessionService
+from {worker_package}.application.sessions.media_session import (
+    CallSessionId,
+    CorrelationId,
+    MediaSessionId,
+    MediaSessionState,
+)
+from {worker_package}.constants.worker_contract import (
+    CONTROL_PATH_START,
+    CONTROL_PATH_STOP,
+    HEADER_CORRELATION_ID,
+)
+from {worker_package}.observability.logging_setup import log_event
+
+router: Final[APIRouter] = APIRouter(
+    tags=["media-sessions"],
+    dependencies=[Depends(verify_control_call)],
+    route_class=ControlRoute,
+)
+
+SessionService = Annotated[MediaSessionService, Depends(provide_session_service)]
+
+# The fixed logging vocabulary, not MediaSessionState's wire spelling (logging.toml [allowlist]).
+# L-126(1): every state has a status; a starting or stopping session logs as running.
+_LOG_STATUS: Final[Mapping[MediaSessionState, str]] = {
+    MediaSessionState.STARTING: "running",
+    MediaSessionState.LIVE: "running",
+    MediaSessionState.STOPPING: "running",
+    MediaSessionState.CLOSED: "completed",
+    MediaSessionState.FAILED: "failed",
+}
+
+
+@router.post(
+    CONTROL_PATH_START,
+    status_code=status.HTTP_200_OK,
+    response_model=StartMediaSessionResponse,
+    summary="Starts the media leg of one call",
+    responses={
+        status.HTTP_200_OK: {"description": "The started session, or the call's existing session"},
+        status.HTTP_429_TOO_MANY_REQUESTS: {"description": "The session limit is reached"},
+    },
+)
+async def start_media_session(
+    payload: StartMediaSessionRequest,
+    request: Request,
+    service: SessionService,
+) -> StartMediaSessionResponse:
+    """Starts one media session for a call the backend is placing or answering.
+
+    The correlation id comes from HEADER_CORRELATION_ID, never from the call id, so the backend's
+    request id follows the session through every log line and webhook (L-92, L-120). A retried start
+    for the same call_id answers the existing starting, live, stopping or terminal session with 200
+    and never opens a second leg (L-124, L-127(1)); a start racing a stop answers the terminal view
+    rather than an error (L-127(2)).
+
+    Args:
+        payload: The validated start request.
+        request: The verified control request, carrying the correlation header.
+        service: The session orchestrator, injected by the app factory.
+
+    Returns:
+        The started session, or the call's existing or terminal session, including its
+        worker-minted session_id.
+
+    Raises:
+        SessionLimitReachedError: The process already holds its session limit.
+    """
+    correlation_id = CorrelationId(request.headers[HEADER_CORRELATION_ID])
+    session = await service.start_session(
+        call_id=CallSessionId(payload.call_id),
+        correlation_id=correlation_id,
+        language=payload.language,
+        stream_url=payload.stream_url,
+    )
+    return StartMediaSessionResponse.from_session(session)
+
+
+@router.delete(
+    CONTROL_PATH_STOP,
+    status_code=status.HTTP_200_OK,
+    response_model=StopMediaSessionResponse,
+    summary="Stops the media leg of one call by the session id start returned",
+    responses={
+        status.HTTP_404_NOT_FOUND: {"description": "No session has this worker-minted id"},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Protocol mismatch"},
+    },
+)
+async def stop_media_session(
+    session_id: Annotated[
+        MediaSessionId,
+        Path(
+            min_length=8,
+            max_length=64,
+            pattern=r"^[A-Za-z0-9_-]+$",
+            description="The worker-minted media session id returned by the start call.",
+        ),
+    ],
+    service: SessionService,
+) -> StopMediaSessionResponse:
+    """Stops one media session and returns its view.
+
+    A stop of a stopping session returns that stopping view with 200; a stop of a starting
+    session marks it failed, releases whatever attached and returns the failed view with 200. A
+    repeated stop of the same worker-minted id returns the remembered terminal view (closed or
+    failed) with 200 and logs no second release; only an unknown id, including one evicted from
+    the bounded terminal memory, is 404 (L-126(2), L-126(3), L-127(1)).
+
+    Args:
+        session_id: The worker-minted media session id returned by the start call.
+        service: The session orchestrator, injected by the app factory.
+
+    Returns:
+        The stopped session's view: closed, failed, or still stopping.
+
+    Raises:
+        SessionNotFoundError: No session has this worker-minted id.
+    """
+    session = await service.stop_session(session_id=session_id)
+    log_event(
+        "media_session_stop_answered",
+        correlation_id=session.correlation_id,
+        status=_LOG_STATUS[session.state],
+        action_kind="stop_media_session",
+    )
+    return StopMediaSessionResponse.from_session(session)
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+✅ Exactly three media routes (health, start, stop; the three server-tool routes live in tool_routes.py), each from its CONTROL_PATH_* full path, with no extra prefix?
+✅ Every route is `async def`, takes Annotated[Service, Depends(...)] and returns a pydantic model?
+✅ Every route is behind verify_control_call: the L-121 signature then the protocol header, 401/503 on failure?
+✅ A retried start for the same call_id returns 200 with the existing starting, live, stopping or terminal session and never opens a second leg (L-124, L-127)?
+✅ The stop path id is the worker's session_id from the start answer, never the backend's call id?
+✅ A repeated stop of a known id (CLOSED or FAILED) returns 200 with its view, a stop of STOPPING its view, a stop of STARTING the failed view; only an unknown or evicted id is 404?
+✅ The correlation id comes from HEADER_CORRELATION_ID, not from call_id?
+✅ Log lines map every MediaSessionState (STARTING/LIVE/STOPPING -> running, CLOSED -> completed, FAILED -> failed), never log state.value, and the stop route logs media_session_stop_answered?
+✅ The request body and the path id are pydantic schemas, never raw dicts, Request or str parsing?
+✅ No business rule, no httpx call, no provider import and no audio in a route body?
+✅ Failures are typed application errors; the HTTPException mapping lives in main.py's handlers?
+✅ No transcript field, no /api/v1 path, no model route and no network-as-auth claim (L-92, L-111, L-120)?
+✅ The module docstring carries the eight stakeholder lines and every function carries Args/Returns?
+"""

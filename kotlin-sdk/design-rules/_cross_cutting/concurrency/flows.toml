@@ -1,0 +1,234 @@
+# ============================================================
+# CROSS-CUTTING RULE: Flows
+# ============================================================
+# Applies to: every Flow, StateFlow and SharedFlow in kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.2, §4.2, §4.3, §4.4, §5.4, §10 D8; the source's
+# async-patterns analogue. State is a StateFlow, events are a lossless SharedFlow, and a
+# high-rate telemetry tick is the only flow allowed to drop a value.
+
+[metadata]
+rule_id = "flows"
+category = "concurrency"
+severity = "error"
+applies_to = ["application", "infrastructure", "api", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "State is StateFlow, agent events are lossless, only telemetry ticks may drop"
+description = """
+`Circulation.pendingApprovals: StateFlow<Loadable<List<PendingApproval>>>`, `SdkState`,
+`Account.supportedLanguages`, `Account.language` and every other current value are `StateFlow`.
+`Circulation.status(runId)`
+is not one: it is a `suspend fun` returning `SdkResult<RunProgress>`, because a status read is a
+call, not a current value. A surface read that must distinguish "no answer yet" from a real empty
+answer carries that distinction inside its one value as `Loadable<T>` (`Loading` or
+`Loaded(value)`), never as a second Boolean flag. The agent event stream is one
+`MutableSharedFlow(extraBufferCapacity = EVENT_BUFFER, replay = 0, onBufferOverflow = SUSPEND)`
+emitted on the SDK scope: an `ApprovalRequested` must never be dropped.
+`onBufferOverflow = DROP_OLDEST` is reserved for high-rate telemetry flows (screen-change
+ticks, audio levels), and the flow's `Threading:` section must say so. Every flow is cold or
+collector-scoped, except the gate's one declared flow: it follows `Bootstrap.state` with
+`flatMapLatest` on the process-lifetime `gateScope` so a host that cached it before `Ready`
+receives the real values afterwards. `WhileSubscribed` stops its upstream when no host collects;
+the gate passes `replayExpirationMillis = 0` so no stale value replays after an unsubscribe
+after shutdown. `Account.language` is the one gate state outside that switch: it is `Bootstrap`'s
+stable state, written synchronously ([api_surface].language_gate). The SDK starts no other
+collector on the host's behalf.
+"""
+
+# ============================================================
+# THE TYPES
+# ============================================================
+
+[state_flow]
+use_for = [
+    "SdkState",
+    "Circulation.pendingApprovals (Loadable)",
+    "Account.handshake",
+    "Account.language",
+    "Account.supportedLanguages",
+    "OverlayState",
+]
+shape = "private val _state = MutableStateFlow(...); val state: StateFlow<T> = _state.asStateFlow()"
+distinct = "StateFlow conflates equal values: an event is never carried by a StateFlow"
+replay = "1 by construction, and that one value is the current state, never a history"
+initial = "a documented initial value; no null state"
+
+[shared_flow]
+use_for = ["Circulation.events (the one event stream)", "Notices.messages"]
+shape = "MutableSharedFlow<T>(replay = 0, extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = BufferOverflow.SUSPEND)"
+lossless = "SUSPEND: a slow collector slows the producer instead of losing an approval"
+emitter = "The native producer runs on the core's runtime worker and enqueues with a non-blocking trySend into an unlimited channel (Channel.UNLIMITED), so on_event returns at once and never blocks (_cross_target uniffi-contract.toml [callback_interfaces] report_only). It never calls a core export on the callback stack. A single SDK-scope coroutine updates approval state and emits the ordered coreEvents stream, so SUSPEND back-pressure falls on that coroutine, never on the core. Completion cancels the inbox, so a send after shutdown is refused, not queued."
+collector = "collector-scoped: a host collects while its screen is alive; no subscriber is retained"
+plan_updates = "Circulation.planUpdates(loanId) is a cold, filtered view of Circulation.events: filter by loan id, map PlanUpdated to PlanProgress and complete with the caller's scope. It is not a StateFlow (a plan revision is a fact, and a late collector must not replay an old one) and it never polls the core or starts a second relay subscription"
+
+[cold_flow]
+use_for = ["a one-shot read exposed as a stream (a transcript page, a paged list)", "Circulation.planUpdates (filtered from Circulation.events; no second subscription)"]
+shape = "flow { emit(repository read) } or a channelFlow when a callback must be bridged"
+scope = "the collector's scope; flowOn moves the producer to SdkDispatchers.io or screenReader"
+no_scope = "a cold flow never captures the SDK scope: it is cancelled with its collector"
+
+[high_rate]
+use_for = ["screen-change ticks", "audio level meters"]
+shape = "MutableSharedFlow(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)"
+rule = "the Threading: section of the exposing class names DROP_OLDEST and why; no domain event may use it"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+main_safe = "the api layer's flows are main-safe: the producer runs on an injected dispatcher and the collector chooses its own"
+no_blocking = "no blocking call in a flow builder; the one runBlocking adapter is not a flow producer"
+cancellation = """
+collector-scoped: cancelling the collector stops the producer; the run itself continues (L-29).
+A gate flow stays declared once and only switches its upstream on Ready.
+"""
+errors = "a read flow emits a terminal error for a failure; a passive event flow logs the failure and continues (a dropped stream is worse than a logged error)"
+distinct = "distinctUntilChanged only for a state-like value, never for an event"
+conflation = "conflate() only for a value a slow collector may skip; never for approvals, messages or receipts"
+replay = "replay = 0 for events: a late collector must not replay a stale approval; StateFlow carries the current state instead"
+loadable = """
+a read whose empty value could mean "not answered yet" exposes one `StateFlow<Loadable<T>>`,
+never a list plus a loaded Boolean. `Loadable.Loading` is the idle state and
+`Loadable.Loaded(value)` is a real answer, including an empty list; `DefaultCirculation` never
+re-wraps a plain list, and `Loaded(emptyList())` appears only after the core's first answer. The
+gate's `stateIn` adds `replayExpirationMillis = 0` so a stale `Loaded` from a released graph never
+replays.
+"""
+buffer = "EVENT_BUFFER is the application constant, not a literal"
+
+[operator_usage]
+map = "a pure conversion, no suspension"
+filter = "a real predicate, never to hide an error"
+flatMapLatest = """
+only where a newer request supersedes an older one (a run status query), or to switch on the SDK
+lifecycle state for a surface gate, as code-structures/kotlin/composition_root/surface_gate.toml
+shows; never for a state-changing call
+"""
+onEach = "a side effect that must not be cancelled with the collector only when it is on the SDK scope"
+catch = "maps a failure to the public error; it never swallows one"
+buffer = "only where the producer is faster than the collector and ordering is not required"
+
+[api_surface]
+property = """
+val events: Flow<AgentEvent>, val pendingApprovals:
+StateFlow<Loadable<List<PendingApproval>>>, val language: StateFlow<LanguageTag>
+"""
+gate = """
+SurfaceGates builds each surface flow once with flatMapLatest over Bootstrap.state; a StateFlow
+materialises on gateScope with
+`WhileSubscribed(5_000, replayExpirationMillis = 0)`, a Flow is the same switch without stateIn.
+The zero replay expiration drops the cached value after the stop timeout, so a subscriber that
+returns after shutdown sees the terminal fallback and never data from the disposed graph.
+"""
+language_gate = """
+Account.language is the one gate state that is not switched: AccountGate returns
+Bootstrap.language, the stable StateFlow Bootstrap writes synchronously (the tag ConfigPhase
+accepted from the moment initialize returns, the real account's language once Ready, each tag the
+gate's setLanguage forwards, and the configured tag again after a failure or shutdown), so its
+value is current without a collector and never holds a disposed graph's tag.
+"""
+cancellation_doc = "the interface KDoc says `Cancellation: collector-scoped`"
+no_emit = "a surface never exposes a Mutable* type"
+test = "Turbine in tests; a fake surface uses MutableStateFlow and MutableSharedFlow"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ val pendingApprovals = MutableSharedFlow<List<PendingApproval>>()   // state as an event
+❌ val events = MutableSharedFlow<AgentEvent>(onBufferOverflow = BufferOverflow.DROP_OLDEST)
+❌ fun events(): Flow<AgentEvent> = flow { while (true) emit(poll()) }   // no scope, busy loop
+❌ surface.events.onEach { render(it) }.launchIn(GlobalScope)   // SDK collects for host
+❌ catch { emit(AgentEvent.Unknown) }                  // an error hidden as an event
+"""
+
+good = """
+✅ // one flow, one Loadable: Loading before Ready, Loaded for a real answer
+✅ val pendingApprovals: StateFlow<Loadable<List<PendingApproval>>> =
+✅     Bootstrap.state.flatMapLatest { state ->
+✅         if (state is SdkState.Ready) {
+✅             graph(state)?.lending?.circulation?.pendingApprovals
+✅                 ?: flowOf<Loadable<List<PendingApproval>>>(Loadable.Loading)
+✅         } else {
+✅             flowOf<Loadable<List<PendingApproval>>>(Loadable.Loading)
+✅         }
+✅     }.stateIn(
+✅         gateScope,
+✅         SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
+✅         Loadable.Loading,
+✅     )
+✅ private val _events = MutableSharedFlow<AgentEvent>(
+✅     replay = 0,
+✅     extraBufferCapacity = CirculationApplicationConstants.EVENT_BUFFER,
+✅     onBufferOverflow = BufferOverflow.SUSPEND,
+✅ )
+✅ val events: Flow<AgentEvent> = _events.asSharedFlow()
+✅ // a cold read, cancelled with its collector
+✅ fun transcript(recordingId: RecordingId): Flow<TranscriptPage> = flow {
+✅     emit(core.getTranscript(recordingId).toPage())
+✅ }.flowOn(dispatchers.io)
+✅ // the one high-rate flow, named as such
+✅ val screenTicks: Flow<ScreenTick> = ticker.asSharedFlow()   // DROP_OLDEST, UI hint only
+"""
+
+[examples.relay]
+code = """
+// lending application: CoreEventRelayService enqueues into an unlimited FIFO channel without
+// blocking the core's runtime worker and drains it sequentially into the shared coreEvents
+// stream once EventsWiring's collector has subscribed (startDelivery), so an event raised during
+// start-up is not lost to the replay-zero flow; a later host collector sees later events only.
+// DefaultCirculation in :sdk:lending:api maps CirculationEventDto -> AgentEvent.
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class CoreEventRelayService(
+    private val scope: CoroutineScope,
+    private val coreEvents: MutableSharedFlow<CoreEvent>,
+) : AgentEventSinkContract {
+    private val inbox: Channel<CoreEvent> = Channel(Channel.UNLIMITED)
+    private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
+
+    init {
+        scope.launch {
+            delivery.await()
+            for (event in inbox) {
+                coreEvents.emit(event)
+            }
+        }.invokeOnCompletion { inbox.cancel() }
+    }
+
+    public fun startDelivery() {
+        delivery.complete(Unit)
+    }
+
+    public override fun onEvent(event: CoreEvent) {
+        inbox.trySend(event)   // never blocks the core's runtime worker; refused after shutdown
+    }
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is current state a StateFlow and an event a SharedFlow?
+✅ Is a not-answered-yet read one StateFlow<Loadable<T>>, with no second loaded flag?
+✅ Is the agent event flow SUSPEND, with replay = 0 and EVENT_BUFFER from a constant?
+✅ Is DROP_OLDEST used only for a named high-rate telemetry flow?
+✅ Is every flow cold, collector-scoped or the gate's declared switch over Bootstrap.state?
+✅ Does no surface expose a Mutable* type?
+✅ Is an error mapped or logged, never emitted as a normal event?
+✅ Is a Flow property's KDoc saying `Cancellation: collector-scoped` (or the gate's stable switch)?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]

@@ -1,0 +1,152 @@
+# ============================================================
+# CROSS-CUTTING RULE: IPC errors
+# ============================================================
+# Applies to: commands/error.rs, ipc/errors.rs and every command module.
+# Source: desktop.md section 3 rule 9, section 4 rows 4 and 12, section 7.2.
+
+[metadata]
+rule_id = "ipc-errors"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["commands", "ipc"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "One error payload with a registry code, a correlation id and an allow-listed details map"
+description = """
+Every command returns IpcError. IpcError carries a code: the registry code the core returned,
+or one of the four shell-local codes. It carries the correlation id of the operation and a details
+map whose keys are allow-listed. It never carries a server message, a stack trace, a token, a
+command payload or user text. The serialized form is ipc/errors.rs ErrorPayload { code,
+correlation_id, details }, and the UI maps the code to a localized string.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[shape]
+type = "IpcError { code: IpcErrorCode, correlation_id: Option<CorrelationId>, details: Details }"
+code = "IpcErrorCode is an internal enum over the registry string and the four shell-local codes (never deriving serde directly; serialized as a flat string via IpcError -> ErrorPayload)"
+correlation = "the id the core returned, or the one the adapter minted for a locally completed call"
+details = "BTreeMap<DetailKey, DetailValue>; DetailKey is an enum of the five allowed keys, not a String, and values serialize as JSON strings in ErrorPayload.details (BTreeMap<String, String>)"
+serialized = "ErrorPayload { code, correlation_id, details } in ipc/errors.rs; the type is not duplicated"
+
+[codes]
+registry = "a code from {c_prefix}_last_error_detail is kept verbatim; no shell mapping rewrites it, including a specific validation code such as INVALID_CONFIG carried by CoreError::InvalidArgument { code, field }; VALIDATION_FAILED is used only when the core supplied no code"
+desktop_only = [
+  "CORE_UNAVAILABLE: _new failed or the core is not answering",
+  "CORE_INCOMPATIBLE: the ABI version differs from EXPECTED_ABI_VERSION",
+  "IPC_VERSION_MISMATCH: the UI's DESKTOP_IPC_VERSION differs from the shell's",
+  "PLATFORM_UNAVAILABLE: the keyring, notification service or autostart entry is missing",
+]
+fallback = "when no detail is available, the status name is a fallback code only; the registry string is preferred"
+no_invention = "a new code enters contracts/ first (error-code-registry.toml); the shell never defines a registry-looking code locally"
+
+# The four values above, machine-readable: check 11's code-literal guard accepts a stack rule's
+# declared local code and still fails an app or example code a rule did not declare.
+[local_codes]
+codes = ["CORE_UNAVAILABLE", "CORE_INCOMPATIBLE", "IPC_VERSION_MISMATCH", "PLATFORM_UNAVAILABLE"]
+rule = "The four shell-local IPC codes; they never enter the registry and the UI maps each"
+
+[details]
+allowed_keys = ["field", "expected", "actual", "retry_after_s", "correlation_id"]
+field = "the invalid field's name, never its value"
+expected = "a bound or an enum name"
+actual = "a count or an enum name, never user text"
+retry_after_s = "integer seconds from the core's outcome, serialized as a decimal JSON string in ErrorPayload.details (BTreeMap<String, String>)"
+correlation_id = "the same id the envelope carries"
+never = [
+  "a token, the database key or a device credential",
+  "a command payload, a notification body or user text",
+  "a stack trace, an OS error string or a path outside the app folders",
+  "a server message",
+  "a provider, model or prompt word",
+]
+
+[mapping]
+shell = "ShellError -> IpcError in one impl From<ShellError> in commands/error.rs (ShellError wraps CoreError, PlatformError and TrayError in shell-application, so every CoreError arm keeps its code/detail and every PlatformError or TrayError::Unavailable arm maps to PLATFORM_UNAVAILABLE without commands ever importing shell-domain or shared-platform-domain; S-66)"
+validation = "ValidationError -> IpcError in one impl From<ValidationError> in commands/error.rs (VALIDATION_FAILED with field only)"
+no_anyhow = "no anyhow::Error, no String error and no Box<dyn Error> in a command signature"
+no_unwrap = "no unwrap or expect outside tests; a fallible call returns IpcError"
+log = "the technical detail is logged locally through ShellLog with allow-listed fields; the error keeps the code"
+
+[ui]
+mapping = "the UI maps code -> localized message; the shell sends no message"
+unknown_code = "an unknown code renders the generic error message and is logged; it is never shown raw"
+retry = "retry_after_s is the only detail the UI may act on; no other detail is rendered"
+
+[tests]
+unit = "one test per mapping arm asserts code, correlation id and details keys"
+redaction = "a test asserts a CoreError carrying a token-like string loses it and keeps only the code"
+fixture = "fixtures/ipc/errors/*.json holds one example per code and is read by the Rust and UI contract tests"
+schema = "a test asserts the serialized keys are exactly code, correlation_id and details"
+
+[quick_check]
+check = """
+- Is every command error an IpcError built through the one mapping?
+- Is the code a registry string or one of the four shell-local codes?
+- Is every details key on the allow-list, and no value a token, payload or user text?
+- Is the correlation id present on a network-backed call?
+- Is the server message, the stack trace and the provider word absent?
+- Does the UI map the code instead of rendering a message?
+"""
+
+[anti_patterns]
+message = "❌ the server's message in the payload -> ✅ the code and the UI's localized string"
+stack = "❌ format!(\"{error:?}\") -> ✅ a local log line with the code"
+token = "❌ a token, key or user text in details -> ✅ only the five allow-listed keys"
+rewrite = "❌ a core registry code remapped to the shell's own -> ✅ kept verbatim"
+local_code = "❌ a locally minted ERR_<LOCAL_CODE> constant -> ✅ one of the four shell-local codes"
+untyped = "❌ a String error -> ✅ IpcError"
+
+[example]
+code = '''
+// commands/error.rs and ipc/errors.rs (excerpt)
+pub struct IpcError {
+    pub code: IpcErrorCode,
+    pub correlation_id: Option<CorrelationId>,
+    pub details: BTreeMap<DetailKey, DetailValue>,
+}
+
+pub struct ErrorPayload {
+    pub code: String,
+    pub correlation_id: Option<String>,
+    pub details: BTreeMap<String, String>,
+}
+
+// ❌ never
+IpcError {
+    code,
+    correlation_id,
+    details,
+    message: error.to_string(),
+}
+'''
+
+[review]
+code = "a code outside the registry and the four shell-local values is the finding"
+detail = "a detail key outside the allow-list, or a value that could be a secret, is the finding"
+message = "a message, a stack or a payload is the finding"
+correlation = "a network-backed call without a correlation id is the finding"
+ui = "a raw code rendered by the UI is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 rule 9 and section 4 rows 4 and 12",
+  "design-rules/_cross_cutting/error-handling/core-errors-and-propagation.toml",
+]
+do = [
+  "map through the one From impl",
+  "keep the core's registry code and the correlation id",
+  "log the technical detail locally",
+]
+never = [
+  "send a message, a stack or a token",
+  "define a registry-looking code",
+  "build the error in a command",
+]

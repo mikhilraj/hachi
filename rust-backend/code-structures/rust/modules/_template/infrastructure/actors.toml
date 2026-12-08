@@ -1,0 +1,418 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "actors"
+layer = "infrastructure"
+description = "Tokio mpsc actor implementations for concurrent message-based processing. Unsupervised actors use the handle + enum + spawn-loop pattern (shared_async_infrastructure::tokio::sync::mpsc + oneshot for replies; tokio only through the shared_async_infrastructure owner facade); SUPERVISED actors use ractor only through its owner crate shared-supervision-infrastructure (use shared_supervision_infrastructure::ractor::{Actor, ActorRef, ActorProcessingErr}) instead. No direct tokio or ractor imports."
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Name}Handle"
+mutability = "mutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "spawn"
+constructor_pattern = "simple"
+constructor_returns = "(Handle, JoinHandle<()>)"
+
+[[methods.common]]
+name = "spawn"
+visibility = "pub"
+signature = "pub fn spawn_{name}({params}) -> ({Name}Handle, shared_async_infrastructure::tokio::task::JoinHandle<()>)"
+description = "Spawns the actor task and returns a cloneable handle plus its JoinHandle for clean shutdown"
+
+# ============================================================
+# ACTOR LOOP METHODS
+# ============================================================
+[[methods.actor_loop]]
+name = "select_loop"
+visibility = "fn"
+signature = "tokio::select! { biased; Some(msg) = rx.recv() => { /* ... */ }, _ = interval.tick() => { /* ... */ }, else => break }  // tokio = shared_async_infrastructure::tokio"
+description = "The spawned task's main loop, multiplexing the message channel and timers"
+
+[[methods.actor_loop]]
+name = "shutdown"
+visibility = "fn"
+signature = "None => break"
+description = "Channel-closed arm: all senders dropped, drain and exit"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: tokio is reached ONLY through the shared_async_infrastructure owner
+# crate (use shared_async_infrastructure::tokio; then tokio::spawn / tokio::select! /
+# tokio::time resolve through the facade), tracing ONLY through
+# shared_observability_infrastructure. No direct tokio/tracing/ractor dependency.
+[imports]
+std = ["std::collections::HashMap"]
+external = ["shared_async_infrastructure::tokio", "shared_async_infrastructure::tokio::sync::{mpsc, oneshot}", "shared_observability_infrastructure::tracing"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/actors/"
+use_comment_structure = true
+
+# ============================================================
+# ACTOR-SPECIFIC PATTERNS
+# ============================================================
+[actor]
+channel_type = "shared_async_infrastructure::tokio::sync::mpsc::Sender<{Name}Msg>"
+channel_capacity = 256
+reply_type = "shared_async_infrastructure::tokio::sync::oneshot::Sender<{ResultType}>"
+
+# ============================================================
+# MESSAGE DEFINITION PATTERN
+# ============================================================
+[messages]
+message_enum = "pub enum {Name}Msg"
+reply_field = "respond: shared_async_infrastructure::tokio::sync::oneshot::Sender<{ResultType}>"
+visibility = "pub"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/game_room/infrastructure/src/actors/room_manager_actor.rs
+use std::collections::HashMap;
+
+use game_room_domain::models::types::identifiers::RoomId;
+use shared_async_infrastructure::tokio;
+use shared_async_infrastructure::tokio::sync::{mpsc, oneshot};
+use shared_observability_infrastructure::tracing;
+use shared_realtime_domain::models::types::identifiers::ConnectionId;
+
+use crate::constants::LOG_ROOM_MANAGER_STOPPED;
+
+/*
+Purpose: The messages the room-manager actor accepts over its `mpsc` channel, one variant per
+operation of RoomManagerHandle (`register_connection`, `broadcast`, `connection_count`). The task
+that `spawn_room_manager` spawns matches on them in its `tokio::select!` loop and is the only owner
+of the rooms map they change, so no lock is needed; a variant that needs an answer carries a
+`oneshot::Sender` the caller awaits.
+
+Variants:
+`RegisterConnection`: adds a connection's outbound sender to a room; sent by `register_connection`
+`BroadcastToRoom`: delivers a message to every connection of a room but the excluded one; sent by
+  `broadcast`
+`ConnectionCount`: asks for the number of connections in a room, answered over `respond`; sent by
+  `connection_count`
+
+Exit Mapping: Not an error type, so no variant reaches an exit code: the handle ignores a send to a
+stopped actor (`let _ =`), and `connection_count` returns 0 when the ConnectionCount reply never
+comes.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub enum RoomManagerMsg {
+    /// Register a connection with a room.
+    RegisterConnection {
+        room_id: RoomId,
+        connection_id: ConnectionId,
+        sender: mpsc::Sender<Vec<u8>>,
+    },
+
+    /// Broadcast a message to all connections in a room.
+    BroadcastToRoom {
+        room_id: RoomId,
+        message: Vec<u8>,
+        exclude: Option<ConnectionId>,
+    },
+
+    /// Count the connections currently registered in a room.
+    ConnectionCount {
+        room_id: RoomId,
+        respond: oneshot::Sender<usize>,
+    },
+}
+
+/*
+Purpose: Cloneable handle to the room-manager actor, which tracks the WebSocket connections of
+each room and broadcasts messages to them. The actor's state lives inside the task that
+`spawn_room_manager` spawns (tokio reached only through the shared_async_infrastructure owner
+facade), driven by a `tokio::select!` loop; the handle holds only the `mpsc::Sender` into that task,
+so cloning a handle clones the sender and every clone talks to the same actor. All access is
+funnelled through RoomManagerMsg, with no locks.
+
+State: The handle's only state is `tx`, the channel into the actor task. The actor task owns the
+rooms map (room id → connection id → outbound sender) exclusively, so no lock is needed and
+the handle never sees it.
+
+Messages Handled:
+- RegisterConnection: sent by `register_connection`; adds a connection to a room
+- BroadcastToRoom: sent by `broadcast`; delivers a message to every connection of a room but
+  the excluded one
+- ConnectionCount: sent by `connection_count`; the actor replies with the room's size over a
+  `oneshot::Sender`
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+*/
+#[derive(Clone)]
+pub struct RoomManagerHandle {
+    /// Channel into the actor task.
+    tx: mpsc::Sender<RoomManagerMsg>,
+}
+
+/*
+Purpose: The handle's API: one async method per RoomManagerMsg variant. Each method sends its
+message into the actor's channel, and `connection_count` also creates a `oneshot` channel and
+awaits the actor's reply. A send to a stopped actor is ignored, so a caller never waits on a
+dead task.
+*/
+impl RoomManagerHandle {
+    /*
+    Purpose: Registers a connection with a room, fire-and-forget: sends RegisterConnection with
+    the room id, the connection id and the connection's outbound sender, and returns once the
+    message is queued. The actor inserts the sender into the room's map; a send to a stopped
+    actor is ignored.
+    */
+    pub async fn register_connection(
+        &self,
+        room_id: RoomId,
+        connection_id: ConnectionId,
+        sender: mpsc::Sender<Vec<u8>>,
+    ) {
+        let _ = self
+            .tx
+            .send(RoomManagerMsg::RegisterConnection {
+                room_id,
+                connection_id,
+                sender,
+            })
+            .await;
+    }
+
+    /*
+    Purpose: Broadcasts a message to every connection registered in a room except `exclude`
+    (usually the sender's own connection), fire-and-forget: sends BroadcastToRoom and returns
+    once the message is queued; the actor forwards the bytes to each connection's sender.
+    */
+    pub async fn broadcast(
+        &self,
+        room_id: RoomId,
+        message: Vec<u8>,
+        exclude: Option<ConnectionId>,
+    ) {
+        let _ = self
+            .tx
+            .send(RoomManagerMsg::BroadcastToRoom {
+                room_id,
+                message,
+                exclude,
+            })
+            .await;
+    }
+
+    /*
+    Purpose: Returns the number of connections currently registered in a room. It sends
+    ConnectionCount with a `oneshot` reply channel and awaits the answer; when the actor has
+    stopped, the reply never comes and the method returns 0.
+    */
+    pub async fn connection_count(&self, room_id: RoomId) -> usize {
+        let (respond, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(RoomManagerMsg::ConnectionCount { room_id, respond })
+            .await;
+        rx.await.unwrap_or(0)
+    }
+}
+
+/*
+Description: Starts the room-manager actor: creates its `mpsc` channel (capacity 256), spawns the
+task through the shared_async_infrastructure tokio facade and returns both the handle over the
+sender and the task's `JoinHandle<()>` so the caller can monitor panics and await graceful
+shutdown (`design-rules/infrastructure/actors.toml` lifecycle_rules). The actor task owns the
+`rooms` map (room id to connection id to outbound sender), handles one RoomManagerMsg at a time
+in a biased `tokio::select!` loop, sweeps closed senders and empty rooms every 30 seconds, and stops
+once every handle has been dropped.
+
+Parameters: None
+
+Returns: `(RoomManagerHandle, tokio::task::JoinHandle<()>)`: the handle over the channel's sender
+(its clones all reach the same actor) and the spawned task handle for supervision and shutdown.
+
+Errors: None - infallible
+
+Side Effects: Spawns the actor task on the running tokio runtime, so it must be called inside one;
+the task logs each registration at debug level and its stop at info level through
+shared_observability_infrastructure.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub fn spawn_room_manager() -> (RoomManagerHandle, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<RoomManagerMsg>(256);
+
+    let handle = tokio::spawn(async move {
+        // Map of room ID to its connection senders. Owned solely by
+        // this task — no locking required.
+        let mut rooms: HashMap<RoomId, HashMap<ConnectionId, mpsc::Sender<Vec<u8>>>> =
+            HashMap::new();
+        let mut gc_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+
+        loop {
+            tokio::select! {
+                biased;
+                msg = rx.recv() => {
+                    match msg {
+                        Some(RoomManagerMsg::RegisterConnection {
+                            room_id,
+                            connection_id,
+                            sender,
+                        }) => {
+                            rooms
+                                .entry(room_id)
+                                .or_default()
+                                .insert(connection_id, sender);
+
+                            tracing::debug!("Connection registered with room");
+                        }
+                        Some(RoomManagerMsg::BroadcastToRoom {
+                            room_id,
+                            message,
+                            exclude,
+                        }) => {
+                            if let Some(connections) = rooms.get(&room_id) {
+                                for (conn_id, sender) in connections.iter() {
+                                    // Skip the excluded connection if specified.
+                                    if Some(*conn_id) == exclude {
+                                        continue;
+                                    }
+                                    let _ = sender.send(message.clone()).await;
+                                }
+                            }
+                        }
+                        Some(RoomManagerMsg::ConnectionCount { room_id, respond }) => {
+                            let count = rooms.get(&room_id).map_or(0, |c| c.len());
+                            let _ = respond.send(count);
+                        }
+                        // All senders dropped — drain and exit.
+                        None => break,
+                    }
+                }
+                _ = gc_interval.tick() => {
+                    // Drop closed senders, then drop now-empty rooms.
+                    for connections in rooms.values_mut() {
+                        connections.retain(|_, sender| !sender.is_closed());
+                    }
+                    rooms.retain(|_, connections| !connections.is_empty());
+                }
+                else => break,
+            }
+        }
+
+        tracing::info!("{}", LOG_ROOM_MANAGER_STOPPED);
+    });
+
+    (RoomManagerHandle { tx }, handle)
+}
+"""
+
+
+bot_orchestrator_actor_example = """
+// The bot orchestrator actor (design-rules/infrastructure/actors.toml [example]).
+pub enum BotOrchestratorMsg {
+    SpawnBotSession { session_id: BotSessionId },
+}
+
+pub struct BotOrchestratorActor<R> {
+    repository: R,
+    active_sessions: HashMap<BotSessionId, BotSessionId>,
+}
+
+impl<R: BotSessionRepository + 'static> BotOrchestratorActor<R> {
+    pub fn spawn(
+        self,
+    ) -> (
+        mpsc::Sender<BotOrchestratorMsg>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, mut rx) = mpsc::channel(256);
+        let handle = tokio::spawn(async move { while let Some(_msg) = rx.recv().await {} });
+        (tx, handle)
+    }
+}
+"""

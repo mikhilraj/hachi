@@ -1,0 +1,95 @@
+# ============================================================
+# CROSS-CUTTING RULE: SDK Access
+# ============================================================
+# Applies to every ViewModel, the shell and the tile's read path. Surfaces are injected, Outcome is
+# exhaustive, state is a stateIn Flow, the SDK owns retries and cache, flags come from the SDK and
+# the tile reads the snapshot.
+# Source: wear-app.md §1, §2.4, §3.2, §3.3, §3.4, §5.1, §7.2, §9.4, D3, D4, D16, L-07; S-21.
+
+[metadata]
+rule_id = "sdk-access"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root", "tile"]
+version = "1.0.0"
+
+[rule]
+name = "Inject the surface, fold the Outcome, expose one state Flow, and let the SDK own the rest"
+description = """
+The SDK is the watch's application and data layer. A ViewModel injects an interface-typed surface
+and calls it directly; it does not wrap the surface in a repository, retry it, cache it or
+reimplement its rules. The SDK's Outcome is folded exhaustively, its flows become a stateIn Flow,
+its error codes and feature flags are the app's, and the tile's one exception is that it reads the
+derived WearSnapshot instead of a surface.
+"""
+
+[surface]
+inject = "a surface is an @Inject constructor parameter typed as the SDK interface; no feature, core module or composable holds one otherwise"
+call = "the ViewModel calls the surface for one user intent; the surface owns idempotency, retry, timeout and the encrypted store"
+no_wrapper = "no repository, use-case, cache or retry decorator over a surface; the SDK is the layer"
+one_result = "the result type is Outcome<T, SdkError>; an app-side Result or a nullable-plus-error pair is banned"
+flags = "feature flags and registry codes come from the SDK (:sdk:kernel / :sdk:runtime); no second flag table"
+
+[state]
+flow = "a surface Flow becomes StateFlow with stateIn(viewModelScope, WhileSubscribed(5_000), Initial)"
+refresh = "one-shot refreshes are surface calls the ViewModel makes; a poll, a timer or a manual cache refresh is banned"
+process = "after process death the ViewModel re-reads from the surface with the route id; it restores no model from saved state"
+
+[shell_and_tile]
+shell = "only :wear:app uses the {Project}Sdk object, in the six sanctioned uses (§3.3); the SDK starts once, signed-out, in MainActivity"
+tile = ":wear:tile reads WearSnapshot from :wear:core:data, never a surface and never the SDK object"
+snapshot = "WearSnapshotWriter reads public models and writes the cache; the cache is never the source of truth"
+auth = "the auth gate drives the WearAuth port's begin() and poll() and renders AuthState.DeviceCode or AuthState.Pairing, never an HTTP client"
+
+[quick_check]
+question = "Is the SDK used as the layer it is?"
+check = """
+✅ The surface is an injected interface; the ViewModel calls it directly
+✅ Outcome<T, SdkError> folded exhaustively; no app Result, no nullable-plus-error
+✅ Surface Flow -> stateIn(WhileSubscribed(5_000)); no poll, timer or manual cache
+✅ Flags and codes come from the SDK; no shadow table
+✅ The SDK object only in :wear:app's six uses; the tile reads the snapshot
+❌ Never: a repository over a surface, a retry wrapper, an HTTP client, a model restored from saved state
+"""
+
+[example]
+code = '''
+@HiltViewModel
+internal class RenewalDetailViewModel @Inject constructor(
+    private val agent: Circulation,           // the SDK surface, injected directly
+    private val mapper: RenewalUiMapper,
+    savedStateHandle: SavedStateHandle,
+) : ViewModel() {
+
+    private val approvalId: ApprovalId = ApprovalId(checkNotNull(savedStateHandle[ARG_RENEWAL_ID]))
+
+    val uiState: StateFlow<RenewalDetailUiState> =
+        agent.pendingApprovals                  // the SDK owns the data and its store
+            .map { renewals -> mapper.toState(renewals, approvalId) }
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5_000),
+                RenewalDetailUiState.Loading,
+            )
+
+    fun onEvent(event: RenewalDetailUiEvent) {
+        when (event) {
+            RenewalDetailUiEvent.RetryClicked -> Unit // re-emits; no poll, no retry wrapper
+            RenewalDetailUiEvent.ReviewCompleted,
+            RenewalDetailUiEvent.HoldConfirmed,
+            RenewalDetailUiEvent.DenyClicked -> Unit // the detail screen decides; no SDK wrapper
+        }
+    }
+}
+'''
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  "../layer-dependencies.toml",
+  "../error-handling/error-propagation.toml",
+  "../../data/snapshot.toml",
+]

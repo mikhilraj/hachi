@@ -1,0 +1,237 @@
+# ============================================================
+# CROSS-TARGET RULE: Security and privacy
+# ============================================================
+# Source: _cross_target.md §9.2.6 (every bullet but redaction, which is redaction.toml),
+# §1.3 (the Play and Android constraints, [play_policy]), D15, D22, D25, D26; S-50 (the
+# Play scope), S-51 (the market profile).
+# Binds every registry id: the client-side rules reach the code of the targets that hold
+# client code, and the committed-file scans ([pii_patterns], [secret_patterns]) reach every
+# tracked file of every target, backend/ and workers/ included (L-110).
+
+[metadata]
+rule_id = "security-privacy"
+category = "cross-target"
+severity = "error"
+version = "1.0.0"
+binds = ["_cross_target", "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib", "python-worker", "react-web", "graphics", "swift-sdk", "swift-app", "browser-extension", "desktop", "macos-app", "watchos-app", "wear-app"]
+excludes = {}
+
+[rule]
+name = "Security and privacy: no secrets in clients, one device identity, an encrypted store, the product's data-protection consent, the product's residency policy"
+description = """
+No secret exists in any client and no secret or personal data exists in the repo. The only
+client credential is the backend-issued opaque device_token, held in the sdk's encrypted store.
+The on-device store is SQLCipher-encrypted as a whole; transport is TLS through bundled
+webpki-roots. The deterministic money-safety rules are shared-api-domain specifications
+enforced at two points. Consent is purpose-specific per the product's consent purpose under
+the product's data-protection law (`product/contracts/privacy.toml [data_protection] law`,
+whose name is `product/contracts/market.toml [market] data_protection_law`). Storage and
+inference stay in the product's residency region (product/contracts/privacy.toml
+[residency]). Retention periods are fixed below. The Play and Android constraints of §1.3 are
+security-privacy rules and bind the three Android targets ([play_policy]) — kotlin-sdk,
+kotlin-app and wear-app.
+
+Redaction and tokenisation (secret classes, placeholders, the two redaction points, the
+per-kind PII allowlist) are the sibling rule redaction.toml; this file never restates them.
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "No provider key, backend secret, signing key or model credential exists in sdk/, android/, c/, contracts/, web/, ios/, macos/, desktop/ or graphics/; the one client credential is the backend-issued device_token (issued via PATH_SESSION_LOGIN/PATH_SESSION_VERIFY or S-54 Wear sign-in PATH_SESSION_COMPANION/PATH_DEVICE_AUTHORIZATION_TOKEN), held in the sdk's encrypted store and never in a log, with two sanctioned browser exceptions: react-web's bearer in api-client's in-memory Session closure (no cookie or web storage, L-149) and browser-extension's bearer in `storage.session` (never in local/sync storage or a content script, S-17); and no tracked file of the repo holds a secret or personal data ([secret_patterns] here, [pii_patterns] in product/contracts/privacy.toml)."
+run_time_and_repo = "The client rule keeps secrets out of the clients at run time; the two pattern scans keep any secret or personal data out of the repo (every file git ls-files lists: every registry root, backend/ and workers/ included, and .code-generation-config/)."
+example_data = "Example data in config, code, tests and fixtures is synthetic and obviously fake: placeholders such as <PHONE_1> and <CARD_1>, tokens such as {phone}, or digit runs the product [pii_patterns] cannot match. No real phone number, name, payment handle, card number or address."
+
+# ============================================================
+# SECRETS AND DEVICE IDENTITY (D26)
+# ============================================================
+
+[secrets]
+banned_in_clients = ["provider API key", "backend secret", "signing key", "model credential", "webhook HMAC secret", "payment-provider key"]
+client_roots = ["sdk/", "android/", "c/", "contracts/", "web/", "ios/", "macos/", "desktop/", "graphics/"]  # web/: no secret in any bundle (L-149); ios/: the Keychain holds the database key, never a provider key (S-2, S-3); macos/: the app holds no provider key, the SDK holds the database key (S-19); desktop/: the shell holds no provider key, the core holds the database key (S-18); graphics/: no secret in the native stack or its build, and the file binds it
+only_client_credential = "device_token: opaque, backend-issued after phone-OTP login (PATH_SESSION_LOGIN, PATH_SESSION_VERIFY) or S-54 Wear sign-in (PATH_SESSION_COMPANION, PATH_DEVICE_AUTHORIZATION_TOKEN) through the sdk, held only in the sdk's encrypted store, never logged, never in a URL (D9, S-54). The two sanctioned browser exceptions are react-web's bearer held only in api-client's in-memory Session closure (no cookie, localStorage, sessionStorage, IndexedDB or Cache API; L-149) and browser-extension's bearer in `storage.session` (never in local or sync storage, cookie or a content script; S-17)."
+kotlin = "Kotlin never mints, stores or logs the device_token. A partner-embedded host may pass a backend-issued token once, in CoreConfigRecord.device_token at create (§9.2.3, D26); after that only the sdk store holds it."
+backend_secrets = "Backend secrets come only from {PROJECT}_* environment keys at run time; configs/{project}.env.example lists the keys with empty values and never a value."
+worker_secrets = "The media worker's secrets come only from {PROJECT}_* environment keys and never sit in the repo (§11)."
+route_signing = "The online route signing key is backend-only: {PROJECT}_ROUTE_SIGNING_KEY, a SecretStr, never logged and never in a client (L-159). The sdk holds only the compiled public root slots (ROUTE_ROOT_KEYS, two) and the live certificates from HandshakeResponse.route_keys; neither is a secret, and no private route key crosses the UniFFI or C ABI seam."
+login_otp = "The user's own login OTP travels once, in VerifyOtpRequest to PATH_SESSION_VERIFY; it is never logged or stored (product/contracts/privacy.toml [passive_inbox])."
+
+[device_identity]
+rule = "Device identity is the device_token. There is no device key pair, no handshake signature and no DeviceSigner callback (D26)."
+device_id = "X-Device-Id carries the install's DeviceId, minted once through IdFactory at first launch and kept in the encrypted store; a wipe mints a new one. It identifies the install for idempotency, not the user. The browser has no install: the user web app mints one X-Device-Id per sign-in with crypto.randomUUID() and holds it in memory, so each web sign-in is a device row (accepted, L-149). browser-extension mints one per install and keeps it in `storage.local` (S-17)."
+rejected = ["a device key pair in Android Keystore", "a signed handshake", "a KeyProvider or DeviceSigner callback"]
+
+# ============================================================
+# ENCRYPTED STORE (D26, L-27)
+# ============================================================
+
+[encrypted_store]
+engine = "SQLCipher over the whole store: rusqlite with bundled-sqlcipher-vendored-openssl, keyed by raw-key PRAGMA (decided, L-27)"
+contents = ["recordings", "placeholder maps (redaction.toml)", "the device_token", "the DeviceId", "the product's device data"]
+key = "A random 32-byte key generated once by the host."
+android_wrapping = "Android Keystore keys are non-exportable, so the host wraps the key with a Keystore AES-GCM key (StrongBox when available) and stores the wrapped blob in an app-private file owned by :sdk:shared:keystore:infrastructure: files/{project}_sdk/keystore.bin, the one storage location carved out of the 'no persistence outside the sdk store' ban (S-68)."
+handover = "The unwrapped key is passed once as CoreConfigRecord.database_key: Vec<u8> and zeroised on both sides after open."
+ios = "Owned by {Project}SdkSharedKeychainInfrastructure, the Keychain holds the database key (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, S-5 Q9, S-68) and Swift passes it in the same record field, CoreConfigRecord.database_key, zeroising it after create (swift-sdk.md §10, S-2); no wrapped file is needed."
+c_hosts = "The host supplies the key in {c_prefix}_core_config_t as a {c_prefix}_bytes_t."
+no_other_persistence = "No SharedPreferences, DataStore, file or database outside the sdk store holds the product's device data or identity data (`:core:preferences` and `:wear:core:preferences` store non-sensitive UI preferences only, and `:wear:core:data` caches only the derived Wear snapshot; S-21). browser-extension has no encrypted store: its bearer lives in `storage.session` and is dropped when the browser session ends; the extension keeps no product data outside the session (S-17)."
+
+# ============================================================
+# TRANSPORT (D25, L-12)
+# ============================================================
+
+[transport]
+tls = "TLS 1.2+ through rustls with bundled webpki-roots, in the two sdk infrastructure crates shared-http-infrastructure and shared-websocket-infrastructure only. The browser clients (react-web and browser-extension) use the platform fetch/TLS stack (L-149, S-17, S-65)."
+banned = ["the platform trust store", "user-installed CAs", "rustls-native-certs", "rustls-platform-verifier", "certificate pinning (P12)"]
+backend_certificate = "The backend's certificate chains to a public CA present in webpki-roots."
+revisit = "Only if partner embedding needs enterprise CAs (L-12)."
+
+# ============================================================
+# HARD POLICY RULES (D22)
+# ============================================================
+
+[hard_policy_rules]
+home = "shared-api-domain specifications: ActionPermittedSpecification and ApprovalRequiredSpecification, with FieldClass and the sign-off kind"
+enforcement_points = [
+  "the sdk policy module, before any action executes",
+  "the backend decision endpoint, before an action is emitted (a forbidden action is replaced by the app's ask-user or request-approval action kind)",
+]
+never_type_into = "any field for which FieldClass::is_secret() is true, including FieldClass::Unknown"
+stop_before = "the app's final-confirmation field class until an explicit, granted approval of the task exists"
+reply_notification = "The product's send-notice action needs a granted outbound-message sign-off (product/contracts/vocabularies.toml [values.approval_kind], when the app defines it) at both points (§4.2)."
+untrusted_text = "Screen, notification and page text is UntrustedText on both sides and never reaches a model call unwrapped; the backend's redaction subsystem is the only converter (redaction.toml [untrusted_text])."
+payments = "Payments and top-ups end outside the agent, in a payment or publisher app or a Custom Tab, through the checkout hand-off (§9.2.1); the agent never types a card PIN, and no payment-provider SDK exists in any client."
+
+[localisation]
+rule = "Time on the wire is UTC unix ms; the Android and iOS clients format for display. The backend formats (the product's local time zone and digit grouping, the user's language) only inside the channel presentation adapters that render text for a human without a client: a messaging channel, call TTS, email (D13). The time zone is product/contracts/market.toml [market] time_zone."
+
+# ============================================================
+# PLAY AND ANDROID POLICY (§1.3): an inner scope
+# ============================================================
+
+[play_policy]
+binds = ["kotlin-sdk", "kotlin-app", "wear-app"]  # the three Android targets; see the excludes for the others
+no_android_manifest = "The Play rules are stated for the three Android targets (kotlin-sdk, kotlin-app and wear-app) only. A target with no Android manifest is excluded below with its reason; the safety-critical pair is complete at the three targets that own a manifest or a Play surface (S-50)."
+
+[play_policy.excludes]
+_cross_target = "L-110; §1.3: the Play and Android constraints reach only the Android targets"
+rust-backend = "L-110; §1.3: the Play and Android constraints reach only the Android targets"
+rust-sdk = "L-110; §1.3: the Play and Android constraints reach only the Android targets"
+c-lib = "L-110; §1.3: the Play and Android constraints reach only the Android targets"
+python-worker = "L-110; §1.3: the Play and Android constraints reach only the Android targets"
+react-web = "S-50; §1.3: web/ has no AndroidManifest.xml and no Play surface; the 16 KB page rule it was bound for lives in generated-artefacts.toml [page_alignment]"
+graphics = "S-50; §1.3: the 16 KB page rule for lib{project}_graphics.so lives in generated-artefacts.toml [page_alignment], not in this table; graphics/ has no AndroidManifest.xml or Play surface"
+browser-extension = "S-50; §1.3: the extension has no AndroidManifest.xml and no Play surface; its manifest rules are cross-workspace-owners.toml [banned.android_manifests] and the extension's own manifest overlays"
+swift-sdk = "S-7; §1.3: the Play and Android constraints reach only the Android targets; ios/swift-sdk/ has no Android manifest or Play surface"
+swift-app = "S-7; §1.3: the Play and Android constraints reach only the Android targets; ios/swift-app/ has no Android manifest or Play surface"
+desktop = "S-18; §1.3: no Play surface on Windows or Linux"
+macos-app = "S-22; §1.3: no Android manifest or Play surface on macOS"
+watchos-app = "S-23; §1.3: no Android manifest or Play surface on watchOS"
+
+# ============================================================
+# COMMITTED-FILE SCANS (L-110 (4))
+# ============================================================
+# Both scans read every file `git ls-files` lists (every registry root, backend/ and workers/
+# included, and .code-generation-config/). Both use [secret_patterns].exempt_paths below.
+# Patterns are extended regular expressions for `git ls-files -z | xargs -0 grep -nIE -e`; a pattern marked with a check
+# digit reports a hit only when the check the product names for its class passes.
+
+[secret_patterns]
+scope = "every tracked file (git ls-files)"
+exempt_paths = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/product/contracts/privacy.toml",
+  ".code-generation-config/product/contracts/providers.toml",
+  ".code-generation-config/config/developer.toml",
+  ".code-generation-config/config/reviewer.toml",
+  ".code-generation-config/stack/_blueprints/DECISIONS.md",
+  ".code-generation-config/_blueprints/_audit.md",
+]
+exempt_note = "Both the secret scan and the product PII scan use this list: this file's generic [secret_patterns] entries, the product privacy table, the product provider-pattern table and the L-05 placeholder identities (config/, and the ledger and audit lines that record them)"
+private_key_block = '-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
+bearer_token = 'Bearer [A-Za-z0-9._~+/-]{20,}=*'
+jwt = 'eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
+cloud_access_key = '(AKIA|ASIA)[0-9A-Z]{16}'
+cloud_api_key = 'AIza[0-9A-Za-z_-]{35}'
+sk_prefixed_key = '(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}'
+product_patterns = "the `secret_patterns.patterns` list of product/contracts/providers.toml, merged into this scan at run time; the compliance row reads it and never retypes a pattern"
+git_host_token = 'gh[pousr]_[A-Za-z0-9]{36,}'
+chat_token = 'xox[abprs]-[A-Za-z0-9-]{10,}'
+assigned_secret = '''(password|passwd|secret|api_key|apikey|access_token|auth_token|hmac_key|device_token)["']?[[:space:]]*[:=][[:space:]]*["'][^"'[:space:]{}<>]{8,}["']'''
+env_secret_value = '''{PROJECT}_[A-Z0-9_]*(SECRET|TOKEN|KEY|PASSWORD)[[:space:]]*=[[:space:]]*(["'][^"'[:space:]{}<>]+["']|[^[:space:]#"'{}<>]+)'''
+token_note = "{PROJECT} is expanded from config/project.toml env_prefix by the scan at run time; the pattern is never written with the literal prefix."
+committed_env_files = "No .env file with values is tracked (repo.toml [tree] root_entries; a {PROJECT}_* key appears with an empty value only, in configs/{project}.env.example)."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+[data]
+privacy = ".code-generation-config/product/contracts/privacy.toml"
+market = ".code-generation-config/product/contracts/market.toml"
+provider_patterns = ".code-generation-config/product/contracts/providers.toml"
+required_privacy = [
+  "data_protection",
+  "data_protection.rights",
+  "breach_notification",
+  "residency",
+  "retention",
+  "play_policy",
+  "pii_patterns",
+]
+required_market = [
+  "market.data_protection_law",
+  "market.time_zone",
+]
+required_provider_patterns = ["secret_patterns.patterns"]
+
+
+[enforcement]
+compliance_scan = "See compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md, row security-privacy: the two pattern scans over every tracked file, the client-secret greps over [secrets].client_roots, and the [play_policy] checks over the roots of the targets its own `binds` names."
+client_secret_grep = "grep -rniE 'api[_-]?key|secret|private[_-]?key|BEGIN .*PRIVATE KEY' over [secrets].client_roots (the table above); every hit is a name (a constant, a type, a doc line), never a value."
+token_logging_grep = "grep -rn 'device_token' over sdk/ and android/: every hit is the store, CoreConfigRecord, the session gateway or a Redacted<…> wrapper, never a log or format call."
+store_grep = "grep -rnE 'SharedPreferences|DataStore|openFileOutput|getSharedPreferences' over android/sdk/, android/app/, android/feature/, android/core/ and android/wear/: the only allowed sites are :sdk:shared:keystore:infrastructure's keystore.bin, :core:preferences and :wear:core:preferences (UI preferences only), and :wear:core:data (derived Wear snapshot only) — verify none stores product device data or identity data (S-21, S-68)."
+
+[quick_checklist]
+checklist = """
+□ Does any file under `[secrets].client_roots` hold a key, secret or credential value? -> VIOLATION.
+□ Is the route signing key in a client, or is a private route key logged or crossing a seam? -> VIOLATION (L-159).
+□ Is the device_token logged, put in a URL, minted by a client, or stored outside its client's declared home: the native sdk's SQLCipher store on a native SDK target, react-web's in-memory `Session` closure, browser-extension's `storage.session`? -> VIOLATION.
+□ Does a tracked file match a [pii_patterns] (product data) or [secret_patterns] entry outside the exemptions? -> VIOLATION; use a placeholder or token.
+□ Native SDK targets only (rust-sdk and the hosts that embed it): does product device data or identity data persist outside the SQLCipher store (allowed non-sensitive exemptions: :sdk:shared:keystore:infrastructure's keystore.bin, :core:preferences and :wear:core:preferences UI preferences, and :wear:core:data derived Wear snapshot)? -> VIOLATION.
+□ Browser clients, each against its declared identity rule ([device_identity] device_id): does react-web persist its X-Device-Id (it lives in memory for one sign-in), or does browser-extension keep its DeviceId anywhere but `storage.local` or keep product data past the browser session? -> VIOLATION (L-149, S-17).
+□ Native SDK: does a TLS stack other than rustls + webpki-roots outside shared-http-infrastructure and shared-websocket-infrastructure, or a pinning table, appear? Browser clients: does anything replace the platform fetch/TLS stack ([transport] tls), or add a pinning table? -> VIOLATION.
+□ Does an action type into a secret field class, or tap the final-confirmation class without a granted approval? -> VIOLATION (D22).
+□ Does a feature run without its consent purpose (product/contracts/vocabularies.toml [values.consent], when the app defines it), or keep data past its retention constant? -> VIOLATION.
+□ Does any storage or inference path leave the product's residency region (product/contracts/privacy.toml [residency])? -> VIOLATION.
+□ Does an Android manifest declare an SMS, call-log or (at launch) media permission? -> VIOLATION ([play_policy]); web/ has no manifest.
+□ Does a web bundle hold a secret or a third-party analytics or crash SDK, or a token in storage other than its declared one (react-web: none, the bearer stays in the `Session` closure; browser-extension: `storage.session` only)? -> VIOLATION (L-149, S-17).
+□ Is a value of an open product-ledger row (product/DECISIONS.md) written without its marker? -> VIOLATION.
+"""
+
+[agent_instructions]
+before_writing_code = """
+1. Never write a secret, a real identity or real personal data into any tracked file; write a {PROJECT}_* key name,
+   a placeholder (<PHONE_1>) or a token ({phone}).
+2. On a native SDK client (every client that embeds rust-sdk), a credential on the device is the
+   device_token, and it lives only in the sdk's encrypted store. Browser clients use their declared
+   stores instead ([secrets] only_client_credential, [device_identity]): the user web app keeps the
+   bearer in api-client's in-memory `Session` closure and its X-Device-Id in memory, and
+   browser-extension keeps the bearer in `storage.session` and its per-install DeviceId in
+   `storage.local` (L-149, S-17).
+3. On a native SDK client, persist product device data and identity data only through the sdk store (SQLCipher); on Android/Wear, the only allowed storage outside SQLCipher is keystore.bin (in :sdk:shared:keystore:infrastructure), non-sensitive UI preferences in :core:preferences and :wear:core:preferences, and the derived Wear snapshot in :wear:core:data.
+4. Gate every feature by its product consent purpose (product/features/feature-scope.toml) and every run by the device-control purposes (product/contracts/vocabularies.toml [values.consent], when the app defines it).
+5. Route money-safety decisions through ActionPermittedSpecification / ApprovalRequiredSpecification; never re-implement them.
+6. Text that leaves the device or reaches a model goes through redaction.toml's points first.
+7. On Android, request each special access through its system screen after its disclosure; declare no SMS, call-log or media permission.
+8. Require the product owner to supply an approved integer number of days for `ERASURE_SLA_DAYS` under [data_protection] in product/contracts/privacy.toml before implementing erasure. If the product specifies phase dates that await counsel approval, carry its counsel marker on those dates. The model host and object store are deployment configuration in the product's residency data (product/contracts/privacy.toml [residency]).
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+]

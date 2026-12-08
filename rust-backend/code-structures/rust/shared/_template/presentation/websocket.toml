@@ -1,0 +1,468 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "websocket"
+layer = "presentation"
+description = "WebSocket endpoint handlers that re-export the wire crate's frames for real-time communication"
+rust_type = "module"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+handler_pattern = "{feature}_ws_handler"
+messages_pattern = "re-export shared_api_presentation::{ClientMessage, ServerMessage}"
+configure_pattern = "configure_ws"
+
+# ============================================================
+# FILES
+# ============================================================
+[files]
+mod_file = "mod.rs"
+handler_file = "{feature}_ws.rs"
+messages_file = "messages.rs"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# No frame enum is generated here: the wire crate owns ClientMessage and ServerMessage and
+# already derives Encode and Decode. messages.rs is only a re-export.
+messages = []
+
+# ============================================================
+# MESSAGE TYPES (the wire crate's)
+# ============================================================
+[messages]
+source = "shared_api_presentation"
+client_suffix = "ClientMessage"
+server_suffix = "ServerMessage"
+re_export = "pub use shared_api_presentation::{ClientMessage, ServerMessage};"
+serde_tag = "type"
+serde_rename = "snake_case"
+note = "messages.rs holds only the re-export above. The module declares no second frame enum, no room-scoped type and no second shape: ClientMessage { Ping, Subscribe { correlation_id, task_id } } and ServerMessage { Pong, LoanStatusChanged, RunRequested, ApprovalRequested, MessageReceived, Error, Unknown } are the wire crate's (task_stream_ws.rs)."
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall (S-65): axum only through shared_web_presentation, serde
+# only through shared_serialization_presentation, async heartbeat/race through
+# shared_async_application, id parsing through shared_id_application. Strict
+# presentation -> application only: NEVER import *_domain or *_infrastructure.
+[imports]
+std = ["std::future::Future", "std::pin::Pin", "std::time::{Duration, Instant}"]
+external = [
+    "shared_api_application::constants::{ERR_BACKEND_UNAVAILABLE, ERR_LOAN_RECORD_NOT_FOUND, ERR_TOKEN_EXPIRED, ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED, WS_IDLE_TIMEOUT_MS, WS_PATH_TASK_STREAM, WS_PING_INTERVAL_MS}",
+    "shared_api_application::dtos::{CorrelationId, LoanId, UserId}",
+    "shared_async_application::{race, RaceOutcome}",
+    "shared_common_application::errors::{NotFoundResource, RepositoryError}",
+    "shared_identity_application::dtos::{BearerToken, Principal}",
+    "shared_identity_application::errors::SessionError",
+    "shared_serialization_presentation::{from_json, to_json}",
+    "shared_web_presentation::axum::extract::ws::{Message, WebSocket}",
+    "shared_web_presentation::axum::extract::{Extension, State, WebSocketUpgrade}",
+    "shared_web_presentation::axum::http::HeaderMap",
+    "shared_web_presentation::axum::response::{IntoResponse, Response}",
+    "shared_web_presentation::axum::routing::get",
+    "shared_web_presentation::axum::Router",
+]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::...), shared_api_application,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules. Presentation NEVER imports *_domain or *_infrastructure
+# (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/presentation/websocket/"
+use_comment_structure = true
+
+# ============================================================
+# HANDLER PATTERNS
+# ============================================================
+[handler]
+timeout_constant = "WS_IDLE_TIMEOUT_MS"  # the wire crate's constant, never a second interval
+timeout_duration = "Duration::from_millis(WS_IDLE_TIMEOUT_MS)"
+use_bearer_auth = true
+auth_from_header = "Authorization"  # "Bearer <token>" on the upgrade request, read with shared_web_presentation::bearer_token; never a cookie or a query parameter
+auth_verifier = "Arc<dyn SessionVerifier> held in AppState, called before ws.on_upgrade"
+ownership_check = "Before following ClientMessage::Subscribe { task_id, .. }, the handler calls the same owner-scoped application read the HTTP route uses: state.task_lookup.ensure_owned(principal.user_id(), task_id). A returned task means found; an error means not found (or unavailable) and the task is not followed, so no frame of it is sent (L-138)"
+app_state = "AppState holds task_lookup: Arc<dyn TaskLookupService> and task_events: Arc<dyn TaskFrameSource> beside session_verifier, all built by the composition root (src/server/realtime_wiring.rs); the stream calls the same TaskLookupService::ensure_owned the HTTP route uses, never a presentation type or an infrastructure crate"
+follow_task = "On upgrade the handler registers the connection once with the device-scoped TaskFrameSource under the session-verified device (connect(owner, principal.device_id()) -> Box<dyn TaskFeed>), so it hears every task its owner creates while connected (TaskFeedEvent::TaskCreated). It keeps a bounded set of followed tasks: each Subscribe and each TaskCreated that passes ensure_owned is added (TaskFeed::follow), a task already followed is not counted twice, and past MAX_FOLLOWED_TASKS the task is not followed and an Error frame (VALIDATION_FAILED, MSG_TOO_MANY_FOLLOWED_TASKS) answers. A second Subscribe never drops the first: follows last as long as the connection (wire-contract.toml [websocket_frames] follow). From the same race loop as the heartbeat it forwards a DispatchFrame only when its task_id is followed and its device_id (the device that owns the task's dispatch) is the session-verified device, so a second device of the same owner never receives the dispatch device's frames; a closed feed stops following without closing the socket, and the loop releases the feed when it ends (close, error or idle timeout), so the source never addresses a closed connection"
+frame_limit = "The upgrade sets max_frame_size(MAX_WS_FRAME_BYTES) and max_message_size(MAX_WS_FRAME_BYTES) (the wire crate's 256 KiB, never axum's 16 MiB / 64 MiB defaults), and send_frame refuses an outbound frame whose JSON exceeds MAX_WS_FRAME_BYTES: the connection is closed instead and the client refetches"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+messages_example = """
+// crates/shared/realtime/presentation/src/websocket/messages.rs
+// The frames are the wire crate's: re-exported here, never redefined.
+pub use shared_api_presentation::{ClientMessage, ServerMessage};
+"""
+
+handler_example = """
+// crates/shared/realtime/presentation/src/websocket/task_stream_ws.rs
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use shared_api_application::constants::{
+    ERR_BACKEND_UNAVAILABLE, ERR_LOAN_RECORD_NOT_FOUND, ERR_TOKEN_EXPIRED, ERR_UNAUTHENTICATED,
+    ERR_VALIDATION_FAILED, MAX_WS_FRAME_BYTES, WS_IDLE_TIMEOUT_MS, WS_PATH_TASK_STREAM,
+    WS_PING_INTERVAL_MS,
+};
+use shared_api_application::dtos::{CorrelationId, DeviceId, LoanId, UserId};
+use shared_async_application::{RaceOutcome, race};
+use shared_common_application::errors::RepositoryError;
+use shared_identity_application::dtos::{BearerToken, Principal};
+use shared_identity_application::errors::SessionError;
+use shared_serialization_presentation::{from_json, to_json};
+use shared_web_presentation::axum::Router;
+use shared_web_presentation::axum::extract::ws::{Message, WebSocket};
+use shared_web_presentation::axum::extract::{Extension, State, WebSocketUpgrade};
+use shared_web_presentation::axum::http::HeaderMap;
+use shared_web_presentation::axum::response::{IntoResponse, Response};
+use shared_web_presentation::axum::routing::get;
+
+use crate::constants::{
+    MAX_FOLLOWED_TASKS, MSG_MALFORMED_FRAME, MSG_TASK_NOT_FOUND, MSG_TASK_STREAM_UNAVAILABLE,
+    MSG_TOO_MANY_FOLLOWED_TASKS,
+};
+use crate::endpoints::handlers::AppState;
+use crate::responses::errors::ApiError;
+use crate::websocket::messages::{ClientMessage, ServerMessage};
+
+/// The device-scoped event source of the task stream (design-rules/presentation/websocket.toml
+/// plan_updates, follow_task): it announces each task an owner creates (TaskCreated) and
+/// addresses the frames of a task's dispatch (DeviceStepRequested, DeviceStepCancelled,
+/// RouteRevoked, PlanUpdated, LoanStatusChanged) to the device that owns the dispatch.
+/// src/server/realtime_wiring.rs builds it over the application's events and AppState holds it as
+/// Arc<dyn TaskFrameSource> (object-safe companion form).
+pub trait TaskFrameSource: Send + Sync {
+    /// Registers one connection of an owner under its session-verified device: the feed
+    /// announces every task the owner creates while the connection is open and carries the
+    /// dispatch frames of each task the connection follows.
+    fn connect(&self, owner: UserId, device: DeviceId) -> Box<dyn TaskFeed>;
+}
+
+/// One frame of a task's dispatch, with its task and the device that owns the dispatch: the
+/// handler forwards it only for a task the connection follows and only to that device.
+pub struct DispatchFrame {
+    /// The task whose dispatch the frame belongs to
+    pub task_id: LoanId,
+    /// The device the task's dispatch addresses
+    pub device_id: DeviceId,
+    /// The wire frame
+    pub frame: ServerMessage,
+}
+
+/// What a connection's feed yields.
+pub enum TaskFeedEvent {
+    /// The owner created a task while connected (TaskCreated): followed like a Subscribe,
+    /// through the same ownership check and the same limit
+    TaskCreated(LoanId),
+    /// A frame of a task's dispatch
+    Frame(DispatchFrame),
+}
+
+/// One connection's registration with the TaskFrameSource.
+pub trait TaskFeed: Send {
+    /// Adds an owned task to the tasks this connection follows.
+    fn follow(&mut self, task_id: LoanId);
+
+    /// The next event for this connection; None once the source has closed the feed.
+    fn next_event(&mut self) -> Pin<Box<dyn Future<Output = Option<TaskFeedEvent>> + Send + '_>>;
+
+    /// Unregisters the connection: the source addresses it no further event.
+    fn release(self: Box<Self>);
+}
+
+/// WS routes sit OUTSIDE the global auth middleware: the handler authenticates
+/// the upgrade request itself.
+pub fn task_stream_routes() -> Router<AppState> {
+    Router::new().route(WS_PATH_TASK_STREAM, get(task_stream_ws_handler))
+}
+
+/// WebSocket handler with bearer auth from the Authorization header of the
+/// upgrade request (no cookie, no query parameter), verified through the
+/// SessionVerifier port BEFORE the upgrade. Every failure is an ApiError, so the
+/// client receives the same error envelope as the HTTP routes.
+pub async fn task_stream_ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Extension(correlation_id): Extension<CorrelationId>,
+) -> Result<Response, ApiError> {
+    // Read the bearer token from the Authorization header.
+    let token = shared_web_presentation::bearer_token(&headers)
+        .map(|raw| BearerToken::new(raw.to_string()))
+        .ok_or(ApiError::Unauthorized {
+            code: ERR_UNAUTHENTICATED,
+        })?;
+
+    // Verify it through the Arc<dyn SessionVerifier> held in AppState.
+    let principal = state
+        .session_verifier
+        .verify(&token)
+        .await
+        .map_err(|error| match error {
+            SessionError::Unknown => ApiError::Unauthorized {
+                code: ERR_UNAUTHENTICATED,
+            },
+            SessionError::Revoked | SessionError::Expired => ApiError::Unauthorized {
+                code: ERR_TOKEN_EXPIRED,
+            },
+            // A session store that is down is not a bad token: 503, so the client keeps it.
+            SessionError::Unavailable => ApiError::ServiceUnavailable {
+                code: ERR_BACKEND_UNAVAILABLE,
+            },
+        })?;
+
+    // Upgrade only after auth succeeds, with the wire's frame and message limit (256 KiB) in
+    // place of the 16 MiB / 64 MiB defaults: a larger client frame closes the connection.
+    Ok(ws
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_task_stream(socket, state, principal, correlation_id))
+        .into_response())
+}
+
+/// Message loop driven by `shared_async_application::race` over the socket, the injected
+/// IntervalTicker port and the connection's feed. The heartbeat and the idle close use the wire
+/// crate's constants, never a literal interval. The connection follows a bounded set of tasks:
+/// each owned task it subscribes to and each task its owner creates while it is connected, all
+/// kept until the connection ends (wire-contract.toml [websocket_frames] follow).
+async fn handle_task_stream(
+    mut socket: WebSocket,
+    state: AppState,
+    principal: Principal,
+    correlation_id: CorrelationId,
+) {
+    let correlation_id_text = shared_id_application::to_hyphenated(correlation_id.as_bytes());
+    let mut heartbeat = state
+        .ticker_factory
+        .every(Duration::from_millis(WS_PING_INTERVAL_MS));
+    let idle_timeout = Duration::from_millis(WS_IDLE_TIMEOUT_MS);
+    let mut last_frame = Instant::now();
+    // The connection's one registration, under its session-verified device: the owner's
+    // TaskCreated announcements from the start, then the frames of every followed task; None
+    // once the source has closed it
+    let device = principal.device_id();
+    let mut feed = Some(state.task_events.connect(principal.user_id(), device));
+    // The owner-checked tasks this connection follows, at most MAX_FOLLOWED_TASKS
+    let mut followed: HashSet<LoanId> = HashSet::new();
+
+    loop {
+        let event = next_event(&mut feed);
+        match race(socket.recv(), race(heartbeat.tick(), event)).await {
+            RaceOutcome::First(incoming) => match incoming {
+                Some(Ok(message)) => {
+                    // Every received frame resets the idle timer, Pong and other control
+                    // frames included: the client is alive when the socket carries a frame.
+                    last_frame = Instant::now();
+                    match message {
+                        Message::Text(text) => match from_json::<ClientMessage>(&text) {
+                            Ok(ClientMessage::Ping) => {
+                                let pong = ServerMessage::Pong {
+                                    correlation_id: correlation_id_text.clone(),
+                                };
+                                if send_frame(&mut socket, &pong).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ClientMessage::Subscribe {
+                                correlation_id,
+                                task_id,
+                            }) => {
+                                // A malformed id names no task the caller owns
+                                let task = shared_id_application::parse(&task_id)
+                                    .ok()
+                                    .map(LoanId::from_bytes);
+                                let followed_now =
+                                    follow(&state, &principal, &mut followed, &mut feed, task);
+                                if let Err(refusal) = followed_now.await {
+                                    let frame = refusal_frame(refusal, correlation_id);
+                                    if send_frame(&mut socket, &frame).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let refusal = ServerMessage::Error {
+                                    correlation_id: correlation_id_text.clone(),
+                                    code: ERR_VALIDATION_FAILED.as_str().to_string(),
+                                    message: MSG_MALFORMED_FRAME.to_string(),
+                                };
+                                if send_frame(&mut socket, &refusal).await.is_err() {
+                                    break;
+                                }
+                            }
+                        },
+                        Message::Close(_) => break, // graceful close
+                        Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => {}
+                    }
+                }
+                Some(Err(_)) | None => break,
+            },
+            RaceOutcome::Second(RaceOutcome::First(())) => {
+                if last_frame.elapsed() > idle_timeout {
+                    break; // idle close: no client frame for WS_IDLE_TIMEOUT_MS
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            // The owner created a task while connected: follow it like a Subscribe, so a task the
+            // backend creates reaches the device without one; past the limit, an Error frame
+            RaceOutcome::Second(RaceOutcome::Second(Some(TaskFeedEvent::TaskCreated(task)))) => {
+                let followed_now = follow(&state, &principal, &mut followed, &mut feed, Some(task));
+                if let Err(refusal) = followed_now.await {
+                    let frame = refusal_frame(refusal, correlation_id_text.clone());
+                    if send_frame(&mut socket, &frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            // A dispatch frame: forwarded only for a followed task and only when the dispatch
+            // belongs to this connection's device, so a second device of the same owner never
+            // receives it
+            RaceOutcome::Second(RaceOutcome::Second(Some(TaskFeedEvent::Frame(dispatched)))) => {
+                if !followed.contains(&dispatched.task_id) || dispatched.device_id != device {
+                    continue;
+                }
+                if send_frame(&mut socket, &dispatched.frame).await.is_err() {
+                    break;
+                }
+            }
+            // The source closed the feed: stop following, keep the connection
+            RaceOutcome::Second(RaceOutcome::Second(None)) => {
+                if let Some(closed) = feed.take() {
+                    closed.release();
+                }
+                followed.clear();
+            }
+        }
+    }
+
+    // Close, error or idle timeout: release the registration so the source stops addressing
+    // this connection
+    if let Some(open) = feed.take() {
+        open.release();
+    }
+}
+
+/// Why a task was not followed.
+enum FollowRefusal {
+    /// The owner-scoped lookup found no task the caller owns (absent and foreign alike, L-138)
+    NotFound,
+    /// The lookup's store, or the stream's source, cannot be reached
+    Unavailable,
+    /// The connection already follows MAX_FOLLOWED_TASKS tasks
+    Full,
+}
+
+/// Follows one task on this connection: the same owner-scoped read the HTTP route uses (L-138),
+/// then the limit. A task already followed stays followed and is not counted twice.
+async fn follow(
+    state: &AppState,
+    principal: &Principal,
+    followed: &mut HashSet<LoanId>,
+    feed: &mut Option<Box<dyn TaskFeed>>,
+    task: Option<LoanId>,
+) -> Result<(), FollowRefusal> {
+    let task = task.ok_or(FollowRefusal::NotFound)?;
+    match state
+        .task_lookup
+        .ensure_owned(principal.user_id(), task)
+        .await
+    {
+        Ok(()) => {}
+        Err(RepositoryError::Unavailable) => return Err(FollowRefusal::Unavailable),
+        Err(_) => return Err(FollowRefusal::NotFound),
+    }
+    if followed.contains(&task) {
+        return Ok(());
+    }
+    if followed.len() >= MAX_FOLLOWED_TASKS {
+        return Err(FollowRefusal::Full);
+    }
+    let open = feed.as_mut().ok_or(FollowRefusal::Unavailable)?;
+    open.follow(task);
+    followed.insert(task);
+    Ok(())
+}
+
+/// The Error frame of a task this connection does not follow, under the correlation id of the
+/// Subscribe (or the connection's, for a created task).
+fn refusal_frame(refusal: FollowRefusal, correlation_id: String) -> ServerMessage {
+    let (code, message) = match refusal {
+        FollowRefusal::NotFound => (ERR_LOAN_RECORD_NOT_FOUND, MSG_TASK_NOT_FOUND),
+        FollowRefusal::Unavailable => (ERR_BACKEND_UNAVAILABLE, MSG_TASK_STREAM_UNAVAILABLE),
+        FollowRefusal::Full => (ERR_VALIDATION_FAILED, MSG_TOO_MANY_FOLLOWED_TASKS),
+    };
+    ServerMessage::Error {
+        correlation_id,
+        code: code.as_str().to_string(),
+        message: message.to_string(),
+    }
+}
+
+/// The next event of the connection's feed; pending once the source has closed it, so the race
+/// waits on the socket and the heartbeat alone.
+async fn next_event(feed: &mut Option<Box<dyn TaskFeed>>) -> Option<TaskFeedEvent> {
+    match feed {
+        Some(open) => open.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One typed JSON frame on the socket. A frame whose JSON exceeds MAX_WS_FRAME_BYTES is never
+/// sent: the caller closes the connection, and the client refetches what it missed.
+async fn send_frame(socket: &mut WebSocket, frame: &ServerMessage) -> Result<(), ()> {
+    match to_json(frame) {
+        Ok(text) if text.len() <= MAX_WS_FRAME_BYTES => socket
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|_| ()),
+        Ok(_) | Err(_) => Err(()),
+    }
+}
+"""

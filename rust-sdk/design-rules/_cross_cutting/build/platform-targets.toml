@@ -1,0 +1,384 @@
+# ============================================================
+# CROSS-CUTTING RULE: Platform targets and the build recipes
+# ============================================================
+# Applies to: the sdk/ Cargo workspace, sdk/rust-toolchain.toml, sdk/.cargo/config.toml and the
+# Just recipes that build or generate from it.
+# Source: rust-sdk.md section 7.2 (platform-targets); section 10 decisions 17 and 23.
+
+[metadata]
+rule_id = "platform-targets"
+category = "build"
+severity = "error"
+applies_to = "sdk_workspace"
+version = "1.0.0"
+
+[rule]
+name = "Every platform is one target triple and one named recipe"
+description = """
+The native SDK builds for Android, iOS, macOS and the supported C host triples. The redactor
+builds for WebAssembly. Each build has a target triple and a named Just recipe; the recipe is the only entry
+point and spells the exact `cargo ndk` / `cargo build` line. The Android facts are not restated
+here as decisions: the ABIs, `min_sdk = 30`, the NDK constraint, the pinned NDK and cargo-ndk and
+the 16 KB page alignment come from
+`stack/_cross_target/folder-structures/generated/artefacts.toml [android]` and are cited (L-13, L-15,
+L-107, D27).
+
+`just export-bindings`, `just export-header`, `just build-sdk-c` and `just build-wasm-redactor` are the other user-facing
+names; each is one line over `cargo xtask` or `cargo build`, and each xtask subcommand carries its
+recipe's name (`_cross_target` section 4.5, `repo.toml [justfile_recipes]`; decision 23).
+"""
+
+# ============================================================
+# TARGETS
+# ============================================================
+
+[targets.android]
+recipe = "just build-sdk-android"
+command = """cd sdk && CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \
+-o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs \
+build --release -p {project}-core"""
+run_from = "the repo root"
+output = "android/sdk/shared/ffi/infrastructure/src/main/jniLibs/{abi}/lib{project}_core.so"
+output_committed = false
+abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+emulator_only_abis = ["x86_64"]
+min_sdk = 30
+min_sdk_source = "artefacts.toml [android] min_sdk (L-15): an app cannot sit below its library"
+abi_source = "artefacts.toml [android] abis (L-13)"
+release_profile = """
+The command builds `--release`, so the one `[profile.release]` of build-profiles applies. It does
+not pass `--features cabi`: the Android host uses UniFFI only (feature-flags).
+"""
+degradation = """
+A capability a device still cannot serve degrades to tree-only observation: the host's
+`KioskController::read_screen` returns `KioskControllerError::Unsupported`, the step reports it
+and the run continues without a screenshot. It is not a build variant, a feature or a second ABI.
+"""
+why_no_64_only = """
+`armeabi-v7a` stays in the list: entry-level phones include 32-bit units, and the size budget is one
+number for every ABI so the 32-bit build cannot hide behind the 64-bit one.
+"""
+local_recipe = "just build-sdk-android-local"
+local_command = """cd sdk && CARGO_TARGET_DIR=target/local CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+cargo ndk -t arm64-v8a -P 30 -o ../android/sdk/shared/ffi/infrastructure/src/debug/jniLibs \
+build --release -p {project}-core"""
+local_output = "android/sdk/shared/ffi/infrastructure/src/debug/jniLibs/arm64-v8a/lib{project}_core.so (debug build type only; never packaged in release; repo.toml [justfile_recipes.by_workspace.build-sdk-android-local])"
+
+[targets.android.toolchain]
+ndk = "r28+"
+ndk_version = "30.0.16248370"  # pinned 22nd-Oct-2026 (L-107): NDK r30, meets r28+
+cargo_ndk = "4.1.2"  # pinned 22nd-Oct-2026 (L-107)
+uniffi = "0.32.2"  # pinned 22nd-Oct-2026 (L-107): one release for the crates, root and xtask
+cbindgen = "0.29.4"  # pinned 22nd-Oct-2026 (L-107): sdk/xtask only
+pin_source = "artefacts.toml [android] and [android.toolchain]"
+never = """
+no floating version and no version range: an exact number with the date it was checked
+"""
+
+[targets.rust_toolchain]
+file = "sdk/rust-toolchain.toml"
+channel = "stable"
+minimum = "1.85"
+edition = "2024"
+edition_source = "rust-sdk section 10 Assumptions: stable 1.85 or later with edition 2024"
+targets = [
+  "aarch64-linux-android",
+  "armv7-linux-androideabi",
+  "x86_64-linux-android",
+  "aarch64-apple-ios",
+  "aarch64-apple-ios-sim",
+  "x86_64-apple-ios",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "wasm32-unknown-unknown",
+]
+later_targets = []
+note = """
+The file pins one channel for the workspace; `rust-version` in `sdk/Cargo.toml` equals the
+minimum. The iOS and macOS triples arrived with the Swift targets (S-2, S-3, S-19); the two MSVC
+triples and x86_64-unknown-linux-gnu are the desktop host class (S-18, RD-1).
+"""
+
+[targets.ios]
+status = "active"
+crate_type = "staticlib"
+packaging = "xcframework"
+targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-ios", "aarch64-apple-darwin", "x86_64-apple-darwin"]
+note = """
+The library declares `cdylib` + `staticlib` + `rlib`; `just build-sdk-ios` builds the three iOS
+triples and the two darwin triples, merges the simulator pair and the darwin pair with lipo, and
+wraps three slices into one {Project}Core.xcframework (S-5, S-19, S-26). `--language swift` is the
+export-bindings-swift recipe.
+"""
+
+[targets.wasm]
+recipe = "just build-wasm-redactor"
+command = "cd sdk && cargo xtask build-wasm"
+target = "wasm32-unknown-unknown"
+output = "web/packages/wasm-redactor/pkg/ (.wasm, the wasm-bindgen JS glue and the .d.ts)"
+output_committed = false
+profile = """
+A release build for wasm32-unknown-unknown, then wasm-bindgen --target web, wasm-opt -Oz and the
+gzip size gate of react-web.md §13; the package is git-ignored and built by the
+web CI job before lint and test (S1).
+"""
+note = """
+shared-wasm-presentation is a separate crate, not part of the root package: the Android .so/.a, the C
+ABI and the size gate of artefacts.toml [android] are unchanged.
+"""
+
+[targets.c]
+recipe = "just build-sdk-c"
+command = """cd sdk && TRIPLE=$(rustc -vV | sed -n 's|host: ||p') && CARGO_TARGET_DIR=target \
+cargo build -p {project}-core --release --features cabi --target "$TRIPLE""""
+host = "the host triple: x86_64-unknown-linux-gnu in CI, the developer's macOS locally, the two MSVC triples on the desktop host"
+copies_into = "c/lib/ (the triple's own folder; x64 and arm64 import libraries never collide, S-18, CD-4)"
+output_committed = false
+note = """
+This is the only build that enables `cabi` (feature-flags). It produces the library the C tests
+and examples link against; `c/CMakeLists.txt` fails at configure with "run `just build-sdk-c`"
+when `c/lib/` is empty, so there is no hidden build.
+"""
+
+# ============================================================
+# THE 16 KB PAGE ALIGNMENT
+# ============================================================
+
+[page_alignment]
+bytes = 16384
+hex = "0x4000"
+source = "artefacts.toml [android] page_alignment_bytes"
+rule = """
+Every LOAD segment of every packaged `.so` is aligned to 0x4000. A 4 KB-aligned library loads on
+an Android 15+ device with 16 KB pages only by luck, and one bad segment breaks the whole app.
+"""
+check = """
+`cargo xtask check` runs `llvm-readelf -l` on every built `.so` and asserts every LOAD segment is
+aligned to `0x4000`
+"""
+check_command = "llvm-readelf -l <so> | grep LOAD"
+when = "in `cargo xtask check` (the sdk CI lint), and on `just build-sdk-android` output"
+why_xtask = """
+the check reads the produced binaries, not the source; a dependency bump can change alignment
+"""
+
+# ============================================================
+# GENERATOR RECIPES
+# ============================================================
+
+[recipes.export-bindings]
+recipe = "just export-bindings"
+command = "cd sdk && cargo xtask export-bindings"
+generator = """uniffi-bindgen generate --library target/<triple>/release/lib{project}_core.so \
+--language kotlin --config sdk/uniffi.toml \
+--out-dir android/sdk/shared/ffi/infrastructure/src/main/kotlin/"""
+mode = """
+UniFFI library mode: the bindings are generated from the built cdylib, so the core is never built
+for the host only to produce Kotlin
+"""
+output = """
+android/sdk/shared/ffi/infrastructure/src/main/kotlin/ (one file per UniFFI namespace: {project}_core.kt,
+{project}_{module}.kt)
+"""
+output_committed = true
+drift = "kotlin-sdk's checkBindingsDrift plus `just check-drift`"
+uniffi = "0.32.2"  # pinned 22nd-Oct-2026 (L-107); sdk/xtask alone carries the cli feature
+
+[recipes.export-header]
+recipe = "just export-header"
+command = "cd sdk && cargo xtask export-header"
+generator = """
+cbindgen over `shared-cabi-presentation` with `c/cbindgen.toml` (`parse_deps = false`, that crate
+only)
+"""
+output = "c/include/{project}_core.h"
+include_guard = "{C_PREFIX}_CORE_H"
+output_committed = true
+drift = "`just check-drift`; c-lib owns the test that compiles the header"
+cbindgen = "0.29.4"  # pinned 22nd-Oct-2026 (L-107)
+cbindgen_note = "a normal dependency of sdk/xtask, never a [build-dependencies]"
+
+[recipes.xtask]
+alias_file = "sdk/.cargo/config.toml"
+alias = 'xtask = "run -p xtask --"'
+subcommands = ["check", "export-bindings", "export-header", "route-keys", "size-gate", "build-wasm"]
+naming = """
+Each subcommand carries its Just recipe's name (`_cross_target` section 4.5): `just
+export-bindings` runs `cargo xtask export-bindings`, `just export-header` runs `cargo xtask
+export-header`, and `just build-sdk-android` ends with `cargo xtask size-gate`. There is no
+`src/bin/` and no second dev tool.
+"""
+members = """
+sdk/xtask/ is a workspace member that no crate depends on (it names uniffi with the cli feature,
+cbindgen, toml and walkdir)
+"""
+recipe_names = """
+the recipe is the contract; the xtask subcommand is its implementation and must not invent a
+second name
+"""
+
+# ============================================================
+# HOSTS
+# ============================================================
+
+[hosts]
+android = """
+NOW. UniFFI bindings for Kotlin, the `jniLibs` build with `cabi` off, the 16 KB alignment check on
+every packaged `.so`.
+"""
+ios = """
+NOW. UniFFI bindings for Swift, `staticlib` + xcframework, the three iOS triples and the two
+darwin triples; one platform-neutral generated Swift surface (S-5, S-19, S-26).
+"""
+
+desktop = """
+NOW (S-18, RD-3). The non-Android, non-iOS host class: the two MSVC triples and
+x86_64-unknown-linux-gnu compile the `cabi` exports; the device-only adapters stay stubbed, and
+`sdk/xtask check` plus the cabi smoke tests run on Windows in the desktop CI job.
+"""
+c = """
+NOW, host triple only. The generated header plus `c/lib/` feed the C tests and examples; no
+cross-compiled C library is shipped in phase 1.
+"""
+new_host = """
+a new host is a platform target added through `_cross_target` onboarding, with its own `[hosts]`
+row here and a scope verdict, never an ad-hoc recipe
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this change add or edit a build command, a target or a pin?"
+check = """
+□ Does `just build-sdk-android` still run the exact `cargo ndk` line, with all three `-t` values,
+  `-P 30`, the `jniLibs` output and `-p {project}-core`?
+□ Are the ABIs and `min_sdk` still the values in artefacts.toml `[android]`, not restated numbers?
+□ Is the NDK still r28+ with the pinned `ndk_version`, and cargo-ndk the pinned `cargo_ndk`?
+□ Does `cargo xtask check` still assert 0x4000 on every LOAD segment of every `.so`?
+□ Does `sdk/rust-toolchain.toml` list the three Android triples, the five Apple triples, the two MSVC triples, x86_64-unknown-linux-gnu and wasm32-unknown-unknown?
+□ Do `just export-bindings`, `just export-header` and `just build-sdk-c` still map to their one
+  command, and does each xtask subcommand carry its recipe's name?
+□ Is any command written as a floating version or a version range? -> violation.
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing_code = """
+Before adding a build command, a target or a pin:
+1. Read `artefacts.toml [android]` and use its keys; do not retype 30, the ABI list or 16384.
+2. Put the command in its Just recipe and its implementation in `sdk/xtask`; no ad-hoc line.
+3. Add an exact pin with the date checked (22nd-Oct-2026 for the current pins).
+4. For a new platform, add a `[hosts]` row and the onboarding work first; do not fork the build.
+"""
+when_reviewing = """
+When reviewing a build change:
+1. Diff the `cargo ndk` line token by token against `[targets.android] command`.
+2. Check the ABIs and `min_sdk` against the artefacts table, not against a comment.
+3. Check the alignment check still runs over every produced `.so`.
+4. Check the toolchain file does not gain a triple the build does not use.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+narrow_abi_wrong = """
+❌ Justfile: one ABI and a lower API level than the recorded facts
+build-sdk-android:
+    cd sdk && cargo ndk -t arm64-v8a -P 29 -o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs \\
+        build --release -p {project}-core
+# wrong: armeabi-v7a and x86_64 are dropped, and -P 29 is below artefacts.toml min_sdk = 30
+"""
+exact_android_right = """
+✅ Justfile: the one Android recipe, copied from artefacts.toml [android]
+build-sdk-android:
+    cd sdk && CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \\
+        cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \\
+        -o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs \\
+        build --release -p {project}-core
+"""
+hardcoded_legacy_wrong = """
+❌ a second hand-written NDK line beside the recipe
+cargo ndk -t arm64-v8a -P 30 -o jniLibs build --release
+# wrong: a second entry point, a relative output that misses the ffi module, and no ABI list
+"""
+binding_recipe_right = """
+✅ each xtask subcommand carries its recipe's name
+just export-bindings   -> cd sdk && cargo xtask export-bindings
+just export-header     -> cd sdk && cargo xtask export-header
+just build-sdk-android -> cd sdk && CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \\
+                           cargo ndk ... build --release -p {project}-core
+just build-sdk-c       -> host-triple build and copy (see [targets.c])
+"""
+alignment_wrong = """
+❌ a 4 KB-aligned library shipped in a 16 KB package
+llvm-readelf -l lib{project}_core.so | grep LOAD
+# LOAD ... Align 0x1000   <- wrong: Android 15+ with 16 KB pages fails to load it
+"""
+alignment_right = """
+✅ every LOAD segment at 0x4000
+llvm-readelf -l lib{project}_core.so | grep LOAD
+# LOAD ... Align 0x4000   <- asserted by cargo xtask check
+"""
+
+# ============================================================
+# SCAN GREPS (new rule: the mechanical check behind the rule)
+# ============================================================
+
+[scan_greps]
+command = "grep -rn -E 'cargo ndk|uniffi-bindgen|cbindgen' Justfile sdk/.cargo sdk/xtask"
+must_match = [
+  "grep -n 'cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30' Justfile",
+  "grep -n -- '-o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs' Justfile",
+  "grep -n 'build --release -p {project}-core' Justfile",
+  "grep -n 'cargo xtask export-bindings' Justfile",
+  "grep -n 'cargo xtask export-header' Justfile",
+  "grep -n 'cargo build -p {project}-core --release --features cabi' Justfile",
+  "grep -n 'xtask = \"run -p xtask --\"' sdk/.cargo/config.toml",
+  "grep -rn 'llvm-readelf' sdk/xtask/src",
+  "grep -n 'aarch64-linux-android' sdk/rust-toolchain.toml",
+]
+must_not_match = [
+  "grep -rn 'cargo ndk' sdk/ --include='*.rs'",
+  "grep -rn -- '-P 2[0-9]' Justfile sdk/",
+  "grep -n 'channel = \"nightly\"' sdk/rust-toolchain.toml",
+]
+scope = "the Justfile, sdk/.cargo/config.toml, sdk/rust-toolchain.toml and sdk/xtask/src"
+exclusions = """
+`sdk/fixtures/` and the tests may name a triple to assert a mapping; they never run a build.
+The C header's own path is c-lib's, cited through the generator recipe.
+"""
+why = """
+A second `cargo ndk` line or a `-P 29` copied from a blog post silently breaks the recorded
+`min_sdk`, and a 4 KB-aligned build fails only on new devices; the greps pin the one line.
+"""
+
+# ============================================================
+# CROSS-CUTTING CITATIONS
+# ============================================================
+
+[local_notes]
+sibling = """
+The release profile, the seven keys and the per-ABI size gates (L-14 amended on 28th-Oct-2026)
+are `build/build-profiles.toml`'s rule;
+it is not cited in `must_read`, which carries _cross_target paths only.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]

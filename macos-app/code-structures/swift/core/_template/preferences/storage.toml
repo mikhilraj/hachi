@@ -1,0 +1,411 @@
+# ============================================================
+# CODE STRUCTURE: preferences storage
+# ============================================================
+# The Swift shape of one category (macos-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example.
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.4, section 4.3,
+# section 6.4, section 7.3, section 8; design-rules/preferences/storage.toml; D24;
+# _cross_target comment-structures/_element_map.toml.
+
+[metadata]
+category = "storage"
+layer = "preferences"
+description = """
+The two UserDefaults stores are the only place UserDefaults is read or written. The suite is
+injected in init, never .standard except as the default argument. A bookmark is written and read
+back in one accessor, so a partial write is never exposed. A write yields the new value to the
+store's AsyncStream; a reader does not poll. An unreadable stored value falls back to the default
+and is logged once, never silently dropped.
+"""
+swift_type = "final class implementing a port"
+file_pattern = "UserDefaultsPreferencesRepository.swift, UserDefaultsBookmarkStore.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+The suite first, the stream and its continuation next, then init, the port's members, then the
+private key setters and getters. One method per key group, each on one line where it fits. The
+`changes` stream is created once in `init` and never replaced.
+"""
+
+[template]
+access = "public"
+name_pattern = "UserDefaultsPreferencesRepository, UserDefaultsBookmarkStore"
+mutability = "a final class with immutable stored fields; the suite mutates"
+body = """
+nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRepository {
+    private let suite: OSAllocatedUnfairLock<UserDefaults>
+    private let continuation: AsyncStream<AppPreferences>.Continuation
+
+    public let changes: AsyncStream<AppPreferences>
+
+    public init(suite: UserDefaults = .standard) {
+        self.suite = OSAllocatedUnfairLock(uncheckedState: suite)
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1),
+        )
+        self.changes = stream
+        self.continuation = continuation
+    }
+
+    public var value: AppPreferences {
+        suite.withLockUnchecked { read(from: $0) }
+    }
+
+    public func set(_ value: AppPreferences) {
+        suite.withLockUnchecked { write(value, to: $0) }
+        continuation.yield(value)
+    }
+
+    private func read(from suite: UserDefaults) -> AppPreferences {
+        AppPreferences(
+            theme: ThemeMode(rawValue: suite.string(forKey: PreferenceKeys.theme) ?? "") ?? .system,
+            firstRun: suite.object(forKey: PreferenceKeys.firstRun) as? Bool ?? true,
+            showMenuBarExtra: suite.bool(forKey: PreferenceKeys.showMenuBarExtra),
+            loginItemRequested: suite.bool(forKey: PreferenceKeys.loginItemRequested),
+            lastRoute: suite.string(forKey: PreferenceKeys.lastRoute),
+            windowFrame: suite.data(forKey: PreferenceKeys.windowFrame).flatMap { data in
+                try? JSONDecoder().decode(WindowLayout.self, from: data)
+            },
+        )
+    }
+
+    private func write(_ value: AppPreferences, to suite: UserDefaults) {
+        suite.set(value.theme.rawValue, forKey: PreferenceKeys.theme)
+        suite.set(value.firstRun, forKey: PreferenceKeys.firstRun)
+        suite.set(value.showMenuBarExtra, forKey: PreferenceKeys.showMenuBarExtra)
+        suite.set(value.loginItemRequested, forKey: PreferenceKeys.loginItemRequested)
+        if let lastRoute = value.lastRoute {
+            suite.set(lastRoute, forKey: PreferenceKeys.lastRoute)
+        } else {
+            suite.removeObject(forKey: PreferenceKeys.lastRoute)
+        }
+        if let frame = value.windowFrame, let encoded = try? JSONEncoder().encode(frame) {
+            suite.set(encoded, forKey: PreferenceKeys.windowFrame)
+        } else {
+            suite.removeObject(forKey: PreferenceKeys.windowFrame)
+        }
+    }
+}
+
+nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
+    private let suite: OSAllocatedUnfairLock<UserDefaults>
+
+    public init(suite: UserDefaults = .standard) {
+        self.suite = OSAllocatedUnfairLock(uncheckedState: suite)
+    }
+
+    public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
+        suite.withLockUnchecked { suite in
+            guard let data = suite.data(forKey: key.value) else { return nil }
+            var isStale = false
+            do {
+                _ = try URL(
+                    resolvingBookmarkData: data,
+                    options: .withSecurityScope,
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale,
+                )
+                return SecurityScopedBookmark(data: data, isStale: isStale)
+            } catch {
+                return SecurityScopedBookmark(data: data, isStale: true)
+            }
+        }
+    }
+
+    public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
+        suite.withLockUnchecked { suite in
+            suite.set(bookmark.data, forKey: key.value)
+        }
+    }
+
+    public func remove(_ key: BookmarkKey) {
+        suite.withLockUnchecked { suite in
+            suite.removeObject(forKey: key.value)
+        }
+    }
+}
+"""
+notes = """
+One nonisolated final class per port, one file. The `UserDefaults` suite is wrapped in
+`OSAllocatedUnfairLock<UserDefaults>` (`import os`), which is unconditionally `Sendable` so neither
+store needs `@unchecked Sendable`. A write takes the lock, writes every key, then yields the value
+outside the lock. A bookmark read resolves the bookmark inside `do / catch` and returns
+`isStale: true` if resolving throws, so a revoked or corrupt bookmark is never silently reported as
+valid.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+observation_ignored = []
+sendable = ["Sendable via OSAllocatedUnfairLock; never @unchecked Sendable"]
+notes = """
+Each store is a `nonisolated public final class` whose stored `UserDefaults` suite is guarded by
+`OSAllocatedUnfairLock`, giving compiler-checked `Sendable` conformance with zero
+`@unchecked Sendable`. No `@Observable`: a store is not view state; the `changes` stream is the
+observation seam. No `@MainActor`: `{Project}CorePreferences` has no default actor isolation and a
+store may be read from any actor.
+"""
+
+[properties]
+visibility = "public"
+suite = "injected in init and guarded by OSAllocatedUnfairLock; .standard is only the default argument"
+keys = "PreferenceKeys and BookmarkKeys only; a string literal key is a finding"
+stream = "a write yields the new value to the store's AsyncStream; no polling and no notification observer"
+lock = "one OSAllocatedUnfairLock per store; every read and write runs inside withLockUnchecked"
+notes = """
+The store holds no cache: every read goes to the suite, so an external change is visible. The
+stream's buffer is one element, so a slow observer sees the latest preference and not a backlog. A
+bookmark's Data is stored under its key and read back in the same accessor, so a partial write is
+never exposed.
+"""
+
+[methods]
+constructor = "init(suite: UserDefaults = .standard)"
+constructor_pattern = "the live graph passes the app's suite; a test passes a fresh suite"
+
+[[methods.common]]
+name = "value"
+visibility = "public"
+signature = "var value: AppPreferences"
+returns = "the current preferences"
+notes = "Reads every key under the lock and falls back to the default for an unreadable value."
+
+[[methods.common]]
+name = "set"
+visibility = "public"
+signature = "func set(_ value: AppPreferences)"
+returns = "Void"
+notes = "Writes every key atomically, then yields the value once; a failed write yields nothing."
+
+[[methods.common]]
+name = "bookmark"
+visibility = "public"
+signature = "func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark?"
+returns = "the stored bookmark or nil"
+notes = "Reads the Data and resolves the stale flag in one accessor; no path is returned."
+
+[[methods.common]]
+name = "save"
+visibility = "public"
+signature = "func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey)"
+returns = "Void"
+notes = "One atomic write per grant."
+
+[[methods.common]]
+name = "remove"
+visibility = "public"
+signature = "func remove(_ key: BookmarkKey)"
+returns = "Void"
+notes = "Removes one grant; a missing key is not an error."
+
+[dependency_injection]
+style = "constructor parameter: the suite and, in a test, a fresh suite"
+implementations = [
+    "the live store with the app's suite",
+    "a test store with a suite named per test",
+    "a fake for a feature test or a preview",
+]
+wiring = "AppDependencies builds the two live stores once and passes the ports"
+notes = """
+The suite is the store's only dependency. The app passes its own suite; a test passes a suite it
+creates and removes, so no test reads another test's values. A feature never constructs a store: it
+receives the port.
+"""
+
+[concurrency]
+isolation = "nonisolated; OSAllocatedUnfairLock guards every read and write"
+cancellation = "a consumer cancels its own stream task; the store holds none"
+sendable = "the class is compiler-checked Sendable via OSAllocatedUnfairLock (no @unchecked Sendable)"
+notes = """
+`OSAllocatedUnfairLock` is the concurrency story. Every read and every write runs under it, and the
+stream yields after the write, never inside it, so a consumer cannot deadlock the store by calling
+back. A store lives for the app's lifetime; a store per view is a finding.
+"""
+
+[imports]
+ordering = "alphabetical; Foundation and os, then {Project}CoreCommon"
+notes = """
+The store imports Foundation for `UserDefaults` and `os` for `OSAllocatedUnfairLock`, plus
+`{Project}CoreCommon` for `SecurityScopedBookmark`. It never imports Security or CryptoKit; the
+bookmark Data comes from the caller and is not encrypted by the app. It never imports SwiftUI or
+AppKit.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "never: a store names no SDK type"
+foundation = "Foundation for UserDefaults, Data and JSONEncoder; os for OSAllocatedUnfairLock"
+first_party = "{Project}CoreCommon for SecurityScopedBookmark, plus the contracts and constants of this target"
+test_only = "import Testing and @testable import {Project}CorePreferences"
+forbidden = "Security.framework, CryptoKit, a file path and a network type"
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/preferences/storage/"
+use_comment_structure = true
+elements = ["file", "struct", "method", "property"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Keys (one entry per key the store reads or writes)",
+    "Atomic Write (how a value is written and read back)",
+    "Bookmark Lifetime (how long a grant lives and what a stale one does)",
+    "Never (a UserDefaults use outside this folder and a stored path)",
+]
+notes = """
+The store's DocC names its port and its suite. `Keys:` lists every key and its value type.
+`Atomic Write:` is required on both stores and states the lock, the single write and the stream
+yield. `Bookmark Lifetime:` is required on the bookmark store and states the stale behaviour.
+"""
+
+[shape]
+responsibility = "the two ports' UserDefaults implementation"
+collaborators = "the injected suite, the key enums and the stream consumer"
+forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
+state = "the suite and one continuation; no cache"
+error_handling = "an unreadable value falls back to the default and is logged once"
+test_double = "a fresh suite, or the app's fakes"
+
+[testing]
+unit = "both stores are tested with a fresh suite: a round-trip, a missing key and a stale bookmark"
+snapshot = "a preview uses a fake store, not a suite"
+architecture = "PlacementTests checks declaration placement"
+review = "a UserDefaults use outside Storage/ or a stored path is a finding"
+
+[verification]
+architecture_test = "PlacementTests in {Project}ArchitectureTests"
+script = "macos/macos-app/scripts/check-boundaries.sh for an import edge"
+review = "a non-atomic bookmark or an agent value is a blocking finding"
+
+[test_expectations]
+files = [
+    "a preference round-trip and a missing key default",
+    "a bookmark round-trip and a stale bookmark",
+    "a write yields the new value exactly once",
+]
+
+[edge_cases]
+cases = [
+    "an empty suite returns the defaults",
+    "a half-written value is never visible because the write is under the lock",
+    "a bookmark for an unknown key returns nil",
+    "a stale bookmark returns isStale true and does not delete the data",
+    "a test suite is removed after the test, so no value leaks",
+    "a store read from a background task is safe",
+]
+notes = """
+The most common defect is a `UserDefaults.standard` read in a feature, which the architecture test
+catches. The second is a bookmark write that stores a path "for convenience". Both are review
+findings.
+"""
+
+[examples]
+output_example = """
+//
+// # UserDefaults Bookmark Store
+// The BookmarkStore implementation over the app's UserDefaults suite.
+//
+// ## Provides
+// - `UserDefaultsBookmarkStore`: the live bookmark store
+//
+// ## Related Files
+// - `../Contracts/BookmarkStore.swift`: the port it implements
+// - `../Constants/BookmarkKeys.swift`: the keys it reads
+//
+// ## Architecture Layer: Core Preferences
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}CorePreferences
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: macOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import os
+import {Project}CoreCommon
+
+/// The live bookmark store.
+///
+/// Purpose: Implements `BookmarkStore` over one injected `UserDefaults` suite guarded by
+/// `OSAllocatedUnfairLock`. It stores the bookmark Data by key, resolves the stale flag on read
+/// (marking revoked or corrupt bookmarks stale rather than silently returning `isStale: false`) and
+/// never stores a path. A missing key returns nil; a stale bookmark is reported, not deleted.
+///
+/// Keys:
+/// - `BookmarkKeys.receipts`: the receipt-export folder grant
+///
+/// Atomic Write: each save is one `set`; a read resolves the Data and
+/// the stale flag in one accessor.
+///
+/// Bookmark Lifetime: until the user removes the grant or the bookmark is stale; a stale bookmark
+/// offers a re-pick.
+///
+/// Never: a path beside the Data, a Security.framework call and a second suite.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
+    private let suite: OSAllocatedUnfairLock<UserDefaults>
+
+    public init(suite: UserDefaults = .standard) {
+        self.suite = OSAllocatedUnfairLock(uncheckedState: suite)
+    }
+
+    public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
+        suite.withLockUnchecked { suite in
+            guard let data = suite.data(forKey: key.value) else { return nil }
+            var isStale = false
+            do {
+                _ = try URL(
+                    resolvingBookmarkData: data,
+                    options: .withSecurityScope,
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &isStale,
+                )
+                return SecurityScopedBookmark(data: data, isStale: isStale)
+            } catch {
+                return SecurityScopedBookmark(data: data, isStale: true)
+            }
+        }
+    }
+
+    public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
+        suite.withLockUnchecked { suite in
+            suite.set(bookmark.data, forKey: key.value)
+        }
+    }
+
+    public func remove(_ key: BookmarkKey) {
+        suite.withLockUnchecked { suite in
+            suite.removeObject(forKey: key.value)
+        }
+    }
+}
+"""

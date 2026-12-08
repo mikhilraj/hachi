@@ -1,0 +1,125 @@
+# ============================================================
+# DESIGN RULE: Structured concurrency, main-actor default, cancellation to the SDK call
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 3, section 5, section 7.2,
+# section 8; the rule key list of the blueprint's section 7.2 and the Kotlin sibling's file shape.
+# The scope: binds = ["swift-app"] and an exclusion with its reason for every other registry id,
+# as L-110 and _cross_target.md section 7.2.1 require.
+
+[metadata]
+rule_id = "concurrency"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+binds = ["swift-app"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: ios/swift-app/ is a SwiftUI client, not the axum server"
+rust-sdk = "S-2, section 9.2: the core library is rust-sdk's; the app binds swift-sdk's products"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code; its Swift counterpart is this folder"
+c-lib = "L-77, section 9.2.4: the app never imports the C header; Swift binds through UniFFI"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "L-149: web/ is a browser workspace, not an iOS app"
+graphics = "L-150, L-154: the GPU stack is the graphics target's; the app only hosts GraphicsHostView"
+swift-sdk = "S-3, section 9.2: ios/swift-sdk/ is the SDK package; the app imports its product and never its sources"
+
+[rule]
+name = "Structured concurrency, main-actor default, cancellation to the SDK call"
+description = """
+UI targets are main-actor isolated by default; a background call is an explicit nonisolated
+decision. Only structured concurrency is used: async let, withTaskGroup, a .task modifier. The
+.task owns the lifetime and cancellation propagates to the SDK call; CancellationError is
+rethrown. Task.detached and DispatchQueue are banned. Models are Sendable, and every AsyncStream
+states its buffering policy. The SDK's two dispatch classes are respected: an abandoned read loses
+only the reply; a state-changing call runs to completion and its outcome arrives as an event.
+"""
+
+[cross_cutting]
+must_read = [
+  "../layer-dependencies.toml",
+  "../separation-of-concerns.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[rules]
+isolation = """
+defaultIsolation(MainActor.self) in a UI target; a nonisolated function is a documented decision
+"""
+structured = """
+async let, withTaskGroup, .task(id:); no Task.detached, no DispatchQueue, no OperationQueue
+"""
+cancellation = """
+the .task's cancellation reaches the surface call; CancellationError is rethrown and changes no state
+"""
+sendable = """
+a UiState, UiEvent, UiEffect and UiModel is Sendable; a non-Sendable value never crosses an isolation boundary
+"""
+streams = """
+every AsyncStream states .bufferingNewest, .bufferingOldest or .bufferingPolicy in its construction
+"""
+sdk_classes = """
+a read is abandonable; a state-changing call runs to completion and its result arrives as an event (L-29)
+"""
+
+[forbidden]
+items = ["Task.detached", "DispatchQueue.main.async", "runBlocking equivalents (a semaphore)", "an unstructured Task in a view body", "a stored Task in a UiState"]
+
+[checked_by]
+entries = """
+LayerDependenciesTests in {Project}ArchitectureTests scans for Task.detached, DispatchQueue and an unstructured Task in a view
+"""
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+read = "A cancelled loan read returns without a state change; the surface call is abandoned."
+write = "An approve call runs to completion even if the screen disappears; its outcome arrives on the loan stream."
+
+[enforcement]
+compliance_scan = "Scan every async function, .task, Task and stream in the app. Flag Task.detached, DispatchQueue, an unstructured Task in a view, a swallowed CancellationError, a non-Sendable state, and an AsyncStream without a buffering policy. Report each site."
+
+[quick_check]
+check = """
+✅ Is the target main-actor isolated by default?
+✅ Is only structured concurrency used?
+✅ Does cancellation reach the SDK call?
+✅ Is every model Sendable?
+✅ Does every AsyncStream state a buffering policy?
+"""
+
+[agent_instructions]
+before_writing = "Read this file and every must_read; apply the rule to the file you are about to write, not after it."
+when_reviewing = "Report the file, the line, the rule and the smallest fix; do not restate the rule in the finding."
+when_blocked = "Stop and report the missing input; never weaken the rule, and never edit _cross_target or another target's folder."
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests, or the rule's own scan"
+script = "ios/swift-app/scripts/check-manifests.sh or check-boundaries.sh where the rule is mechanical"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// Sources/{Project}FeatureRenewals/Screens/RenewalDetailRoute.swift
+.task {
+    await model.load()
+}
+.task {
+    // one consumer, scoped to the view's task
+    for await effect in model.effects {
+        switch effect {
+        case .openCheckout(let handoff): checkout.open(handoff)
+        case .dismiss: dismiss()
+        }
+    }
+}
+'''

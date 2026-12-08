@@ -1,0 +1,364 @@
+# ============================================================
+# CROSS-CUTTING RULE: External crates and the dependency firewall
+# ============================================================
+# Applies to: every Cargo.toml, every source file and xtask of graphics/ (graphics.md §2.3,
+# §5.1-§5.3, §5.5; P2, S-65). Every crate under graphics/crates/ ends strictly in
+# /{domain,application,infrastructure,presentation}. Driven third-party crates live strictly in
+# infrastructure/ crates behind domain/ ports; presentation frameworks live strictly in
+# presentation/ crates; thiserror is the one named exception allowed everywhere.
+# Source: graphics.md §5; stack/_cross_target/design-rules/organization/cross-workspace-owners.toml.
+
+[metadata]
+rule_id = "external-crates"
+layer = "cross_cutting"
+category = "dependencies"
+severity = "error"
+applies_to = ["core", "testing", "renderer", "binding", "xtask"]
+version = "1.0.0"
+binds = ["graphics"]
+
+[rule]
+name = "One DDD layer crate per external library, exact pins, and a short allow-list (S-65)"
+description = """
+No first-party file names a third-party crate except its designated DDD capability/layer crate
+(with thiserror as the single named exception across all layers):
+- shared-math-infrastructure (crates/shared/math/infrastructure/) owns glam and bytemuck behind
+  pure-std shared-math-domain ports (graphics-domain and graphics-application never import glam or
+  bytemuck)
+- vulkan-infrastructure (crates/vulkan/infrastructure/) owns ash (plus log behind debug-validation
+  for VK_EXT_debug_utils callbacks)
+- webgpu-infrastructure (crates/webgpu/infrastructure/) owns js-sys and web-sys, and is granted
+  wasm-bindgen-futures (for JsFuture on requestAdapter/requestDevice/device.lost/mapAsync and
+  spawn_local for the device.lost watch and the map observers)
+- metal-infrastructure (crates/metal/infrastructure/, later) owns objc2-metal
+- android-presentation (crates/android/presentation/) owns jni and ndk (plus android_logger and
+  shared log behind debug-validation)
+- webgpu-presentation (crates/webgpu/presentation/) owns wasm-bindgen (shared with webgpu-cdylib
+  solely for #[wasm_bindgen(start)]), and is granted wasm-bindgen-futures (for #[wasm_bindgen] pub
+  async fn create expansion)
+- shared-testing-infrastructure (crates/shared/testing/infrastructure/) owns png for tests
+- xtask (graphics/xtask/) owns png, naga and toml for the build
+Every other file uses first-party domain ports / application contracts and never names the
+external crate. Every version is an exact pin in graphics/Cargo.toml [workspace.dependencies].
+"""
+
+# ============================================================
+# OWNERS
+# ============================================================
+
+[owners]
+shared_math_infrastructure = "glam (vectors, matrices; [repr(C)] types) and bytemuck (Pod derives on GPU vertices and uniforms) gated behind shared-math-domain ports"
+graphics_domain_and_application = "std, thiserror and shared-math-domain only (criterion and proptest in dev only); zero third-party runtime crates"
+vulkan_infrastructure = """
+Owns ash (raw Vulkan, the loaded feature, ash::Entry::load) and Vulkan loader types. Its direct
+log dependency is optional and enabled only by debug-validation (debug-validation = ["dep:log"])
+for VK_EXT_debug_utils callbacks.
+"""
+android_presentation = """
+Owns jni (JNIEnv, RegisterNatives, direct ByteBuffer) and ndk (default features off,
+NativeWindow::from_surface). Its direct android_logger and log dependencies are optional and
+enabled only by debug-validation. The shipped graph excludes android-logger and may include log
+through jni.
+"""
+webgpu_infrastructure = "js-sys, web-sys (only the WebGPU, OffscreenCanvas, worker and console features; pinned exactly because its WebGPU API is unstable), and wasm-bindgen-futures (for JsFuture on requestAdapter, requestDevice, device.lost and mapAsync readback, and spawn_local for the device.lost watch and the map observers)"
+webgpu_presentation = "wasm-bindgen (the #[wasm_bindgen] export surface only; no web-sys, no js-sys) and wasm-bindgen-futures (solely for #[wasm_bindgen] pub async fn create(...) future_to_promise expansion)"
+webgpu_cdylib = "wasm-bindgen (composition root outside crates/, granted solely for #[wasm_bindgen(start)] in src/start.rs to register the factory hook)"
+shared_testing_infrastructure = "graphics-domain, graphics-application (with cpu-reference) and png; a dev-dependency only"
+xtask = "naga (WGSL front end and the SPIR-V, WGSL and later MSL back ends), png and toml (the size gate's parser of generated/artefacts.toml); std process calls to cargo ndk, wasm-bindgen and wasm-opt"
+no_second_owner = "Two crates naming the same third-party library is an owner violation outside the documented two-crate grants (png in shared-testing-infrastructure and xtask; log behind debug-validation in android-presentation and vulkan-infrastructure; wasm-bindgen in webgpu-presentation and webgpu-cdylib; wasm-bindgen-futures in webgpu-presentation and webgpu-infrastructure; criterion/proptest dev-only in graphics-domain and graphics-application); the fix is to route through the owning capability crate's facade"
+
+[versions]
+pin = "An exact number, written once in [workspace.dependencies]; a member inherits it with { workspace = true }. No caret, tilde, latest, git, branch or path outside graphics/"
+checked = "Every pin was checked on 27th-Oct-2026 at generation time (L-107 approach) and carries its date in the manifest comment; a bump is a review item"
+outputs = "A naga bump regenerates the committed shader outputs (just build-graphics-shaders) and commits them in the same change (D11). A wasm-bindgen bump commits no output: the wasm package under web/packages/wasm-graphics/pkg/ is git-ignored (generated.toml), so the same change rebuilds it with just build-graphics-web and passes its cargo xtask size-gate"
+
+# ============================================================
+# THE BANNED LIST (§5.3)
+# ============================================================
+
+[banned]
+gpu_abstraction = "wgpu, wgpu-*, gfx-hal, glow, glutin, vulkano (L-150: direct GPU APIs only, never a cross-platform GPU layer)"
+windowing = "winit, raw-window-handle (the host owns the window; the renderer never creates one)"
+async_runtime = "tokio, async-std (there is no async runtime; the render thread is a platform thread and the readback is polled)"
+networking = "reqwest, hyper and any HTTP, WebSocket or gRPC client (there is no client at all, graphics.md §1, §9.1)"
+serde = "any serde crate in a shipped dependency graph (the normal and build dependencies of the shipped crates and the two cdylib roots): the scene codec is hand-written and versioned (§10.4), and the contracts serde gates are not reachable here. A dev-only tool may pull serde transitively (criterion needs serde and serde_json); it stays legal because the owner check still confines criterion to the dev manifests of graphics-domain and graphics-application. The scan matches serde as a package identity (a direct dependency's package name as cargo metadata reports it, whatever its key's quoting, dotted form or rename; a node of the shipped graph; or a crate path, use alias or extern crate in a source), never as a feature name: xtask's direct toml entry enables toml's \"serde\" feature for the size gate's parser (dependency_owner.toml [owners] toml), a [features] entry named serde names no package, and xtask is outside the shipped graph"
+ffi_generators = "uniffi, cbindgen (the Android seam is JNI, L-155; no other FFI generator is used)"
+repo_crates = "any crate of sdk/, backend/, contracts/, desktop/ or c/, as a path entry or a package name; graphics/ has no path dependency outside its workspace (§9.3): a path dependency is a workspace member only when it resolves to a member's directory, so an outside package named like a member (xtask) is no member and its path is a violation"
+shader_tools = "shaderc, glslc, spirv-val, or naga in a shipped crate or anywhere in the shipped graph (naga is xtask's build tool, D10, granted to xtask's direct dependencies alone)"
+shader_language = "GLSL, HLSL, hand-written MSL or SPIR-V assembly (the one source is WGSL, L-154)"
+why = """
+cargo xtask check scans the list over direct dependencies, all root [workspace.dependencies] pins
+and the shipped graph. The graph scan also blocks naga and android-logger and runs cargo tree
+-e normal,build --target all from each shipped member present. The [banned] table in
+folder-structures/dependency_owner.toml mirrors the list. The cross-target rule checks its own
+groups over graphics' roots and root pins.
+"""
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+xtask = """
+cargo xtask check applies dependency-owners.toml grants to each crate's direct normal, build and
+dev dependencies by package identity from cargo metadata, including renames and quoted or dotted
+keys. It identifies members by manifest directory and fails any path outside the workspace.
+Criterion and proptest stay in the owning dev manifests. Direct log and android_logger dependencies
+must be optional and enabled only by debug-validation. Dependency entries and other features
+must leave debug-validation disabled. Every root [workspace.dependencies] pin is checked against
+the banned list. Each crate under crates/ ends in /{domain,application,infrastructure,presentation}.
+The shipped graph scan uses cargo tree -e normal,build --target all from every shipped member
+cargo metadata lists (an Android-only adoption has no WebGPU crates). It checks the banned list
+transitively, plus naga and android-logger. Dev-only graphs such as criterion's serde are outside
+the shipped scan. A finding or failed cargo tree fails the check.
+"""
+clippy = "the workspace lints of §5.4 apply to every crate; an unowned import is a compile error only when the facade hides it, so the owner check is the gate"
+compliance_scan = '''
+# One program over graphics/, run from the repository root with cargo and python3 (3.11 or later,
+# for tomllib); every printed line is a hit, and it exits 1 on a hit or a failed cargo call.
+# 1. The direct dependencies as Cargo reads them (cargo metadata --no-deps, nothing resolved): one
+#    package identity per entry, whatever its key's quoting ("serde" = "1"), a dotted key
+#    (toml.workspace = true), a dependency table or a rename in either quote style
+#    (json = { package = 'serde_json' }); a feature is no dependency ([features] serde = []). A
+#    workspace member is known by its manifest's directory, never by its name, so a path
+#    dependency anywhere else (an outside package named xtask included) is a hit. Otherwise a hit
+#    is a banned package, a third-party one outside its owner crates (dependency_owner.toml
+#    [owners]) or with no owner, criterion or proptest outside dev, or log or android_logger that
+#    is not optional and enabled by debug-validation alone. A dependency entry or another feature
+#    enabling debug-validation directly or indirectly is also a hit.
+# 2. The root [workspace.dependencies], used or not: a banned package identity (a renamed pin by
+#    its package key) or a path outside the workspace.
+# 3. The banned packages as Rust code names them, in any source: a crate path (serde_json::...), a
+#    use alias (use serde_json as json;), a use of the crate or an extern crate, matched on tokens
+#    across lines, with comments, strings and character literals skipped.
+# 4. No banned package identity (including transitive serde), naga or android-logger in the
+#    shipped normal and build graphs: cargo tree from all members except xtask and the dev-only
+#    shared-testing-infrastructure, so an Android-only or a web-only workspace scans the members
+#    it has, and a failed cargo tree is a hit, never an empty graph. xtask's graph (naga, toml's
+#    serde) and the dev-only graphs (criterion's serde) are outside it; check 1 confines both.
+python3 - graphics <<'PY'
+import json, os, re, subprocess, sys, tomllib
+root = sys.argv[1]
+OWNERS = {
+    "glam": ["shared-math-infrastructure"], "bytemuck": ["shared-math-infrastructure"],
+    "ash": ["vulkan-infrastructure"], "objc2-metal": ["metal-infrastructure"],
+    "jni": ["android-presentation"], "ndk": ["android-presentation"],
+    "android_logger": ["android-presentation"],
+    "log": ["android-presentation", "vulkan-infrastructure"],
+    "js-sys": ["webgpu-infrastructure"], "web-sys": ["webgpu-infrastructure"],
+    "wasm-bindgen": ["webgpu-presentation", "webgpu-cdylib"],
+    "wasm-bindgen-futures": ["webgpu-presentation", "webgpu-infrastructure"],
+    "png": ["shared-testing-infrastructure", "xtask"], "naga": ["xtask"], "toml": ["xtask"],
+    "criterion": ["graphics-domain", "graphics-application"],
+    "proptest": ["graphics-domain", "graphics-application"],
+}
+BANNED = (r"wgpu(-[a-z-]+)?|gfx-hal|glow|glutin|winit|raw-window-handle|vulkano|tokio"
+          r"|async-std|reqwest|hyper|serde(-[a-z-]+)?|uniffi|cbindgen|shaderc")
+SHIPPED = BANNED + "|naga|android-logger"
+NON_PATH_KW = {
+    "as", "async", "break", "const", "continue", "dyn", "else", "enum", "extern", "fn", "for", "if",
+    "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static",
+    "struct", "trait", "type", "unsafe", "use", "where", "while", "yield",
+}
+TOKEN = re.compile(r"""(?P<line>//[^\n]*)|(?P<block>/\*)|(?P<raw>(?:br|cr|r)(?P<hashes>#*)")"""
+                   r"""|(?P<text>[bc]?"(?:[^"\\]|\\.)*")|(?P<char>b?'(?:[^'\\\n]|\\[^\n]+?)')"""
+                   r"""|r#(?P<rawid>\w+)|(?P<id>[A-Za-z_]\w*)|(?P<path>::)|(?P<other>\S)""", re.S)
+hits = set()
+
+
+def banned(name, pattern=BANNED):
+    return re.fullmatch(pattern, name.replace("_", "-")) is not None
+
+
+def cargo(*args):
+    run = subprocess.run(["cargo", *args, "--manifest-path", os.path.join(root, "Cargo.toml")],
+                         capture_output=True, text=True)
+    if run.returncode != 0:
+        error = next((line for line in run.stderr.splitlines() if line.startswith("error")), "")
+        hits.add(f"cargo {args[0]} failed (exit {run.returncode}): {error}")
+        return None
+    return run.stdout
+
+
+def reach(features, start):
+    seen, todo = set(), [start]
+    while todo:
+        name = todo.pop()
+        if name in features and name not in seen:
+            seen.add(name)
+            todo += [v for v in features[name] if "/" not in v and not v.startswith("dep:")]
+    return seen
+
+
+def tokens(text):
+    at, line = 0, 1
+    while match := TOKEN.search(text, at):
+        line += text.count("\n", at, match.start())
+        at, kind = match.end(), match.lastgroup
+        if kind == "block":
+            depth = 1
+            while depth and at < len(text):
+                depth += text.startswith("/*", at) - text.startswith("*/", at)
+                at += 2 if text.startswith(("/*", "*/"), at) else 1
+        elif kind == "raw":
+            end = text.find('"' + match.group("hashes"), at)
+            at = len(text) if end < 0 else end + 1 + len(match.group("hashes"))
+        elif kind not in ("line", "text", "char"):
+            yield match.group(kind), line
+        line += text.count("\n", match.start(), at)
+
+
+def scan_use(found, start, path):
+    root_brace = []
+    item_start = True
+    for at in range(start, len(found)):
+        word, line = found[at]
+        if word in (";", ")", "]"):
+            return at
+        if word == "{":
+            # Only an unqualified group at a root item start contains more crate roots.
+            root_brace.append(item_start and (not root_brace or root_brace[-1]))
+            item_start = True
+        elif word == "}":
+            if not root_brace:
+                return at
+            root_brace.pop()
+            item_start = False
+        elif word == ",":
+            item_start = True
+        elif word != "::":
+            if item_start and (not root_brace or root_brace[-1]) and banned(word):
+                hits.add(f"{path}:{line}: {word}")
+            item_start = False
+    return len(found)
+
+
+meta = cargo("metadata", "--format-version", "1", "--no-deps")
+if meta is None:
+    print(*hits, sep="\n")
+    sys.exit(1)
+packages = json.loads(meta)["packages"]
+members = {os.path.dirname(os.path.realpath(p["manifest_path"])) for p in packages}
+for package in packages:
+    features = package["features"]
+    for feat in features:
+        if feat != "debug-validation" and any(
+            v == "debug-validation" or v.endswith("/debug-validation")
+            for f in reach(features, feat) for v in features.get(f, [])
+        ):
+            hits.add(f"{package['name']}: feature {feat} enables debug-validation")
+    for dep in package["dependencies"]:
+        name, kind, key = dep["name"], dep["kind"] or "normal", dep["rename"] or dep["name"]
+        renamed = f" as {key}" if dep["rename"] else ""
+        where = f"{package['name']}: {kind} dependency {name}{renamed}"
+        if dep.get("path"):
+            if os.path.realpath(dep["path"]) not in members:
+                hits.add(f"{where}: a path outside the workspace")
+            if "debug-validation" in dep.get("features", []):
+                hits.add(f"{where}: enables debug-validation")
+            continue
+        if name == "thiserror":
+            continue
+        owners, dev_only = OWNERS.get(name, []), name in ("criterion", "proptest")
+        if banned(name) or package["name"] not in owners or (dev_only and kind != "dev"):
+            hits.add(where)
+        elif name in ("log", "android_logger"):
+            enabling = {f for f, values in features.items()
+                        if any(v == "dep:" + key or v.split("/")[0] == key for v in values)}
+            if not dep["optional"] or enabling != {"debug-validation"}:
+                hits.add(f"{where}: not optional behind debug-validation alone")
+with open(os.path.join(root, "Cargo.toml"), "rb") as manifest:
+    pins = tomllib.load(manifest).get("workspace", {}).get("dependencies", {})
+for key, pin in pins.items():
+    table = pin if isinstance(pin, dict) else {}
+    if banned(table.get("package", key)):
+        hits.add(f"[workspace.dependencies] {key}: banned package {table.get('package', key)}")
+    if "path" in table and os.path.realpath(os.path.join(root, table["path"])) not in members:
+        hits.add(f"[workspace.dependencies] {key}: a path outside the workspace")
+for folder, dirs, files in os.walk(root):
+    dirs[:] = [d for d in dirs if d != "target"]
+    for file in (f for f in files if f.endswith(".rs")):
+        path = os.path.join(folder, file)
+        with open(path, encoding="utf-8") as source:
+            found = list(tokens(source.read()))
+        use_end = -1
+        for at, (word, line) in enumerate(found):
+            if at <= use_end:
+                continue
+            ahead = found[at + 1:at + 5] + [("", line)] * 4
+            if word == "use" and re.fullmatch(r"\w+|::|\{|\*", ahead[0][0]):
+                use_end = scan_use(found, at + 1, path)
+                continue
+            extern = word == "crate" and at > 0 and found[at - 1][0] == "extern"
+            if extern and banned(ahead[0][0]):
+                hits.add(f"{path}:{ahead[0][1]}: {ahead[0][0]}")
+            alias = ahead[0][0] == "as" and re.fullmatch(r"\w+", ahead[1][0])
+            alias = alias and ahead[2][0] in (";", ",", "}")
+            qualified = (
+                at >= 2 and found[at - 1][0] == "::" and re.fullmatch(r"\w+", found[at - 2][0])
+                and found[at - 2][0] not in NON_PATH_KW
+            )
+            if not qualified and banned(word) and (ahead[0][0] == "::" or alias):
+                hits.add(f"{path}:{line}: {word}")
+roots = [arg for p in packages if p["name"] not in ("xtask", "shared-testing-infrastructure")
+         for arg in ("-p", p["id"])]
+graph = cargo("tree", "-e", "normal,build", "--target", "all", "--prefix", "none",
+              "--format", "{p}", *roots) if roots else ""
+for node in set((graph or "").splitlines()):
+    if banned(node.split(" ")[0], SHIPPED):
+        hits.add(f"shipped graph: {node}")
+if hits:
+    print(*sorted(hits), sep="\n")
+sys.exit(1 if hits else 0)
+PY
+'''
+[quick_check]
+check = """
+- Does every crate under graphics/crates/ end in
+  /{domain,application,infrastructure,presentation} (S-65)?
+- Does every third-party name resolve to its single owning capability/layer crate?
+- Is every version exact and written once in [workspace.dependencies]?
+- Are naga and png confined to xtask and shared-testing-infrastructure?
+- Are glam/bytemuck only in shared-math-infrastructure, ash only in vulkan-infrastructure, and
+  jni/ndk/android_logger only in android-presentation?
+- Is log a direct dependency only in android-presentation and vulkan-infrastructure?
+- Are web-sys/js-sys only in webgpu-infrastructure, wasm-bindgen only in webgpu-presentation and
+  webgpu-cdylib, and wasm-bindgen-futures only in webgpu-presentation and webgpu-infrastructure?
+- Are log and android_logger optional dependencies only debug-validation enables, off by default?
+- Do root pins exclude [banned] packages?
+- Does the shipped graph exclude [banned] packages, naga and android-logger?
+"""
+
+[example]
+code = '''
+// BAD: a renderer names the platform presentation crate.
+// graphics/crates/vulkan/infrastructure/Cargo.toml: jni = "0.21"
+
+// GOOD: the renderer implements the graphics-domain Renderer port.
+// graphics/crates/vulkan/infrastructure/src/renderer/vulkan_renderer.rs
+use graphics_domain::frame::FrameOutput;
+use graphics_domain::render::{FrameStatus, Renderer};
+
+// GOOD: the presentation crate owns jni and depends only on graphics-application.
+// graphics/crates/android/presentation/Cargo.toml
+graphics-application = { workspace = true }
+jni = { workspace = true }
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §2.3 and §5",
+  "folder-structures/dependency_owner.toml",
+  "stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+]
+do = [
+  "route every third-party library through its one DDD capability/layer crate",
+  "add the owner row and the exact pin together",
+  "regenerate a committed output when its tool changes",
+]
+never = [
+  "name a third-party crate outside its owning layer crate",
+  "create a flat crate under graphics/crates/",
+  "add wgpu, a windowing crate, an async runtime or a network client",
+  "ship naga or a second shader tool",
+]

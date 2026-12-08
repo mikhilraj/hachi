@@ -1,0 +1,2636 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "value_objects"
+layer = "domain"
+description = "Immutable value objects and the pure computations the SDK keeps in the domain: OutlineBuilder (ScreenSnapshot -> ShelfListing), FieldClassifier, Redactor, StepBudget, RouteKey, Decision, StepContext, PlaceholderMap, GridSpec, CheckoutHandoff and the rest"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One value object per file: models/value_objects/{value_object_name}.rs ->
+# {ValueObjectName}, re-exported from models/value_objects/mod.rs. A pure
+# computation (OutlineBuilder::build, FieldClassifier::classify,
+# Redactor::redact, ScreeningPolicy::verdict) lives in the value object that
+# owns it; the fingerprint is application work (FingerprintMapper) because
+# its digest comes from the shared-hash-domain port.
+name_pattern = "{ValueObjectName}"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# Domain crates: std/core/alloc + thiserror + shared_kernel_domain +
+# shared_api_domain + lower shared crates only. NO serde derives on domain
+# types. A value object that wraps a small Copy value derives Copy; one that
+# holds a Vec or a String does not. Hash only where every field is Hash.
+standard = ["Debug", "Clone", "PartialEq", "Eq"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "validated"
+constructor_returns = "Result<Self, {Aggregate}Error>"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({params}) -> Result<Self, {Aggregate}Error>"
+description = "Creates the value object from validated values; a computation type (OutlineBuilder, Redactor) has an infallible new or no state at all"
+
+[[methods.common]]
+name = "value"
+visibility = "pub"
+signature = "pub fn value(&self) -> &{InnerType}"
+description = "Returns the wrapped value for a newtype value object; a computation type exposes its one operation instead"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain,
+# shared_api_domain and lower shared crates. Format checks are hand-written
+# (no regex); a check too strict for the domain belongs in the application
+# validators. Money is shared_kernel_domain::Money (integer minor units + currency),
+# never f64 or Decimal. A computation reads no clock, no store and no network.
+[imports]
+std = []
+external = ["shared_api_domain::{Bounds, ElementRole, FieldClass, OutlineEntry, ShelfListing, UntrustedText}", "shared_kernel_domain::Timestamp"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use shared_screen_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/models/value_objects/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/screen/domain/src/models/value_objects/outline_builder.rs
+//
+// One value object per file, re-exported from models/value_objects/mod.rs:
+//     pub mod outline_builder;
+//     pub use outline_builder::OutlineBuilder;
+//
+// A pure computation lives in the value object that owns it. OutlineBuilder
+// reads the [api] ShelfListing types and writes them; it never touches the
+// store, the gateway or a clock.
+
+use shared_api_domain::{
+    ElementRole, FieldClass, OutlineEntry, ShelfListing, UntrustedText,
+};
+
+use crate::constants::{DEVICE_MAX_OUTLINE_BYTES, DEVICE_MAX_OUTLINE_ENTRIES};
+use crate::errors::ScreenSnapshotError;
+use crate::models::aggregates::ScreenSnapshot;
+use crate::models::entities::UiNode;
+
+/*
+Purpose: OutlineBuilder turns a bounded accessibility tree into the compact ShelfListing the
+decision request carries: at most DEVICE_MAX_OUTLINE_ENTRIES entries and DEVICE_MAX_OUTLINE_BYTES
+of text, each entry labelled with its ElementRole and FieldClass. It is the screen module's pure
+computation, called once per step after the tree is read. It copies a short line per node, never
+the node's whole text, and it stops at the byte cap instead of truncating a line mid-character.
+The [api] ShelfListing and OutlineEntry are imported; the builder only fills them.
+
+Computation Rules:
+- One entry per included node, in tree order, so the label is deterministic
+- A line is the node's text, trimmed and bounded to MAX_OUTLINE_TEXT_CHARS
+- The byte cap is checked before a line is appended; the entry that would cross it is skipped
+- A node with no text is still included when it is actionable, so its target stays addressable
+
+Business Implications:
+- The backend sees a compact, deterministic screen, not the full tree
+- A secret field's class travels with its entry, so the backend's emission check can refuse it
+- A byte cap bounds the decision request and the encrypted cache
+
+Usage Context:
+- RunCirculationApplicationService, after read_screen and before the decision stage
+- Golden outline fixtures compared byte for byte
+  (fixtures/screens/{app_package}/{screen}.outline.txt)
+
+Methods Overview:
+`build()`: returns the bounded outline for a snapshot, or ScreenSnapshotError
+`new()`: creates the stateless builder
+
+Generics: None
+Lifetimes: The returned outline owns its strings; the borrow of the snapshot ends with the call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Default)]
+pub struct OutlineBuilder;
+
+/*
+Purpose: Inherent impl of OutlineBuilder. The builder is stateless, so `new` is trivial; `build`
+is the one computation. It walks the tree once, copies a bounded line per entry, fills the role
+and field class, and stops at the byte cap. The tree is already bounded, so the walk is bounded
+too.
+
+Construction Rules:
+- `new` returns the stateless builder; it cannot fail
+- `build` never mutates the snapshot and never allocates beyond the caps
+
+Methods Overview:
+`new()`: returns Self
+`build()`: walks the tree and returns the ShelfListing
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl OutlineBuilder {
+    /*
+    Purpose: Creates the stateless builder. One instance is built in the screen wiring and shared;
+    the type holds no data, so the constructor exists only to keep the type's shape uniform.
+
+    Returns: Self
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new() -> Self {
+        Self
+    }
+
+    /*
+    Purpose: Builds the bounded ShelfListing for one snapshot. It walks the tree in order, copies
+    each included node's trimmed text into an OutlineEntry with its role and field class, and
+    stops before an entry would cross the byte cap. It is deterministic: the same snapshot always
+    yields the same outline, which is why the golden fixtures compare byte for byte.
+
+    Parameters:
+    - `snapshot: &ScreenSnapshot`: the tree and fingerprint read from the host
+
+    Returns:
+    Ok(ShelfListing) with 0 to DEVICE_MAX_OUTLINE_ENTRIES entries, or
+    Err(ScreenSnapshotError::OutlineOverflow) when the builder cannot produce a valid outline.
+
+    Error Handling: The overflow error is the only failure; the caps are checked before a write,
+    so the result is never a partially written line.
+
+    Side Effects: None - pure over the snapshot
+
+    Pre/Post Conditions:
+    Pre: the snapshot's tree is within DEVICE_MAX_TREE_NODES and DEVICE_MAX_TREE_DEPTH
+    Post: the outline's entries and bytes are within the device caps
+
+    Performance: O(nodes) with at most 120 entries and 6 KiB of text; no allocation beyond the
+    outline itself
+
+    Thread Safety: Takes &self and &ScreenSnapshot; safe to call concurrently
+
+    Testing Support: Golden fixtures assert the exact outline text and entry count
+
+    Visibility: pub - RunCirculationApplicationService calls it through the screen wiring.
+
+    Panics: None - indices and lengths are checked
+
+    Generics: None
+    Lifetimes: The returned outline owns its strings.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn build(&self, snapshot: &ScreenSnapshot) -> Result<ShelfListing, ScreenSnapshotError> {
+        let mut entries = Vec::with_capacity(DEVICE_MAX_OUTLINE_ENTRIES);
+        let mut bytes = 0_usize;
+
+        for node in snapshot.tree().iter_in_tree_order() {
+            if entries.len() >= DEVICE_MAX_OUTLINE_ENTRIES {
+                break;
+            }
+
+            let line = copy_line(node);
+            let line_bytes = line.expose_for_projection().len();
+            if bytes.saturating_add(line_bytes) > DEVICE_MAX_OUTLINE_BYTES {
+                break;
+            }
+
+            let role: ElementRole = node.role();
+            let field_class: FieldClass = snapshot.field_class(node.id());
+            entries.push(OutlineEntry::new(
+                node.id(),
+                role,
+                line,
+                field_class,
+                node.bounds(),
+            ));
+            bytes = bytes.saturating_add(line_bytes);
+        }
+
+        ShelfListing::new(entries, snapshot.fingerprint())
+            .map_err(|_| ScreenSnapshotError::OutlineOverflow)
+    }
+}
+
+/// Copies one bounded line from a node: trimmed text, cut at MAX_OUTLINE_TEXT_CHARS
+/// on a character boundary; a node with no text contributes its role name instead.
+fn copy_line(node: &UiNode) -> UntrustedText {
+    match node.text() {
+        Some(text) => UntrustedText::new(text.expose_for_projection().chars()
+            .take(shared_api_domain::MAX_OUTLINE_TEXT_CHARS).collect()),
+        None => UntrustedText::new(role_name(node.role()).to_owned()),
+    }
+}
+
+/// Returns the lowercase name of a role for a textless node's line.
+fn role_name(role: ElementRole) -> &'static str {
+    match role {
+        ElementRole::Button => "button",
+        ElementRole::EditText => "text field",
+        ElementRole::Image => "image",
+        ElementRole::Text => "text",
+        ElementRole::Checkbox => "checkbox",
+        ElementRole::Switch => "switch",
+        ElementRole::Spinner => "spinner",
+        ElementRole::Other => "element",
+    }
+}
+
+// crates/shared/step/domain/src/models/value_objects/step_budget.rs
+
+/*
+Purpose: StepBudget is the remaining number of observe-decide-act iterations a device run may
+execute. It is a small mutable value object held inside CirculationRun: each finished step consumes
+one
+unit, and the run ends as BudgetExhausted when the count reaches zero. It is separate from
+MAX_STEPS_PER_TASK because the device budget is tighter (DEVICE_MAX_STEPS_PER_RUN) and because a
+run may be resumed with less budget than it started with.
+
+Invariants:
+- remaining never increases and never goes below zero
+- exhausted() is true exactly when remaining == 0
+
+Business Implications:
+- A looping screen cannot run a task's battery down
+- A resumed run carries the remaining budget, not a fresh one
+- The budget is reported to the backend in DecisionRequestDto.budget_remaining
+
+Usage Context:
+- CirculationRun::new, which receives the application's DEFAULT_STEP_BUDGET or the task's plan
+- RunCirculationApplicationService, which checks exhausted() before each iteration
+
+Methods Overview:
+`new()`: builds a budget with a maximum
+`remaining()`: returns the remaining units
+`consume()`: takes one unit, false when none is left
+`exhausted()`: true when none is left
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepBudget {
+    /// The units left; never above the maximum it was built with
+    remaining: u32,
+}
+
+impl StepBudget {
+    /// Builds a budget with `max` units; a zero budget is exhausted at once.
+    pub fn new(max: u32) -> Self {
+        Self { remaining: max }
+    }
+
+    /// Returns the units left.
+    pub fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    /// Takes one unit; returns false when none is left, leaving the budget at zero.
+    pub fn consume(&mut self) -> bool {
+        match self.remaining.checked_sub(1) {
+            Some(next) => {
+                self.remaining = next;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Returns true when no unit is left.
+    pub fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+}
+
+// crates/rules/domain/src/models/value_objects/redactor.rs
+
+use shared_api_domain::{PiiClass, UntrustedText};
+use shared_step_domain::{PlaceholderMap, Redaction};
+
+/*
+Purpose: Redactor is the policy module's pure redaction computation: it maps a PiiClass to a
+Placeholder, replaces a secret with the literal <SECRET> (irreversible, no mapping kept), and
+tokenises a task identifier to a numbered placeholder recorded in the task's PlaceholderMap. It
+also de-tokenises an incoming action's placeholders just before execution. It reads no store and
+performs no I/O: the caller owns the map, which lives inside CirculationRun and is persisted by
+CirculationRunRepository for the task's lifetime. The same computation runs at the outbound
+redaction
+point and at the inbound de-tokenisation point, so both sides agree.
+
+Computation Rules:
+- A secret class (every class of the product's `is_secret` group) becomes <SECRET> and is never
+  mapped
+- A tokenisable class (every class of the product's `is_task_identifier` group) becomes <CLASS_N>,
+  recorded once per
+  distinct value in the map
+- De-tokenisation replaces only placeholders the map knows; an unknown one is left as text
+
+Business Implications:
+- A secret never leaves the device in a request, a log, an event or a screenshot label
+- A phone or member card number stays usable inside the task without being sent in clear
+- The mapping is released when the task ends or the store is wiped
+
+Usage Context:
+- RedactOutboundApplicationService, which implements RedactionService over this type
+- RunCirculationApplicationService, before a decision request and before perform
+- Policy fixtures per language, which assert the redacted text
+
+Methods Overview:
+`redact()`: returns the placeholder (or <SECRET>) for a value and records a token in the map
+`detokenise()`: replaces known placeholders in a text with their values
+
+Generics: None
+Lifetimes: The returned placeholder owns its text; the map is borrowed mutably.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Redactor;
+
+impl Redactor {
+    /// Raw text without a product classification is secret by default.
+    pub fn redact_unclassified(&self, text: &str) -> String {
+        if text.is_empty() { String::new() } else { "<redacted>".to_owned() }
+    }
+
+    /// Creates the stateless redactor; it holds no mapping of its own.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /*
+    Purpose: Replaces one value with its placeholder according to its PiiClass, recording a
+    tokenisable value in the caller's map. A secret is replaced with <SECRET> and no mapping is
+    kept; a tokenisable value gets <CLASS_N>, with N the next free number for that class. A value
+    whose class is not PII is returned unchanged as a placeholder-shaped value.
+
+    Parameters:
+    - `value: &UntrustedText`: the value to redact
+    - `class: PiiClass`: the class the PII tables assigned
+    - `map: &mut PlaceholderMap`: the task's placeholder map, owned by CirculationRun
+
+    Returns:
+    A Placeholder whose text is <SECRET> for a secret class, <CLASS_N> for a tokenisable one, or
+    the original text for PiiClass::None.
+
+    Error Handling: Infallible: the computation is deterministic over its arguments.
+
+    Side Effects: Records a token in `map` for a tokenisable value; never records a secret.
+
+    Pre/Post Conditions:
+    Pre: the class came from the PII pattern tables, not from a model
+    Post: a secret value appears in no field of the map
+
+    Performance: O(length of the value) plus one map lookup
+
+    Thread Safety: Takes &self; `map` is borrowed mutably, so the caller serializes it
+
+    Testing Support: Table tests assert <SECRET> for each secret class and a stable <PHONE_1> for
+    the same phone twice
+
+    Visibility: pub - RedactOutboundApplicationService calls it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The map borrow lives for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn redact(
+        &self,
+        value: &UntrustedText,
+        class: PiiClass,
+        map: &mut PlaceholderMap,
+    ) -> Redaction {
+        if class.is_secret() {
+            return Redaction::Secret;
+        }
+        if !class.is_task_identifier() {
+            return Redaction::Verbatim(value.clone());
+        }
+        map.intern(class, value).map(Redaction::Token).unwrap_or(Redaction::Secret)
+    }
+
+    /*
+    Purpose: Replaces every placeholder the map knows in a text with its stored value, just before
+    an action's text is typed into a real field. It walks the text once, matches <CLASS_N> tokens
+    against the map, and copies everything it does not know unchanged. It never invents a value.
+
+    Parameters:
+    - `text: &str`: the text that may contain placeholders
+    - `map: &PlaceholderMap`: the task's map, read-only here
+
+    Returns:
+    A String with every known placeholder replaced; an unknown token stays as it is.
+
+    Error Handling: Infallible
+
+    Side Effects: None
+
+    Performance: O(text length × tokens), with the map's bounded size
+
+    Thread Safety: Takes &self and &PlaceholderMap; safe to call concurrently
+
+    Testing Support: A map with <PHONE_1> and an input calling it twice yields the phone twice
+
+    Visibility: pub - RunCirculationApplicationService calls it before perform.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn detokenise(&self, text: &str, map: &PlaceholderMap) -> String {
+        map.expand(text)
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE GATEWAY AND STEP VALUE OBJECTS
+# ============================================================
+[examples.gateway_and_step_values]
+example = """
+// crates/shared/common/domain/src/models/value_objects/route_key.rs
+use shared_api_domain::{AppPackage, AppVersionCode, ScreenFingerprint};
+
+/*
+Purpose: RouteKey is the recall key of a received route: the app package, its version code and the
+screen fingerprint the route was verified for. It is a value object with no identity of its own;
+two keys with the same three values are equal, and the repository addresses a route by it. The
+three parts are [api] values, so construction is infallible. AppPackage wraps a String, so RouteKey
+is Clone (not Copy).
+
+Fields:
+- app_package: the [api] app package
+- app_version_code: the [api] version code
+- fingerprint: the [api] screen fingerprint
+
+Business Implications:
+- A route is recalled only for the exact app, version and screen it was verified for
+- No locally learned route key exists: the key only addresses a verified route
+
+Usage Context:
+- ReceivedRouteRepository::find_by_key and delete
+- ReceivedRoute and the route mapper
+
+Methods Overview:
+`from_parts()`: stores the three validated [api] values
+`app_package()`, `app_version_code()`, `fingerprint()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RouteKey {
+    /// The [api] app package
+    app_package: AppPackage,
+
+    /// The [api] app version code
+    app_version_code: AppVersionCode,
+
+    /// The [api] screen fingerprint
+    fingerprint: ScreenFingerprint,
+}
+
+impl RouteKey {
+    /// Builds a key from the three already-validated [api] values.
+    pub fn from_parts(
+        app_package: AppPackage,
+        app_version_code: AppVersionCode,
+        fingerprint: ScreenFingerprint,
+    ) -> Self {
+        Self {
+            app_package,
+            app_version_code,
+            fingerprint,
+        }
+    }
+
+    /// Returns the app package.
+    pub fn app_package(&self) -> &AppPackage {
+        &self.app_package
+    }
+
+    /// Returns the app version code.
+    pub fn app_version_code(&self) -> AppVersionCode {
+        self.app_version_code
+    }
+
+    /// Returns the screen fingerprint.
+    pub fn fingerprint(&self) -> ScreenFingerprint {
+        self.fingerprint
+    }
+}
+
+// crates/shared/step/domain/src/models/value_objects/route_scope.rs
+use shared_kernel_domain::{LoanId, PlanStepId};
+
+/*
+Purpose: RouteScope is the binding of one route lookup to one task and one step. RouteService
+answers only for the verified route of the offered scope; the free (package, version, fingerprint)
+recall and the local recording path are removed. It compares by its two values only, and it has no
+id field.
+
+Fields:
+- loan_id: the backend task
+- step_id: the plan step in that task
+
+Business Implications:
+- A route can never be replayed for another task or another step
+- The step's route is dropped at step end or task end
+
+Usage Context:
+- RouteService::next_step and ReceivedRouteRepository::find_for_step
+- RouteVerificationContext
+
+Methods Overview:
+`new()`: stores the task and step
+`loan_id()`, `step_id()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouteScope {
+    /// The backend task
+    loan_id: LoanId,
+
+    /// The plan step in that task
+    step_id: PlanStepId,
+}
+
+impl RouteScope {
+    /// Binds one route lookup to one task and one step.
+    pub fn new(loan_id: LoanId, step_id: PlanStepId) -> Self {
+        Self { loan_id, step_id }
+    }
+
+    /// Returns the backend task.
+    pub fn loan_id(&self) -> LoanId {
+        self.loan_id
+    }
+
+    /// Returns the plan step in that task.
+    pub fn step_id(&self) -> PlanStepId {
+        self.step_id
+    }
+}
+
+// crates/shared/step/domain/src/models/value_objects/step_context.rs
+use shared_api_domain::StepIndex;
+use shared_common_domain::models::types::identifiers::RunId;
+use shared_screen_domain::models::aggregates::ScreenSnapshot;
+
+/*
+Purpose: StepContext is the context the policy and route stages evaluate one step in: the active
+run id, the step index and the bounded ScreenSnapshot observed for this iteration. The policy
+service takes it by reference and returns a verdict; nothing here performs I/O. The task's consent
+snapshot and grant are enforced by the consent service before this value is built.
+
+Fields:
+- run_id: the active device run id
+- step_index: the step's position in the run
+- screen: the bounded ScreenSnapshot observed for this iteration
+
+Business Implications:
+- The policy stage judges the exact screen snapshot the loop observed
+- Every decision and verdict binds to one run and step index
+
+Usage Context:
+- PolicyService::evaluate and EvaluateActionApplicationService
+- RunCirculationApplicationService and ExecuteStepHandler
+
+Methods Overview:
+`new()`: stores the run id, step index and screen snapshot
+`run_id()`, `step_index()`, `screen()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepContext {
+    /// The active device run id
+    run_id: RunId,
+
+    /// The step's position in the run
+    step_index: StepIndex,
+
+    /// The bounded ScreenSnapshot observed for this iteration
+    screen: ScreenSnapshot,
+}
+
+impl StepContext {
+    /// Builds the step context from values the loop already observed.
+    pub fn new(run_id: RunId, step_index: StepIndex, screen: ScreenSnapshot) -> Self {
+        Self {
+            run_id,
+            step_index,
+            screen,
+        }
+    }
+
+    /// Returns the active run id.
+    pub fn run_id(&self) -> RunId {
+        self.run_id
+    }
+
+    /// Returns the current step index.
+    pub fn step_index(&self) -> StepIndex {
+        self.step_index
+    }
+
+    /// Returns the observed screen snapshot.
+    pub fn screen(&self) -> &ScreenSnapshot {
+        &self.screen
+    }
+}
+
+// crates/shared/gateway/domain/src/models/value_objects/checkout_handoff.rs
+use shared_api_domain::constants::ERR_VALIDATION_FAILED;
+use shared_kernel_domain::LoanId;
+
+use crate::errors::GatewayError;
+
+/*
+Purpose: CheckoutHandoff is the validated hand-off the host opens to pay: exactly one of a URL or
+the app's payment-rail URI, with the origin that belongs to the URL and the package that belongs to
+the URI, plus an optional task. Construction refuses any other combination, so the host never opens
+a mis-specified payment. It is the gateway's domain value, never the wire name CheckoutHandoffDto.
+
+Fields:
+- target: the URL or payment-rail target with its expected origin or package
+- loan_id: the optional backend task the hand-off belongs to
+
+Business Implications:
+- A mis-specified hand-off cannot reach the host
+- The SDK never types a payment instrument
+
+Usage Context:
+- PlanGateway and TopUpDto
+- ApprovalDto::decided and TopUpRecord
+
+Methods Overview:
+`from_url()`: validates the URL and its expected origin
+`from_payment()`: validates the payment-rail URI and its expected package
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutHandoff {
+    /// The URL or payment-rail target
+    target: HandoffTarget,
+
+    /// The optional backend task the hand-off belongs to
+    loan_id: Option<LoanId>,
+}
+
+/*
+Purpose: HandoffTarget is the validated target of a checkout hand-off: one URL with its expected
+origin, or one payment-rail URI with its expected package. It is private to CheckoutHandoff, so no
+caller can construct a half-specified target.
+
+Variants:
+- Url { url, expected_origin }: a web checkout URL and the origin the host must stay on
+- Payment { payment_uri, expected_package }: the app's payment-rail URI and its package
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+enum HandoffTarget {
+    /// A web checkout URL and its expected origin
+    Url {
+        /// The checkout URL
+        url: String,
+        /// The origin the host must stay on
+        expected_origin: String,
+    },
+
+    /// The app's payment-rail URI and its package
+    Payment {
+        /// The payment-rail URI
+        payment_uri: String,
+        /// The app package that owns the URI
+        expected_package: String,
+    },
+}
+
+impl std::fmt::Debug for HandoffTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Url { .. } => f.write_str("Url(<redacted>)"),
+            Self::Payment { expected_package, .. } => f.debug_struct("Payment")
+                .field("payment_uri", &"<redacted>")
+                .field("expected_package", expected_package)
+                .finish(),
+        }
+    }
+}
+
+impl CheckoutHandoff {
+    pub fn loan_id(&self) -> Option<LoanId> { self.loan_id }
+    pub fn url(&self) -> Option<&str> {
+        match &self.target { HandoffTarget::Url { url, .. } => Some(url), _ => None }
+    }
+    pub fn expected_origin(&self) -> Option<&str> {
+        match &self.target {
+            HandoffTarget::Url { expected_origin, .. } => Some(expected_origin),
+            _ => None,
+        }
+    }
+    pub fn payment_uri(&self) -> Option<&str> {
+        match &self.target {
+            HandoffTarget::Payment { payment_uri, .. } => Some(payment_uri),
+            _ => None,
+        }
+    }
+    pub fn expected_package(&self) -> Option<&str> {
+        match &self.target {
+            HandoffTarget::Payment { expected_package, .. } => Some(expected_package),
+            _ => None,
+        }
+    }
+
+    /// Validates a URL hand-off and its expected origin.
+    pub fn from_url(
+        url: String,
+        expected_origin: String,
+        loan_id: Option<LoanId>,
+    ) -> Result<Self, GatewayError> {
+        if url.is_empty() || expected_origin.is_empty() {
+            let code = ERR_VALIDATION_FAILED;
+            return Err(GatewayError::Rejected {
+                code,
+                retry_after_s: None,
+            });
+        }
+        Ok(Self {
+            target: HandoffTarget::Url {
+                url,
+                expected_origin,
+            },
+            loan_id,
+        })
+    }
+
+    /// Validates a payment-rail hand-off and its expected package.
+    pub fn from_payment(
+        payment_uri: String,
+        expected_package: String,
+        loan_id: Option<LoanId>,
+    ) -> Result<Self, GatewayError> {
+        if payment_uri.is_empty() || expected_package.is_empty() {
+            let code = ERR_VALIDATION_FAILED;
+            return Err(GatewayError::Rejected {
+                code,
+                retry_after_s: None,
+            });
+        }
+        Ok(Self {
+            target: HandoffTarget::Payment {
+                payment_uri,
+                expected_package,
+            },
+            loan_id,
+        })
+    }
+}
+
+// crates/shared/gateway/domain/src/models/value_objects/device_token.rs
+
+/*
+Purpose: DeviceToken is the opaque backend-issued credential. It is never logged, never displayed
+and never serialized; infrastructure reads it only to build the bearer header or the one in-memory
+Secret<String>. It has a hand-written redacting Debug and no Display, because its text is a bearer
+credential.
+
+Fields:
+- 0: the opaque token text, private
+
+Business Implications:
+- A token can never appear in a log or a UI
+- The token's two copies are cleared together on a 401
+
+Usage Context:
+- HttpsBackendClient and DeviceTokenRepository
+- The session install step after login and verify_otp
+
+Methods Overview:
+`new()`: wraps the token text
+`as_str()`: the one read-only accessor infrastructure uses
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceToken(String);
+
+impl DeviceToken {
+    /// Wraps the opaque token text.
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    /// Exposes the opaque value to infrastructure only.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for DeviceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceToken(<redacted>)")
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE ROUTE, AUDIO, LIMIT AND GATEWAY VALUES
+# ============================================================
+[examples.route_audio_and_limit_values]
+example = """
+// crates/shared/step/domain/src/models/value_objects/signed_route.rs
+use shared_api_domain::{RouteBody, RouteId, SigningKeyId};
+
+/*
+Purpose: SignedRoute is the offered route the gateway mapper built from the wire: the signing
+key it names, the signed body and the Ed25519 signature. Its id is the route_id inside the signed
+body (format 1), so revocation and every rejection name the id the signature covers;
+there is no unauthenticated outer id. It lives in shared-step-domain so shared-gateway-domain
+(DeviceStepRequest) and catalogue-domain (RouteVerifier) share one type without any shared ->
+business edge. The domain never sees a wire type, and the verifier judges the payload cap on
+RouteBody::canonical_bytes(), the bytes the signature covers, never on the JSON the device
+received.
+
+Fields:
+- key_id: the signing key the route names
+- body: the signed route body, its route_id included
+- signature: the 64-byte Ed25519 signature
+
+Business Implications:
+- The payload cap is checked on the canonical bytes, the same bytes the signature covers
+- The revocation check reads the authenticated route id, never an envelope field
+- A route crosses to the domain without its wire DTO
+
+Usage Context:
+- HttpsGatewayAdapter's route mapper and SignedRouteVerifierAdapter
+- RouteWithinLimitsSpecification
+
+Methods Overview:
+`new()`: groups the three values
+`route_id()`: the id inside the signed body
+`key_id()`, `body()`, `signature()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignedRoute {
+    /// The signing key the route names
+    key_id: SigningKeyId,
+
+    /// The signed route body, its route_id included
+    body: RouteBody,
+
+    /// The 64-byte Ed25519 signature
+    signature: [u8; 64],
+}
+
+impl std::fmt::Debug for SignedRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedRoute")
+            .field("route_id", &self.body.route_id())
+            .field("key_id", &self.key_id)
+            .field("body", &"<redacted>")
+            .field("signature", &self.signature)
+            .finish()
+    }
+}
+
+impl SignedRoute {
+    /// Groups the three values the mapper read.
+    pub fn new(key_id: SigningKeyId, body: RouteBody, signature: [u8; 64]) -> Self {
+        Self {
+            key_id,
+            body,
+            signature,
+        }
+    }
+
+    /// Returns the route's id: the one inside the signed body, the id the signature covers.
+    pub fn route_id(&self) -> RouteId {
+        self.body.route_id()
+    }
+
+    /// Returns the signing key id.
+    pub fn key_id(&self) -> &SigningKeyId {
+        &self.key_id
+    }
+
+    /// Returns the route body.
+    pub fn body(&self) -> &RouteBody {
+        &self.body
+    }
+
+    /// Returns the signature bytes.
+    pub fn signature(&self) -> &[u8; 64] {
+        &self.signature
+    }
+}
+
+// crates/shared/step/domain/src/models/value_objects/route_verification_context.rs
+use std::collections::BTreeSet;
+
+use shared_api_domain::{AppPackage, AppVersionCode, DeviceId, RouteId, ScreenFingerprint};
+use shared_kernel_domain::Timestamp;
+
+use super::RouteScope;
+
+/*
+Purpose: RouteVerificationContext is the verifier's one input beside the offered route: the scope
+the route must bind to, the device id, the time the loop read, the app and version the screen was
+observed in, the first fingerprint of the step and the revoked route ids. It is built by the
+executor from the current step and screen, so the verifier reads no clock and no store.
+
+Fields:
+- scope: the task and step the route must bind to
+- device_id: the install's id
+- now: the time the loop read
+- observed_app: the app the screen was observed in
+- observed_app_version: that app's version
+- first_fingerprint: the step's first observed screen
+- revoked: the route ids revoked since the handshake
+
+Business Implications:
+- A route is admitted only for the step it was received for
+- A revoked route never replays, even inside its window
+
+Usage Context:
+- RouteVerifier::verify and SignedRouteVerifierAdapter
+- ExecuteDeviceStepApplicationService, which builds it
+
+Methods Overview:
+`new()`: groups the seven values
+`scope()`, `device_id()`, `now()`, `observed_app()`, `observed_app_version()`,
+`first_fingerprint()`, `revoked()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteVerificationContext {
+    /// The task and step the route must bind to
+    scope: RouteScope,
+
+    /// The install's id
+    device_id: DeviceId,
+
+    /// The time the loop read
+    now: Timestamp,
+
+    /// The app the screen was observed in
+    observed_app: AppPackage,
+
+    /// That app's version
+    observed_app_version: AppVersionCode,
+
+    /// The step's first observed screen
+    first_fingerprint: ScreenFingerprint,
+
+    /// The route ids revoked since the handshake
+    revoked: BTreeSet<RouteId>,
+}
+
+impl RouteVerificationContext {
+    /// Groups the seven values the executor read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        scope: RouteScope,
+        device_id: DeviceId,
+        now: Timestamp,
+        observed_app: AppPackage,
+        observed_app_version: AppVersionCode,
+        first_fingerprint: ScreenFingerprint,
+        revoked: BTreeSet<RouteId>,
+    ) -> Self {
+        Self {
+            scope,
+            device_id,
+            now,
+            observed_app,
+            observed_app_version,
+            first_fingerprint,
+            revoked,
+        }
+    }
+
+    /// Returns the scope the route must bind to.
+    pub fn scope(&self) -> &RouteScope {
+        &self.scope
+    }
+
+    /// Returns the install's device id.
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    /// Returns the timestamp the loop read from its Clock.
+    pub fn now(&self) -> Timestamp {
+        self.now
+    }
+
+    /// Returns the foreground app package observed on screen.
+    pub fn observed_app(&self) -> &AppPackage {
+        &self.observed_app
+    }
+
+    /// Returns the observed app version code.
+    pub fn observed_app_version(&self) -> AppVersionCode {
+        self.observed_app_version
+    }
+
+    /// Returns the step's first observed screen fingerprint.
+    pub fn first_fingerprint(&self) -> &ScreenFingerprint {
+        &self.first_fingerprint
+    }
+
+    /// Returns the route ids revoked since the handshake.
+    pub fn revoked(&self) -> &BTreeSet<RouteId> {
+        &self.revoked
+    }
+}
+
+// crates/shared/step/domain/src/models/value_objects/route_key_cert.rs
+use shared_api_domain::SigningKeyId;
+use shared_kernel_domain::Timestamp;
+
+/*
+Purpose: RouteKeyCert is one route signing certificate the handshake delivered: the key it names,
+its Ed25519 public key, its not-before and not-after window, the root slot it chains to and the
+root's signature over it. The verifier reads it synchronously from memory.
+
+Fields:
+- key_id: the signing key id
+- public_key: the 32-byte Ed25519 public key
+- not_before: the window's start
+- not_after: the window's end
+- root_slot: the compiled root the certificate chains to
+- signature: the 64-byte root signature over the certificate
+
+Business Implications:
+- A route signed by a key outside its window is refused
+- The device holds no signing key
+
+Usage Context:
+- RouteKeyCertificates and SignedRouteVerifierAdapter
+- The handshake handler, which replaces the certificate set whole
+
+Methods Overview:
+`new()`: groups the six values
+`key_id()`, `public_key()`, `not_before()`, `not_after()`, `root_slot()`, `signature()`: read-only
+access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteKeyCert {
+    /// The signing key id
+    key_id: SigningKeyId,
+
+    /// The 32-byte Ed25519 public key
+    public_key: [u8; 32],
+
+    /// The window's start
+    not_before: Timestamp,
+
+    /// The window's end
+    not_after: Timestamp,
+
+    /// The compiled root the certificate chains to
+    root_slot: u8,
+
+    /// The 64-byte root signature over the certificate
+    signature: [u8; 64],
+}
+
+impl RouteKeyCert {
+    /// Groups the six certificate fields.
+    pub fn new(
+        key_id: SigningKeyId,
+        public_key: [u8; 32],
+        not_before: Timestamp,
+        not_after: Timestamp,
+        root_slot: u8,
+        signature: [u8; 64],
+    ) -> Self {
+        Self {
+            key_id,
+            public_key,
+            not_before,
+            not_after,
+            root_slot,
+            signature,
+        }
+    }
+
+    /// Returns the signing key id.
+    pub fn key_id(&self) -> &SigningKeyId {
+        &self.key_id
+    }
+
+    /// Returns the certificate's public key.
+    pub fn public_key(&self) -> &[u8; 32] {
+        &self.public_key
+    }
+
+    /// Returns the start of the certificate validity window.
+    pub fn not_before(&self) -> Timestamp {
+        self.not_before
+    }
+
+    /// Returns the end of the certificate validity window.
+    pub fn not_after(&self) -> Timestamp {
+        self.not_after
+    }
+
+    /// Returns the compiled root slot the certificate chains to.
+    pub fn root_slot(&self) -> u8 {
+        self.root_slot
+    }
+
+    /// Returns the 64-byte root signature over the certificate.
+    pub fn signature(&self) -> &[u8; 64] {
+        &self.signature
+    }
+}
+
+// crates/shared/step/domain/src/models/value_objects/route_key_certificates.rs
+use std::collections::BTreeMap;
+
+use shared_api_domain::SigningKeyId;
+
+use super::RouteKeyCert;
+
+/*
+Purpose: RouteKeyCertificates is the in-memory certificate map the handshake replaces whole and the
+verifier reads. It is immutable from the verifier's side and has no I/O, which keeps
+RouteVerifier::verify synchronous.
+
+Fields:
+- 0: the certificate map keyed by signing key id
+
+Business Implications:
+- Verification reads only memory and the compiled roots
+- A new handshake swaps every certificate in one assignment
+
+Usage Context:
+- SignedRouteVerifierAdapter and RouteKeyCertificatesHandler
+- The wiring that holds one Arc<RouteKeyCertificates>
+
+Methods Overview:
+`certificate()`: answers one certificate by key id
+`replace_all()`: builds the map from a whole certificate list
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteKeyCertificates {
+    /// The certificate map keyed by signing key id
+    certificates: BTreeMap<SigningKeyId, RouteKeyCert>,
+}
+
+impl RouteKeyCertificates {
+    /// Reads one certificate by key id, or None.
+    pub fn certificate(&self, key_id: &SigningKeyId) -> Option<&RouteKeyCert> {
+        self.certificates.get(key_id)
+    }
+
+    /// Replaces the whole map with the handshake's certificate list.
+    pub fn replace_all(certificates: Vec<RouteKeyCert>) -> Self {
+        Self {
+            certificates: certificates
+                .into_iter()
+                .map(|certificate| (certificate.key_id().clone(), certificate))
+                .collect(),
+        }
+    }
+}
+
+// crates/receipts/domain/src/models/value_objects/audio_frame.rs
+use crate::constants::DEVICE_FRAME_SAMPLES;
+use crate::errors::UtteranceError;
+
+/*
+Purpose: AudioFrame is one 20 ms mono PCM frame the host pushed: exactly DEVICE_FRAME_SAMPLES i16
+samples. It is a value object, so the utterance aggregate never carries a buffer the host could
+grow without a cap.
+
+Fields:
+- 0: the frame's samples
+
+Business Implications:
+- Every frame the encoder receives is exactly 20 ms
+- A malformed frame is a typed refusal, never a truncated buffer
+
+Usage Context:
+- PushAudioFramesCommand and the utterance aggregate
+- OpusEncoderAdapter::encode
+
+Methods Overview:
+`new()`: checks the fixed frame length
+`samples()`: returns the samples
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct AudioFrame(Vec<i16>);
+
+impl std::fmt::Debug for AudioFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AudioFrame(<redacted>)")
+    }
+}
+
+impl AudioFrame {
+    /// Wraps one frame and checks its fixed length.
+    pub fn new(samples: Vec<i16>) -> Result<Self, UtteranceError> {
+        if samples.len() != DEVICE_FRAME_SAMPLES {
+            return Err(UtteranceError::WrongFrameLength {
+                actual: samples.len(),
+                expected: DEVICE_FRAME_SAMPLES,
+            });
+        }
+        Ok(Self(samples))
+    }
+
+    /// Returns the frame's samples.
+    pub fn samples(&self) -> &[i16] {
+        &self.0
+    }
+}
+
+// crates/shared/screen/domain/src/models/value_objects/grid_image.rs
+use std::fmt;
+
+use shared_common_domain::errors::StorageError;
+use shared_common_domain::models::types::primitives::ByteSize;
+
+/*
+Purpose: GridImage is the gridded JPEG the vision step renders from a pixel buffer: it stores the
+encoded JPEG bytes (Vec<u8>) bounded by ByteSize so the upload cap compares byte counts and never
+a bare number. It lives in shared-screen-domain so shared-step-domain (ScannerService,
+DecisionRequest) and the vision module share one type without any shared -> business edge. Manual
+fmt::Debug prints the byte count and <redacted>, never raw image bytes.
+
+Fields:
+- bytes: the encoded JPEG bytes
+- size: the checked ByteSize of the encoded buffer
+
+Business Implications:
+- The decide request carries at most MAX_GRID_IMAGE_BYTES
+- The host never encodes the grid
+
+Usage Context:
+- ScannerService::render_grid and DecisionRequestMapper
+- The decision cascade's vision step
+
+Methods Overview:
+`new()`: validates the length as ByteSize and wraps the encoded JPEG bytes
+`bytes()`: returns the encoded JPEG byte slice
+`byte_size()`: returns the checked ByteSize
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct GridImage {
+    /// The encoded JPEG bytes
+    bytes: Vec<u8>,
+
+    /// The checked byte length
+    size: ByteSize,
+}
+
+impl fmt::Debug for GridImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GridImage")
+            .field("size", &self.size)
+            .field("bytes", &"<redacted>")
+            .finish()
+    }
+}
+
+impl GridImage {
+    /// Validates the buffer length as ByteSize and wraps the encoded JPEG bytes.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, StorageError> {
+        let size = ByteSize::new(bytes.len())?;
+        Ok(Self { bytes, size })
+    }
+
+    /// Returns the encoded JPEG bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Returns the checked ByteSize.
+    pub fn byte_size(&self) -> ByteSize {
+        self.size
+    }
+}
+
+// crates/shared/step/domain/src/models/value_objects/decision_request.rs
+use shared_api_domain::{Action, ShelfListing, StepIndex};
+use shared_kernel_domain::LoanId;
+use shared_screen_domain::models::value_objects::GridImage;
+
+/*
+Purpose: DecisionRequest is the domain carrier the decide tier reads: the task and step it is
+for, the redacted outline, the actions the loop already ran, the remaining step budget and the
+optional gridded image. It is built from StepContext, so the decide port never names an
+application DTO or a wire type.
+
+Fields:
+- loan_id: the task the decision is for
+- step_index: the step index
+- outline: the redacted outline
+- recent_actions: the actions the loop already ran
+- budget_remaining: the remaining step budget
+- grid_image: the optional gridded image
+
+Business Implications:
+- The decide request carries no model, tier or provider hint
+- The outline and grid image are already bounded and redacted
+
+Usage Context:
+- DecisionService::decide and StepContext::to_request
+- DecisionRequestMapper, which builds the wire DTO
+
+Methods Overview:
+`new()`: groups the six values
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct DecisionRequest {
+    /// The task the decision is for
+    loan_id: LoanId,
+
+    /// The step index
+    step_index: StepIndex,
+
+    /// The redacted outline
+    outline: ShelfListing,
+
+    /// The actions the loop already ran
+    recent_actions: Vec<Action>,
+
+    /// The remaining step budget
+    budget_remaining: u16,
+
+    /// The optional gridded image
+    grid_image: Option<GridImage>,
+}
+
+impl std::fmt::Debug for DecisionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecisionRequest")
+            .field("loan_id", &self.loan_id)
+            .field("step_index", &self.step_index)
+            .field("outline", &"<redacted>")
+            .field("recent_actions", &"<redacted>")
+            .field("budget_remaining", &self.budget_remaining)
+            .field("grid_image", &self.grid_image)
+            .finish()
+    }
+}
+
+impl DecisionRequest {
+    /// Groups the six values StepContext already bounded.
+    pub fn new(
+        loan_id: LoanId,
+        step_index: StepIndex,
+        outline: ShelfListing,
+        recent_actions: Vec<Action>,
+        budget_remaining: u16,
+        grid_image: Option<GridImage>,
+    ) -> Self {
+        Self {
+            loan_id,
+            step_index,
+            outline,
+            recent_actions,
+            budget_remaining,
+            grid_image,
+        }
+    }
+
+    /// Returns the task the decision is for.
+    pub fn loan_id(&self) -> LoanId {
+        self.loan_id
+    }
+
+    /// Returns the step index.
+    pub fn step_index(&self) -> StepIndex {
+        self.step_index
+    }
+
+    /// Returns the redacted outline.
+    pub fn outline(&self) -> &ShelfListing {
+        &self.outline
+    }
+
+    /// Returns the recent actions.
+    pub fn recent_actions(&self) -> &[Action] {
+        &self.recent_actions
+    }
+
+    /// Returns the remaining step budget.
+    pub fn budget_remaining(&self) -> u16 {
+        self.budget_remaining
+    }
+
+    /// Returns the optional gridded image.
+    pub fn grid_image(&self) -> Option<&GridImage> {
+        self.grid_image.as_ref()
+    }
+}
+
+// crates/shared/gateway/domain/src/models/value_objects/device_step_request.rs
+use shared_api_domain::StepAttempt;
+use shared_kernel_domain::{LoanId, PlanId, PlanStepId};
+use shared_step_domain::models::value_objects::{SignedRoute, StepBudget};
+
+/*
+Purpose: DeviceStepRequest is the gateway's pending device step: the task, plan and step it
+binds to, the attempt, the optional verified route candidate, the step budget and the deadline.
+PlanGateway maps the frame-shaped DTO into it, so the domain never sees the wire type.
+
+Fields:
+- loan_id: the task the step belongs to
+- plan_id: the plan revision's id
+- step_id: the plan step's id
+- attempt: the step attempt
+- route: the optional verified route candidate
+- budget: the step budget
+- deadline_at_ms: the step's deadline in unix millis
+
+Business Implications:
+- A step always binds to a task, a plan and one step
+- The route candidate is verified before the executor replays it
+
+Usage Context:
+- PlanGateway::pending_device_steps and ExecuteDeviceStepApplicationService
+- HttpsGatewayAdapter's plan mapper
+
+Methods Overview:
+`loan_id()` and `step_id()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceStepRequest {
+    /// The task the step belongs to
+    loan_id: LoanId,
+
+    /// The plan revision's id
+    plan_id: PlanId,
+
+    /// The plan step's id
+    step_id: PlanStepId,
+
+    /// The step attempt
+    attempt: StepAttempt,
+
+    /// The optional verified route candidate
+    route: Option<SignedRoute>,
+
+    /// The step budget
+    budget: StepBudget,
+
+    /// The step's deadline in unix millis
+    deadline_at_ms: i64,
+}
+
+impl DeviceStepRequest {
+    /// Builds a pending device step request from gateway-mapped values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        loan_id: LoanId,
+        plan_id: PlanId,
+        step_id: PlanStepId,
+        attempt: StepAttempt,
+        route: Option<SignedRoute>,
+        budget: StepBudget,
+        deadline_at_ms: i64,
+    ) -> Self {
+        Self {
+            loan_id,
+            plan_id,
+            step_id,
+            attempt,
+            route,
+            budget,
+            deadline_at_ms,
+        }
+    }
+
+    /// Returns the task the step belongs to.
+    pub fn loan_id(&self) -> LoanId {
+        self.loan_id
+    }
+
+    /// Returns the plan revision's id.
+    pub fn plan_id(&self) -> PlanId {
+        self.plan_id
+    }
+
+    /// Returns the plan step's id.
+    pub fn step_id(&self) -> PlanStepId {
+        self.step_id
+    }
+
+    /// Returns the step attempt.
+    pub fn attempt(&self) -> StepAttempt {
+        self.attempt
+    }
+
+    /// Returns the optional verified route candidate.
+    pub fn route(&self) -> Option<&SignedRoute> {
+        self.route.as_ref()
+    }
+
+    /// Returns the step budget.
+    pub fn budget(&self) -> StepBudget {
+        self.budget
+    }
+
+    /// Returns the step's deadline in unix millis.
+    pub fn deadline_at_ms(&self) -> i64 {
+        self.deadline_at_ms
+    }
+}
+
+// crates/shared/gateway/domain/src/models/value_objects/device_step_result.rs
+use shared_api_domain::{
+    DeviceStepOutcome, ExtractedValue, RouteVerdict, ShelfListing, MAX_EXTRACTED_VALUES,
+};
+use crate::errors::DeviceStepResultError;
+use shared_kernel_domain::{ErrorCode, Timestamp};
+
+/*
+Purpose: DeviceStepResult is the outcome of one device step the executor reports and the offline
+queue holds until it is delivered: the outcome, its registry code, the extracted values, the
+optional final screen, the action count, the route verdict and the finish time.
+
+Fields:
+- outcome: the step outcome
+- code: the registry code
+- extracted_values: the bounded extracted values
+- final_screen: the optional final screen
+- action_count: the actions the step ran
+- route_use: the route verdict
+- finished_at: the finish time
+
+Business Implications:
+- A late result is dropped locally, not retried forever
+- The report is idempotency-keyed and critical
+
+Usage Context:
+- PlanGateway::report_device_step and the executor
+- The offline queue's DeviceStepResult row
+
+Methods Overview:
+`outcome()`: returns the step outcome
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceStepResult {
+    /// The step outcome
+    outcome: DeviceStepOutcome,
+
+    /// The registry code
+    code: Option<ErrorCode>,
+
+    /// The bounded extracted values
+    extracted_values: Vec<ExtractedValue>,
+
+    /// The optional final screen
+    final_screen: Option<ShelfListing>,
+
+    /// The actions the step ran
+    action_count: u16,
+
+    /// The route verdict
+    route_use: RouteVerdict,
+
+    /// The finish time
+    finished_at: Timestamp,
+}
+
+impl std::fmt::Debug for DeviceStepResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceStepResult")
+            .field("outcome", &self.outcome)
+            .field("code", &self.code)
+            .field("extracted_values", &"<redacted>")
+            .field("final_screen", &"<redacted>")
+            .field("action_count", &self.action_count)
+            .field("route_use", &self.route_use)
+            .field("finished_at", &self.finished_at)
+            .finish()
+    }
+}
+
+impl DeviceStepResult {
+    /// Builds a device step result from domain values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        outcome: DeviceStepOutcome,
+        code: Option<ErrorCode>,
+        extracted_values: Vec<ExtractedValue>,
+        final_screen: Option<ShelfListing>,
+        action_count: u16,
+        route_use: RouteVerdict,
+        finished_at: Timestamp,
+    ) -> Result<Self, DeviceStepResultError> {
+        if matches!(outcome, DeviceStepOutcome::Completed) != code.is_none() {
+            return Err(DeviceStepResultError::InconsistentErrorCode);
+        }
+        if extracted_values.len() > MAX_EXTRACTED_VALUES as usize {
+            return Err(DeviceStepResultError::TooManyExtractedValues);
+        }
+        Ok(Self {
+            outcome,
+            code,
+            extracted_values,
+            final_screen,
+            action_count,
+            route_use,
+            finished_at,
+        })
+    }
+
+    /// Returns the step outcome.
+    pub fn outcome(&self) -> DeviceStepOutcome {
+        self.outcome
+    }
+
+    /// Returns the registry error code.
+    pub fn code(&self) -> Option<ErrorCode> {
+        self.code
+    }
+
+    /// Returns the bounded extracted values.
+    pub fn extracted_values(&self) -> &[ExtractedValue] {
+        &self.extracted_values
+    }
+
+    /// Returns the optional final screen.
+    pub fn final_screen(&self) -> Option<&ShelfListing> {
+        self.final_screen.as_ref()
+    }
+
+    /// Returns the number of executed actions.
+    pub fn action_count(&self) -> u16 {
+        self.action_count
+    }
+
+    /// Returns the route verdict.
+    pub fn route_use(&self) -> RouteVerdict {
+        self.route_use.clone()
+    }
+
+    /// Returns the finish timestamp.
+    pub fn finished_at(&self) -> Timestamp {
+        self.finished_at
+    }
+}
+
+// crates/replication/domain/src/models/value_objects/backoff_policy.rs
+use crate::constants::BACKOFF_CAP_MS;
+use crate::errors::OfflineQueueError;
+
+/// The jitter band is counted in thousandths of the delay.
+const PER_MILLE: u64 = 1_000;
+
+/*
+Purpose: BackoffPolicy is the flush actor's exponential backoff: a base delay, a cap, a jitter
+band and an attempt count. The wiring builds it once from the two constants; the builder is the
+checked path for any other value.
+
+Fields:
+- base_ms: the first retry delay
+- cap_ms: the ceiling
+- jitter_per_mille: the jitter band
+- max_attempts: the attempt count
+
+Business Implications:
+- A retry never waits longer than the cap
+- A critical row is never evicted because of a backoff mistake
+
+Usage Context:
+- UploadFlushActor and the offline queue's attempt count
+- The wiring, which builds one policy from BACKOFF_BASE_MS and BACKOFF_CAP_MS
+
+Methods Overview:
+`new()`: builds the default policy from the two constants
+`delay_for()`: returns the deterministic floor for one attempt
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffPolicy {
+    /// The first retry delay
+    base_ms: u32,
+
+    /// The ceiling
+    cap_ms: u32,
+
+    /// The jitter band in per mille
+    jitter_per_mille: u16,
+
+    /// The attempt count
+    max_attempts: u8,
+}
+
+impl BackoffPolicy {
+    /// Builds the default policy from the two constants.
+    pub fn new(base_ms: u32, cap_ms: u32) -> Self {
+        Self {
+            base_ms,
+            cap_ms,
+            jitter_per_mille: 250,
+            max_attempts: 8,
+        }
+    }
+
+    /// Returns the deterministic floor of the delay for one attempt. Every step saturates or
+    /// is checked, so a large attempt count or jitter band cannot wrap.
+    pub fn delay_for(&self, attempt: u32) -> std::time::Duration {
+        let shift = attempt.min(u32::from(self.max_attempts));
+        let capped = 1_u32
+            .checked_shl(shift)
+            .map_or(u32::MAX, |factor| self.base_ms.saturating_mul(factor))
+            .min(self.cap_ms);
+        let kept_per_mille = PER_MILLE.saturating_sub(u64::from(self.jitter_per_mille));
+        let floor = u64::from(capped)
+            .saturating_mul(kept_per_mille)
+            .checked_div(PER_MILLE)
+            .unwrap_or(0);
+        std::time::Duration::from_millis(floor)
+    }
+}
+
+/*
+Purpose: BackoffPolicyBuilder is the checked construction path for a BackoffPolicy: base is the
+one required field and the cap, jitter and attempt count default to the sdk values. It lives in
+the same file as the type it builds.
+
+Fields:
+- base_ms: the required first retry delay
+- cap_ms: the optional ceiling
+- jitter_per_mille: the optional jitter band
+- max_attempts: the optional attempt count
+
+Business Implications:
+- A policy built here is checked before the actor uses it
+- The default path stays allocation-free
+
+Usage Context:
+- The wiring and tests that compose a policy
+- BackoffPolicy::new for the two constants
+
+Methods Overview:
+`new()` and `Default`: the sdk defaults
+`with_*()`: sets one field and returns self
+`build()`: checks base <= cap, jitter <= 1000 and a non-zero attempt count
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct BackoffPolicyBuilder {
+    /// The required first retry delay
+    base_ms: Option<u32>,
+
+    /// The optional ceiling
+    cap_ms: Option<u32>,
+
+    /// The optional jitter band
+    jitter_per_mille: Option<u16>,
+
+    /// The optional attempt count
+    max_attempts: Option<u8>,
+}
+
+impl Default for BackoffPolicyBuilder {
+    /// Returns a builder with the sdk defaults and no base.
+    fn default() -> Self {
+        Self {
+            base_ms: None,
+            cap_ms: Some(BACKOFF_CAP_MS),
+            jitter_per_mille: Some(250),
+            max_attempts: Some(8),
+        }
+    }
+}
+
+impl BackoffPolicyBuilder {
+    /// Returns a builder with the sdk defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the first retry delay.
+    pub fn with_base_ms(mut self, base_ms: u32) -> Self {
+        self.base_ms = Some(base_ms);
+        self
+    }
+
+    /// Sets the ceiling.
+    pub fn with_cap_ms(mut self, cap_ms: u32) -> Self {
+        self.cap_ms = Some(cap_ms);
+        self
+    }
+
+    /// Sets the jitter band.
+    pub fn with_jitter_per_mille(mut self, jitter: u16) -> Self {
+        self.jitter_per_mille = Some(jitter);
+        self
+    }
+
+    /// Sets the attempt count.
+    pub fn with_max_attempts(mut self, attempts: u8) -> Self {
+        self.max_attempts = Some(attempts);
+        self
+    }
+
+    /// Checks the policy bounds and returns the policy.
+    pub fn build(self) -> Result<BackoffPolicy, OfflineQueueError> {
+        let base_ms = self.base_ms.ok_or(OfflineQueueError::BackoffMissingBase)?;
+        let cap_ms = self.cap_ms.unwrap_or(BACKOFF_CAP_MS);
+        let jitter = self.jitter_per_mille.unwrap_or(250);
+        let attempts = self.max_attempts.unwrap_or(8);
+
+        if base_ms == 0 {
+            return Err(OfflineQueueError::BackoffZeroBase);
+        }
+        if cap_ms < base_ms {
+            return Err(OfflineQueueError::BackoffCapBelowBase { base_ms, cap_ms });
+        }
+        if jitter > 1_000 {
+            return Err(OfflineQueueError::BackoffJitterOutOfRange { jitter });
+        }
+        if attempts == 0 {
+            return Err(OfflineQueueError::BackoffNoAttempts);
+        }
+        Ok(BackoffPolicy {
+            base_ms,
+            cap_ms,
+            jitter_per_mille: jitter,
+            max_attempts: attempts,
+        })
+    }
+}
+
+// crates/circulation/domain/src/models/value_objects/step_limits.rs
+use shared_api_domain::constants::MAX_WAIT_MS;
+use shared_kernel_domain::Timestamp;
+use shared_screen_domain::constants::DEVICE_MAX_STEPS_PER_RUN;
+
+use crate::errors::StepLimitsError;
+
+/*
+Purpose: StepLimits is one run's composed limits: how many steps it may take, how many remain,
+the per-step timeout and the optional run deadline. StepLimitsBuilder is the checked construction
+path; the two limits are checked against DEVICE_MAX_STEPS_PER_RUN (u32) and MAX_WAIT_MS (u32).
+
+Fields:
+- total_steps: the run's step cap
+- remaining_steps: the steps left
+- per_step_timeout_ms: the per-step timeout
+- run_deadline: the optional wall-clock deadline
+
+Business Implications:
+- A run cannot start without a step cap and a timeout
+- The remaining count is the loop's one budget source
+
+Usage Context:
+- RunCirculationApplicationService and the task-start handler
+- The agent run aggregate, which holds the limits
+
+Methods Overview:
+`total_steps()` and `remaining_steps()`: read-only access
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepLimits {
+    /// The run's step cap
+    total_steps: u32,
+
+    /// The steps left
+    remaining_steps: u32,
+
+    /// The per-step timeout
+    per_step_timeout_ms: u32,
+
+    /// The optional wall-clock deadline
+    run_deadline: Option<Timestamp>,
+}
+
+impl StepLimits {
+    /// Returns the run's step cap.
+    pub fn total_steps(&self) -> u32 {
+        self.total_steps
+    }
+
+    pub fn per_step_timeout_ms(&self) -> u32 { self.per_step_timeout_ms }
+    pub fn run_deadline(&self) -> Option<Timestamp> { self.run_deadline }
+
+    /// Returns the steps left.
+    pub fn remaining_steps(&self) -> u32 {
+        self.remaining_steps
+    }
+}
+
+/*
+Purpose: StepLimitsBuilder is the checked construction path for StepLimits: the step cap and the
+per-step timeout are required and every cap is checked against the device and [api] bounds before
+a StepLimits exists.
+
+Fields:
+- total_steps: the required step cap
+- per_step_timeout_ms: the required per-step timeout
+- run_deadline: the optional wall-clock deadline
+
+Business Implications:
+- A run never starts unbounded
+- A refused cap is a typed error, not a default
+
+Usage Context:
+- The task-start handler and the run's wiring
+- Tests that compose a tight budget
+
+Methods Overview:
+`new()`: a builder with no cap set
+`with_*()`: sets one field and returns self
+`build()`: checks every cap and returns the limits
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Default)]
+pub struct StepLimitsBuilder {
+    /// The required step cap
+    total_steps: Option<u32>,
+
+    /// The required per-step timeout
+    per_step_timeout_ms: Option<u32>,
+
+    /// The optional wall-clock deadline
+    run_deadline: Option<Timestamp>,
+}
+
+impl StepLimitsBuilder {
+    /// Returns a builder with no cap set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the run's step cap.
+    pub fn with_total_steps(mut self, total: u32) -> Self {
+        self.total_steps = Some(total);
+        self
+    }
+
+    /// Sets the per-step timeout.
+    pub fn with_per_step_timeout_ms(mut self, timeout_ms: u32) -> Self {
+        self.per_step_timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// Binds the run to a wall-clock deadline.
+    pub fn with_run_deadline(mut self, deadline: Timestamp) -> Self {
+        self.run_deadline = Some(deadline);
+        self
+    }
+
+    /// Checks every cap and returns the limits.
+    pub fn build(self) -> Result<StepLimits, StepLimitsError> {
+        let total = self
+            .total_steps
+            .ok_or(StepLimitsError::BudgetMissingStepCap)?;
+        let timeout_ms = self
+            .per_step_timeout_ms
+            .ok_or(StepLimitsError::BudgetMissingStepTimeout)?;
+
+        if total == 0 || total > DEVICE_MAX_STEPS_PER_RUN {
+            return Err(StepLimitsError::BudgetStepCapOutOfRange {
+                requested: total,
+                max: DEVICE_MAX_STEPS_PER_RUN,
+            });
+        }
+        if timeout_ms == 0 || timeout_ms > MAX_WAIT_MS {
+            return Err(StepLimitsError::BudgetStepTimeoutOutOfRange {
+                requested: timeout_ms,
+                max: MAX_WAIT_MS,
+            });
+        }
+
+        Ok(StepLimits {
+            total_steps: total,
+            remaining_steps: total,
+            per_step_timeout_ms: timeout_ms,
+            run_deadline: self.run_deadline,
+        })
+    }
+}
+"""
+
+[examples.queued_upload]
+example = """
+// crates/shared/common/domain/src/models/value_objects/queued_upload.rs
+use crate::models::types::enums::UploadKind;
+use crate::models::types::primitives::IdempotencyKey;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct QueuedUpload {
+    id: [u8; 16],
+    kind: UploadKind,
+    body: Vec<u8>,
+    idempotency_key: IdempotencyKey,
+    attempts: u32,
+}
+
+impl QueuedUpload {
+    pub fn new(id: [u8; 16], kind: UploadKind, body: Vec<u8>,
+        idempotency_key: IdempotencyKey, attempts: u32) -> Self {
+        Self { id, kind, body, idempotency_key, attempts }
+    }
+    pub fn id(&self) -> [u8; 16] { self.id }
+    pub fn kind(&self) -> UploadKind { self.kind }
+    pub fn body(&self) -> &[u8] { &self.body }
+    pub fn idempotency_key(&self) -> &IdempotencyKey { &self.idempotency_key }
+    pub fn attempts(&self) -> u32 { self.attempts }
+}
+
+impl std::fmt::Debug for QueuedUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedUpload").field("id", &self.id).field("kind", &self.kind)
+            .field("body", &"<redacted>").field("attempts", &self.attempts).finish()
+    }
+}
+"""
+
+[examples.placeholder_map]
+example = """
+// crates/shared/step/domain/src/models/value_objects/placeholder_map.rs
+use std::num::NonZeroU8;
+
+use shared_api_domain::{PiiClass, Placeholder, UntrustedText};
+use crate::constants::{
+    MAX_PLACEHOLDER_BINDINGS, MAX_PLACEHOLDER_TOKEN_BYTES, MAX_PLACEHOLDER_VALUE_BYTES,
+};
+
+/// One registered identifier: its class and ordinal, the placeholder they make and that
+/// placeholder's rendering, derived here and never supplied by a caller.
+#[derive(Clone, PartialEq, Eq)]
+struct Binding {
+    /// The identifier's PII class, a task-identifier class
+    class: PiiClass,
+
+    /// The per-class ordinal, from 1
+    ordinal: NonZeroU8,
+
+    /// The raw identifier the placeholder stands for
+    value: UntrustedText,
+
+    /// The placeholder Placeholder::new(class, ordinal) made
+    placeholder: Placeholder,
+
+    /// The placeholder's rendering, <CLASS_N>, the only text expand() replaces
+    rendered: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PlaceholderMap {
+    bindings: Vec<Binding>,
+}
+impl PlaceholderMap {
+    pub fn new() -> Self { Self::default() }
+
+    /// Registers one classified identifier under `ordinal`, the way a stored map is restored.
+    /// The placeholder and its rendering are derived here from the class and the ordinal, so
+    /// no caller can bind a value to <SECRET> or to another class's token. False refuses the
+    /// binding without changing the map: a secret or non-identifier class, a cap, an empty or
+    /// oversized value, or a value, ordinal or rendering already bound. Nothing is evicted.
+    #[must_use]
+    pub fn try_record(&mut self, class: PiiClass, value: UntrustedText, ordinal: NonZeroU8)
+        -> bool {
+        let raw = value.expose_for_projection();
+        if class.is_secret() || !class.is_task_identifier()
+            || self.bindings.len() >= MAX_PLACEHOLDER_BINDINGS
+            || raw.is_empty() || raw.len() > MAX_PLACEHOLDER_VALUE_BYTES
+        {
+            return false;
+        }
+        let placeholder = Placeholder::new(class, ordinal);
+        let rendered = placeholder.to_string();
+        if rendered.is_empty() || rendered.len() > MAX_PLACEHOLDER_TOKEN_BYTES {
+            return false;
+        }
+        if self.bindings.iter().any(|binding| {
+            binding.value == value
+                || (binding.class == class && binding.ordinal == ordinal)
+                || binding.rendered == rendered
+        }) {
+            return false;
+        }
+        self.bindings.push(Binding { class, ordinal, value, placeholder, rendered });
+        true
+    }
+
+    pub fn len(&self) -> usize { self.bindings.len() }
+    pub fn is_empty(&self) -> bool { self.bindings.is_empty() }
+
+    /// Reuses the same identifier or allocates the lowest ordinal its class has not used in
+    /// this task, so a restored <PHONE_2> never strands the next phone number.
+    pub fn intern(&mut self, class: PiiClass, value: &UntrustedText) -> Option<Placeholder> {
+        if class.is_secret() || !class.is_task_identifier() { return None; }
+        if let Some(existing) = self.token_for(class, value) { return Some(existing); }
+        let ordinal = (1..=u8::MAX).filter_map(NonZeroU8::new).find(|ordinal| {
+            !self
+                .bindings
+                .iter()
+                .any(|binding| binding.class == class && binding.ordinal == *ordinal)
+        })?;
+        self.try_record(class, value.clone(), ordinal)
+            .then(|| Placeholder::new(class, ordinal))
+    }
+
+    /// An unregistered value fails closed rather than creating an unreviewed token.
+    pub fn token_for(&self, class: PiiClass, value: &UntrustedText) -> Option<Placeholder> {
+        self.bindings.iter()
+            .find(|binding| binding.class == class && &binding.value == value)
+            .map(|binding| binding.placeholder.clone())
+    }
+
+    /// Scans the original input once; inserted raw values are never scanned for more tokens.
+    /// Longest matching tokens win, so overlapping renderings do not depend on insertion order.
+    /// Only a derived <CLASS_N> rendering is ever replaced: <SECRET> has no binding.
+    pub fn expand(&self, text: &str) -> String {
+        let mut expanded = String::with_capacity(text.len());
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let longest = self.bindings.iter()
+                .filter(|binding| remaining.starts_with(binding.rendered.as_str()))
+                .max_by_key(|binding| binding.rendered.len());
+            let rest = match longest {
+                Some(binding) => {
+                    expanded.push_str(binding.value.expose_for_projection());
+                    remaining.strip_prefix(binding.rendered.as_str())
+                }
+                None => {
+                    let mut characters = remaining.chars();
+                    characters.next().map(|character| {
+                        expanded.push(character);
+                        characters.as_str()
+                    })
+                }
+            };
+            remaining = rest.unwrap_or_default();
+        }
+        expanded
+    }
+}
+impl std::fmt::Debug for PlaceholderMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaceholderMap").field("bindings", &"<redacted>").finish()
+    }
+}
+"""
+
+[examples.decision]
+example = """
+// crates/shared/step/domain/src/models/value_objects/decision.rs
+use shared_api_domain::{Action, Confidence};
+use crate::models::types::enums::DecisionSource;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Decision {
+    action: Option<Action>,
+    source: DecisionSource,
+    confidence: Confidence,
+}
+
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decision")
+            .field("action", &"<redacted>")
+            .field("source", &self.source)
+            .field("confidence", &self.confidence)
+            .finish()
+    }
+}
+impl Decision {
+    pub fn new(action: Option<Action>, source: DecisionSource, confidence: Confidence) -> Self {
+        Self { action, source, confidence }
+    }
+    pub fn action(&self) -> Option<&Action> { self.action.as_ref() }
+    pub fn source(&self) -> DecisionSource { self.source }
+    pub fn confidence(&self) -> Confidence { self.confidence }
+}
+"""
+
+[examples.redaction_value]
+example = """
+// crates/shared/step/domain/src/models/value_objects/redaction.rs
+use shared_api_domain::{Placeholder, UntrustedText};
+
+/// A classified result; only Token carries the API's actual class/ordinal placeholder.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Redaction {
+    Secret,
+    Verbatim(UntrustedText),
+    Token(Placeholder),
+}
+impl std::fmt::Debug for Redaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Secret => f.write_str("Redaction::Secret"),
+            Self::Verbatim(_) => f.write_str("Redaction::Verbatim(<redacted>)"),
+            Self::Token(_) => f.write_str("Redaction::Token(<redacted>)"),
+        }
+    }
+}
+"""
+
+[examples.product_text_classifier]
+generation = """
+Bind the detector to the product privacy pii_patterns and vocabulary.pii_class_groups, including
+mandatory check digits. Return a complete UTF-8 partition only when every public byte is positively
+identified. Unknown syntax or unavailable detection returns None. The worked library binding below
+recognises the declared member_phone pattern and explicit secret fields in a small input grammar. A
+product supplies its reviewed full-text classifier at the same interface."""
+example = """
+// crates/rules/domain/src/models/value_objects/classified_span.rs
+use shared_api_domain::PiiClass;
+use std::ops::Range;
+
+/// None denotes text the classifier has positively identified as public.
+pub struct ClassifiedSpan {
+    pub range: Range<usize>,
+    pub class: Option<PiiClass>,
+}
+
+// crates/rules/domain/src/models/value_objects/classify_outbound.rs
+use super::ClassifiedSpan;
+use shared_api_domain::PiiClass;
+
+/// Worked library binding. A string outside this grammar has no safe projection. Every offset
+/// is a checked sum, so the partition never wraps.
+pub fn classify_outbound(text: &str) -> Option<Vec<ClassifiedSpan>> {
+    let mut spans = Vec::new();
+    let mut start = 0_usize;
+    while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
+        let secret_label = ["OTP ", "Password "].iter().find(|label| rest.starts_with(**label));
+        let (length, class) = if let Some(label) = secret_label {
+            let end = start.checked_add(label.len())?;
+            if end == text.len() { return None; }
+            spans.push(ClassifiedSpan { range: start..end, class: None });
+            let secret = if *label == "OTP " { PiiClass::Otp } else { PiiClass::Password };
+            spans.push(ClassifiedSpan { range: end..text.len(), class: Some(secret) });
+            return Some(spans);
+        } else if let Some(digits) = rest.strip_prefix("+44") {
+            // The library declares member_phone as +44 followed by exactly ten ASCII digits.
+            let number = digits.as_bytes().get(..10)?;
+            if !number.iter().all(u8::is_ascii_digit)
+                || digits.as_bytes().get(10).is_some_and(u8::is_ascii_digit) { return None; }
+            ("+44".len().checked_add(number.len())?, Some(PiiClass::PhoneNumber))
+        } else {
+            let public = ["Call ", "call the desk on ", "Opening hours", " or ", ". "]
+                .iter().find(|literal| rest.starts_with(**literal))?;
+            (public.len(), None)
+        };
+        let end = start.checked_add(length)?;
+        spans.push(ClassifiedSpan { range: start..end, class });
+        start = end;
+    }
+    // Only a complete partition of the text is a classification.
+    (start == text.len()).then_some(spans)
+}
+"""

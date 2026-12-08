@@ -1,0 +1,671 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "technical_contracts"
+layer = "domain"
+description = "Technical contract traits (no suffix): the device-facing ports ScreenSource and ActionExecutor and the report-only RunObserver, the gateway ports SessionGateway, DecisionGateway, ReportGateway, LoanGateway, MembersGateway and PlanGateway, the route verifier RouteVerifier, and the rest of the closed v1 port set; none names an implementation"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# Technical contracts have NO suffix: ScreenSource, ActionExecutor,
+# RunObserver, Classifier, ScreenMatcher, RouteVerifier, AudioEncoder, ImageOps,
+# EventBus, SessionGateway, DecisionGateway, ReportGateway, LoanGateway,
+# MembersGateway, PlanGateway, InstructionStream. The suffix set does not apply.
+# One file per contract: interfaces/technical_contracts/{contract_name}_contract.rs.
+name_pattern = "{ContractName}"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+# A device port is synchronous at the domain seam: the composition-root adapter
+# in sdk/src/wiring/ runs the foreign call on a spawn_blocking thread with
+# CALLBACK_TIMEOUT_MS and returns the mapped value. Making the trait async would
+# put an FFI call behind an executor it does not need, so these two stay sync and fallible.
+[[methods.common]]
+name = "read_screen"
+visibility = "pub"
+signature = "fn read_screen(&self) -> Result<ScreenSnapshot, ActionExecutorError>"
+description = "ScreenSource: pulls the current accessibility tree from the host; sync and fallible because the host may refuse or time out"
+
+[[methods.common]]
+name = "perform"
+visibility = "pub"
+signature = "fn perform(&self, action: &ResolvedAction) -> Result<ActionOutcome, ActionExecutorError>"
+description = "ActionExecutor: runs one resolved action on the host; a vanished target is the ActionOutcome::TargetMissing outcome, never an error"
+
+# A report-only port returns nothing: the implementation handles its own
+# failures and never blocks the caller.
+[[methods.common]]
+name = "on_step_finished"
+visibility = "pub"
+signature = "fn on_step_finished(&self, run_id: RunId, step_index: StepIndex, outcome: StepOutcome)"
+description = "RunObserver: reports a finished step; report-only, sync, returns nothing"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Technical contracts return the module's technical-free port error
+# RepositoryError { NotFound, Conflict, Unavailable } unless the contract has
+# an error of its own: the two device ports return ActionExecutorError
+# { Denied, Unsupported, Interrupted, TimedOut, Unexpected }, variant for
+# variant the five of KioskControllerError. Domain crates import only
+# shared_kernel_domain, shared_api_domain and lower shared crates.
+[imports]
+std = []
+external = ["shared_api_domain::{StepOutcome, StepIndex}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use circulation_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/interfaces/technical_contracts/"
+use_comment_structure = true
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+# ============================================================
+# REPORT-ONLY PORTS
+# ============================================================
+[report_only_ports]
+ports = ["RunObserver"]
+rule = "A report-only port's methods return nothing, are sync and cannot fail to the caller; the implementation (an infrastructure adapter, or a composition-root adapter in sdk/src/wiring/ for foreign callbacks) records or forwards the update and handles its own errors. Progress reporting never changes the use case's success or failure."
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/circulation/domain/src/interfaces/technical_contracts/screen_source_contract.rs
+//
+// A technical contract has no suffix and one file per trait. The agent owns
+// the port; the composition root's KioskControllerAdapter (sdk/src/wiring/) implements it over
+// the foreign KioskController. Domain code never names uniffi.
+
+use shared_screen_domain::models::aggregates::ScreenSnapshot;
+use shared_screen_domain::models::types::collections::PixelBuffer;
+
+use crate::errors::ActionExecutorError;
+
+/*
+Purpose: ScreenSource is the agent's read-only view of the device screen: it pulls the current
+accessibility tree, or a screenshot when the screen needs the vision grid, through a port the
+composition root (sdk/src/wiring/) implements over the host's KioskController. The agent controls
+when it observes,
+so the port is synchronous: the adapter runs each foreign call on a spawn_blocking thread with a
+1 MiB stack under CALLBACK_TIMEOUT_MS and maps the host's error onto ActionExecutorError before it
+returns. A host that cannot serve a capability answers Unsupported, and the agent falls back to
+tree-only observation; a host that misses the deadline becomes TimedOut, and the late result is
+discarded.
+
+Contract:
+- `read_screen`: the current accessibility tree as a bounded ScreenSnapshot
+- `take_screenshot`: raw pixels of the current screen, already downscaled by the host
+- Sync and fallible: the host is an external party, so the call can refuse, fail or time out
+- No I/O of its own: the port is the I/O, and the adapter owns the deadline
+
+Business Implications:
+- Observation is pulled by the agent after a settle delay, never pushed mid-action
+- A screen that cannot be read ends the step as Interrupted or Unsupported, not as a panic
+- Pixels cross as raw RGBA/RGB565; the SDK encodes the gridded JPEG through
+  shared-image-infrastructure
+
+Implementation Notes:
+- KioskControllerAdapter implements ScreenSource (and ActionExecutor) in
+  sdk/src/wiring/circulation_wiring.rs
+- The adapter converts ScreenTreeRecord -> ScreenTreeDto -> UiNodeTree through
+  AccessibilityTreeMapper and ScreenshotRecord -> ScreenshotDto -> PixelBuffer
+- It sets the IN_CALLBACK marker around the foreign call, and a re-entrant exported call from
+  inside the callback is refused with Reentrant / CONFLICT
+
+Usage Context:
+- RunCirculationApplicationService, before the decision stage
+- GridApplicationService, when the vision stage asks for a screenshot
+- Unit tests use a scripted ScreenSource that returns fixture trees and errors
+
+Methods Overview:
+`read_screen()`: returns the current tree or ActionExecutorError
+`take_screenshot()`: returns the downscaled pixels or ActionExecutorError
+
+Generics: None
+Lifetimes: The methods borrow self for the call only.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait ScreenSource: Send + Sync {
+    /*
+    Purpose: Pulls the current accessibility tree from the host. The adapter calls the foreign
+    read_screen, decodes the returned ScreenTreeRecord through the accessibility-tree mapper, and
+    returns the bounded ScreenSnapshot. It is called after the settle delay and before a decision,
+    so the outline and fingerprint describe the screen the action will run on.
+
+    Parameters:
+    - `&self`: the adapter holding the host callback
+
+    Returns:
+    Ok(ScreenSnapshot) with the bounded tree, or Err(ActionExecutorError): Denied for a missing
+    accessibility permission, Unsupported for a capability the device lacks, Interrupted when the
+    window is momentarily unavailable, TimedOut when the callback missed
+    CALLBACK_TIMEOUT_MS, Unexpected for any other host failure.
+
+    Error Handling: Every host error maps onto one variant; the technical detail is logged
+    redacted by the adapter, never put into the error.
+
+    Side Effects: One foreign call; the host may read the current window.
+
+    Pre/Post Conditions:
+    Pre: the accessibility service is connected and the settle delay has elapsed
+    Post: the returned tree is within DEVICE_MAX_TREE_NODES and DEVICE_MAX_TREE_DEPTH
+
+    Performance: Bounded by the tree caps and CALLBACK_TIMEOUT_MS; runs on a spawn_blocking
+    thread, never the host's main thread.
+
+    Thread Safety: Takes &self; the adapter is Send + Sync and guards the IN_CALLBACK marker.
+
+    Testing Support: A scripted source returns a fixture tree, then Denied, then TimedOut, to
+    test the fallback and the error mapping.
+
+    Visibility: pub - the agent calls it through this trait.
+
+    Panics: None - the adapter must not panic across the FFI seam.
+
+    Generics: None
+    Lifetimes: The borrow lives for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn read_screen(&self) -> Result<ScreenSnapshot, ActionExecutorError>;
+
+    /*
+    Purpose: Pulls a screenshot of the current screen as raw, already-downscaled pixels. The
+    vision stage asks for it only when the decision needs the grid image; the host hands over
+    RGBA/RGB565 pixels at most MAX_SCREENSHOT_LONG_EDGE_PX on the long edge, and the SDK encodes
+    the gridded JPEG through shared-image-infrastructure. Taking a screenshot is refused by policy
+    while a
+    secret field or a payment confirmation is on screen, so the agent checks the verdict first.
+
+    Parameters:
+    - `max_long_edge: u32`: the long-edge cap the host must honour, 768 px at launch
+
+    Returns:
+    Ok(PixelBuffer) with a checked width, height, stride and format, or Err(ActionExecutorError)
+    as for read_screen; Unsupported on a device below API 30.
+
+    Error Handling: As read_screen; a pixel buffer whose stride does not match its length is
+    Interrupted, never a panic.
+
+    Side Effects: One foreign call; the host captures the window.
+
+    Pre/Post Conditions:
+    Pre: the policy verdict allowed a capture on this screen
+    Post: width*height pixels are present and the buffer is within the memory budget
+
+    Performance: The host downsamples; the SDK copies once and encodes once, bounded by
+    MAX_SCREENSHOT_LONG_EDGE_PX.
+
+    Thread Safety: As read_screen.
+
+    Testing Support: A scripted source returns a tiny known RGBA buffer and an Unsupported error.
+
+    Visibility: pub - GridApplicationService calls it through this trait.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The borrow lives for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn take_screenshot(&self, max_long_edge: u32) -> Result<PixelBuffer, ActionExecutorError>;
+}
+
+// crates/circulation/domain/src/interfaces/technical_contracts/action_executor_contract.rs
+use shared_actions_domain::models::aggregates::ResolvedAction;
+use shared_actions_domain::models::types::enums::ActionOutcome;
+use crate::errors::ActionExecutorError;
+
+/*
+Purpose: ActionExecutor is the agent's write side of the device: it runs one resolved action - a
+tap, a text entry, a scroll, a back press or an approved notification reply - through the host.
+The agent resolves the action against the current tree or the task's notification binding before
+it calls the port, and policy has already allowed it. The port is sync and fallible for the same
+reason as ScreenSource: the host is an external party, and the composition-root adapter in
+sdk/src/wiring/ owns the deadline.
+
+Contract:
+- `perform`: run one ResolvedAction and report its outcome
+- A vanished target is ActionOutcome::TargetMissing, not an error: the host could not find the
+  node or the notification any more, which is a normal race on a live screen
+- Sync and fallible: Denied, Unsupported, Interrupted, TimedOut, Unexpected
+
+Business Implications:
+- The agent never types into a secret field: policy blocked that action before this call
+- A vanished reply notification falls back to app control, except in an SMS thread
+- A timeout leaves the screen state unknown, so the next iteration observes again before acting
+
+Implementation Notes:
+- KioskControllerAdapter implements ActionExecutor over KioskController::perform
+- The adapter converts ResolvedAction -> ActionRecord and ActionOutcomeRecord -> ActionOutcome
+- It runs under spawn_blocking with CALLBACK_TIMEOUT_MS and the IN_CALLBACK marker
+
+Usage Context:
+- RunCirculationApplicationService, after the policy verdict allowed the action
+- ExecuteStepHandler, which records the outcome and publishes StepCompletedEvent
+
+Methods Overview:
+`perform()`: runs one resolved action, returning its outcome or ActionExecutorError
+
+Generics: None
+Lifetimes: The returned value borrows nothing; the method borrows self and action for the call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait ActionExecutor: Send + Sync {
+    /*
+    Purpose: Runs one resolved action on the host and returns its outcome. The action's target is
+    already bound to a node on the current tree, or to the notification key a DraftNotice task was
+    bound to; the adapter converts it to the host's ActionRecord and maps the returned
+    ActionOutcomeRecord back. It never decides what to do next.
+
+    Parameters:
+    - `action: &ResolvedAction`: the action to run, with its target and de-tokenised placeholders
+
+    Returns:
+    Ok(ActionOutcome::Executed) when the host ran it, Ok(ActionOutcome::TargetMissing) when the
+    node or notification is gone, Ok(ActionOutcome::Failed) for a host-reported failure that is
+    not an error, or Err(ActionExecutorError) for a refused or interrupted call.
+
+    Error Handling: Denied means a missing permission the host lacks; Unsupported means the
+    capability does not exist; Interrupted means the service or window changed under the call;
+    TimedOut is set by Rust when the callback misses its deadline; Unexpected is the required
+    foreign-exception conversion.
+
+    Side Effects: The host acts on the device: a tap, a text entry, a scroll or a reply.
+
+    Pre/Post Conditions:
+    Pre: the policy verdict allowed this action and its target is resolved
+    Post: on Executed the host reports the action's effect; the SDK does not re-read the screen
+
+    Performance: One foreign call, bounded by CALLBACK_TIMEOUT_MS; no network or model work.
+
+    Thread Safety: Takes &self and a shared action; the adapter is Send + Sync.
+
+    Testing Support: A scripted executor returns Executed, then TargetMissing, then Denied, to
+    test the step outcomes and the error mapping.
+
+    Visibility: pub - the agent calls it through this trait.
+
+    Panics: None - the adapter must not panic across the FFI seam.
+
+    Generics: None
+    Lifetimes: The borrow lives for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn perform(&self, action: &ResolvedAction) -> Result<ActionOutcome, ActionExecutorError>;
+}
+
+// crates/shared/step/domain/src/interfaces/technical_contracts/run_observer_contract.rs
+use shared_api_domain::{StepIndex, StepOutcome};
+use shared_common_domain::RunId;
+
+/*
+Purpose: RunObserver is the report-only port the agent uses to announce run progress to whoever
+observes it: the composition-root AgentEventSinkAdapter in production, a recording double in tests.
+It returns nothing and cannot fail to the agent, so a slow or broken observer can never change a
+run's outcome; the adapter owns its queue, its ordering and its own error handling. It is the
+domain seam behind the host's AgentEventRecord stream, not the record type itself.
+
+Contract:
+- Report-only: every method returns (), is sync and cannot fail to the caller
+- Called in order by the agent; the adapter preserves that order for the host
+
+Business Implications:
+- The host sees progress without the agent awaiting a callback
+- A broken observer loses events, never a run
+- The observer sees redacted values only; the agent never passes raw screen text
+
+Implementation Notes:
+- AgentEventSinkAdapter implements RunObserver and owns the one dispatch task that delivers
+  events in order on a runtime worker with a 1 MiB stack
+- The adapter maps domain events to AgentEventRecord and drops nothing silently: a full queue is
+  counted and logged by code
+
+Usage Context:
+- RunCirculationApplicationService, after a step and when a run ends
+- Tests use a Vec-backed observer to assert the reported sequence
+
+Methods Overview:
+`on_step_finished()`: reports one finished step with its [api] outcome
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait RunObserver: Send + Sync {
+    /*
+    Purpose: Reports that one step of a run finished, with its [api] outcome, so the host can
+    update its progress display. It is report-only: the agent calls it and continues, and an
+    observer that is slow or drops the event cannot fail or delay the run.
+
+    Parameters:
+    - `run_id: RunId`: the run the step belongs to
+    - `step_index: StepIndex`: the step's position in the run
+    - `outcome: StepOutcome`: the outcome the step report carries
+
+    Returns: Nothing; there is no error channel.
+
+    Side Effects: The implementation may enqueue an event for the host; the agent observes none.
+
+    Performance: O(1) for the agent; the adapter's queue is bounded and drops with a count when
+    full.
+
+    Thread Safety: Takes &self; implementations are Send + Sync.
+
+    Testing Support: A Vec<StepOutcome> observer records the calls for assertions.
+
+    Visibility: pub - the agent calls it through this trait.
+
+    Panics: None - the implementation must not panic into the run loop.
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn on_step_finished(&self, run_id: RunId, step_index: StepIndex, outcome: StepOutcome);
+}
+"""
+
+
+[device_step_ports]
+note = """
+The agent-split adds two ports to this category. They are small on purpose: verification and
+plan transport are the only things the executor asks of them, and every rule stays in the
+domain specifications or in the backend contract.
+"""
+example = """
+// crates/catalogue/domain/src/interfaces/technical_contracts/route_verifier_contract.rs
+use shared_api_domain::RouteBody;
+use shared_step_domain::errors::RouteRejection;
+use shared_step_domain::models::value_objects::{RouteVerificationContext, SignedRoute};
+
+/// All-or-nothing admission; a failure names the check and carries no body. The executor builds
+/// the context from the current step and screen; the adapter reads no clock or store of its own.
+pub trait RouteVerifier: Send + Sync {
+    fn verify(
+        &self,
+        offered: &SignedRoute,
+        context: &RouteVerificationContext,
+    ) -> Result<RouteBody, RouteRejection>;
+}
+
+// crates/shared/gateway/domain/src/interfaces/technical_contracts/plan_gateway_contract.rs
+use shared_kernel_domain::LoanId;
+use shared_step_domain::models::entities::PlanProgress;
+
+use crate::errors::GatewayError;
+use crate::models::value_objects::{DeviceStepRequest, DeviceStepResult};
+
+pub trait PlanGateway: Send + Sync {
+    fn get_plan(
+        &self,
+        loan_id: LoanId,
+    ) -> impl std::future::Future<Output = Result<PlanProgress, GatewayError>> + Send;
+
+    fn pending_device_steps(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<DeviceStepRequest>, GatewayError>> + Send;
+
+    fn report_device_step(
+        &self,
+        result: DeviceStepResult,
+    ) -> impl std::future::Future<Output = Result<(), GatewayError>> + Send;
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE DECISION AND AUDIO CONTRACTS
+# ============================================================
+[examples.decision_and_audio_contracts]
+example = """
+// crates/shared/gateway/domain/src/interfaces/technical_contracts/decision_gateway_contract.rs
+use shared_common_domain::models::types::primitives::IdempotencyKey;
+use shared_kernel_domain::CorrelationId;
+use shared_step_domain::models::value_objects::{Decision, DecisionRequest};
+
+use crate::errors::GatewayError;
+
+/*
+Purpose: DecisionGateway is the backend's decision port: it asks the server to decide one step
+from the domain DecisionRequest and maps the answer to the domain Decision. The domain value
+objects cross the port, never a wire DTO, and the three decision calls share the decision timeout
+and its mapping rules.
+
+Methods:
+- `decide_step`: sends one DecisionRequest with its correlation id and idempotency key, and returns
+  the Decision
+
+Business Implications:
+- Only the backend tier decides; the device applies policy first
+- A transport failure is a GatewayError, never an empty Decision
+
+Usage Context:
+- DecisionService, after the cache, classifier and matcher tiers
+- HttpsGatewayAdapter, which implements it
+
+Methods Overview:
+`decide_step()`: sends the request and maps the answer
+
+Generics: None
+Lifetimes: The returned future borrows self and its arguments.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait DecisionGateway: Send + Sync {
+    /// Sends one decision request and returns the backend's decision.
+    fn decide_step(
+        &self,
+        request: &DecisionRequest,
+        correlation_id: &CorrelationId,
+        idempotency_key: &IdempotencyKey,
+    ) -> impl std::future::Future<Output = Result<Decision, GatewayError>> + Send;
+}
+
+// crates/receipts/domain/src/interfaces/technical_contracts/audio_encoder_contract.rs
+
+use crate::errors::UtteranceError;
+use crate::models::value_objects::AudioFrame;
+
+/*
+Purpose: AudioEncoder is the audio module's contract over Opus-in-Ogg encoding: one 20 ms frame
+in, the Ogg pages it completed out, and a final end-of-stream flush when the session ends. The
+infrastructure adapter
+owns the codec and maps shared_codec_infrastructure::CodecError onto UtteranceError, so no codec
+type or error reaches the domain.
+
+Methods:
+- `encode`: encodes one frame and returns the Ogg bytes it completed: the header pages with the
+  first frame, then each audio page once it fills, so a call may return no bytes
+- `finish`: flushes the Ogg stream and returns the final, end-of-stream page bytes
+
+Business Implications:
+- The upload carries packets the codec produced, never raw PCM
+- A codec failure is mapped by the adapter to UtteranceError, never leaked as an owner error
+
+Usage Context:
+- OpusEncoderAdapter, which implements it over shared-codec-infrastructure
+- The utterance aggregate, when it flushes a segment
+
+Methods Overview:
+`encode()`: encodes one frame
+`finish()`: flushes the final Ogg page
+
+Generics: None
+Lifetimes: The methods borrow self (and frame for encode) for the call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait AudioEncoder: Send + Sync {
+    /// Encodes one 20 ms frame and returns the Ogg bytes it completed; the concatenation of
+    /// every encode() and the finish() is the upload.
+    fn encode(&mut self, frame: &AudioFrame) -> Result<Vec<u8>, UtteranceError>;
+
+    /// Finishes the Ogg stream and returns the final page bytes.
+    fn finish(&mut self) -> Result<Vec<u8>, UtteranceError>;
+}
+"""
+
+[examples.report_gateway]
+example = """
+// crates/shared/gateway/domain/src/interfaces/technical_contracts/report_gateway_contract.rs
+use std::future::Future;
+use shared_common_domain::models::value_objects::QueuedUpload;
+use crate::errors::GatewayError;
+
+pub trait ReportGateway: Send + Sync {
+    /// Delivers the typed upload kind through its one allowlisted gateway operation.
+    fn deliver(&self, upload: &QueuedUpload)
+        -> impl Future<Output = Result<(), GatewayError>> + Send;
+}
+"""
+
+[examples.event_bus]
+example = """
+// crates/shared/events/domain/src/interfaces/technical_contracts/event_bus_contract.rs
+use std::future::Future;
+use crate::events::DomainEvent;
+
+pub trait EventBus: Send + Sync {
+    fn publish(&self, event: DomainEvent) -> impl Future<Output = ()> + Send;
+}
+"""

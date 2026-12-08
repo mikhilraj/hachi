@@ -1,0 +1,178 @@
+# ============================================================
+# WASM RULE: Heavy-graphics adoption
+# ============================================================
+# Path: packages/wasm-graphics/ and the graphics/crates/webgpu/{infrastructure,presentation} +
+# graphics/webgpu-cdylib crate (react-web.md section
+# 11.4; L-150 decided, L-154 decided). Optional and adopted only on a profiled budget miss; WebGPU
+# through web-sys in a Worker on an OffscreenCanvas; no wgpu and no WebGL2 fallback.
+# Source: react-web.md section 11.4, section 2.4 and section 13; DECISIONS L-150, L-154.
+
+[metadata]
+rule_id = "graphics-adoption"
+layer = "wasm"
+category = "graphics"
+severity = "error"
+applies_to = ["wasm", "packages"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; L-150 and L-154 are cited by path"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the sdk's Rust code and its size budget are rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code; the Android renderer is kotlin-app's"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "Adopt on a profiled miss, run WebGPU only, keep the TypeScript path"
+description = """
+UI motion and ordinary charts stay CSS, WAAPI, SVG and Canvas 2D. Heavy rendering and heavy
+visual compute use the optional stack of L-150: graphics-domain / graphics-application (scene model,
+layout, timelines,
+geometry, compute; no GPU API) and one thin renderer per platform, WebGPU through web-sys in a
+Worker on an OffscreenCanvas for the web. Compute work is described as plain data by
+graphics-domain / graphics-application and dispatched as GPU compute by the renderer (L-154,
+graphics.md §10.3). A feature
+adopts it only when profiling on the reference device shows the TypeScript path misses its frame
+budget: 60 fps (16.7 ms) on a mid-range Android phone's Chromium-based browser,
+or an interaction above the INP budget. The profile is attached to the pull request. Without WebGPU
+the feature renders its TypeScript Canvas 2D or SVG version, which exists by construction. No wgpu,
+no cross-platform GPU layer and no WebGL2 renderer.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/performance-budgets.toml",
+  "../_cross_cutting/motion.toml",
+]
+
+[adoption_rules]
+profile_first = "A feature adopts the stack only on a trace and numbers showing the TypeScript path misses 60 fps or the INP budget; the profile is in the pull request."
+optional = "Until a feature adopts it, neither packages/wasm-graphics nor the graphics workspace exists; a speculative package is a finding."
+webgpu_only = "WebGPU through web-sys; no wgpu, no cross-platform GPU layer and no WebGL2 backend."
+capability = "navigator.gpu and requestAdapter() are checked before the module is fetched; without an adapter the TypeScript path renders."
+worker = "The renderer runs in a module Worker and draws to an OffscreenCanvas transferred from the page; the page thread is not blocked."
+lazy = "Dynamic import() from the adopting route after the capability check; never a static import and never a shared chunk."
+degrade = "The Canvas 2D or SVG version remains and is tested; WebGPU is a feature that degrades, never a requirement."
+version = "On worker start the package compares graphics_api_version() with the version it was built against (the wasm-graphics seam, X5); a mismatch is a typed error and the feature keeps its TypeScript path."
+scene = "The worker builds scenes through the scene() -> WebSceneBuilder export with the typed-array setters; the web encodes no scene bytes and has no codec (W2, graphics.md §13.2)."
+shaders = "One WGSL source per kind lives in graphics/shaders/ and naga translates it to SPIR-V and normalised WGSL at build time (L-154, graphics.md §2.4 and §12.6); the outputs are committed and drift-checked, and no per-backend shader source exists. The graphics-domain / graphics-application test scenes are the cross-backend parity check."
+threads = "No SharedArrayBuffer and no COEP at launch; threads need a decision row and the header change."
+budget = "The built pkg/ is gated against the per-adopting-route gzip budget and the webgpu-cdylib (webgpu-presentation + webgpu-infrastructure) artefact against 500 KB gzip plus glue; the frame-time check (p95, janky frames) is a manual release gate."
+
+[enforcement]
+build = "just build-graphics-web (deferred, L-150) builds through graphics/xtask, optimises, gates the size and copies into pkg/."
+test = "graphics-domain / graphics-application's host tests cover layout, timelines and geometry; graphics' wasm-bindgen-test suite covers the renderer and the §15.2 compute golden; Playwright renders a fixed scene with WebGPU and with it disabled, not the compute golden."
+review = "an adoption without a profile, a WebGL2 fallback, a static import, a missing degrade path or a wgpu dependency is blocking."
+
+[quick_check]
+check = """
+- Is there a profiled budget miss with its trace?
+- Is the renderer WebGPU-only and free of wgpu?
+- Is the module loaded dynamically after the capability check?
+- Does the worker compare graphics_api_version() and build scenes through WebSceneBuilder?
+- Does the TypeScript Canvas 2D or SVG version still render?
+- Is the artefact size-gated and the frame time measured?
+"""
+
+[example]
+code = '''
+// The capability gate: a non-async component keeps the TypeScript fallback until WebGPU is
+// confirmed, probes requestAdapter() before it dynamically imports @{project}/wasm-graphics,
+// sends the same typed scene to the worker and the fallback, aborts a pending handshake on
+// unmount and falls back again when the worker fails after readiness.
+export function SceneSurface({ scene }: SceneSurfaceProps): ReactElement {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const clientRef = useRef<GraphicsClient | null>(null);
+  const sceneRef = useRef(scene);
+  const [useGpu, setUseGpu] = useState(false);
+
+  useEffect(() => {
+    sceneRef.current = scene;
+    clientRef.current?.setScene(scene);
+  }, [scene]);
+
+  useEffect(() => {
+    if (!("gpu" in navigator)) {
+      return;
+    }
+    const controller = new AbortController();
+    let activeClient: GraphicsClient | undefined;
+    void (async () => {
+      try {
+        const adapter = await navigator.gpu.requestAdapter().catch(() => null);
+        if (controller.signal.aborted || adapter === null) {
+          return;
+        }
+        const { GraphicsClient } = await import("@{project}/wasm-graphics");
+        const canvas = canvasRef.current;
+        if (controller.signal.aborted || canvas === null) {
+          return;
+        }
+        const initialScene = sceneRef.current;
+        const client = await GraphicsClient.create(canvas, {
+          expectedApiVersion: EXPECTED_GRAPHICS_API_VERSION,
+          scene: initialScene,
+          createScriptUrl: createWorkerScriptUrl,
+          signal: controller.signal,
+          onFailure: () => {
+            clientRef.current = null;
+            setUseGpu(false);
+          },
+        });
+        if (client === undefined) {
+          return;
+        }
+        if (controller.signal.aborted) {
+          client.dispose();
+          return;
+        }
+        activeClient = client;
+        clientRef.current = client;
+        if (sceneRef.current !== initialScene) {
+          client.setScene(sceneRef.current);
+        }
+        setUseGpu(true);
+      } catch {
+        // Degrade cleanly to TypeScriptScene on a dynamic-import or worker failure.
+      }
+    })();
+    return () => {
+      controller.abort();
+      clientRef.current = null;
+      activeClient?.dispose();
+    };
+  }, []);
+
+  return (
+    <>
+      <canvas ref={canvasRef} hidden={!useGpu} />
+      {useGpu ? null : <TypeScriptScene scene={scene} />}
+    </>
+  );
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 11.4 and section 13",
+  "_cross_target design-rules/contracts/model-opacity.toml",
+  "folder-structures/wasm.toml",
+]
+do = [
+  "profile before adopting",
+  "check WebGPU before the dynamic import",
+  "keep and test the TypeScript version",
+]
+never = [
+  "add wgpu or WebGL2",
+  "require WebGPU",
+  "static-import the renderer from a shared chunk",
+]

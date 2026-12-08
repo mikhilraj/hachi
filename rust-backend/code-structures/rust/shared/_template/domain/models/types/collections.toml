@@ -1,0 +1,787 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "collections"
+layer = "domain"
+description = "Domain-specific collection types with business rules and invariants"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{CollectionName}"
+mutability = "mutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+# Domain crates: std/core/alloc + thiserror + shared_kernel_domain +
+# shared_{module}_domain only. NO serde derives on domain types —
+# wire serialization lives strictly in presentation/{requests,responses}
+# (via shared_serialization_presentation) and persistence/outbound JSON
+# serialization lives strictly in infrastructure/models/persistence
+# (via shared_serialization_infrastructure), never domain or application (S-65).
+[derives]
+standard = ["Debug", "Clone", "PartialEq"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "items"
+type = "Vec<{ItemType}>"
+description = "The collection of items"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new() -> Self"
+description = "Creates a new empty collection"
+
+[[methods.common]]
+name = "add"
+visibility = "pub"
+signature = "pub fn add(&mut self, item: {ItemType}) -> Result<(), {Aggregate}Error>"
+description = "Adds an item to the collection with validation"
+
+[[methods.common]]
+name = "remove"
+visibility = "pub"
+signature = "pub fn remove(&mut self, id: {ItemId}) -> Result<{ItemType}, {Aggregate}Error>"
+description = "Removes an item from the collection by ID"
+
+[[methods.common]]
+name = "get"
+visibility = "pub"
+signature = "pub fn get(&self, id: {ItemId}) -> Option<&{ItemType}>"
+description = "Gets an item from the collection by ID"
+
+[[methods.common]]
+name = "iter"
+visibility = "pub"
+signature = "pub fn iter(&self) -> impl Iterator<Item = &{ItemType}>"
+description = "Returns an iterator over the collection"
+
+[[methods.common]]
+name = "len"
+visibility = "pub"
+signature = "pub fn len(&self) -> usize"
+description = "Returns the number of items in the collection"
+
+[[methods.common]]
+name = "is_empty"
+visibility = "pub"
+signature = "pub fn is_empty(&self) -> bool"
+description = "Checks if the collection is empty"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain and
+# shared_{module}_domain crates — NO serde, uuid, chrono or derive_more.
+# Collection rules return the owning aggregate's {Aggregate}Error.
+# Wire JSON lives strictly in presentation/{requests,responses} (shared_serialization_presentation)
+# and persistence JSON in infrastructure/models/persistence (shared_serialization_infrastructure);
+# domain and application never touch serde (S-65).
+[imports]
+std = []
+external = []
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/models/types/collections/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/lending/domain/src/models/types/collections/loan_items.rs
+//
+// Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain and
+// shared_{module}_domain crates. No serde imports here — wire JSON lives strictly in
+// presentation/{requests,responses} (shared_serialization_presentation) and persistence JSON in
+// infrastructure/models/persistence (shared_serialization_infrastructure); domain and application
+// never touch serde (S-65).
+use crate::errors::LoanError;
+use crate::models::entities::LoanItem;
+use crate::models::types::identifiers::ItemId;
+
+/*
+Purpose: Represents the borrowed items of one loan as a domain collection instead of a bare
+Vec<LoanItem>. A bare Vec lets any code push a hundred-and-first item or the same item twice, so
+the Loan aggregate would have to repeat those checks everywhere it touches its items; LoanItems
+enforces the size limit and the uniqueness of item ids in the only methods that add to it. The Loan
+aggregate owns one LoanItems and exposes its content through it, so every loan keeps a bounded
+list of distinct items.
+
+Collection Constraints:
+- Maximum size: MAX_ITEMS (100) items; add refuses the item that would exceed it
+- Uniqueness: no two items share an ItemId; add refuses a second item with an id already
+  present
+- Order: items keep the order in which they were added
+- Minimum size: none; an empty collection is valid (a loan starts with no items)
+
+Business Rules:
+- A loan holds at most 100 borrowed items (keeps loans reviewable and execution batches bounded)
+- Each borrowed item appears once (a duplicated item would be picked, charged and issued twice)
+- Removing an item that is not in the loan is an error (the caller acted on a stale view of the
+  loan and must reload it)
+
+Construction: Built empty through LoanItems::new() or Default::default(); there is no constructor
+that takes a ready-made Vec, so every item enters through add and passes its checks. new cannot fail
+because an empty collection satisfies every constraint.
+
+Underlying Collection Type: Wraps Vec<LoanItem>. A Vec keeps insertion order, which invoices and
+return slips show, and with at most 100 items a linear scan for an id is cheap, so a HashMap index
+would add memory and complexity without a measurable gain.
+
+Fields: A single private field, items (Vec<LoanItem>), holding the borrowed items in insertion
+order. It is private so that add and remove are the only ways to change the content, which keeps the
+size limit and the uniqueness of ids enforced.
+
+Methods:
+`new()`: Creates an empty collection for a new loan
+`add(item)`: Adds a borrowed item, refusing it past the size limit or when its id is already present
+`remove(id)`: Takes a borrowed item out of the loan and hands it back
+`get(id)`: Looks up a borrowed item by id
+`iter()`: Walks the borrowed items in the order they were added
+`len()`: Counts the borrowed items
+`is_empty()`: Tells whether the loan has no borrowed items yet
+
+Generics: None
+Lifetimes: None
+
+Implements:
+Debug, Clone, PartialEq, Default
+
+Note: Debug, Clone and PartialEq are derived; PartialEq compares the items in order. Default is
+implemented by hand and returns new(). Serialize and Deserialize are deliberately not implemented:
+domain and application stay serde-free (S-65); wire JSON lives in presentation/{requests,responses}
+(shared_serialization_presentation) and persistence JSON in infrastructure/models/persistence
+(shared_serialization_infrastructure).
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoanItems {
+    /// The collection of items
+    items: Vec<LoanItem>,
+}
+
+/*
+Purpose: The inherent impl block of LoanItems: the size limit constant, the empty constructor, the
+two mutating operations and the read-only queries. add and remove are the only ways to change the
+content, and they enforce the collection's constraints: add refuses an item past MAX_ITEMS or with a
+duplicate id, and remove refuses an id that is not present. The queries expose the items without
+giving out mutable access.
+
+Business Logic:
+- A loan holds at most MAX_ITEMS borrowed items
+- An ItemId appears at most once in the collection
+- Removing an absent item is reported instead of ignored, so a stale caller notices
+
+Implementation Details: The items live in a private Vec in insertion order. add checks the length
+first, then scans for a duplicate id with Iterator::any before pushing; remove finds the position
+with Iterator::position and removes it with Vec::remove, keeping the order of the rest. Queries
+borrow the Vec, so nothing is cloned.
+
+Error Handling: add returns Result<(), LoanError> with TooManyItems(MAX_ITEMS) or DuplicateItem;
+remove returns Result<LoanItem, LoanError> with ItemNotFound. Every other method is infallible,
+and get reports a missing id as None.
+
+Performance Considerations: add, remove and get are O(n) in the number of items (at most 100); len
+and is_empty are O(1).
+
+Methods Overview:
+`new()`: Wraps an empty Vec
+`add()`: Checks len() against MAX_ITEMS, scans for the id with any(), then pushes
+`remove()`: Finds the index with position(), maps a miss to ItemNotFound, then Vec::remove
+`get()`: Linear find() by id, returning a borrow
+`iter()`: Returns the Vec's slice iterator
+`len()`, `is_empty()`: Delegate to the Vec
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl LoanItems {
+    /// Maximum number of items allowed in a loan
+    pub const MAX_ITEMS: usize = 100;
+
+    /*
+    Purpose: Creates an empty collection of borrowed items for a new loan. An empty collection
+    satisfies every constraint, so construction cannot fail, and every item added later goes through
+    add and its checks.
+
+    Algorithm: Straightforward implementation: wraps Vec::new(), which does not allocate until the
+    first push.
+
+    Business Rules Applied: None
+
+    Validation Steps: None
+
+    Side Effects: None
+
+    Domain Errors: None
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: The collection is empty
+
+    Collection Invariants Maintained:
+    - Size is 0, within the MAX_ITEMS limit
+    - No duplicate ids (there are no items)
+
+    Parameters: None
+
+    Return Value: Self: an empty LoanItems
+
+    Performance Considerations: O(1); no allocation until the first item is added
+
+    Thread Safety: Pure function with no shared state; safe to call from any thread
+
+    Edge Cases: None
+
+    Usage Example:
+    let items = LoanItems::new();
+    assert!(items.is_empty());
+
+    Related Methods:
+    - `default()`: The same empty collection through the Default trait
+    - `add()`: Fills the collection
+
+    Tested Scenarios:
+    - A new collection is empty and has length 0
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /*
+    Purpose: Adds a borrowed item to the loan. It refuses the item when the loan already holds
+    MAX_ITEMS items or when an item with the same id is already present, so the collection stays
+    bounded and free of duplicates; otherwise the item is appended after the existing ones.
+
+    Algorithm: Checks the current length against MAX_ITEMS (O(1)), then scans the items with
+    Iterator::any for an equal ItemId (O(n)); if neither check fails, pushes the item onto the
+    Vec.
+
+    Business Rules Applied:
+    - At most 100 borrowed items per loan (keeps loans reviewable and execution batches bounded)
+    - Each borrowed item appears once (a duplicate would be picked, charged and issued twice)
+
+    Validation Steps:
+    1. Compare self.items.len() with MAX_ITEMS; if the length has reached it, return
+      Err(LoanError::TooManyItems(MAX_ITEMS))
+    2. Scan the items with iter().any() comparing ids; if one matches item.id(), return
+      Err(LoanError::DuplicateItem)
+    3. Push the item and return Ok(())
+
+    Side Effects:
+    - Appends the item to the internal Vec, growing the collection by one
+    - May reallocate the Vec when its capacity is exhausted
+
+    Domain Errors:
+    `LoanError::TooManyItems`: The loan already holds MAX_ITEMS items; carries the limit so the
+      caller can tell the user
+    `LoanError::DuplicateItem`: An item with the same ItemId is already in the loan; the
+      caller changes that item instead
+
+    Pre/Post Conditions:
+    Pre: None (an invalid add is refused, not assumed away)
+    Post: On success the item is last and the length grew by one; on error the collection is
+    unchanged
+
+    Collection Invariants Maintained:
+    - Size never exceeds MAX_ITEMS (checked before pushing)
+    - Ids stay unique (checked before pushing)
+    - Existing items keep their order
+
+    Parameters:
+    - `&mut self`: The collection being extended
+    - `item`: The borrowed item to add; moved into the collection on success and dropped on error
+
+    Return Value: Result<(), LoanError>: Ok(()) when the item was added, or the rule it broke
+
+    Performance Considerations: O(n) for the duplicate scan, with n at most 100; amortized O(1) push
+
+    Thread Safety: Requires exclusive access (&mut self)
+
+    Edge Cases:
+    - At exactly MAX_ITEMS items the call fails with TooManyItems before the duplicate scan runs
+    - Two items with the same book but different LoanItemIds are both accepted; uniqueness is by
+      id
+
+    Usage Example:
+    let mut items = LoanItems::new();
+    items.add(first_item)?;
+    assert_eq!(items.len(), 1);
+    assert!(items.add(item_with_same_id).is_err());
+
+    Related Methods:
+    - `remove()`: The inverse operation
+    - `get()`: Checks whether an id is present
+
+    Tested Scenarios:
+    - Adding to an empty collection succeeds
+    - Adding the 101st item fails with TooManyItems and leaves the collection unchanged
+    - Adding an item whose id is present fails with DuplicateItem
+    - Items keep the order in which they were added
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn add(&mut self, item: LoanItem) -> Result<(), LoanError> {
+        if self.items.len() >= Self::MAX_ITEMS {
+            return Err(LoanError::TooManyItems(Self::MAX_ITEMS));
+        }
+
+        if self.items.iter().any(|i| i.id() == item.id()) {
+            return Err(LoanError::DuplicateItem);
+        }
+
+        self.items.push(item);
+        Ok(())
+    }
+
+    /*
+    Purpose: Removes the borrowed item with the given id from the loan and hands it back to the
+    caller, which can use it for a refund or an audit record. An id that is not in the loan is an
+    error rather than a silent no-op, because it means the caller is working from a stale view of
+    the loan.
+
+    Algorithm: Finds the index of the item with Iterator::position, turns a miss into
+    LoanError::ItemNotFound with ok_or, then removes the item with Vec::remove, which shifts the
+    later items left to keep their order.
+
+    Business Rules Applied:
+    - Removing an item that is not in the loan is refused (the caller must reload the loan instead
+      of assuming the removal happened)
+
+    Validation Steps:
+    1. Search the items with iter().position() for an item whose id equals id
+    2. If no item matches, return Err(LoanError::ItemNotFound)
+    3. Remove the item at that index and return it
+
+    Side Effects:
+    - Removes the item from the internal Vec, shrinking the collection by one
+    - Shifts the later items one place left
+
+    Domain Errors:
+    `LoanError::ItemNotFound`: No item with this id is in the loan; the caller reloads the loan
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: On success the item is gone, the length shrank by one and the other items keep their
+    order; on error the collection is unchanged
+
+    Collection Invariants Maintained:
+    - Ids stay unique (removal cannot create a duplicate)
+    - Size stays within MAX_ITEMS
+    - The remaining items keep their order
+
+    Parameters:
+    - `&mut self`: The collection being shrunk
+    - `id`: The ItemId of the item to remove
+
+    Return Value: Result<LoanItem, LoanError>: the removed item, now owned by the caller, or
+    ItemNotFound
+
+    Performance Considerations: O(n) for the search plus O(n) for the shift, with n at most 100
+
+    Thread Safety: Requires exclusive access (&mut self)
+
+    Edge Cases:
+    - Removing the last remaining item leaves an empty collection, which is valid
+
+    Usage Example:
+    let removed = items.remove(item_id)?;
+    assert!(items.get(item_id).is_none());
+
+    Related Methods:
+    - `add()`: The inverse operation
+    - `get()`: Reads an item without removing it
+
+    Tested Scenarios:
+    - Removing a present item returns it and shrinks the collection
+    - Removing an absent id fails with ItemNotFound and changes nothing
+    - The remaining items keep their order
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn remove(&mut self, id: ItemId) -> Result<LoanItem, LoanError> {
+        let position = self
+            .items
+            .iter()
+            .position(|i| i.id() == id)
+            .ok_or(LoanError::ItemNotFound)?;
+
+        Ok(self.items.remove(position))
+    }
+
+    /*
+    Purpose: Looks up the borrowed item with the given id and returns a borrow of it, or None when
+    the loan has no such item. Callers use it to read an item's details before changing the loan,
+    without taking the item out.
+
+    Algorithm: Straightforward implementation: a linear Iterator::find over the items comparing ids.
+
+    Business Rules Applied: None
+
+    Validation Steps: None
+
+    Side Effects: None
+
+    Domain Errors: None
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: The collection is unchanged
+
+    Collection Invariants Maintained:
+    - Every invariant holds, since the collection is only read
+
+    Parameters:
+    - `&self`: The collection being searched
+    - `id`: The ItemId to look for
+
+    Return Value: Option<&LoanItem>: Some with a borrow of the matching item, or None when no item
+    has this id
+
+    Performance Considerations: O(n) with n at most 100; no allocation
+
+    Thread Safety: Read-only (&self); safe to call concurrently through shared references
+
+    Edge Cases:
+    - On an empty collection the result is always None
+
+    Usage Example:
+    let found = items.get(item_id).is_some();
+    assert!(found);
+
+    Related Methods:
+    - `iter()`: Walks every item instead of finding one
+    - `remove()`: Takes the item out of the collection
+
+    Tested Scenarios:
+    - A present id returns the matching item
+    - An absent id returns None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn get(&self, id: ItemId) -> Option<&LoanItem> {
+        self.items.iter().find(|i| i.id() == id)
+    }
+
+    /*
+    Purpose: Returns an iterator over the borrowed items in the order they were added.
+    FineCalculation, invoices
+    and return slips walk the items through it; the iterator yields shared borrows, so callers can
+    read every item but cannot change the collection while iterating.
+
+    Algorithm: Straightforward implementation: returns the Vec's slice iterator, typed as an opaque
+    iterator of borrowed items.
+
+    Business Rules Applied: None
+
+    Validation Steps: None
+
+    Side Effects: None
+
+    Domain Errors: None
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: The collection is unchanged
+
+    Collection Invariants Maintained:
+    - Every invariant holds, since the collection is only read
+
+    Parameters:
+    - `&self`: The collection being walked
+
+    Return Value: impl Iterator<Item = &LoanItem>: yields each item once, in insertion order,
+    borrowed from the collection
+
+    Performance Considerations: O(1) to create; a full walk is O(n); no allocation
+
+    Thread Safety: Read-only (&self); safe to call concurrently through shared references
+
+    Edge Cases:
+    - An empty collection yields no items
+
+    Usage Example:
+    let count = items.iter().count();
+    assert_eq!(count, items.len());
+
+    Related Methods:
+    - `get()`: Finds one item by id
+    - `len()`: Counts the items without walking them
+
+    Tested Scenarios:
+    - Items are yielded in insertion order
+    - An empty collection yields nothing
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn iter(&self) -> impl Iterator<Item = &LoanItem> {
+        self.items.iter()
+    }
+
+    /*
+    Purpose: Returns the number of borrowed items in the loan. Callers use it to show item counts
+    and to know how many more items the loan can take before MAX_ITEMS is reached.
+
+    Algorithm: Straightforward implementation: delegates to Vec::len.
+
+    Business Rules Applied: None
+
+    Validation Steps: None
+
+    Side Effects: None
+
+    Domain Errors: None
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: The collection is unchanged; the result is at most MAX_ITEMS
+
+    Collection Invariants Maintained:
+    - Every invariant holds, since the collection is only read
+
+    Parameters:
+    - `&self`: The collection being counted
+
+    Return Value: usize: the number of items, between 0 and MAX_ITEMS
+
+    Performance Considerations: O(1)
+
+    Thread Safety: Read-only (&self); safe to call concurrently through shared references
+
+    Edge Cases: None
+
+    Usage Example:
+    let remaining = LoanItems::MAX_ITEMS - items.len();
+
+    Related Methods:
+    - `is_empty()`: Tells whether the count is zero
+
+    Tested Scenarios:
+    - The count follows adds and removes
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /*
+    Purpose: Tells whether the loan has no borrowed items yet. The Loan aggregate uses it to refuse
+    creating a loan with nothing in it, and callers use it to show an empty-draft state.
+
+    Algorithm: Straightforward implementation: delegates to Vec::is_empty.
+
+    Business Rules Applied: None
+
+    Validation Steps: None
+
+    Side Effects: None
+
+    Domain Errors: None
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: The collection is unchanged
+
+    Collection Invariants Maintained:
+    - Every invariant holds, since the collection is only read
+
+    Parameters:
+    - `&self`: The collection being checked
+
+    Return Value: bool: true when the collection holds no items, false otherwise
+
+    Performance Considerations: O(1)
+
+    Thread Safety: Read-only (&self); safe to call concurrently through shared references
+
+    Edge Cases: None
+
+    Usage Example:
+    assert!(LoanItems::new().is_empty());
+
+    Related Methods:
+    - `len()`: The number of items
+
+    Tested Scenarios:
+    - A new collection is empty
+    - A collection with one item is not empty
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/*
+Purpose: Implements Default for LoanItems so a loan's item collection can be created wherever a
+default value is expected, such as struct update syntax, Option::unwrap_or_default and a derived
+Default on a type that contains the collection. The default is the empty collection new() returns,
+which satisfies every constraint of the collection, so a defaulted loan starts in the same valid
+state as a new one.
+
+Business Logic:
+- The default collection is empty, the valid starting state of every loan
+
+Implementation Details: default delegates to new(), so both ways of creating an empty collection
+stay identical.
+
+Error Handling: N/A - all operations are infallible
+
+Methods Overview:
+`default()`: Returns LoanItems::new()
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl Default for LoanItems {
+    /// Returns the empty collection new() creates
+    fn default() -> Self {
+        Self::new()
+    }
+}
+"""

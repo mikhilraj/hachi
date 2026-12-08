@@ -1,0 +1,197 @@
+# ============================================================
+# FOLDER STRUCTURE: packages/wasm-redactor
+# ============================================================
+# The TypeScript side of the WASM redactor (react-web.md section 2.3, 2.5, 10.6): a typed module
+# Worker around the built shared-wasm-presentation package, the client that owns the worker's
+# lifecycle, and the request/response protocol. The built pkg/ is git-ignored and CI-built.
+
+[category]
+name = "wasm-redactor"
+layer = "packages"
+description = """
+One lazy module worker that instantiates the redactor wasm on the first text submission, checks
+wasm_api_version() against the committed expectation and answers redact(text, loanId?) and
+detokenise(text, loanId). The per-loan placeholder map lives only in the worker's memory and is
+dropped on sign-out. The TS side holds no PII rule of its own: it sends text to the one Rust
+implementation and fails closed when the worker or the module cannot load.
+"""
+
+[paths]
+package_path = "packages/wasm-redactor"
+source_root = "packages/wasm-redactor/src"
+exports_entry = "packages/wasm-redactor/src/index.ts"
+built_pkg = "packages/wasm-redactor/pkg/ (git-ignored: the .wasm, the wasm-bindgen JS glue and the .d.ts)"
+
+[files]
+main_file = "src/index.ts (barrel: RedactorClient and its types)"
+worker = "src/worker/redactor.worker.ts (one module worker; the client imports it as `../worker/redactor.worker.ts?worker&url`, so Vite emits it as its own JS bundle, and creates it via new Worker(createWorkerScriptUrl(new URL(redactorWorkerUrl, import.meta.url)), { type: 'module' }))"
+tsconfig = "tsconfig.json extends the base and the DOM fragment and adds compilerOptions.types ['vite/client'], which declares the `?worker&url` module; the worker program keeps the WebWorker fragment without vite/client"
+client = "src/client/{RedactorClient.ts,createWorkerScriptUrl.ts} (RedactorClient creates the worker lazily and runs the version handshake; createWorkerScriptUrl owns the document's single wasm-worker Trusted Types policy)"
+protocol = "src/protocol/{RedactorRequest.ts,RedactorResponse.ts} (the typed request and response unions; RedactResult lives in RedactorResponse.ts)"
+error = "src/protocol/WasmLoadError.ts (the typed load, message and version failure the client rejects with)"
+policy = "src/protocol/trustedTypes.ts (WORKER_SCRIPT_POLICY_NAME = 'wasm-worker'; the loader creates the policy and the user app's CSP imports the same name)"
+expectation = "src/version.ts: the committed EXPECTED_WASM_API_VERSION, passed as RedactorClientOptions.expectedApiVersion; the worker compares it with wasm_api_version() before any text"
+naming = "kebab-case worker file; PascalCase client and types; camelCase functions"
+
+[structure]
+creates_directory = true
+nesting_level = 2
+file_per_entity = true
+barrel_levels = ["packages/wasm-redactor/src/index.ts"]
+pkg_rule = "pkg/ is an artefact directory: never edited, never committed, refreshed by just build-wasm-redactor (S1)."
+
+[worker_contract]
+lazy = "The worker is created on the first redact call, never at app start; the staff console never imports this package. Its URL passes the one Trusted Types policy, named wasm-worker in the user app's CSP; createScriptURL accepts only a same-origin URL matching self.location.origin with scheme https:, http:, chrome-extension:, moz-extension: or safari-web-extension: (RE-1)."
+protocol = "RedactorRequest = { kind: 'init'; id; expectedApiVersion } | { kind: 'redact'; id; text; loanId? } | { kind: 'detokenise'; id; text; loanId } | { kind: 'clear'; id; loanId } | { kind: 'signOut'; id }; RedactorResponse = { kind: 'ready'; id; apiVersion } | { kind: 'result'; id; result: RedactResult } | { kind: 'cleared'; id } | { kind: 'signed-out'; id } | { kind: 'error'; id; code }; RedactResult = { readonly text: string }; RedactorErrorCode = 'SDK_API_MISMATCH' | 'WASM_LOAD_FAILED' | 'UNSUPPORTED_REQUEST' | 'WORKER_ERROR' | 'MESSAGE_ERROR'."
+version = "On start the page posts { kind: 'init', expectedApiVersion }; the worker calls wasm_api_version(), posts { kind: 'ready', apiVersion } on a match and { kind: 'error', code } on any failure, and no text is sent before the match. The whole dispatch is one try/catch, so every request gets exactly one answer."
+failure = "The client listens for the worker's message, error and messageerror events; a load, message or version failure rejects with WasmLoadError and the composer refuses to send and shows the reference id: no unredacted text leaves the browser. The codes are distinct: WASM_LOAD_FAILED, MESSAGE_ERROR, SDK_API_MISMATCH, UNSUPPORTED_REQUEST and WORKER_ERROR, and a rejected handshake is never cached."
+placeholder = "The map is per loan and lives in the worker's memory; the client never holds or persists it. A reload loses it."
+sign_out = "Session cleanup posts { kind: 'signOut' }; the worker clears each tracked loan with clear(loan_id) and the client terminates it, so the next sign-in starts with no placeholder map. signOut first ends the client's sign-in generation: every outstanding request of that generation rejects with an AbortError DOMException, and a request only ever sends to the worker its own handshake initialised, so no request resumes on a second, uninitialised worker."
+
+[package]
+name = "@{project}/wasm-redactor"
+exports = {"." = "./src/index.ts"}
+allowed_dependencies = "nothing in web/ but its own pkg/; the generated wasm glue is loaded by the worker through a dynamic import"
+forbidden = "a TypeScript PII detector, a storage of the placeholder map, an eager import of pkg/ in the app bundle"
+
+[barrel]
+path = "packages/wasm-redactor/src/index.ts"
+rule = "barrel only: RedactorClient, its request and result types and the committed expectation by name (L-148)."
+public = "RedactorClient, RedactorClientOptions, createWorkerScriptUrl, RedactResult, WasmLoadError, the error code union, WORKER_SCRIPT_POLICY_NAME and EXPECTED_WASM_API_VERSION"
+
+[rules]
+one_worker = "One worker per tab; the client creates it once and reuses it through the one same-origin createScriptURL policy named in the CSP."
+no_ts_redaction = "No regex, detector or PII class is implemented in TypeScript; the worker calls the Rust Redactor."
+fail_closed = "A worker, module, message or version failure rejects with WasmLoadError and blocks the send; a fallback that sends raw text is a blocking finding."
+no_map_in_page = "The placeholder map never enters the page's memory or a storage API."
+bounded = "One in-flight request per loan keeps placeholder ordinals deterministic; a second request queues."
+size_gated = "pkg/ is not committed; its gzipped size is checked at build against performance-budgets.toml."
+
+[examples]
+path_examples = "packages/wasm-redactor/src/worker/redactor.worker.ts, src/client/RedactorClient.ts and src/protocol/RedactorRequest.ts"
+
+[enforcement]
+build = "just build-wasm-redactor builds wasm32-unknown-unknown, runs wasm-bindgen --target web and wasm-opt -Oz, gates the size and copies into pkg/"
+test = "vitest covers the protocol, a sign-out during a pending redaction that rejects it and creates no second worker, same-origin web and browser-extension workerUrl validation (accepting chrome-extension:/moz-extension:/safari-web-extension: matching self.location.origin and rejecting cross-origin extension URLs), the version mismatch and the fail-closed path; the wasm itself is tested with wasm-bindgen-test in sdk/ against the native Redactor cases"
+review = "a TypeScript PII rule, a stored map or a raw-text fallback is a blocking finding"
+
+[quick_check]
+check = """
+- Is the worker created lazily, once per tab, through the wasm-worker policy?
+- Is wasm_api_version() checked before any text is sent?
+- Does the map stay in the worker's memory?
+- Does a load failure block the send?
+- Is pkg/ git-ignored and size-gated?
+"""
+
+[example]
+code = '''
+// packages/wasm-redactor/src/client/RedactorClient.ts
+import redactorWorkerUrl from "../worker/redactor.worker.ts?worker&url";
+
+export class RedactorClient {
+  private worker: Worker | undefined;
+  private ready: Promise<Worker> | undefined;
+  private generation = new AbortController();
+
+  public constructor(private readonly options: RedactorClientOptions) {}
+
+  async redact(text: string, loanId?: string): Promise<RedactResult> {
+    const signal = this.generation.signal;
+    const worker = await this.ensureReady();
+    if (signal.aborted) {
+      throw new DOMException("The redactor client was signed out", "AbortError");
+    }
+    const response = await request<RedactorResponse>(
+      worker,
+      {
+        kind: "redact",
+        id: crypto.randomUUID(),
+        text,
+        ...(loanId === undefined ? {} : { loanId }),
+      },
+      signal,
+    );
+    if (response.kind === "result") {
+      return response.result;
+    }
+    throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
+  }
+
+  async signOut(): Promise<void> {
+    const worker = this.worker;
+    const ended = this.generation;
+    this.generation = new AbortController();
+    this.worker = undefined;
+    this.ready = undefined;
+    ended.abort();
+    if (worker === undefined) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        request<RedactorResponse>(worker, { kind: "signOut", id: crypto.randomUUID() }).catch(
+          () => undefined,
+        ),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 1_000);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      worker.terminate();
+    }
+  }
+
+  private ensureReady(): Promise<Worker> {
+    if (this.ready === undefined) {
+      const workerUrl = this.options.workerUrl ?? new URL(redactorWorkerUrl, import.meta.url);
+      const worker = new Worker(createWorkerScriptUrl(workerUrl), { type: "module" });
+      this.worker = worker;
+      const ready = request<RedactorResponse>(
+        worker,
+        {
+          kind: "init",
+          id: crypto.randomUUID(),
+          expectedApiVersion: this.options.expectedApiVersion,
+        },
+        this.generation.signal,
+      ).then((response) => {
+        if (response.kind !== "ready") {
+          throw new WasmLoadError(response.kind === "error" ? response.code : "SDK_API_MISMATCH");
+        }
+        return worker;
+      });
+      this.ready = ready;
+      void ready.catch(() => {
+        if (this.ready === ready) {
+          worker.terminate();
+          this.worker = undefined;
+          this.ready = undefined;
+        }
+      });
+    }
+    return this.ready;
+  }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.6 and section 2.4",
+  "design-rules/wasm/redactor.toml",
+  "_cross_target design-rules/security/redaction.toml",
+]
+do = [
+  "keep the worker lazy and one per tab",
+  "check the wasm API version first",
+  "fail closed on every load error",
+]
+never = [
+  "implement a second PII detector in TypeScript",
+  "store the placeholder map",
+  "commit pkg/",
+]

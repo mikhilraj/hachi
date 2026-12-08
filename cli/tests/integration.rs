@@ -1,0 +1,7028 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use hachi::cache::{cache_entry_key, compute_tree_sha256, remove_read_only_tree};
+use hachi::commands::extract_upgrade_notes;
+use hachi::mcp::handle_message;
+use hachi::pin::{HachiPin, read_manifest, write_manifest};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "hachi-test-{label}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = remove_read_only_tree(&self.path);
+    }
+}
+
+fn hachi_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_hachi"))
+}
+
+fn real_stack_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("cli/ parent is stack root")
+        .to_path_buf()
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir");
+    }
+    fs::write(path, content).expect("write");
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Build a miniature local git stack repository with two tagged versions (`v0.8.0` and `v0.9.0`).
+fn create_fixture_stack_repo(
+    root: &Path,
+    name: &str,
+    marker_prefix: &str,
+) -> (String, String, String) {
+    let repo_dir = root.join(name);
+    fs::create_dir_all(&repo_dir).expect("mkdir origin-stack");
+    run_git(&repo_dir, &["init", "--quiet"]);
+    run_git(&repo_dir, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&repo_dir, &["config", "user.name", "Hachi Test"]);
+
+    // Version 0.8.0
+    write_file(
+        &repo_dir.join("STACK.md"),
+        "# The reusable stack\n\nStack version 0.8.0.\n\n## Upgrading from 0.7.0\n\nAdd outbound wire table.\n",
+    );
+    write_file(
+        &repo_dir.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nroots = [\"contracts/\", \"Justfile\"]\nlanguages = [\"rust\"]\nbuilds = [\"contracts\"]\nstatus = \"active\"\nmirror = false\n[targets.rust-backend]\nroots = [\"backend/\"]\nlanguages = [\"rust\"]\nbuilds = [\"backend\"]\nstatus = \"active\"\nmirror = true\n[tree]\nroot_entries = [\".code-generation-config/\", \"contracts/\", \"Justfile\", \"backend/\"]\nreserved = []\n",
+    );
+    write_file(
+        &repo_dir.join("_cross_target/design-rules/organization/monorepo-layout.toml"),
+        "[metadata]\nrule_id = \"monorepo-layout\"\ncategory = \"cross-target\"\nseverity = \"error\"\nversion = \"1.0.0\"\nbinds = [\"_cross_target\", \"rust-backend\"]\n[rule]\nname = \"Monorepo layout\"\n[dependency_flow.edges]\n_cross_target = []\nrust-backend = [\"_cross_target\"]\n",
+    );
+    write_file(
+        &repo_dir.join("rust-backend/design-rules/organization/layers.toml"),
+        &format!(
+            "[metadata]\nrule_id = \"backend-layers\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n[rule]\nname = \"Backend four layers\"\nmarker = \"{marker_prefix}-v080\"\n"
+        ),
+    );
+    write_file(
+        &repo_dir.join("templates/config/project.toml"),
+        "[project]\nname = \"[fill]\"\ndisplay_name = \"[fill]\"\nenv_prefix = \"[fill]\"\nc_prefix = \"[fill]\"\n",
+    );
+    write_file(
+        &repo_dir.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+    write_file(
+        &repo_dir.join("repo-scripts/check_module_files.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'check_module_files: ok (stack=%s)\\n' \"${HACHI_STACK_ROOT:-default}\"\n",
+    );
+    write_file(
+        &repo_dir.join("repo-scripts/check_boundaries.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\nSTACK=\"${HACHI_STACK_ROOT:-.code-generation-config/stack}\"\ntest -f \"$STACK/_cross_target/folder-structures/repo.toml\"\nprintf 'check-boundaries: OK (stack=%s)\\n' \"$STACK\"\n",
+    );
+    write_file(
+        &repo_dir.join("repo-scripts/rename.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\nSTACK=\"${HACHI_STACK_ROOT:-.code-generation-config/stack}\"\ntest -d \"$STACK/_cross_target\"\nprintf 'rename-check: OK (%s)\\n' \"${1:-plan}\"\n",
+    );
+
+    run_git(&repo_dir, &["add", "-A"]);
+    run_git(&repo_dir, &["commit", "-q", "-m", "release v0.8.0"]);
+    let sha_080 = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+    run_git(&repo_dir, &["tag", "v0.8.0"]);
+
+    // Version 0.9.0
+    write_file(
+        &repo_dir.join("STACK.md"),
+        "# The reusable stack\n\nStack version 0.9.0.\n\n## Upgrading from 0.7.0\n\nAdd outbound wire table.\n\n## Upgrading from 0.8.0\n\nAdopt hachi.toml clone-independent CLI and scoped MCP server (S-67).\n",
+    );
+    write_file(
+        &repo_dir.join("rust-backend/design-rules/organization/layers.toml"),
+        &format!(
+            "[metadata]\nrule_id = \"backend-layers\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"2.0.0\"\n[rule]\nname = \"Backend four layers\"\nmarker = \"{marker_prefix}-v090\"\n"
+        ),
+    );
+    run_git(&repo_dir, &["add", "-A"]);
+    run_git(&repo_dir, &["commit", "-q", "-m", "release v0.9.0"]);
+    let sha_090 = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+    run_git(&repo_dir, &["tag", "v0.9.0"]);
+
+    let url = format!("file://{}", repo_dir.display());
+    (url, sha_080, sha_090)
+}
+
+/// The `initialize` params every MCP revision requires.
+fn init_params(protocol_version: &str) -> Value {
+    json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {},
+        "clientInfo": { "name": "hachi-test", "version": "1" }
+    })
+}
+
+/// Open the MCP session of a raw `hachi mcp` child: `initialize` (whose answer is required) and
+/// `notifications/initialized`, as every session must start.
+fn mcp_handshake(
+    stdin: &mut std::process::ChildStdin,
+    reader: &mut BufReader<std::process::ChildStdout>,
+) {
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": "handshake",
+        "method": "initialize",
+        "params": init_params("2025-11-25")
+    });
+    writeln!(stdin, "{init}").expect("write initialize");
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .expect("write initialized");
+    stdin.flush().expect("flush");
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read initialize response");
+    let resp: Value = serde_json::from_str(&line).expect("decode initialize response");
+    assert!(resp.get("result").is_some(), "initialize failed: {resp}");
+}
+
+/// An in-process MCP session that has completed `initialize`.
+fn initialized_server(offline: bool) -> hachi::mcp::McpServer {
+    let mut server = hachi::mcp::McpServer::new(offline);
+    let resp = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": init_params("2025-11-25")
+        }))
+        .expect("initialize response");
+    assert!(resp.get("result").is_some(), "initialize failed: {resp}");
+    server
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("mkdir dst");
+    for entry in fs::read_dir(src).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target);
+        } else {
+            let bytes = fs::read(&p).expect("read file");
+            fs::write(&target, bytes).expect("write file");
+        }
+    }
+}
+
+#[test]
+fn cache_fetch_tag_sha_cross_repo_isolation_readonly_offline_and_integrity() {
+    let tmp = TempDir::new("cache");
+    let (repo_url, sha_080, _sha_090) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "primary");
+    let (other_url, _, _) = create_fixture_stack_repo(tmp.path(), "other-stack", "other");
+    let cache_dir = tmp.path().join("shared-cache");
+
+    let consumer_a = tmp.path().join("consumer-a");
+    fs::create_dir_all(&consumer_a).expect("mkdir consumer-a");
+    run_git(&consumer_a, &["init", "--quiet"]);
+
+    // 1. Offline mode fails closed before fetch (--offline and HACHI_OFFLINE=" 1 ").
+    write_manifest(
+        &consumer_a.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.8.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+
+    let miss = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_a)
+        .args(["--offline", "fetch"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run hachi offline");
+    assert!(!miss.status.success());
+    assert!(
+        String::from_utf8_lossy(&miss.stderr).contains("offline mode is active"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&miss.stderr)
+    );
+
+    let miss_env = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_a)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env("HACHI_OFFLINE", " 1 ")
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run hachi env offline");
+    assert!(!miss_env.status.success());
+
+    // 2. Online fetch populates read-only shared cache without .git/ and without .meta.json inside version_dir.
+    let fetched = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_a)
+        .args(["fetch", "--print-sha256"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .env_remove("HACHI_OFFLINE")
+        .output()
+        .expect("run hachi fetch");
+    assert!(
+        fetched.status.success(),
+        "fetch failed: {}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let digest_080 = String::from_utf8_lossy(&fetched.stdout).trim().to_string();
+    assert_eq!(digest_080.len(), 64);
+
+    let key_080 = cache_entry_key(&repo_url, "v0.8.0").expect("key 080");
+    let cached_080_dir = cache_dir.join(&key_080);
+    let cached_080_stack = cached_080_dir.join("stack");
+    assert!(cached_080_stack.join("_cross_target").is_dir());
+    assert!(!cached_080_stack.join(".git").exists());
+    assert!(!cached_080_dir.join(".meta.json").exists());
+    assert!(
+        cache_dir
+            .join(".meta")
+            .join(format!("{key_080}.json"))
+            .is_file()
+    );
+
+    // Verify `hachi fetch --print-root` returns the exact cached stack path.
+    let root_out = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_a)
+        .args(["fetch", "--print-root"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch --print-root");
+    assert!(root_out.status.success());
+    assert_eq!(
+        PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim()),
+        cached_080_stack
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = fs::metadata(cached_080_stack.join("STACK.md"))
+            .expect("stat file")
+            .permissions()
+            .mode();
+        assert_eq!(file_mode & 0o222, 0, "cached stack file must be read-only");
+        let dir_mode = fs::metadata(&cached_080_dir)
+            .expect("stat version dir")
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o222, 0, "cached version dir must be read-only");
+    }
+
+    // 3. Cross-repository cache isolation (C2): a different repo pinned to the SAME tag `v0.8.0`
+    // gets its own cache directory and cannot poison `repo_url`.
+    let consumer_other = tmp.path().join("consumer-other");
+    fs::create_dir_all(&consumer_other).expect("mkdir consumer-other");
+    write_manifest(
+        &consumer_other.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: other_url.clone(),
+            version: "v0.8.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest other");
+    let fetch_other = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_other)
+        .args(["fetch", "--print-sha256"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch other");
+    assert!(fetch_other.status.success());
+    let digest_other = String::from_utf8_lossy(&fetch_other.stdout)
+        .trim()
+        .to_string();
+    assert_ne!(digest_080, digest_other);
+
+    let key_other = cache_entry_key(&other_url, "v0.8.0").expect("key other");
+    assert_ne!(key_080, key_other);
+    let text_primary = fs::read_to_string(
+        cache_dir
+            .join(&key_080)
+            .join("stack/rust-backend/design-rules/organization/layers.toml"),
+    )
+    .expect("read primary");
+    let text_other = fs::read_to_string(
+        cache_dir
+            .join(&key_other)
+            .join("stack/rust-backend/design-rules/organization/layers.toml"),
+    )
+    .expect("read other");
+    assert!(text_primary.contains("primary-v080"));
+    assert!(text_other.contains("other-v080"));
+
+    // 4. Pin by exact 40-char commit SHA.
+    let consumer_sha = tmp.path().join("consumer-sha");
+    fs::create_dir_all(&consumer_sha).expect("mkdir consumer-sha");
+    write_manifest(
+        &consumer_sha.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: sha_080.clone(),
+            sha256: Some(digest_080.clone()),
+        },
+    )
+    .expect("write manifest sha");
+    let fetch_sha = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_sha)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch sha");
+    assert!(
+        fetch_sha.status.success(),
+        "commit SHA fetch failed: {}",
+        String::from_utf8_lossy(&fetch_sha.stderr)
+    );
+
+    // 5. Integrity mismatch fails closed.
+    write_manifest(
+        &consumer_a.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.8.0".to_string(),
+            sha256: Some("0".repeat(64)),
+        },
+    )
+    .expect("write bad sha");
+    let bad_sha = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_a)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run bad sha");
+    assert!(!bad_sha.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_sha.stderr).contains("integrity mismatch"),
+        "expected integrity mismatch error, got: {}",
+        String::from_utf8_lossy(&bad_sha.stderr)
+    );
+
+    // 6. Restore valid sha256, delete origin repo, and prove offline gates still succeed!
+    write_manifest(
+        &consumer_a.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url,
+            version: "v0.8.0".to_string(),
+            sha256: Some(digest_080),
+        },
+    )
+    .expect("restore valid sha");
+    remove_read_only_tree(&tmp.path().join("origin-stack")).expect("remove origin");
+
+    let boundaries = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_a)
+        .args(["--offline", "boundaries"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("offline boundaries");
+    assert!(
+        boundaries.status.success(),
+        "offline boundaries failed: {}",
+        String::from_utf8_lossy(&boundaries.stderr)
+    );
+    assert!(String::from_utf8_lossy(&boundaries.stdout).contains("check-boundaries: OK"));
+}
+
+#[test]
+fn git_argument_injection_and_unsafe_protocols_are_refused() {
+    let tmp = TempDir::new("injection");
+    let cache_dir = tmp.path().join("cache");
+    let repo = tmp.path().join("untrusted-repo");
+    fs::create_dir_all(repo.join(".code-generation-config")).expect("mkdir");
+    let marker = tmp.path().join("pwned");
+
+    // Attempt C1 attack: `--upload-pack=...` inside `version`.
+    write_file(
+        &repo.join(".code-generation-config/hachi.toml"),
+        &format!(
+            "[hachi]\nrepo = \"file:///tmp\"\nversion = \"--upload-pack=touch {}\"\n",
+            marker.display()
+        ),
+    );
+    let out = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&repo)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run fetch");
+    assert!(!out.status.success());
+    assert!(
+        !marker.exists(),
+        "git argument injection must never execute"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("must not start with '-'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Attempt unsafe `ext::` protocol in `repo`.
+    write_file(
+        &repo.join(".code-generation-config/hachi.toml"),
+        &format!(
+            "[hachi]\nrepo = \"ext::sh -c touch% {}\"\nversion = \"v0.9.0\"\n",
+            marker.display()
+        ),
+    );
+    let out_ext = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&repo)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run fetch ext");
+    assert!(!out_ext.status.success());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn init_upgrade_local_override_and_legacy_subtree_fallback() {
+    let tmp = TempDir::new("lifecycle");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "life");
+    let cache_dir = tmp.path().join("cache");
+
+    // 1. `hachi init --version v0.8.0` creates hachi.toml + starter templates.
+    let app = tmp.path().join("demo-app");
+    fs::create_dir_all(&app).expect("mkdir app");
+    run_git(&app, &["init", "--quiet"]);
+
+    let init_out = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .args(["init", "--version", "v0.8.0", "--repo", &repo_url])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("hachi init");
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(app.join(".code-generation-config/hachi.toml").is_file());
+    assert!(
+        app.join(".code-generation-config/config/project.toml")
+            .is_file()
+    );
+    assert!(
+        app.join(".code-generation-config/product/product.toml")
+            .is_file()
+    );
+
+    let pin_before =
+        read_manifest(&app.join(".code-generation-config/hachi.toml")).expect("read manifest");
+    assert_eq!(pin_before.version, "v0.8.0");
+    assert!(pin_before.sha256.is_some());
+
+    // 2. `hachi upgrade v0.9.0 --no-check` bumps version, updates sha256, prints upgrade notes
+    // even if HACHI_LOCAL_PATH is set in the ambient environment (M7).
+    let upg_out = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .args(["upgrade", "v0.9.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env("HACHI_LOCAL_PATH", real_stack_root())
+        .output()
+        .expect("hachi upgrade");
+    assert!(
+        upg_out.status.success(),
+        "upgrade failed: {}",
+        String::from_utf8_lossy(&upg_out.stderr)
+    );
+    let upg_stdout = String::from_utf8_lossy(&upg_out.stdout);
+    assert!(
+        upg_stdout.contains("Upgrading from 0.8.0"),
+        "expected upgrade note in stdout: {upg_stdout}"
+    );
+    assert!(upg_stdout.contains("Adopt hachi.toml"));
+    let pin_after =
+        read_manifest(&app.join(".code-generation-config/hachi.toml")).expect("read manifest");
+    assert_eq!(pin_after.version, "v0.9.0");
+    assert_ne!(pin_before.sha256, pin_after.sha256);
+
+    // 3. HACHI_LOCAL_PATH override points at uncommitted local stack edits without pushing,
+    // and `fetch --print-sha256` computes the live local tree hash (not stale manifest sha256, M7).
+    let key_090 = cache_entry_key(&repo_url, "v0.9.0").expect("key 090");
+    let local_stack = tmp.path().join("local-dev-stack");
+    copy_dir_recursive(&cache_dir.join(&key_090).join("stack"), &local_stack);
+    write_file(
+        &local_stack.join("repo-scripts/rename.sh"),
+        "#!/usr/bin/env bash\nprintf 'local-override-rename-ok\\n'\n",
+    );
+    let local_sha_out = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .args(["fetch", "--print-sha256"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("local override fetch sha");
+    assert!(local_sha_out.status.success());
+    let local_sha = String::from_utf8_lossy(&local_sha_out.stdout)
+        .trim()
+        .to_string();
+    assert_ne!(Some(local_sha), pin_after.sha256);
+
+    let local_run = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .args(["rename", "--check"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("local override rename");
+    assert!(local_run.status.success());
+    assert!(String::from_utf8_lossy(&local_run.stdout).contains("local-override-rename-ok"));
+
+    // 4. Legacy subtree fallback works when NO hachi.toml exists.
+    let legacy = tmp.path().join("legacy-subtree-app");
+    fs::create_dir_all(&legacy).expect("mkdir legacy");
+    run_git(&legacy, &["init", "--quiet"]);
+    copy_dir_recursive(
+        &cache_dir.join(&key_090).join("stack"),
+        &legacy.join(".code-generation-config/stack"),
+    );
+    let leg_boundaries = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&legacy)
+        .arg("boundaries")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("legacy boundaries");
+    assert!(
+        leg_boundaries.status.success(),
+        "legacy boundaries failed: {}",
+        String::from_utf8_lossy(&leg_boundaries.stderr)
+    );
+    assert!(String::from_utf8_lossy(&leg_boundaries.stdout).contains("check-boundaries: OK"));
+}
+
+#[test]
+fn upgrade_notes_extractor_selects_semver_range_and_patch_to_minor() {
+    let md = "\
+# Stack
+Stack version 0.9.0.
+
+## Upgrading from 0.4.x
+Four-x note.
+
+## Upgrading from 0.5.x
+Five-x note.
+
+## Upgrading from 0.7.0
+Seven note.
+
+## Upgrading from 0.8.0
+Eight note.
+
+## Appendix
+Not an upgrade note.
+";
+    let notes = extract_upgrade_notes(md, "v0.7.0", "v0.9.0");
+    assert_eq!(notes.len(), 2);
+    assert!(notes[0].contains("Seven note."));
+    assert!(notes[1].contains("Eight note."));
+    assert!(!notes[1].contains("Not an upgrade note."));
+
+    let notes_x = extract_upgrade_notes(md, "0.4.1", "0.6.0");
+    assert_eq!(notes_x.len(), 2);
+    assert!(notes_x[0].contains("Four-x note."));
+    assert!(notes_x[1].contains("Five-x note."));
+
+    // Patch-to-minor upgrade (0.8.1 -> 0.9.0) must include `Upgrading from 0.8.0` (M7).
+    let patch_notes = extract_upgrade_notes(md, "v0.8.1", "v0.9.0");
+    assert_eq!(patch_notes.len(), 1);
+    assert!(patch_notes[0].contains("Eight note."));
+
+    // R10 M13: a commit SHA says nothing about the stack version, so it cannot narrow the
+    // range. Every upgrade section is returned (never only the last one), without the Appendix.
+    let sha_notes = extract_upgrade_notes(md, "abc12345", "def67890");
+    assert_eq!(sha_notes.len(), 4, "unknown endpoints: {sha_notes:?}");
+    assert!(sha_notes[0].contains("Four-x note."));
+    assert!(sha_notes[3].contains("Eight note."));
+    assert!(!sha_notes[3].contains("Not an upgrade note."));
+
+    // Unknown old version, known new version: every section before the new version.
+    let sha_to_known = extract_upgrade_notes(md, "abc12345", "v0.8.0");
+    assert_eq!(sha_to_known.len(), 3, "unknown -> 0.8.0: {sha_to_known:?}");
+    assert!(sha_to_known[2].contains("Seven note."));
+
+    // Known old version, unknown new version: every section from the old version on.
+    let known_to_sha = extract_upgrade_notes(md, "v0.7.0", "def67890");
+    assert_eq!(known_to_sha.len(), 2, "0.7.0 -> unknown: {known_to_sha:?}");
+    assert!(known_to_sha[0].contains("Seven note."));
+    assert!(known_to_sha[1].contains("Eight note."));
+}
+
+#[test]
+fn mcp_jsonrpc_protocol_validation() {
+    // Non-object JSON -> -32600 Invalid Request
+    let r1 = handle_message(&json!(123), true).expect("error response");
+    assert_eq!(r1["error"]["code"], -32600);
+
+    // Missing jsonrpc 2.0 -> -32600
+    let r2 = handle_message(&json!({"id": 1, "method": "ping"}), true).expect("error response");
+    assert_eq!(r2["error"]["code"], -32600);
+
+    // Unknown tool -> -32602 Invalid params
+    let mut server = initialized_server(true);
+    let r3 = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "nonexistent_tool", "arguments": {} }
+        }))
+        .expect("error response");
+    assert_eq!(r3["error"]["code"], -32602);
+
+    // Disallowed extra property -> -32602 Invalid params
+    let r4 = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "hachi_project_context", "arguments": { "repo_path": ".", "bogus": true } }
+        }))
+        .expect("error response");
+    assert_eq!(r4["error"]["code"], -32602);
+
+    // Unsupported client protocolVersion negotiates down to latest supported version.
+    let r5 = handle_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "initialize",
+            "params": init_params("9999-01-01")
+        }),
+        true,
+    )
+    .expect("init response");
+    assert_eq!(r5["result"]["protocolVersion"], "2025-11-25");
+}
+
+#[test]
+fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
+    let tmp = TempDir::new("mcp-real");
+    let stack_root = real_stack_root();
+    let app_repo = tmp.path().join("consumer-repo");
+    fs::create_dir_all(&app_repo).expect("mkdir consumer-repo");
+    run_git(&app_repo, &["init", "--quiet"]);
+    run_git(&app_repo, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&app_repo, &["config", "user.name", "Hachi Test"]);
+
+    // Copy the worked example's config/ and product/ into our consumer repo (NO vendored stack/),
+    // then replace identity, provider words, and vocabulary patterns so this consumer app does not
+    // collide with the worked example's own identity or template markers.
+    let example_root = stack_root.join("examples/library");
+    copy_dir_recursive(
+        &example_root.join("config"),
+        &app_repo.join(".code-generation-config/config"),
+    );
+    copy_dir_recursive(
+        &example_root.join("product"),
+        &app_repo.join(".code-generation-config/product"),
+    );
+    write_file(
+        &app_repo.join(".code-generation-config/config/project.toml"),
+        "[project]\nname = \"acmeapp\"\ndisplay_name = \"AcmeApp\"\nenv_prefix = \"ACMEAPP\"\nc_prefix = \"acme\"\nkotlin_base_package = \"com.acme.acmeapp\"\nchrome_extension_key = \"\"\nbase_url_production = \"https://api.acmeapp.invalid\"\nbase_url_staging = \"https://staging.acmeapp.invalid\"\nlocales = [\"en-GB\"]\n\n[naming]\nforbidden_names = []\n\n[timestamp]\nlast_updated = \"6th-Dec-2026\"\n",
+    );
+    write_file(
+        &app_repo.join(".code-generation-config/product/vocabulary.toml"),
+        "[words]\nlist = [\"sprocket\", \"gasket\", \"flange\"]\n\n[patterns]\nlist = ['ZF-\\d\\d']\n",
+    );
+    write_file(
+        &app_repo.join(".code-generation-config/product/contracts/providers.toml"),
+        "[grep_patterns]\nprovider_words = [\"zephyrsms\", \"anthropic\", \"openai\"]\n\n[secret_patterns]\npatterns = []\n\n[staff_console_carve_out]\nscope = \"the staff-only holdings tree under /api/v1/staff/** on the backend\"\nnot_client_contract = \"backend-only staff routes and DTOs, never part of the client wire contract\"\n",
+    );
+    let feat_path = app_repo.join(".code-generation-config/product/features/feature-scope.toml");
+    let feat_text = fs::read_to_string(&feat_path)
+        .expect("read feature-scope")
+        .replace("northbook", "zephyrsms");
+    fs::write(&feat_path, feat_text).expect("write feature-scope");
+    write_manifest(
+        &app_repo.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            // Deliberately include project name in repo URL to prove Check 6 excludes hachi.toml (M3).
+            repo: "https://example.invalid/acmeapp/hachi.git".to_string(),
+            version: "v0.9.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write hachi.toml");
+
+    // Add a Check-15-valid product-only override rule + matching product compliance row (C4)!
+    // Must remain intact during `hachi check` to prove Check 15 + MCP both agree.
+    write_file(
+        &app_repo.join(
+            ".code-generation-config/product/overrides/rust-backend/design-rules/organization/product-audit-log.toml",
+        ),
+        "[metadata]\nrule_id = \"product-audit-log\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n\n[rule]\nname = \"Product audit logging policy\"\ndescription = \"Verify product audit entries emit structured fields.\"\n",
+    );
+    write_file(
+        &app_repo.join(".code-generation-config/product/compliance/rust-backend.md"),
+        "# Product rust-backend compliance\n\n| Rule ID | Description | Compliance Scan Prompt |\n|---|---|---|\n| product-audit-log | Product audit logging policy | Verify product audit entries emit structured fields. |\n",
+    );
+
+    // Stage files so git ls-files gates (boundaries, module-files, rename-check) work cleanly.
+    run_git(&app_repo, &["add", "-A"]);
+
+    // Spawn the real `hachi mcp` stdio server using HACHI_LOCAL_PATH -> real stack root.
+    // `check_config.py` over the whole live stack can outlast the default 120 s gate timeout on
+    // a busy machine; this test is about results, not timeouts.
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_LOCAL_PATH", &stack_root)
+        .env("HACHI_GATE_TIMEOUT_SECS", "1800")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hachi mcp");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+
+    fn send_rpc(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        req: Value,
+    ) -> Value {
+        let encoded = serde_json::to_string(&req).expect("encode");
+        writeln!(stdin, "{encoded}").expect("write stdin");
+        stdin.flush().expect("flush");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read stdout");
+        serde_json::from_str(&line).expect("decode jsonrpc")
+    }
+
+    // 1. initialize + notification + ping
+    let init = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+        }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "hachi");
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .expect("write notification");
+    stdin.flush().expect("flush");
+
+    let ping = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    assert!(ping.get("result").is_some());
+
+    // 2. tools/list exposes all 7 tools.
+    let listed = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    );
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 7);
+
+    let repo_str = app_repo.display().to_string();
+
+    // 3. hachi_project_context
+    let ctx_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "hachi_project_context", "arguments": { "repo_path": repo_str } }
+        }),
+    );
+    assert_eq!(ctx_resp["result"]["isError"], false);
+    let ctx_json: Value =
+        serde_json::from_str(ctx_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let active: Vec<&str> = ctx_json["active_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(active.contains(&"_cross_target"));
+    assert!(active.contains(&"rust-backend"));
+    assert!(active.contains(&"kotlin-app"));
+    assert!(!active.contains(&"desktop"));
+    assert_eq!(
+        ctx_json["modules"][0]["phase"], "1",
+        "integer [[modules]].phase must serialize as \"1\""
+    );
+
+    // 4. hachi_list_rules includes Check-15 product-override rule (C4) and hides inactive targets.
+    let rules_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "hachi_list_rules", "arguments": { "repo_path": repo_str } }
+        }),
+    );
+    assert_eq!(rules_resp["result"]["isError"], false);
+    let rules_json: Value =
+        serde_json::from_str(rules_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let rules_arr = rules_json["rules"].as_array().unwrap();
+    assert!(
+        rules_arr
+            .iter()
+            .all(|r| active.contains(&r["target"].as_str().unwrap())),
+        "inactive target leaked into hachi_list_rules"
+    );
+    assert!(
+        rules_arr
+            .iter()
+            .any(|r| r["rule_id"] == "product-audit-log" && r["source"] == "product-override"),
+        "Check-15 product override rule must be visible in hachi_list_rules (C4)"
+    );
+
+    // 5. Inactive target is rejected with isError: true.
+    let inactive_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "hachi_list_rules", "arguments": { "repo_path": repo_str, "target": "desktop" } }
+        }),
+    );
+    assert_eq!(inactive_resp["result"]["isError"], true);
+
+    // 6. hachi_get_rule retrieves Check-15 product-override rule AND includes _cross_target precedence notes!
+    let prod_rule_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_rule",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "rust-backend",
+                    "rule_id": "product-audit-log"
+                }
+            }
+        }),
+    );
+    assert_eq!(prod_rule_resp["result"]["isError"], false);
+    let prod_rule_json: Value = serde_json::from_str(
+        prod_rule_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prod_rule_json["source"], "product-override");
+    assert!(
+        !prod_rule_json["binding_cross_target_rules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Stem-shadowing regression (M1): `formatting` on `kotlin-app` MUST return `presentation/formatting.toml`
+    // (rule_id == "formatting"), NOT `_cross_cutting/comment-conventions/formatting.toml`!
+    let fmt_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_rule",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "kotlin-app",
+                    "rule_id": "formatting"
+                }
+            }
+        }),
+    );
+    assert_eq!(fmt_resp["result"]["isError"], false);
+    let fmt_json: Value =
+        serde_json::from_str(fmt_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(fmt_json["rule_id"], "formatting");
+    assert!(
+        fmt_json["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("presentation/formatting.toml"),
+        "wrong shadowed rule returned: {}",
+        fmt_json["path"]
+    );
+
+    // Ambiguous stem `"errors"` on `rust-backend` must error explicitly rather than silently picking one.
+    let ambig_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_rule",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "rust-backend",
+                    "rule_id": "errors"
+                }
+            }
+        }),
+    );
+    assert_eq!(ambig_resp["result"]["isError"], true);
+    assert!(
+        ambig_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous rule stem")
+    );
+
+    // 8. hachi_get_folder_structure returns folder structures + L-148 rule.
+    let fs_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_folder_structure",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "_cross_target",
+                    "category": "repo"
+                }
+            }
+        }),
+    );
+    assert_eq!(fs_resp["result"]["isError"], false);
+    let fs_json: Value =
+        serde_json::from_str(fs_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        fs_json["module_file_rules_l148"]
+            .as_str()
+            .unwrap()
+            .contains("mod.rs")
+    );
+
+    // 9. hachi_get_template lists templates (omitting optional `path`), fetches one, and rejects `/etc/passwd` + `../`.
+    let tpl_list = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_template",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "rust-backend"
+                }
+            }
+        }),
+    );
+    assert_eq!(tpl_list["result"]["isError"], false);
+    let tpl_list_json: Value =
+        serde_json::from_str(tpl_list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let first_tpl = tpl_list_json["available_templates"][0]
+        .as_str()
+        .expect("at least one backend template")
+        .to_string();
+
+    let tpl_get = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_template",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "rust-backend",
+                    "path": first_tpl
+                }
+            }
+        }),
+    );
+    assert_eq!(tpl_get["result"]["isError"], false);
+
+    let tpl_abs = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_template",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "rust-backend",
+                    "path": "/etc/passwd"
+                }
+            }
+        }),
+    );
+    assert_eq!(tpl_abs["result"]["isError"], true);
+    assert!(
+        tpl_abs["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("absolute path")
+    );
+
+    // 10. hachi_get_compliance_checklist returns stack + product compliance docs.
+    let comp_resp = send_rpc(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_compliance_checklist",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "target": "rust-backend"
+                }
+            }
+        }),
+    );
+    assert_eq!(comp_resp["result"]["isError"], false);
+    let comp_json: Value =
+        serde_json::from_str(comp_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let docs = comp_json["documents"].as_array().unwrap();
+    assert!(docs.iter().any(|d| d["source"] == "stack"));
+    assert!(docs.iter().any(|d| d["source"] == "product"));
+
+    // 11. hachi_run_gates runs ALL FIVE gates (check, todo, boundaries, module-files, rename-check)
+    // with the Check-15 product-override rule still present!
+    for (idx, gate) in [
+        "check",
+        "todo",
+        "boundaries",
+        "module-files",
+        "rename-check",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let gate_resp = send_rpc(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "hachi_run_gates",
+                    "arguments": { "repo_path": repo_str, "gate": gate }
+                }
+            }),
+        );
+        assert_eq!(gate_resp["result"]["isError"], false, "gate {gate} errored");
+        let gate_json: Value =
+            serde_json::from_str(gate_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            gate_json["passed"], true,
+            "gate {gate} failed: stdout={} stderr={}",
+            gate_json["stdout"], gate_json["stderr"]
+        );
+    }
+
+    drop(stdin);
+    let status = child.wait().expect("wait child");
+    assert!(status.success());
+
+    // Sanity-check compute_tree_sha256 determinism.
+    let h1 = compute_tree_sha256(&app_repo.join(".code-generation-config")).expect("sha1");
+    let h2 = compute_tree_sha256(&app_repo.join(".code-generation-config")).expect("sha2");
+    assert_eq!(h1, h2);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escapes_in_stack_and_product_overrides_are_refused() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlink");
+    let root = tmp.path().join("stack");
+    let outside = tmp.path().join("outside-secret");
+    fs::create_dir_all(&root).expect("mkdir root");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(outside.join("rust-backend.md"), "secret").expect("write outside");
+    symlink(outside.join("rust-backend.md"), root.join("escape.toml"))
+        .expect("create file symlink");
+
+    let err = hachi::query::safe_join_under(&root, "escape.toml")
+        .expect_err("symlink escape must be refused");
+    assert!(
+        err.to_string().contains("symlink"),
+        "unexpected error: {err}"
+    );
+
+    // C5 regression: symlinked `product/compliance` dir inside `app_root` must also be refused.
+    let app_root = tmp.path().join("app");
+    fs::create_dir_all(app_root.join("product")).expect("mkdir product");
+    symlink(&outside, app_root.join("product/compliance")).expect("symlink compliance dir");
+    let err_dir = hachi::query::safe_join_under(&app_root, "product/compliance/rust-backend.md")
+        .expect_err("symlinked compliance dir must be refused");
+    assert!(
+        err_dir.to_string().contains("symlink"),
+        "unexpected dir symlink error: {err_dir}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn c1_symlink_escapes_in_pin_gates_fetch_init_and_upgrade_are_refused() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("c1-symlinks");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "c1");
+
+    // 1. Symlinked `.code-generation-config/stack` (LegacySubtree) refused.
+    let outside_stack = tmp.path().join("outside-stack");
+    write_file(
+        &outside_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &outside_stack.join("repo-scripts/check_boundaries.sh"),
+        "#!/usr/bin/env bash\necho should-not-run\n",
+    );
+    let legacy_symlink_repo = tmp.path().join("legacy-symlink-repo");
+    fs::create_dir_all(legacy_symlink_repo.join(".code-generation-config")).expect("mkdir");
+    symlink(
+        &outside_stack,
+        legacy_symlink_repo.join(".code-generation-config/stack"),
+    )
+    .expect("symlink legacy stack");
+
+    let err_legacy = hachi::pin::confine_repo_subpath(
+        &legacy_symlink_repo,
+        &[".code-generation-config", "stack"],
+    )
+    .expect_err("symlinked legacy stack must be refused");
+    assert!(
+        err_legacy.to_string().contains("symlink"),
+        "unexpected legacy symlink error: {err_legacy}"
+    );
+    let legacy_cli = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&legacy_symlink_repo)
+        .arg("boundaries")
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run boundaries on symlinked legacy stack");
+    assert!(!legacy_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&legacy_cli.stderr).contains("symlink"),
+        "unexpected CLI legacy symlink error: {}",
+        String::from_utf8_lossy(&legacy_cli.stderr)
+    );
+
+    // 2. Symlinked `.code-generation-config/hachi.toml` refused on read, init --force, and upgrade.
+    let outside_secret = tmp.path().join("outside-sentinel.toml");
+    let sentinel_body =
+        "[hachi]\nrepo = \"https://example.invalid/sentinel.git\"\nversion = \"v0.8.0\"\n";
+    write_file(&outside_secret, sentinel_body);
+
+    let symlink_manifest_repo = tmp.path().join("symlink-manifest-repo");
+    fs::create_dir_all(symlink_manifest_repo.join(".code-generation-config")).expect("mkdir");
+    symlink(
+        &outside_secret,
+        symlink_manifest_repo.join(".code-generation-config/hachi.toml"),
+    )
+    .expect("symlink hachi.toml");
+
+    let err_manifest = hachi::pin::load_pin_source(&symlink_manifest_repo)
+        .expect_err("symlinked hachi.toml must be refused");
+    assert!(
+        err_manifest.to_string().contains("symlink"),
+        "unexpected manifest symlink error: {err_manifest}"
+    );
+
+    // `init --force` must refuse to overwrite symlinked hachi.toml and leave outside file untouched.
+    let init_force = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&symlink_manifest_repo)
+        .args([
+            "init",
+            "--force",
+            "--version",
+            "v0.8.0",
+            "--repo",
+            &repo_url,
+        ])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run init --force");
+    assert!(!init_force.status.success());
+    assert!(
+        String::from_utf8_lossy(&init_force.stderr).contains("symlink"),
+        "expected symlink error from init --force: {}",
+        String::from_utf8_lossy(&init_force.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_secret).expect("read sentinel"),
+        sentinel_body,
+        "outside symlink target must NEVER be overwritten by init --force"
+    );
+
+    // `upgrade` must also refuse to overwrite symlinked hachi.toml and leave outside file untouched.
+    let upg = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&symlink_manifest_repo)
+        .args(["upgrade", "v0.9.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run upgrade");
+    assert!(!upg.status.success());
+    assert!(
+        String::from_utf8_lossy(&upg.stderr).contains("symlink"),
+        "expected symlink error from upgrade: {}",
+        String::from_utf8_lossy(&upg.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_secret).expect("read sentinel"),
+        sentinel_body,
+        "outside symlink target must NEVER be overwritten by upgrade"
+    );
+
+    // 3. Symlinked `.code-generation-config` directory itself is refused.
+    let symlink_cfg_repo = tmp.path().join("symlink-cfg-repo");
+    fs::create_dir_all(&symlink_cfg_repo).expect("mkdir");
+    symlink(
+        &outside_stack,
+        symlink_cfg_repo.join(".code-generation-config"),
+    )
+    .expect("symlink cfg dir");
+    let err_cfg = hachi::pin::discover_repo_root(&symlink_cfg_repo)
+        .expect_err("symlinked .code-generation-config must be refused");
+    assert!(err_cfg.to_string().contains("symlink"));
+
+    // 4. Symlinked `scripts/check_config.py` and `repo-scripts/check_boundaries.sh` refused by gates.rs.
+    let evil_stack = tmp.path().join("evil-stack");
+    fs::create_dir_all(evil_stack.join("_cross_target")).expect("mkdir");
+    fs::create_dir_all(evil_stack.join("scripts")).expect("mkdir");
+    fs::create_dir_all(evil_stack.join("repo-scripts")).expect("mkdir");
+    let outside_script = tmp.path().join("outside-script.sh");
+    write_file(&outside_script, "#!/usr/bin/env bash\nexit 0\n");
+    symlink(&outside_script, evil_stack.join("scripts/check_config.py"))
+        .expect("symlink check_config.py");
+    symlink(
+        &outside_script,
+        evil_stack.join("repo-scripts/check_boundaries.sh"),
+    )
+    .expect("symlink check_boundaries.sh");
+
+    let resolved_evil = hachi::pin::ResolvedStack {
+        repo_root: symlink_cfg_repo.clone(),
+        app_root: symlink_cfg_repo.join(".code-generation-config"),
+        stack_root: evil_stack.clone(),
+        mode: hachi::pin::ResolutionMode::LocalOverride,
+        version: "local".to_string(),
+        repo_url: None,
+        sha256: None,
+        cache_version_dir: None,
+        cache_lease: None,
+    };
+    let err_gate_py = hachi::gates::run_check_config(&resolved_evil, false, false, None, true)
+        .expect_err("symlinked check_config.py must be refused");
+    assert!(err_gate_py.to_string().contains("symlink"));
+    let err_gate_sh =
+        hachi::gates::run_repo_script(&resolved_evil, "boundaries", "check_boundaries.sh", &[])
+            .expect_err("symlinked repo-script must be refused");
+    assert!(err_gate_sh.to_string().contains("symlink"));
+
+    // 5. Git-committed symlink (mode 120000) is rejected on fetch despite `-c core.symlinks=false`.
+    let sym_origin = tmp.path().join("sym-origin");
+    fs::create_dir_all(&sym_origin).expect("mkdir sym-origin");
+    run_git(&sym_origin, &["init", "--quiet"]);
+    run_git(&sym_origin, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&sym_origin, &["config", "user.name", "Hachi Test"]);
+    write_file(
+        &sym_origin.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    symlink("../outside-secret", sym_origin.join("escape-link.toml")).expect("git symlink");
+    run_git(&sym_origin, &["add", "-A"]);
+    run_git(&sym_origin, &["commit", "-q", "-m", "commit symlink"]);
+    run_git(&sym_origin, &["tag", "v0.8.0"]);
+
+    let consumer_sym = tmp.path().join("consumer-sym");
+    fs::create_dir_all(&consumer_sym).expect("mkdir");
+    write_manifest(
+        &consumer_sym.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: format!("file://{}", sym_origin.display()),
+            version: "v0.8.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+
+    let fetch_sym = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_sym)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch symlinked git repo");
+    assert!(
+        !fetch_sym.status.success(),
+        "git-committed symlink must be rejected on fetch"
+    );
+    assert!(
+        String::from_utf8_lossy(&fetch_sym.stderr).contains("symlink"),
+        "expected symlink error on git fetch, got: {}",
+        String::from_utf8_lossy(&fetch_sym.stderr)
+    );
+}
+
+#[test]
+fn c2_git_protocol_allowlist_blocks_all_remote_helpers_and_allows_safe_remotes() {
+    use hachi::pin::validate_repo_url;
+
+    // Disallowed protocols, remote helpers, option injection, and bare paths.
+    for bad in [
+        "ext::sh -c id",
+        "fd::0",
+        "remote::https://example.invalid/repo.git",
+        "hg::https://example.invalid/repo",
+        "gcrypt::https://example.invalid/repo.git",
+        "s3::bucket/key",
+        "EXT::echo pwned",
+        "ftp://example.invalid/repo.git",
+        "/tmp/bare-local-path",
+        "-uhttps://example.invalid/repo.git",
+        "ssh://-oProxyCommand=evil/repo.git",
+        "ssh://user@-host/repo.git",
+        "ssh://[-oProxyCommand=evil]/repo.git",
+        "ssh://git@[-oProxyCommand=evil]/repo.git",
+        "ssh://[-oProxyCommand=evil]:22/repo.git",
+        "ssh://[-oProxyCommand=evil/repo.git",
+        "[-oProxyCommand=evil]:org/repo.git",
+        "git@[-oProxyCommand=evil]:org/repo.git",
+        "[unclosed:org/repo.git",
+        "[]:org/repo.git",
+        "git@-evil.example:org/repo.git",
+        "git@github.com:-evil",
+        "https://",
+        "file://",
+        "https://example.invalid/repo\n.git",
+        "https://example.invalid/repo with spaces",
+    ] {
+        assert!(
+            validate_repo_url(bad).is_err(),
+            "unsafe repo URL must be rejected: '{bad}'"
+        );
+    }
+
+    // Permitted explicit safe URL schemes and SCP-style remotes.
+    for good in [
+        "https://github.com/mikhilraj/hachi.git",
+        "http://localhost:8080/hachi.git",
+        "ssh://git@github.com/mikhilraj/hachi.git",
+        "git://github.com/mikhilraj/hachi.git",
+        "file:///tmp/hachi",
+        "git@github.com:mikhilraj/hachi.git",
+        "github.com:mikhilraj/hachi.git",
+    ] {
+        assert!(
+            validate_repo_url(good).is_ok(),
+            "valid repo URL must be accepted: '{good}'"
+        );
+    }
+
+    // End-to-end CLI check: `fd::`, `remote::`, and `hg::` fail before spawning git.
+    let tmp = TempDir::new("c2-proto");
+    let cache_dir = tmp.path().join("cache");
+    let repo = tmp.path().join("app");
+    fs::create_dir_all(repo.join(".code-generation-config")).expect("mkdir");
+    for bad_proto in [
+        "fd::0",
+        "remote::https://example.invalid/r.git",
+        "hg::https://example.invalid/r",
+    ] {
+        write_file(
+            &repo.join(".code-generation-config/hachi.toml"),
+            &format!("[hachi]\nrepo = \"{bad_proto}\"\nversion = \"v0.9.0\"\n"),
+        );
+        let out = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&repo)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env_remove("HACHI_LOCAL_PATH")
+            .output()
+            .expect("run fetch");
+        assert!(
+            !out.status.success(),
+            "protocol '{bad_proto}' must be rejected"
+        );
+    }
+}
+
+#[test]
+fn c3_same_path_check15_product_override_with_distinct_rule_id_is_queryable() {
+    let tmp = TempDir::new("c3-override");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "c3");
+    let cache_dir = tmp.path().join("cache");
+
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).expect("mkdir app");
+    write_manifest(
+        &app.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.9.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+
+    // Populate cache first via CLI so `HACHI_CACHE_DIR` is isolated from env races.
+    let fetch = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch");
+    assert!(fetch.status.success());
+
+    // Place a Check-15 override at the EXACT SAME relative path as `layers.toml`,
+    // declaring its own distinct rule_id `product-backend-layers`.
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/rust-backend/design-rules/organization/layers.toml",
+        ),
+        "[metadata]\nrule_id = \"product-backend-layers\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n\n[rule]\nname = \"Product backend layer override\"\n",
+    );
+
+    // Spawn MCP server against cached pin to test list_rules and get_rule cleanly.
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: i64,
+                name: &str,
+                args: Value|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let repo_str = app.display().to_string();
+
+    // 1. `hachi_list_rules` must list BOTH the stack rule AND the same-path distinct-ID override.
+    let list_resp = call(
+        &mut stdin,
+        &mut reader,
+        1,
+        "hachi_list_rules",
+        json!({ "repo_path": repo_str, "target": "rust-backend" }),
+    );
+    assert_eq!(list_resp["result"]["isError"], false);
+    let list_json: Value =
+        serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let rules = list_json["rules"].as_array().unwrap();
+    assert!(
+        rules.iter().any(|r| {
+            r["rule_id"] == "backend-layers"
+                && r["source"] == "stack"
+                && r["has_product_override"] == true
+        }),
+        "stack rule must still appear with has_product_override=true: {rules:?}"
+    );
+    assert!(
+        rules.iter().any(|r| {
+            r["rule_id"] == "product-backend-layers"
+                && r["source"] == "product-override"
+                && r["path"]
+                    == "product/overrides/rust-backend/design-rules/organization/layers.toml"
+        }),
+        "same-path Check-15 override with distinct rule_id must appear in list_rules: {rules:?}"
+    );
+
+    // 2. `hachi_get_rule` queries the override by its own distinct rule_id.
+    let get_ov = call(
+        &mut stdin,
+        &mut reader,
+        2,
+        "hachi_get_rule",
+        json!({ "repo_path": repo_str, "target": "rust-backend", "rule_id": "product-backend-layers" }),
+    );
+    assert_eq!(get_ov["result"]["isError"], false);
+    let ov_json: Value =
+        serde_json::from_str(get_ov["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ov_json["source"], "product-override");
+    assert_eq!(ov_json["rule_id"], "product-backend-layers");
+
+    // 3. `hachi_get_rule` on the shadowed stack rule STILL attaches `product_override`.
+    let get_stack = call(
+        &mut stdin,
+        &mut reader,
+        3,
+        "hachi_get_rule",
+        json!({ "repo_path": repo_str, "target": "rust-backend", "rule_id": "backend-layers" }),
+    );
+    assert_eq!(get_stack["result"]["isError"], false);
+    let stack_json: Value =
+        serde_json::from_str(get_stack["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stack_json["source"], "stack");
+    assert_eq!(
+        stack_json["product_override"]["path"],
+        "product/overrides/rust-backend/design-rules/organization/layers.toml"
+    );
+
+    // 4. Same-path override with the SAME rule_id (`backend-layers`) is deduplicated.
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/rust-backend/design-rules/organization/layers.toml",
+        ),
+        "[metadata]\nrule_id = \"backend-layers\"\ncategory = \"organization\"\nseverity = \"error\"\nversion = \"1.0.0\"\n\n[rule]\nname = \"Same-ID overlay\"\n",
+    );
+    let list_same = call(
+        &mut stdin,
+        &mut reader,
+        4,
+        "hachi_list_rules",
+        json!({ "repo_path": repo_str, "target": "rust-backend" }),
+    );
+    let same_json: Value =
+        serde_json::from_str(list_same["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let backend_layers_count = same_json["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["rule_id"] == "backend-layers")
+        .count();
+    assert_eq!(
+        backend_layers_count, 1,
+        "same-path override with identical rule_id must be deduplicated"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
+fn m3_principles_array_exclusions_and_cross_target_product_overrides() {
+    let tmp = TempDir::new("m3-exclusions");
+    let stack_root = real_stack_root();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).expect("mkdir");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"c-lib\", \"graphics\"]\n",
+    );
+
+    // Add a product override under `product/overrides/_cross_target/design-rules/` binding `c-lib`
+    // with an inner array-of-tables exclusion!
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/_cross_target/design-rules/security/custom-arbiter.toml",
+        ),
+        "[metadata]\nrule_id = \"product-arbiter-c\"\ncategory = \"cross-target\"\nseverity = \"error\"\nversion = \"1.0.0\"\nbinds = [\"_cross_target\", \"c-lib\"]\n\n[rule]\nname = \"Product C arbiter rule\"\n\n[[clauses]]\nid = \"C1\"\nexcludes = { c-lib = \"host owns allocator\" }\n",
+    );
+
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_LOCAL_PATH", &stack_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: i64,
+                name: &str,
+                args: Value|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let repo_str = app.display().to_string();
+
+    // Find a valid rule_id for `c-lib` and `graphics`.
+    let c_list = call(
+        &mut stdin,
+        &mut reader,
+        1,
+        "hachi_list_rules",
+        json!({ "repo_path": repo_str, "target": "c-lib" }),
+    );
+    let c_list_json: Value =
+        serde_json::from_str(c_list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let c_rule_id = c_list_json["rules"][0]["rule_id"]
+        .as_str()
+        .expect("c-lib rule")
+        .to_string();
+
+    let c_rule = call(
+        &mut stdin,
+        &mut reader,
+        2,
+        "hachi_get_rule",
+        json!({ "repo_path": repo_str, "target": "c-lib", "rule_id": c_rule_id }),
+    );
+    assert_eq!(c_rule["result"]["isError"], false);
+    let c_rule_json: Value =
+        serde_json::from_str(c_rule["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let c_bindings = c_rule_json["binding_cross_target_rules"]
+        .as_array()
+        .unwrap();
+
+    // Verify `principle-matrix` surfaces `principles[P9]` and `principles[P11]` exclusions for `c-lib`.
+    let pm_c = c_bindings
+        .iter()
+        .find(|b| b["rule_id"] == "principle-matrix")
+        .expect("principle-matrix must bind c-lib");
+    let pm_c_ex: Vec<&str> = pm_c["inner_scope_exclusions"]
+        .as_array()
+        .expect("c-lib inner exclusions")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        pm_c_ex
+            .iter()
+            .any(|s| s.starts_with("principles[P9]: excluded")),
+        "expected principles[P9] exclusion for c-lib, got: {pm_c_ex:?}"
+    );
+    assert!(
+        pm_c_ex
+            .iter()
+            .any(|s| s.starts_with("principles[P11]: excluded")),
+        "expected principles[P11] exclusion for c-lib, got: {pm_c_ex:?}"
+    );
+
+    // Verify `_cross_target` product override is also included in `binding_cross_target_rules`!
+    let prod_arbiter = c_bindings
+        .iter()
+        .find(|b| b["rule_id"] == "product-arbiter-c")
+        .expect("_cross_target product override must appear in binding_cross_target_rules");
+    assert_eq!(
+        prod_arbiter["path"],
+        "product/overrides/_cross_target/design-rules/security/custom-arbiter.toml"
+    );
+    let prod_ex = prod_arbiter["inner_scope_exclusions"].as_array().unwrap();
+    assert!(
+        prod_ex
+            .iter()
+            .any(|v| v.as_str() == Some("clauses[C1]: excluded (host owns allocator)")),
+        "expected clauses[C1] exclusion, got: {prod_ex:?}"
+    );
+
+    // Verify `graphics` surfaces `principles[P11]` exclusion from `principle-matrix`.
+    let g_list = call(
+        &mut stdin,
+        &mut reader,
+        3,
+        "hachi_list_rules",
+        json!({ "repo_path": repo_str, "target": "graphics" }),
+    );
+    let g_list_json: Value =
+        serde_json::from_str(g_list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let g_rule_id = g_list_json["rules"][0]["rule_id"]
+        .as_str()
+        .expect("graphics rule")
+        .to_string();
+    let g_rule = call(
+        &mut stdin,
+        &mut reader,
+        4,
+        "hachi_get_rule",
+        json!({ "repo_path": repo_str, "target": "graphics", "rule_id": g_rule_id }),
+    );
+    assert_eq!(g_rule["result"]["isError"], false);
+    let g_rule_json: Value =
+        serde_json::from_str(g_rule["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let pm_g = g_rule_json["binding_cross_target_rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["rule_id"] == "principle-matrix")
+        .expect("principle-matrix must bind graphics");
+    let pm_g_ex: Vec<&str> = pm_g["inner_scope_exclusions"]
+        .as_array()
+        .expect("graphics inner exclusions")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        pm_g_ex
+            .iter()
+            .any(|s| s.starts_with("principles[P11]: excluded")),
+        "expected principles[P11] exclusion for graphics, got: {pm_g_ex:?}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
+fn m6_get_template_rejects_traversal_and_merges_override_directories() {
+    let tmp = TempDir::new("m6-templates");
+    let stack = tmp.path().join("stack");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+    );
+    write_file(
+        &stack.join("rust-backend/code-structures/domain/entity.toml"),
+        "name = \"stack-entity\"\n",
+    );
+    write_file(
+        &stack.join("rust-backend/code-structures/domain/value.toml"),
+        "name = \"stack-value\"\n",
+    );
+
+    let app = tmp.path().join("app");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+    // Product override adds a new template in an existing stack dir AND an override-only dir.
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/rust-backend/code-structures/domain/custom.toml",
+        ),
+        "name = \"product-custom\"\n",
+    );
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/rust-backend/code-structures/domain/entity.toml",
+        ),
+        "name = \"product-entity-override\"\n",
+    );
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/rust-backend/code-structures/product-only/widget.toml",
+        ),
+        "name = \"override-only-widget\"\n",
+    );
+
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_LOCAL_PATH", &stack)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call_tpl = |stdin: &mut std::process::ChildStdin,
+                    reader: &mut BufReader<std::process::ChildStdout>,
+                    id: i64,
+                    path: &str|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_get_template",
+                "arguments": {
+                    "repo_path": app.display().to_string(),
+                    "target": "rust-backend",
+                    "path": path
+                }
+            }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // 1. Traversal, backslash traversal, and NUL byte are all rejected.
+    for bad in [
+        "../secret.toml",
+        "..\\secret.toml",
+        "code-structures/../../etc/passwd",
+        "domain/entity\0.toml",
+    ] {
+        let resp = call_tpl(&mut stdin, &mut reader, 1, bad);
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "bad template path '{bad}' must error"
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("not allowed") || text.contains("NUL") || text.contains("escapes"),
+            "expected PathEscape for '{bad}', got: {text}"
+        );
+    }
+
+    // 2. Directory listing merges stack + product overrides without duplicates.
+    let dir_resp = call_tpl(&mut stdin, &mut reader, 2, "code-structures/domain");
+    assert_eq!(dir_resp["result"]["isError"], false);
+    let dir_json: Value =
+        serde_json::from_str(dir_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let avail: Vec<&str> = dir_json["available_templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        avail,
+        vec![
+            "code-structures/domain/custom.toml",
+            "code-structures/domain/entity.toml",
+            "code-structures/domain/value.toml",
+        ]
+    );
+
+    // 3. Override-only directory listing succeeds with source = "product-override".
+    let ov_dir_resp = call_tpl(&mut stdin, &mut reader, 3, "code-structures/product-only");
+    assert_eq!(ov_dir_resp["result"]["isError"], false);
+    let ov_dir_json: Value = serde_json::from_str(
+        ov_dir_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ov_dir_json["source"], "product-override");
+    assert_eq!(
+        ov_dir_json["available_templates"],
+        json!(["code-structures/product-only/widget.toml"])
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
+fn m1_m2_mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() {
+    // 1. Protocol version negotiation: every supported revision is echoed, an unsupported one
+    //    gets the latest, and string ids round-trip.
+    for supported in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+        let init = handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "str-1",
+                "method": "initialize",
+                "params": init_params(supported)
+            }),
+            true,
+        )
+        .expect("init response");
+        assert_eq!(init["id"], "str-1");
+        assert_eq!(init["result"]["protocolVersion"], supported);
+    }
+
+    // 2. Tool annotations are emitted on all 7 tools (their values: R10 M4 test below).
+    let mut server = initialized_server(true);
+    let tools_resp = server
+        .handle_message(
+            &json!({ "jsonrpc": "2.0", "id": "tools-req", "method": "tools/list", "params": {} }),
+        )
+        .expect("tools/list");
+    assert_eq!(tools_resp["id"], "tools-req");
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        for hint in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(tool["annotations"][hint].is_boolean(), "{hint} on {name}");
+        }
+    }
+
+    // 3. Unknown method -> -32601.
+    let unk = handle_message(
+        &json!({ "jsonrpc": "2.0", "id": "unk-1", "method": "resources/list" }),
+        true,
+    )
+    .expect("unknown method");
+    assert_eq!(unk["id"], "unk-1");
+    assert_eq!(unk["error"]["code"], -32601);
+
+    // 4. Invalid `id` types (bool, object, array, null, float) -> -32600 with id: null.
+    for bad_id in [json!(true), json!({}), json!([]), json!(null), json!(1.5)] {
+        let r = handle_message(
+            &json!({ "jsonrpc": "2.0", "id": bad_id, "method": "ping" }),
+            true,
+        )
+        .expect("bad id");
+        assert_eq!(r["error"]["code"], -32600, "bad id {bad_id:?}");
+        assert_eq!(r["id"], Value::Null, "error id must be null for {bad_id:?}");
+    }
+
+    // 5. Non-object `params` (explicit `null` included) on initialize, ping, tools/list and
+    //    tools/call -> -32602; the tools are asked on an initialized session.
+    for method in ["initialize", "ping", "tools/list", "tools/call"] {
+        for bad_params in [
+            json!(42),
+            json!("scalar"),
+            json!(true),
+            json!([1, 2]),
+            Value::Null,
+        ] {
+            let frame =
+                json!({ "jsonrpc": "2.0", "id": 99, "method": method, "params": bad_params });
+            let r = if method.starts_with("tools/") {
+                server.handle_message(&frame)
+            } else {
+                handle_message(&frame, true)
+            }
+            .expect("bad params");
+            assert_eq!(
+                r["error"]["code"], -32602,
+                "method {method} with params {bad_params:?} must return -32602"
+            );
+        }
+    }
+
+    // 6. Consistent -32602 on missing required args, wrong types, and invalid gate enum.
+    for bad_call in [
+        json!({ "name": "hachi_project_context", "arguments": {} }),
+        json!({ "name": "hachi_project_context", "arguments": { "repo_path": 123 } }),
+        json!({ "name": "hachi_list_rules", "arguments": { "repo_path": ".", "target": 99 } }),
+        json!({ "name": "hachi_get_rule", "arguments": { "repo_path": ".", "target": "rust-backend" } }),
+        json!({ "name": "hachi_get_template", "arguments": { "repo_path": ".", "target": "rust-backend", "path": 123 } }),
+        json!({ "name": "hachi_run_gates", "arguments": { "repo_path": ".", "gate": "not-a-gate" } }),
+    ] {
+        let r = server
+            .handle_message(
+                &json!({ "jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": bad_call }),
+            )
+            .expect("invalid tool args");
+        assert_eq!(
+            r["error"]["code"], -32602,
+            "expected -32602 for {bad_call:?}, got {r:?}"
+        );
+    }
+
+    // 7. Parse error (-32700) and oversized frame (> 4 MiB -> -32600) via `serve_io`,
+    //    followed by a valid `ping` to verify clean stream recovery!
+    let mut input = Vec::new();
+    input.extend_from_slice(b"{not valid json\n");
+    input.extend(std::iter::repeat_n(
+        b'a',
+        hachi::mcp::MAX_RPC_FRAME_BYTES + 64,
+    ));
+    input.push(b'\n');
+    input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":\"after-big\",\"method\":\"ping\"}\n");
+    let mut out_buf = Vec::new();
+    hachi::mcp::serve_io(&input[..], &mut out_buf, true).expect("serve_io");
+    let out_str = String::from_utf8(out_buf).expect("utf8");
+    let lines: Vec<Value> = out_str
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json line"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["error"]["code"], -32700);
+    assert_eq!(lines[1]["error"]["code"], -32600);
+    assert_eq!(lines[1]["id"], Value::Null);
+    assert_eq!(lines[2]["id"], "after-big");
+    assert!(lines[2].get("result").is_some());
+
+    // 8. End-to-end `CachedPin` AND `LegacySubtree` + failing gate (`passed: false`) & timeout/truncation.
+    let tmp = TempDir::new("mcp-modes");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "modes");
+
+    let cached_app = tmp.path().join("cached-app");
+    fs::create_dir_all(&cached_app).expect("mkdir cached-app");
+    write_manifest(
+        &cached_app.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.9.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+    write_file(
+        &cached_app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+
+    let legacy_app = tmp.path().join("legacy-app");
+    let legacy_stack = legacy_app.join(".code-generation-config/stack");
+    write_file(
+        &legacy_stack.join("STACK.md"),
+        "# Stack\n\nStack version 0.9.0.\n",
+    );
+    write_file(
+        &legacy_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+    );
+    write_file(
+        &legacy_stack.join("repo-scripts/check_boundaries.sh"),
+        "#!/usr/bin/env bash\necho 'boundary violation found' >&2\nexit 1\n",
+    );
+    write_file(
+        &legacy_stack.join("repo-scripts/check_module_files.sh"),
+        "#!/usr/bin/env bash\npython3 -c \"import sys; sys.stdout.write('X' * (300 * 1024))\"\n",
+    );
+    write_file(
+        &legacy_stack.join("repo-scripts/rename.sh"),
+        "#!/usr/bin/env bash\nsleep 5\n",
+    );
+    write_file(
+        &legacy_app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+    // The shell gates run only in a git work tree whose top level is the project.
+    run_git(&legacy_app, &["init", "--quiet"]);
+
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env("HACHI_GATE_TIMEOUT_SECS", "1")
+        .env_remove("HACHI_LOCAL_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: &str,
+                name: &str,
+                args: Value|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // CachedPin mode (the first call populates the cache; every call re-verifies the tree).
+    let ctx_cached_1 = call(
+        &mut stdin,
+        &mut reader,
+        "c1",
+        "hachi_project_context",
+        json!({ "repo_path": cached_app.display().to_string() }),
+    );
+    assert_eq!(ctx_cached_1["result"]["isError"], false);
+    let c1_json: Value = serde_json::from_str(
+        ctx_cached_1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(c1_json["resolution_mode"], "cached-pin");
+
+    let ctx_cached_2 = call(
+        &mut stdin,
+        &mut reader,
+        "c2",
+        "hachi_list_rules",
+        json!({ "repo_path": cached_app.display().to_string(), "target": "rust-backend" }),
+    );
+    assert_eq!(ctx_cached_2["result"]["isError"], false);
+
+    // LegacySubtree mode.
+    let ctx_legacy = call(
+        &mut stdin,
+        &mut reader,
+        "l1",
+        "hachi_project_context",
+        json!({ "repo_path": legacy_app.display().to_string() }),
+    );
+    assert_eq!(ctx_legacy["result"]["isError"], false);
+    let l1_json: Value =
+        serde_json::from_str(ctx_legacy["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(l1_json["resolution_mode"], "legacy-subtree");
+
+    // Failing gate returns `isError: false` with structured `passed: false` and `exit_code: 1`.
+    let fail_gate = call(
+        &mut stdin,
+        &mut reader,
+        "g1",
+        "hachi_run_gates",
+        json!({ "repo_path": legacy_app.display().to_string(), "gate": "boundaries" }),
+    );
+    assert_eq!(fail_gate["result"]["isError"], false);
+    let g1_json: Value =
+        serde_json::from_str(fail_gate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(g1_json["passed"], false);
+    assert_eq!(g1_json["exit_code"], 1);
+    assert!(
+        g1_json["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("boundary violation found")
+    );
+
+    // Output byte cap (256 KiB) sets `truncated: true` and `stdout_truncated: true`.
+    let trunc_gate = call(
+        &mut stdin,
+        &mut reader,
+        "g2",
+        "hachi_run_gates",
+        json!({ "repo_path": legacy_app.display().to_string(), "gate": "module-files" }),
+    );
+    assert_eq!(trunc_gate["result"]["isError"], false);
+    let g2_json: Value =
+        serde_json::from_str(trunc_gate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(g2_json["truncated"], true);
+    assert_eq!(g2_json["stdout_truncated"], true);
+    assert_eq!(g2_json["stdout"].as_str().unwrap().len(), 256 * 1024);
+
+    // Timeout (1s via HACHI_GATE_TIMEOUT_SECS) kills child and reports `timed_out: true`.
+    let timeout_gate = call(
+        &mut stdin,
+        &mut reader,
+        "g3",
+        "hachi_run_gates",
+        json!({ "repo_path": legacy_app.display().to_string(), "gate": "rename-check" }),
+    );
+    assert_eq!(timeout_gate["result"]["isError"], false);
+    let g3_json: Value = serde_json::from_str(
+        timeout_gate["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g3_json["passed"], false);
+    assert_eq!(g3_json["timed_out"], true);
+    assert_eq!(g3_json["exit_code"], 124);
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
+fn m7_upgrade_notes_real_stack_md_multi_patch_minor_upgrades() {
+    let real_md = fs::read_to_string(real_stack_root().join("STACK.md")).expect("read STACK.md");
+
+    // 1. v0.9.0 -> v0.10.0 includes ONLY `## Upgrading from 0.9.0`.
+    let n_9_10 = extract_upgrade_notes(&real_md, "v0.9.0", "v0.10.0");
+    assert_eq!(
+        n_9_10.len(),
+        1,
+        "expected 1 section for 0.9.0 -> 0.10.0: {n_9_10:?}"
+    );
+    assert!(n_9_10[0].starts_with("## Upgrading from 0.9.0"));
+
+    // 2. 0.6.2 -> 0.7.0 includes ONLY `## Upgrading from 0.6.2` (NEVER `0.6.0` or `0.6.1`!).
+    let n_62_70 = extract_upgrade_notes(&real_md, "0.6.2", "0.7.0");
+    assert_eq!(
+        n_62_70.len(),
+        1,
+        "0.6.2 -> 0.7.0 must include ONLY 0.6.2, got: {n_62_70:?}"
+    );
+    assert!(n_62_70[0].starts_with("## Upgrading from 0.6.2"));
+    assert!(
+        !n_62_70
+            .iter()
+            .any(|s| s.contains("## Upgrading from 0.6.0"))
+    );
+    assert!(
+        !n_62_70
+            .iter()
+            .any(|s| s.contains("## Upgrading from 0.6.1"))
+    );
+
+    // 3. 0.6.2 -> 0.10.0 includes 0.6.2, 0.7.0, 0.8.0, 0.9.0 (NEVER 0.6.0 or 0.6.1!).
+    let n_62_10 = extract_upgrade_notes(&real_md, "0.6.2", "0.10.0");
+    let headers: Vec<&str> = n_62_10
+        .iter()
+        .map(|s| s.lines().next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        headers,
+        vec![
+            "## Upgrading from 0.6.2",
+            "## Upgrading from 0.7.0",
+            "## Upgrading from 0.8.0",
+            "## Upgrading from 0.9.0",
+        ]
+    );
+
+    // 4. Hypothetical patch 0.8.1 -> 0.9.0 (no 0.8.1 heading) falls back ONLY to highest patch <= 0.8.1 (0.8.0).
+    let n_81_90 = extract_upgrade_notes(&real_md, "0.8.1", "0.9.0");
+    assert_eq!(n_81_90.len(), 1);
+    assert!(n_81_90[0].starts_with("## Upgrading from 0.8.0"));
+
+    // 5. Hypothetical patch 0.6.3 -> 0.7.0 falls back ONLY to highest patch <= 0.6.3 (0.6.2, NOT 0.6.0).
+    let n_63_70 = extract_upgrade_notes(&real_md, "0.6.3", "0.7.0");
+    assert_eq!(n_63_70.len(), 1);
+    assert!(n_63_70[0].starts_with("## Upgrading from 0.6.2"));
+}
+
+#[test]
+fn m5_m9_cache_online_self_heal_vs_offline_and_local_path_without_config_dir() {
+    let tmp = TempDir::new("m5-m9");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "heal");
+
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).expect("mkdir app");
+    write_manifest(
+        &app.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.8.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+
+    // Initial online fetch.
+    let fetch1 = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .args(["fetch", "--print-sha256"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch1");
+    assert!(fetch1.status.success());
+    let good_sha = String::from_utf8_lossy(&fetch1.stdout).trim().to_string();
+
+    let key = cache_entry_key(&repo_url, "v0.8.0").expect("key");
+    let meta_path = cache_dir.join(".meta").join(format!("{key}.json"));
+    #[cfg(unix)]
+    let cached_stack = cache_dir.join(&key).join("stack");
+
+    // 1. Corrupt `.meta/<key>.json`: offline fails closed; online self-heals!
+    remove_read_only_tree(&meta_path).expect("rm meta");
+    fs::write(&meta_path, "{corrupt json").expect("corrupt meta");
+
+    let off_corrupt = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .args(["--offline", "fetch"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("offline corrupt");
+    assert!(!off_corrupt.status.success());
+
+    let on_heal_meta = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .args(["fetch", "--print-sha256"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("online heal meta");
+    assert!(
+        on_heal_meta.status.success(),
+        "online self-heal on corrupt meta failed: {}",
+        String::from_utf8_lossy(&on_heal_meta.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&on_heal_meta.stdout).trim(),
+        good_sha
+    );
+
+    // 2. Tamper with cached file inside `<key>/stack/`: offline fails closed; online self-heals!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let target_file = cached_stack.join("STACK.md");
+        fs::set_permissions(&cached_stack, fs::Permissions::from_mode(0o755)).expect("chmod dir");
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o644)).expect("chmod file");
+        fs::write(&target_file, "TAMPERED").expect("tamper file");
+    }
+
+    #[cfg(unix)]
+    {
+        let off_tamper = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&app)
+            .args(["--offline", "fetch"])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env_remove("HACHI_LOCAL_PATH")
+            .output()
+            .expect("offline tamper");
+        assert!(!off_tamper.status.success());
+        assert!(
+            String::from_utf8_lossy(&off_tamper.stderr).contains("integrity mismatch"),
+            "expected integrity mismatch offline, got: {}",
+            String::from_utf8_lossy(&off_tamper.stderr)
+        );
+
+        let on_heal_tamper = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&app)
+            .args(["fetch", "--print-sha256"])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env_remove("HACHI_LOCAL_PATH")
+            .output()
+            .expect("online heal tamper");
+        assert!(
+            on_heal_tamper.status.success(),
+            "online self-heal on tampered file failed: {}",
+            String::from_utf8_lossy(&on_heal_tamper.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&on_heal_tamper.stdout).trim(),
+            good_sha
+        );
+        assert!(
+            fs::read_to_string(cached_stack.join("STACK.md"))
+                .expect("read healed")
+                .contains("Stack version 0.8.0")
+        );
+
+        // 3. Inject symlink inside cached tree (causes compute_tree_sha256 error):
+        //    offline fails closed; online self-heals cleanly!
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::set_permissions(&cached_stack, fs::Permissions::from_mode(0o755)).expect("chmod dir");
+        symlink("/etc/hosts", cached_stack.join("poison-link")).expect("inject symlink");
+
+        let off_sym = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&app)
+            .args(["--offline", "fetch"])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env_remove("HACHI_LOCAL_PATH")
+            .output()
+            .expect("offline poison symlink");
+        assert!(!off_sym.status.success());
+
+        let on_heal_sym = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&app)
+            .args(["fetch", "--print-sha256"])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env_remove("HACHI_LOCAL_PATH")
+            .output()
+            .expect("online heal poison symlink");
+        assert!(
+            on_heal_sym.status.success(),
+            "online self-heal on symlink-poisoned cache failed: {}",
+            String::from_utf8_lossy(&on_heal_sym.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&on_heal_sym.stdout).trim(),
+            good_sha
+        );
+    }
+
+    // 4. M9: `HACHI_LOCAL_PATH` on a bare repo WITHOUT `.code-generation-config/` works across
+    //    all read-only MCP tools (plus trims target whitespace and falls back to rule stem!).
+    let bare_repo = tmp.path().join("bare-repo-no-cfg");
+    fs::create_dir_all(&bare_repo).expect("mkdir bare repo");
+    run_git(&bare_repo, &["init", "--quiet"]);
+
+    let local_stack = real_stack_root();
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: i64,
+                name: &str,
+                args: Value|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let bare_str = bare_repo.display().to_string();
+    let r_ctx = call(
+        &mut stdin,
+        &mut reader,
+        1,
+        "hachi_project_context",
+        json!({ "repo_path": bare_str }),
+    );
+    assert_eq!(r_ctx["result"]["isError"], false);
+
+    let r_list = call(
+        &mut stdin,
+        &mut reader,
+        2,
+        "hachi_list_rules",
+        json!({ "repo_path": bare_str, "target": " _cross_target " }),
+    );
+    assert_eq!(r_list["result"]["isError"], false);
+
+    let r_rule = call(
+        &mut stdin,
+        &mut reader,
+        3,
+        "hachi_get_rule",
+        json!({ "repo_path": bare_str, "target": " _cross_target ", "rule_id": "monorepo-layout" }),
+    );
+    assert_eq!(r_rule["result"]["isError"], false);
+    let r_rule_json: Value =
+        serde_json::from_str(r_rule["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r_rule_json["target"], "_cross_target");
+
+    let r_fs = call(
+        &mut stdin,
+        &mut reader,
+        4,
+        "hachi_get_folder_structure",
+        json!({ "repo_path": bare_str, "target": " _cross_target ", "category": "repo" }),
+    );
+    assert_eq!(r_fs["result"]["isError"], false);
+
+    let r_tpl = call(
+        &mut stdin,
+        &mut reader,
+        5,
+        "hachi_get_template",
+        json!({ "repo_path": bare_str, "target": " _cross_target " }),
+    );
+    assert_eq!(r_tpl["result"]["isError"], false);
+
+    let r_comp = call(
+        &mut stdin,
+        &mut reader,
+        6,
+        "hachi_get_compliance_checklist",
+        json!({ "repo_path": bare_str, "target": " _cross_target " }),
+    );
+    assert_eq!(r_comp["result"]["isError"], false);
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_m1_timeout_kills_grandchild_process_group_without_hanging_on_pipes() {
+    let tmp = TempDir::new("r2-m1-pgkill");
+    let app = tmp.path().join("app");
+    let stack = app.join(".code-generation-config/stack");
+    write_file(
+        &stack.join("STACK.md"),
+        "# Stack\n\nStack version 0.10.0.\n",
+    );
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n",
+    );
+    // Spawn a background grandchild inheriting stdout/stderr pipes, then wait.
+    write_file(
+        &stack.join("repo-scripts/check_boundaries.sh"),
+        "#!/usr/bin/env bash\nsleep 10 &\nwait\n",
+    );
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n",
+    );
+    run_git(&app, &["init", "--quiet"]);
+
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_GATE_TIMEOUT_SECS", "1")
+        .env_remove("HACHI_LOCAL_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let start = std::time::Instant::now();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "hachi_run_gates",
+            "arguments": {
+                "repo_path": app.display().to_string(),
+                "gate": "boundaries"
+            }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "grandchild pipe hang! timed-out gate took {elapsed:?} (expected < 3s)"
+    );
+    let resp: Value = serde_json::from_str(&line).expect("decode resp");
+    assert_eq!(resp["result"]["isError"], false);
+    let gate_json: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(gate_json["passed"], false);
+    assert_eq!(gate_json["timed_out"], true);
+    assert_eq!(gate_json["exit_code"], 124);
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[cfg(unix)]
+#[test]
+fn r2_m2_verified_cache_rejects_version_dir_swapped_for_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("r2-m2-memo-sym");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r2m2");
+
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).expect("mkdir app");
+    write_manifest(
+        &app.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.9.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+
+    // Populate cache once while online.
+    let fetch = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch");
+    assert!(fetch.status.success());
+
+    // Start an OFFLINE `hachi mcp` session so symlink tampering fails closed instead of re-fetching.
+    let mut child = Command::new(hachi_bin())
+        .args(["--offline", "mcp"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn offline mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: i64|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_project_context",
+                "arguments": { "repo_path": app.display().to_string() }
+            }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // Call 1 verifies and serves the cached tree inside this running `hachi mcp` process.
+    let r1 = call(&mut stdin, &mut reader, 1);
+    assert_eq!(r1["result"]["isError"], false);
+
+    // Move `<cache>/<key>` aside and replace it with a symlink pointing to the moved copy
+    // (leaving `.meta/<key>.json` and the moved `stack/` completely intact!).
+    let key = cache_entry_key(&repo_url, "v0.9.0").expect("key");
+    let version_dir = cache_dir.join(&key);
+    let moved_dir = tmp.path().join("moved-version-dir");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&version_dir, fs::Permissions::from_mode(0o755))
+            .expect("chmod version_dir");
+    }
+    fs::rename(&version_dir, &moved_dir).expect("move version_dir");
+    symlink(&moved_dir, &version_dir).expect("swap version_dir with symlink");
+
+    // Call 2 MUST re-verify the entry (detecting the version_dir symlink swap) and fail closed!
+    let r2 = call(&mut stdin, &mut reader, 2);
+    assert_eq!(
+        r2["result"]["isError"], true,
+        "swapped symlink version_dir must be rejected, got: {r2:?}"
+    );
+    let err_text = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("symlink"),
+        "expected symlink rejection, got: {err_text}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
+fn r2_m3_and_minors_git_boundary_nonexistent_path_max_timeout_and_sha_normalization() {
+    let tmp = TempDir::new("r2-m3-minors");
+
+    // M3: Nested unconfigured git repo inside an outer hachi-configured repo stops at inner `.git`.
+    let outer = tmp.path().join("outer-hachi-repo");
+    fs::create_dir_all(outer.join(".code-generation-config")).expect("mkdir outer cfg");
+    run_git(&outer, &["init", "--quiet"]);
+
+    let inner = outer.join("nested/unconfigured-git-repo");
+    let inner_sub = inner.join("src/deep");
+    fs::create_dir_all(&inner_sub).expect("mkdir inner_sub");
+    run_git(&inner, &["init", "--quiet"]);
+
+    let discovered = hachi::pin::discover_repo_root(&inner_sub).expect("discover inner");
+    assert_eq!(
+        discovered,
+        fs::canonicalize(&inner).expect("canonical inner"),
+        "discover_repo_root must stop at inner .git boundary and never hijack outer .code-generation-config/"
+    );
+
+    // m3: Nonexistent `--repo-dir` fails with NotFound instead of walking into a parent repo.
+    let missing_path = outer.join("does-not-exist");
+    let err_missing = hachi::pin::discover_repo_root(&missing_path)
+        .expect_err("nonexistent repo_dir must fail with NotFound");
+    assert!(
+        matches!(err_missing, hachi::error::HachiError::NotFound(_)),
+        "expected NotFound, got: {err_missing:?}"
+    );
+    let cli_missing = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&missing_path)
+        .arg("fetch")
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run cli missing repo_dir");
+    assert!(!cli_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_missing.stderr).contains("does not exist"),
+        "unexpected stderr for missing repo_dir: {}",
+        String::from_utf8_lossy(&cli_missing.stderr)
+    );
+
+    // m1: HACHI_GATE_TIMEOUT_SECS = u64::MAX must clamp cleanly and never panic!
+    let app = tmp.path().join("timeout-clamp-app");
+    let stack = app.join(".code-generation-config/stack");
+    write_file(
+        &stack.join("STACK.md"),
+        "# Stack\n\nStack version 0.10.0.\n",
+    );
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n",
+    );
+    write_file(
+        &stack.join("repo-scripts/check_boundaries.sh"),
+        "#!/usr/bin/env bash\necho ok-clamped\n",
+    );
+    run_git(&app, &["init", "--quiet"]);
+    let huge_timeout = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .arg("boundaries")
+        .env("HACHI_GATE_TIMEOUT_SECS", u64::MAX.to_string())
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run with huge timeout");
+    assert!(
+        huge_timeout.status.success(),
+        "huge HACHI_GATE_TIMEOUT_SECS must not panic: {}",
+        String::from_utf8_lossy(&huge_timeout.stderr)
+    );
+    assert!(String::from_utf8_lossy(&huge_timeout.stdout).contains("ok-clamped"));
+
+    // m4: `ensure_cached` normalizes uppercase and `sha256:`-prefixed digests cleanly.
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r2m4");
+    let sha_app = tmp.path().join("sha-app");
+    fs::create_dir_all(&sha_app).expect("mkdir sha-app");
+    write_manifest(
+        &sha_app.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.8.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+
+    let fetch_out = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&sha_app)
+        .args(["fetch", "--print-sha256"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch sha");
+    assert!(fetch_out.status.success());
+    let digest = String::from_utf8_lossy(&fetch_out.stdout)
+        .trim()
+        .to_string();
+
+    // Direct `ensure_cached` via a subprocess-isolated cache dir isn't needed if we set HACHI_CACHE_DIR
+    // via a helper binary call OR test `ensure_cached` directly with a raw unnormalized manifest!
+    // Write uppercase `sha256:`-prefixed digest directly into `hachi.toml` AND also test `ensure_cached`
+    // via `hachi --offline fetch` (and directly via `pin::normalize_sha256` + raw `hachi.toml`).
+    let upper_prefixed = format!("  sha256:{}  ", digest.to_ascii_uppercase());
+    write_file(
+        &sha_app.join(".code-generation-config/hachi.toml"),
+        &format!(
+            "[hachi]\nrepo = \"{repo_url}\"\nversion = \"v0.8.0\"\nsha256 = \"{upper_prefixed}\"\n"
+        ),
+    );
+    let fetch_norm = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&sha_app)
+        .args(["--offline", "fetch", "--print-sha256"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("offline fetch normalized sha");
+    assert!(
+        fetch_norm.status.success(),
+        "uppercase sha256:-prefixed pin failed: {}",
+        String::from_utf8_lossy(&fetch_norm.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&fetch_norm.stdout).trim(), digest);
+
+    // Also test direct `hachi::cache::ensure_cached` with unnormalized uppercase `sha256:` digest
+    // (using an isolated `HACHI_CACHE_DIR` in a separate process is avoided if we check via a
+    // clean temporary cache; note `ensure_cached` reads `HACHI_CACHE_DIR` or `$HOME/.cache`, so
+    // calling `ensure_cached` directly with invalid sha verifies `ensure_cached` itself normalizes!).
+    let bad_pin = HachiPin {
+        repo: repo_url.clone(),
+        version: "v0.8.0".to_string(),
+        sha256: Some("not-a-valid-sha".to_string()),
+    };
+    let err_bad = hachi::cache::ensure_cached(&bad_pin, true)
+        .expect_err("ensure_cached must reject unnormalized invalid sha256");
+    assert!(
+        matches!(err_bad, hachi::error::HachiError::InvalidManifest(_)),
+        "expected InvalidManifest for invalid sha256 in ensure_cached, got: {err_bad:?}"
+    );
+
+    // m6: Git-committed submodule/gitlink (mode 160000) is rejected on fetch.
+    let sub_origin = tmp.path().join("submod-origin");
+    fs::create_dir_all(&sub_origin).expect("mkdir submod-origin");
+    run_git(&sub_origin, &["init", "--quiet"]);
+    run_git(&sub_origin, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&sub_origin, &["config", "user.name", "Hachi Test"]);
+    write_file(
+        &sub_origin.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    run_git(&sub_origin, &["add", "-A"]);
+    run_git(&sub_origin, &["commit", "-q", "-m", "base"]);
+    let head_sha = run_git(&sub_origin, &["rev-parse", "HEAD"]);
+    run_git(
+        &sub_origin,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head_sha},evil-submod"),
+        ],
+    );
+    run_git(&sub_origin, &["commit", "-q", "-m", "add gitlink"]);
+    run_git(&sub_origin, &["tag", "v0.8.0"]);
+
+    let consumer_sub = tmp.path().join("consumer-submod");
+    fs::create_dir_all(&consumer_sub).expect("mkdir consumer-submod");
+    write_manifest(
+        &consumer_sub.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: format!("file://{}", sub_origin.display()),
+            version: "v0.8.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+    let fetch_sub = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer_sub)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("fetch gitlink repo");
+    assert!(
+        !fetch_sub.status.success(),
+        "gitlink/submodule entry must be rejected on fetch"
+    );
+    assert!(
+        String::from_utf8_lossy(&fetch_sub.stderr).contains("submodule/gitlink"),
+        "expected submodule/gitlink error, got: {}",
+        String::from_utf8_lossy(&fetch_sub.stderr)
+    );
+}
+
+#[test]
+fn r3_c1_git_hook_env_vars_do_not_corrupt_fetch_or_bypass_symlink_rejection() {
+    let tmp = TempDir::new("r3-c1-gitenv");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, sha_080, _sha_090) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "r3c1");
+
+    // Create an unrelated "caller" git repo simulating a running git pre-commit/pre-push hook.
+    let caller_repo = tmp.path().join("caller-repo");
+    fs::create_dir_all(&caller_repo).expect("mkdir caller");
+    run_git(&caller_repo, &["init", "--quiet"]);
+    run_git(
+        &caller_repo,
+        &["config", "user.email", "ci@example.invalid"],
+    );
+    run_git(&caller_repo, &["config", "user.name", "Caller"]);
+    write_file(&caller_repo.join("caller.txt"), "precious caller state\n");
+    run_git(&caller_repo, &["add", "caller.txt"]);
+    run_git(&caller_repo, &["commit", "-q", "-m", "caller commit"]);
+    let caller_head_before = run_git(&caller_repo, &["rev-parse", "HEAD"]);
+    let caller_index_before =
+        fs::read(caller_repo.join(".git/index")).expect("read caller .git/index");
+
+    // 1. Commit-SHA fetch (forces fallback init/remote/fetch/checkout/ls-tree/rev-parse path)
+    //    with ambient GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_PREFIX set!
+    let consumer = tmp.path().join("consumer-sha");
+    fs::create_dir_all(&consumer).expect("mkdir consumer");
+    write_manifest(
+        &consumer.join(".code-generation-config/hachi.toml"),
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: sha_080.clone(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+
+    let fetch_sha = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&consumer)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env_remove("HACHI_LOCAL_PATH")
+        .env("GIT_DIR", caller_repo.join(".git"))
+        .env("GIT_WORK_TREE", &caller_repo)
+        .env("GIT_INDEX_FILE", caller_repo.join(".git/index"))
+        .env("GIT_PREFIX", "sub/")
+        .env("GIT_QUARANTINE_PATH", caller_repo.join(".git/objects"))
+        .output()
+        .expect("fetch under git hook env");
+    assert!(
+        fetch_sha.status.success(),
+        "commit-SHA fetch under git hook env failed: {}",
+        String::from_utf8_lossy(&fetch_sha.stderr)
+    );
+
+    // Verify metadata recorded the STACK commit (NOT caller_repo's HEAD) and caller index is untouched!
+    let key = cache_entry_key(&repo_url, &sha_080).expect("key");
+    let meta_json: Value = serde_json::from_str(
+        &fs::read_to_string(cache_dir.join(".meta").join(format!("{key}.json")))
+            .expect("read meta"),
+    )
+    .expect("parse meta");
+    assert_eq!(meta_json["resolved_commit"], sha_080);
+    assert_ne!(sha_080, caller_head_before);
+    assert_eq!(
+        run_git(&caller_repo, &["rev-parse", "HEAD"]),
+        caller_head_before
+    );
+    assert_eq!(
+        fs::read(caller_repo.join(".git/index")).expect("read caller index after"),
+        caller_index_before,
+        "ambient GIT_INDEX_FILE must NEVER be mutated by hachi fetch"
+    );
+
+    // 2. Git-committed `120000` symlink MUST still be rejected even when GIT_DIR points at a clean repo!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_origin = tmp.path().join("sym-origin");
+        fs::create_dir_all(&sym_origin).expect("mkdir sym-origin");
+        run_git(&sym_origin, &["init", "--quiet"]);
+        run_git(&sym_origin, &["config", "user.email", "ci@example.invalid"]);
+        run_git(&sym_origin, &["config", "user.name", "Hachi Test"]);
+        write_file(
+            &sym_origin.join("_cross_target/folder-structures/repo.toml"),
+            "name = \"repo\"\n",
+        );
+        symlink("../secret", sym_origin.join("escape.toml")).expect("symlink");
+        run_git(&sym_origin, &["add", "-A"]);
+        run_git(&sym_origin, &["commit", "-q", "-m", "symlink"]);
+        run_git(&sym_origin, &["tag", "v0.8.0"]);
+
+        let consumer_sym = tmp.path().join("consumer-sym");
+        fs::create_dir_all(&consumer_sym).expect("mkdir consumer-sym");
+        write_manifest(
+            &consumer_sym.join(".code-generation-config/hachi.toml"),
+            &HachiPin {
+                repo: format!("file://{}", sym_origin.display()),
+                version: "v0.8.0".to_string(),
+                sha256: None,
+            },
+        )
+        .expect("write sym manifest");
+
+        let fetch_sym = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&consumer_sym)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env_remove("HACHI_LOCAL_PATH")
+            .env("GIT_DIR", caller_repo.join(".git"))
+            .env("GIT_WORK_TREE", &caller_repo)
+            .env("GIT_INDEX_FILE", caller_repo.join(".git/index"))
+            .env("GIT_QUARANTINE_PATH", caller_repo.join(".git/objects"))
+            .output()
+            .expect("fetch sym under git hook env");
+        assert!(
+            !fetch_sym.status.success(),
+            "GIT_DIR pointing at clean repo must NEVER bypass 120000 symlink rejection"
+        );
+        assert!(
+            String::from_utf8_lossy(&fetch_sym.stderr).contains("symlink"),
+            "expected symlink error, got: {}",
+            String::from_utf8_lossy(&fetch_sym.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r3_m1_early_exit_child_with_orphaned_pipe_descendant_does_not_hang() {
+    let tmp = TempDir::new("r3-m1-orphan");
+    let app = tmp.path().join("app");
+    let stack = app.join(".code-generation-config/stack");
+    write_file(
+        &stack.join("STACK.md"),
+        "# Stack\n\nStack version 0.10.0.\n",
+    );
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n",
+    );
+    // Direct child spawns an orphaned background sleep inheriting stdout/stderr, then exits 0 immediately!
+    write_file(
+        &stack.join("repo-scripts/check_boundaries.sh"),
+        "#!/usr/bin/env bash\nsleep 10 &\nexit 0\n",
+    );
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n",
+    );
+    run_git(&app, &["init", "--quiet"]);
+
+    let start = std::time::Instant::now();
+    let out = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .arg("boundaries")
+        .env("HACHI_GATE_TIMEOUT_SECS", "1")
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run boundaries");
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "early-exiting child with orphaned pipe descendant hung for {elapsed:?}!"
+    );
+    assert!(
+        !out.status.success(),
+        "orphaned pipe timeout must report failure (exit 124)"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("timed out"),
+        "expected timeout notice in stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("exceeded capture limit"),
+        "pipe-drain timeout must not falsely report capture-limit truncation: {stderr}"
+    );
+    assert!(
+        stderr.ends_with('\n'),
+        "stderr timeout/warning notice should end with newline: {stderr:?}"
+    );
+}
+
+#[test]
+fn r3_minors_symlinked_meta_dir_cli_truncation_warning_and_ds_store_skipped() {
+    let tmp = TempDir::new("r3-minors");
+
+    // Minor #3: Symlinked `.meta` container directory is refused (both online and offline).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let cache_dir = tmp.path().join("cache");
+        let outside_meta = tmp.path().join("outside-meta");
+        fs::create_dir_all(&cache_dir).expect("mkdir cache");
+        fs::create_dir_all(&outside_meta).expect("mkdir outside-meta");
+        symlink(&outside_meta, cache_dir.join(".meta")).expect("symlink .meta");
+
+        let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r3m3");
+        let app = tmp.path().join("app");
+        fs::create_dir_all(&app).expect("mkdir app");
+        write_manifest(
+            &app.join(".code-generation-config/hachi.toml"),
+            &HachiPin {
+                repo: repo_url,
+                version: "v0.8.0".to_string(),
+                sha256: None,
+            },
+        )
+        .expect("write manifest");
+
+        let online_out = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&app)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env_remove("HACHI_LOCAL_PATH")
+            .output()
+            .expect("fetch with symlinked .meta");
+        assert!(!online_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&online_out.stderr).contains("symlink"),
+            "expected symlink error for .meta, got: {}",
+            String::from_utf8_lossy(&online_out.stderr)
+        );
+    }
+
+    // Minor #5 & #6: CLI emits truncation warning on stderr AND `.DS_Store` / `__pycache__`
+    // are skipped in `hachi_get_template` listings.
+    let app = tmp.path().join("app-misc");
+    let stack = app.join(".code-generation-config/stack");
+    write_file(
+        &stack.join("STACK.md"),
+        "# Stack\n\nStack version 0.10.0.\n",
+    );
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+    );
+    write_file(
+        &stack.join("rust-backend/code-structures/domain/entity.toml"),
+        "name = \"entity\"\n",
+    );
+    write_file(
+        &stack.join("rust-backend/code-structures/domain/.DS_Store"),
+        "junk",
+    );
+    write_file(
+        &stack.join("rust-backend/code-structures/__pycache__/cached.pyc"),
+        "junk",
+    );
+    write_file(
+        &stack.join("repo-scripts/check_module_files.sh"),
+        "#!/usr/bin/env bash\npython3 -c \"import sys; sys.stdout.write('Y' * (300 * 1024))\"\n",
+    );
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+    run_git(&app, &["init", "--quiet"]);
+
+    // Minor #5: CLI truncation warning on stderr.
+    let trunc_cli = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&app)
+        .arg("module-files")
+        .env_remove("HACHI_LOCAL_PATH")
+        .output()
+        .expect("run module-files");
+    assert!(trunc_cli.status.success());
+    let trunc_stderr = String::from_utf8_lossy(&trunc_cli.stderr);
+    assert!(
+        trunc_stderr.contains("truncated"),
+        "expected CLI truncation warning on stderr, got: {trunc_stderr:?}"
+    );
+
+    // Minor #6: `.DS_Store` and `__pycache__` excluded from template listing.
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env_remove("HACHI_LOCAL_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "hachi_get_template",
+            "arguments": {
+                "repo_path": app.display().to_string(),
+                "target": "rust-backend"
+            }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let resp: Value = serde_json::from_str(&line).expect("decode");
+    let body: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body["available_templates"],
+        json!(["code-structures/domain/entity.toml"])
+    );
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
+fn r4_minors_init_validates_layer_symlinks_skips_ds_store_and_fetch_flags_conflict() {
+    let tmp = TempDir::new("r4-minors");
+
+    // Minor #4: `--print-sha256` and `--print-root` are mutually exclusive in clap.
+    let conflict = Command::new(hachi_bin())
+        .args(["fetch", "--print-sha256", "--print-root"])
+        .output()
+        .expect("run conflicting fetch flags");
+    assert!(!conflict.status.success());
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        stderr.contains("cannot be used with"),
+        "expected clap conflict error, got: {stderr}"
+    );
+
+    // Local template stack containing `.DS_Store` and `__pycache__` junk files (Minor #2).
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"demo\"\n",
+    );
+    write_file(&local_stack.join("templates/config/.DS_Store"), "junk");
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/__pycache__/junk.pyc"),
+        "junk",
+    );
+
+    // Minor #2: `hachi init` skips `.DS_Store` and `__pycache__` when copying templates.
+    let clean_app = tmp.path().join("clean-app");
+    fs::create_dir_all(&clean_app).expect("mkdir clean-app");
+    let init_ok = Command::new(hachi_bin())
+        .args(["--repo-dir"])
+        .arg(&clean_app)
+        .args(["init", "--version", "v0.10.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("init clean app");
+    assert!(
+        init_ok.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_ok.stderr)
+    );
+    assert!(
+        clean_app
+            .join(".code-generation-config/config/project.toml")
+            .is_file()
+    );
+    assert!(
+        !clean_app
+            .join(".code-generation-config/config/.DS_Store")
+            .exists()
+    );
+    assert!(
+        !clean_app
+            .join(".code-generation-config/product/__pycache__")
+            .exists()
+    );
+
+    // Minor #3: Symlinked `config/` fails `hachi init` BEFORE writing `hachi.toml`!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_app = tmp.path().join("sym-config-app");
+        let outside = tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(sym_app.join(".code-generation-config")).expect("mkdir cfg");
+        symlink(&outside, sym_app.join(".code-generation-config/config")).expect("symlink config");
+
+        let init_sym = Command::new(hachi_bin())
+            .args(["--repo-dir"])
+            .arg(&sym_app)
+            .args(["init", "--version", "v0.10.0"])
+            .env("HACHI_LOCAL_PATH", &local_stack)
+            .output()
+            .expect("init sym app");
+        assert!(!init_sym.status.success());
+        assert!(
+            String::from_utf8_lossy(&init_sym.stderr).contains("symlink"),
+            "expected symlink error, got: {}",
+            String::from_utf8_lossy(&init_sym.stderr)
+        );
+        assert!(
+            !sym_app.join(".code-generation-config/hachi.toml").exists(),
+            "hachi.toml must NOT be left behind when config/ is a symlink"
+        );
+    }
+}
+
+#[test]
+fn r5_module_phase_integer_and_folder_structure_category_metadata() {
+    let tmp = TempDir::new("r5-schema");
+    let stack_root = real_stack_root();
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).expect("mkdir app");
+
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        r#"[targets]
+active = ["_cross_target", "kotlin-app", "desktop"]
+
+[[modules]]
+name = "holdings"
+target = "kotlin-app"
+phase = 1
+layers = ["presentation"]
+features = ["LF-01"]
+
+[[modules]]
+name = "analytics"
+target = "kotlin-app"
+phase = 2
+layers = ["presentation"]
+features = ["LF-02"]
+
+[[modules]]
+name = "legacy-str"
+target = "kotlin-app"
+phase = "beta"
+layers = ["presentation"]
+features = ["LF-03"]
+"#,
+    );
+    // Product-only folder-structure override using `[category]` table metadata.
+    write_file(
+        &app.join(".code-generation-config/product/overrides/kotlin-app/folder-structures/custom/widgets.toml"),
+        "[category]\nname = \"product-widgets\"\ndescription = \"Product widget layout rules.\"\n",
+    );
+
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_LOCAL_PATH", &stack_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: i64,
+                name: &str,
+                args: Value|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let repo_str = app.display().to_string();
+
+    // 1. Medium #1: integer `phase = 1` / `phase = 2` and string `phase = "beta"` all populate `modules[*].phase`.
+    let ctx_resp = call(
+        &mut stdin,
+        &mut reader,
+        1,
+        "hachi_project_context",
+        json!({ "repo_path": repo_str }),
+    );
+    assert_eq!(ctx_resp["result"]["isError"], false);
+    let ctx_json: Value =
+        serde_json::from_str(ctx_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let mods = ctx_json["modules"].as_array().unwrap();
+    assert_eq!(mods.len(), 3);
+    assert_eq!(mods[0]["name"], "holdings");
+    assert_eq!(mods[0]["phase"], "1");
+    assert_eq!(mods[1]["name"], "analytics");
+    assert_eq!(mods[1]["phase"], "2");
+    assert_eq!(mods[2]["name"], "legacy-str");
+    assert_eq!(mods[2]["phase"], "beta");
+
+    // 2. Minor #1: `[category].name` and `[category].description` extracted on stack folder-structure
+    //    (`kotlin-app/folder-structures/common/dispatchers.toml`) AND product-override folder-structure!
+    let fs_stack = call(
+        &mut stdin,
+        &mut reader,
+        2,
+        "hachi_get_folder_structure",
+        json!({ "repo_path": repo_str, "target": "kotlin-app", "category": "dispatchers" }),
+    );
+    assert_eq!(fs_stack["result"]["isError"], false);
+    let fs_stack_json: Value =
+        serde_json::from_str(fs_stack["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let stack_doc = &fs_stack_json["documents"][0];
+    assert_eq!(stack_doc["name"], "dispatchers");
+    assert!(
+        stack_doc["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("dispatcher qualifier")),
+        "expected [category].description on stack doc, got: {stack_doc:?}"
+    );
+
+    let fs_ov = call(
+        &mut stdin,
+        &mut reader,
+        3,
+        "hachi_get_folder_structure",
+        json!({ "repo_path": repo_str, "target": "kotlin-app", "category": "widgets" }),
+    );
+    assert_eq!(fs_ov["result"]["isError"], false);
+    let fs_ov_json: Value =
+        serde_json::from_str(fs_ov["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ov_doc = &fs_ov_json["documents"][0];
+    assert_eq!(ov_doc["source"], "product-override");
+    assert_eq!(ov_doc["name"], "product-widgets");
+    assert_eq!(ov_doc["description"], "Product widget layout rules.");
+
+    // 3. `[workspace].name` and `[workspace].description` extracted on
+    //    `desktop/folder-structures/workspace.toml`.
+    let fs_ws = call(
+        &mut stdin,
+        &mut reader,
+        4,
+        "hachi_get_folder_structure",
+        json!({ "repo_path": repo_str, "target": "desktop", "category": "workspace" }),
+    );
+    assert_eq!(fs_ws["result"]["isError"], false);
+    let fs_ws_json: Value =
+        serde_json::from_str(fs_ws["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ws_doc = &fs_ws_json["documents"][0];
+    assert_eq!(ws_doc["name"], "desktop");
+    assert!(
+        ws_doc["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("desktop workspace root")),
+        "expected [workspace].description on desktop workspace.toml, got: {ws_doc:?}"
+    );
+
+    // 4. `hachi check --todo --binds rust-backend` is rejected by clap.
+    let conflict = Command::new(hachi_bin())
+        .args(["check", "--todo", "--binds", "rust-backend"])
+        .output()
+        .expect("run conflicting check flags");
+    assert!(!conflict.status.success());
+    let conflict_stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_stderr.contains("cannot be used with"),
+        "expected clap conflict error for --todo --binds, got: {conflict_stderr}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 10 regressions
+// ---------------------------------------------------------------------------------------------
+
+/// A `hachi --repo-dir <repo>` command isolated from ambient hachi settings.
+fn hachi_cmd(repo: &Path) -> Command {
+    let mut cmd = Command::new(hachi_bin());
+    cmd.arg("--repo-dir")
+        .arg(repo)
+        .env_remove("HACHI_LOCAL_PATH")
+        .env_remove("HACHI_OFFLINE")
+        .env_remove("HACHI_PYTHON");
+    cmd
+}
+
+/// A running `hachi mcp` child process driven one JSON-RPC line at a time.
+struct McpSession {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    reader: BufReader<std::process::ChildStdout>,
+    next_id: i64,
+}
+
+impl McpSession {
+    /// Spawn `hachi [configured flags and env] mcp` and initialize the session.
+    fn spawn(configure: impl FnOnce(&mut Command)) -> Self {
+        let mut session = Self::spawn_uninitialized(configure);
+        let init = session.request(json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": init_params("2025-11-25")
+        }));
+        assert!(init.get("result").is_some(), "initialize failed: {init}");
+        session
+    }
+
+    /// Spawn `hachi [configured flags and env] mcp` without sending anything.
+    fn spawn_uninitialized(configure: impl FnOnce(&mut Command)) -> Self {
+        let mut cmd = Command::new(hachi_bin());
+        cmd.env_remove("HACHI_LOCAL_PATH")
+            .env_remove("HACHI_OFFLINE")
+            .env_remove("HACHI_PYTHON");
+        configure(&mut cmd);
+        let mut child = cmd
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn hachi mcp");
+        let stdin = child.stdin.take();
+        let reader = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin,
+            reader,
+            next_id: 1,
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Send one frame and read the one response line it produces.
+    fn request(&mut self, frame: Value) -> Value {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{}", serde_json::to_string(&frame).unwrap()).expect("write frame");
+        stdin.flush().expect("flush");
+        let mut line = String::new();
+        self.reader.read_line(&mut line).expect("read response");
+        serde_json::from_str(&line).expect("decode response")
+    }
+
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.request(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }))
+    }
+
+    /// Close stdin and require a clean exit.
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        assert!(self.child.wait().expect("wait mcp").success());
+    }
+}
+
+/// The text of a `tools/call` result (JSON payload on success, error message on `isError`).
+fn tool_text(resp: &Value) -> &str {
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no tool text in {resp}"))
+}
+
+/// The decoded JSON payload of a successful `tools/call` result.
+fn tool_payload(resp: &Value) -> Value {
+    assert_eq!(resp["result"]["isError"], false, "tool call failed: {resp}");
+    serde_json::from_str(tool_text(resp)).expect("tool payload is JSON")
+}
+
+/// Create a legacy-subtree consumer at `app` whose vendored stack ships the given gate scripts.
+fn write_legacy_app(app: &Path, scripts: &[(&str, &str)]) {
+    let stack = app.join(".code-generation-config/stack");
+    write_file(
+        &stack.join("STACK.md"),
+        "# Stack\n\nStack version 0.10.0.\n",
+    );
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+    );
+    for (name, body) in scripts {
+        write_file(&stack.join("repo-scripts").join(name), body);
+    }
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+}
+
+/// Write a pin manifest for `app` and return the manifest path.
+fn write_pin(app: &Path, repo: &str, version: &str) -> PathBuf {
+    let path = app.join(".code-generation-config/hachi.toml");
+    write_manifest(
+        &path,
+        &HachiPin {
+            repo: repo.to_string(),
+            version: version.to_string(),
+            sha256: None,
+        },
+    )
+    .expect("write manifest");
+    path
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("read json")).expect("parse json")
+}
+
+/// A test-owned liveness witness for a process the test cannot wait on (a gate's descendant),
+/// observed without running `ps`.
+///
+/// The process holds the write end of a FIFO that only this test reads and announces its PID on
+/// it. Every descriptor is released when a process ends, even while it lingers as an unreaped
+/// zombie, so end-of-file on the FIFO confirms termination; `kill(pid, 0)` cross-checks the
+/// announced PID. Anything else is an observation error, never a pass.
+#[cfg(unix)]
+struct Witness {
+    fifo: PathBuf,
+    reader: fs::File,
+    announced: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl Witness {
+    fn new(dir: &Path, name: &str) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let fifo = dir.join(format!("{name}.witness"));
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
+        // SAFETY: a valid NUL-terminated path.
+        let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        // Non-blocking, so opening needs no writer and reads report "no data yet".
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .expect("open witness");
+        Self {
+            fifo,
+            reader,
+            announced: Vec::new(),
+        }
+    }
+
+    /// A shell command that runs `program` (no single quotes) holding the witness.
+    fn hold(&self, program: &str) -> String {
+        format!(
+            "sh -c 'printf \"%s\\n\" \"$$\" >&9; exec {program}' 9>'{}'",
+            self.fifo.display()
+        )
+    }
+
+    /// Read what is available: `Ok(true)` once every writer has closed the FIFO.
+    fn drain(&mut self) -> std::io::Result<bool> {
+        use std::io::Read;
+
+        let mut buf = [0u8; 64];
+        loop {
+            match self.reader.read(&mut buf) {
+                Ok(0) => return Ok(true),
+                Ok(n) => self.announced.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn pid(&self) -> Option<i32> {
+        let text = std::str::from_utf8(&self.announced).ok()?;
+        text.split_once('\n')?.0.trim().parse().ok()
+    }
+
+    /// Wait until the holder has announced itself and return its PID.
+    fn wait_announced(&mut self, limit: std::time::Duration) -> i32 {
+        let end = std::time::Instant::now() + limit;
+        loop {
+            self.drain().expect("read witness");
+            if let Some(pid) = self.pid() {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "witness holder never announced itself"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// `Ok(true)` once termination is confirmed, `Ok(false)` while the holder runs, `Err` when
+    /// liveness cannot be observed.
+    fn is_terminated(&mut self) -> std::io::Result<bool> {
+        let closed = self.drain()?;
+        let Some(pid) = self.pid() else {
+            return Err(std::io::Error::other(
+                "the witness holder never announced itself",
+            ));
+        };
+        if closed {
+            return Ok(true);
+        }
+        // SAFETY: signal 0 only checks that `pid` exists.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return Ok(false);
+        }
+        Err(std::io::Error::other(format!(
+            "PID {pid} cannot be observed ({}) although its witness is still held",
+            std::io::Error::last_os_error()
+        )))
+    }
+
+    fn wait_terminated(&mut self, limit: std::time::Duration) -> std::io::Result<bool> {
+        let end = std::time::Instant::now() + limit;
+        loop {
+            if self.is_terminated()? {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= end {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Witness {
+    fn drop(&mut self) {
+        // A failed assertion must not leave the holder running.
+        if let Some(pid) = self.pid()
+            && !self.is_terminated().unwrap_or(true)
+        {
+            // SAFETY: `pid` is this test's own descendant.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[test]
+fn r10_c1_commit_pin_is_fetched_by_object_id_and_verified_on_cache_hits() {
+    let tmp = TempDir::new("r10-c1");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, sha_080, sha_090) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "r10c1");
+    let origin = tmp.path().join("origin-stack");
+
+    // A remote branch AND tag spelled exactly like the v0.8.0 commit ID, both at v0.9.0.
+    run_git(
+        &origin,
+        &["update-ref", &format!("refs/heads/{sha_080}"), &sha_090],
+    );
+    run_git(
+        &origin,
+        &["update-ref", &format!("refs/tags/{sha_080}"), &sha_090],
+    );
+
+    let rule_rel = "stack/rust-backend/design-rules/organization/layers.toml";
+    let fetch = |app: &Path, offline: bool| {
+        let mut cmd = hachi_cmd(app);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("run fetch")
+    };
+
+    // 1. The pin resolves to the pinned commit, not to the same-named refs.
+    let consumer = tmp.path().join("consumer");
+    write_pin(&consumer, &repo_url, &sha_080);
+    let fetched = fetch(&consumer, false);
+    assert!(
+        fetched.status.success(),
+        "commit pin fetch failed: {}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let key = cache_entry_key(&repo_url, &sha_080).expect("key");
+    let meta_path = cache_dir.join(".meta").join(format!("{key}.json"));
+    assert_eq!(read_json(&meta_path)["resolved_commit"], sha_080);
+    let rule = fs::read_to_string(cache_dir.join(&key).join(rule_rel)).expect("read rule");
+    assert!(
+        rule.contains("r10c1-v080") && !rule.contains("r10c1-v090"),
+        "a same-named remote ref hijacked the commit pin: {rule}"
+    );
+
+    // 2. A cache entry recorded for another commit (as a ref-following fetch would have
+    //    stored it) is refused offline and replaced online.
+    let mut poisoned = read_json(&meta_path);
+    poisoned["resolved_commit"] = json!(sha_090);
+    remove_read_only_tree(&meta_path).expect("rm meta");
+    fs::write(&meta_path, serde_json::to_string(&poisoned).unwrap()).expect("write meta");
+
+    let offline_hit = fetch(&consumer, true);
+    assert!(!offline_hit.status.success());
+    assert!(
+        String::from_utf8_lossy(&offline_hit.stderr).contains("commit pin mismatch"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&offline_hit.stderr)
+    );
+
+    let healed = fetch(&consumer, false);
+    assert!(
+        healed.status.success(),
+        "online re-fetch failed: {}",
+        String::from_utf8_lossy(&healed.stderr)
+    );
+    assert_eq!(read_json(&meta_path)["resolved_commit"], sha_080);
+
+    // 3. An uppercase spelling of the same object ID resolves to the same commit.
+    let upper = sha_080.to_ascii_uppercase();
+    let consumer_upper = tmp.path().join("consumer-upper");
+    write_pin(&consumer_upper, &repo_url, &upper);
+    assert!(fetch(&consumer_upper, false).status.success());
+    let key_upper = cache_entry_key(&repo_url, &upper).expect("key upper");
+    assert_eq!(
+        read_json(&cache_dir.join(".meta").join(format!("{key_upper}.json")))["resolved_commit"],
+        sha_080
+    );
+
+    // 4. An object ID the repository does not contain fails and caches nothing.
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    let consumer_missing = tmp.path().join("consumer-missing");
+    write_pin(&consumer_missing, &repo_url, missing);
+    assert!(!fetch(&consumer_missing, false).status.success());
+    let key_missing = cache_entry_key(&repo_url, missing).expect("key missing");
+    assert!(!cache_dir.join(&key_missing).exists());
+
+    // 5. SHA-256 repositories pin 64-digit object IDs the same way.
+    let origin256 = tmp.path().join("origin-sha256");
+    fs::create_dir_all(&origin256).expect("mkdir origin256");
+    let sha256_repo = Command::new("git")
+        .current_dir(&origin256)
+        .args(["init", "--quiet", "--object-format=sha256"])
+        .output()
+        .expect("spawn git");
+    if sha256_repo.status.success() {
+        run_git(&origin256, &["config", "user.email", "ci@example.invalid"]);
+        run_git(&origin256, &["config", "user.name", "Hachi Test"]);
+        write_file(
+            &origin256.join("_cross_target/folder-structures/repo.toml"),
+            "name = \"repo\"\n",
+        );
+        write_file(&origin256.join("marker.txt"), "first\n");
+        run_git(&origin256, &["add", "-A"]);
+        run_git(&origin256, &["commit", "-q", "-m", "first"]);
+        let oid_first = run_git(&origin256, &["rev-parse", "HEAD"]);
+        write_file(&origin256.join("marker.txt"), "second\n");
+        run_git(&origin256, &["commit", "-q", "-am", "second"]);
+        let oid_second = run_git(&origin256, &["rev-parse", "HEAD"]);
+        assert_eq!(oid_first.len(), 64);
+        run_git(
+            &origin256,
+            &["update-ref", &format!("refs/tags/{oid_first}"), &oid_second],
+        );
+
+        let url256 = format!("file://{}", origin256.display());
+        let consumer256 = tmp.path().join("consumer-sha256");
+        write_pin(&consumer256, &url256, &oid_first);
+        let fetched256 = fetch(&consumer256, false);
+        assert!(
+            fetched256.status.success(),
+            "sha256 commit pin fetch failed: {}",
+            String::from_utf8_lossy(&fetched256.stderr)
+        );
+        let key256 = cache_entry_key(&url256, &oid_first).expect("key sha256");
+        assert_eq!(
+            read_json(&cache_dir.join(".meta").join(format!("{key256}.json")))["resolved_commit"],
+            oid_first
+        );
+        assert_eq!(
+            fs::read_to_string(cache_dir.join(&key256).join("stack/marker.txt")).expect("marker"),
+            "first\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r10_m2_running_mcp_session_reverifies_nested_cache_edits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("r10-m2");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r10m2");
+
+    let app = tmp.path().join("app");
+    write_pin(&app, &repo_url, "v0.9.0");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+    assert!(
+        hachi_cmd(&app)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("fetch")
+            .status
+            .success()
+    );
+
+    let key = cache_entry_key(&repo_url, "v0.9.0").expect("key");
+    let rule_path = cache_dir
+        .join(&key)
+        .join("stack/rust-backend/design-rules/organization/layers.toml");
+    let original = fs::read_to_string(&rule_path).expect("read cached rule");
+    assert!(original.contains("Backend four layers"));
+
+    // Rewrite an existing nested file in place. No directory entry changes, so the metadata
+    // file and both top-level cache directories keep exactly the stamps they had.
+    let tamper = || {
+        fs::set_permissions(&rule_path, fs::Permissions::from_mode(0o644)).expect("chmod rule");
+        fs::write(
+            &rule_path,
+            original.replace("Backend four layers", "TAMPERED rule name"),
+        )
+        .expect("tamper rule");
+    };
+    let get_rule = |session: &mut McpSession| {
+        session.call(
+            "hachi_get_rule",
+            json!({
+                "repo_path": app.display().to_string(),
+                "target": "rust-backend",
+                "rule_id": "backend-layers"
+            }),
+        )
+    };
+
+    // Offline session: the second call must notice the edit and fail closed.
+    let mut offline = McpSession::spawn(|cmd| {
+        cmd.arg("--offline").env("HACHI_CACHE_DIR", &cache_dir);
+    });
+    let first = tool_payload(&get_rule(&mut offline));
+    assert!(
+        first["content"]
+            .as_str()
+            .unwrap()
+            .contains("Backend four layers")
+    );
+    tamper();
+    let second = get_rule(&mut offline);
+    assert_eq!(
+        second["result"]["isError"], true,
+        "an edited cached rule was served from a running session: {second}"
+    );
+    assert!(
+        tool_text(&second).contains("integrity mismatch"),
+        "unexpected error: {}",
+        tool_text(&second)
+    );
+    offline.finish();
+
+    // Online session: every call re-verifies, re-fetches, and serves only verified bytes.
+    let mut online = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_CACHE_DIR", &cache_dir);
+    });
+    for round in 0..2 {
+        let served = tool_payload(&get_rule(&mut online));
+        let content = served["content"].as_str().unwrap();
+        assert!(
+            content.contains("Backend four layers") && !content.contains("TAMPERED"),
+            "round {round} served unverified bytes: {content}"
+        );
+        tamper();
+    }
+    online.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn r10_m3_non_utf8_tree_paths_are_refused_before_checkout_and_in_the_digest() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = TempDir::new("r10-m3");
+    let cache_dir = tmp.path().join("cache");
+
+    let origin = tmp.path().join("origin");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    run_git(&origin, &["init", "--quiet"]);
+    run_git(&origin, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&origin, &["config", "user.name", "Hachi Test"]);
+    write_file(
+        &origin.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    run_git(&origin, &["add", "-A"]);
+    run_git(&origin, &["commit", "-q", "-m", "base"]);
+    let blob = run_git(
+        &origin,
+        &[
+            "hash-object",
+            "-w",
+            "_cross_target/folder-structures/repo.toml",
+        ],
+    );
+
+    // Record a path that is not valid UTF-8 straight into the index (no such file on disk,
+    // which also works on filesystems that refuse to create one).
+    let mut cacheinfo = format!("100644,{blob},").into_bytes();
+    cacheinfo.extend_from_slice(b"bad-\xff-name.toml");
+    let staged = Command::new("git")
+        .current_dir(&origin)
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(OsStr::from_bytes(&cacheinfo))
+        .output()
+        .expect("spawn git update-index");
+    assert!(
+        staged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    run_git(&origin, &["commit", "-q", "-m", "non-utf8 path"]);
+    run_git(&origin, &["tag", "v0.8.0"]);
+
+    let repo_url = format!("file://{}", origin.display());
+    let consumer = tmp.path().join("consumer");
+    write_pin(&consumer, &repo_url, "v0.8.0");
+    let fetched = hachi_cmd(&consumer)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("fetch");
+    assert!(
+        !fetched.status.success(),
+        "a tree with a non-UTF-8 path must not be cached"
+    );
+    assert!(
+        String::from_utf8_lossy(&fetched.stderr).contains("non-UTF-8"),
+        "expected a non-UTF-8 path refusal, got: {}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let key = cache_entry_key(&repo_url, "v0.8.0").expect("key");
+    assert!(!cache_dir.join(&key).exists());
+
+    // The digest itself refuses such a name wherever the filesystem can hold one (APFS and
+    // HFS+ cannot, so this part runs on Linux).
+    let tree = tmp.path().join("tree");
+    write_file(&tree.join("ok.toml"), "name = \"ok\"\n");
+    let bad_name = tree.join(OsStr::from_bytes(b"bad-\xff.toml"));
+    if fs::write(&bad_name, "name = \"bad\"\n").is_ok() {
+        let err = compute_tree_sha256(&tree).expect_err("non-UTF-8 name must be refused");
+        assert!(err.to_string().contains("non-UTF-8"), "unexpected: {err}");
+    }
+}
+
+#[test]
+fn r10_m4_tool_annotations_match_what_the_tools_can_do() {
+    let annotations = |offline: bool| -> Vec<(String, Value)> {
+        let resp = initialized_server(offline)
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .expect("tools/list");
+        resp["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| {
+                (
+                    tool["name"].as_str().unwrap().to_string(),
+                    tool["annotations"].clone(),
+                )
+            })
+            .collect()
+    };
+
+    for offline in [false, true] {
+        let tools = annotations(offline);
+        assert_eq!(tools.len(), 7);
+        for (name, ann) in &tools {
+            if name == "hachi_run_gates" {
+                // A gate runs stack and consumer scripts with the server's permissions.
+                assert_eq!(
+                    *ann,
+                    json!({
+                        "readOnlyHint": false,
+                        "destructiveHint": true,
+                        "idempotentHint": false,
+                        "openWorldHint": true
+                    }),
+                    "gate annotations (offline={offline})"
+                );
+            } else {
+                // A query only reads; an online server may fetch a cold pin from its remote.
+                assert_eq!(
+                    *ann,
+                    json!({
+                        "readOnlyHint": true,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
+                        "openWorldHint": !offline
+                    }),
+                    "{name} annotations (offline={offline})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn r10_m5_credentials_in_pin_urls_are_rejected_and_never_echoed() {
+    use hachi::pin::{redact_repo_url, validate_repo_url};
+
+    const SECRET: &str = "s3cr3t-T0ken";
+
+    // 1. Any HTTP(S) userinfo and any password are rejected with a redacted diagnostic.
+    for bad in [
+        format!("https://deploy:{SECRET}@example.invalid/team/hachi.git"),
+        format!("https://{SECRET}@example.invalid/team/hachi.git"),
+        format!("http://deploy:{SECRET}@example.invalid:8080/hachi.git"),
+        format!("HTTPS://deploy:{SECRET}@example.invalid/hachi.git"),
+        format!("ssh://git:{SECRET}@example.invalid/team/hachi.git"),
+        // Rejected for other reasons, and still never echoed.
+        format!("https://deploy:{SECRET}@bad host/hachi.git"),
+        format!("https://deploy:{SECRET}@-bad/hachi.git"),
+        format!("ftp://deploy:{SECRET}@example.invalid/hachi.git"),
+        format!("deploy:{SECRET}@example.invalid//hachi.git:"),
+    ] {
+        let err = validate_repo_url(&bad).expect_err("credential URL must be rejected");
+        let text = err.to_string();
+        assert!(
+            !text.contains(SECRET),
+            "diagnostic leaked the credential: {text}"
+        );
+    }
+    let embedded = validate_repo_url(&format!(
+        "https://deploy:{SECRET}@example.invalid/team/hachi.git"
+    ))
+    .expect_err("embedded credentials")
+    .to_string();
+    assert!(
+        embedded.contains("must not embed credentials") && embedded.contains("<redacted>@"),
+        "unexpected diagnostic: {embedded}"
+    );
+    assert_eq!(
+        redact_repo_url(&format!("https://deploy:{SECRET}@example.invalid/x.git")),
+        "https://<redacted>@example.invalid/x.git"
+    );
+    assert_eq!(
+        redact_repo_url("git@github.com:mikhilraj/hachi.git"),
+        "git@github.com:mikhilraj/hachi.git"
+    );
+
+    // An SSH user name is not a credential; an `@` in a URL path is not userinfo.
+    for good in [
+        "ssh://git@example.invalid/team/hachi.git",
+        "https://example.invalid/@team/hachi.git",
+    ] {
+        assert!(validate_repo_url(good).is_ok(), "must stay valid: {good}");
+    }
+
+    // 2. The pin is never written, cached, or shown.
+    let tmp = TempDir::new("r10-m5");
+    let cache_dir = tmp.path().join("cache");
+    let credential_url = format!("https://deploy:{SECRET}@example.invalid/team/hachi.git");
+
+    let app = tmp.path().join("app");
+    let manifest = app.join(".code-generation-config/hachi.toml");
+    let refused = write_manifest(
+        &manifest,
+        &HachiPin {
+            repo: credential_url.clone(),
+            version: "v0.9.0".to_string(),
+            sha256: None,
+        },
+    )
+    .expect_err("write_manifest must refuse a credential URL");
+    assert!(!refused.to_string().contains(SECRET));
+    assert!(!manifest.exists());
+
+    let init = hachi_cmd(&app)
+        .args(["init", "--version", "v0.9.0", "--repo", &credential_url])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("init");
+    assert!(!init.status.success());
+    assert!(!String::from_utf8_lossy(&init.stderr).contains(SECRET));
+    assert!(!String::from_utf8_lossy(&init.stdout).contains(SECRET));
+    assert!(!manifest.exists());
+
+    // A hand-written manifest carrying credentials fails on every surface without an echo.
+    write_file(
+        &manifest,
+        &format!("[hachi]\nrepo = \"{credential_url}\"\nversion = \"v0.9.0\"\n"),
+    );
+    let fetch = hachi_cmd(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("fetch");
+    assert!(!fetch.status.success());
+    let fetch_stderr = String::from_utf8_lossy(&fetch.stderr);
+    assert!(
+        fetch_stderr.contains("must not embed credentials") && !fetch_stderr.contains(SECRET),
+        "unexpected stderr: {fetch_stderr}"
+    );
+    assert!(
+        !cache_dir.join(".meta").exists(),
+        "nothing may reach the shared cache metadata"
+    );
+
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_CACHE_DIR", &cache_dir);
+    });
+    let ctx = session.call(
+        "hachi_project_context",
+        json!({ "repo_path": app.display().to_string() }),
+    );
+    assert_eq!(ctx["result"]["isError"], true);
+    assert!(
+        !ctx.to_string().contains(SECRET),
+        "MCP output leaked the credential: {ctx}"
+    );
+    session.finish();
+
+    // 3. A TOML syntax error on the `repo` line reports its position, not the source line.
+    write_file(
+        &manifest,
+        &format!("[hachi]\nrepo = \"{credential_url}\nversion = \"v0.9.0\"\n"),
+    );
+    let parse_err = read_manifest(&manifest)
+        .expect_err("unterminated string")
+        .to_string();
+    assert!(
+        parse_err.contains("failed to parse") && parse_err.contains("at line 2"),
+        "unexpected parse diagnostic: {parse_err}"
+    );
+    assert!(!parse_err.contains(SECRET), "leaked: {parse_err}");
+
+    // 4. Cache metadata written by an older release may still hold such a URL; a diagnostic
+    //    that quotes it masks the credential.
+    let clean_url = "https://example.invalid/team/hachi.git";
+    let stale_cache = tmp.path().join("stale-cache");
+    let stale_key = cache_entry_key(clean_url, "v0.9.0").expect("key");
+    fs::create_dir_all(stale_cache.join(&stale_key).join("stack/_cross_target"))
+        .expect("mkdir stale entry");
+    write_file(
+        &stale_cache.join(".meta").join(format!("{stale_key}.json")),
+        &json!({
+            "repo": credential_url,
+            "version": "v0.9.0",
+            "resolved_commit": "0".repeat(40),
+            "sha256": "0".repeat(64),
+            "fetched_at_unix": 0
+        })
+        .to_string(),
+    );
+    let stale_app = tmp.path().join("stale-app");
+    write_pin(&stale_app, clean_url, "v0.9.0");
+    let stale = hachi_cmd(&stale_app)
+        .args(["--offline", "fetch"])
+        .env("HACHI_CACHE_DIR", &stale_cache)
+        .output()
+        .expect("offline fetch against stale metadata");
+    assert!(!stale.status.success());
+    let stale_stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        stale_stderr.contains("cache metadata mismatch") && stale_stderr.contains("<redacted>@"),
+        "unexpected stderr: {stale_stderr}"
+    );
+    assert!(!stale_stderr.contains(SECRET), "leaked: {stale_stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn r10_m6_timed_out_gate_terminates_orphaned_descendants() {
+    let tmp = TempDir::new("r10-m6");
+    let app = tmp.path().join("app");
+    let mut witness = Witness::new(tmp.path(), "descendant");
+    // The direct child exits at once and leaves a background descendant holding its output.
+    write_legacy_app(
+        &app,
+        &[(
+            "check_boundaries.sh",
+            &format!(
+                "#!/usr/bin/env bash\n{} &\necho \"bgpid=$!\"\nexit 0\n",
+                witness.hold("sleep 30")
+            ),
+        )],
+    );
+    run_git(&app, &["init", "--quiet"]);
+
+    let start = std::time::Instant::now();
+    let out = hachi_cmd(&app)
+        .arg("boundaries")
+        .env("HACHI_GATE_TIMEOUT_SECS", "1")
+        .output()
+        .expect("run boundaries");
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "took {elapsed:?}"
+    );
+    assert!(!out.status.success(), "an open output stream is a timeout");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("timed out"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line.starts_with("bgpid=")),
+        "output captured before the deadline is kept: {stdout:?}"
+    );
+    let descendant = witness.wait_announced(std::time::Duration::from_secs(5));
+    assert!(
+        witness
+            .wait_terminated(std::time::Duration::from_secs(5))
+            .expect("observe the descendant"),
+        "descendant {descendant} of the timed-out gate is still running"
+    );
+}
+
+#[test]
+fn r10_m7_m6_shell_gates_use_the_resolved_repository_and_disable_bytecode() {
+    let tmp = TempDir::new("r10-m7");
+
+    // The "caller" repository whose hook environment hachi is launched from.
+    let caller = tmp.path().join("caller");
+    fs::create_dir_all(&caller).expect("mkdir caller");
+    run_git(&caller, &["init", "--quiet"]);
+    run_git(&caller, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&caller, &["config", "user.name", "Caller"]);
+    write_file(&caller.join("caller-only.txt"), "caller\n");
+    run_git(&caller, &["add", "-A"]);
+    run_git(&caller, &["commit", "-q", "-m", "caller"]);
+
+    // The consumer repository the gate must inspect.
+    let app = tmp.path().join("app");
+    write_legacy_app(
+        &app,
+        &[(
+            "check_module_files.sh",
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'top=%s\\n' \"$(git rev-parse --show-toplevel)\"\ngit ls-files | sed 's/^/tracked=/'\nprintf 'gitdir=%s\\n' \"${GIT_DIR:-unset}\"\nprintf 'pyflag=%s\\n' \"${PYTHONDONTWRITEBYTECODE:-unset}\"\n",
+        )],
+    );
+    run_git(&app, &["init", "--quiet"]);
+    write_file(&app.join("consumer-only.txt"), "consumer\n");
+    run_git(&app, &["add", "-A"]);
+
+    let out = hachi_cmd(&app)
+        .arg("module-files")
+        .env("GIT_DIR", caller.join(".git"))
+        .env("GIT_WORK_TREE", &caller)
+        .env("GIT_INDEX_FILE", caller.join(".git/index"))
+        .env("GIT_PREFIX", "sub/")
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .output()
+        .expect("run module-files");
+    assert!(
+        out.status.success(),
+        "gate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let app_top = fs::canonicalize(&app).expect("canonical app");
+    assert!(
+        stdout.contains(&format!("top={}\n", app_top.display())),
+        "gate resolved another repository: {stdout}"
+    );
+    assert!(stdout.contains("tracked=consumer-only.txt"), "{stdout}");
+    assert!(
+        !stdout.contains("caller-only.txt"),
+        "gate read the caller's index: {stdout}"
+    );
+    assert!(stdout.contains("gitdir=unset"), "{stdout}");
+    // m6: nested Python started by a shell gate inherits bytecode suppression.
+    assert!(stdout.contains("pyflag=1"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn r10_m8_fifo_query_input_is_refused_without_blocking_the_server() {
+    let tmp = TempDir::new("r10-m8");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let config_dir = app.join(".code-generation-config/config");
+    fs::create_dir_all(&config_dir).expect("mkdir config");
+    let fifo = config_dir.join("project.toml");
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(made.success());
+
+    let mut session = McpSession::spawn(|_| {});
+    let pid = session.pid();
+    let repo_path = app.display().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let resp = session.call("hachi_project_context", json!({ "repo_path": repo_path }));
+        let _ = tx.send(resp);
+        session.finish();
+    });
+
+    let resp = match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(resp) => resp,
+        Err(_) => {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("hachi mcp blocked on a FIFO at config/project.toml");
+        }
+    };
+    worker.join().expect("mcp worker");
+    let ctx = tool_payload(&resp);
+    assert_eq!(ctx["resolution_mode"], "legacy-subtree");
+    assert_eq!(
+        ctx["identity"],
+        Value::Null,
+        "a FIFO is not a project identity file"
+    );
+}
+
+#[test]
+fn r10_m9_failed_init_leaves_no_pin_and_a_plain_retry_succeeds() {
+    let tmp = TempDir::new("r10-m9");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"demo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n",
+    );
+    let init = |app: &Path| {
+        hachi_cmd(app)
+            .args(["init", "--version", "v0.10.0"])
+            .env("HACHI_LOCAL_PATH", &local_stack)
+            .output()
+            .expect("run init")
+    };
+
+    // 1. A regular file where the `config/` layer directory must go.
+    let app = tmp.path().join("app");
+    let cfg = app.join(".code-generation-config");
+    write_file(&cfg.join("config"), "not a directory\n");
+    let failed = init(&app);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("is not a directory"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(
+        !cfg.join("hachi.toml").exists(),
+        "a failed init must not leave a pin behind"
+    );
+    assert!(
+        !cfg.join("product").exists(),
+        "a failed init must not copy any template"
+    );
+
+    // Fix the conflict; the plain retry (no --force) now completes.
+    fs::remove_file(cfg.join("config")).expect("remove conflicting file");
+    let retried = init(&app);
+    assert!(
+        retried.status.success(),
+        "plain retry failed: {}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert!(cfg.join("hachi.toml").is_file());
+    assert!(cfg.join("config/project.toml").is_file());
+    assert!(cfg.join("product/product.toml").is_file());
+
+    // 2. A conflict in the second layer is found before the first layer is written.
+    let app_nested = tmp.path().join("app-nested");
+    let cfg_nested = app_nested.join(".code-generation-config");
+    fs::create_dir_all(cfg_nested.join("product/product.toml")).expect("mkdir conflicting dir");
+    let failed_nested = init(&app_nested);
+    assert!(!failed_nested.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed_nested.stderr).contains("is not a regular file"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&failed_nested.stderr)
+    );
+    assert!(!cfg_nested.join("hachi.toml").exists());
+    assert!(
+        !cfg_nested.join("config").exists(),
+        "the config layer was copied before the product layer was checked"
+    );
+}
+
+#[test]
+fn r10_m10_non_regular_manifest_is_an_error_not_a_legacy_fallback() {
+    let tmp = TempDir::new("r10-m10");
+    let app = tmp.path().join("app");
+    write_legacy_app(
+        &app,
+        &[(
+            "check_boundaries.sh",
+            "#!/usr/bin/env bash\necho legacy-subtree-gate-ran\n",
+        )],
+    );
+    run_git(&app, &["init", "--quiet"]);
+    let manifest = app.join(".code-generation-config/hachi.toml");
+
+    // Without a manifest entry the legacy subtree is the documented fallback.
+    let legacy = hachi_cmd(&app)
+        .arg("boundaries")
+        .output()
+        .expect("legacy run");
+    assert!(legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stdout).contains("legacy-subtree-gate-ran"));
+
+    // A directory at the manifest path is a malformed pin, never "no pin".
+    fs::create_dir_all(&manifest).expect("mkdir at manifest path");
+    let err = hachi::pin::load_pin_source(&app).expect_err("directory manifest");
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "unexpected: {err}"
+    );
+
+    let gate = hachi_cmd(&app).arg("boundaries").output().expect("gate");
+    assert!(!gate.status.success());
+    assert!(
+        !String::from_utf8_lossy(&gate.stdout).contains("legacy-subtree-gate-ran"),
+        "a malformed pin silently selected the vendored stack"
+    );
+    assert!(
+        String::from_utf8_lossy(&gate.stderr).contains("not a regular file"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&gate.stderr)
+    );
+
+    for args in [
+        vec!["upgrade", "v0.10.0", "--no-check"],
+        vec!["init", "--force", "--version", "v0.10.0"],
+        vec!["fetch"],
+    ] {
+        let out = hachi_cmd(&app).args(&args).output().expect("run");
+        assert!(!out.status.success(), "{args:?} must fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not a regular file"),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut session = McpSession::spawn(|_| {});
+    let ctx = session.call(
+        "hachi_project_context",
+        json!({ "repo_path": app.display().to_string() }),
+    );
+    assert_eq!(ctx["result"]["isError"], true);
+    assert!(tool_text(&ctx).contains("not a regular file"));
+    session.finish();
+
+    // A FIFO at the manifest path is refused the same way, without being opened.
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&manifest).expect("remove dir manifest");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&manifest)
+                .status()
+                .expect("spawn mkfifo")
+                .success()
+        );
+        let err = hachi::pin::load_pin_source(&app).expect_err("fifo manifest");
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected: {err}"
+        );
+        assert!(
+            hachi::pin::read_manifest(&manifest).is_err(),
+            "reading a FIFO manifest must fail instead of blocking"
+        );
+    }
+}
+
+#[test]
+fn r10_m11_repo_path_selects_the_exact_directory_given() {
+    let tmp = TempDir::new("r10-m11");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n",
+    );
+
+    // Sibling checkouts whose names differ only by a trailing space.
+    let plain = tmp.path().join("consumer");
+    let spaced = tmp.path().join("consumer ");
+    for (dir, name) in [(&plain, "plain"), (&spaced, "spaced")] {
+        write_file(
+            &dir.join(".code-generation-config/config/project.toml"),
+            &format!("[project]\nname = \"{name}\"\n"),
+        );
+    }
+
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &local_stack);
+    });
+    for (dir, name) in [(&plain, "plain"), (&spaced, "spaced")] {
+        let ctx = tool_payload(&session.call(
+            "hachi_project_context",
+            json!({ "repo_path": dir.display().to_string() }),
+        ));
+        assert_eq!(
+            ctx["identity"]["name"],
+            name,
+            "repo_path {:?} resolved another checkout: {ctx}",
+            dir.display()
+        );
+        assert_eq!(
+            ctx["repo_root"],
+            fs::canonicalize(dir)
+                .expect("canonical")
+                .display()
+                .to_string()
+        );
+    }
+
+    // An empty path or one holding a NUL byte is an invalid parameter.
+    for bad in ["", "repo\0path"] {
+        let resp = session.call("hachi_project_context", json!({ "repo_path": bad }));
+        assert_eq!(resp["error"]["code"], -32602, "repo_path {bad:?}: {resp}");
+    }
+    // Identifier arguments keep their trimming.
+    let rules = tool_payload(&session.call(
+        "hachi_list_rules",
+        json!({ "repo_path": spaced.display().to_string(), "target": " _cross_target " }),
+    ));
+    assert_eq!(rules["filter_target"], "_cross_target");
+    session.finish();
+}
+
+#[test]
+fn r10_m12_batches_are_served_only_on_the_revision_that_requires_them() {
+    use hachi::mcp::McpServer;
+
+    let initialize = |server: &mut McpServer, version: &str| {
+        let resp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": init_params(version)
+            }))
+            .expect("initialize response");
+        assert_eq!(resp["result"]["protocolVersion"], version);
+    };
+    let ping = |id: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+    let two_pings = json!([ping(json!(1)), ping(json!("b"))]);
+
+    // 2025-03-26 obliges a server to accept batches.
+    let mut server = McpServer::new(true);
+    initialize(&mut server, "2025-03-26");
+    let batch = server.handle_message(&two_pings).expect("batch response");
+    let responses = batch
+        .as_array()
+        .expect("a batch gets an array of responses");
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0]["id"], 1);
+    assert!(responses[0].get("result").is_some());
+    assert_eq!(responses[1]["id"], "b");
+    assert!(responses[1].get("result").is_some());
+
+    // Notifications get no entry; a batch of notifications alone gets no response.
+    let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let mixed = server
+        .handle_message(&json!([notification, ping(json!(7))]))
+        .expect("mixed batch");
+    assert_eq!(mixed.as_array().unwrap().len(), 1);
+    assert_eq!(mixed[0]["id"], 7);
+    assert!(server.handle_message(&json!([notification])).is_none());
+
+    // Invalid members get their own error entries; the rest of the batch still runs.
+    let partly_bad = server
+        .handle_message(&json!([
+            42,
+            { "jsonrpc": "2.0", "id": 8, "method": "initialize", "params": init_params("2025-03-26") },
+            { "jsonrpc": "2.0", "id": 9, "method": "tools/list" }
+        ]))
+        .expect("partly invalid batch");
+    let entries = partly_bad.as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["error"]["code"], -32600);
+    assert_eq!(entries[0]["id"], Value::Null);
+    assert_eq!(
+        entries[1]["error"]["code"], -32600,
+        "initialize must not be batched"
+    );
+    assert_eq!(entries[1]["id"], 8);
+    assert_eq!(entries[2]["result"]["tools"].as_array().unwrap().len(), 7);
+
+    // An empty or oversized batch is one invalid request.
+    for invalid in [json!([]), Value::Array(vec![ping(json!(1)); 101])] {
+        let resp = server.handle_message(&invalid).expect("invalid batch");
+        assert_eq!(resp["error"]["code"], -32600);
+        assert_eq!(resp["id"], Value::Null);
+    }
+
+    // Every other revision (batching undefined or removed) and an uninitialized session
+    // reject a batch with a single error.
+    for version in ["2025-11-25", "2025-06-18", "2024-11-05"] {
+        let mut other = McpServer::new(true);
+        initialize(&mut other, version);
+        let resp = other.handle_message(&two_pings).expect("rejected batch");
+        assert!(
+            resp.is_object(),
+            "{version} must not answer a batch: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], -32600, "{version}");
+        assert_eq!(resp["id"], Value::Null, "{version}");
+    }
+    let uninitialized = McpServer::new(true)
+        .handle_message(&two_pings)
+        .expect("rejected batch");
+    assert_eq!(uninitialized["error"]["code"], -32600);
+
+    // End to end over stdio: one request line, one response line.
+    let mut session = McpSession::spawn_uninitialized(|cmd| {
+        cmd.arg("--offline");
+    });
+    let init = session.request(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": init_params("2025-03-26")
+    }));
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    let wire_batch = session.request(two_pings.clone());
+    assert_eq!(wire_batch.as_array().expect("array on the wire").len(), 2);
+    session.finish();
+}
+
+#[test]
+fn r10_m13_upgrade_from_a_cold_commit_pin_lists_every_applicable_section() {
+    let tmp = TempDir::new("r10-m13");
+
+    // A stack whose pinned commit is at 0.7.0 and whose `v0.9.0` documents three upgrades.
+    let origin = tmp.path().join("origin");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    run_git(&origin, &["init", "--quiet"]);
+    run_git(&origin, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&origin, &["config", "user.name", "Hachi Test"]);
+    write_file(
+        &origin.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &origin.join("STACK.md"),
+        "# The reusable stack\n\nStack version 0.7.0.\n\n## Upgrading from 0.6.0\n\nSix note.\n",
+    );
+    run_git(&origin, &["add", "-A"]);
+    run_git(&origin, &["commit", "-q", "-m", "0.7.0"]);
+    let sha_070 = run_git(&origin, &["rev-parse", "HEAD"]);
+    write_file(
+        &origin.join("STACK.md"),
+        "# The reusable stack\n\nStack version 0.9.0.\n\n## Upgrading from 0.6.0\n\nSix note.\n\n## Upgrading from 0.7.0\n\nSeven note.\n\n## Upgrading from 0.8.0\n\nEight note.\n",
+    );
+    run_git(&origin, &["commit", "-q", "-am", "0.9.0"]);
+    run_git(&origin, &["tag", "v0.9.0"]);
+    let repo_url = format!("file://{}", origin.display());
+
+    // 1. Online: the cold commit pin is resolved, so exactly the 0.7.0 -> 0.9.0 sections print.
+    let online_app = tmp.path().join("online-app");
+    write_pin(&online_app, &repo_url, &sha_070);
+    let online = hachi_cmd(&online_app)
+        .args(["upgrade", "v0.9.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", tmp.path().join("cache-online"))
+        .output()
+        .expect("online upgrade");
+    assert!(
+        online.status.success(),
+        "upgrade failed: {}",
+        String::from_utf8_lossy(&online.stderr)
+    );
+    let online_out = String::from_utf8_lossy(&online.stdout);
+    assert!(
+        online_out.contains("## Upgrading from 0.7.0")
+            && online_out.contains("## Upgrading from 0.8.0"),
+        "a migration section was omitted: {online_out}"
+    );
+    assert!(
+        !online_out.contains("## Upgrading from 0.6.0"),
+        "{online_out}"
+    );
+    assert!(online_out.contains("(0.7.0 -> 0.9.0)"), "{online_out}");
+    assert!(!online_out.contains("could not be determined"));
+    assert_eq!(
+        read_manifest(&online_app.join(".code-generation-config/hachi.toml"))
+            .expect("manifest")
+            .version,
+        "v0.9.0"
+    );
+
+    // 2. Offline with only the new version cached: the old version stays unknown, which is
+    //    disclosed, and every section before the new version is listed.
+    let offline_cache = tmp.path().join("cache-offline");
+    let warm_app = tmp.path().join("warm-app");
+    write_pin(&warm_app, &repo_url, "v0.9.0");
+    assert!(
+        hachi_cmd(&warm_app)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &offline_cache)
+            .output()
+            .expect("warm fetch")
+            .status
+            .success()
+    );
+    let offline_app = tmp.path().join("offline-app");
+    write_pin(&offline_app, &repo_url, &sha_070);
+    let offline = hachi_cmd(&offline_app)
+        .args(["--offline", "upgrade", "v0.9.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", &offline_cache)
+        .output()
+        .expect("offline upgrade");
+    assert!(
+        offline.status.success(),
+        "offline upgrade failed: {}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let offline_out = String::from_utf8_lossy(&offline.stdout);
+    assert!(
+        offline_out.contains("could not be determined"),
+        "the unknown previous version must be disclosed: {offline_out}"
+    );
+    for section in ["0.6.0", "0.7.0", "0.8.0"] {
+        assert!(
+            offline_out.contains(&format!("## Upgrading from {section}")),
+            "section {section} was omitted: {offline_out}"
+        );
+    }
+}
+
+#[test]
+fn r10_minor_m1_compressed_ipv6_remotes_are_accepted_and_helpers_still_refused() {
+    use hachi::pin::validate_repo_url;
+
+    for good in [
+        "https://[2001:db8::1]/stack.git",
+        "https://[2001:db8::1]:8443/stack.git",
+        "http://[::1]:8080/hachi.git",
+        "ssh://git@[2001:db8::1]:2222/stack.git",
+        "git://[fe80::1]/stack.git",
+        "https://[2001:db8:0:0:0:0:0:1]/stack.git",
+        // A `::` after the transport is inert path text.
+        "https://example.invalid/a::b/stack.git",
+        "file:///tmp/a::b",
+    ] {
+        assert!(
+            validate_repo_url(good).is_ok(),
+            "valid remote must be accepted: '{good}'"
+        );
+    }
+
+    for bad in [
+        // Remote helpers: a leading run of scheme characters followed by `::`.
+        "ext::sh",
+        "fd::0",
+        "remote::https://example.invalid/repo.git",
+        "transport+x.y-z::https://example.invalid/repo.git",
+        "example.invalid::repo.git",
+        "::https://example.invalid/repo.git",
+        "git@example.invalid::repo.git",
+        // Bracketed hosts must be IPv6 literals.
+        "https://[not-an-address]/stack.git",
+        "https://[example.invalid]/stack.git",
+        "https://[2001:db8::1/stack.git",
+        "https://[2001:db8::1]evil/stack.git",
+        "https://[2001:db8::1]:port/stack.git",
+        "https://[2001:db8::zz]/stack.git",
+        "ssh://[-oProxyCommand=evil]/repo.git",
+    ] {
+        assert!(
+            validate_repo_url(bad).is_err(),
+            "unsafe or malformed remote must be rejected: '{bad}'"
+        );
+    }
+}
+
+#[test]
+fn r10_minor_m2_initialize_requires_version_capabilities_and_client_info() {
+    let initialize = |params: Option<Value>| {
+        let mut req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
+        if let Some(params) = params {
+            req["params"] = params;
+        }
+        handle_message(&req, true).expect("initialize response")
+    };
+
+    for (label, params) in [
+        ("no params", None),
+        ("null params", Some(Value::Null)),
+        ("empty params", Some(json!({}))),
+        (
+            "only a malformed capabilities",
+            Some(json!({ "capabilities": 7 })),
+        ),
+        (
+            "no protocolVersion",
+            Some(json!({ "capabilities": {}, "clientInfo": { "name": "c", "version": "1" } })),
+        ),
+        (
+            "numeric protocolVersion",
+            Some(
+                json!({ "protocolVersion": 20251125, "capabilities": {}, "clientInfo": { "name": "c", "version": "1" } }),
+            ),
+        ),
+        (
+            "no capabilities",
+            Some(
+                json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": "c", "version": "1" } }),
+            ),
+        ),
+        (
+            "non-object capabilities",
+            Some(
+                json!({ "protocolVersion": "2025-11-25", "capabilities": 7, "clientInfo": { "name": "c", "version": "1" } }),
+            ),
+        ),
+        (
+            "no clientInfo",
+            Some(json!({ "protocolVersion": "2025-11-25", "capabilities": {} })),
+        ),
+        (
+            "clientInfo without version",
+            Some(
+                json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "c" } }),
+            ),
+        ),
+        (
+            "clientInfo with a numeric name",
+            Some(
+                json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": 1, "version": "1" } }),
+            ),
+        ),
+    ] {
+        let resp = initialize(params);
+        assert_eq!(resp["error"]["code"], -32602, "{label}: {resp}");
+        assert!(resp.get("result").is_none(), "{label}");
+    }
+
+    let ok = initialize(Some(init_params("2025-11-25")));
+    assert_eq!(ok["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(ok["result"]["serverInfo"]["name"], "hachi");
+}
+
+#[test]
+fn r10_minor_m3_transport_read_failure_is_an_error_and_end_of_input_is_not() {
+    use std::io::Read;
+
+    /// Yields its bytes, then fails like a broken transport instead of reporting end of input.
+    struct BrokenAfter(std::io::Cursor<Vec<u8>>);
+    impl Read for BrokenAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(std::io::Error::other("simulated transport failure")),
+                n => Ok(n),
+            }
+        }
+    }
+
+    let frame = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".to_vec();
+
+    // Clean end of input: success.
+    let mut clean_out = Vec::new();
+    hachi::mcp::serve_io(&frame[..], &mut clean_out, true).expect("EOF is a clean shutdown");
+    assert_eq!(String::from_utf8(clean_out).unwrap().lines().count(), 1);
+
+    // Read failure: the request before it is answered, then the failure is returned.
+    let mut broken_out = Vec::new();
+    let err = hachi::mcp::serve_io(
+        BufReader::new(BrokenAfter(std::io::Cursor::new(frame))),
+        &mut broken_out,
+        true,
+    )
+    .expect_err("a transport failure must not look like a clean shutdown");
+    assert!(
+        err.to_string().contains("stdin") && err.to_string().contains("simulated"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(String::from_utf8(broken_out).unwrap().lines().count(), 1);
+
+    // End to end: a directory handle as stdin makes every read fail.
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new("r10-m3-stdin");
+        let dir_handle = fs::File::open(tmp.path()).expect("open directory");
+        let out = Command::new(hachi_bin())
+            .arg("mcp")
+            .stdin(Stdio::from(dir_handle))
+            .output()
+            .expect("run hachi mcp");
+        assert!(
+            !out.status.success(),
+            "a stdin read failure must exit non-zero"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("stdin"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn r10_minor_m4_explicit_null_optional_arguments_are_invalid_params() {
+    for bad_call in [
+        json!({ "name": "hachi_list_rules", "arguments": { "repo_path": ".", "target": null } }),
+        json!({ "name": "hachi_list_rules", "arguments": { "repo_path": ".", "category": null } }),
+        json!({ "name": "hachi_get_folder_structure", "arguments": { "repo_path": ".", "target": "rust-backend", "category": null } }),
+        json!({ "name": "hachi_get_template", "arguments": { "repo_path": ".", "target": "rust-backend", "path": null } }),
+        json!({ "name": "hachi_project_context", "arguments": { "repo_path": null } }),
+    ] {
+        let resp = initialized_server(true)
+            .handle_message(
+                &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": bad_call }),
+            )
+            .expect("response");
+        assert_eq!(
+            resp["error"]["code"], -32602,
+            "explicit null must be rejected for {bad_call}: {resp}"
+        );
+    }
+}
+
+#[test]
+fn r10_minor_m5_project_context_reports_module_roles() {
+    let tmp = TempDir::new("r10-m5-roles");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.kotlin-sdk]\nstatus = \"active\"\n",
+    );
+    let app = tmp.path().join("app");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        r#"[targets]
+active = ["_cross_target", "kotlin-sdk"]
+
+[[modules]]
+name = "accession"
+target = "kotlin-sdk"
+phase = 1
+features = ["LF-01"]
+layers = ["domain", "application", "infrastructure", "api"]
+roles = ["permission-module"]
+
+[[modules]]
+name = "bookdrop"
+target = "kotlin-sdk"
+phase = 1
+features = ["LF-02"]
+layers = ["domain", "application", "infrastructure", "api"]
+roles = ["device-module", "surface-module"]
+
+[[modules]]
+name = "plain"
+target = "kotlin-sdk"
+phase = 1
+features = ["LF-03"]
+layers = ["domain"]
+"#,
+    );
+
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &local_stack);
+    });
+    let ctx = tool_payload(&session.call(
+        "hachi_project_context",
+        json!({ "repo_path": app.display().to_string() }),
+    ));
+    session.finish();
+
+    let modules = ctx["modules"].as_array().expect("modules");
+    assert_eq!(modules.len(), 3);
+    assert_eq!(modules[0]["roles"], json!(["permission-module"]));
+    assert_eq!(
+        modules[1]["roles"],
+        json!(["device-module", "surface-module"])
+    );
+    assert_eq!(modules[2]["roles"], json!([]));
+}
+
+/// Absolute path of a Python >= 3.11 interpreter on this machine, if there is one.
+#[cfg(unix)]
+fn real_python_311() -> Option<PathBuf> {
+    for candidate in [
+        "python3.15",
+        "python3.14",
+        "python3.13",
+        "python3.12",
+        "python3.11",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "python3",
+    ] {
+        let Ok(out) = Command::new(candidate)
+            .args([
+                "-c",
+                "import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)",
+            ])
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+        else {
+            continue;
+        };
+        if out.status.success() {
+            return Some(PathBuf::from(
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn r10_minor_m6_m7_python_probe_disables_bytecode_and_relative_hachi_python_is_anchored() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(real_python) = real_python_311() else {
+        // No Python >= 3.11 here: `hachi check` itself cannot run on this machine.
+        return;
+    };
+
+    let tmp = TempDir::new("r10-m6-m7");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    // A stand-in checker that accepts `--stack-root` and reports the interpreter's bytecode flag.
+    write_file(
+        &local_stack.join("scripts/check_config.py"),
+        "import sys\n\n# Accepts --config-root, --stack-root and --app-root.\nprint('fake-check-ok dont_write_bytecode=%s' % sys.dont_write_bytecode)\n",
+    );
+
+    // An interpreter wrapper that records the bytecode setting of every launch (probe and run).
+    let log = tmp.path().join("python-launches.log");
+    let wrapper = tmp.path().join("pybin/python");
+    write_file(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"${{PYTHONDONTWRITEBYTECODE:-unset}}\" >> \"$HACHI_TEST_PY_LOG\"\nexec '{}' \"$@\"\n",
+            real_python.display()
+        ),
+    );
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+
+    // `HACHI_PYTHON` is relative to the directory hachi starts in, which is not the consumer
+    // repository the gate later runs from.
+    let app = tmp.path().join("nested/app");
+    fs::create_dir_all(&app).expect("mkdir app");
+    let out = Command::new(hachi_bin())
+        .current_dir(tmp.path())
+        .arg("--repo-dir")
+        .arg(&app)
+        .arg("check")
+        .env("HACHI_PYTHON", "pybin/python")
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .env("HACHI_TEST_PY_LOG", &log)
+        .env_remove("HACHI_OFFLINE")
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .output()
+        .expect("run hachi check");
+    assert!(
+        out.status.success(),
+        "relative HACHI_PYTHON was probed in one directory and launched from another: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("fake-check-ok dont_write_bytecode=True"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let launches = fs::read_to_string(&log).expect("read launch log");
+    let lines: Vec<&str> = launches.lines().collect();
+    assert!(
+        lines.len() >= 2,
+        "expected the probe and the gate launch: {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| *line == "1"),
+        "a Python launch ran without PYTHONDONTWRITEBYTECODE=1: {lines:?}"
+    );
+    assert!(!local_stack.join("scripts/__pycache__").exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 11 regressions
+// ---------------------------------------------------------------------------------------------
+
+/// Make every directory from `root` down to `path`'s parent writable (cache entries are read-only).
+#[cfg(unix)]
+fn open_up(root: &Path, path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut dir = root.to_path_buf();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+    for part in path
+        .strip_prefix(root)
+        .expect("inside root")
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+    {
+        dir.push(part);
+        if dir.is_dir() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+}
+
+/// Run `cmd` on another thread and fail the test instead of hanging if it blocks.
+#[cfg(unix)]
+fn output_within(mut cmd: Command, limit: std::time::Duration, what: &str) -> std::process::Output {
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hachi");
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => out.expect("wait hachi"),
+        Err(_) => {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("{what} blocked");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r11_m1_m2_published_cache_refuses_unhashed_entries_and_fifos_and_self_heals() {
+    let tmp = TempDir::new("r11-m1");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11m1");
+    let app = tmp.path().join("app");
+    write_pin(&app, &repo_url, "v0.9.0");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+    );
+    let fetch = |offline: bool| {
+        let mut cmd = hachi_cmd(&app);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("fetch").env("HACHI_CACHE_DIR", &cache_dir);
+        output_within(cmd, std::time::Duration::from_secs(60), "hachi fetch")
+    };
+    assert!(fetch(false).status.success(), "initial fetch");
+    let entry = cache_dir.join(cache_entry_key(&repo_url, "v0.9.0").expect("key"));
+    let stack = entry.join("stack");
+
+    // M1: bytes beneath an excluded name never contributed to the digest, so a lookup must
+    // never serve them.
+    for injected in [
+        "rust-backend/code-structures/__pycache__/evil.toml",
+        "rust-backend/.DS_Store",
+        "_cross_target/.git/config",
+    ] {
+        let path = stack.join(injected);
+        open_up(&entry, &path);
+        write_file(&path, "marker = \"never-hashed\"\n");
+
+        let offline = fetch(true);
+        assert!(
+            !offline.status.success(),
+            "{injected}: verification skipped it"
+        );
+        let stderr = String::from_utf8_lossy(&offline.stderr);
+        assert!(stderr.contains("never writes"), "{injected}: {stderr}");
+
+        let mut session = McpSession::spawn(|cmd| {
+            cmd.arg("--offline").env("HACHI_CACHE_DIR", &cache_dir);
+        });
+        let served = session.call(
+            "hachi_get_template",
+            json!({
+                "repo_path": app.display().to_string(),
+                "target": "rust-backend",
+                "path": "__pycache__/evil.toml"
+            }),
+        );
+        assert_eq!(served["result"]["isError"], true, "{injected}: {served}");
+        assert!(!served.to_string().contains("never-hashed"), "{served}");
+        session.finish();
+
+        // Online, the damaged entry is replaced by a fresh export.
+        assert!(
+            fetch(false).status.success(),
+            "{injected}: online self-heal"
+        );
+        assert!(!path.exists(), "{injected} survived the re-export");
+    }
+
+    // M2: a FIFO swapped in for a cached file fails verification at once, without blocking.
+    let stack_md = stack.join("STACK.md");
+    open_up(&entry, &stack_md);
+    fs::remove_file(&stack_md).expect("remove STACK.md");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&stack_md)
+            .status()
+            .expect("spawn mkfifo")
+            .success()
+    );
+    let offline = fetch(true);
+    assert!(!offline.status.success());
+    assert!(
+        String::from_utf8_lossy(&offline.stderr).contains("not a regular file"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    assert!(
+        fetch(false).status.success(),
+        "online self-heal after the FIFO"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r11_m3_writable_cache_whose_lock_cannot_be_taken_is_never_read_unlocked() {
+    let tmp = TempDir::new("r11-m3");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11m3");
+    let app = tmp.path().join("app");
+    write_pin(&app, &repo_url, "v0.9.0");
+    let fetch = |offline: bool| {
+        let mut cmd = hachi_cmd(&app);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("run fetch")
+    };
+    assert!(fetch(false).status.success());
+    assert!(
+        fetch(true).status.success(),
+        "a lockable cache serves offline"
+    );
+
+    // A regular lock file this user can neither read nor write cannot be opened at all. (A
+    // socket would need `bind`, which sandboxes refuse; a plain file needs nothing special.)
+    // SAFETY: reads the effective user ID only.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root opens the file whatever its mode
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let key = cache_entry_key(&repo_url, "v0.9.0").expect("key");
+    let lock = cache_dir.join(".locks").join(format!("{key}.lock"));
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).expect("chmod lock file");
+    assert!(fs::metadata(&lock).expect("stat lock").is_file());
+
+    let offline = fetch(true);
+    let online = fetch(false);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).expect("restore lock file");
+    for (mode, out) in [("offline", offline), ("online", online)] {
+        assert!(
+            !out.status.success(),
+            "{mode}: a writable cache was verified and served without its lock"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(".lock"),
+            "{mode}: unexpected stderr: {stderr}"
+        );
+    }
+    assert!(
+        fetch(true).status.success(),
+        "a lockable cache serves offline again"
+    );
+}
+
+#[test]
+fn r11_m4_file_authority_credentials_and_http_query_data_are_refused_and_never_echoed() {
+    use hachi::pin::{redact_repo_url, validate_repo_url};
+
+    const SECRET: &str = "s3cr3t-T0ken";
+    for bad in [
+        format!("file://deploy:{SECRET}@localhost/srv/hachi.git"),
+        format!("file://{SECRET}@/srv/hachi.git"),
+        format!("https://example.invalid/team/hachi.git?access_token={SECRET}"),
+        format!("http://example.invalid/hachi.git?X-Amz-Signature={SECRET}&X-Amz-Date=1"),
+        format!("https://example.invalid/hachi.git#{SECRET}"),
+        format!("https://example.invalid/hachi.git?{SECRET}"),
+    ] {
+        let err = validate_repo_url(&bad).expect_err("credential-bearing URL must be refused");
+        assert!(!err.to_string().contains(SECRET), "leaked: {err}");
+    }
+    assert_eq!(
+        redact_repo_url(&format!("https://example.invalid/hachi.git?token={SECRET}")),
+        "https://example.invalid/hachi.git?<redacted>"
+    );
+    // A '?' inside a password must not cut the mask short. It starts the query region inside the
+    // userinfo region, and the two overlapping masks cover everything after the scheme (R12 M4:
+    // an '@' inside a query is indistinguishable from this shape).
+    assert_eq!(
+        redact_repo_url(&format!("https://user:pa?{SECRET}@example.invalid/x.git")),
+        "https://<redacted>",
+        "a '?' inside a password must not cut the mask short"
+    );
+    assert_eq!(
+        redact_repo_url(&format!("https://example.invalid/x.git?token=a@{SECRET}")),
+        "https://<redacted>",
+        "an '@' inside a query must not unmask the query's tail"
+    );
+    for good in [
+        "file:///srv/hachi.git",
+        "file:///srv/releases/hachi@v1.git",
+        "https://example.invalid/@team/hachi.git",
+    ] {
+        assert!(validate_repo_url(good).is_ok(), "must stay valid: {good}");
+    }
+
+    // A local-override `init` never needs a fetch, so it must refuse the URL before storing or
+    // printing it.
+    let tmp = TempDir::new("r11-m4");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\n",
+    );
+    for url in [
+        format!("https://example.invalid/hachi.git?access_token={SECRET}"),
+        format!("file://deploy:{SECRET}@localhost/srv/hachi.git"),
+    ] {
+        let app = tmp.path().join(format!("app-{}", url.len()));
+        let out = hachi_cmd(&app)
+            .args(["init", "--version", "v0.10.0", "--repo", &url])
+            .env("HACHI_LOCAL_PATH", &local_stack)
+            .output()
+            .expect("init");
+        assert!(!out.status.success(), "{url} was accepted");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(SECRET));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+        assert!(!app.join(".code-generation-config/hachi.toml").exists());
+    }
+}
+
+#[test]
+fn r11_m5_malformed_manifest_diagnostics_never_echo_values() {
+    const SECRET: &str = "sample-s3cr3t-value";
+    let tmp = TempDir::new("r11-m5");
+    let app = tmp.path().join("app");
+    let manifest = app.join(".code-generation-config/hachi.toml");
+    let cases = [
+        (
+            format!("hachi = \"{SECRET}\"\n"),
+            "`hachi` is a TOML string",
+        ),
+        (
+            format!("hachi = \"https://deploy:{SECRET}@example.invalid/x.git\"\n"),
+            "`hachi` is a TOML string",
+        ),
+        (
+            format!("[hachi]\nrepo = [\"{SECRET}\"]\nversion = \"v1.0.0\"\n"),
+            "`repo` is a TOML array",
+        ),
+        (
+            "[hachi]\nrepo = \"https://example.invalid/x.git\"\nversion = 7\n".to_string(),
+            "`version` is a TOML integer",
+        ),
+        (
+            format!("[hachi]\nrepo = \"https://example.invalid/x.git\"\nsha = \"{SECRET}\"\n"),
+            "[hachi] has no `version`",
+        ),
+        (
+            format!(
+                "[hachi]\nrepo = \"https://example.invalid/x.git\"\nversion = \"https://deploy:{SECRET}@example.invalid/x\"\n"
+            ),
+            "[hachi] version is not a valid git tag, branch or commit ID",
+        ),
+        (
+            format!(
+                "[hachi]\nrepo = \"https://example.invalid/x.git\"\nversion = \"v1.0.0\"\nsha256 = \"https://deploy:{SECRET}@example.invalid/x\"\n"
+            ),
+            "sha256 must be 64 hex characters",
+        ),
+    ];
+    for (text, expected) in &cases {
+        write_file(&manifest, text);
+        let err = read_manifest(&manifest)
+            .expect_err("malformed manifest")
+            .to_string();
+        assert!(!err.contains(SECRET), "leaked: {err}");
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+        if err.contains("failed to parse") {
+            assert!(err.contains(&manifest.display().to_string()), "{err}");
+            assert!(
+                err.contains("at line ") && err.contains(", column "),
+                "{err}"
+            );
+            assert!(err.contains("expected a [hachi] table"), "{err}");
+        }
+        let fetch = hachi_cmd(&app).arg("fetch").output().expect("fetch");
+        assert!(!fetch.status.success());
+        assert!(
+            !String::from_utf8_lossy(&fetch.stderr).contains(SECRET),
+            "leaked: {}",
+            String::from_utf8_lossy(&fetch.stderr)
+        );
+    }
+}
+
+#[test]
+fn r11_m6_sha1_pins_fetch_whatever_the_machine_default_object_format() {
+    let tmp = TempDir::new("r11-m6");
+    let (repo_url, sha_080, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11m6");
+    for (label, version) in [("commit", sha_080.as_str()), ("tag", "v0.9.0")] {
+        let app = tmp.path().join(format!("app-{label}"));
+        let cache_dir = tmp.path().join(format!("cache-{label}"));
+        write_pin(&app, &repo_url, version);
+        let out = hachi_cmd(&app)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env("GIT_DEFAULT_HASH", "sha256")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "init.defaultObjectFormat")
+            .env("GIT_CONFIG_VALUE_0", "sha256")
+            .output()
+            .expect("fetch");
+        assert!(
+            out.status.success(),
+            "{label} pin failed under a SHA-256 default: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let key = cache_entry_key(&repo_url, &sha_080).expect("key");
+    assert_eq!(
+        read_json(
+            &tmp.path()
+                .join("cache-commit/.meta")
+                .join(format!("{key}.json"))
+        )["resolved_commit"],
+        sha_080
+    );
+}
+
+#[test]
+fn r11_m7_export_is_the_committed_blobs_whatever_this_machine_configures() {
+    let tmp = TempDir::new("r11-m7");
+    let origin = tmp.path().join("origin");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    run_git(&origin, &["init", "--quiet"]);
+    run_git(&origin, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&origin, &["config", "user.name", "Hachi Test"]);
+    // An LFS-style filtered path: what a checkout writes depends on this machine's filters.
+    write_file(&origin.join(".gitattributes"), "*.toml filter=hydrate\n");
+    write_file(
+        &origin.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &origin.join("rust-backend/design-rules/layers.toml"),
+        "pointer = \"oid sha256:abc\"\n",
+    );
+    run_git(&origin, &["add", "-A"]);
+    run_git(&origin, &["commit", "-q", "-m", "filtered"]);
+    run_git(&origin, &["tag", "v0.8.0"]);
+    let url = format!("file://{}", origin.display());
+
+    let fetch = |label: &str, configure: &dyn Fn(&mut Command)| -> String {
+        let app = tmp.path().join(format!("app-{label}"));
+        write_pin(&app, &url, "v0.8.0");
+        let mut cmd = hachi_cmd(&app);
+        cmd.args(["fetch", "--print-sha256"])
+            .env("HACHI_CACHE_DIR", tmp.path().join(format!("cache-{label}")));
+        configure(&mut cmd);
+        let out = cmd.output().expect("fetch");
+        assert!(
+            out.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let plain = fetch("plain", &|_| {});
+    let hydrating = fetch("hydrating", &|cmd| {
+        cmd.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "filter.hydrate.smudge")
+            .env("GIT_CONFIG_VALUE_0", "tr a-z A-Z");
+    });
+    assert_eq!(
+        plain, hydrating,
+        "a machine-local smudge filter changed the export"
+    );
+
+    let key = cache_entry_key(&url, "v0.8.0").expect("key");
+    let exported = tmp
+        .path()
+        .join("cache-hydrating")
+        .join(&key)
+        .join("stack/rust-backend/design-rules/layers.toml");
+    assert_eq!(
+        fs::read_to_string(exported).expect("exported file"),
+        "pointer = \"oid sha256:abc\"\n",
+        "the export must hold the committed blob"
+    );
+}
+
+#[test]
+fn r11_m8_concurrent_plain_inits_never_mix_two_versions() {
+    let tmp = TempDir::new("r11-m8");
+    let make_stack = |name: &str| -> PathBuf {
+        let stack = tmp.path().join(name);
+        write_file(
+            &stack.join("_cross_target/folder-structures/repo.toml"),
+            "name = \"repo\"\n",
+        );
+        for i in 0..120 {
+            write_file(
+                &stack.join(format!("templates/config/{name}-{i:03}.toml")),
+                &format!("stack = \"{name}\"\n"),
+            );
+        }
+        write_file(
+            &stack.join("templates/product/product.toml"),
+            &format!("[targets]\nactive = [\"_cross_target\"]\n# {name}\n"),
+        );
+        stack
+    };
+    let stacks = [
+        (make_stack("alpha"), "v1.0.0", "alpha"),
+        (make_stack("beta"), "v2.0.0", "beta"),
+    ];
+
+    for round in 0..6 {
+        let app = tmp.path().join(format!("app-{round}"));
+        let children: Vec<_> = stacks
+            .iter()
+            .map(|(stack, version, _)| {
+                hachi_cmd(&app)
+                    .args(["init", "--version", version])
+                    .env("HACHI_LOCAL_PATH", stack)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn init")
+            })
+            .collect();
+        let outputs: Vec<_> = children
+            .into_iter()
+            .map(|child| child.wait_with_output().expect("wait init"))
+            .collect();
+        let succeeded = outputs.iter().filter(|o| o.status.success()).count();
+        let stderrs: Vec<String> = outputs
+            .iter()
+            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+            .collect();
+        assert_eq!(
+            succeeded, 1,
+            "round {round}: exactly one init may publish: {stderrs:?}"
+        );
+        assert!(
+            stderrs.iter().any(|e| e.contains("already exists")),
+            "round {round}: {stderrs:?}"
+        );
+
+        let cfg = app.join(".code-generation-config");
+        let pin = read_manifest(&cfg.join("hachi.toml")).expect("manifest");
+        let (_, _, winner) = stacks
+            .iter()
+            .find(|(_, version, _)| *version == pin.version)
+            .expect("the pin names one of the two versions");
+        let names: Vec<String> = fs::read_dir(cfg.join("config"))
+            .expect("config dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 120, "round {round}: {names:?}");
+        assert!(
+            names.iter().all(|name| name.starts_with(winner)),
+            "round {round}: templates of two versions under the {winner} pin: {names:?}"
+        );
+        assert!(
+            fs::read_to_string(cfg.join("product/product.toml"))
+                .expect("product")
+                .contains(&format!("# {winner}"))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r11_m9_forced_init_keeps_the_permissions_of_the_files_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("r11-m9");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"new\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\n",
+    );
+    let app = tmp.path().join("app");
+    let init = |force: bool| {
+        let mut cmd = hachi_cmd(&app);
+        cmd.args(["init", "--version", "v0.10.0"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.env("HACHI_LOCAL_PATH", &local_stack)
+            .output()
+            .expect("init")
+    };
+    assert!(init(false).status.success());
+
+    let cfg = app.join(".code-generation-config");
+    let project = cfg.join("config/project.toml");
+    let manifest = cfg.join("hachi.toml");
+    let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o7777;
+    fs::write(&project, "[project]\nname = \"private\"\n").expect("edit");
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o600)).expect("chmod project");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o640)).expect("chmod manifest");
+
+    let forced = init(true);
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&project).expect("read"),
+        "[project]\nname = \"new\"\n"
+    );
+    assert_eq!(
+        mode(&project),
+        0o600,
+        "init --force widened a 0600 template"
+    );
+    assert_eq!(
+        mode(&manifest),
+        0o640,
+        "the manifest rewrite changed its mode"
+    );
+}
+
+#[test]
+fn r11_m11_upgrade_discloses_an_unknown_previous_version_in_every_case() {
+    let tmp = TempDir::new("r11-m11");
+    let origin = tmp.path().join("origin");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    run_git(&origin, &["init", "--quiet"]);
+    run_git(&origin, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&origin, &["config", "user.name", "Hachi Test"]);
+    write_file(
+        &origin.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &origin.join("STACK.md"),
+        "# Stack\n\nStack version 0.7.0.\n",
+    );
+    run_git(&origin, &["add", "-A"]);
+    run_git(&origin, &["commit", "-q", "-m", "0.7.0"]);
+    // A maintenance branch whose name starts like a version but names none.
+    run_git(&origin, &["branch", "2026.12-maintenance"]);
+    write_file(
+        &origin.join("STACK.md"),
+        "# Stack\n\nStack version 0.9.0.\n\n## Upgrading from 0.6.0\n\nSix note.\n\n## Upgrading from 0.7.0\n\nSeven note.\n\n## Upgrading from 0.8.0\n\nEight note.\n",
+    );
+    run_git(&origin, &["commit", "-q", "-am", "0.9.0"]);
+    run_git(&origin, &["tag", "v0.9.0"]);
+    write_file(
+        &origin.join("STACK.md"),
+        "# Stack\n\nStack version 1.0.0.\n",
+    );
+    run_git(
+        &origin,
+        &["commit", "-q", "-am", "1.0.0 without upgrade notes"],
+    );
+    run_git(&origin, &["tag", "v1.0.0"]);
+    let url = format!("file://{}", origin.display());
+
+    // 1. A cold branch pin is never read as version 2026.12: every section before 0.9.0 is
+    //    listed, and the unknown previous version is disclosed.
+    let branch_app = tmp.path().join("branch-app");
+    write_pin(&branch_app, &url, "2026.12-maintenance");
+    let branch = hachi_cmd(&branch_app)
+        .args(["upgrade", "v0.9.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", tmp.path().join("cache-branch"))
+        .output()
+        .expect("upgrade from branch");
+    assert!(
+        branch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&branch.stderr)
+    );
+    let out = String::from_utf8_lossy(&branch.stdout);
+    assert!(out.contains("could not be determined"), "{out}");
+    for section in ["0.6.0", "0.7.0", "0.8.0"] {
+        assert!(
+            out.contains(&format!("## Upgrading from {section}")),
+            "{section}: {out}"
+        );
+    }
+
+    // 2. An unavailable commit pin upgrading to a stack with no upgrade headings still says
+    //    the previous version is unknown.
+    let cache = tmp.path().join("cache-headingless");
+    let warm = tmp.path().join("warm-app");
+    write_pin(&warm, &url, "v1.0.0");
+    assert!(
+        hachi_cmd(&warm)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache)
+            .output()
+            .expect("warm")
+            .status
+            .success()
+    );
+    let commit_app = tmp.path().join("commit-app");
+    write_pin(
+        &commit_app,
+        &url,
+        "0123456789abcdef0123456789abcdef01234567",
+    );
+    let commit = hachi_cmd(&commit_app)
+        .args(["--offline", "upgrade", "v1.0.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", &cache)
+        .output()
+        .expect("upgrade from unavailable commit");
+    assert!(
+        commit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&commit.stderr)
+    );
+    let out = String::from_utf8_lossy(&commit.stdout);
+    assert!(
+        out.contains("could not be determined")
+            && out.contains("no STACK.md upgrade section can apply"),
+        "the unknown previous version was not disclosed: {out}"
+    );
+}
+
+#[test]
+fn r11_m12_shell_gates_refuse_a_work_tree_larger_than_the_project() {
+    let tmp = TempDir::new("r11-m12");
+    let outer = tmp.path().join("outer");
+    fs::create_dir_all(&outer).expect("mkdir outer");
+    run_git(&outer, &["init", "--quiet"]);
+    // A sibling project in the same repository, with a module file the gate would flag.
+    write_file(
+        &outer.join("sibling/src/mod.rs"),
+        "fn not_a_declaration() {}\n",
+    );
+    let scan = "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(git rev-parse --show-toplevel)\"\necho \"scanned=$(pwd -P)\"\ngit ls-files | sed 's/^/tracked=/'\n";
+    let nested = outer.join("nested");
+    write_legacy_app(
+        &nested,
+        &[
+            ("check_module_files.sh", scan),
+            ("check_boundaries.sh", scan),
+            ("rename.sh", scan),
+        ],
+    );
+    run_git(&outer, &["add", "-A"]);
+
+    for (args, gate) in [
+        (vec!["module-files"], "module-files"),
+        (vec!["boundaries"], "boundaries"),
+        (vec!["rename", "--check"], "rename-check"),
+    ] {
+        let out = hachi_cmd(&nested).args(&args).output().expect("run gate");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{gate}: ran over the enclosing work tree"
+        );
+        assert!(
+            stderr.contains("gate scope error") && stderr.contains(gate),
+            "{gate}: {stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("scanned="),
+            "{gate}: the script ran"
+        );
+    }
+    let mut session = McpSession::spawn(|_| {});
+    let refused = session.call(
+        "hachi_run_gates",
+        json!({ "repo_path": nested.display().to_string(), "gate": "module-files" }),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        tool_text(&refused).contains("gate scope error"),
+        "{refused}"
+    );
+    session.finish();
+
+    // A project that is its own repository runs its gates over exactly itself.
+    run_git(&nested, &["init", "--quiet"]);
+    run_git(&nested, &["add", "-A"]);
+    let own = hachi_cmd(&nested)
+        .arg("module-files")
+        .output()
+        .expect("run gate");
+    assert!(
+        own.status.success(),
+        "{}",
+        String::from_utf8_lossy(&own.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&own.stdout);
+    let nested_top = fs::canonicalize(&nested).expect("canonical nested");
+    assert!(
+        stdout.contains(&format!("scanned={}", nested_top.display())),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("sibling/"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn r11_m13_interrupting_or_terminating_hachi_kills_and_reaps_its_running_gate() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let tmp = TempDir::new("r11-m13");
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let app = tmp.path().join(format!("app-{signal}"));
+        let mut witness = Witness::new(tmp.path(), &format!("gate-{signal}"));
+        write_legacy_app(
+            &app,
+            &[(
+                "check_boundaries.sh",
+                &format!(
+                    "#!/usr/bin/env bash\n{} &\nwait\n",
+                    witness.hold("sleep 30")
+                ),
+            )],
+        );
+        run_git(&app, &["init", "--quiet"]);
+        let mut cmd = hachi_cmd(&app);
+        cmd.arg("boundaries")
+            .env("HACHI_GATE_TIMEOUT_SECS", "120")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // A test run started as a background job inherits an ignored SIGINT; hachi must start
+        // with the default actions this scenario is about.
+        // SAFETY: `signal` is async-signal-safe and runs in the child before `exec`.
+        unsafe {
+            cmd.pre_exec(|| {
+                for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        let mut hachi = cmd.spawn().expect("spawn hachi");
+        let descendant = witness.wait_announced(std::time::Duration::from_secs(30));
+
+        let pid = i32::try_from(hachi.id()).expect("pid");
+        // SAFETY: `pid` is this test's own child.
+        unsafe { libc::kill(pid, signal) };
+        let status = hachi.wait().expect("wait hachi");
+        assert_eq!(
+            status.signal(),
+            Some(signal),
+            "hachi must still end with the signal it received ({status:?})"
+        );
+        assert!(
+            witness
+                .wait_terminated(std::time::Duration::from_secs(10))
+                .expect("observe the gate's descendant"),
+            "signal {signal}: gate descendant {descendant} outlived hachi"
+        );
+    }
+}
+
+#[test]
+fn r11_m15_tool_results_have_an_aggregate_size_limit() {
+    let tmp = TempDir::new("r11-m15");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    // Five folder-structure files, each under the 2 MiB per-file cap, together over 8 MiB.
+    let body = "x".repeat(1_900_000);
+    for part in 0..5 {
+        write_file(
+            &app.join(format!(
+                ".code-generation-config/stack/rust-backend/folder-structures/part-{part}.toml"
+            )),
+            &format!("name = \"part {part}\"\nblob = \"{body}\"\n"),
+        );
+    }
+    let mut session = McpSession::spawn(|_| {});
+    let repo_path = app.display().to_string();
+    let all = session.call(
+        "hachi_get_folder_structure",
+        json!({ "repo_path": repo_path, "target": "rust-backend" }),
+    );
+    assert_eq!(
+        all["result"]["isError"], true,
+        "an over-limit result was built"
+    );
+    let text = tool_text(&all);
+    assert!(text.contains("byte limit"), "{text}");
+    assert!(text.len() < 4096, "the refusal itself must be small");
+
+    let one = tool_payload(&session.call(
+        "hachi_get_folder_structure",
+        json!({ "repo_path": repo_path, "target": "rust-backend", "category": "part-3" }),
+    ));
+    assert_eq!(one["documents"].as_array().expect("documents").len(), 1);
+    session.finish();
+}
+
+#[test]
+fn r11_m15_batch_responses_stream_into_one_array_line() {
+    use hachi::mcp::{McpServer, serve_io};
+
+    let ping = |id: i64| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+    let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let batch =
+        json!([ping(1), note, ping(2), { "jsonrpc": "2.0", "id": 3, "method": "tools/list" }]);
+    let frames = [
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": init_params("2025-03-26") }),
+        batch.clone(),
+        json!([note]),
+        ping(9),
+    ];
+    let input: String = frames.iter().map(|f| format!("{f}\n")).collect();
+    let mut output = Vec::new();
+    serve_io(input.as_bytes(), &mut output, true).expect("serve");
+    let lines: Vec<Value> = String::from_utf8(output)
+        .expect("utf-8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON value per line"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "a batch of notifications alone gets no line: {lines:?}"
+    );
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(lines[2]["id"], 9);
+
+    // The streamed array equals the in-memory batch answer.
+    let mut server = McpServer::new(true);
+    server.handle_message(&frames[0]).expect("initialize");
+    let expected = server.handle_message(&batch).expect("batch answer");
+    assert_eq!(lines[1], expected);
+    assert_eq!(lines[1].as_array().expect("array").len(), 3);
+}
+
+#[test]
+fn r11_minor_m1_abbreviated_commit_ids_are_refused_and_exact_refs_still_resolve() {
+    let tmp = TempDir::new("r11-minor-m1");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, sha_080, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11mm1");
+    let origin = tmp.path().join("origin-stack");
+    run_git(&origin, &["branch", "release-0.8", &sha_080]);
+    let fetch = |version: &str| {
+        let app = tmp.path().join(format!("app-{version}"));
+        write_pin(&app, &repo_url, version);
+        hachi_cmd(&app)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("fetch")
+    };
+
+    let abbreviated = &sha_080[..10];
+    let out = fetch(abbreviated);
+    assert!(!out.status.success(), "an abbreviated commit ID resolved");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("abbreviated commit IDs are not accepted"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let key = cache_entry_key(&repo_url, abbreviated).expect("key");
+    assert!(!cache_dir.join(&key).exists());
+
+    for (version, expected) in [("release-0.8", &sha_080), ("v0.8.0", &sha_080)] {
+        let out = fetch(version);
+        assert!(
+            out.status.success(),
+            "{version}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let key = cache_entry_key(&repo_url, version).expect("key");
+        assert_eq!(
+            read_json(&cache_dir.join(".meta").join(format!("{key}.json")))["resolved_commit"],
+            json!(expected)
+        );
+    }
+}
+
+#[test]
+fn r11_minor_m2_scp_form_ipv6_remotes_are_accepted() {
+    use hachi::pin::validate_repo_url;
+
+    for good in [
+        "git@[2001:db8::1]:stack.git",
+        "[2001:db8::1]:team/stack.git",
+        "git@[::1]:stack.git",
+        "git@example.invalid:team/stack.git",
+    ] {
+        assert!(validate_repo_url(good).is_ok(), "must be accepted: {good}");
+    }
+    for bad in [
+        "git@[2001:db8::1]stack.git",
+        "git@[2001:db8::1:stack.git",
+        "git@[not-an-address]:stack.git",
+        "git@[example.invalid]:stack.git",
+        "git@[-oProxyCommand=evil]:stack.git",
+        "git@[2001:db8::1]:-oProxyCommand=evil",
+        "git@[2001:db8::1]::stack.git",
+    ] {
+        assert!(validate_repo_url(bad).is_err(), "must be refused: {bad}");
+    }
+}
+
+#[test]
+fn r11_minor_m3_m4_relative_repo_paths_and_unissued_cursors_are_invalid_params() {
+    let mut server = initialized_server(true);
+    for repo_path in [".", "consumer", "./consumer", "../consumer", " /abs"] {
+        let resp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "hachi_project_context", "arguments": { "repo_path": repo_path } }
+            }))
+            .expect("response");
+        assert_eq!(resp["error"]["code"], -32602, "{repo_path:?}: {resp}");
+    }
+    let gate = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "hachi_run_gates", "arguments": { "repo_path": ".", "gate": "check" } }
+        }))
+        .expect("response");
+    assert_eq!(gate["error"]["code"], -32602, "{gate}");
+
+    for cursor in [json!("next"), json!(7), json!(null), json!("")] {
+        let resp = server
+            .handle_message(
+                &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": { "cursor": cursor } }),
+            )
+            .expect("response");
+        assert_eq!(resp["error"]["code"], -32602, "cursor {cursor}: {resp}");
+    }
+    // Omitted `params`, or an object, is accepted.
+    for frame in [
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
+    ] {
+        let resp = server.handle_message(&frame).expect("response");
+        assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 7);
+    }
+}
+
+#[test]
+fn r12_m7_explicit_null_params_are_invalid_params() {
+    let mut server = initialized_server(true);
+    for method in ["tools/list", "tools/call", "ping"] {
+        let resp = server
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": null }))
+            .expect("response");
+        assert_eq!(resp["error"]["code"], -32602, "{method}: {resp}");
+    }
+    let init = handle_message(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": null }),
+        true,
+    )
+    .expect("response");
+    assert_eq!(init["error"]["code"], -32602, "{init}");
+    // Over stdio too: explicit null is answered with -32602 and the session carries on.
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.arg("--offline");
+    });
+    let resp = session
+        .request(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": null }));
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
+    assert_eq!(
+        listed["result"]["tools"].as_array().expect("tools").len(),
+        7
+    );
+    session.finish();
+}
+
+#[test]
+fn r12_m9_the_session_lifecycle_is_enforced() {
+    // Before `initialize`, only `ping` is answered.
+    let mut server = hachi::mcp::McpServer::new(true);
+    for method in ["tools/list", "tools/call"] {
+        let resp = server
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }))
+            .expect("response");
+        assert_eq!(resp["error"]["code"], -32002, "{method}: {resp}");
+    }
+    let ping = server
+        .handle_message(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+        .expect("ping");
+    assert!(ping.get("result").is_some(), "{ping}");
+    let unknown = server
+        .handle_message(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }))
+        .expect("unknown");
+    assert_eq!(unknown["error"]["code"], -32601, "{unknown}");
+
+    // The first `initialize` negotiates the revision for the whole session.
+    let first = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "initialize",
+            "params": init_params("2025-03-26")
+        }))
+        .expect("initialize");
+    assert_eq!(first["result"]["protocolVersion"], "2025-03-26");
+    let second = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "initialize",
+            "params": init_params("2025-11-25")
+        }))
+        .expect("second initialize");
+    assert_eq!(second["error"]["code"], -32600, "{second}");
+    // Still 2025-03-26, so a batch is still served.
+    let batch = server
+        .handle_message(&json!([
+            { "jsonrpc": "2.0", "id": 6, "method": "ping" },
+            { "jsonrpc": "2.0", "id": 7, "method": "tools/list" }
+        ]))
+        .expect("batch");
+    assert_eq!(batch.as_array().expect("array").len(), 2, "{batch}");
+
+    // Over stdio.
+    let mut session = McpSession::spawn_uninitialized(|cmd| {
+        cmd.arg("--offline");
+    });
+    let early = session.request(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+    assert_eq!(early["error"]["code"], -32002, "{early}");
+    let init = session.request(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "initialize",
+        "params": init_params("2025-11-25")
+    }));
+    assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+    let again = session.request(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "initialize",
+        "params": init_params("2025-03-26")
+    }));
+    assert_eq!(again["error"]["code"], -32600, "{again}");
+    let listed = session.request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }));
+    assert_eq!(
+        listed["result"]["tools"].as_array().expect("tools").len(),
+        7
+    );
+    session.finish();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 12 regressions
+// ---------------------------------------------------------------------------------------------
+
+/// Tag `tag` in the git repository `repo` as a commit holding exactly `files` (path, content),
+/// built with plumbing, so its paths never have to exist on this machine's file system.
+fn tag_tree(repo: &Path, tag: &str, files: &[(&str, &str)]) {
+    run_git(repo, &["read-tree", "--empty"]);
+    for (path, content) in files {
+        let mut hash = Command::new("git")
+            .current_dir(repo)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn git hash-object");
+        hash.stdin
+            .take()
+            .expect("stdin")
+            .write_all(content.as_bytes())
+            .expect("write blob");
+        let out = hash.wait_with_output().expect("hash-object");
+        assert!(out.status.success(), "hash-object for {path:?}");
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        run_git(
+            repo,
+            &[
+                "-c",
+                "core.protectNTFS=false",
+                "-c",
+                "core.protectHFS=false",
+                "-c",
+                "core.ignorecase=false",
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{oid},{path}"),
+            ],
+        );
+    }
+    let tree = run_git(repo, &["write-tree"]);
+    let commit = run_git(repo, &["commit-tree", &tree, "-m", tag]);
+    run_git(repo, &["tag", tag, &commit]);
+}
+
+#[test]
+fn r12_c1_m7_unportable_or_case_colliding_tree_paths_are_refused_before_publication() {
+    let tmp = TempDir::new("r12-c1");
+    let origin = tmp.path().join("origin");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    run_git(&origin, &["init", "--quiet"]);
+    run_git(&origin, &["config", "user.email", "ci@example.invalid"]);
+    run_git(&origin, &["config", "user.name", "Hachi Test"]);
+    let repo_toml = (
+        "_cross_target/folder-structures/repo.toml",
+        "name = \"repo\"\n",
+    );
+    let cases: &[(&str, &[&str])] = &[
+        ("t-backslash", &["rust-backend\\..\\..\\escape.toml"]),
+        ("t-drive", &["C:evil.toml"]),
+        ("t-stream", &["docs/notes.toml:stream"]),
+        ("t-device", &["rust-backend/con.toml"]),
+        ("t-device-bare", &["rust-backend/aux"]),
+        ("t-com-port", &["rust-backend/COM1.md"]),
+        ("t-trailing-dot", &["rust-backend/notes."]),
+        ("t-trailing-space", &["rust-backend/notes "]),
+        ("t-case-dirs", &["Docs/A.md", "docs/B.md"]),
+        ("t-case-files", &["README.md", "readme.md"]),
+    ];
+    for (tag, paths) in cases {
+        let mut files = vec![repo_toml];
+        files.extend(paths.iter().map(|path| (*path, "x = 1\n")));
+        tag_tree(&origin, tag, &files);
+    }
+    tag_tree(&origin, "t-clean", &[repo_toml, ("Docs/A.md", "a\n")]);
+    let url = format!("file://{}", origin.display());
+
+    let cache_dir = tmp.path().join("cache");
+    let app = tmp.path().join("app");
+    for (tag, paths) in cases {
+        write_pin(&app, &url, tag);
+        let out = hachi_cmd(&app)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("run fetch");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{tag} {paths:?} was cached");
+        assert!(stderr.contains("refusing to cache"), "{tag}: {stderr}");
+        let key = cache_entry_key(&url, tag).expect("key");
+        assert!(
+            !cache_dir.join(&key).exists(),
+            "{tag}: an entry was published"
+        );
+        let staged: Vec<_> = fs::read_dir(cache_dir.join(".staging"))
+            .map(|dir| dir.collect())
+            .unwrap_or_default();
+        assert!(staged.is_empty(), "{tag}: staging left behind: {staged:?}");
+    }
+    let collision = hachi_cmd(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run fetch");
+    assert!(
+        String::from_utf8_lossy(&collision.stderr).contains("differ only in letter case"),
+        "{}",
+        String::from_utf8_lossy(&collision.stderr)
+    );
+
+    // An ordinary tree with the same directory spelled once is cached.
+    write_pin(&app, &url, "t-clean");
+    let clean = hachi_cmd(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run fetch");
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r12_m1_m6_cache_hits_need_the_published_shape_and_the_current_export_format() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("r12-m1-m6");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m1");
+    let app = tmp.path().join("app");
+    let manifest = write_pin(&app, &repo_url, "v0.9.0");
+    let fetch = |offline: bool| {
+        let mut cmd = hachi_cmd(&app);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.arg("fetch").env("HACHI_CACHE_DIR", &cache_dir);
+        output_within(cmd, std::time::Duration::from_secs(60), "hachi fetch")
+    };
+    assert!(fetch(false).status.success(), "initial fetch");
+    let key = cache_entry_key(&repo_url, "v0.9.0").expect("key");
+    let entry = cache_dir.join(&key);
+    let meta_path = cache_dir.join(".meta").join(format!("{key}.json"));
+
+    // M1: anything beside stack/ is read by the pre-0.9.0 `--config-root <entry>` fallback but
+    // never hashed, and an empty directory can hide a template elsewhere: both are refused
+    // offline and rebuilt online.
+    for (injected, expected) in [
+        (entry.join("unhashed.toml"), "beside stack/"),
+        (
+            entry.join("stack/rust-backend/code-structures/hidden"),
+            "empty directory",
+        ),
+    ] {
+        open_up(&entry, &injected);
+        if expected == "empty directory" {
+            fs::create_dir_all(&injected).expect("mkdir");
+        } else {
+            write_file(&injected, "x = 1\n");
+        }
+        let offline = fetch(true);
+        let stderr = String::from_utf8_lossy(&offline.stderr);
+        assert!(!offline.status.success(), "{injected:?} was served");
+        assert!(stderr.contains(expected), "{injected:?}: {stderr}");
+        assert!(fetch(false).status.success(), "{injected:?}: self-heal");
+        assert!(!injected.exists(), "{injected:?} survived the rebuild");
+    }
+
+    // M6: metadata an earlier release wrote (no export format) is never served: refused offline,
+    // rebuilt online.
+    let make_legacy = |recorded_sha: Option<&str>| {
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o644)).expect("chmod meta");
+        let mut meta = read_json(&meta_path);
+        meta.as_object_mut()
+            .expect("object")
+            .remove("export_format")
+            .expect("current metadata records its export format");
+        if let Some(sha) = recorded_sha {
+            meta["sha256"] = json!(sha);
+        }
+        fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&meta).expect("json"),
+        )
+        .expect("write meta");
+    };
+    make_legacy(None);
+    let offline = fetch(true);
+    let stderr = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        !offline.status.success(),
+        "a legacy entry was served offline"
+    );
+    assert!(stderr.contains("earlier hachi release"), "{stderr}");
+    assert!(fetch(false).status.success(), "legacy entry rebuilt online");
+    assert_eq!(read_json(&meta_path)["export_format"], 1);
+    let digest = read_json(&meta_path)["sha256"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+
+    // M6: a pin whose digest was recorded from a legacy entry gets a migration diagnostic that
+    // names both digests and the command recording the new one.
+    let legacy_digest = "a".repeat(64);
+    make_legacy(Some(&legacy_digest));
+    write_manifest(
+        &manifest,
+        &HachiPin {
+            repo: repo_url.clone(),
+            version: "v0.9.0".to_string(),
+            sha256: Some(legacy_digest.clone()),
+        },
+    )
+    .expect("pin the legacy digest");
+    let migrated = fetch(false);
+    let stderr = String::from_utf8_lossy(&migrated.stderr);
+    assert!(!migrated.status.success());
+    assert!(
+        stderr.contains("earlier hachi release exported through a git checkout")
+            && stderr.contains(&legacy_digest)
+            && stderr.contains(&digest)
+            && stderr.contains("hachi upgrade v0.9.0 --sha256"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r12_m2_a_cached_stack_stays_locked_until_its_gate_has_finished() {
+    let tmp = TempDir::new("r12-m2");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m2");
+    let origin = tmp.path().join("origin-stack");
+    // A gate that signals it started and then waits until the test releases it.
+    write_file(
+        &origin.join("repo-scripts/check_boundaries.sh"),
+        "#!/usr/bin/env bash\ntouch \"$HACHI_R12_DIR/started\"\nwhile [ ! -e \"$HACHI_R12_DIR/release\" ]; do sleep 0.05; done\necho gate-released\n",
+    );
+    run_git(&origin, &["add", "-A"]);
+    run_git(&origin, &["commit", "-q", "-m", "waiting gate"]);
+    run_git(&origin, &["tag", "v-lease"]);
+
+    let app = tmp.path().join("app");
+    write_pin(&app, &repo_url, "v-lease");
+    run_git(&app, &["init", "--quiet"]);
+    let signals = tmp.path().join("signals");
+    fs::create_dir_all(&signals).expect("mkdir signals");
+    let gate = hachi_cmd(&app)
+        .arg("boundaries")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env("HACHI_R12_DIR", &signals)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gate");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !signals.join("started").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the gate never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // While the gate runs over the cached tree, no repair can take the entry's exclusive lock.
+    let key = cache_entry_key(&repo_url, "v-lease").expect("key");
+    let lock_path = cache_dir.join(".locks").join(format!("{key}.lock"));
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open lock file");
+    assert!(
+        matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "the entry was unlocked while its gate still ran"
+    );
+    fs::write(signals.join("release"), "").expect("release the gate");
+    let out = gate.wait_with_output().expect("wait gate");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("gate-released"));
+    lock.try_lock()
+        .expect("the lock is released with the gate's last use");
+}
+
+#[test]
+fn r12_m4_m5_m3_minor_supplied_values_fail_cleanly_and_never_leak() {
+    let tmp = TempDir::new("r12-m4");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m4");
+    let cache_dir = tmp.path().join("cache");
+
+    // M4: an `@` inside a rejected query or fragment unmasks nothing.
+    let app = tmp.path().join("app-url");
+    for url in [
+        "https://example.invalid/stack.git?token=abc@leak-one",
+        "https://example.invalid/stack.git#frag@leak-two",
+    ] {
+        let out = hachi_cmd(&app)
+            .args(["init", "--version", "v0.9.0", "--repo", url])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("run init");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{url} was accepted");
+        assert!(
+            !stderr.contains("leak") && !stderr.contains("token=abc") && !stderr.contains("#frag"),
+            "{url}: {stderr}"
+        );
+    }
+
+    // M5: a blank digest, in the pin or on the command line, fails instead of disabling the
+    // integrity check.
+    let app = tmp.path().join("app-sha");
+    let manifest = app.join(".code-generation-config/hachi.toml");
+    write_file(
+        &manifest,
+        &format!("[hachi]\nrepo = \"{repo_url}\"\nversion = \"v0.8.0\"\nsha256 = \"\"\n"),
+    );
+    let fetch = hachi_cmd(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run fetch");
+    assert!(!fetch.status.success(), "a blank pinned sha256 was ignored");
+    assert!(String::from_utf8_lossy(&fetch.stderr).contains("blank"));
+    write_pin(&app, &repo_url, "v0.8.0");
+    let before = fs::read_to_string(&manifest).expect("manifest");
+    for blank in ["", "   "] {
+        let upgrade = hachi_cmd(&app)
+            .args(["upgrade", "v0.9.0", "--no-check", "--sha256", blank])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("run upgrade");
+        assert!(!upgrade.status.success(), "--sha256 {blank:?} was ignored");
+        assert!(String::from_utf8_lossy(&upgrade.stderr).contains("blank"));
+        assert_eq!(fs::read_to_string(&manifest).expect("manifest"), before);
+    }
+
+    // m3: every `/`-separated component follows git's ref rules.
+    let local = tmp.path().join("origin-stack");
+    let app = tmp.path().join("app-ref");
+    for bad in ["release/.draft", "release/x.lock"] {
+        let out = hachi_cmd(&app)
+            .args(["init", "--version", bad])
+            .env("HACHI_LOCAL_PATH", &local)
+            .output()
+            .expect("run init");
+        assert!(!out.status.success(), "{bad} was accepted");
+        assert!(
+            !app.join(".code-generation-config/hachi.toml").exists(),
+            "{bad} was pinned"
+        );
+    }
+}
+
+#[test]
+fn r12_m8_inits_through_different_caches_still_take_turns() {
+    let tmp = TempDir::new("r12-m8");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m8");
+    // Warm both caches, so the race is between the template copies and the pins.
+    let caches = [tmp.path().join("cache-a"), tmp.path().join("cache-b")];
+    for (cache, version) in caches.iter().zip(["v0.8.0", "v0.9.0"]) {
+        let warm = tmp.path().join(format!("warm-{version}"));
+        let out = hachi_cmd(&warm)
+            .args(["init", "--version", version, "--repo", &repo_url])
+            .env("HACHI_CACHE_DIR", cache)
+            .output()
+            .expect("warm");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for round in 0..4 {
+        let app = tmp.path().join(format!("app-{round}"));
+        let children: Vec<_> = caches
+            .iter()
+            .zip(["v0.8.0", "v0.9.0"])
+            .map(|(cache, version)| {
+                hachi_cmd(&app)
+                    .args(["init", "--version", version, "--repo", &repo_url])
+                    .env("HACHI_CACHE_DIR", cache)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn init")
+            })
+            .collect();
+        let outputs: Vec<_> = children
+            .into_iter()
+            .map(|child| child.wait_with_output().expect("wait init"))
+            .collect();
+        let stderrs: Vec<String> = outputs
+            .iter()
+            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+            .collect();
+        assert_eq!(
+            outputs.iter().filter(|o| o.status.success()).count(),
+            1,
+            "round {round}: exactly one init may publish: {stderrs:?}"
+        );
+        assert!(
+            stderrs.iter().any(|e| e.contains("already exists")),
+            "round {round}: {stderrs:?}"
+        );
+    }
+}
+
+#[test]
+fn r12_m11_m12_upgrade_notes_for_date_branches_and_unversioned_destinations() {
+    let tmp = TempDir::new("r12-m11");
+    let cache_dir = tmp.path().join("cache");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m11");
+    let origin = tmp.path().join("origin-stack");
+    // A date-named branch at v0.8.0, a v0.8.1 patch release, and a `maintenance` branch whose
+    // STACK.md declares no version.
+    run_git(&origin, &["branch", "2026.12.07", "v0.8.0"]);
+    run_git(&origin, &["checkout", "-q", "v0.8.0"]);
+    write_file(
+        &origin.join("STACK.md"),
+        "# The reusable stack\n\nStack version 0.8.1.\n",
+    );
+    run_git(&origin, &["commit", "-q", "-am", "release v0.8.1"]);
+    run_git(&origin, &["tag", "v0.8.1"]);
+    run_git(&origin, &["checkout", "-q", "-b", "maintenance", "v0.9.0"]);
+    write_file(
+        &origin.join("STACK.md"),
+        "# The reusable stack\n\n## Upgrading from 0.8.0\n\nMaintenance step for 0.8.x.\n",
+    );
+    run_git(&origin, &["commit", "-q", "-am", "maintenance"]);
+
+    let upgrade = |from: &str, to: &str| -> String {
+        let app = tmp.path().join(format!("app-{from}-{to}"));
+        write_pin(&app, &repo_url, from);
+        let out = hachi_cmd(&app)
+            .args(["upgrade", to, "--no-check"])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("run upgrade");
+        assert!(
+            out.status.success(),
+            "{from} -> {to}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // M11: a branch named like a date names no version: the unknown previous version is
+    // disclosed and every section before the destination is listed.
+    let dated = upgrade("2026.12.07", "v0.9.0");
+    assert!(dated.contains("could not be determined"), "{dated}");
+    assert!(dated.contains("Add outbound wire table."), "{dated}");
+    assert!(dated.contains("Adopt hachi.toml"), "{dated}");
+
+    // M12: from a patch release to an unversioned destination, the preceding patch heading
+    // still applies, as it does towards a versioned one.
+    let maintenance = upgrade("v0.8.1", "maintenance");
+    assert!(
+        maintenance.contains("Maintenance step for 0.8.x."),
+        "{maintenance}"
+    );
+    assert!(
+        !maintenance.contains("could not be determined"),
+        "{maintenance}"
+    );
+}
+
+#[test]
+fn r12_m13_m8_shell_gates_need_the_project_as_git_top_level_and_keep_its_exact_name() {
+    let tmp = TempDir::new("r12-m13");
+    let scripts = [
+        (
+            "check_module_files.sh",
+            "#!/usr/bin/env bash\necho script-ran\n",
+        ),
+        (
+            "check_boundaries.sh",
+            "#!/usr/bin/env bash\necho script-ran\n",
+        ),
+        ("rename.sh", "#!/usr/bin/env bash\necho script-ran\n"),
+    ];
+    // Not a git work tree at all: the gate has no tracked files to inspect and is refused.
+    let plain = tmp.path().join("plain");
+    write_legacy_app(&plain, &scripts);
+    for (args, gate) in [
+        (vec!["module-files"], "module-files"),
+        (vec!["boundaries"], "boundaries"),
+        (vec!["rename", "--check"], "rename-check"),
+    ] {
+        let out = hachi_cmd(&plain).args(&args).output().expect("run gate");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{gate} ran outside a work tree");
+        assert!(
+            stderr.contains("gate scope error") && stderr.contains(gate),
+            "{gate}: {stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("script-ran"),
+            "{gate}: the script ran"
+        );
+    }
+    let mut session = McpSession::spawn(|_| {});
+    let refused = session.call(
+        "hachi_run_gates",
+        json!({ "repo_path": plain.display().to_string(), "gate": "boundaries" }),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        tool_text(&refused).contains("gate scope error"),
+        "{refused}"
+    );
+    session.finish();
+
+    // m8: a project whose directory name ends in a newline is its own top level.
+    #[cfg(unix)]
+    {
+        let odd = tmp.path().join("odd\n");
+        write_legacy_app(&odd, &scripts);
+        run_git(&odd, &["init", "--quiet"]);
+        let out = hachi_cmd(&odd)
+            .arg("module-files")
+            .output()
+            .expect("run gate");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("script-ran"));
+    }
+}
+
+#[test]
+fn r12_m17_m6_query_budgets_count_what_is_gathered_and_template_paths_keep_their_spelling() {
+    let tmp = TempDir::new("r12-m17");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let stack = app.join(".code-generation-config/stack");
+    // m6: only `normal` exists; `normal ` (with a trailing space) names nothing.
+    write_file(
+        &stack.join("rust-backend/code-structures/normal"),
+        "plain = true\n",
+    );
+    // An empty directory in the first search location must not hide the second's template.
+    fs::create_dir_all(stack.join("rust-backend/code-structures/shadow")).expect("mkdir");
+    write_file(
+        &stack.join("rust-backend/comment-structures/shadow"),
+        "comment = true\n",
+    );
+    // M17: one placeholder repeated many times is one warning.
+    let placeholders = vec!["\"[fill]\""; 20_000].join(", ");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        &format!("[targets]\nactive = [\"_cross_target\", \"rust-backend\", {placeholders}]\n"),
+    );
+    // M17: an ambiguous stem lists a bounded number of candidates.
+    for i in 0..30 {
+        write_file(
+            &stack.join(format!("rust-backend/design-rules/g{i:02}/dup.toml")),
+            &format!("[metadata]\nrule_id = \"dup-{i}\"\n"),
+        );
+    }
+
+    let mut session = McpSession::spawn(|_| {});
+    let repo_path = app.display().to_string();
+    let template = |session: &mut McpSession, path: &str| {
+        session.call(
+            "hachi_get_template",
+            json!({ "repo_path": repo_path, "target": "rust-backend", "path": path }),
+        )
+    };
+    let spaced = template(&mut session, "code-structures/normal ");
+    assert_eq!(spaced["result"]["isError"], true, "{spaced}");
+    assert!(!tool_text(&spaced).contains("plain = true"), "{spaced}");
+    let exact = tool_payload(&template(&mut session, "code-structures/normal"));
+    assert!(
+        exact["content"]
+            .as_str()
+            .expect("content")
+            .contains("plain = true")
+    );
+    let shadowed = tool_payload(&template(&mut session, "shadow"));
+    assert_eq!(
+        shadowed["resolved_path"], "rust-backend/comment-structures/shadow",
+        "{shadowed}"
+    );
+    let listed = tool_payload(&template(&mut session, ""));
+    assert!(
+        listed["available_templates"]
+            .as_array()
+            .expect("templates")
+            .iter()
+            .any(|t| t == "comment-structures/shadow"),
+        "{listed}"
+    );
+
+    let ctx =
+        tool_payload(&session.call("hachi_project_context", json!({ "repo_path": repo_path })));
+    let placeholder_warnings = ctx["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter(|w| w.as_str().unwrap_or_default().contains("placeholder"))
+        .count();
+    assert_eq!(placeholder_warnings, 1, "{}", ctx["warnings"]);
+
+    let ambiguous = session.call(
+        "hachi_get_rule",
+        json!({ "repo_path": repo_path, "target": "rust-backend", "rule_id": "dup" }),
+    );
+    assert_eq!(ambiguous["result"]["isError"], true, "{ambiguous}");
+    let text = tool_text(&ambiguous);
+    assert!(text.contains("and 10 more"), "{text}");
+    assert_eq!(text.matches("dup-").count(), 20, "{text}");
+    session.finish();
+}

@@ -1,0 +1,99 @@
+# ============================================================
+# DESIGN RULE: Vulkan compute
+# ============================================================
+# Applies to: vulkan-infrastructure vk/compute.rs and vk/commands.rs (graphics.md §4.2, §12.3; L-154, D17).
+# Compute pipelines beside the render pipelines, recorded before the render pass, each followed by
+# its derived barrier.
+# Source: graphics.md §12.3, §10.3, §15.2; design-rules/vulkan/synchronisation.toml.
+
+[metadata]
+rule_id = "compute"
+layer = "vulkan"
+category = "vulkan"
+severity = "error"
+applies_to = ["renderer"]
+version = "1.0.0"
+
+[rule]
+name = "One compute pipeline per ComputeKind; the frame's jobs run in order before the draws, each with its barrier"
+description = """
+Every ComputeKind has one compute pipeline, created from its committed SPIR-V and its declared
+binding layout, with the workgroup size graphics-domain declares. Inside render, the frame's
+WorkList jobs are recorded first, outside the render pass, in the order the WorkList lists them;
+each is followed by a buffer memory barrier from its compute write to the stage that reads it next.
+A readback copies its buffer to host-visible memory in the same submission and is waited on by its
+own fence. Renderer::compute runs the same recording with no surface, for headless jobs and tests.
+"""
+
+[per_kind]
+bin_2d = "the 7x24 heatmap binning; the 50,000-transaction input"
+min_max_decimate = "bucket minimum and maximum; the downsample of a long series"
+prefix_sum = "an inclusive u32 scan; the cumulative spend"
+force_step = "one force pass over a 1,000-node graph"
+ring_tessellate = "a ring's arc tessellation"
+layout = "the kind's descriptors, uniform block and workgroup size are graphics-domain's; the pipeline reproduces them exactly"
+workgroup = "64 invocations, from the kind's constant; a pipeline with another size fails cargo xtask check"
+
+[recording]
+order = "the jobs run in WorkList order, before the render pass"
+barrier = "each job is followed by a buffer memory barrier from COMPUTE_SHADER write to the stage that reads, rewrites or zero-fills it next: VERTEX_INPUT, VERTEX_SHADER, COMPUTE_SHADER (SHADER_READ and SHADER_WRITE before a later read-write binding, whose atomics read before they write) or TRANSFER for a readback or a fill"
+frame_entry = "the frame's first zero-fill, dispatch, readback copy or job-buffer draw follows one frame-entry barrier against the previous submission's use of a retained buffer (synchronisation.toml [submission] frame_entry), since that submission ran in a slot whose fence this frame never waited"
+render_use = "a draw may consume a compute output through VertexSource::Buffer { id, count } on its DrawCommand; the recorder binds that buffer for the draw, and the barrier before VERTEX_INPUT is the one that makes it visible"
+zero_fill = "a job's clears are zero-filled with vkCmdFillBuffer over their declared bytes (never vk::WHOLE_SIZE, so bytes past a declaration the allocation exceeds stay untouched) before its dispatch, then a TRANSFER-to-COMPUTE_SHADER barrier, so an accumulating operation (Bin2d) never adds to a retained output; a job of no workgroups (an empty Bin2d split, [0, 1, 1]) gets no descriptor set, binding or dispatch, only its zero-fills and their derived TRANSFER_WRITE barrier to whatever reads them next"
+bindings = "every storage binding covers its buffer's declared bytes, never vk::WHOLE_SIZE: the frame table keeps each buffer's declared size and usage beside its handle, and FrameBuffers::check_declared compares them with the work's declarations before any descriptor is prepared"
+readback = "a copy to a host-visible readback buffer, ordered by TRANSFER, and a fence; poll_readback checks the fence and returns None until it signals"
+headless = "compute() runs the jobs with no swapchain and no render pass; an offscreen test can call it directly"
+split = "a job split by the core arrives as several jobs with the same kind and disjoint ranges, each range's base and count in its own parameter block; the renderer never re-splits"
+
+[enforcement]
+validation = "the validation layer and synchronisation validation flag a missing compute barrier and a dispatch over the device limit; a message fails the androidTest suite"
+goldens = "each ComputeKind runs through compute() over the fixed input and is compared with the CPU reference: integer exact, float relative 1e-5 (§15.2)"
+tests = "a barrier-derivation test covers each next-read stage, a readback and a split job (§15.1)"
+
+[quick_check]
+check = """
+- Is there one compute pipeline per ComputeKind with the declared binding layout and workgroup size?
+- Do the frame's jobs run in order before the render pass?
+- Does every job have its derived barrier to the next read stage?
+- Is a readback copied in the same submission and polled without blocking?
+- Does compute() run headless with the same recording?
+"""
+
+[example]
+code = '''
+// After waiting on the slot's fence, retire its descriptor sets and prepare the new frame before
+// acquire (synchronisation.toml [frames] wait). A validation or resource lookup error leaves the
+// fence signalled and nothing acquired.
+self.descriptors[slot].retire(&self.device)?;
+self.recorder.prepare(&mut self.descriptors[slot], &buffers, frame.work, frame.draw_list)?;
+// Each job in WorkList order outside the render pass: its zero-fills, its dispatch and its derived
+// barrier (CommandRecorder::record_jobs); then the one render pass of the frame's draws.
+self.recorder.record_frame(
+    command_buffer,
+    &target,
+    &buffers,
+    &self.descriptors[slot],
+    frame.work,
+    frame.draw_list,
+)?;
+// submit resets in_flight[slot] immediately before vkQueueSubmit, and abandons the frame
+// explicitly if the submit fails (synchronisation.toml [frames] abandoned_frame).
+self.submit(command_buffer, self.in_flight[slot])?;
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §12.3, §10.3 and §15.2",
+  "design-rules/vulkan/synchronisation.toml",
+  "design-rules/core/work-description.toml",
+]
+do = [
+  "record compute before the render pass, in WorkList order",
+  "derive the barrier from each job's writes and the next read",
+  "use the same recording for headless compute() and the frame",
+]
+never = [
+  "record a compute dispatch inside the render pass",
+  "hand-write a barrier or re-split a core job",
+  "block on a readback fence",
+]

@@ -1,0 +1,136 @@
+# ============================================================
+# DESIGN RULE: Persistence Models
+# ============================================================
+# Path: crates/{module}/infrastructure/src/models/persistence/
+# Shared path: crates/shared/{module}/infrastructure/src/models/persistence/
+
+[metadata]
+rule_id = "persistence-models"
+layer = "infrastructure"
+category = "models"
+subcategory = "persistence"
+
+[cross_cutting]
+inherit_from = ["../_infrastructure_layer_rules.toml"]
+
+[persistence_model_rules]
+database_schema = "Maps to database tables, or to the records of a file-backed store (file_backed)"
+convert_to_domain = "Implement From/TryFrom for domain types; an aggregate root that needs its child rows converts through a fallible to_domain(self, children) -> Result<{Aggregate}, RepositoryError> over the same factory the repository uses (a TryFrom over a tuple of rows is not allowed: a tuple is not a local type)"
+sqlx_types = "Use sqlx only through shared_persistence_infrastructure::sqlx; hand-write FromRow (the sqlx derive emits ::sqlx:: paths, which the firewall forbids)"
+seam_types = "Uuid/DateTime columns use shared_id_infrastructure::Uuid and shared_time_infrastructure::DateTime, converted with shared_id_infrastructure::{to_uuid, from_uuid} and shared_time_infrastructure helpers; domain sees [u8; 16] ids and shared_kernel_domain::Timestamp"
+money_columns = "Money columns store integer minor units (BIGINT) + currency code, never f64"
+conversion_errors = "A row or file that fails domain reconstruction (corrupt JSON, a value the domain rejects) maps to RepositoryError::Unavailable, with the detail logged via shared_observability_infrastructure; never Conflict, never a String variant, and never dropped (no Option-returning conversion)"
+file_backed = "A model of a file-backed store (a JSON or JSONL file in the workspace) derives the shared_serialization_infrastructure facade (Encode/Decode) instead of FromRow; sqlx_types and seam_types apply to database rows only; convert_to_domain, money_columns (integer minor units) and conversion_errors apply to both"
+companion_device_auth_schema = "Migration 1111_companion_device_auth.sql creates the two Wear sign-in tables of S-54. companion_tokens: token_hash text PRIMARY KEY (the SHA-256 of the 256-bit companion token; the raw token is never a column), user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE (the session that minted the token; the exchange opens a session only while this one is live and belongs to user_id), created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL, consumed_at timestamptz NULL. device_authorizations: id uuid PRIMARY KEY DEFAULT gen_random_uuid(), device_code_hash text NOT NULL UNIQUE (the SHA-256 of the 256-bit device code), user_code_hash text NOT NULL (the keyed hash of the 8-character user code), watch_secret_hash text NOT NULL (the SHA-256 of the 256-bit watch secret; approval and describe match it on the same row as the user code), device_label text NULL (the trimmed label of at most DEVICE_LABEL_MAX_CHARS characters the begin request carried; not a credential, returned by describe), user_id uuid NULL REFERENCES users(id) ON DELETE CASCADE (NULL until approved), approved_session_id uuid NULL REFERENCES sessions(id) ON DELETE CASCADE (the approving principal's session, bound with user_id and approved_at; NULL until approved), approved_at timestamptz NULL, created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL, consumed_at timestamptz NULL, last_polled_at timestamptz NULL, CHECK ((user_id IS NULL) = (approved_session_id IS NULL)); a partial unique index on (user_code_hash) WHERE consumed_at IS NULL keeps one live row per code (expiry is checked by the queries and the sweep removes an expired row), and an index on (expires_at) serves the sweep. sessions is the account module's session table (id uuid PRIMARY KEY, user_id, expires_at timestamptz, revoked_at timestamptz NULL). The ON DELETE CASCADE foreign keys make an account erasure, or a deleted session, remove the dependent rows. No column holds a raw token, device code, watch secret or user code, and both persistence models carry a redacting Debug that also hides watch_secret_hash (S-54)"
+rate_limit_buckets_schema = "The per-device-code poll budget of S-54 (SF-01) is persisted so every replica spends one count: rate_limit_buckets: bucket_key bytea PRIMARY KEY (the 32-byte SHA-256 of the polled device code, never the code), window_started_ms bigint NOT NULL, window_ms bigint NOT NULL (the bucket's own stored window, kept until it elapses), hit_count integer NOT NULL. The PostgreSQL RateLimitBucketStore adapter charges a bucket with one INSERT ... ON CONFLICT (bucket_key) DO UPDATE on the database clock (statement_timestamp()), restarting an elapsed window and never counting past limit + 1, and returns the time left in the stored window; the scheduled Wear sweep deletes the rows whose own stored window elapsed (repositories.toml expired_row_sweep)"
+
+users_phone_hash_schema = "users.phone_hash holds PhoneHash::to_hex, 64 lowercase hex digits, never the raw phone number, and is unique among live rows (users_phone_hash_live: UNIQUE (phone_hash) WHERE status != 'deleted'). A digest stored before the canonical encoding may be uppercase: the lowercase lookup misses it and a retried registration would create a second live user for the same phone. Migration 1114_users_phone_hash_canonical.sql (users_phone_hash_migration) resolves those collisions, canonicalises every row and then enforces the canonical form with the users_phone_hash_canonical CHECK and the live-row uniqueness with users_phone_hash_live, in one transaction: a row whose value is not 64 hex digits fails the CHECK and the whole migration rolls back for the operator, and no digest is ever guessed"
+users_phone_hash_migration = """
+-- 1114_users_phone_hash_canonical.sql
+-- 1. Among the live rows of one digest (compared lowercase) the oldest keeps it (created_at_ms,
+--    then id); every later case variant is soft-deleted, so its data stays for review and it
+--    leaves the live-row index
+WITH ranked AS (
+    SELECT id,
+           row_number() OVER (
+               PARTITION BY lower(phone_hash) ORDER BY created_at_ms, id
+           ) AS live_rank
+    FROM users
+    WHERE status != 'deleted'
+)
+UPDATE users
+SET status = 'deleted',
+    version = users.version + 1,
+    updated_at_ms = (extract(epoch FROM now()) * 1000)::bigint
+FROM ranked
+WHERE users.id = ranked.id AND ranked.live_rank > 1;
+
+-- 2. Every stored digest in its canonical form (no live pair is left to collide)
+UPDATE users SET phone_hash = lower(phone_hash) WHERE phone_hash <> lower(phone_hash);
+
+-- 3. Only the canonical form from now on: with it, users_phone_hash_live holds one live user per
+--    phone, whatever case a client sent
+ALTER TABLE users
+    ADD CONSTRAINT users_phone_hash_canonical CHECK (phone_hash ~ '^[0-9a-f]{64}$');
+
+-- 4. One live user per digest, whatever earlier migrations created
+CREATE UNIQUE INDEX IF NOT EXISTS users_phone_hash_live ON users (phone_hash)
+    WHERE status != 'deleted';
+"""
+
+[example]
+code = """
+use lending_domain::errors::RepositoryError;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::entities::LoanItem;
+use shared_id_infrastructure::Uuid;
+use shared_persistence_infrastructure::sqlx::{self, FromRow, Row, postgres::PgRow};
+
+use crate::services::factories::LoanPersistenceFactory;
+
+// The loans row exactly as PostgresLoanRepository writes and selects it: the owner's id in
+// account_id (L-138), time in unix milliseconds, and no money on the root (each line row carries
+// its fine in minor units beside its currency code)
+pub struct LoanPersistenceModel {
+    pub id: Uuid,
+    pub account_id: Uuid,
+    pub kind: String,
+    pub title: String,
+    pub note: Option<String>,
+    pub status: String,
+    pub cancellation_reason: Option<String>,
+    pub version: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl<'r> FromRow<'r, PgRow> for LoanPersistenceModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            account_id: row.try_get("account_id")?,
+            kind: row.try_get("kind")?,
+            title: row.try_get("title")?,
+            note: row.try_get("note")?,
+            status: row.try_get("status")?,
+            cancellation_reason: row.try_get("cancellation_reason")?,
+            version: row.try_get("version")?,
+            created_at_ms: row.try_get("created_at_ms")?,
+            updated_at_ms: row.try_get("updated_at_ms")?,
+        })
+    }
+}
+
+pub struct LoanLineModel {
+    pub id: Uuid,
+    pub book_id: Uuid,
+    pub copies: i64,
+    pub fine_amount_minor: i64,
+    pub fine_currency: String,
+}
+
+impl<'r> FromRow<'r, PgRow> for LoanLineModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            book_id: row.try_get("book_id")?,
+            copies: row.try_get("copies")?,
+            fine_amount_minor: row.try_get("fine_amount_minor")?,
+            fine_currency: row.try_get("fine_currency")?,
+        })
+    }
+}
+
+// The root needs its line rows to become a Loan, so the conversion is a fallible to_domain over
+// both, through the repository's one path (LoanPersistenceFactory::from_persistence): a row the
+// domain cannot read is RepositoryError::Unavailable, never a panic
+impl LoanPersistenceModel {
+    pub fn to_domain(self, lines: Vec<LoanLineModel>) -> Result<Loan, RepositoryError> {
+        let items = lines
+            .into_iter()
+            .map(LoanPersistenceFactory::item_from_persistence)
+            .collect::<Result<Vec<LoanItem>, RepositoryError>>()?;
+        LoanPersistenceFactory::from_persistence(self, items)
+    }
+}
+"""

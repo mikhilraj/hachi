@@ -1,0 +1,173 @@
+# ============================================================
+# DESIGN RULE: Observation is the view-model mechanism
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.6, section 4.1,
+# section 5.3, section 7.2, section 8; D7; the blueprint's section 7.2 rule keys.
+# The scope: binds = ["macos-app"]; the cross-target naming rule is cited by path.
+
+[metadata]
+rule_id = "observation"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+binds = ["macos-app"]
+
+[rule]
+name = "Observation is the view-model mechanism"
+description = """
+A view model is @Observable @MainActor final class. It owns private(set) var state, exposes one
+func onEvent(_:) as the mutating entry point and one var effects: AsyncStream<{Screen}UiEffect>.
+The Route owns the model with @State and rebuilds nothing. Observation is the only change
+mechanism: no ObservableObject, no @Published, no @EnvironmentObject, no objectWillChange and no
+Combine pipeline. The state is Equatable so a re-render skips an equal value.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+]
+
+[view_model]
+class_form = "@Observable @MainActor final class {Screen}ViewModel"
+state = "private(set) var state: {Screen}UiState"
+event = "func onEvent(_ event: {Screen}UiEvent) async; the only mutating entry point"
+effects = "var effects: AsyncStream<{Screen}UiEffect>; one continuation, one consumer"
+init = "every surface and port is a let set in init; no property wrapper and no service locator"
+no_business_state = "the model holds no surface's internal state; the SDK's state is read, not copied"
+equatable = "the state is Equatable and Sendable"
+
+[ownership]
+route_owns_model = "the Route uses @State private var model and @State(initialValue:) or a lazy initializer; the model's lifetime is the view's"
+no_environment = "the model is passed explicitly; @EnvironmentObject is banned"
+binding = "@Bindable is allowed on a child view's local binding to a model property; a feature never publishes a mutable global"
+no_singleton = "no static shared model, no AppState singleton and no global store"
+
+[forbidden]
+observable_object = "ObservableObject, @Published, objectWillChange and @StateObject"
+combine = "Combine for new code; an AsyncSequence is the stream"
+environment_object = "EnvironmentObject and @EnvironmentObject"
+property_wrapper_injection = "@Injected, @Dependency and a custom property wrapper that resolves a surface"
+
+[invariant]
+statement = """
+An ObservableObject, a @Published, a Combine pipeline or a model that mutates from outside onEvent
+is a defect.
+"""
+
+[enforcement]
+compliance_scan = "Read every ViewModels file and every @Observable type. Report ObservableObject, @Published, @EnvironmentObject, a Combine import, a second mutating entry and a state that is not Equatable. Report the file and line."
+architecture_tests = "ViewModelTestCoverageTests checks for companion suites covering view model transitions"
+review = "a model with two mutation paths is split, not documented"
+
+[quick_check]
+check = """
+✅ Is every view model @Observable @MainActor final class?
+✅ Is state private(set) var and Equatable?
+✅ Is onEvent the only mutating entry point?
+✅ Is effects a single-consumer AsyncStream?
+✅ Is ObservableObject absent?
+"""
+
+[example]
+code = '''
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
+
+@Observable @MainActor
+final class RenewalDetailViewModel {
+    private(set) var state: RenewalDetailUiState = .loading
+    private(set) var banner: UiText?
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+    private let effectStream: AsyncStream<RenewalDetailUiEffect>
+    private let continuation: AsyncStream<RenewalDetailUiEffect>.Continuation
+    private let id: ApprovalId
+    private let renewal: Approvals
+    private let mapper: RenewalReviewUiMapper
+    private let messages: ErrorMessageMapper
+    private let logger: Logger
+
+    init(
+        id: ApprovalId,
+        renewal: Approvals,
+        mapper: RenewalReviewUiMapper,
+        messages: ErrorMessageMapper,
+        logger: Logger,
+    ) {
+        self.id = id
+        self.renewal = renewal
+        self.mapper = mapper
+        self.messages = messages
+        self.logger = logger
+        (effectStream, continuation) = AsyncStream.makeStream(of: RenewalDetailUiEffect.self)
+    }
+
+    deinit {
+        continuation.finish()
+    }
+
+    func onEvent(_ event: RenewalDetailUiEvent) async {
+        switch event {
+        case .appeared, .retryClicked:
+            await load()
+        case .reviewAcknowledged:
+            guard case .review(let model, _) = state else { return }
+            state = .review(model, acknowledged: true)
+        case .approveConfirmed:
+            guard case .review(_, true) = state else { return }
+            await decide { try await renewal.approveStep(id) }
+        case .denyClicked:
+            guard case .review = state else { return }
+            await decide { try await renewal.denyStep(id) }
+        case .closeClicked:
+            continuation.yield(.dismiss)
+        case .bannerShown(let message):
+            banner = message
+        }
+    }
+
+    func load() async {
+        do {
+            try Task.checkCancellation()
+            let approvals = try await renewal.listApprovals()
+            try Task.checkCancellation()
+            guard let approval = approvals.first(where: { $0.approvalId == id }) else {
+                state = .empty
+                return
+            }
+            state = .review(mapper.map(approval), acknowledged: false)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error, event: .featureActionFailed)
+        }
+    }
+
+    private func decide(_ call: () async throws -> ApprovalOutcome) async {
+        state = .submitting
+        do {
+            state = .decided(try await call())
+            continuation.yield(.dismiss)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error, event: .signOffSubmitted)
+        }
+    }
+
+    private func fail(_ error: Error, event: LogEvents) {
+        guard let sdkError = error as? SdkError else {
+            state = .failed(message: CoreUIStrings.genericError, retryable: false)
+            return
+        }
+        logger.log(event, [.errorCode(sdkError.code)])
+        state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)
+    }
+}
+'''

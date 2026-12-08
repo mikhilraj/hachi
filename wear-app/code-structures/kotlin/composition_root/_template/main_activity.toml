@@ -1,0 +1,844 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "composition_root"
+role = "activity"
+layer = "composition_root"
+description = """
+`MainActivity.kt` and `navigation/IntentRouting.kt` in `{project_package}.wear.app`: the one activity
+of the watch and the router for a tile or notification tap. The activity is an `AppCompatActivity`
+for the AppCompat per-app-language delegate below API 33 (the L-58 mechanism), starts the core once,
+signed-out, sets the root composable and lets the auth gate drive the SDK's pairing and device-code
+methods. The SDK restores its own stored token at start, so the watch passes no `deviceToken`;
+`isWear = true` is the watch's one config (`wear-app.md` §9a.9, S-52). `IntentRouting` accepts ids only:
+a tile tap carries `topLoanId`, a notification carries its `RunId` or `LoanId`, and no extra is a
+URL, a payload or a token.
+"""
+kotlin_type = "class (Activity) + object (intent routing)"
+file_pattern = "MainActivity.kt, navigation/IntentRouting.kt"
+source_set = "main"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+ktlint_style = "official"
+editorconfig = "android/.editorconfig: ktlint_code_style = ktlint_official, max_line_length = 100 and ktlint_function_naming_ignore_when_annotated_with = Composable, so a PascalCase @Composable passes standard:function-naming"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+comment_style = "kdoc"
+comment_before_each_method = true
+no_business_logic = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "public"
+name_pattern = "MainActivity, IntentRouting"
+mutability = "immutable"         # the activity holds no mutable state of its own
+body = """
+@AndroidEntryPoint
+public class MainActivity : AppCompatActivity() {
+
+    @Inject lateinit var sdk: {Project}Sdk
+    @Inject lateinit var logger: Logger
+
+    private var launchRequest by mutableStateOf<WearLaunchRequest?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        // The one SDK start: signed-out; guarded so Activity recreation never triggers Conflict.
+        if (!sdk.isInitialized) {
+            when (
+                val result = sdk.initialize(
+                    this,
+                    SdkConfig(
+                        hostAppVersion = BuildConfig.VERSION_NAME,
+                        languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag())
+                            .getOrElse {
+                                LanguageTag.parse("en-GB").getOrElse {
+                                    error("Invalid default language tag")
+                                }
+                            },
+                        isWear = true,
+                    ),
+                )
+            ) {
+                is Outcome.Ok -> Unit
+                is Outcome.Err -> logger.error(
+                    LogEvents.SDK_INIT_FAILED,
+                    WearLogField.ErrorCode(result.error.code),
+                )
+            }
+        }
+        launchRequest = IntentRouting.route(intent)
+        setContent {
+            {Project}WearApp(
+                appState = rememberWearAppState(),
+                launchRequest = launchRequest,
+                onLaunchRequestHandled = ::onLaunchRequestHandled,
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        IntentRouting.route(intent)?.let { launchRequest = it }
+    }
+
+    private fun onLaunchRequestHandled() {
+        launchRequest = null
+        setIntent(IntentRouting.withoutRoutingExtras(intent))
+    }
+}
+
+public sealed interface WearLaunchRequest {
+    public data class OpenRun(public val runId: RunId) : WearLaunchRequest
+    public data class OpenLoan(public val loanId: LoanId) : WearLaunchRequest
+    public data class OpenSurface(public val destination: WearDestination) : WearLaunchRequest
+}
+
+internal object IntentRouting {
+
+    private const val SURFACE_LOANS: String = "loans"
+    private const val SURFACE_RENEWALS: String = "renewals"
+    private const val SURFACE_DESK: String = "desk"
+
+    fun route(intent: Intent?): WearLaunchRequest? {
+        if (intent == null) return null
+        intent.getStringExtra(NotificationExtras.EXTRA_RUN_ID)?.let { raw ->
+            when (val parsed = RunId.parse(raw)) {
+                is Outcome.Ok -> return WearLaunchRequest.OpenRun(parsed.value)
+                is Outcome.Err -> Unit
+            }
+        }
+        intent.getStringExtra(NotificationExtras.EXTRA_TASK_ID)?.let { raw ->
+            when (val parsed = LoanId.parse(raw)) {
+                is Outcome.Ok -> return WearLaunchRequest.OpenLoan(parsed.value)
+                is Outcome.Err -> Unit
+            }
+        }
+        val surface = intent.getStringExtra(NotificationExtras.EXTRA_ALERT_SURFACE) ?: return null
+        return WearLaunchRequest.OpenSurface(
+            when (surface) {
+                SURFACE_LOANS -> WearDestination.LOANS
+                SURFACE_RENEWALS -> WearDestination.RENEWALS
+                SURFACE_DESK -> WearDestination.DESK
+                else -> WearDestination.LOANS
+            },
+        )
+    }
+
+    fun withoutRoutingExtras(intent: Intent): Intent =
+        Intent(intent).apply {
+            removeExtra(NotificationExtras.EXTRA_RUN_ID)
+            removeExtra(NotificationExtras.EXTRA_TASK_ID)
+            removeExtra(NotificationExtras.EXTRA_ALERT_SURFACE)
+        }
+}
+"""
+notes = """
+The activity has one injected field, the SDK object, because it is the one place the core starts.
+`onCreate` starts the core once, signed-out, and composes the root; it holds no navigation
+state and no screen. A second `initialize` call or an SDK start in the application is the defect
+`WearSdkAccessTest` looks for. `IntentRouting` is an object of pure functions: it reads the intent's
+extras keys, validates each id as a kernel id and returns one sealed `WearLaunchRequest` (or null),
+accepting no other payload. `onCreate` and `onNewIntent` both call it, so the launch intent and every
+later tap pass the same validator. The activity retains the one request in Compose state until the
+root's nav host, which exists only behind the auth gate, navigates to it and calls back; the activity
+then forgets it and strips the routing extras from its current intent, so recreation never replays
+a consumed request and an unconsumed one survives recreation.
+
+The single start carries `SdkConfig.isWear = true`, the flag that makes `KioskController` answer
+`Unsupported` and the manifest overlay remove the phone-only components (`wear-app.md` §9a.9, S-52).
+It carries no `deviceToken`: the SDK restores its own stored token at start, so the watch never sees
+or passes one. A token that arrives later over the Data Layer is adopted through
+`Account.adoptCompanionToken`, never by a second `initialize`.
+"""
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+[annotations]
+standard = []
+compose = []
+hilt = ["@AndroidEntryPoint", "@Inject"]
+serialization = []
+opt_in = []
+notes = """
+`@AndroidEntryPoint` is the activity's only class annotation; the SDK object is field-injected
+because the activity is platform-constructed. `IntentRouting` takes none: it is a pure object.
+"""
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+[properties]
+visibility = "private for the activity's state; internal for the routing keys"
+mutability = "lateinit var for the two injected fields; one private Compose state var for the retained launch request"
+sdk = "lateinit var sdk: {Project}Sdk and lateinit var logger: Logger - used only for the guarded one-time initialize and logging synchronous Err"
+extras = "the tile and notification extras keys come from :sdk:runtime constants; no key is spelled inline"
+launch_request = "private var launchRequest by mutableStateOf<WearLaunchRequest?>(null) - the validated tap the shell has not consumed; set by onCreate and onNewIntent through IntentRouting.route, cleared by onLaunchRequestHandled"
+notes = """
+The activity's one var of its own is the retained launch request. The intent's data is validated by
+`IntentRouting` in `onCreate` and `onNewIntent` and handed to the root; the nav host consumes it once
+the auth gate and navigation are ready. Across recreation the activity re-reads its current intent,
+whose routing extras are removed once a request is consumed, so the nav state lives in
+`{Project}WearAppState` and a request is opened exactly once.
+"""
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "platform-constructed; no constructor parameter"
+
+[[methods.common]]
+name = "onCreate"
+visibility = "public"
+signature = "override fun onCreate(savedInstanceState: Bundle?)"
+description = "Enables edge-to-edge, starts the SDK once signed-out with BuildConfig.VERSION_NAME, routes the launch intent through IntentRouting.route and sets the root composable with the retained request"
+
+[[methods.common]]
+name = "onNewIntent"
+visibility = "public"
+signature = "override fun onNewIntent(intent: Intent)"
+description = "Sets the new intent and routes it through the same IntentRouting.route validator; a valid request replaces the pending one"
+
+[[methods.common]]
+name = "route"
+visibility = "internal"
+signature = "fun route(intent: Intent?): WearLaunchRequest?"
+description = "Validates untrusted intent extras via RunId.parse/LoanId.parse and the EXTRA_ALERT_SURFACE table and returns one WearLaunchRequest (run first, then loan, then surface); null when the intent carries no valid extra"
+
+[[methods.common]]
+name = "withoutRoutingExtras"
+visibility = "internal"
+signature = "fun withoutRoutingExtras(intent: Intent): Intent"
+description = "A copy of the intent without the three routing extras; the activity sets it once the nav host consumed the request, so recreation never replays it"
+
+# ============================================================
+# WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
+# ============================================================
+[params]
+window = "enableEdgeToEdge(); the theme draws the black background and the scaffold applies the insets"
+locale = "AppCompatDelegate.setApplicationLocales is offered through the shell's language control; the activity is AppCompatActivity so the delegate exists below API 33 (L-58)"
+sdk_start = "sdk.initialize(this, SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true)); exactly once, signed-out, in onCreate; no deviceToken, because the SDK restores its own stored token (S-52)"
+root = "setContent { {Project}WearApp(appState = rememberWearAppState()) }"
+auth_gate = "the root composable renders the gate from {Project}WearAppState; the activity never branches on auth state"
+notes = """
+The four parameters are the activity's whole contract. It does not collect the SDK state, does not
+decide whether to show a screen and does not route a deep link beyond the two id extras. The
+activity is recreated by the platform; `rememberWearAppState` rebuilds the nav state from the SDK
+and the preferences.
+"""
+
+# ============================================================
+# INTENT ROUTING (part of main_activity)
+# ============================================================
+[intent_routing]
+accepted = [
+    "tile tap: EXTRA_TASK_ID (a LoanId) and EXTRA_ALERT_SURFACE (the surface name); both optional",
+    "notification tap: EXTRA_RUN_ID (a RunId) and EXTRA_TASK_ID; the ongoing notification's action",
+]
+rejected = "every other extra, a data URI, a URL, a token, a payload object and an intent from another package without the app's signature"
+trust_boundary = "only the launcher activity is exported; the tile and notification intents are explicit and package-scoped; an id is validated as a kernel id before it is used"
+extras_source = "the keys are constants in :sdk:runtime, imported by both the sender and this router; the watch never spells one inline"
+no_deep_link = "no deep link, no URL and no path routing: the watch opens from a tile or a notification and nothing else"
+both_paths = "onCreate (the launch intent) and onNewIntent (every later tap) call the same IntentRouting.route; the activity retains the WearLaunchRequest until the root's nav host, behind the auth gate, navigates to it and calls back, then strips the extras: a run opens the renewals queue, a loan its detail, a surface its list"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "@AndroidEntryPoint; field injection of the SDK object only"
+provided_in = ":wear:app/di/SdkModule provides the surfaces and state; the SDK object is the one thing the activity injects directly, for the start"
+notes = """
+The activity injects the SDK object because §3.3 use 1 is the start. Everything else the shell needs
+is injected into the ViewModels, the app state or the services. The activity never injects a surface,
+a repository or a feature.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = []
+compose = [
+    "androidx.activity.compose.setContent",
+    "androidx.activity.enableEdgeToEdge",
+    "androidx.compose.runtime.getValue",
+    "androidx.compose.runtime.mutableStateOf",
+    "androidx.compose.runtime.setValue",
+]
+first_party = [
+    "{project_package}.sdk.NotificationExtras",
+    "{project_package}.sdk.kernel.models.types.identifiers.LoanId",
+    "{project_package}.sdk.kernel.models.types.identifiers.RunId",
+    "{project_package}.sdk.kernel.models.types.primitives.LanguageTag",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.kernel.models.types.results.getOrElse",
+    "{project_package}.sdk.shared.common.api.params.SdkConfig",
+    "{project_package}.sdk.{Project}Sdk",
+    "{project_package}.wear.BuildConfig",
+    "{project_package}.wear.app.navigation.IntentRouting",
+    "{project_package}.wear.app.navigation.WearLaunchRequest",
+    "{project_package}.wear.app.ui.rememberWearAppState",
+    "{project_package}.wear.app.ui.{Project}WearApp",
+    "{project_package}.wear.core.common.logging.LogEvents",
+    "{project_package}.wear.core.common.logging.Logger",
+    "{project_package}.wear.core.common.logging.WearLogField",
+    "{project_package}.wear.core.preferences.WearDestination",
+]
+external = [
+    "android.content.Intent",
+    "android.os.Bundle",
+    "androidx.appcompat.app.AppCompatActivity",
+    "dagger.hilt.android.AndroidEntryPoint",
+    "java.util.Locale",
+    "javax.inject.Inject",
+]
+forbidden = [
+    "a second SDK initialize call",
+    "{project_package}.wear.feature.* (the shell composes features, the activity does not)",
+    "a deep link, a URL or a data URI",
+    "a token, a payload object or a JSON extra",
+]
+notes = """
+The activity imports the root composable, the SDK object and config, the router and its sealed
+`WearLaunchRequest`; the router imports the two id types it validates and the SDK's extras keys. It imports no feature and no surface: the shell's root does the composition.
+"""
+
+[imports.rules]
+sdk_start = "the SDK object and SdkConfig are imported only here; no other file calls initialize"
+routing = "the extras keys come from :sdk:runtime; the router imports the two id types it validates"
+no_feature = "the activity imports the shell's root composable, never a feature's screen"
+no_payload = "an extra is an id or a destination name, never a URL, a token or an object"
+
+[imports.ordering]
+groups = ["all"]
+grouping = "one lexicographic block"
+sort = "lexicographic"
+java_last = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/composition_root/_composition_root_rules.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/auth.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/background-work.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/localization.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["file", "class", "method", "function", "inline-property"]
+file_roles = ["activity", "intent_routing"]
+sections = [
+    "Purpose (minimum 80 words)",
+    "Window & Locale Set-up (edge-to-edge, the black theme and the AppCompat delegate)",
+    "SDK Start (the one call, signed-out, the SDK's own token restore and the error path)",
+    "Auth Gate (what the shell renders and what the activity leaves to it)",
+    "Accepted Intents (one entry per accepted extra and what it opens)",
+    "Trust Boundary (which components are exported and why an id is safe)",
+]
+notes = """
+`SDK Start:` is checked against §3.3 use 1 and against the one `initialize` call in the module.
+`Accepted Intents:` and `Trust Boundary:` belong to `IntentRouting`; the activity's other sections
+describe the window and the gate. The activity never branches on auth state: the root composable
+does, and the header says so.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/MainActivity.kt
+/*
+# Main Activity
+The watch's one activity. It is an AppCompatActivity so the AppCompat per-app-language delegate
+exists below API 33, it starts the core once signed-out, and it sets the root composable. Both the
+launch intent and every later intent pass through `IntentRouting.route`; the validated request is
+retained until the shell's auth gate and nav host are ready, then consumed exactly once. The auth
+gate is the root's, not the activity's.
+
+## Window & Locale Set-up
+Edge-to-edge is enabled; the black theme draws the window and the scaffold applies the insets. The
+AppCompat delegate lets the shell change the UI locale, and AGP generates the locale config.
+
+## SDK Start
+One `sdk.initialize` call in `onCreate`, signed-out, guarded by `isInitialized` so a recreated
+activity never starts it twice, with the build's version name.
+
+## Auth Gate
+The activity leaves it to `{Project}WearApp`, which gates on the SDK-backed session check and shows
+the pairing gate only when the SDK reports the member signed out.
+
+## Architecture Layer: Composition root
+Composition root: the one activity and the SDK start.
+
+## Bounded Context: app
+app
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dagger.hilt.android.AndroidEntryPoint
+import {project_package}.sdk.{Project}Sdk
+import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.getOrElse
+import {project_package}.sdk.shared.common.api.params.SdkConfig
+import {project_package}.wear.BuildConfig
+import {project_package}.wear.app.navigation.IntentRouting
+import {project_package}.wear.app.navigation.WearLaunchRequest
+import {project_package}.wear.app.ui.{Project}WearApp
+import {project_package}.wear.app.ui.rememberWearAppState
+import {project_package}.wear.core.common.logging.LogEvents
+import {project_package}.wear.core.common.logging.Logger
+import {project_package}.wear.core.common.logging.WearLogField
+import java.util.Locale
+import javax.inject.Inject
+
+/**
+ * The watch's launcher activity.
+ *
+ * Purpose: Starts the app in the one order that is safe. It starts the core exactly once,
+ * signed-out, with the build's version name as `hostAppVersion`, which the convention plugin sets
+ * from the shared catalog, so the SDK's validator never sees an empty version. It routes the launch
+ * intent and every later intent through `IntentRouting.route` and retains the one validated
+ * request until the shell can navigate, then forgets it. The start carries
+ * `SdkConfig.isWear = true` (S-52); the SDK restores its own stored token, so the watch passes no
+ * `deviceToken`. The activity is an `AppCompatActivity` for the per-app-language delegate (L-58).
+ *
+ * Wiring:
+ * - `sdk`: the SDK entry object, field-injected for the one guarded start
+ * - `logger`: the app logger, which records a synchronous start failure by code
+ *
+ * Provides:
+ * - The root composition: `{Project}WearApp` with the remembered app state
+ * - The retained launch request, consumed once by the nav host
+ *
+ * State Held:
+ * - `launchRequest`: the validated tile or notification request not yet consumed
+ *
+ * Lifecycle: Created by the platform; a recreation re-reads its intent, whose routing extras are
+ * removed once consumed, so an unconsumed request survives recreation and a consumed one never
+ * repeats.
+ *
+ * Threading: Main thread only: the platform calls every override there, and the SDK start returns
+ * synchronously after moving its own work off the main thread.
+ *
+ * Implements: N/A
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+@AndroidEntryPoint
+public class MainActivity : AppCompatActivity() {
+    /** The SDK entry object Hilt injects; read only by the one guarded start in onCreate. */
+    @Inject lateinit var sdk: {Project}Sdk
+
+    /** The app logger Hilt injects; it records a synchronous SDK start failure by its code. */
+    @Inject lateinit var logger: Logger
+
+    /** The validated tap request the shell has not consumed yet; null when there is none. */
+    private var launchRequest by mutableStateOf<WearLaunchRequest?>(null)
+
+    /**
+     * Starts the core once, routes the launch intent and sets the root composition.
+     *
+     * Purpose: The activity's one start-up path. It enables edge-to-edge, starts the SDK exactly
+     * once with the build's version name and the device language, logging a synchronous failure by
+     * code, then routes the launch intent through the same validator `onNewIntent` uses and sets
+     * the root composable with the retained request and the callback that consumes it once.
+     *
+     * Parameters:
+     * - `savedInstanceState`: the platform's saved state; the activity keeps nothing in it
+     *
+     * Returns: Unit; the platform drives the rest of the lifecycle.
+     *
+     * State Changes: Starts the SDK when it is not started and sets `launchRequest`.
+     *
+     * Threading: Main thread, called by the platform.
+     *
+     * Errors: A synchronous start `Err` is logged by code; the gate shows the failure state.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        // The one SDK start: signed-out; guarded against Activity recreation (e.g. locale change).
+        if (!sdk.isInitialized) {
+            when (
+                val result =
+                    sdk.initialize(
+                        this,
+                        SdkConfig(
+                            hostAppVersion = BuildConfig.VERSION_NAME,
+                            languageTag =
+                                LanguageTag
+                                    .parse(Locale.getDefault().toLanguageTag())
+                                    .getOrElse {
+                                        LanguageTag.parse("en-GB").getOrElse {
+                                            error("Invalid default language tag")
+                                        }
+                                    },
+                            isWear = true,
+                        ),
+                    )
+            ) {
+                is Outcome.Ok -> Unit
+                is Outcome.Err ->
+                    logger.error(
+                        LogEvents.SDK_INIT_FAILED,
+                        WearLogField.ErrorCode(result.error.code),
+                    )
+            }
+        }
+
+        launchRequest = IntentRouting.route(intent)
+        setContent {
+            {Project}WearApp(
+                appState = rememberWearAppState(),
+                launchRequest = launchRequest,
+                onLaunchRequestHandled = ::onLaunchRequestHandled,
+            )
+        }
+    }
+
+    /**
+     * Routes a tap that reaches the running activity through the same validator.
+     *
+     * Purpose: A tile or notification tap on a running watch arrives here instead of `onCreate`.
+     * The intent becomes the activity's current intent and passes through `IntentRouting.route`,
+     * the same validator the launch intent used; a valid request replaces any pending one and waits
+     * for the shell, and an intent without a valid extra leaves the pending request untouched.
+     *
+     * Parameters:
+     * - `intent`: the new intent the platform delivered to the single activity
+     *
+     * Returns: Unit; the composition reads the new request from state.
+     *
+     * State Changes: Replaces the current intent and, when it is valid, `launchRequest`.
+     *
+     * Threading: Main thread, called by the platform.
+     *
+     * Errors: None; an invalid or foreign extra is ignored by the validator.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        IntentRouting.route(intent)?.let { launchRequest = it }
+    }
+
+    /** Forgets the consumed request and strips its extras so a recreation cannot replay it. */
+    private fun onLaunchRequestHandled() {
+        launchRequest = null
+        setIntent(IntentRouting.withoutRoutingExtras(intent))
+    }
+}
+
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/navigation/IntentRouting.kt
+/*
+# Intent Routing
+The tile and notification tap validator. It reads three extras whose keys come from `:sdk:runtime`,
+validates each id as a kernel id, and returns one sealed `WearLaunchRequest`: a run, a loan or a
+top-level surface. `MainActivity` sends both its launch intent and every later intent through it,
+retains the result until the shell is ready and then strips the extras, so a request opens its
+destination exactly once. No URL, token or payload object is ever read.
+
+## Accepted Intents
+- `EXTRA_RUN_ID`: a run id from the ongoing notification; opens the renewals queue
+- `EXTRA_TASK_ID`: a loan id from the tile or a notification; opens that loan's detail
+- `EXTRA_ALERT_SURFACE`: a surface name from the tile; an unknown name opens the loans list
+
+## Trust Boundary
+Only the launcher activity is exported; the tile and notification intents are explicit and
+package-scoped, and every id is parsed as a kernel id before use, so a foreign app cannot steer the
+watch to an arbitrary destination.
+
+## Architecture Layer: Composition root
+Composition root: the shell's intent validator.
+
+## Bounded Context: app
+app
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.navigation
+
+import android.content.Intent
+import {project_package}.sdk.NotificationExtras
+import {project_package}.sdk.kernel.models.types.identifiers.LoanId
+import {project_package}.sdk.kernel.models.types.identifiers.RunId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.wear.core.preferences.WearDestination
+
+/**
+ * The one validated destination a tile or notification tap asks for.
+ *
+ * Purpose: The closed set of requests `IntentRouting.route` can return. A request carries only a
+ * kernel id or a top-level destination, never a URL, a token or a payload, and it exists only after
+ * the id parsed as a kernel id. `MainActivity` retains one request until the shell's auth gate and
+ * nav host are ready, and the nav host turns it into exactly one navigation, so a tap made while
+ * the watch is signed out still opens its destination after sign-in.
+ *
+ * Variants:
+ * - `OpenRun`: the validated run id of the watch-started run the notification showed
+ * - `OpenLoan`: the validated loan id the tile or a notification named
+ * - `OpenSurface`: the top-level destination the tile named, loans by default
+ *
+ * Trust Boundary: Every variant is built only by `IntentRouting.route` from parsed kernel ids or a
+ * fixed surface table, so a crafted extra cannot reach a destination the router does not list.
+ *
+ * Stability: Sealed with `data class` variants, so the nav host's `when` is exhaustive and a new
+ * request kind fails the build until the host handles it.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+public sealed interface WearLaunchRequest {
+    /** The ongoing notification's run: carries the RunId; the host opens the renewals queue. */
+    public data class OpenRun(
+        public val runId: RunId,
+    ) : WearLaunchRequest
+
+    /** A tapped loan: carries the validated LoanId; the host opens that loan's detail screen. */
+    public data class OpenLoan(
+        public val loanId: LoanId,
+    ) : WearLaunchRequest
+
+    /** A tile without a loan: carries the WearDestination; the host opens that top-level list. */
+    public data class OpenSurface(
+        public val destination: WearDestination,
+    ) : WearLaunchRequest
+}
+
+/**
+ * Turns a tile or notification tap into one validated launch request.
+ *
+ * Purpose: A tap is the only entry besides the launcher, and it may carry a run whose notification
+ * was tapped, a loan to open or a surface to show. The router reads the three extras whose keys the
+ * SDK owns, validates each id's shape as a kernel id and returns one sealed request, or null when
+ * the intent carries nothing it accepts, so the shell falls back to its start surface. It never
+ * fetches anything: the destination reads its data from the SDK. The same router strips its own
+ * extras once a request is consumed, so the activity can never replay one.
+ *
+ * Wiring:
+ * - None: a pure object over the intent and the SDK's extras keys
+ *
+ * Provides:
+ * - `route(intent)`: the one validated request a tap carries, or null
+ * - `withoutRoutingExtras(intent)`: a copy of the intent with the three extras removed
+ *
+ * State Held:
+ * - None: every call reads only its argument
+ *
+ * Lifecycle: A process-wide object with no state, so it needs no creation, release or reset at
+ * run time.
+ *
+ * Threading: Pure functions, called on the main thread by the activity; safe on any thread.
+ *
+ * Implements: N/A
+ *
+ * Trust Boundary: Extras are untrusted; an id that does not parse is ignored, and an unknown
+ * surface name opens the loans list, never a destination the table does not name.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+internal object IntentRouting {
+    /** The tile's surface name for the loans list, also the default for an unknown name. */
+    private const val SURFACE_LOANS: String = "loans"
+
+    /** The tile's surface name for the renewals queue of approvals waiting for a sign-off. */
+    private const val SURFACE_RENEWALS: String = "renewals"
+
+    /** The tile's surface name for the desk queue of items the member's attention is needed on. */
+    private const val SURFACE_DESK: String = "desk"
+
+    /**
+     * Validates untrusted intent extras into one launch request; null when none is valid.
+     *
+     * Purpose: The one validator for both the launch intent and every later intent. A run id from
+     * the ongoing notification wins, then a loan id, then a surface name; each id must parse as a
+     * kernel id, and a surface outside the table opens the loans list. A missing or invalid extra
+     * yields null, so the shell shows its persisted start surface instead of a broken destination.
+     *
+     * Parameters:
+     * - `intent`: the launch or new intent the platform delivered, possibly null
+     *
+     * Returns: The validated request, or null when no accepted extra is present.
+     *
+     * State Changes: None; the router reads the intent's extras and changes nothing.
+     *
+     * Threading: Pure and non-suspending; called on the main thread.
+     *
+     * Errors: None thrown; an invalid id or a foreign extra is simply ignored.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    fun route(intent: Intent?): WearLaunchRequest? {
+        if (intent == null) return null
+        intent.getStringExtra(NotificationExtras.EXTRA_RUN_ID)?.let { raw ->
+            when (val parsed = RunId.parse(raw)) {
+                is Outcome.Ok -> return WearLaunchRequest.OpenRun(parsed.value)
+                is Outcome.Err -> Unit
+            }
+        }
+        intent.getStringExtra(NotificationExtras.EXTRA_TASK_ID)?.let { raw ->
+            when (val parsed = LoanId.parse(raw)) {
+                is Outcome.Ok -> return WearLaunchRequest.OpenLoan(parsed.value)
+                is Outcome.Err -> Unit
+            }
+        }
+        val surface = intent.getStringExtra(NotificationExtras.EXTRA_ALERT_SURFACE) ?: return null
+        val destination =
+            when (surface) {
+                SURFACE_LOANS -> WearDestination.LOANS
+                SURFACE_RENEWALS -> WearDestination.RENEWALS
+                SURFACE_DESK -> WearDestination.DESK
+                else -> WearDestination.LOANS
+            }
+        return WearLaunchRequest.OpenSurface(destination)
+    }
+
+    /**
+     * Returns a copy of the intent without the three routing extras.
+     *
+     * Purpose: Marks a request as consumed in the one place the platform keeps across recreation:
+     * the activity's current intent. After the nav host has navigated, the activity replaces its
+     * intent with this copy, so a configuration change that re-runs `onCreate` routes nothing and
+     * the same destination is never opened twice; every other extra is kept unchanged.
+     *
+     * Parameters:
+     * - `intent`: the activity's current intent whose request was just consumed
+     *
+     * Returns: A new intent without the run, task and surface extras.
+     *
+     * State Changes: None; the argument is copied and left unchanged.
+     *
+     * Threading: Pure and non-suspending; called on the main thread.
+     *
+     * Errors: None; removing an absent extra changes nothing and never throws.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+    fun withoutRoutingExtras(intent: Intent): Intent =
+        Intent(intent).apply {
+            removeExtra(NotificationExtras.EXTRA_RUN_ID)
+            removeExtra(NotificationExtras.EXTRA_TASK_ID)
+            removeExtra(NotificationExtras.EXTRA_ALERT_SURFACE)
+        }
+}
+"""

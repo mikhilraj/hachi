@@ -1,0 +1,127 @@
+# ============================================================
+# CROSS-CUTTING RULE: Panic Boundary
+# ============================================================
+# Applies to: abi (every exported function), verification (the panic test path)
+# Source: c-lib §7.2 panic-boundary, §4.1, §10 D11; _cross_target c-abi-contract [panic_boundary].
+# The contract owns the promise; this file states how c-lib checks that the Rust side keeps it.
+
+[metadata]
+rule_id = "panic-boundary"
+category = "error-handling"
+severity = "error"
+applies_to = ["abi", "verification"]
+version = "1.0.0"
+
+[rule]
+name = "Nothing unwinds across the C boundary"
+description = """
+Every export wraps its whole body in `catch_unwind` so no panic unwinds across `extern "C"`.
+Every status-returning export maps a caught panic to `{C_PREFIX}_STATUS_PANIC`.
+The non-status helpers also contain panics: `_core_free` and `_buf_free` return `void`,
+`_status_message` returns a static `const char *` and `_abi_version` returns `uint32_t`.
+An unwind that escapes an `extern "C"` function aborts the process on Rust 1.81 and later. The
+profiles that build `lib{project}_core` therefore keep `panic = "unwind"` (rust-sdk
+`build-profiles-and-size`), the boundary stays `extern "C"` and never `"C-unwind"`, and a C
+callback must not `longjmp` out of the callback. Hand-written C has no abort path at all.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# THE MECHANISM
+# ============================================================
+
+[mechanism]
+wrapper = "std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { ... })) around the whole body of every export."
+result = "Every export returns the value on Ok. On Err, every status-returning export returns {C_PREFIX}_STATUS_PANIC and publishes no partial output."
+out_parameters = "A panic can happen after an out-parameter is written; the export zeroes or leaves the out untouched on the panic path, so a host never reads a half-written result."
+detail = "The panic's payload is not put into status_message and not written into an event; the status is enough, and a message could carry user data."
+profile = "The building profile keeps panic = \"unwind\"; rust-sdk build-profiles-and-size owns it and c-lib cites it."
+abi = "The boundary is extern \"C\", never extern \"C-unwind\": there is no unwind to cross."
+callbacks = "A C callback must not longjmp or otherwise leave the stack abnormally; it returns normally to its caller."
+native = "Deferred hand-written C has no abort path: no exit, abort, assert, setjmp/longjmp or signal."
+
+[what_is_not_a_solution]
+test_only_export = "A debug-only panic export in the partner header is rejected (R2-3): no test-only symbol enters the header."
+debug_assert = "A debug_assert in C or an assert.h check is not a panic strategy; the harness reports a failure and the function returns a status."
+abort = "Turning the panic into abort would still crash the host; every export must contain the panic."
+swallow = "Catching a panic and returning OK is a violation: the caller must see that the operation failed."
+
+[checks]
+abi_smoke = "rust-sdk's cabi smoke tests cover catch_unwind behaviour without a test-only export (RS-2)."
+profile = "The release and debug profiles that build lib{project}_core are checked for panic = \"unwind\" (rust-sdk)."
+review = "A reviewer of shared-cabi-presentation checks that every #[unsafe(no_mangle)] extern \"C\" function's body is wrapped; the C side cannot check this from the header."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Can a panic reach the C host?"
+check = """
+✅ every export's body is inside catch_unwind(AssertUnwindSafe(...))
+✅ every status-returning export maps Err to {C_PREFIX}_STATUS_PANIC and publishes no partial output
+✅ the boundary is extern "C", never "C-unwind"
+✅ the building profile keeps panic = "unwind"
+✅ a C callback returns normally and never longjmps
+✅ no test-only panic export enters the header
+✅ deferred native C has no exit, abort, assert, setjmp/longjmp or signal
+❌ an export body outside the wrapper
+❌ a panic mapped to OK or to INTERNAL
+❌ panic = "abort" in the profile that builds the C library
+❌ a C callback that longjmps out
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ shared-cabi-presentation (Rust): this status-returning export maps a caught panic to PANIC. */
+/// @since 0.1.0
+///
+/// # Safety
+///
+/// `core` is NULL or a live handle from `{c_prefix}_core_new`.
+/// A non-NULL `request.ptr` is readable for `request.len` bytes during the call.
+/// `out_correlation_id` is NULL or valid for one write.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn {c_prefix}_core_create_task(
+    core: *mut {c_prefix}_core_t,
+    request: {c_prefix}_str_t,
+    out_correlation_id: *mut {c_prefix}_id_t,
+) -> {c_prefix}_status_t {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // validate, then delegate to the sdk; write out-parameters only on OK
+    }))
+    .unwrap_or({C_PREFIX}_STATUS_PANIC)
+}
+
+/* ✅ the C callback returns and unwinds nothing. */
+static {c_prefix}_status_t read_screen(void *user_data, {c_prefix}_bytes_t *out_tree) {
+    (void)user_data;
+    out_tree->ptr = (const uint8_t *)tree_json;
+    out_tree->len = tree_json_len;
+    return {C_PREFIX}_STATUS_OK;
+}
+
+/* ❌ a C callback that leaves the stack abnormally. */
+static {c_prefix}_status_t read_screen_bad(void *user_data, {c_prefix}_bytes_t *out_tree) {
+    if (user_data == NULL) {
+        longjmp(env, 1);              /* forbidden: no unwind may cross the boundary */
+    }
+    return {C_PREFIX}_STATUS_OK;
+}
+
+/* ❌ a body outside the wrapper, and a panic swallowed as OK. */
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {c_prefix}_core_run_status(...) -> {c_prefix}_status_t {
+    let _ = std::panic::catch_unwind(|| { ... });
+    {C_PREFIX}_STATUS_OK
+}
+'''

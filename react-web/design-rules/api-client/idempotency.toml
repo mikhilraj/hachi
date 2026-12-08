@@ -1,0 +1,103 @@
+# ============================================================
+# DESIGN RULE: Idempotency
+# ============================================================
+# Path: packages/api-client/src/ids/newIdempotencyKey.ts and every POST call (react-web.md section
+# 10.5; _cross_target wire-contract.toml [idempotency]). One key per logical operation, minted when
+# the user acts (or once by the client if the caller gave none), reused by every retry.
+
+[metadata]
+rule_id = "api-idempotency"
+layer = "packages"
+category = "api-client"
+severity = "error"
+applies_to = ["packages"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; the wire rule is cited by path"
+rust-backend = "section 9.3: web/ is a browser client; the backend stores the key"
+rust-sdk = "L-149: the sdk's offline queue mints the device key; the browser does not have one"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "Every POST carries a key minted once per logical operation"
+description = """
+Every POST carries an Idempotency-Key: a uuid minted with crypto.randomUUID() when the user acts,
+stored in the mutation's variables, and sent unchanged on every retry of that operation. When a
+caller supplies none, the one ApiClient mints it once before the first attempt and keeps it for
+every retry of that attempt; the retry policy never mints or replaces it. The backend keeps
+(device_id, key, body_hash) for 24 hours: the same key and body replay the stored response, and the
+same key with a different body is 409 IDEMPOTENCY_CONFLICT. A conflict is a bug report, never
+retried. A money-moving renewal or a top-up also writes the key into the ledger. The key is never
+minted in a render and never per attempt.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/observability.toml",
+  "../_cross_cutting/error-handling.toml",
+  "retries.toml",
+]
+
+[idempotency_rules]
+every_post = "Every POST carries an Idempotency-Key: the caller's, or one the ApiClient mints before the first attempt when none was supplied."
+mint_at_action = "The caller mints the key in the event handler that starts the operation, not in the mutation function and not in render; the ApiClient's fallback is the only other mint, before the first attempt."
+variables = "The key travels in the mutation's variables, so a retry, a re-render and a resubmission of the same operation reuse it."
+client_mints_once = "The ApiClient mints the fallback key once, before withRetry, and passes the same value into every attempt; the retry policy never mints or replaces one."
+same_body = "The body sent with a key never changes across retries; a changed body needs a new operation and a new key."
+conflict = "A 409 IDEMPOTENCY_CONFLICT is a bug report: show the reference id, log the event and never retry automatically."
+window = "The backend keeps the key for 24 hours; the client does not keep a key beyond the operation."
+money_moving = "Every write whose approval kind moves money, and every top-up, writes the key into the permanent ledger entry; the client still sends the same header."
+no_storage = "No key is written to browser storage; a reload abandons the operation and a new action mints a new key."
+
+[enforcement]
+test = "the test asserts one POST sends a key, a caller key is kept, a fallback key is minted once and reused by every retry, and a 409 is not retried."
+eslint = "a lint rule checks that feature mutation hooks pass a caller-minted idempotencyKey in variables; if a non-GET ApiClient.request call omits idempotencyKey, ApiClient mints one fallback key once before withRetry and reuses it across retries."
+review = "a key minted in render, a new key per attempt, a changed body or a retried 409 is blocking."
+
+[quick_check]
+check = """
+- Does every POST carry an Idempotency-Key?
+- Is the key minted when the user acts, or once by the client if the caller gave none?
+- Do all retries reuse the same key and the same body?
+- Is a 409 never retried?
+- Is no key written to browser storage?
+"""
+
+[example]
+code = '''
+// The user acts: mint the key once, with the correlation id.
+const variables: TakeOverLoanVariables = {
+  loanId,
+  idempotencyKey: crypto.randomUUID(),
+  correlationId: crypto.randomUUID(),
+};
+mutation.mutate(variables);
+
+// A retry of the operation reuses variables.idempotencyKey; a new action mints a new one.
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.5",
+  "_cross_target design-rules/contracts/wire-contract.toml [idempotency]",
+  "retries.toml",
+]
+do = [
+  "mint the key at the user action",
+  "keep it in the mutation variables",
+  "treat a 409 as a bug report",
+]
+never = [
+  "mint a key in mutationFn or render",
+  "change the body under the same key",
+  "retry a 409",
+]

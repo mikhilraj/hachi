@@ -1,0 +1,157 @@
+# ============================================================
+# DESIGN RULE: Command errors
+# ============================================================
+# Applies to: crates/shell/presentation/src/commands/error.rs.
+# Source: desktop.md section 3 rule 9, section 4 row 4, section 7.2.
+
+[metadata]
+rule_id = "command-errors"
+layer = "commands"
+category = "errors"
+severity = "error"
+applies_to = ["commands", "ipc"]
+version = "1.0.0"
+
+[rule]
+name = "One IpcError, one mapping table, one allow-listed detail set"
+description = """
+commands/error.rs owns the shell's outward error. IpcError has a code, a correlation id and a
+details map. One From<ShellError> impl (covering CoreError, PlatformError and TrayError through
+shell-application without commands importing shell-domain or shared-platform-domain; S-66) and one
+From<ValidationError> impl build it. The four shell-local codes are declared in one table. The
+mapping never forwards a server message, a stack trace, a token, a payload or user text.
+ipc/errors.rs serializes the same values as ErrorPayload, and the UI maps the code to its
+localized message.
+"""
+
+[cross_cutting]
+inherit_from = ["_commands_layer_rules.toml"]
+must_read = [
+  "../_cross_cutting/error-handling/ipc-errors.toml",
+  "../_cross_cutting/error-handling/core-errors-and-propagation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]
+
+[type]
+shape = "IpcError { code: IpcErrorCode, correlation_id: Option<CorrelationId>, details: Details }"
+code = "IpcErrorCode is an internal enum over the registry string and the four shell-local codes (never deriving serde directly; serialized as a flat string via IpcError -> ErrorPayload)"
+details = "Details is a BTreeMap<DetailKey, DetailValue>; DetailKey is an enum of the five allowed keys, not a String, and DetailValue formats to JSON strings in ErrorPayload.details (BTreeMap<String, String>)"
+constructors = ["IpcError::new(code)", "with_correlation(id)", "detail(key, value)"]
+display = "Display is the code and the correlation id; Debug redacts a value that could be a secret"
+
+[mapping]
+"ShellError::Core(CoreError::Unavailable { .. })" = "CORE_UNAVAILABLE (forwards correlation_id when present)"
+"ShellError::Core(CoreError::Incompatible { .. })" = "CORE_INCOMPATIBLE"
+"ShellError::Core(CoreError::InvalidArgument { code, field })" = "the ABI's registry code verbatim (for example INVALID_CONFIG) with field; VALIDATION_FAILED with field only when the ABI supplied no code"
+"ShellError::Core(CoreError::Conflict { .. })" = "REENTRANT_CALL (forwards correlation_id when present)"
+"ShellError::Core(CoreError::Internal { code, .. })" = "the registry code kept verbatim (forwards correlation_id when present)"
+"ShellError::Tray(TrayError::InvalidLabel)" = "VALIDATION_FAILED with field only"
+"ShellError::Platform(_) | ShellError::Tray(TrayError::Unavailable)" = "PLATFORM_UNAVAILABLE (pure ShellError conversion in commands/error.rs; no OS details or additional log record, S-66)"
+"ValidationError" = "VALIDATION_FAILED with field only"
+registry_code = "a code from {c_prefix}_last_error_detail is kept verbatim, never remapped"
+
+[desktop_codes]
+CORE_UNAVAILABLE = "the core is not answering or _new failed"
+CORE_INCOMPATIBLE = "the ABI version differs from EXPECTED_ABI_VERSION"
+IPC_VERSION_MISMATCH = "the UI's DESKTOP_IPC_VERSION differs from the shell's"
+PLATFORM_UNAVAILABLE = "the keyring, notification service or autostart entry is missing"
+rule = "these four are shell-local and do not enter the shared registry"
+
+[details]
+allowed = ["field", "expected", "actual", "retry_after_s", "correlation_id"]
+field = "the invalid field's name, never its value"
+expected = "a bound or an enum name"
+actual = "a count or an enum name"
+retry_after_s = "integer seconds from the core's outcome, serialized as a decimal JSON string in ErrorPayload.details (BTreeMap<String, String>)"
+correlation_id = "the same id the envelope carries"
+never = ["a message", "a stack trace", "a token or key", "a payload or user text", "a provider or model word"]
+
+[serialization]
+payload = "ipc/errors.rs ErrorPayload { code: String, correlation_id: Option<String>, details: BTreeMap<String, String> }; the one serialized form (details values are JSON strings on the wire)"
+keys = "the JSON keys are exactly code, correlation_id and details"
+null = "an absent correlation id serializes as null when the contract says so; the choice is tested"
+ui = "the UI maps code -> localized message; it never renders a raw code"
+
+[tests]
+unit = "one test per mapping arm asserts the code, the correlation id and the details keys"
+redaction = "a test asserts a token-like value in a CoreError detail is dropped and only the code remains"
+fixture = "fixtures/ipc/errors/*.json covers every code, the four shell-local ones included"
+schema = "a test asserts the serialized keys are exactly the three above"
+
+[quick_check]
+check = """
+- Is IpcError the only outward error type, built through the two From impls?
+- Is every code a registry string or one of the four shell-local codes?
+- Is every details key on the allow-list, and no value a token, payload or user text?
+- Is the correlation id present on a network-backed call?
+- Is the serialized form exactly code, correlation_id and details?
+- Does the UI map the code instead of rendering a message?
+"""
+
+[anti_patterns]
+message = "❌ IpcError { message: error.to_string() } -> ✅ code plus the allow-listed details"
+stack = "❌ a formatted Debug of a CoreError -> ✅ one local log line and the code"
+token = "❌ details[\"token\"] = value -> ✅ no secret in any detail; the code alone"
+second_type = "❌ a CommandError enum beside IpcError -> ✅ the one IpcError"
+server_code = "❌ a code the shell invents that looks like a registry code -> ✅ a registry code or one of the four shell-local codes"
+ui_message = "❌ the shell sends a localized message -> ✅ the UI maps the code"
+
+[example]
+code = '''
+// crates/shell/presentation/src/commands/error.rs (excerpt)
+impl From<ShellError> for IpcError {
+    fn from(error: ShellError) -> Self {
+        let correlation_id = match &error {
+            ShellError::Core(core_error) => core_error
+                .correlation_id()
+                .and_then(|id| CorrelationId::new(id.as_str().to_owned()).ok()),
+            ShellError::Platform(_) | ShellError::Tray(_) => None,
+        };
+        let ipc = match error {
+            ShellError::Core(CoreError::Unavailable { .. }) => {
+                IpcError::new(IpcErrorCode::CoreUnavailable)
+            }
+            ShellError::Core(CoreError::Incompatible { .. }) => {
+                IpcError::new(IpcErrorCode::CoreIncompatible)
+            }
+            ShellError::Core(CoreError::InvalidArgument { code, field }) => {
+                let code = code.unwrap_or_else(|| "VALIDATION_FAILED".to_owned());
+                IpcError::new(IpcErrorCode::Registry(code)).detail(DetailKey::Field, field)
+            }
+            ShellError::Core(CoreError::Conflict { .. }) => {
+                IpcError::new(IpcErrorCode::Registry("REENTRANT_CALL".to_owned()))
+            }
+            ShellError::Core(CoreError::Internal { code, .. }) => {
+                IpcError::new(IpcErrorCode::Registry(code))
+            }
+            ShellError::Tray(TrayError::InvalidLabel { field }) => {
+                IpcError::new(IpcErrorCode::Registry("VALIDATION_FAILED".to_owned()))
+                    .detail(DetailKey::Field, field)
+            }
+            ShellError::Platform(_) | ShellError::Tray(TrayError::Unavailable) => {
+                IpcError::new(IpcErrorCode::PlatformUnavailable)
+            }
+        };
+        match correlation_id {
+            Some(id) => ipc.with_correlation(id),
+            None => ipc,
+        }
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 rule 9 and section 4 row 4",
+  "design-rules/_cross_cutting/error-handling/ipc-errors.toml",
+]
+do = [
+  "map every lower-layer error in one From impl",
+  "keep the registry code from the core verbatim",
+  "put only an allow-listed key and value in details",
+]
+never = [
+  "send a message, a stack or a payload",
+  "define a registry-looking code in the shell",
+  "build an IpcError inline in a command",
+]

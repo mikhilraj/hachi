@@ -1,0 +1,106 @@
+# ============================================================
+# DESIGN RULE: The Vulkan swapchain
+# ============================================================
+# Applies to: vulkan-infrastructure vk/swapchain.rs and vk/surface.rs (graphics.md §4.2, §12.2). Format,
+# present mode, image count, pre-rotation and the two out-of-date paths.
+# Source: graphics.md §12.2, §11.4; design-rules/vulkan/synchronisation.toml.
+
+[metadata]
+rule_id = "swapchain"
+layer = "vulkan"
+category = "vulkan"
+severity = "error"
+applies_to = ["renderer"]
+version = "1.0.0"
+
+[rule]
+name = "sRGB, FIFO, at least three images, pre-rotated, and recreated on the two swapchain signals"
+description = """
+The swapchain format is the first supported of R8G8B8A8_SRGB and B8G8R8A8_SRGB with the
+SRGB_NONLINEAR colour space; present mode FIFO is always available, gives vsync and saves battery.
+The image count is max(minImageCount + 1, 3), clamped to maxImageCount. preTransform is the
+surface's current transform with the rotation applied in the projection, so the compositor does no
+extra rotation pass. compositeAlpha is INHERIT when supported, else OPAQUE. VK_ERROR_OUT_OF_DATE_KHR
+on acquire recreates before drawing; VK_SUBOPTIMAL_KHR presents and recreates after.
+"""
+
+[format]
+colour = "first supported of R8G8B8A8_SRGB, B8G8R8A8_SRGB"
+colour_space = "SRGB_NONLINEAR"
+why = "an sRGB attachment plus premultiplied linear input gives the same blend as the WebGPU -srgb view (§10.3)"
+fallback = "a surface that supports neither format is UNSUPPORTED; the feature keeps its Compose fallback"
+
+[present]
+mode = "FIFO (always available; vsync; battery); no MAILBOX or IMMEDIATE at launch"
+image_count = "max(minImageCount + 1, 3), clamped to maxImageCount"
+pre_transform = "currentTransform, with the rotation applied in the projection; the compositor performs no extra rotation pass"
+composite_alpha = "INHERIT when supported, else OPAQUE"
+clipped = "true; an off-screen region is discarded"
+
+[recreation]
+out_of_date = "VK_ERROR_OUT_OF_DATE_KHR on acquire: destroy the swapchain-dependent objects, recreate, and return FrameStatus::Skipped without drawing"
+suboptimal = "VK_SUBOPTIMAL_KHR: present the frame, then recreate before the next acquire"
+old_swapchain = "the new swapchain receives the old one in oldSwapchain, and the old one is destroyed after the new creation succeeds"
+resize = "resize(size) is called before the first render and after every surface size or rotation change; it recreates at the new size and transform"
+dependent = "the image views, the depth/MSAA attachments, the framebuffers and the semaphores per image are destroyed before the swapchain and recreated after it"
+zero_size = "a zero width or height parks the session (no acquire, no recreate) until a non-zero size arrives"
+
+[enforcement]
+xtask = "cargo xtask check fails a present mode or a format constant outside the swapchain's constants module"
+android = "nativeSurfaceChanged recreates with oldSwapchain and the current transform; nativeSurfaceDestroyed waits idle before the swapchain and surface are destroyed (§11.4)"
+validation = "the validation layer flags a present without ownership, a semaphore reuse and a swapchain image in use at recreate; a message fails the androidTest suite"
+goldens = "the offscreen path bypasses the swapchain entirely and shares none of its state (§15.2)"
+
+[quick_check]
+check = """
+- Is the format an sRGB one with SRGB_NONLINEAR, and is FIFO the present mode?
+- Is the image count max(minImageCount + 1, 3) clamped to maxImageCount?
+- Is the rotation applied in the projection with preTransform = currentTransform?
+- Does OUT_OF_DATE recreate before drawing and SUBOPTIMAL recreate after presenting?
+- Are the old swapchain and its dependants destroyed in the right order?
+- Does a zero-sized surface park instead of acquiring?
+"""
+
+[example]
+code = '''
+// SAFETY: swapchain and image_available were created on this device and are not in use.
+match unsafe {
+    self.swapchain_loader.acquire_next_image(
+        swapchain, ACQUIRE_TIMEOUT_NS, image_available, vk::Fence::null()
+    )
+} {
+    Ok((index, true)) => {
+        let status = self.present(index)?;
+        if matches!(status, FrameStatus::Presented) {
+            self.recreate()?;
+        }
+        Ok(status)
+    }
+    Ok((index, false)) => self.present(index),
+    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+        self.recreate()?;
+        Ok(FrameStatus::Skipped)
+    }
+    Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(FrameStatus::Skipped),
+    Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Ok(FrameStatus::SurfaceLost),
+    Err(vk::Result::ERROR_DEVICE_LOST) => Ok(FrameStatus::DeviceLost),
+    Err(error) => Err(VulkanError::from(error)),
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §12.2, §11.4 and §10.3",
+  "design-rules/vulkan/synchronisation.toml",
+  "design-rules/vulkan/memory.toml",
+]
+do = [
+  "choose an sRGB format and FIFO",
+  "apply the rotation in the projection with preTransform = currentTransform",
+  "recreate on the two swapchain signals, with oldSwapchain and the dependants in order",
+]
+never = [
+  "use MAILBOX, IMMEDIATE or a non-sRGB format at launch",
+  "let the compositor perform the rotation",
+  "ignore OUT_OF_DATE or SUBOPTIMAL",
+]

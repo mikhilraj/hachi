@@ -1,0 +1,344 @@
+# ============================================================
+# CROSS-CUTTING RULE: LAYER DEPENDENCIES
+# ============================================================
+# Applies to: every target edge and every import in the package.
+# swift-sdk.md section 3.1, section 3.3, section 5.1; _cross_target monorepo-layout.toml
+# [dependency_flow] and the shared-vs-modules decision.
+
+[metadata]
+
+rule_id = "layer-dependencies"
+
+layer = "cross_cutting"
+
+category = "architecture"
+
+severity = "error"
+
+applies_to = ["all_targets"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "api → application → domain ← infrastructure; the facade sees all; modules never see each other"
+
+description = '''
+The Swift target graph is the firewall: `api → application → domain ← infrastructure`, the
+facade target sees every first-party target, the kernel sees nothing first-party, and the owners see
+the kernel. A module target never lists another module's target. The public edge is the seven public
+products plus `@_exported import` from the facade, the Swift form of `api(...)`. SwiftPM treats
+Apple frameworks as ambient, so the platform column is enforced by the source import scan rather
+than by the compiler.
+Two consequences are easy to miss in review. A target lists the smallest closure it needs, not the
+closure its dependency re-exports: `@_exported import` is for the facade's public products, never a
+shortcut for a module to reach a sibling. And a test target is a target: it may reach the fakes, but
+it may not reach an infrastructure adapter just because a test image would link it. The checker
+reads the declared graph and the source imports together, so a target that compiles while importing
+outside its closure still fails.
+'''
+
+[dependency_flow]
+
+allowed = "api → application → domain ← infrastructure (strict zero-exception non-skipping 4-layer Hexagonal DDD, S-68); composition_root → every first-party target"
+
+forbidden = [
+  "domain → application",
+  "domain → infrastructure",
+  "domain → api",
+  "application → infrastructure",
+  "application → api",
+  "{Module} → {other_module}",
+  "infrastructure → api or the facade target",
+  "api → any *Domain target ({swift_module_prefix}{Module}Domain, {swift_module_prefix}SharedCoreDomain, {swift_module_prefix}SharedGateDomain, {swift_module_prefix}SharedObservabilityDomain) unconditionally (S-68)",
+  "api → any *Infrastructure target or {swift_module_prefix}SharedFFIInfrastructure",
+  "kernel → any first-party target",
+  "{swift_module_prefix}SharedFFIInfrastructure → anything but the generated namespace targets, the Clang module and the kernel",
+  "any target other than {swift_module_prefix}SharedCoreInfrastructure → {swift_module_prefix}SharedFFIInfrastructure",
+  "any target other than {swift_module_prefix} (KeychainPhase) → {swift_module_prefix}SharedKeychainInfrastructure",
+  "any flat {swift_module_prefix}Shared{Name} target not ending strictly in {Domain,Application,Infrastructure,Api} (S-68)",
+  "{Project}CoreFFI → anything but the binary target",
+  "a host target → any implementation target",
+]
+
+host_edge = "the nine products: {swift_module_prefix}, {swift_module_prefix}Kernel, the four {swift_module_prefix}{Module}Api products, {swift_module_prefix}CommonApi, {swift_module_prefix}Testing and {swift_module_prefix}TestingSurfaces; a host adds {swift_module_prefix} and the module api it uses, and in tests only the two test-time products"
+
+enforcer = "`Scripts/check_boundaries.py` reads `swift package dump-package`, bans ANY `*Api → *Domain` edge unconditionally, enforces that EVERY `{swift_module_prefix}Shared*` target ends strictly in `{Domain,Application,Infrastructure,Api}` (flat `{swift_module_prefix}Shared{Name}` is forbidden, S-68), checks every target edge against this table, then scans every `.swift` import against the target's closure; `just check-boundaries` runs it beside the Rust and Kotlin checkers"
+
+[layers.domain]
+
+may_import = "{swift_module_prefix}Kernel, {swift_module_prefix}SharedCoreDomain, {swift_module_prefix}SharedGateDomain"
+
+must_not = "any application, infrastructure or api target; any observability target; every framework except Foundation"
+
+framework = "Foundation only"
+
+[layers.application]
+
+may_import = "own domain, {swift_module_prefix}Kernel, {swift_module_prefix}SharedCoreDomain, {swift_module_prefix}SharedCoreApplication, {swift_module_prefix}SharedGateDomain, {swift_module_prefix}SharedObservabilityApplication"
+
+must_not = "every infrastructure target, every api target, {swift_module_prefix}SharedFFIInfrastructure, {swift_module_prefix}SharedKeychainInfrastructure, {swift_module_prefix}SharedObservabilityDomain, {swift_module_prefix}SharedObservabilityInfrastructure, another module"
+
+framework = "Foundation only"
+
+[layers.infrastructure]
+
+may_import = "own domain and application, {swift_module_prefix}SharedCoreDomain, {swift_module_prefix}SharedGateDomain, {swift_module_prefix}Kernel, {swift_module_prefix}SharedObservabilityDomain, {swift_module_prefix}SharedObservabilityApplication; {swift_module_prefix}SharedFFIInfrastructure from {swift_module_prefix}SharedCoreInfrastructure only"
+
+must_not = "every api target, the facade target, another module"
+
+framework = "Foundation plus the one framework its adapter owns"
+
+[layers.api]
+
+may_import = "strictly own application ({swift_module_prefix}{Module}Application), {swift_module_prefix}Kernel, {swift_module_prefix}CommonApi, {swift_module_prefix}SharedCoreApplication and {swift_module_prefix}SharedObservabilityApplication (S-68)"
+
+must_not = "every *Domain target (including own domain and {swift_module_prefix}SharedCoreDomain), every *Infrastructure target (including {swift_module_prefix}SharedFFIInfrastructure and {swift_module_prefix}SharedObservabilityInfrastructure), the facade target, another module"
+
+framework = "Foundation; `URL` as a value, never a `UIApplication`"
+
+[layers.composition_root]
+
+may_import = "every first-party target"
+
+must_not = "nothing first-party; it wires them"
+
+framework = "Foundation; UIKit only in `SettingsOpener.swift`"
+
+[layers.kernel]
+
+may_import = "nothing first-party"
+
+must_not = "everything"
+
+framework = "Foundation only; no `Date` or `UUID` in a public signature"
+
+[layers.owners]
+
+may_import = "strict DDD capability targets ({swift_module_prefix}Shared{Capability}{Layer}, S-68): SharedFFIInfrastructure → generated namespaces, CoreFFI, Core, Kernel; SharedKeychainInfrastructure → Kernel; SharedObservabilityDomain → Kernel; SharedObservabilityApplication → SharedObservabilityDomain, Kernel; SharedObservabilityInfrastructure → SharedObservabilityDomain, SharedObservabilityApplication, Kernel"
+
+must_not = "every other first-party target; flat {swift_module_prefix}Shared{Name} targets without a {Domain,Application,Infrastructure,Api} suffix are forbidden unconditionally"
+
+framework = "`SharedFFIInfrastructure`: the Clang module and the binary; `SharedKeychainInfrastructure`: Security; `SharedObservabilityDomain` and `SharedObservabilityApplication`: Foundation only; `SharedObservabilityInfrastructure`: os (UnifiedLogSink only)"
+
+[layers.testing]
+
+may_import = "the kernel, the shared core and gate domains, every module domain (contracts only)"
+
+must_not = "{swift_module_prefix}SharedFFIInfrastructure, every infrastructure target, every api target, the facade target"
+
+framework = "Foundation"
+
+[layers.testing_surfaces]
+
+may_import = "the kernel, the common api, every module api"
+
+must_not = "every domain, application and infrastructure target, {swift_module_prefix}SharedFFIInfrastructure, any observability target, the facade target"
+
+framework = "Foundation"
+
+[layers.shared_contracts]
+
+may_import = "{swift_module_prefix}Kernel only"
+
+must_not = "every other first-party target; a shared contract names a domain type and a kernel port, never a concrete adapter"
+
+framework = "Foundation only"
+
+[layers.ffi]
+
+may_import = "the generated namespace targets, the Clang module `{Project}CoreFFI`, the binary target `{Project}Core` and the kernel (inside `{swift_module_prefix}SharedFFIInfrastructure`, S-68)"
+
+must_not = "every Swift DDD target; `{swift_module_prefix}SharedFFIInfrastructure` re-exports the generated modules and is imported by `{swift_module_prefix}SharedCoreInfrastructure` alone"
+
+framework = "Foundation; the generated bindings own the only `@_silgen_name` and `Unsafe` surface"
+
+[layers.common_infrastructure]
+
+may_import = "{swift_module_prefix}Kernel only"
+
+must_not = "every module target, every api target, the FFI umbrella; `SystemClockAdapter` is the one Foundation-only adapter here"
+
+framework = "Foundation"
+
+[layers.fixture]
+
+may_import = "the {swift_module_prefix} product exactly as a partner app does"
+
+must_not = "every other first-party target; the fixture is an Xcode UI-test host, not a package target"
+
+framework = "SwiftUI and XCTest only in the host"
+
+[api_visibility]
+
+rule = "a public target exports a product; an implementation target is referenced only by the targets above it in the layer table"
+
+public_edge = [
+  "{swift_module_prefix} → {swift_module_prefix}Kernel",
+  "{swift_module_prefix} → {swift_module_prefix}{Module}Api (one per module with an api layer)",
+  "{swift_module_prefix} → {swift_module_prefix}CommonApi",
+  "{swift_module_prefix}{Module}Api → {swift_module_prefix}Kernel",
+]
+
+implementation = "every other target edge, including {swift_module_prefix} → module infrastructure and {swift_module_prefix}SharedCoreInfrastructure → {swift_module_prefix}SharedFFIInfrastructure"
+
+leak = "a `public` declaration that names an implementation type forces that target into the public edge; the checker fails the product list and the access-level scan catches the leak"
+
+[configuration]
+
+swift_tools = "one `swift-tools-version` at the top of `Package.swift`; no target overrides it"
+
+platforms = "one platform floor set on the package (`.iOS(.v17)` and `.macOS(.v14)`, S-4, S-19); an adapter that needs a newer symbol gates it with `@available`"
+
+dependencies = "no external package; the only binary target is `{Project}Core`, built by `just build-sdk-ios`"
+
+test_dependencies = "a test target may import its own target and `{swift_module_prefix}Testing`; the surface tests add `{swift_module_prefix}TestingSurfaces` and the api products"
+
+[enforcer]
+
+graph = "`Scripts/check_boundaries.py` reads `swift package dump-package` and fails an edge outside the table"
+
+imports = "the same script scans every `.swift` for an import outside the target's closure"
+
+access = "the compiler fails a `public` use of an `internal` type across targets"
+
+products = "the checker fails a product outside the nine and a target that names a product it does not export"
+
+[quick_check]
+
+check = '''
+✅ Does every edge follow strict non-skipping `api → application → domain ← infrastructure` (ZERO
+  `*Api → *Domain` edges, S-68)?
+✅ Does EVERY `{swift_module_prefix}Shared*` target end strictly in
+✅ `{Domain,Application,Infrastructure,Api}`
+  (no flat `Shared*` targets, S-68)?
+✅ Does the facade see every first-party target and nothing see the facade?
+✅ Does a module target list only its own layers, the kernel and allowed shared DDD targets?
+✅ Is `{swift_module_prefix}SharedFFIInfrastructure` imported only by
+✅ `{swift_module_prefix}SharedCoreInfrastructure`?
+✅ Does an api target reach the core and errors only through application targets
+  (`{Module}Application`, `SharedCoreApplication`, `SharedObservabilityApplication`), never
+  through any `*Domain` or `*Infrastructure` target?
+✅ Is the kernel free of every first-party import, including the testing fakes?
+✅ Does the fixture host the `{swift_module_prefix}` product exactly as a partner app does?
+✅ Do the product and import checks agree with the graph?
+✅ Does `just check-boundaries` pass with the same graph the manifest declares?
+'''
+
+[examples.bad]
+code = '''
+// ❌ api -> domain: layer-skipping edge is unconditionally forbidden (S-68)
+.target(name: "{swift_module_prefix}LendingApi", dependencies: ["{swift_module_prefix}LendingDomain"])
+
+// ❌ api -> shared core domain: use SharedCoreApplication's CoreFailure instead (S-68)
+.target(name: "{swift_module_prefix}LendingApi", dependencies: ["{swift_module_prefix}SharedCoreDomain"])
+
+// ❌ api -> ffi: the surface reaches the generated bridge instead of its application port
+.target(name: "{swift_module_prefix}LendingApi", dependencies: ["{swift_module_prefix}SharedFFIInfrastructure"])
+
+// ❌ flat shared target without DDD layer suffix (S-68)
+.target(name: "{swift_module_prefix}SharedObservability", dependencies: ["{swift_module_prefix}Kernel"])
+
+// ❌ module -> module: Fines reads Device directly instead of the gate contract
+.target(name: "{swift_module_prefix}LendingDomain", dependencies: ["{swift_module_prefix}DeviceDomain"])
+
+// ❌ domain -> platform: the domain file imports UIKit to read a screen size
+import UIKit
+
+// ❌ facade actor constructs an adapter instead of receiving the graph assembled by Wiring
+public actor {swift_module_prefix} {
+    private let adapter = FinesStoreAdapter()
+}
+
+// ❌ host -> implementation: the fixture imports an infrastructure target
+import {swift_module_prefix}LendingInfrastructure
+'''
+
+[examples.good]
+code = '''
+// ✅ domain: the kernel and its own shared domain contracts only
+.target(name: "{swift_module_prefix}LendingDomain", dependencies: ["{swift_module_prefix}Kernel",
+    "{swift_module_prefix}SharedCoreDomain"])
+
+// ✅ shared core application: projects CoreError -> CoreFailure for module Application and Api
+// targets (S-68)
+.target(name: "{swift_module_prefix}SharedCoreApplication", dependencies: ["{swift_module_prefix}SharedCoreDomain",
+    "{swift_module_prefix}Kernel"])
+
+// ✅ application: its domain, SharedCoreApplication and SharedObservabilityApplication, no adapter
+.target(name: "{swift_module_prefix}LendingApplication", dependencies: ["{swift_module_prefix}LendingDomain",
+    "{swift_module_prefix}SharedCoreDomain", "{swift_module_prefix}SharedCoreApplication", "{swift_module_prefix}Kernel",
+        "{swift_module_prefix}SharedObservabilityApplication"])
+
+// ✅ infrastructure: SharedFFIInfrastructure is imported by SharedCoreInfrastructure alone
+.target(name: "{swift_module_prefix}SharedCoreInfrastructure", dependencies: [
+    "{swift_module_prefix}SharedCoreDomain", "{swift_module_prefix}SharedFFIInfrastructure", "{swift_module_prefix}Kernel"])
+
+// ✅ api: strictly application + Kernel + CommonApi + SharedCoreApplication +
+// SharedObservabilityApplication (ZERO *Domain, ZERO *Infrastructure, S-68)
+.target(name: "{swift_module_prefix}LendingApi", dependencies: ["{swift_module_prefix}LendingApplication",
+    "{swift_module_prefix}SharedCoreApplication", "{swift_module_prefix}Kernel", "{swift_module_prefix}CommonApi",
+        "{swift_module_prefix}SharedObservabilityApplication"])
+
+// ✅ the facade re-exports the public products with @_exported import
+@_exported import {swift_module_prefix}Kernel
+@_exported import {swift_module_prefix}LendingApi
+@_exported import {swift_module_prefix}CommonApi
+'''
+
+[examples.enforcer]
+code = '''
+// Scripts/check_boundaries.py walks `swift package dump-package` and fails unconditionally on:
+// - ANY *Api -> *Domain edge (including {Module}Api -> {Module}Domain and {Module}Api ->
+// SharedCoreDomain, S-68);
+// - ANY *Api -> *Infrastructure edge (including SharedFFIInfrastructure,
+// SharedKeychainInfrastructure, SharedObservabilityInfrastructure);
+// - ANY {swift_module_prefix}Shared* target whose name does not end strictly in Domain, Application,
+// Infrastructure or Api (S-68);
+//   - any target other than SharedCoreInfrastructure depending on SharedFFIInfrastructure;
+// - any target other than the composition root {swift_module_prefix} depending on
+// SharedKeychainInfrastructure;
+//   - a {Module} -> {other_module} edge;
+//   - a target that lists a product it does not export;
+//   - a host edge outside the nine products;
+//   - an import outside the target's closure, scanned from every .swift file.
+// The access-level scan complements it: a public declaration that names an internal type is a
+// leak the graph cannot see, and the compiler fails it at the module boundary.
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

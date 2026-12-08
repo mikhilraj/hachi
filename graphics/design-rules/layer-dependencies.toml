@@ -1,0 +1,149 @@
+# ============================================================
+# CROSS-CUTTING RULE: Layer dependencies inside the graphics workspace
+# ============================================================
+# Applies to: every crate of graphics/ (graphics.md §3.1-§3.3, §5.5; P1, S-65).
+# Strict non-skipping 4-layer Hexagonal DDD: presentation -> application -> domain <- infrastructure.
+# Every crate under graphics/crates/ ends strictly in /{domain,application,infrastructure,presentation}.
+# Platform cdylib composition roots sit outside crates/ at graphics/android-cdylib/ and
+# graphics/webgpu-cdylib/. cargo xtask check reads cargo metadata and fails any forbidden edge.
+# Source: graphics.md §3; stack/_cross_target/design-rules/organization/monorepo-layout.toml (the
+# cross-workspace edges) and design-rules/_cross_cutting/external-crates.toml (the owners).
+
+[metadata]
+rule_id = "layer-dependencies"
+layer = "cross_cutting"
+category = "layer-dependencies"
+severity = "error"
+applies_to = ["core", "testing", "renderer", "binding", "xtask"]
+version = "1.0.0"
+binds = ["graphics"]
+
+[rule]
+name = "Strict 4-layer DDD: presentation -> application -> domain <- infrastructure (S-65)"
+description = """
+Every crate under graphics/crates/ is strictly enclosed in {domain, application, infrastructure,
+presentation} with strict non-skipping layer edges:
+  presentation -> application -> domain <- infrastructure
+- domain (graphics-domain, shared-math-domain): pure deterministic scene, layout, timeline,
+  geometry, work description, frame model, Renderer port trait, errors and constants — std +
+  thiserror only, #![forbid(unsafe_code)], zero glam/bytemuck/GPU/platform crates.
+- application (graphics-application): frame stepping, session orchestration, scene codec and
+  CPU-reference compute (feature cpu-reference); bridges presentation to domain so presentation
+  NEVER skips directly to domain.
+- infrastructure (shared-math-infrastructure, vulkan-infrastructure, webgpu-infrastructure,
+  metal-infrastructure, dev-only shared-testing-infrastructure): implements Renderer and math/test
+  ports, gating ash, web-sys/js-sys (plus wasm-bindgen-futures for JsFuture), objc2-metal,
+  glam/bytemuck and png.
+- presentation (android-presentation, webgpu-presentation): JNI/NDK and #[wasm_bindgen] entry
+  adapters (webgpu-presentation also granted wasm-bindgen-futures for #[wasm_bindgen] pub async fn
+  create expansion) depending strictly on graphics-application ONLY (never graphics-domain and never
+  any *-infrastructure crate).
+- composition roots outside crates/ (graphics/android-cdylib/, graphics/webgpu-cdylib/): wire
+  presentation + concrete renderer infrastructure (via JNI_OnLoad on Android and
+  #[wasm_bindgen(start)] on WebAssembly) to produce the shipped cdylib artefacts.
+The Kotlin host (:graphics) is not a Cargo layer; it calls android-cdylib through JNI only.
+A dependency in any other direction fails cargo xtask check.
+"""
+
+# ============================================================
+# THE LAYERS
+# ============================================================
+
+[layers]
+domain = "graphics-domain (crates/graphics/domain/) + shared-math-domain (crates/shared/math/domain/): pure scene, layout, timeline, geometry, work, frame, Renderer port trait, errors, constants and plain-data math types"
+application = "graphics-application (crates/graphics/application/): frame stepping, session lifecycle orchestration, scene binary codec, CPU-reference compute and application-boundary DTOs/ports bridging presentation to domain"
+infrastructure = "vulkan-infrastructure, webgpu-infrastructure, metal-infrastructure (later), shared-math-infrastructure, and dev-only shared-testing-infrastructure: GPU adapters and third-party crate gates implementing domain ports"
+presentation = "android-presentation (crates/android/presentation/) and webgpu-presentation (crates/webgpu/presentation/): JNI/NDK and #[wasm_bindgen] driving adapters depending strictly on graphics-application ONLY"
+composition_roots = "graphics/android-cdylib/ and graphics/webgpu-cdylib/ (outside crates/): wire presentation + renderer infrastructure into the shipped cdylib artefacts"
+xtask = "xtask (graphics/xtask/): enforcer and build driver; build-only dependency on graphics-domain + graphics-application and a dependency of no shipped crate"
+
+# ============================================================
+# ALLOWED EDGES
+# ============================================================
+
+[allowed_edges]
+domain = "shared-math-domain -> std + thiserror; graphics-domain -> shared-math-domain + thiserror"
+application = "graphics-application -> graphics-domain, shared-math-domain, thiserror"
+infrastructure = "shared-math-infrastructure -> shared-math-domain; vulkan-infrastructure / webgpu-infrastructure / metal-infrastructure -> graphics-domain, graphics-application, shared-math-domain, shared-math-infrastructure"
+presentation = "android-presentation -> graphics-application ONLY; webgpu-presentation -> graphics-application ONLY (NEVER graphics-domain, NEVER any *-infrastructure crate; S-65)"
+composition_roots = "android-cdylib -> android-presentation, vulkan-infrastructure, graphics-application; webgpu-cdylib -> webgpu-presentation, webgpu-infrastructure, graphics-application, wasm-bindgen (solely for #[wasm_bindgen(start)])"
+testing = "shared-testing-infrastructure -> graphics-domain, graphics-application (with cpu-reference), shared-math-domain, shared-math-infrastructure; renderer/domain/application tests -> shared-testing-infrastructure (dev-only)"
+xtask = "xtask -> graphics-domain, graphics-application (build-only: export-kotlin uses the Rust reference encoder and GRAPHICS_API_VERSION); no shipped crate depends on xtask; it reads the tree and runs cargo"
+kotlin = ":graphics -> no Cargo crate; it calls android-cdylib through JNI and nothing else"
+
+[forbidden_edges]
+domain_out = "graphics-domain or shared-math-domain -> application, infrastructure, presentation or any third-party crate besides thiserror"
+application_out = "graphics-application -> infrastructure, presentation or any third-party crate besides thiserror"
+presentation_to_domain = "android-presentation or webgpu-presentation -> graphics-domain or shared-math-domain directly (must go through graphics-application; S-65)"
+presentation_to_infrastructure = "android-presentation or webgpu-presentation -> vulkan-infrastructure, webgpu-infrastructure or shared-math-infrastructure (composition happens in android-cdylib / webgpu-cdylib)"
+infrastructure_to_presentation = "vulkan-infrastructure, webgpu-infrastructure or shared-math-infrastructure -> android-presentation or webgpu-presentation"
+renderer_to_renderer = "vulkan-infrastructure <-> webgpu-infrastructure: one renderer never names another"
+presentation_to_presentation = "android-presentation <-> webgpu-presentation: each presentation crate fronts its own host only"
+flat_crates = "any crate under graphics/crates/ whose directory does not end in /{domain,application,infrastructure,presentation} (S-65)"
+to_xtask = "any crate -> xtask: a build tool is never a dependency"
+xtask_to_engine = "xtask -> a renderer, presentation crate or cdylib composition root: export-kotlin reads graphics-domain/graphics-application codec and constants only"
+to_testing = "a shipped crate -> shared-testing-infrastructure: a normal dependency on test support is forbidden"
+external_layering = "any GPU, math or platform crate leaking outside its owning layer crate (§1, §5.4)"
+cross_workspace = "any path dependency on ../contracts, ../sdk, ../backend, ../desktop or ../c (§9.3)"
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+xtask = "cargo xtask check reads cargo metadata, verifies every crate under crates/ ends in /{domain,application,infrastructure,presentation}, fails any edge outside [allowed_edges], and reads dependency-owners.toml for external-crate grants"
+graph = "The graph is acyclic by construction: presentation -> application -> domain <- infrastructure; cdylib composition roots live outside crates/; testing is dev-only; xtask is build-only"
+boundary = "scripts/check_boundaries.sh reads graphics/Cargo.toml for a path entry outside the workspace"
+review = "A new edge changes this table first, with its reason; a cycle, a skipped middle layer or a reverse edge is blocked"
+
+[quick_check]
+check = """
+- Does every crate under graphics/crates/ end in /{domain,application,infrastructure,presentation} (S-65)?
+- Does every Cargo dependency follow presentation -> application -> domain <- infrastructure?
+- Are graphics-domain and shared-math-domain free of third-party crates besides thiserror?
+- Do android-presentation and webgpu-presentation depend strictly on graphics-application ONLY (no *-domain, no *-infrastructure)?
+- Are android-cdylib/ and webgpu-cdylib/ the composition roots outside crates/?
+- Is shared-testing-infrastructure a dev-dependency only?
+- Is there no path dependency outside graphics/?
+"""
+
+[example]
+code = '''
+// GOOD: presentation depends strictly on graphics-application only (S-65).
+// graphics/crates/android/presentation/Cargo.toml
+[dependencies]
+graphics-application = { workspace = true }
+thiserror = { workspace = true }
+jni = { workspace = true }
+ndk = { workspace = true }
+
+// GOOD: the cdylib composition root outside crates/ wires presentation + renderer infrastructure.
+// graphics/android-cdylib/Cargo.toml
+[dependencies]
+android-presentation = { workspace = true }
+vulkan-infrastructure = { workspace = true }
+graphics-application = { workspace = true }
+
+// BAD: presentation skipping directly to domain or naming infrastructure.
+// graphics/crates/android/presentation/Cargo.toml: graphics-domain = { workspace = true }
+// graphics/crates/vulkan/infrastructure/Cargo.toml: android-presentation = { workspace = true }
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §3 and §9.3",
+  "stack/_cross_target/design-rules/organization/monorepo-layout.toml [dependency_flow]",
+  "folder-structures/workspace.toml",
+]
+do = [
+  "keep graphics-domain and shared-math-domain pure std + thiserror",
+  "route all presentation adapters through graphics-application without skipping layers",
+  "wire presentation + renderer infrastructure in graphics/android-cdylib/ and graphics/webgpu-cdylib/",
+  "run vulkan-infrastructure headless for the goldens",
+]
+never = [
+  "create a flat crate under graphics/crates/",
+  "let presentation import graphics-domain or any *-infrastructure crate",
+  "let a renderer name a presentation crate or another renderer",
+  "depend on xtask or on test support from a shipped crate",
+]

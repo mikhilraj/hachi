@@ -1,0 +1,131 @@
+# ============================================================
+# DESIGN RULE: Platform adapters
+# ============================================================
+# Applies to: crates/shell/infrastructure/src/platform/.
+# Source: desktop.md section 4 rows 13-18, section 7.2; section 10 items 9, 13, 17, 20.
+
+[metadata]
+rule_id = "platform-adapters"
+layer = "platform"
+category = "adapters"
+severity = "error"
+applies_to = ["platform"]
+version = "1.0.0"
+
+[rule]
+name = "Six facades, one selection each"
+description = """
+Each of the six platform files imports its first-party port from shared-platform-domain (or
+shared-logging-domain) and selects the concrete Windows or Linux adapter from
+shared-platform-infrastructure (or shared-logging-infrastructure) behind cfg(target_os). The
+selection in platform/ (together with shared-platform-infrastructure) is the only cfg(target_os) in
+the shell; src-tauri/src/app/ carries zero cfg(target_os). The adapters translate an OS
+API into the domain port, map every failure to a typed PlatformError and fall back to nothing: a
+missing keyring, notification service, autostart entry or single-instance primitive is
+PLATFORM_UNAVAILABLE.
+"""
+
+[cross_cutting]
+inherit_from = ["_platform_layer_rules.toml"]
+must_read = [
+  "../_cross_cutting/platform/windows-support.toml",
+  "../_cross_cutting/platform/linux-support.toml",
+  "../_cross_cutting/security/secrets-and-keyring.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[facades]
+keyring = "KeyStore { read_or_generate, read, generate, delete } over the 32-byte key"
+notifications = "Notifier { notify(&Notice), on_activated } (on_activated returns each route once); select(mode) picks the packaged toast, the unpackaged NSIS tray balloon or the Linux notification from the detected StartupMode"
+startup = "Startup { enable, disable, is_enabled }"
+single_instance = "SingleInstance { is_first, next, release } plus the free acquire and forward"
+paths = "concrete sized Paths { data_dir, cache_dir, log_dir, config_dir } in shared-platform-domain"
+logging = "ShellLog { log, flush } over the one rolling file"
+
+[adapters]
+windows = "WindowsKeyStore, WindowsNotifier/WindowsTrayBalloonNotifier, WindowsStartupTask/WindowsStartupShortcut, WindowsSingleInstance, WindowsPaths and the rolling file"
+linux = "LinuxKeyStore, LinuxNotifier, LinuxStartup, LinuxSingleInstance, LinuxPaths and the rolling file"
+selection = "one selection function per file — `select` for keyring, notifications and startup, `acquire` for single-instance, `select_paths` for paths and `init_log` for logging; cfg(target_os = \"windows\") and cfg(target_os = \"linux\") inside the adapter; a third OS is a new adapter file, not a branch in a caller"
+exactly_two = "each facade has a Windows path and a Linux path at launch (Startup splits the Windows path into StartupTask and StartupShortcut, and ShellLog has one shared rolling-file adapter); a macOS adapter is a later widening"
+no_dynamic = "no runtime plugin loading and no trait object chosen by a config value"
+
+[translation]
+anti_corruption = "an OS error maps to PlatformError at the adapter; the OS type never crosses the facade"
+no_user_text = "the adapter invents no title, body or label; the caller supplies the event's text and the app name"
+no_policy = "the adapter does not decide whether a notification may be shown or whether startup is allowed; the caller does"
+no_network = "no socket, listener or HTTP call in an adapter; the single-instance socket is local"
+no_secret_log = "an OS error is logged by kind, never its message if it could carry a path or a key"
+
+[errors]
+keyring = "a locked or missing keyring is PlatformError::KeyringUnavailable -> PLATFORM_UNAVAILABLE"
+notification = "a refused notification is PlatformError::NotificationRefused"
+startup = "a refused autostart entry is PlatformError::StartupRefused"
+instance = "a missing primitive is PlatformError::SingleInstanceUnavailable -> PLATFORM_UNAVAILABLE"
+paths = "a missing directory that cannot be created is PlatformError::PathUnavailable"
+logging = "a failed open or flush is PlatformError::Internal, logged once"
+no_fallback = "never a plaintext key file, a silent notification, a hidden startup entry or a second instance window"
+
+[security]
+keyring_zeroize = "the key is copied into KeyBytes and zeroized after _new; the adapter holds no second copy"
+paths_scope = "the adapters write only under the four app directories; a path outside is a finding"
+autostart = "the .desktop or Startup entry names the app binary and nothing else; no shell command"
+instance = "the mutex, pipe, lock file and socket are per user; no network listener"
+
+[tests]
+unit = "each adapter has an inline test over a temp directory or a fake OS handle"
+platform = "the Linux tests run on ubuntu-24.04; the Windows tests run on windows-2025 and windows-11-arm"
+contract = "tests/main.rs uses FakeKeyStore, FakeNotifier, FakeStartup, FakeSingleInstance and temp Paths"
+redaction = "a logging test asserts a token, a phone number and user text are absent from the file"
+
+[quick_check]
+check = """
+- Does every facade have exactly the Windows and the Linux adapter?
+- Is cfg(target_os) confined strictly to platform/ and shared-platform-infrastructure (zero in src-tauri/src/app/)?
+- Does every OS failure map to a typed PlatformError, with no fallback?
+- Does an adapter invent no user text and make no network call?
+- Is the key zeroized and the path inside the app directories?
+- Do the tests use fakes and temp directories?
+"""
+
+[anti_patterns]
+plaintext = "❌ a key file when the keyring is missing -> ✅ PLATFORM_UNAVAILABLE"
+silent = "❌ a notification failure swallowed -> ✅ PlatformError::NotificationRefused"
+second_cfg = "❌ cfg(target_os) in a command -> ✅ the selection stays in platform/"
+user_text = "❌ the adapter invents a notification body -> ✅ the caller supplies the event's text"
+network = "❌ the single-instance forwarder opens a TCP port -> ✅ a local pipe or Unix socket"
+second_copy = "❌ the adapter keeps the key after _new -> ✅ zeroize and drop"
+
+[example]
+code = '''
+// crates/shell/infrastructure/src/platform/keyring.rs (excerpt)
+pub fn select() -> Result<Arc<dyn KeyStore>, PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        WindowsKeyStore::open().map(|store| Arc::new(store) as Arc<dyn KeyStore>)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        LinuxKeyStore::open().map(|store| Arc::new(store) as Arc<dyn KeyStore>)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        Err(PlatformError::KeyringUnavailable)
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 4 rows 13-18",
+  "design-rules/_cross_cutting/platform/windows-support.toml and linux-support.toml",
+]
+do = [
+  "add the Windows and the Linux adapter together",
+  "map every OS failure to a typed PlatformError",
+  "keep the selection in one function per file",
+]
+never = [
+  "add a fallback that stores a key in plaintext",
+  "invent user text in an adapter",
+  "open a network listener",
+]

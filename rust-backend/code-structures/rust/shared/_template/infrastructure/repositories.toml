@@ -1,0 +1,654 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "repositories"
+layer = "infrastructure"
+description = "Repository implementations for data persistence"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Aggregate}RepositoryImpl"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "pool"
+type = "PgPool"
+description = "Database connection pool (shared_persistence_infrastructure::sqlx::PgPool; cheap to clone, internally reference-counted)"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(pool: PgPool) -> Self"
+description = "Creates a new repository instance"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: sqlx only through shared_persistence_infrastructure, uuid only
+# through shared_id_infrastructure, tracing only through shared_observability_infrastructure. The
+# repository implements the domain trait (RPITIT, no async-trait) and maps
+# every sqlx error onto the domain-owned, technical-free RepositoryError
+# { NotFound, Conflict, Unavailable }, logging only the operation and the
+# mapped kind; no technical String ever reaches a variant or a log field.
+[imports]
+std = []
+external = [
+    "shared_id_infrastructure",
+    "shared_kernel_domain::UserId",
+    "shared_observability_infrastructure::tracing",
+    "shared_persistence_infrastructure::sqlx::{self, PgPool}",
+    "{module}_domain::errors::RepositoryError",
+    "{module}_domain::interfaces::repositories::{Aggregate}Repository",
+    "{module}_domain::models::aggregates::{Aggregate}",
+]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/infrastructure/repositories/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/infrastructure/src/repositories/postgres_user_repository.rs
+use shared_kernel_domain::UserId;
+use shared_observability_infrastructure::tracing;
+use shared_persistence_infrastructure::sqlx::{self, PgPool};
+use user_domain::errors::{NotFoundResource, RepositoryError};
+use user_domain::interfaces::repositories::UserRepository;
+use user_domain::models::aggregates::User;
+use user_domain::models::types::enums::UserStatus;
+use user_domain::models::value_objects::PhoneHash;
+
+use crate::constants::LOG_USER_REPOSITORY_FAILURE;
+use crate::models::persistence::UserModel;
+
+/*
+Description: PostgreSQL implementation of the UserRepository trait: persistent storage of User
+aggregates in the users table. A User is a phone-OTP identity, so the table holds the hash of the
+phone number (phone_hash) and never the raw number, and it has no email address and no password
+hash (security-privacy.toml [secrets]). It uses sqlx, reached only through the
+shared_persistence_infrastructure
+owner crate, with bound parameters, and converts rows through the UserModel persistence model.
+The contract methods are async fns in the trait impl (RPITIT), with no async-trait crate, so
+handlers generic over UserRepository call it without dynamic dispatch. Deletion is soft (the
+status becomes deleted), and one helper, `map_sqlx_error`, turns every sqlx error into the
+technical-free RepositoryError.
+
+Ownership (L-138): every client-route read or write takes the principal's UserId and filters by it
+in the query (owner_id), the create-user phone-hash lookup included
+(find_by_phone_hash_for_owner). A row the caller does not own matches no row and is reported as
+RepositoryError::NotFound { resource: NotFoundResource::User }; a loan, approval or recording
+repository passes its own NotFoundResource variant, and presentation answers that resource's 404
+code. It is never Forbidden. Only find_by_phone_hash, the unauthenticated login lookup, has no
+principal to filter by, and no authenticated path calls it.
+
+Paging: cursor paging, never OFFSET. The wire's PageQueryDto { cursor, page_size } is decoded at
+the presentation/application boundary into the last row's UserId (after_id) and a page_size; the
+repository imports no wire type (layer-dependencies). The next cursor is the last returned id.
+
+Implements: UserRepository trait from crates/user/domain/src/interfaces/repositories/ (use
+user_domain::interfaces::repositories::UserRepository)
+
+Technical Details:
+Database: PostgreSQL, one users table
+Connection Pool: shared_persistence_infrastructure::sqlx::PgPool, created by
+DatabaseConnectionFactory
+Transaction Isolation: Read Committed (the PostgreSQL default); one implicit transaction each
+Schema: users keyed by id, with owner_id, a phone_hash unique among live rows (a partial unique
+index WHERE status != 'deleted', so a deleted user frees its phone hash) and held only as the
+canonical 64 lowercase hex digits (the users_phone_hash_canonical CHECK, after migration 1114
+resolved digests stored uppercase), a status column and a version column for optimistic locking
+
+Data Mapping: User ↔ UserModel (models/persistence): UserModel::from_domain turns the aggregate
+into column values (the id as UUID, the owner id as UUID, times as unix milliseconds, the status
+as its string, the version through a checked i64 conversion that fails before any SQL), and
+UserModel::to_domain rebuilds the aggregate, reporting an unreadable row as
+RepositoryError::Unavailable. Rows are read through the hand-written FromRow of UserModel.
+
+Performance Considerations:
+- The injected pool reuses connections across calls
+- Bound parameters let PostgreSQL reuse statement plans
+- Every read/delete method issues one statement; `save` branches on `version == 0`
+  (`INSERT ... ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING`) vs `version > 0`
+  (owner-scoped optimistic `UPDATE`, with an `EXISTS` check only on 0 affected rows to
+  distinguish Conflict from NotFound)
+- User creation is an upsert keyed by phone_hash among live rows: `save` maps a zero-row insert
+  to RepositoryError::Conflict (it returns `()`, not a User), and handle_create_user re-fetches the
+  winning row with find_by_phone_hash_for_owner, so the caller's own race never surfaces Conflict
+  and another owner's row is never returned
+- `list` pages with a keyset cursor (id > after_id) and LIMIT, never OFFSET; the optional status
+  predicate applies before the LIMIT
+
+Error Handling: `map_sqlx_error` is the single place where a sqlx error becomes the port
+error: RowNotFound → NotFound, a unique violation → Conflict, everything else → Unavailable
+(the phone_hash creation race never raises one: ON CONFLICT DO NOTHING turns it into a zero-row
+insert that `save` reports as Conflict for handle_create_user to re-fetch).
+It logs only the operation and the mapped error kind through shared_observability_infrastructure
+(infrastructure/repositories.toml secret_never_logged): the driver's error text, which can carry
+database-provided values, never reaches a log field or the variant. A zero-row optimistic update
+in `save` is Conflict when the caller owns the row and NotFound when it does not; a zero-row soft
+delete is NotFound.
+
+Fields: `pool`: the PostgreSQL connection pool (shared_persistence_infrastructure::sqlx::PgPool)
+every query runs on
+
+Methods:
+`new`: Creates the repository around an injected pool
+`find_by_id`: Loads one owner's user that is not deleted, by id (trait method)
+`find_by_phone_hash`: Loads a user that is not deleted, by phone hash, for login only
+`find_by_phone_hash_for_owner`: Loads one owner's user that is not deleted, by phone hash
+`save`: Inserts or updates one owner's user with an optimistic version check (trait method)
+`delete`: Soft-deletes one owner's user by setting its status (trait method)
+`list`: Loads one cursor page of one owner's users, by id, optionally in one status
+`count`: Counts one owner's users that are not deleted (trait method)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct PostgresUserRepository {
+    pool: PgPool,
+}
+
+/*
+Description: Inherent constructor of PostgresUserRepository. It only stores the connection
+pool that the composition root created with DatabaseConnectionFactory and injected; no query
+runs and no connection is taken, so construction is infallible. The persistence operations
+live in the UserRepository implementation below, and the error mapping in the private
+`map_sqlx_error` helper of this file.
+
+Database Operations: None at construction; the UserRepository methods run the queries
+
+Transaction Management: None - the constructor runs no statement
+
+Data Mapping Strategy: None - the constructor maps nothing; the trait methods map through
+UserModel
+
+Connection Management: The injected PgPool is stored as is; it is reference-counted, so the
+repository shares one pool with every other holder.
+
+Error Translation: None - the constructor cannot fail
+
+Performance Optimizations:
+- The pool is shared, never created per repository
+
+Methods Overview:
+`new`: Stores the injected connection pool
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl PostgresUserRepository {
+    /*
+    Description: Creates a PostgresUserRepository around the PostgreSQL connection pool that
+    the composition root created with DatabaseConnectionFactory. The pool is stored as is:
+    PgPool is reference-counted, so the repository shares it with every other holder, and no
+    connection is taken until the first query runs.
+
+    Algorithm: Straightforward implementation - stores the pool
+
+    Database Operations: None at construction; the UserRepository methods run the queries
+
+    Data Mapping: None - the pool is stored as given
+
+    Validation Steps: None - DatabaseConnectionFactory connected the pool before it was
+    injected
+
+    Side Effects: None - no I/O at construction
+
+    Technical Errors: None - construction cannot fail
+
+    Domain Errors: None - returns `Self`
+
+    Pre/Post Conditions:
+    Pre: `pool` is connected to the database that holds the users table
+    Post: A repository whose queries run on that pool
+
+    Performance: O(1).
+
+    Thread Safety: The returned repository is `Send` and `Sync`; the pool serves concurrent
+    queries.
+
+    Transaction Handling: None - no statement runs
+
+    Technical Standards: N/A
+
+    Parameters:
+    `pool`: the connected PostgreSQL pool, moved in
+
+    Returns: The new PostgresUserRepository
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// The single place where sqlx errors become the port error.
+///
+/// Only the operation and the mapped error kind are logged, through
+/// shared_observability_infrastructure; the driver's error text, which can carry
+/// database-provided values, is never a log field and never stored in the variant.
+fn map_sqlx_error(operation: &'static str, error: sqlx::Error) -> RepositoryError {
+    let mapped = match &error {
+        sqlx::Error::RowNotFound => RepositoryError::NotFound {
+            resource: NotFoundResource::User,
+        },
+        sqlx::Error::Database(db) if db.is_unique_violation() => RepositoryError::Conflict,
+        _ => RepositoryError::Unavailable,
+    };
+
+    tracing::error!(operation, error_kind = ?mapped, "{}", LOG_USER_REPOSITORY_FAILURE);
+    mapped
+}
+
+/// The database UUID of a domain id, through the shared_id_infrastructure owner facade.
+fn db_id(bytes: &[u8; 16]) -> shared_id_infrastructure::Uuid {
+    shared_id_infrastructure::to_uuid(*bytes)
+}
+
+/*
+Description: Implementation of the UserRepository trait for PostgreSQL. Each method runs one
+statement through sqlx (via shared_persistence_infrastructure) with bound parameters, reads rows
+into UserModel and rebuilds the aggregate with UserModel::to_domain, and sends every sqlx error
+through `map_sqlx_error`. A status filter hides deleted users and an owner_id filter enforces
+ownership (L-138). The methods are async fns in the trait impl (RPITIT), with no async-trait crate.
+
+Database Operations:
+- SELECT by id and owner_id, by phone_hash and owner_id, or by phone_hash alone for login,
+  excluding deleted users
+- `save` branches on version: for new users (`version == 0`),
+  `INSERT ... ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING` turns a phone hash a
+  live user holds into a zero-row insert, which `save` returns as RepositoryError::Conflict for
+  handle_create_user to re-fetch within the caller's own users; a deleted user's phone hash
+  conflicts with nothing. For existing users (`version > 0`), `UPDATE users ... WHERE id = $1 AND
+  owner_id = $2 AND version = $8 AND status != 'deleted'` enforces L-138 ownership and optimistic
+  locking, followed by an `EXISTS` probe when 0 rows match
+- UPDATE of the status (`AND status != 'deleted'`), as the soft delete, filtered by owner_id;
+  the deleted row leaves the live-row phone_hash index, so the phone can register again
+- SELECT ordered by id with a keyset cursor, an optional status predicate and LIMIT, for one
+  owner's page
+- SELECT COUNT(*) of one owner's users that are not deleted
+
+Transaction Management: Every read/delete/insert is a single implicit PostgreSQL transaction.
+Optimistic locking keeps concurrent writers apart on updates (`version > 0`): the `UPDATE` only
+matches a live row whose stored version is one below the new one (`version = $8`) and whose
+owner_id matches the principal; when 0 rows are affected, an `EXISTS` lookup on `(id, owner_id)`
+returns Conflict for a live owned row and NotFound otherwise.
+
+Data Mapping Strategy: UserModel is the intermediate representation: UserModel::from_domain for
+writes, bound column by column, and the hand-written FromRow plus UserModel::to_domain for
+reads, whose failure is already RepositoryError::Unavailable; page_size is cast to BIGINT.
+
+Connection Management: Every statement acquires a connection from the shared PgPool and
+returns it when it completes; an exhausted pool surfaces as PoolTimedOut, which maps to
+Unavailable.
+
+Error Translation:
+- sqlx::Error::RowNotFound → RepositoryError::NotFound { resource: NotFoundResource::User }
+- sqlx::Error::Database (unique violation) → RepositoryError::Conflict
+- Zero rows affected by the `save` insert (a live user holds the phone_hash) →
+  RepositoryError::Conflict, which handle_create_user answers by re-fetching the user within the
+  caller's own users
+- A version that does not fit the BIGINT column → RepositoryError::Unavailable from
+  UserModel::from_domain, before any statement runs
+- Any other sqlx::Error (pool timeout, I/O, decode) → RepositoryError::Unavailable
+- Zero rows affected by the `save` update (stale version on a live owned row) →
+  RepositoryError::Conflict
+- Zero rows affected by a write filtered by another owner or a deleted row →
+  RepositoryError::NotFound { resource: NotFoundResource::User }
+- Zero rows updated by `delete` → RepositoryError::NotFound { resource: NotFoundResource::User }
+
+Performance Optimizations:
+- Single statement on the hot path (`version == 0` insert or `version > 0` optimistic `UPDATE`); the
+  `EXISTS` disambiguation query runs only when an update affects 0 rows
+- Bound parameters let PostgreSQL reuse statement plans
+- Only the listed columns are selected
+- The keyset page uses the id index and never scans or counts the rows before it
+
+Methods Overview:
+`find_by_id`: SELECT by id and owner_id, `None` when absent, deleted or not owned
+`find_by_phone_hash`: SELECT by phone_hash for login, `None` when absent or deleted
+`find_by_phone_hash_for_owner`: SELECT by phone_hash and owner_id, `None` when absent, deleted or
+  another owner's
+`save`: Phone-hash insert (`version == 0`, `ON CONFLICT (phone_hash) WHERE status != 'deleted'
+  DO NOTHING`) or owner-scoped optimistic `UPDATE` (`version > 0`, `EXISTS` check on 0 rows)
+`delete`: Soft delete filtered by owner_id; NotFound when no row matched
+`list`: Keyset SELECT of one owner's users ordered by id, optionally in one status
+`count`: COUNT(*) of one owner's users that are not deleted
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl UserRepository for PostgresUserRepository {
+    async fn find_by_id(&self, owner: UserId, id: UserId) -> Result<Option<User>, RepositoryError> {
+        let row = sqlx::query_as::<_, UserModel>(
+            r#"
+            SELECT id, owner_id, phone_hash, name, status, version, created_at_ms, updated_at_ms
+            FROM users
+            WHERE id = $1 AND owner_id = $2 AND status != 'deleted'
+            "#,
+        )
+        .bind(db_id(id.as_bytes()))
+        .bind(db_id(owner.as_bytes()))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("find_by_id", e))?;
+
+        row.map(|model| model.to_domain()).transpose()
+    }
+
+    async fn find_by_phone_hash(
+        &self,
+        phone_hash: &PhoneHash,
+    ) -> Result<Option<User>, RepositoryError> {
+        // Login only: no principal exists yet, so there is no owner to filter by. The
+        // column holds the digest's canonical hex text, never the raw phone number.
+        let row = sqlx::query_as::<_, UserModel>(
+            r#"
+            SELECT id, owner_id, phone_hash, name, status, version, created_at_ms, updated_at_ms
+            FROM users
+            WHERE phone_hash = $1 AND status != 'deleted'
+            "#,
+        )
+        .bind(phone_hash.to_hex())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("find_by_phone_hash", e))?;
+
+        row.map(|model| model.to_domain()).transpose()
+    }
+
+    async fn find_by_phone_hash_for_owner(
+        &self,
+        owner: UserId,
+        phone_hash: &PhoneHash,
+    ) -> Result<Option<User>, RepositoryError> {
+        // Every authenticated phone-hash read: another owner's row matches nothing (L-138).
+        let row = sqlx::query_as::<_, UserModel>(
+            r#"
+            SELECT id, owner_id, phone_hash, name, status, version, created_at_ms, updated_at_ms
+            FROM users
+            WHERE phone_hash = $1 AND owner_id = $2 AND status != 'deleted'
+            "#,
+        )
+        .bind(phone_hash.to_hex())
+        .bind(db_id(owner.as_bytes()))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("find_by_phone_hash_for_owner", e))?;
+
+        row.map(|model| model.to_domain()).transpose()
+    }
+
+    /// The one write method: for a new phone-OTP account (version == 0), inserts with
+    /// ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING and returns
+    /// RepositoryError::Conflict when 0 rows are affected, so the caller re-fetches the live
+    /// user within its own users (avoiding phantom ids); a deleted user's phone hash conflicts
+    /// with nothing. For an existing account (version > 0), performs an owner-scoped optimistic
+    /// update (L-138); a version beyond the BIGINT range fails before any statement runs.
+    async fn save(&self, owner: UserId, user: &User) -> Result<(), RepositoryError> {
+        let model = UserModel::from_domain(owner, user)?;
+
+        if model.version == 0 {
+            let rows_affected = sqlx::query(
+                r#"
+                INSERT INTO users (id, owner_id, phone_hash, name, status, version,
+                                   created_at_ms, updated_at_ms)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING
+                "#,
+            )
+            .bind(model.id)
+            .bind(model.owner_id)
+            .bind(&model.phone_hash)
+            .bind(&model.name)
+            .bind(&model.status)
+            .bind(model.version)
+            .bind(model.created_at_ms)
+            .bind(model.updated_at_ms)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error("save_insert", e))?
+            .rows_affected();
+
+            if rows_affected == 0 {
+                return Err(RepositoryError::Conflict);
+            }
+            return Ok(());
+        }
+
+        let rows_affected = sqlx::query(
+            r#"
+            UPDATE users
+            SET phone_hash = $3, name = $4, status = $5,
+                version = $6, updated_at_ms = $7
+            WHERE id = $1
+              AND owner_id = $2
+              AND version = $8
+              AND status != 'deleted'
+            "#,
+        )
+        .bind(model.id)
+        .bind(model.owner_id)
+        .bind(&model.phone_hash)
+        .bind(&model.name)
+        .bind(&model.status)
+        .bind(model.version)
+        .bind(model.updated_at_ms)
+        .bind(model.version - 1) // version > 0 on this branch, so no overflow
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("save_update", e))?
+        .rows_affected();
+
+        if rows_affected == 0 {
+            // The row exists but the caller does not own it (or it is deleted): 404, never 403.
+            let owned: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM users WHERE id = $1 AND owner_id = $2 AND status != 'deleted'
+                )
+                "#,
+            )
+            .bind(model.id)
+            .bind(db_id(owner.as_bytes()))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_sqlx_error("save_owner_check", e))?;
+            return Err(if owned {
+                RepositoryError::Conflict
+            } else {
+                RepositoryError::NotFound {
+                    resource: NotFoundResource::User,
+                }
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn delete(&self, owner: UserId, id: UserId) -> Result<(), RepositoryError> {
+        let rows_affected = sqlx::query(
+            "UPDATE users SET status = 'deleted', version = version + 1
+             WHERE id = $1 AND owner_id = $2 AND status != 'deleted'",
+        )
+        .bind(db_id(id.as_bytes()))
+        .bind(db_id(owner.as_bytes()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("delete", e))?
+        .rows_affected();
+
+        if rows_affected == 0 {
+            return Err(RepositoryError::NotFound {
+                resource: NotFoundResource::User,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        owner: UserId,
+        after_id: Option<UserId>,
+        page_size: u32,
+        status: Option<UserStatus>,
+    ) -> Result<Vec<User>, RepositoryError> {
+        // after_id is the opaque PageQueryDto.cursor decoded by the application; the page size
+        // is already capped at MAX_PAGE_SIZE there. The status predicate sits before the LIMIT,
+        // so a filtered page is never short because of users in other statuses.
+        let rows = sqlx::query_as::<_, UserModel>(
+            r#"
+            SELECT id, owner_id, phone_hash, name, status, version, created_at_ms, updated_at_ms
+            FROM users
+            WHERE owner_id = $1 AND status != 'deleted'
+              AND ($2::uuid IS NULL OR id > $2)
+              AND ($4::text IS NULL OR status = $4)
+            ORDER BY id
+            LIMIT $3
+            "#,
+        )
+        .bind(db_id(owner.as_bytes()))
+        .bind(after_id.map(|id| db_id(id.as_bytes())))
+        .bind(i64::from(page_size))
+        .bind(status.map(|status| status.as_str()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("list", e))?;
+
+        rows.iter().map(UserModel::to_domain).collect()
+    }
+
+    async fn count(&self, owner: UserId) -> Result<usize, RepositoryError> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM users WHERE owner_id = $1 AND status != 'deleted'",
+        )
+        .bind(db_id(owner.as_bytes()))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_sqlx_error("count", e))?;
+
+        Ok(count as usize)
+    }
+}
+"""
+
+
+postgres_loan_repository_example = """
+// The loan repository adapter the repository rules implement
+// (design-rules/infrastructure/repositories.toml [example]).
+pub struct PostgresLoanRepository {
+    pool: PgPool,
+}
+"""

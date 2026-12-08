@@ -1,0 +1,277 @@
+# ============================================================
+# CROSS-CUTTING RULE: Separation of Concerns
+# ============================================================
+# Applies to: ALL LAYERS
+#
+# The sdk has four layers plus the composition root. Domain holds the device
+# rules; application orchestrates one use case; infrastructure is the only
+# layer that touches the store, the network or an owner crate; presentation is the
+# FFI surface; the composition root builds and wires the process.
+
+[metadata]
+rule_id = "separation-of-concerns"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Each Layer Has Distinct Responsibility"
+description = """
+Device rules vs use-case orchestration vs technical I/O vs the UniFFI and C
+FFI surfaces vs process wiring. A behaviour belongs to exactly one layer, and
+the layer that owns it names every type it needs from contracts/ or from the
+lowest shared module it may import.
+"""
+
+# ============================================================
+# LAYER RESPONSIBILITIES
+# ============================================================
+
+[domain]
+responsibility = "Device rules and pure computations ONLY"
+contains = [
+    """
+Aggregates (ScreenSnapshot, Route, CirculationRun, OfflineQueue, Utterance, RecordingSession,
+MemoryFact, Consent, LendingItem, Transaction, FineAlert, ScreeningList, ScreenedCall,
+UsageLimit, FocusSchedule)
+""",
+    """
+Entities (UiNode, RouteStep, Step, ApprovalRequest, QueuedUpload, LoanView, ApprovalView,
+MessageView, RecordingView, TranscriptView, MembersView)
+""",
+    """
+Value objects and their pure computations: OutlineBuilder::build, FieldClassifier::classify,
+VoiceActivity::detect, GridSpec::cells, Redactor::redact, NotificationClassifier::classify,
+TransactionParser::parse, ScreeningPolicy::verdict, BlockPolicy::verdict
+""",
+    """
+Specifications (the local NoCaptureOnSecretScreenSpecification and UntrustedTextIsNotInstructionSpecification;
+the [api] ActionPermittedSpecification and ApprovalRequiredSpecification are imported, never
+redefined)
+""",
+    "Ports (interfaces/repositories, interfaces/services, interfaces/technical_contracts)",
+    """
+Errors ({Aggregate}Error, RepositoryError, the contract errors DecisionError,
+ActionExecutorError, GatewayError, ScannerError)
+""",
+]
+must_not_contain = [
+    "FFI types (no uniffi attribute, record, object or callback type touches this layer)",
+    "Serialization (no serde, Encode/Decode or JSON on a domain type or event)",
+    "The async runtime (no tokio, no spawn, no timer, no blocking pool)",
+    """
+Image or codec libraries (vision/scanner application calls the domain ImageOps port, implemented
+by ImageOpsAdapter over shared-image-infrastructure; Opus encoding is an infrastructure adapter)
+""",
+    "SQL (no connection, statement, table name or migration)",
+    "Timing (no Instant, no SystemTime; time arrives as Timestamp from Clock)",
+]
+# Fingerprinting is application work (FingerprintMapper in
+# shared-screen-application) injecting the pure-std shared_hash_domain::ContentHasher
+# port (wired in the composition root to shared_hash_infrastructure::Blake3ContentHasher);
+# neither domain nor application ever imports shared-hash-infrastructure (S-65).
+
+[application]
+responsibility = "Use-case orchestration ONLY"
+contains = [
+    """
+Orchestrating services: RunCirculationApplicationService (the observe-decide-act loop, decision
+order PolicyService → RouteService → DecisionService), DecideStepApplicationService,
+FlushQueueApplicationService, IngestAudioApplicationService, HandshakeApplicationService
+""",
+    """
+The implementations of the shared stage contracts (PolicyService, RedactionService,
+ConsentService, ScannerService, RouteService, DecisionService, ReplyTargetService)
+""",
+    """
+The dyn-compatible {Resource}Facade traits the presentation objects hold, and one
+{UseCase}ApplicationService that implements each
+""",
+    "Application DTOs, mappers (application DTOs → domain, domain → application DTOs), validators",
+    "ApplicationError and the single ValidationError",
+]
+must_not_contain = [
+    "Business rules (they belong in domain specifications, aggregates and value objects)",
+    "SQL, a database connection or a migration",
+    """
+HTTP or WebSocket calls (the gateway ports are domain interfaces; the adapters live in
+infrastructure)
+""",
+    "Codec calls (audio encoding is the OpusEncoderAdapter over the shared-codec-infrastructure owner)",
+    "uniffi (no attribute, no setup_scaffolding!, no FFI type)",
+    "Wire DTOs (never shared-api-presentation; application DTOs are in-process carriers)",
+]
+
+[infrastructure]
+responsibility = "Technical implementation ONLY"
+contains = [
+    """
+Repositories over the encrypted database (Sqlite{Name}Repository, one connection behind a
+Mutex, spawn_blocking on every method)
+""",
+    """
+The HTTPS and WebSocket adapters, the ONLY wire-DTO mappers in the sdk (HttpsGatewayAdapter,
+BackendWsClient, one {Name}WireMapper per operation)
+""",
+    """
+Actors (UploadFlushActor, InstructionStreamActor, TelemetryBatchActor) and adapters
+(EncryptedDatabaseAdapter, SystemClockAdapter, OpusEncoderAdapter, the event-bus adapter, the
+image-ops adapter)
+""",
+    """
+Persistence and config models (row models, DatabaseConfig, GatewayConfig) and the per-module
+migrations/ folder
+""",
+    "Technical-error mapping to RepositoryError or GatewayError with redacted logging",
+]
+must_not_contain = [
+    "Business rules (no decision about what to do next, no policy verdict, no step choice)",
+    "uniffi (no attribute or FFI type)",
+    "Decisions (the layer stores, fetches and reports; agent's application services decide)",
+]
+
+[presentation]
+responsibility = "FFI adaptation ONLY (UniFFI now, the C ABI under the cabi feature)"
+contains = [
+    """
+UniFFI records and enums ({Name}Record), objects ({Resource}Api over Arc<dyn
+{Resource}Facade>) and one {Object}Error per exported object
+""",
+    "Foreign callback traits (KioskController, AgentEventSink, LogSink) and their record <-> DTO helpers (concrete domain-port adapters live in sdk/src/wiring/, S-65)",
+    """
+In shared-cabi-presentation only: the extern \"C\" functions, the #[repr(C)] types, the
+{c_prefix}_core_t handle and the status/buffer glue
+""",
+]
+must_not_contain = [
+    "Business rules (a presentation method converts → delegates through the facade → converts)",
+    "Persistence or a repository call",
+    "Network access",
+    """
+Long computations on the caller's thread (work runs on the owned runtime, or under
+spawn_blocking for a foreign call)
+""",
+    "Panics (a panic is caught at the boundary; no unwrap or expect in non-test code)",
+    "Infrastructure types (a presentation crate never names an adapter or a SQLite type)",
+]
+
+[composition_root]
+responsibility = "Wiring ONLY (the root package {project}-core at sdk/)"
+contains = [
+    """
+Config validation (CoreConfigRecord → CoreConfigDto → CoreConfigValidator → DatabaseConfig,
+GatewayConfig)
+""",
+    """
+Process-global installs, once (panic hook, tracing with the redacting layer and
+LOG_RING_CAPACITY, the rustls crypto provider)
+""",
+    "Runtime construction (the one tokio multi-thread runtime, from the RUNTIME_* constants)",
+    """
+Database opening and migrations, session restore (the install's DeviceId and the stored
+device_token)
+""",
+    """
+Module wiring and facade erasure (src/wiring/{module}_wiring.rs, CoreState), event
+subscriptions (src/wiring/events_wiring.rs)
+""",
+    """
+The exported {Project}Core object, the free version functions sdk_version() and
+sdk_api_version(), and the cabi core-factory hook in src/wiring/cabi_wiring.rs
+""",
+]
+must_not_contain = [
+    "Business conditions or loops over domain data",
+    """
+extern \"C\" in src/core.rs (the C ABI lives in shared-cabi-presentation; the root's one hook is a
+Rust-ABI function)
+""",
+    """
+Its own domain or application error types (only BootstrapError; CoreError lives in
+shared-common-presentation)
+""",
+]
+
+# ============================================================
+# PORT OWNERSHIP
+# ============================================================
+# Every port is declared in domain and implemented by an adapter in
+# infrastructure; a stage contract implemented by another module's application
+# is the one sanctioned variation (module-communication pattern 2).
+
+[port_ownership]
+declared = """
+domain: interfaces/repositories (RouteRepository, CirculationRunRepository, …), interfaces/services
+(the stage contracts), interfaces/technical_contracts (ScreenSource, ActionExecutor,
+RunObserver, Classifier, ScreenMatcher, the gateway ports)
+"""
+implemented = """
+infrastructure: Sqlite{Name}Repository, HttpsGatewayAdapter and BackendWsClient over the
+gateway ports, the actor and adapter types; a stage contract is implemented in the application
+of the module that owns the behaviour
+"""
+wired = """
+src/wiring/: {module}_wiring.rs builds the concrete generic service and erases it to Arc<dyn
+{Resource}Facade>; CoreState holds the result
+"""
+presentation_callback_adapter = """
+a foreign callback trait is declared in presentation/src/callbacks/ and its concrete domain-port
+adapter lives in the composition root src/wiring/ (KioskControllerAdapter implements ScreenSource
+and ActionExecutor; presentation never imports *-domain or *-infrastructure, S-65)
+"""
+rule = """
+No port is declared outside domain; infrastructure implements I/O ports, application implements
+stage contracts, and the composition root (sdk/src/wiring/) holds the foreign-callback port
+adapters (KioskControllerAdapter, AgentEventSinkAdapter, LogSinkAdapter) so presentation
+never imports *-domain or *-infrastructure (S-65).
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this code belong in this layer?"
+checks = """
+A device rule (if/match over screen, route, policy, run, audio, consent or
+queue values)? → Domain (a value-object computation or a specification)
+Orchestrating several aggregates, several ports or the step loop? → Application
+SQL, HTTP, WebSocket, an infrastructure adapter, an actor? → Infrastructure
+A record, an exported object, a callback trait or an {Object}Error? → Presentation
+Building adapters, bridging foreign callbacks to domain ports, installing globals, opening the store, wiring modules? → Composition root
+A pure computation another module also needs? → a shared stage contract that
+the owning module implements in its application; never a copy
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+domain_owns_the_rule_infrastructure_owns_the_store = """
+❌ FORBIDDEN — a domain file opening the encrypted store:
+// sdk/crates/catalogue/domain/src/models/aggregates/route.rs
+let conn = shared_sqlite_infrastructure::rusqlite::Connection::open(path)?;
+let rows = conn.prepare("SELECT * FROM routes")?;
+
+✅ REQUIRED — domain declares the port, infrastructure implements it:
+// sdk/crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+pub trait RouteRepository: Send + Sync {
+    fn find(&self, key: &RouteKey)
+        -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+}
+
+// sdk/crates/catalogue/infrastructure/src/repositories/sqlite_route_repository.rs
+// SqliteRouteRepository implements RouteRepository over the shared-sqlite-infrastructure
+// owner; src/wiring/routes_wiring.rs passes it to the application service.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+]

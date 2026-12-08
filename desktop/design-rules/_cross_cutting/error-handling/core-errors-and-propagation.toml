@@ -1,0 +1,143 @@
+# ============================================================
+# CROSS-CUTTING RULE: Core errors and propagation
+# ============================================================
+# Applies to: core/port.rs, core/adapter.rs, core/handle.rs, core/callbacks.rs, core/events.rs
+# and every command that calls CorePort. Source: desktop.md section 3 rules 9 and 10, section 7.2.
+
+[metadata]
+rule_id = "core-errors-and-propagation"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["core", "commands", "app"]
+version = "1.0.0"
+priority = "high"
+related_rules = ["ipc-errors"]
+
+[rule]
+name = "One typed error per layer, mapped at the layer boundary, never unwound across the ABI"
+description = """
+Each layer returns its own typed error: CoreError and TrayError from shell-domain, PlatformError
+from shared-platform-domain, ShellError (unifying CoreError, PlatformError and TrayError via
+#[from]) from shell-application, and IpcError from shell-presentation (commands/error.rs).
+commands/error.rs is the only place ShellError and ValidationError map into IpcError; a lower
+layer never builds an IpcError and an upper layer never unwraps a lower one. A C status is mapped
+to CoreError in adapter.rs before it leaves core/. A caught callback panic is swallowed after a
+best-effort enqueue via EventPump::submit_log. PumpTask::run writes the diagnostic off the callback
+thread. anyhow, a string error and unwrap outside tests are banned.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]
+
+[types]
+core_error = "CoreError { Unavailable { correlation_id }, Incompatible { min_shell }, InvalidArgument { code, field, correlation_id }, Conflict { correlation_id }, Internal { code, correlation_id } } in shell-domain (with unavailable/conflict/invalid_argument/internal/with_correlation/correlation_id/registry_code helpers); InvalidArgument.code is the ABI's registry code verbatim, None for a shell-side shape check; a failed local read carries the id the adapter minted at entry, whatever the arm"
+tray_error = "TrayError { InvalidLabel { field }, Unavailable } in shell-domain"
+platform_error = "PlatformError { KeyringUnavailable, NotificationRefused, StartupRefused, SingleInstanceUnavailable, PathUnavailable, Internal } in shared-platform-domain"
+shell_error = "ShellError { Core(#[from] CoreError), Platform(#[from] PlatformError), Tray(#[from] TrayError) } in shell-application"
+ipc_error = "IpcError in commands/error.rs; the only outward type (maps ShellError and ValidationError)"
+rule = "a lower layer's error crosses up through ShellError; each mapping is explicit and commands/error.rs never imports shell-domain or shared-platform-domain directly (S-66)"
+no_string = "no String error payload, no Box<dyn Error> in a command and no anyhow"
+
+[propagation]
+status_mapping = """
+Every {c_prefix}_status_t maps to one CoreError arm in adapter.rs:
+OK -> success; INVALID_ARGUMENT -> InvalidArgument { code, field }; CONFLICT -> Conflict;
+UNAVAILABLE -> Unavailable; every other status -> Internal with one log line. A
+CORE_INCOMPATIBLE is produced by the ABI-version check before _core_new, not by the status match.
+The registry code and field are read once from {c_prefix}_last_error_detail on the same thread
+before the mapping is returned; a non-empty code is kept verbatim and the status is the fallback.
+"""
+detail = "the detail is read on the same spawn_blocking thread, before the adapter returns; it is never read later"
+panic_boundary = "every callback body is wrapped in catch_unwind; a caught panic is swallowed after a best-effort EventPump::submit_log enqueue, and PumpTask::run calls LogSink::log on the Tokio blocking pool"
+handle = "a null handle or a null out pointer is CoreError::Internal at construction, never a later dereference"
+shutdown = "a shutdown failure is logged, not returned from Drop; the process exits after the log is flushed; an outstanding waiter answers SHUT_DOWN when shutdown closes the pending map"
+incompatible = "CORE_INCOMPATIBLE from CabiCore::new is the one startup error that does not exit: IncompatibleCore answers hello and every operational command with it, so the UI opens the update-required view"
+unbound = "a declared operation no SDK verb backs answers the registry code CAPABILITY_UNSUPPORTED (CoreError::Internal) from its adapter verb, before any C call"
+
+[forbidden]
+unwrap = "unwrap, expect and panic! outside tests"
+anyhow = "anyhow, eyre or a string error"
+swallow = "a dropped Result: use let _ = ... only where the contract says the call cannot fail or the failure is a log line, with a comment"
+cross_layer = "a CoreError reaching ipc/ or an IpcError reaching core/"
+tauri = "a tauri error in CoreError or PlatformError; map it to Internal at the app boundary"
+retry = "a retry loop in the shell; the core owns retries and idempotency (L-07)"
+
+[tests]
+unit = "one test per CoreError arm over a HandleAbi and one per PlatformError arm"
+panic = "a callback test makes the body panic and asserts the trampoline returns normally and the pump writes one queued diagnostic"
+redaction = "a test asserts the logged detail has no token, payload or user text"
+contract = "tests/main.rs asserts a status mismatch becomes CORE_INCOMPATIBLE and no panic crosses the ABI"
+
+[quick_check]
+check = """
+- Does each layer return only its own error type?
+- Is every C status mapped once in adapter.rs, with the detail read on the same thread?
+- Is every callback body inside catch_unwind, with a caught panic swallowed after a log enqueue attempt?
+- Is anyhow, a String error or an unwrap outside tests present?
+- Does no CoreError or PlatformError reach ipc/?
+- Is the shell free of a retry loop?
+"""
+
+[anti_patterns]
+anyhow = "❌ anyhow::Result in a command -> ✅ Result<T, IpcError>"
+string = "❌ Err(format!(\"core said {status}\")) -> ✅ a CoreError arm"
+unwrap = "❌ status.unwrap() -> ✅ match every status"
+cross_layer = "❌ core/ builds an IpcError -> ✅ it returns CoreError; commands/ maps it"
+panic = "❌ panic! in a callback -> ✅ catch_unwind and a best-effort queued log line"
+retry = "❌ a retry loop in a command -> ✅ the core owns retries and idempotency"
+
+[example]
+code = '''
+// crates/shell/infrastructure/src/core/adapter.rs (excerpt)
+fn map_status(status: {c_prefix}_status_t) -> Result<(), CoreError> {
+    if status == {C_PREFIX}_STATUS_OK {
+        return Ok(());
+    }
+    // One read of the thread-local detail, before any other ABI call on this thread.
+    let (code, field) = Self::read_detail().unwrap_or_default();
+    let code = Some(code).filter(|code| !code.is_empty());
+    if status == {C_PREFIX}_STATUS_INVALID_ARGUMENT {
+        return Err(CoreError::InvalidArgument {
+            code,
+            field,
+            correlation_id: None,
+        });
+    }
+    if let Some(registry_code) = code {
+        return Err(CoreError::internal(registry_code));
+    }
+    match status {
+        {C_PREFIX}_STATUS_CONFLICT => Err(CoreError::conflict()),
+        {C_PREFIX}_STATUS_UNAVAILABLE => Err(CoreError::unavailable()),
+        // An ABI mismatch is checked before _core_new, so no status names it.
+        _ => Err(CoreError::internal("INTERNAL")),
+    }
+}
+'''
+
+[review]
+layer = "an upper layer's error built in a lower layer is the finding"
+anyhow = "anyhow, eyre or a String error is the finding"
+unwrap = "an unwrap, expect or panic! outside tests is the finding"
+thread = "the detail read on a different thread from the call is the finding"
+panic = "a callback body outside catch_unwind is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 rules 9-10",
+  "design-rules/_cross_cutting/error-handling/ipc-errors.toml",
+]
+do = [
+  "return the layer's own typed error",
+  "map every C status once, on the same thread",
+  "wrap every callback body in catch_unwind",
+]
+never = [
+  "unwrap a status",
+  "return a String error",
+  "decide a retry in the shell",
+]

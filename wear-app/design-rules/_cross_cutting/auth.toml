@@ -1,0 +1,141 @@
+# ============================================================
+# CROSS-CUTTING RULE: Auth
+# ============================================================
+# Applies to the auth gate, the two WearAuth implementations and every screen that shows a code.
+# Sign-in is companion pairing plus a device-authorization code now; passkeys are later; there is
+# no phone-number, OTP, username or password field on the watch.
+# Source: wear-app.md §1, §2.5, §3.3, §4.1, §5.2, §7.2, §9a.9, D6, D14; S-21, S-52, S-54; W1, W5.
+
+[metadata]
+rule_id = "auth"
+layer = "cross_cutting"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Companion pairing and a device-authorization code, and no credential field on the wrist"
+description = """
+A watch keyboard is the wrong place for a phone number, an OTP or a password. The shell starts the
+SDK once, signed-out; the auth gate then drives the SDK's S-54 QR-bound device-authorization
+methods, renders the scannable QR code (`qrPayload`, carrying the 256-bit `watch_secret`) with the
+8-char `XXXX-XXXX` `userCode` display fallback underneath, and polls `Account.pollDeviceAuthorization()`
+until `DeviceAuthorizationState.Authorized` (the token stays inside the SDK's encrypted store and
+never crosses to the host). The one-time companion token arrives over the Data Layer and is adopted
+through `Account.adoptCompanionToken(token)`. Neither the device token, the companion token, the
+`qrPayload` nor the `userCode` is ever logged or saved in `SavedStateHandle`.
+"""
+
+[flow]
+start = "{Project}Sdk.initialize(context, SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true)) in MainActivity, once, signed-out (guarded by !sdk.isInitialized); no deviceToken is passed: the SDK restores its own stored token, so the watch never sees or holds it; the Err of initialize is a synchronous start-up failure and is logged"
+device_code = "Account.beginDeviceAuthorization() (or its optional-label overload) returns DeviceAuthorization(userCode, qrPayload, verificationUrl, expiresAt, pollIntervalSeconds) per S-54: userCode is an 8-char BCDFGHJKLMNPQRSTVWXZ code formatted XXXX-XXXX as the display fallback, and qrPayload encodes userCode + 256-bit watch_secret rendered as a scannable QR code on the watch (approval requires matching both; userCode alone never approves). Account.pollDeviceAuthorization() returns DeviceAuthorizationState.Pending or DeviceAuthorizationState.Authorized (a data object — the device token stays inside the SDK's encrypted store and never returns to the watch host). The watch polls at pollIntervalSeconds through the SDK, never with an HTTP client of its own (S-52, S-54, W5)"
+pairing = "CompanionTransport receives the one-time pairing token (CompanionToken(value, protocolVersion) with redacted toString()) over the Data Layer and adopts it through Account.adoptCompanionToken(token), without a second initialize (S-52, S-54, W1)"
+adoption = "A token that arrives after start is adopted through Account.adoptCompanionToken, so the SDK is never initialised twice (S-52, S-54, W1 and W5)"
+passkeys = "later; the gate keeps a seam for the SDK's passkey methods, but no passkey UI is generated now"
+
+[gate]
+states = "signed-out, device-code (showing the scannable QR code from qrPayload, the 8-char XXXX-XXXX userCode fallback, verificationUrl, expiresAt and pollIntervalSeconds), pairing (waiting for the companion), signed-in; the gate is one sealed AuthState the shell renders"
+screens = ["the device-code screen (SecureScreen: qrPayload and userCode are a secret class)", "the pairing screen (SecureScreen)", "the signed-out prompt on every gated surface"]
+no_keyboard = "No phone-number field, no OTP field, no username or password field and no payment PIN on the watch; watch auth is display-only — qrPayload and userCode are rendered on the watch and scanned/approved on the phone, never typed on the watch"
+retry = "A failed or expired authorization is re-requested through Account.beginDeviceAuthorization() with a backoff the SDK owns; the gate shows the mapped UiText and never a raw error string"
+cancel = "Leaving the gate cancels the poll, clears the displayed QR payload and user code from memory and shows the signed-out prompt"
+
+[token]
+home = "the SDK's encrypted store; the watch never holds the device token, companion token, qrPayload or userCode in a SavedStateHandle, a preference, a log or the snapshot"
+log = "the token's presence may be logged as a boolean field; the token, qrPayload and userCode themselves never are, and CompanionToken.toString() / AuthState.DeviceCode.toString() redact them (S-54)"
+sign_out = "sign-out clears the SDK state, writes the empty snapshot and clears StartedHereStore; a later pair starts a new token"
+no_echo = "the verification URL is displayed as text and opened only on an explicit tap; the watch never fetches it"
+
+[auth]
+method = "companion pairing plus S-54 QR-bound device authorization now; passkeys later (D6, S-21, S-54)"
+start = "the SDK is initialised once, signed-out, in MainActivity; the gate drives the rest"
+code = "S-54 QR-bound device authorization through Account.beginDeviceAuthorization() and Account.pollDeviceAuthorization() returning DeviceAuthorizationState.Pending | Authorized (S-52, S-54, W5)"
+pairing = "the one-time token arrives over the Data Layer and is adopted through Account.adoptCompanionToken(token) (S-52, S-54, W1)"
+token_home = "the SDK's encrypted store; never a preference, saved state, log or snapshot"
+fields = "no phone-number, OTP, username or password field and no payment PIN on the watch; display-only QR + XXXX-XXXX fallback"
+
+[quick_check]
+question = "Is this the watch's sign-in path?"
+check = """
+✅ SDK started once, signed-out; the auth gate drives the companion pairing or S-54 QR-bound device-code path
+✅ Scannable QR code (qrPayload) + 8-char XXXX-XXXX userCode fallback displayed and approved on the phone; polled at pollIntervalSeconds through Account.pollDeviceAuthorization() returning Pending | Authorized
+✅ Companion token adopted through Account.adoptCompanionToken, never a second initialize; CompanionToken and DeviceCode.qrPayload redacted in toString()
+✅ Token lives in the SDK's encrypted store; never logged, saved in SavedStateHandle or in the snapshot
+✅ Device-code and pairing screens are in SecureScreen
+✅ No phone/OTP/username/password field, no typed code input, and no payment PIN
+❌ Never: an HTTP poll, a token/code in SavedStateHandle or a preference, unredacted qrPayload/CompanionToken, a second SDK start
+"""
+
+[example]
+code = '''
+// The gate's contract (in :wear:core:data): kernel-only types, S-54 QR payload redacted in
+// toString().
+public sealed interface AuthState {
+    data object SignedOut : AuthState
+    data class DeviceCode(
+        val userCode: String,
+        val qrPayload: String,
+        val verificationUrl: String,
+        val expiresAt: Timestamp,
+        val pollIntervalSeconds: Int,
+    ) : AuthState {
+        override fun toString(): String =
+            "DeviceCode(userCode=<redacted>, qrPayload=<redacted>, " +
+                "expiresAt=$expiresAt, " +
+                "pollIntervalSeconds=$pollIntervalSeconds)"
+    }
+    data object Pairing : AuthState
+    data object SignedIn : AuthState
+}
+
+// The S-54 QR-bound device-authorization path (in :wear:app/auth/) calls Account's methods
+// (S-52, S-54, W5); it opens no socket of its own, and the token stays in the SDK's store.
+internal class DeviceCodeAuth @Inject constructor(
+    private val account: Account,
+) : WearAuth {
+    private val pending = AtomicReference<AuthState.DeviceCode?>()
+
+    override suspend fun begin(): Outcome<AuthState, WearAuthError> =
+        when (val result = account.beginDeviceAuthorization()) {
+            is Outcome.Ok -> Outcome.Ok(
+                AuthState.DeviceCode(
+                    userCode = result.value.userCode,
+                    qrPayload = result.value.qrPayload,
+                    verificationUrl = result.value.verificationUrl,
+                    expiresAt = result.value.expiresAt,
+                    pollIntervalSeconds = result.value.pollIntervalSeconds,
+                ).also(pending::set),
+            )
+            is Outcome.Err -> {
+                pending.set(null)
+                Outcome.Err(WearAuthError(result.error.code, result.error.retryable))
+            }
+        }
+
+    override suspend fun poll(): Outcome<AuthState, WearAuthError> =
+        when (val result = account.pollDeviceAuthorization()) {
+            is Outcome.Ok -> when (result.value) {
+                DeviceAuthorizationState.Pending -> Outcome.Ok(pending.get() ?: AuthState.SignedOut)
+                DeviceAuthorizationState.Authorized -> {
+                    pending.set(null)
+                    Outcome.Ok(AuthState.SignedIn)
+                }
+            }
+            is Outcome.Err -> {
+                if (!result.error.retryable) pending.set(null)
+                Outcome.Err(WearAuthError(result.error.code, result.error.retryable))
+            }
+        }
+}
+'''
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  "../_cross_cutting/security-and-privacy.toml",
+  "../_cross_cutting/companion-datalayer.toml",
+  "../composition_root/_composition_root_rules.toml",
+]

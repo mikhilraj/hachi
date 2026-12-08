@@ -1,0 +1,98 @@
+# ============================================================
+# CROSS-CUTTING RULE: Unidirectional Data Flow
+# ============================================================
+# Applies to every screen. State down, events up; one StateFlow<UiState>, one onEvent(UiEvent) and
+# one Channel(BUFFERED) of effects collected once.
+# Source: wear-app.md §3.1, §4.1, §6.4, §7.2; kotlin-app patterns/unidirectional-data-flow.toml.
+
+[metadata]
+rule_id = "unidirectional-data-flow"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation"]
+version = "1.0.0"
+
+[rule]
+name = "State flows down, events flow up, effects are one-off and collected once"
+description = """
+A screen is a pure function of its UiState. The Route collects the StateFlow with the lifecycle and
+passes the value down; the Screen raises a sealed UiEvent to the ViewModel and nothing else; the
+ViewModel emits one-off UiEffect through a Channel(BUFFERED) that the Route collects exactly once.
+A composable never holds a mutable state that belongs to the ViewModel, and the ViewModel never
+receives a Composable.
+"""
+
+[state]
+shape = "StateFlow<{Screen}UiState> built with stateIn(viewModelScope, WhileSubscribed(5_000), Initial)"
+collection = "the Route collects it with collectAsStateWithLifecycle(); the Screen receives the value as a parameter"
+immutable = "@Immutable UiState and ImmutableList collections; a state change is a new value, never a mutation"
+single_source = "one StateFlow per screen; a derived flag is computed in the ViewModel or with derivedStateOf, never a second mutable state"
+
+[events]
+sealed = "{Screen}UiEvent is a sealed interface; every user action is one event"
+handler = "onEvent(event) handles it exhaustively and returns Unit; the ViewModel does the work in viewModelScope"
+no_callbacks_in_state = "a callback is a Screen parameter, never a field of UiState"
+no_viewmodel_in_screen = "the Screen never receives the ViewModel, a surface or a StateFlow"
+
+[effects]
+channel = "Channel<{Screen}UiEffect>(Channel.BUFFERED).receiveAsFlow()"
+collected_once = "the Route collects the effect flow in one LaunchedEffect inside repeatOnLifecycle(STARTED)"
+one_off = "an effect signals work (ShowMessage, NavigateBack, OpenLoan); it is not a second state"
+no_replay = "a Channel does not replay; a message is never re-shown on rotation"
+
+[quick_check]
+question = "Is the flow one-way?"
+check = """
+✅ One StateFlow<UiState> collected with the lifecycle and passed down
+✅ One sealed UiEvent per action, handled exhaustively
+✅ One Channel(BUFFERED) of UiEffect collected once in the Route
+✅ No mutable state in a composable that belongs to the ViewModel
+✅ The Screen never sees the ViewModel, a surface or a StateFlow
+❌ Never: a second state source, an event bus, a SharedFlow that replays a message, a composable calling a surface
+"""
+
+[example]
+code = '''
+@HiltViewModel
+internal class RenewalDetailViewModel @Inject constructor(
+    private val agent: Circulation,
+    private val mapper: RenewalUiMapper,
+    savedStateHandle: SavedStateHandle,
+) : ViewModel() {
+    private val approvalId: ApprovalId = ApprovalId(checkNotNull(savedStateHandle[ARG_RENEWAL_ID]))
+    private val _contentState = MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+    val uiState: StateFlow<RenewalDetailUiState> =
+        _contentState.stateIn(
+            viewModelScope, SharingStarted.WhileSubscribed(5_000),
+            RenewalDetailUiState.Loading,
+        )
+
+    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+
+    fun onEvent(event: RenewalDetailUiEvent) {
+        when (event) {
+            RenewalDetailUiEvent.ReviewCompleted -> _contentState.update { it.withReviewed() }
+            RenewalDetailUiEvent.HoldConfirmed -> viewModelScope.launch {
+                if (agent.approveStep(approvalId) is Outcome.Ok) {
+                    _effects.send(RenewalDetailUiEffect.NavigateBack)
+                }
+            }
+            RenewalDetailUiEvent.DenyClicked -> viewModelScope.launch { agent.denyStep(approvalId) }
+            RenewalDetailUiEvent.RetryClicked -> viewModelScope.launch {
+                _contentState.value = mapper.toState(agent.pendingApprovals.first(), approvalId)
+            }
+        }
+    }
+}
+'''
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  "../patterns/sdk-access.toml",
+  "../patterns/compose-performance.toml",
+  "../../presentation/viewmodels.toml",
+  "../../presentation/state.toml",
+]

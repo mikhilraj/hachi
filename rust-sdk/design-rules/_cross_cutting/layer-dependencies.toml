@@ -1,0 +1,371 @@
+# ============================================================
+# CROSS-CUTTING RULE: Layer Dependencies
+# ============================================================
+# Applies to: ALL LAYERS
+#
+# Every layer of every module is its own crate: crates/{module}/{layer}/
+# (package {module}-{layer}) and crates/shared/{module}/{layer}/ (package
+# shared-{module}-{layer}). An allowed edge is therefore a path dependency in
+# that crate's Cargo.toml, and every import uses the lib name
+# (use circulation_domain::..., use shared_step_domain::...).
+
+[metadata]
+rule_id = "layer-dependencies"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Layer Dependency Rule"
+description = """
+Dependencies point inward toward domain under strict non-skipping 4-layer Hexagonal DDD (S-65):
+presentation → application → domain ← infrastructure is the only allowed direction, every crate
+under crates/ is strictly enclosed in {domain, application, infrastructure, presentation}, and the
+composition root may depend on every first-party sdk crate. Unused outer layers may be omitted
+only in dependency order — never skip a middle layer. A type more than one layer needs comes from
+contracts/ (shared-kernel-domain, shared-api-domain, shared-api-application) or from the lowest
+shared module all of them may import; it is never reached through a sibling layer's internals.
+"""
+
+# ============================================================
+# DEPENDENCY FLOW
+# ============================================================
+
+[dependency_flow]
+allowed = "presentation → application → domain ← infrastructure"
+forbidden = [
+    "domain → anything",
+    "application → infrastructure | presentation",
+    "infrastructure → presentation",
+    "presentation → domain",
+    "presentation → infrastructure",
+]
+# Expanded: domain names no outer layer; application names no infrastructure,
+# no presentation and no serde; infrastructure names no presentation;
+# presentation names application (and same-layer presentation) ONLY — NEVER
+# domain and NEVER infrastructure (S-65). Cross-module application → application
+# is forbidden by application's `can_import_from = ["domain"]`; the enforcer's
+# allowlist is empty ([module_graph].sanctioned_application_edges).
+
+# ============================================================
+# CONTRACTS CRATES (first-party path dependencies)
+# ============================================================
+# The six contracts crates the sdk workspace consumes are first-party code of
+# this repo and count as workspace crates, declared once in sdk/Cargo.toml
+# [workspace.dependencies] (contracts/ holds seven crates in total;
+# shared-api-presentation is backend/xtask-only and never declared or imported
+# in sdk/, S-66).
+
+[contracts_dependencies]
+path_prefix = "../contracts/crates/shared/"
+declared_in = "sdk/Cargo.toml [workspace.dependencies] (contracts-workspace.toml §3.1, S-66)"
+crates = [
+    "shared-kernel-domain                = { path = \"../contracts/crates/shared/kernel/domain\" }",
+    "shared-serialization-presentation   = { path = \"../contracts/crates/shared/serialization/presentation\" }",
+    "shared-serialization-infrastructure = { path = \"../contracts/crates/shared/serialization/infrastructure\" }",
+    "shared-api-domain                   = { path = \"../contracts/crates/shared/api/domain\" }",
+    "shared-api-application              = { path = \"../contracts/crates/shared/api/application\" }",
+    "shared-api-infrastructure           = { path = \"../contracts/crates/shared/api/infrastructure\" }",
+]
+member_syntax = """
+a member crate writes shared-kernel-domain.workspace = true; the kernel is NOT in this workspace
+(nothing under sdk/crates/shared/ is named kernel)
+"""
+root_exception = """
+The root package {project}-core is the one exception: it declares none of the
+six contracts crates in its own [dependencies] and reaches them only through
+the re-exports of sdk crates. contracts-workspace.toml [consumers.sdk]
+root_package states it; `cargo xtask check` greps sdk/Cargo.toml's
+[dependencies] to enforce it.
+"""
+
+# ============================================================
+# RULES BY LAYER
+# ============================================================
+# Key schema (same as design-rules/{layer}/_{layer}_layer_rules.toml):
+#   allowed_external_crates  = third-party crates a layer may name directly
+#   allowed_workspace_crates = first-party crates a layer may depend on
+# Only thiserror, uniffi and wasm-bindgen are named outside a capability layer
+# crate (external-crates and external-dependency-wrapping are authoritative).
+
+[domain]
+can_import_from = []  # no other layer
+cannot_import_from = ["application", "infrastructure", "presentation"]
+allowed_external_crates = ["thiserror"]
+allowed_workspace_crates = [
+    "shared-kernel-domain",
+    "shared-api-domain",
+    "shared-{module}-domain",
+    "shared-{capability}-domain",
+]
+# In the shared order of [module_graph]: common, then screen/actions, then step,
+# then events/gateway. Domain ports only (e.g. shared-secrets-domain for
+# credential wrappers, L-145); never serde, never infrastructure, never presentation.
+
+[application]
+can_import_from = ["domain"]
+cannot_import_from = ["infrastructure", "presentation"]
+allowed_external_crates = ["thiserror"]
+allowed_workspace_crates = [
+    "{module}-domain",
+    "shared-kernel-domain",
+    "shared-api-domain",
+    "shared-api-application",
+    "shared-{module}-domain",
+    "shared-{module}-application",
+    "shared-{capability}-domain",
+    "shared-{capability}-application",
+]
+# Domain ports and application bridges only (shared-async-domain/application,
+# shared-id-domain, shared-observability-domain/application, shared-hash-domain,
+# shared-secrets-domain/application). NEVER shared-serialization-* (domain and
+# application never touch serde; S-65), NEVER shared-api-presentation, NEVER any
+# infrastructure or presentation crate. rules-application is pure and names no
+# capability crate at all (deterministic-policy).
+
+[infrastructure]
+can_import_from = ["domain", "application"]
+cannot_import_from = ["presentation"]
+allowed_external_crates = ["thiserror"]
+allowed_workspace_crates = [
+    "{module}-domain",
+    "{module}-application",
+    "shared-kernel-domain",
+    "shared-api-domain",
+    "shared-api-application",
+    "shared-{module}-domain",
+    "shared-{module}-application",
+    "shared-{module}-infrastructure",
+    "shared-{capability}-domain",
+    "shared-{capability}-application",
+    "shared-{capability}-infrastructure",
+    "shared-serialization-infrastructure",
+    "shared-api-infrastructure",
+]
+# NEVER shared-serialization-presentation, shared-api-presentation, or ANY *-presentation crate (zero exceptions, S-66).
+# shared-api-infrastructure ONLY in shared-gateway-infrastructure (same-layer infrastructure -> infrastructure).
+
+[presentation]
+can_import_from = ["application"]
+cannot_import_from = ["domain", "infrastructure"]
+allowed_external_crates = ["thiserror", "uniffi"]
+allowed_workspace_crates = [
+    "{module}-application",
+    "shared-api-application",
+    "shared-{module}-application",
+    "shared-common-presentation",
+    "shared-async-application",
+    "shared-id-application",
+    "shared-observability-application",
+    "shared-secrets-application",
+]
+# Strict presentation -> application (+ same-layer presentation) ONLY (S-65):
+# NEVER {module}-domain, shared-kernel-domain, shared-api-domain, shared-*-domain,
+# shared-*-infrastructure, shared-serialization-infrastructure, or shared-api-presentation.
+# (shared-serialization-presentation is allowed ONLY in shared-cabi-presentation for C-ABI JSON.)
+# shared-cabi-presentation is the one presentation crate that may import EVERY
+# {module}-application facade (it fronts the whole core through one handle, as
+# the root does); it imports no domain crate, no infrastructure crate, no uniffi
+# and no libc (core::ffi gives c_void and the C integer types). See
+# [named_exceptions.shared_cabi_presentation].
+# shared-wasm-presentation is the one WASM presentation crate: it imports
+# rules-application, shared-api-application, thiserror and wasm-bindgen ([named_exceptions.wasm_bindgen]; S1).
+
+[composition_root]
+can_import_from = ["every first-party sdk crate"]
+cannot_import_from = []
+allowed_external_crates = ["thiserror", "uniffi"]
+allowed_workspace_crates = [
+    "every sdk crate",
+    "the six consumed contracts crates only through the re-exports of sdk crates (shared-api-presentation is never declared or imported in sdk/)",
+]
+# src/lib.rs runs uniffi::setup_scaffolding!("{project}_core"); src/core.rs
+# holds the {Project}Core object and the free version functions.
+
+# ============================================================
+# NAMED EXCEPTIONS
+# ============================================================
+# An edge outside the per-layer lists above, limited to the one crate it
+# names.
+
+[named_exceptions]
+note = """
+Three named external-crate firewall exceptions (thiserror, uniffi, wasm-bindgen) plus
+shared-cabi-presentation (fronting every module application facade); ZERO infrastructure -> presentation exceptions (S-66).
+"""
+
+[named_exceptions.thiserror]
+layer = "any layer, any crate"
+rule = """
+thiserror may be a direct dependency everywhere; its derive expands to ::thiserror:: paths and
+has no crate-path redirect.
+"""
+
+[named_exceptions.uniffi]
+layer = "presentation crates and the root package only"
+rule = """
+uniffi may be named in crates/*/presentation/, crates/shared/common/presentation/ and the root
+package; any mention in a domain, application or infrastructure crate is a violation.
+"""
+
+[named_exceptions.wasm_bindgen]
+layer = "presentation"
+crate = "crates/shared/wasm/presentation (package shared-wasm-presentation)"
+imports = "rules-application, shared-api-application, thiserror, wasm-bindgen"
+forbidden = "any *-domain or *-infrastructure crate directly, any capability infrastructure crate, uniffi, shared-api-presentation, shared-serialization-*, web-sys, js-sys, wasm-bindgen-futures; a dependency of the root package {project}-core"
+reason = """
+wasm-bindgen expands to ::wasm_bindgen:: paths and its #[wasm_bindgen] attribute has no crate-path
+redirect, so it cannot hide behind a capability crate; it is confined to the one WASM presentation
+crate, built for wasm32-unknown-unknown (S1). Under strict presentation -> application (S-65) it
+depends on rules-application (which wraps rules-domain's pure Redactor), never skipping directly
+to rules-domain. sdk/xtask check asserts the full transitive closure over cargo tree so no I/O or
+infrastructure crate enters the WASM build.
+"""
+
+[named_exceptions.shared_cabi_presentation]
+layer = "presentation"
+crate = "crates/shared/cabi/presentation (package shared-cabi-presentation)"
+imports = "every {module}-application facade; shared-api-application; shared-common-presentation; shared-serialization-presentation (for C-ABI UTF-8 JSON records); shared-async-application; shared-id-application; shared-observability-application"
+forbidden = "any *-domain crate, any *-infrastructure crate, uniffi, libc, shared-api-presentation, shared-serialization-infrastructure"
+reason = """
+The C ABI fronts the whole core through the one {c_prefix}_core_t handle, as the root does,
+and stays below the root so the core-factory hook can reach bootstrap.
+"""
+
+# NOTE (S-66): shared-gateway-infrastructure imports shared-api-infrastructure (same-layer
+# infrastructure -> infrastructure), NOT shared-api-presentation. Zero infrastructure -> presentation
+# exceptions remain anywhere in sdk/.
+
+# ============================================================
+# MODULE GRAPH
+# ============================================================
+
+[module_graph]
+shared_order = """
+contracts (shared-kernel-domain, shared-api-domain, shared-api-application) → common → screen,
+actions → step → events, gateway; cabi last (presentation layer only)
+"""
+no_module_edges = """
+business modules depend on shared crates only. The only cross-module edges are consumer →
+shared contract → implementing module, wired in src/wiring/.
+"""
+sanctioned_application_edges = """
+empty. `SANCTIONED_APPLICATION_EDGES` in sdk/xtask/src/main.rs has no entry, so there are NO
+module-to-module edges: every module reaches another only through a shared-step-domain stage
+contract or a shared-events-domain event, wired in src/wiring/. The product's contract owners are
+`product/contracts/rust-sdk-modules.toml [stage_contracts]`.
+"""
+lowest_shared_module = """
+a type several layers name sits in the lowest shared module all of them may import: RunId,
+StepId, RunStatus, Environment, IdempotencyKey, ConnectivityState, NotificationKey,
+FineAlertId and FineAlertKind in common; FieldClassifier in screen; PolicyReason,
+PlaceholderMap, RouteScope and PlanProgress in step; the gateway ports' value objects in
+gateway, `DeviceStepRequest` and `DeviceStepResult` included; RouteBody and the agent-split enums (StepExecutor, PlanStepStatus, DeviceStepKind,
+DeviceStepOutcome, RouteVerdict, ExtractSlot) in shared-api-domain.
+"""
+
+# ============================================================
+# WIRE CONTRACT CRATE
+# ============================================================
+
+[wire_contract_crate]
+crate = "shared-api-infrastructure"
+only_in = "shared-gateway-infrastructure"
+rule = """
+ONLY shared-gateway-infrastructure names shared-api-infrastructure (same-layer
+infrastructure → infrastructure). No other crate under sdk/ names
+shared-api-infrastructure (not a presentation crate — a UniFFI/C/WASM record is
+never a wire type — not an application crate, not another infrastructure crate,
+not the root), and NO crate under sdk/ ever declares or imports
+shared-api-presentation (zero infrastructure → presentation exceptions, S-66).
+"""
+reason = """
+The outbound wire crate shared-api-infrastructure lives at the infrastructure
+layer of contracts/ and is serialized via shared-serialization-infrastructure,
+eliminating all infrastructure → presentation edges while keeping JSON parity
+with shared-api-presentation verified by contracts/xtask check-schemas (S-66).
+"""
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+command = "cargo xtask check"
+checks = """
+- every crate under crates/ ends in /{domain,application,infrastructure,presentation} (S-65)
+- every crate's Cargo.toml names only the crates its layer allows
+- no domain crate names a capability infrastructure crate, the runtime, SQL, serde, an image/codec crate or the wire crate
+- no application crate names serde (shared-serialization-*), an infrastructure crate or a presentation crate
+- no presentation crate names any *-domain or *-infrastructure crate
+- NO sdk crate ever names shared-api-presentation; ONLY shared-gateway-infrastructure names shared-api-infrastructure (S-66)
+- shared-cabi-presentation names no domain crate, no infrastructure crate, no uniffi and no libc
+- sdk/Cargo.toml's own [dependencies] name no contracts crate
+- SANCTIONED_APPLICATION_EDGES is empty and every application crate's deps are
+  domain or shared domain/application crates
+- an exported extern "C" function or a #[repr(C)] type outside
+  shared-cabi-presentation fails the same run
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Am I importing from the right layer?"
+check = """
+✅ Domain imports: std/core/alloc, thiserror, shared_kernel_domain, shared_api_domain
+   (read-only vocabulary), shared_{module}_domain, shared_{capability}_domain ports — nothing else, never serde
+✅ Application imports: domain (use {module}_domain::...), shared_kernel_domain,
+   shared_api_domain, shared_api_application, shared_{module}_{domain,application},
+   shared_{capability}_{domain,application} ports; NEVER infrastructure, NEVER presentation,
+   NEVER serde (shared_serialization_*)
+✅ Infrastructure imports: domain + application (use {module}_domain::...,
+   use {module}_application::...), shared_kernel_domain, shared_api_domain,
+   shared_api_application, shared_{capability}_{domain,application,infrastructure},
+   shared_serialization_infrastructure; shared_api_infrastructure ONLY in shared_gateway_infrastructure (NEVER shared_api_presentation)
+✅ Presentation imports: application ONLY (use {module}_application::...), shared_api_application,
+   shared_{module}_application, shared_common_presentation, shared_{async,id,observability,secrets}_application,
+   uniffi (or wasm_bindgen in shared_wasm_presentation only); NEVER any *-domain or *-infrastructure crate (S-65)
+✅ Composition root imports: every first-party sdk crate; the contracts crates
+   only through re-exports
+✅ Inside one crate: crate::... ; across crates: the lib name, never
+   crate::domain::/crate::application::
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+circulation_domain_imports = """
+// sdk/crates/circulation/domain/src/models/aggregates/circulation_run.rs
+
+❌ FORBIDDEN — a domain crate naming the infrastructure layer:
+use circulation_infrastructure::repositories::SqliteCirculationRunRepository;
+use shared_api_presentation::dtos::StepReportDto;
+
+✅ REQUIRED — domain names the contracts vocabulary and its own crate only:
+use shared_kernel_domain::{IdFactory, LoanId, Timestamp};
+use shared_api_domain::{Confidence, ElementRole, StepIndex};
+
+// sdk/crates/circulation/domain/src/interfaces/repositories/circulation_run_repository.rs
+// The repository port lives in interfaces/repositories/, never beside the aggregate;
+// the SQLite implementation lives in circulation-infrastructure and
+// src/wiring/circulation_wiring.rs erases it.
+pub trait CirculationRunRepository: Send + Sync {
+    fn save(
+        &self,
+        run: &CirculationRun,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+]

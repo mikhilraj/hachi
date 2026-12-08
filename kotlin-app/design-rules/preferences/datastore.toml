@@ -1,0 +1,120 @@
+# ============================================================
+# DESIGN RULE: Preferences DataStore
+# ============================================================
+# Path: core/preferences/src/main/kotlin/{project_package_path}/core/preferences/datastore/.
+# Files: DataStorePreferencesRepository.kt.
+
+[metadata]
+rule_id = "preferences-datastore"
+layer = "preferences"
+category = "datastore"
+severity = "error"
+applies_to = ["preferences"]
+version = "1.0.0"
+
+[rule]
+name = "Preferences DataStore"
+description = """
+The one implementation of the preferences port: a Preferences DataStore created by
+PreferenceDataStoreFactory, keyed by PreferenceKeys, read on the injected IO dispatcher and guarded
+by a corruption handler. Keys come from constants/ and defaults from AppPreferences; the class adds
+no default and no second key string.
+"""
+
+[cross_cutting]
+inherit_from = ["_preferences_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/patterns/async-patterns.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  "../_cross_cutting/security-and-privacy.toml",
+]
+
+[datastore_rules]
+preference_datastore_factory = """
+The DataStore is built with PreferenceDataStoreFactory.create(corruptionHandler = ...,
+produceFile = { context.preferencesDataStoreFile(PreferenceKeys.FILE_NAME) }). A property delegate
+on Context is not used: the instance is a Hilt singleton, so one file has one DataStore for the
+process.
+"""
+io_dispatcher_injected = """
+The @Dispatcher({Project}Dispatchers.IO) CoroutineDispatcher is a constructor parameter and is
+passed to the factory's scope; setters use dataStore.edit on that scope. The read flow is not
+wrapped in withContext(IO): DataStore already reads on its own scope.
+"""
+corruption_handler = """
+A CorruptionHandler replaces a corrupt file: ReplaceFileCorruptionHandler {
+    emptyPreferences()
+} is passed to the factory. A corrupt store then reads the model's defaults instead of crashing,
+and the handler logs a start-up warning through the logger's closed field set.
+"""
+migration_rule = """
+A preference added or renamed gets a migration: the old key is read once and written under the new
+key, then cleared, in a DataMigration passed to the factory. A silent key rename loses the user's
+setting; a migration that touches a key outside PreferenceKeys is a finding.
+"""
+keys_from_constants = """
+Every key is PreferenceKeys.{NAME}; no stringPreferencesKey("...") literal in this file. The key
+type (booleanPreferencesKey, stringPreferencesKey) matches the model property's type, and the
+mapping names every model property exactly once.
+"""
+single_instance_per_file = """
+One DataStore<Preferences> per file per process: the instance is the Hilt singleton from di/, not a
+property delegate created per call. A second DataStore over the same file throws at runtime, which
+is why the factory lives only in PreferencesProvidesModule.
+"""
+test_against_temp_file = """
+The implementation is tested against a DataStore in a JUnit TemporaryFolder with the test IO
+dispatcher, not a fake and not the device's file. The test proves the key mapping, the defaults and
+the migration; a fake would prove only the fake.
+"""
+
+[quick_check]
+check = """
+✅ One DataStore instance via PreferenceDataStoreFactory + Hilt singleton?
+✅ IO dispatcher injected and passed to the factory's scope?
+✅ ReplaceFileCorruptionHandler present and logged?
+✅ A migration for every added or renamed key?
+✅ Every key from PreferenceKeys.kt; no literal key in this file?
+✅ Defaults come from AppPreferences, not from this class?
+"""
+
+[example]
+code = '''
+internal class DataStorePreferencesRepository @Inject constructor(
+    private val dataStore: DataStore<Preferences>,
+    @Dispatcher({Project}Dispatchers.IO) private val ioDispatcher: CoroutineDispatcher,
+) : PreferencesRepository {
+
+    private val defaults = AppPreferences()
+
+    override val preferences: Flow<AppPreferences> = dataStore.data
+        .catch { cause ->
+            if (cause is IOException) {
+                emit(emptyPreferences())
+            } else {
+                throw cause
+            }
+        }
+        .flowOn(ioDispatcher)
+        .map { prefs ->
+            AppPreferences(
+                themeMode = ThemeMode.entries.firstOrNull {
+                    it.name == prefs[PreferenceKeys.THEME_MODE]
+                } ?: defaults.themeMode,
+                enrolmentCompleted = prefs[PreferenceKeys.ENROLMENT_COMPLETED]
+                    ?: defaults.enrolmentCompleted,
+                hapticsEnabled = prefs[PreferenceKeys.HAPTICS_ENABLED] ?: defaults.hapticsEnabled,
+                lastTopLevelDestination = TopLevelDestination.entries.firstOrNull {
+                    it.name == prefs[PreferenceKeys.LAST_TOP_LEVEL_DESTINATION]
+                } ?: defaults.lastTopLevelDestination,
+            )
+        }
+
+    override suspend fun setThemeMode(mode: ThemeMode) {
+        dataStore.edit { it[PreferenceKeys.THEME_MODE] = mode.name }
+    }
+}
+'''

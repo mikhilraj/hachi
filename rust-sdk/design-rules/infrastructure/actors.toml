@@ -1,0 +1,568 @@
+# ============================================================
+# DESIGN RULE: Actors
+# ============================================================
+# Path: crates/{module}/infrastructure/src/actors/
+# Shared path: crates/shared/{module}/infrastructure/src/actors/
+
+[metadata]
+rule_id = "actors"
+layer = "infrastructure"
+category = "actors"
+applies_to = "infrastructure"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Actors"
+description = """
+An actor is a long-lived task with one concern, a typed message enum, an mpsc channel and a
+CancellationToken, all from shared-async-infrastructure. The SDK has three: UploadFlushActor drains the offline
+queue by UploadKind, InstructionStreamActor owns the WebSocket reader and refreshes the task cache,
+and TelemetryBatchActor batches counters, timings and redacted crash reports. There is no
+supervision tree on a phone and no ractor.
+"""
+
+[cross_cutting]
+inherit_from = ["_infrastructure_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/patterns/async-patterns.toml",
+    "../_cross_cutting/error-handling/error-propagation.toml",
+    "../_cross_cutting/resilience/offline-queue.toml",
+]
+
+# ============================================================
+# ACTOR-SPECIFIC RULES
+# ============================================================
+
+[actor_rules]
+message_driven = "All communication with an actor is a typed message in its one {Name}Msg enum; no shared mutable state and no public method that mutates the actor"
+single_responsibility = "Each actor handles one concern: the queue flush, the instruction stream or the telemetry batch"
+no_supervision_tree = "No ractor, no supervisor actor and no shared-supervision crate on a phone: the composition root keeps each actor's JoinHandle and decides what a JoinError means"
+runtime_via_owner = "The runtime and channels come from shared_async_infrastructure (shared_async_infrastructure::tokio::{spawn, select!, sync::mpsc}); never import tokio directly"
+spawn_contract = "spawn returns a cloneable handle holding the mpsc::Sender<{Name}Msg>, the shared_async_infrastructure::CancellationToken and the one JoinHandle; the root keeps it, and shutdown cancels the token and awaits the JoinHandle"
+lifecycle = "Initialize resources before the loop, clean up in the channel-closed arm, and treat the cancellation token as the third select! branch"
+panic_handling = "The spawner keeps the JoinHandle and awaits it; a JoinError is logged redacted and mapped to the owning aggregate's failed state or to a reconnect, never dropped silently"
+bounded_channel = "The channel is bounded; a full channel applies backpressure or drops a non-critical message with a counter, never grows without bound"
+no_blocking = "A blocking call inside the loop goes to spawn_blocking; the loop never blocks a runtime worker"
+actor_set = "UploadFlushActor (sync: drains the offline queue with backoff on connectivity and foreground signals, follows the queue's stored attempt count through BackoffPolicy::delay_for, pauses on Unauthenticated until SessionRestored and on UpdateRequired or ProtocolMismatch until HandshakeAccepted { allowed: true }; every flush path (connectivity, foreground, timer, FlushNow) calls the one guarded helper, so a 401 pauses the queue whichever path saw it, and a paused queue never re-runs forget_token; dispatches each upload by UploadKind: step reports, audio and telemetry over ReportGateway, consent decisions over MembersGateway), InstructionStreamActor (sync: owns the WebSocket reader, maps each frame to its one event, refreshes the tasks cache from PATH_TASKS and PATH_MESSAGES on every connect and reconnect, sends no acknowledgement), TelemetryBatchActor (sync: the one telemetry owner, at most every TELEMETRY_BATCH_INTERVAL_MS, consent-gated on the app's telemetry purpose, enqueues a non-critical upload)"
+no_actor_for_everything = "A one-shot operation is a service method, not an actor; an actor exists only for a loop with a channel and a cancellation token"
+no_business_rules = "The actor dispatches and retries; the decision to retry, the priority and the eviction order are application and domain rules it reads from the queue"
+no_model = "No actor names a model, prompt or provider"
+
+[quick_check]
+check = """
+✅ Does the actor have one concern and a typed {Name}Msg enum?
+✅ Does spawn return an mpsc::Sender and a CancellationToken?
+✅ Is the JoinHandle kept and its JoinError handled?
+✅ Is the channel bounded, with backpressure or a counted drop?
+✅ Does all runtime and channel access go through shared_async_infrastructure?
+✅ Is there no supervision tree and no actor for a one-shot operation?
+✅ Does every flush path use the one helper that applies PauseReason::from_error, and does a
+   paused queue never call the use case or forget_token again?
+"""
+
+[example]
+code = """
+// crates/replication/infrastructure/src/actors/upload_flush_actor.rs
+//
+// One actor per file, re-exported from actors/mod.rs:
+//     pub mod upload_flush_actor;
+//     pub use upload_flush_actor::{UploadFlushActor, UploadFlushHandle};
+//
+// An actor is a struct, a message enum and a select! loop on the one runtime.
+// It never spawns an OS thread and never blocks a runtime worker.
+
+use std::sync::Arc;
+
+use shared_async_infrastructure::tokio;
+use shared_async_infrastructure::tokio::sync::{mpsc, oneshot, Mutex};
+use shared_async_infrastructure::CancellationToken;
+use replication_application::errors::ApplicationError;
+use replication_application::orchestration::services::FlushQueueApplicationService;
+use replication_domain::interfaces::repositories::UploadQueueRepository;
+use replication_domain::models::value_objects::BackoffPolicy;
+use shared_gateway_domain::interfaces::technical_contracts::ReportGateway;
+use shared_kernel_domain::Clock;
+
+/*
+Purpose: UploadFlushActor drains the offline queue on connectivity and foreground signals. It owns
+the flush timing, not the upload logic: each message asks FlushQueueApplicationService to send the
+next eligible upload, and the actor decides when to ask again from the backoff policy. It is one
+actor per core, spawned by the sync wiring; the root keeps the handle, and its shutdown cancels the
+token, sends Shutdown and awaits the JoinHandle the handle owns. The actor never blocks a runtime
+worker: every upload is awaited, and the queue's store access runs in spawn_blocking inside the
+repository.
+
+Messages:
+- `FlushNow { respond }`: flush once now and answer the result
+- `ConnectivityChanged { state }`: record the new state and flush when online
+- `Foregrounded`: flush when the app returns to the foreground
+- `Shutdown`: cancel the loop and exit
+
+Business Implications:
+- A queued report is retried by the flush use case with backoff, never lost
+- An offline device does not spin: the actor waits for a signal or the backoff timer
+- Shutdown stops the loop and drains every pending reply; the queue rows stay pending in the store
+
+Usage Context:
+- src/wiring/sync_wiring.rs spawns it once and keeps its handle
+- ReplicationApi::flush_now sends `FlushNow`
+- The connectivity and lifecycle subscriptions send the other messages
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: 26th-Oct-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct UploadFlushHandle {
+    /// The actor's message channel
+    tx: mpsc::Sender<UploadFlushMsg>,
+
+    /// The token the root cancels on shutdown
+    cancel: CancellationToken,
+
+    /// The one JoinHandle the root awaits on shutdown
+    join: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl UploadFlushHandle {
+    /// Sends one flush request and awaits its result.
+    pub async fn flush_now(&self) -> Result<(), ApplicationError> {
+        let (respond, rx) = oneshot::channel();
+        self.tx
+            .send(UploadFlushMsg::FlushNow { respond })
+            .await
+            .map_err(|_| ApplicationError::ShutDown)?;
+        rx.await.map_err(|_| ApplicationError::ShutDown)?
+    }
+
+    /// Forwards a session, connectivity, foreground or handshake signal to the running actor.
+    pub async fn notify(&self, message: UploadFlushMsg) -> Result<(), ApplicationError> {
+        self.tx.send(message).await.map_err(|_| ApplicationError::ShutDown)
+    }
+
+    /// Returns a clone of the handle.
+    pub fn handle(&self) -> Self {
+        self.clone()
+    }
+
+    /// Cancels the loop, sends the last message, drains the channel's replies and awaits the task.
+    pub async fn shutdown(&self) {
+        self.cancel.cancel();
+        let _ = self.tx.send(UploadFlushMsg::Shutdown).await;
+        let join = self.join.lock().await.take();
+        if let Some(join) = join {
+            let _ = join.await;
+        }
+    }
+}
+
+/// The actor's messages; one variant per signal the sync wiring forwards.
+pub enum UploadFlushMsg {
+    /// Flush once now and answer the result
+    FlushNow {
+        /// The reply channel
+        respond: oneshot::Sender<Result<(), ApplicationError>>,
+    },
+
+    /// Record the new connectivity state and flush when online
+    ConnectivityChanged {
+        /// The new state
+        state: shared_common_domain::ConnectivityState,
+    },
+
+    /// Flush when the app returns to the foreground
+    Foregrounded,
+
+    /// A login or verify stored a fresh token; clear the pause and flush
+    SessionRestored,
+
+    /// A new handshake finished; allowed is true only when it admits this build
+    HandshakeAccepted {
+        /// Whether the handshake's minimum version admits the running build
+        allowed: bool,
+    },
+
+    /// Cancel the loop and exit
+    Shutdown,
+}
+
+/// Why the queue is paused: a retry cannot succeed until a person signs in or updates.
+enum PauseReason {
+    /// No token, or a 401: the host must sign in
+    Unauthenticated,
+
+    /// A 426 APP_UPDATE_REQUIRED: the host must update to the minimum version
+    UpdateRequired {
+        /// The minimum host app version the handshake reported
+        min_app_version: String,
+    },
+
+    /// A 426 with any other code: the wire protocol version is incompatible
+    ProtocolMismatch {
+        /// The minimum host app version the handshake reported
+        min_app_version: String,
+    },
+}
+
+impl PauseReason {
+    /// Reads the pause out of an application failure; every other failure stays retryable.
+    fn from_error(error: &ApplicationError) -> Option<Self> {
+        match error {
+            ApplicationError::Unauthenticated => Some(Self::Unauthenticated),
+            ApplicationError::UpdateRequired { min_app_version } => Some(Self::UpdateRequired {
+                min_app_version: min_app_version.clone(),
+            }),
+            ApplicationError::ProtocolMismatch { min_app_version } => {
+                Some(Self::ProtocolMismatch {
+                    min_app_version: min_app_version.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a restored session clears this pause; a 426 needs an update instead.
+    fn cleared_by_session_restored(&self) -> bool {
+        matches!(self, Self::Unauthenticated)
+    }
+
+    /// Whether an accepting handshake clears this pause; an auth pause needs a session instead.
+    fn cleared_by_handshake(&self) -> bool {
+        matches!(
+            self,
+            Self::UpdateRequired { .. } | Self::ProtocolMismatch { .. }
+        )
+    }
+
+    /// Builds the error an explicit FlushNow answers while paused.
+    fn error(&self) -> ApplicationError {
+        match self {
+            Self::Unauthenticated => ApplicationError::Unauthenticated,
+            Self::UpdateRequired { min_app_version } => ApplicationError::UpdateRequired {
+                min_app_version: min_app_version.clone(),
+            },
+            Self::ProtocolMismatch { min_app_version } => ApplicationError::ProtocolMismatch {
+                min_app_version: min_app_version.clone(),
+            },
+        }
+    }
+}
+
+/*
+Purpose: UploadFlushActor spawns and runs the flush loop. It keeps the backoff policy, the queue's
+last attempt count and one pause reason, waits on the message channel, the backoff timer and the
+cancellation token, and calls the flush use case once per eligible wake. It holds no queue and no
+store handle: the use case owns the queue, and the actor owns only timing and the pause.
+
+Pause Rules:
+- Unauthenticated pauses the queue; only SessionRestored clears it
+- UpdateRequired or ProtocolMismatch pauses the queue; HandshakeAccepted { allowed: true } clears it
+- While paused the actor calls no flush; FlushNow answers the pause error and the timer does nothing
+
+Construction Rules:
+- `spawn_upload_flush` creates a bounded channel, spawns the loop on the runtime and stores the
+  JoinHandle in the handle the root keeps
+- The actor is built once per core; a second core create after shutdown builds a new one
+
+Methods Overview:
+`spawn_upload_flush()`: spawns the actor
+`run()`: the select! loop
+`flush_once_and_update()`: the one guarded flush path, with the attempt and pause bookkeeping
+`flush_racing_cancel()`: races one flush against the token
+`delay_for()`: the next delay from the queue's attempt count through BackoffPolicy
+
+Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: 26th-Oct-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct UploadFlushActor<Q, G, C>
+where
+    Q: UploadQueueRepository + Send + Sync + 'static,
+    G: ReportGateway + Send + Sync + 'static,
+    C: Clock + Send + Sync + 'static,
+{
+    /// The concrete flush application service over its injected domain ports
+    flush: FlushQueueApplicationService<Q, G, C>,
+
+    /// The backoff policy read from the sync constants
+    backoff: BackoffPolicy,
+}
+
+impl<Q, G, C> UploadFlushActor<Q, G, C>
+where
+    Q: UploadQueueRepository + Send + Sync + 'static,
+    G: ReportGateway + Send + Sync + 'static,
+    C: Clock + Send + Sync + 'static,
+{
+    /*
+    Purpose: Spawns the actor's loop on the one runtime and returns its cloneable handle with the
+    JoinHandle the root keeps. The channel is bounded so a burst of signals cannot grow without
+    limit; the loop is stopped only by the cancellation token or a Shutdown message.
+
+    Parameters:
+    - `flush: FlushQueueApplicationService<Q, G, C>`: the concrete flush application service
+    - `cancel: CancellationToken`: the root's token, cancelled by shutdown
+
+    Returns: UploadFlushHandle, the sender, the token and the one JoinHandle.
+
+    Side Effects: Spawns one task on the runtime.
+
+    Panics: None
+
+    Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: 26th-Oct-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn spawn_upload_flush(
+        flush: FlushQueueApplicationService<Q, G, C>,
+        cancel: CancellationToken,
+    ) -> UploadFlushHandle {
+        let (tx, rx) = mpsc::channel(256);
+        let actor = Self {
+            flush,
+            backoff: BackoffPolicy::new(
+                replication_application::constants::BACKOFF_BASE_MS,
+                replication_application::constants::BACKOFF_CAP_MS,
+            ),
+        };
+        let token = cancel.clone();
+        let join = shared_async_infrastructure::tokio::spawn(async move {
+            actor.run(rx, token).await;
+        });
+        UploadFlushHandle {
+            tx,
+            cancel,
+            join: Arc::new(Mutex::new(Some(join))),
+        }
+    }
+
+    /*
+    Purpose: Runs the select! loop: biased on cancellation, then a message, then the backoff
+    sleep. A FlushNow message calls the use case and answers it; ConnectivityChanged and
+    Foregrounded schedule a flush when online and not paused; SessionRestored and an accepting
+    HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
+    cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
+    with ShutDown. The delay is `BackoffPolicy::delay_for(attempt)` where attempt is the queue's
+    own stored count from the last flush; an empty successful flush keeps the normal cadence
+    instead of resetting to the base backoff, and a success resets the count to zero. The queue
+    itself is owned by the use case, so its rows stay pending.
+
+    Parameters:
+    - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
+    - `cancel: CancellationToken`: the shutdown token
+
+    Returns: Nothing; the task ends when the loop breaks and the root's await returns.
+
+    Side Effects: Calls the flush use case, which sends uploads and writes the queue.
+
+    Performance: One wake per signal or backoff tick; no polling and no immediate first tick.
+
+    Thread Safety: Runs on one runtime worker; the handle may be cloned across threads.
+
+    Testing Support: A fake FlushQueueApplicationService counts the flushes and scripts a pause; a
+    paused runtime advances the backoff timer.
+
+    Visibility: private - spawn_upload_flush starts it.
+
+    Panics: None - the loop never unwraps.
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: 26th-Oct-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    async fn run(self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
+        let mut attempt: u32 = 0;
+        let mut delay = self.backoff.delay_for(attempt);
+        let mut paused: Option<PauseReason> = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                message = rx.recv() => {
+                    match message {
+                        Some(UploadFlushMsg::FlushNow { respond }) => {
+                            let result = self
+                                .flush_once_and_update(
+                                    &cancel,
+                                    &mut paused,
+                                    &mut attempt,
+                                    &mut delay,
+                                )
+                                .await;
+                            let _ = respond.send(result);
+                        }
+                        Some(UploadFlushMsg::ConnectivityChanged { state }) => {
+                            if matches!(
+                                state,
+                                shared_common_domain::ConnectivityState::Online
+                            ) && paused.is_none()
+                            {
+                                let _ = self.flush_once_and_update(
+                                    &cancel,
+                                    &mut paused,
+                                    &mut attempt,
+                                    &mut delay,
+                                )
+                                .await;
+                            }
+                        }
+                        Some(UploadFlushMsg::Foregrounded) => {
+                            if paused.is_none() {
+                                let _ = self.flush_once_and_update(
+                                    &cancel,
+                                    &mut paused,
+                                    &mut attempt,
+                                    &mut delay,
+                                )
+                                .await;
+                            }
+                        }
+                        Some(UploadFlushMsg::SessionRestored) => {
+                            let clears = match &paused {
+                                Some(reason) => reason.cleared_by_session_restored(),
+                                None => true,
+                            };
+                            if clears {
+                                paused = None;
+                                attempt = 0;
+                                delay = self.backoff.delay_for(attempt);
+                                let _ = self.flush_once_and_update(
+                                    &cancel,
+                                    &mut paused,
+                                    &mut attempt,
+                                    &mut delay,
+                                )
+                                .await;
+                            }
+                        }
+                        Some(UploadFlushMsg::HandshakeAccepted { allowed }) => {
+                            let clears = allowed
+                                && match &paused {
+                                    Some(reason) => reason.cleared_by_handshake(),
+                                    None => true,
+                                };
+                            if clears {
+                                paused = None;
+                                attempt = 0;
+                                delay = self.backoff.delay_for(attempt);
+                                let _ = self
+                                    .flush_once_and_update(
+                                        &cancel,
+                                        &mut paused,
+                                        &mut attempt,
+                                        &mut delay,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Some(UploadFlushMsg::Shutdown) | None => break,
+                    }
+                },
+                _ = tokio::time::sleep(delay) => {
+                    if paused.is_none() {
+                        let _ = self.flush_once_and_update(
+                            &cancel,
+                            &mut paused,
+                            &mut attempt,
+                            &mut delay,
+                        )
+                        .await;
+                    } else {
+                        // Stay paused without spinning: keep the normal cadence.
+                        delay = self.backoff.delay_for(0);
+                    }
+                }
+            }
+        }
+
+        while let Ok(message) = rx.try_recv() {
+            if let UploadFlushMsg::FlushNow { respond } = message {
+                let _ = respond.send(Err(ApplicationError::ShutDown));
+            }
+        }
+    }
+
+    /// The one flush path: checks the pause first, runs one flush and folds its report into the
+    /// attempt count, the delay and the pause. The report is the queue's highest stored attempt
+    /// count after the flush, or None for an empty successful flush.
+    async fn flush_once_and_update(
+        &self,
+        cancel: &CancellationToken,
+        paused: &mut Option<PauseReason>,
+        attempt: &mut u32,
+        delay: &mut std::time::Duration,
+    ) -> Result<(), ApplicationError> {
+        // The one guard every flush path shares: a paused queue never calls the use case again,
+        // so a 401 pauses it before another path can re-run forget_token.
+        if let Some(reason) = paused.as_ref() {
+            return Err(reason.error());
+        }
+        let result = self
+            .flush_racing_cancel(cancel)
+            .await
+            .unwrap_or(Err(ApplicationError::ShutDown));
+        match &result {
+            // Empty success: keep the normal cadence, do not reset to the base backoff.
+            Ok(None) => {}
+            Ok(Some(next_attempt)) => {
+                // The queue's own stored count drives the timer, not the actor's counter.
+                *attempt = *next_attempt;
+                *delay = self.backoff.delay_for(*attempt);
+            }
+            Err(error) => {
+                if let Some(reason) = PauseReason::from_error(error) {
+                    *paused = Some(reason);
+                } else {
+                    // The queue stored the new count; the next report resyncs it exactly.
+                    *attempt = (*attempt).saturating_add(1);
+                    *delay = self.backoff.delay_for(*attempt);
+                }
+            }
+        }
+        result.map(|_| ())
+    }
+
+    /// Races one flush against the shutdown token; None means the token won and the queue keeps
+    /// its row for the next core.
+    async fn flush_racing_cancel(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Option<Result<Option<u32>, ApplicationError>> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = self.flush.flush_once() => Some(result),
+        }
+    }
+}
+"""

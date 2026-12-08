@@ -1,0 +1,146 @@
+# ============================================================
+# LAYER RULE: application (shell-application)
+# ============================================================
+# Applies to: crates/shell/application/ (package shell-application, lib shell_application).
+# Source: desktop.md section 2, section 3, section 4; S-65, S-66.
+
+[metadata]
+rule_id = "shell-application-layer"
+layer = "application"
+category = "layer-rules"
+severity = "error"
+applies_to = ["application"]
+version = "1.0.0"
+
+[rule]
+name = "The shell-application layer owns AppState, ShellError and use-case delegation with zero infra or presentation deps"
+description = """
+shell-application sits strictly between shell-presentation and shell-domain (presentation ->
+application -> domain <- infrastructure; S-66). It owns ShellError and the managed AppState struct
+whose fields are private so commands call typed orchestration methods instead of accessing
+state.core directly. It re-exports the pure domain inputs, outcomes and errors that
+shell-presentation needs for DTO conversion so shell-presentation never skips to shell-domain. It
+carries zero tauri, zero serde, zero CoreHandle, zero SingleInstanceGuard and zero *-infrastructure
+dependencies.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  "../_cross_cutting/layer-dependencies.toml",
+  "../_cross_cutting/separation-of-concerns.toml",
+  "../_cross_cutting/error-handling/core-errors-and-propagation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+]
+
+[allowed_imports]
+layers = ["shell-domain"]
+owners = ["shared_platform_domain", "shared_logging_domain", "shared_logging_application"]
+modules = ["state"]
+
+[forbidden_imports]
+tauri = "tauri, shared-tauri-presentation or shared-tauri-infrastructure"
+serde = "serde, serde_json, shared-json-presentation or shared-json-infrastructure"
+infrastructure = "shell-infrastructure, shared-platform-infrastructure, shared-logging-infrastructure or {project}-core"
+presentation = "shell-presentation, ipc/* or commands/*"
+app = "src-tauri/src/app/ or any composition-root type"
+guards = "CoreHandle, SingleInstanceGuard or any {c_prefix}_* C ABI type"
+os_crate = "windows, zbus, keyring, zeroize, getrandom, tracing or std::fs"
+business = "a policy, a price, a permission or a status decision"
+
+[allowed_crates]
+items = ["thiserror", "shell_domain", "shared_platform_domain", "shared_logging_domain", "shared_logging_application"]
+rule = "shell-application depends only on thiserror, shell-domain and pure domain/application capability crates; never *-infrastructure or *-presentation"
+
+[layer_edge]
+out = "shell-application -> shell-domain, shared-platform-domain, shared-logging-domain, shared-logging-application, thiserror"
+in = "src-tauri (app) -> shell-application, shell-presentation (commands) -> shell-application"
+enforcer = "Cargo enforces crate dependencies directly; scripts/check_boundaries.sh and cargo xtask check assert the exact edge table"
+
+[dependency_firewall]
+owners_only = "no third-party crate except the named thiserror exception; all OS and logging abstractions enter through shared-*-domain ports"
+no_serde = "zero serialization dependency; wire encoding lives exclusively in shell-presentation and shell-infrastructure"
+no_http = "no HTTP, WebSocket, gRPC, TLS or async runtime crate"
+
+[responsibilities]
+state = "AppState encapsulates Arc<dyn CorePort>, Arc<dyn TrayPort>, Arc<dyn KeyStore>, Arc<dyn Notifier>, Arc<dyn Startup>, Paths and Arc<dyn ShellLog> behind private fields"
+error = "ShellError wraps CoreError, PlatformError and TrayError via #[from] so shell-presentation maps one error type into IpcError"
+orchestration = "one typed method on AppState per use case (expected_abi_version, set_tray_labels, list_loans, get_loan, decide_approval, login, verify_otp, place_hold, pay_fine, key_store, notify, enable_startup, disable_startup, is_startup_enabled, log, paths, shutdown_core)"
+reexports = "re-exports pure domain inputs, outcomes and value types (CoreMoneyAmount, CoreApprovalHandoff, TrayLabels, CoreError, TrayError) for shell-presentation"
+
+[quick_check]
+check = """
+- Does crates/shell/application/Cargo.toml depend only on thiserror, shell-domain, shared-platform-domain and shared-logging-{domain,application}?
+- Are every AppState field private, with construction only through AppState::new(...)?
+- Are CoreHandle and SingleInstanceGuard absent from AppState (kept in ProcessGuards in src-tauri/src/app/)?
+- Does ShellError convert cleanly from CoreError, PlatformError and TrayError?
+- Are tauri, serde, shell-infrastructure and shell-presentation completely absent?
+- Does AppState delegate every use case without adding business logic?
+"""
+
+[import_table]
+allowed = [
+  "std::sync::Arc",
+  "thiserror::Error",
+  "shell_domain::port::{CorePort, TrayPort, CoreError, TrayError, TrayLabels, ...}",
+  "shared_platform_domain::{KeyStore, Notice, Notifier, Paths, PlatformError, Startup}",
+  "shared_logging_domain::{LogField, LogLevel, ShellLog, ShellLogLine}",
+  "shared_logging_application::{LogField, LogLevel, ShellLog, ShellLogLine}",
+]
+forbidden = [
+  "shared_tauri_presentation, shared_tauri_infrastructure or tauri::*",
+  "shared_json_presentation, shared_json_infrastructure, serde or serde_json",
+  "shell_infrastructure, shared_platform_infrastructure or shared_logging_infrastructure",
+  "shell_presentation, ipc::*, commands::* or app::*",
+  "CoreHandle, SingleInstanceGuard or any {c_prefix}_* symbol",
+]
+
+[allowed_examples]
+code = '''
+// ✅ crates/shell/application/src/state.rs: pure domain ports and typed delegation only.
+use std::sync::Arc;
+
+use shared_logging_domain::ShellLog;
+use shared_platform_domain::{KeyStore, Notice, Notifier, Paths, PlatformError, Startup};
+use shell_domain::port::{
+    CoreError, CorePort, LoanListInput, LoanListOutcome, TrayError, TrayPort,
+};
+
+impl AppState {
+    pub async fn list_loans(&self, input: LoanListInput) -> Result<LoanListOutcome, ShellError> {
+        Ok(self.core.list_loans(input).await?)
+    }
+}
+'''
+
+[forbidden_examples]
+code = '''
+// ❌ shell-application leaks infrastructure handles or Tauri types.
+use shared_tauri_presentation::tauri::AppHandle;
+use shell_infrastructure::core::handle::CoreHandle;
+
+// ❌ shell-application derives serde on a domain or application carrier.
+use shared_json_presentation::Serialize;
+'''
+
+[review]
+public_fields = "a public core or platform field on AppState that lets commands bypass application methods is the finding"
+infra_leak = "CoreHandle, SingleInstanceGuard, CabiCore or any *-infrastructure import in shell-application is the finding"
+serde_leak = "serde or serde_json in shell-application is the finding"
+business = "any policy, price, permission or status rule computed in AppState is the finding"
+
+[agent_instructions]
+read_first = [
+  "folder-structures/application/state.toml",
+  "design-rules/_cross_cutting/layer-dependencies.toml",
+]
+do = [
+  "keep AppState fields private and expose typed orchestration methods",
+  "re-export pure domain inputs, outcomes and error types for shell-presentation",
+  "wrap CoreError, PlatformError and TrayError in ShellError",
+]
+never = [
+  "import tauri, serde, shell-infrastructure or shell-presentation",
+  "store CoreHandle or SingleInstanceGuard in AppState",
+  "compute a business rule in AppState",
+]

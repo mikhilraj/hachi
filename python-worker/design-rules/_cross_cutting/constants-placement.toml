@@ -1,0 +1,180 @@
+# ============================================================
+# CROSS-CUTTING RULE: Constants placement
+# ============================================================
+# Applies to: ALL LAYERS
+
+[metadata]
+rule_id = "constants-placement"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Every constant has one home, and no literal is written twice"
+description = """
+A value that is written twice drifts. Every fixed value the worker uses — a transport path, a
+header name, an env key, a timeout, a retry count, a log field name, an error code, a size limit —
+is a module-level constant in the constants module of the layer that owns it, and the code names
+the constant, never the literal.
+
+One group is special: the values the backend and the worker must spell identically (the control
+path segments, the webhook path segments, the signature header, the correlation header, the
+protocol version). Those live in ONE module, src/{worker_package}/constants/worker_contract.py, so the
+parity test and any later contract change touch one file (L-92).
+"""
+
+# ============================================================
+# WHERE EACH KIND OF CONSTANT LIVES
+# ============================================================
+
+[placement]
+transport_contract = "src/{worker_package}/constants/worker_contract.py — WORKER_PROTOCOL_VERSION, CONTROL_PATH_HEALTH, CONTROL_PATH_START, CONTROL_PATH_STOP, CONTROL_PATH_TOOL_RENDER, CONTROL_PATH_TOOL_EXTRACT, CONTROL_PATH_TOOL_OCR, WEBHOOK_PATH_TRANSCRIPT_SEGMENT, WEBHOOK_PATH_SESSION_LIFECYCLE, HEADER_CORRELATION_ID, HEADER_SIGNATURE, HEADER_SIGNATURE_TIMESTAMP, HEADER_DELIVERY_ID, HEADER_PROTOCOL_VERSION, HMAC_ALGORITHM, SIGNATURE_TOLERANCE_SECONDS, LIFECYCLE_ANSWER_WAIT_SECONDS. The backend spells the same values; this module is the worker's whole copy of them (L-92, L-120)."
+env_keys = "src/{worker_package}/infrastructure/config/constants.py — one ENV_* constant per {PROJECT}_* key. The one set is exactly ENV_BACKEND_BASE_URL, ENV_SPEECH_ENDPOINT, ENV_TELEPHONY_ENDPOINT, ENV_WORKER_WEBHOOK_SECRET, ENV_WORKER_CONTROL_SECRET, ENV_WORKER_BIND_PORT, ENV_WORKER_BIND_HOST, ENV_WORKER_SESSION_LIMIT and ENV_LOG_LEVEL (configuration/env.toml wins). The key name is the purpose, never a vendor word. One key per HMAC direction. Beside them, and never read as configuration: WORKER_ENV_PREFIX and BACKEND_OWNED_WORKER_ENV_KEYS (the namespace the unknown-name check owns and the backend's one key in it) and CHILD_ENV_NAMES (the process names a child process may inherit)."
+log_fields = "src/{worker_package}/observability/constants.py — LOG_FIELD_* constants, each value copied from the _cross_target allow-list. A field the allow-list lacks has no constant here."
+error_codes = "src/{worker_package}/constants/errors.py — WORKER_* codes (e.g. WORKER_SESSION_NOT_FOUND), the stable name a log line and the backend's mapping both use (L-92: the backend owns the registry code)."
+layer_values = "src/{worker_package}/{layer}/constants.py — the fixed values only that layer uses: request timeouts, retry counts, page and buffer sizes, router prefixes, HTTP status codes, default sampling rate. The server-tool caps (MAX_TOOL_*, MAX_CONTROL_BODY_BYTES, TESSERACT_TIMEOUT_SECONDS, TESSERACT_MAX_OUTPUT_BYTES, the RENDER_PROXY_* bounds of the render egress proxy, the RENDER_HELPER_* bounds of its helper protocol, the two content-type sets) live in src/{worker_package}/constants/tools.py and the Tesseract argv in infrastructure/ocr/constants.py (organization/server-tools.toml [caps]). The render adapter's own fixed strings (its Chromium launch flags, its init script and the proxy's wire phrases) are private Final constants of infrastructure/browser/playwright_renderer.py, each written once."
+provider_labels = "src/{worker_package}/infrastructure/speech/constants.py and infrastructure/telephony/constants.py — base-URL constants and the provider's fixed parameter names. Nothing here holds a secret."
+tests = "tests/ constants live in tests/conftest.py fixtures, not in a production constants module; a fake's timing values stay local to its test module."
+
+[naming]
+case = "UPPER_SNAKE_CASE, module-level, annotated `Final`: SESSION_TIMEOUT_SECONDS: Final[int] = 300"
+units = "A number carries its unit in the name: _MS, _SECONDS, _BYTES, _HZ, _COUNT. `TIMEOUT = 30` is rejected; `SESSION_TIMEOUT_SECONDS = 30` is accepted."
+shape = "A group of related values is a frozen dataclass or an enum in the same module, not a dict literal at the call site."
+mutability = "No mutable module-level state: no list, dict or set that code appends to. A per-session buffer is a field of the session object."
+no_duplicates = "A value that two layers need lives one layer inward (in application/constants.py) and is imported; it is never copied to the second layer."
+
+[forbidden]
+inline_literals = "A string or number written at a call site: a path, a header name, an env key, a log field name, an error code, a timeout, a retry count, a status code, a size limit."
+magic_numbers = "A bare number in a condition (`if len(buffer) > 64000:`, `await asyncio.sleep(0.25)`)."
+duplicated_values = "The same literal in two modules, including a test that re-types a production constant instead of importing it."
+secret_defaults = "A constant that holds a secret, or a default for one. The secret comes from Settings at run time (configuration/env.toml)."
+provider_names = "A constant whose value is a provider word, a model name or a host that is not in-region. The base URL is a config value, and residency is checked at start-up (D15)."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Grep workers/{worker_package}/src/ for string and numeric literals outside the constants modules and
+   outside docstrings: quoted paths ("/session"), header names ("x-..."), env keys
+   ("{PROJECT}_..."), log field names ("session_id"), codes ("WORKER_...").
+2. Grep for a bare number used as a duration, size, retry count or status code.
+3. Compare the constants modules: a value defined twice is a finding; a value in the wrong layer
+   is a finding.
+4. Diff src/{worker_package}/constants/worker_contract.py against the backend's worker-contract constants:
+   every shared spelling is either identical or a finding (L-92).
+"""
+toxicity = "check_config.py reads the provider word list; no constant value in this target may carry one."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this value in its one home, and is it named?"
+check = """
+✅ A transport path or header name comes from src/{worker_package}/constants/worker_contract.py
+✅ An env key comes from infrastructure/config/constants.py as an ENV_* constant
+✅ A log field name comes from observability/constants.py as a LOG_FIELD_* constant
+✅ A timeout, retry count or size limit is a *_SECONDS / *_COUNT / *_BYTES constant in the owning layer
+✅ An error code is a WORKER_* constant in constants/errors.py
+✅ A number is formatted into a message, not typed into it: f"session ended after {elapsed_ms} ms"
+❌ raise WorkerError("worker_session_not_found")
+❌ headers = {"x-correlation-id": correlation_id}
+❌ os.environ["{PROJECT}_WORKER_WEBHOOK_SECRET"]
+❌ if len(buffer) > 64000:
+❌ the same path string in api/routes/ and infrastructure/signing/
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+# src/{worker_package}/constants/worker_contract.py — each shared spelling once
+from typing import Final
+
+WORKER_PROTOCOL_VERSION: Final[str] = "1"
+CONTROL_PATH_HEALTH: Final[str] = "/internal/worker/health"
+CONTROL_PATH_START: Final[str] = "/internal/worker/media-sessions"
+CONTROL_PATH_STOP: Final[str] = "/internal/worker/media-sessions/{session_id}"
+CONTROL_PATH_TOOL_RENDER: Final[str] = "/internal/worker/tools/render"
+CONTROL_PATH_TOOL_EXTRACT: Final[str] = "/internal/worker/tools/extract"
+CONTROL_PATH_TOOL_OCR: Final[str] = "/internal/worker/tools/ocr"
+WEBHOOK_PATH_TRANSCRIPT_SEGMENT: Final[str] = "/hooks/media-worker/transcript-segment"
+WEBHOOK_PATH_SESSION_LIFECYCLE: Final[str] = "/hooks/media-worker/session-lifecycle"
+HEADER_CORRELATION_ID: Final[str] = "X-Correlation-Id"
+HEADER_SIGNATURE: Final[str] = "X-Worker-Signature"
+HEADER_SIGNATURE_TIMESTAMP: Final[str] = "X-Worker-Signature-Timestamp"
+HEADER_DELIVERY_ID: Final[str] = "X-Worker-Delivery-Id"
+HEADER_PROTOCOL_VERSION: Final[str] = "X-Worker-Protocol-Version"
+HMAC_ALGORITHM: Final[str] = "sha256"
+SIGNATURE_TOLERANCE_SECONDS: Final[int] = 300
+LIFECYCLE_ANSWER_WAIT_SECONDS: Final[float] = 5.0
+
+# src/{worker_package}/infrastructure/config/constants.py — the {PROJECT}_* key set
+ENV_BACKEND_BASE_URL: Final[str] = "{PROJECT}_BACKEND_BASE_URL"
+ENV_SPEECH_ENDPOINT: Final[str] = "{PROJECT}_SPEECH_ENDPOINT"
+ENV_TELEPHONY_ENDPOINT: Final[str] = "{PROJECT}_TELEPHONY_ENDPOINT"
+ENV_WORKER_WEBHOOK_SECRET: Final[str] = (
+    "{PROJECT}_WORKER_WEBHOOK_SECRET"  # noqa: S105  # env key name, not a secret value
+)
+ENV_WORKER_CONTROL_SECRET: Final[str] = (
+    "{PROJECT}_WORKER_CONTROL_SECRET"  # noqa: S105  # env key name, not a secret value
+)
+ENV_WORKER_BIND_PORT: Final[str] = "{PROJECT}_WORKER_BIND_PORT"
+ENV_WORKER_BIND_HOST: Final[str] = "{PROJECT}_WORKER_BIND_HOST"
+ENV_WORKER_SESSION_LIMIT: Final[str] = "{PROJECT}_WORKER_SESSION_LIMIT"
+ENV_LOG_LEVEL: Final[str] = "{PROJECT}_LOG_LEVEL"
+
+# src/{worker_package}/observability/constants.py — only fields the allow-list carries
+from typing import Final
+LOG_FIELD_CORRELATION_ID: Final[str] = "correlation_id"
+LOG_FIELD_STATUS: Final[str] = "status"
+LOG_FIELD_ERROR_CODE: Final[str] = "error_code"
+LOG_FIELD_DURATION_MS: Final[str] = "duration_ms"
+
+# call site in application/services/media_session_service.py — the one call form: log_event
+from {worker_package}.application.sessions.media_session import MediaSession
+from {worker_package}.observability.logging_setup import log_event
+
+
+def _log_opened(session: MediaSession) -> None:
+    """Emit the one allow-listed line for a session that just opened."""
+    log_event(
+        "media_session_opened",
+        correlation_id=session.correlation_id,
+        status="running",
+    )
+'''
+incorrect = '''
+❌ literals at the call site, copied across layers
+logger.info("media session opened", extra={"correlation_id": session.correlation_id})
+app.include_router(router)   # CONTROL_PATH_* are already full paths
+await asyncio.sleep(0.25)
+if len(audio_buffer) > 64000:
+    raise WorkerError("worker_buffer_overflow")
+secret = os.environ["{PROJECT}_WORKER_WEBHOOK_SECRET"]
+
+❌ a constant holding a secret, and a default for it
+HMAC_SECRET: Final[str] = "change-me"
+
+❌ the same three values re-typed in a second module
+# infrastructure/signing/constants.py
+HEADER_SIGNATURE = "X-Worker-Signature"      # already in constants/worker_contract.py
+'''
+
+[cross_cutting]
+inherit_from = [
+  "layer-dependencies.toml",
+  "configuration/env.toml",
+  "observability/logging.toml",
+]
+must_read = [
+  "organization/worker-contract.toml",
+  "error-handling/errors.toml",
+  "../../../_cross_target/design-rules/observability/observability-correlation.toml",
+]

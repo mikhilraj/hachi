@@ -1,0 +1,162 @@
+# ============================================================
+# CROSS-CUTTING RULE: MODULE COMMUNICATION
+# ============================================================
+# Applies to: every edge between two module targets and every cross-module value.
+# swift-sdk.md section 3.1, section 3.3, section 3.4; _cross_target monorepo-layout.toml
+# [dependency_flow]. The SwiftPM target graph is the authority; the Kotlin rule is read for its
+# cases, never for its build form.
+
+[metadata]
+rule_id = "module-communication"
+layer = "cross_cutting"
+category = "organization"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api"]
+version = "1.0.0"
+binds = ["swift-sdk"]
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+]
+
+[rule]
+name = "Modules never see each other; the gate contracts and the kernel carry cross-module facts"
+description = '''
+`{swift_module_prefix}{Module}*` never lists another module's target. A cross-module fact
+travels through `{swift_module_prefix}SharedGateDomain` (`PermissionGateContract`,
+`ConsentGateContract`, `CaptureControlContract`) or through the kernel's vocabulary, never through a
+direct import. A module's application target consumes a gate contract by constructor injection; its
+api target sees strictly its own application target, `{swift_module_prefix}SharedCoreApplication`,
+`{swift_module_prefix}Kernel`, `{swift_module_prefix}CommonApi` and
+`{swift_module_prefix}SharedObservabilityApplication` (ZERO `*Domain` and ZERO `*Infrastructure`
+targets, S-68). The one shared seam is `{swift_module_prefix}SharedCoreInfrastructure`, the only
+target that imports `{swift_module_prefix}SharedFFIInfrastructure` and the generated bindings.
+
+The composition root `{swift_module_prefix}` builds each module's infrastructure adapters via its
+infrastructure factory, wires each module's surface in `{Module}Wiring`, passes the gate
+implementations in, and owns the event fan-out. No module reads another module's stream, store or singleton.
+'''
+
+# ============================================================
+# THE ALLOWED PATTERNS
+# ============================================================
+
+[allowed_communication_patterns]
+gate_contract = "a cross-module question is a protocol in `{swift_module_prefix}SharedGateDomain`, implemented by one module and injected into the asking module's application service"
+gate_contracts = ["PermissionGateContract", "ConsentGateContract", "CaptureControlContract"]
+composition_root = "the runtime calls each module's infrastructure factory and builds its surfaces in `{Module}Wiring`, receives the gate implementations and injects them; no infrastructure target ever builds a surface"
+events = "the root subscribes once to the kernel's event stream and fans it out to the surfaces; no module observes another module's stream"
+kernel = "shared vocabulary, `Result`, error codes and the technical contracts (`Clock`, `KeyProvider`) come from `{swift_module_prefix}Kernel`, which every module may import"
+shared_core = "the records, `CoreError` and contracts between Swift and the Rust core come from `{swift_module_prefix}SharedCoreDomain`; `{swift_module_prefix}SharedCoreApplication` projects `CoreError` -> `CoreFailure` for Application and Api targets (S-68); `{swift_module_prefix}SharedCoreInfrastructure` implements the contracts over `{swift_module_prefix}SharedFFIInfrastructure`"
+observability = "application and api targets log through `{swift_module_prefix}SharedObservabilityApplication` (Foundation-only); infrastructure targets see `{swift_module_prefix}SharedObservabilityDomain` and `{swift_module_prefix}SharedObservabilityApplication`; domain targets never import observability (S-68)"
+
+[why]
+compile_time = "a module-to-module target dependency is an edge the boundary checker fails; the contract is the only seam"
+no_cycle = "the gate target is a leaf (it imports the kernel only), so a contract can never create a cycle"
+testability = "the shared testing target fakes the gate contracts, so each module is tested without its neighbours"
+ownership = "the module that owns the platform capability implements the gate; the module that needs the answer depends on the protocol"
+
+# ============================================================
+# THE FORBIDDEN PATTERNS
+# ============================================================
+
+[forbidden_patterns]
+direct_import = "`import {swift_module_prefix}{OtherModule}Domain` in any source file"
+package_edge = "`.target(name: \"{Module}Application\", dependencies: [\"{OtherModule}Application\"])` in `Package.swift`"
+shared_stream = "a module exposing its `AsyncStream` for another module to consume; the root fans out"
+callback = "a closure type passed between modules as a cross-module contract; the protocol is declared in the shared gate target"
+event_bus = "a third-party event bus or a global notification centre posting module facts; the kernel event stream and the gate contracts are the mechanism"
+database = "a shared database, preferences file or cache directory between modules; the core's store is the only store"
+
+# ============================================================
+# PER-CASE RULES
+# ============================================================
+
+[cross_module_cases]
+gate = "a module needs a yes or no from another module's capability: reuse a gate contract in the shared gate target and inject it; the owning module supplies the implementation at the root"
+event = "a module needs another module's events: the root's fan-out turns one kernel event stream into per-surface callbacks; the consumer never imports the producer"
+vocabulary = "two modules need the same value type: move it to the kernel and declare it once"
+bridge = "a module needs a generated binding type: only `{swift_module_prefix}SharedCoreInfrastructure` imports it and maps it to a shared core domain type first"
+
+[decision_flow]
+flow = "1. name the fact or question; 2. a rule another module owns becomes a gate contract, injected; 3. shared vocabulary goes to the kernel once; 4. an FFI value is mapped in the shared core infrastructure; 5. an event is consumed from the root's fan-out; 6. any remaining direct import is the violation."
+
+[constant_locations]
+gate_contracts = "`Sources/{swift_module_prefix}SharedGateDomain/Interfaces/BusinessContracts/` - one file per contract, protocol only, no implementation"
+ffi_mapping = "`Sources/{swift_module_prefix}SharedCoreInfrastructure/` - the only place a generated type is named"
+target_table = "`Package.swift` - the target list and the dependencies each target may declare"
+
+[integration_patterns]
+constructor = "every cross-module dependency is a `let` property typed as the gate protocol and set in the initialiser"
+scoping = "the implementation outlives the runtime scope and is cancelled with it; no module holds another's task or stream"
+errors = "a gate answers `Result<Bool, PortError>` or `Result<T, PortError>`; the application handler maps refusals to `ApplicationError.gateRefused(reason:)`, never traps"
+no_kotlin_form = "Gradle project edges and annotation-based injection have no SwiftPM equivalent; the manifest edge table and constructor injection carry the rule, so this file states no Gradle or framework injection form"
+
+[edges]
+allowed = "`api → application → domain ← infrastructure` (strict zero-exception non-skipping 4-layer DDD, S-68); the facade target sees every first-party target; every shared target ends strictly in `{Domain,Application,Infrastructure,Api}`"
+forbidden = "ANY `*Api → *Domain` edge unconditionally (S-68), `api → infrastructure`, a flat `{swift_module_prefix}Shared{Name}` target, a module to another module, anything but the fixture to the facade, anything but `{swift_module_prefix}SharedCoreInfrastructure` to `{swift_module_prefix}SharedFFIInfrastructure`"
+gate = "a cross-module rule is a contract in `shared/gate`, implemented by the owning module and injected"
+kernel = "a vocabulary type every module needs is a kernel type, declared once"
+bridge = "a generated type never leaves `{swift_module_prefix}SharedCoreInfrastructure`"
+
+[enforcer]
+graph = "`Scripts/check_boundaries.py` reads `swift package dump-package` and fails every edge outside the table"
+imports = "the same script scans every `.swift` for an import outside the target's closure"
+compiler = "`package` and `internal` make a cross-target use visible at compile time"
+
+[quick_check]
+check = '''
+✅ Does a module target list only its own layers, the kernel and a shared DDD target?
+✅ Is every cross-module rule a gate contract, injected?
+✅ Is every shared vocabulary type declared once in the kernel?
+✅ Is the FFI umbrella imported only by the shared core infrastructure?
+✅ Does the boundary checker read the shipped manifest?
+✅ Is the event fan-out in the runtime target, with no static holder or shared store?
+'''
+
+[examples.bad]
+code = '''
+❌ // the loans application importing the membership module directly
+❌ import {swift_module_prefix}MembershipDomain
+❌ // Package.swift: a module target listing another module's target
+❌ .target(name: "LendingApplication", dependencies: ["MembershipApplication"])
+'''
+[examples.good]
+code = '''
+✅ // shared gate: both modules see the contract, neither sees the other (and domain never imports
+✅ // Application)
+✅ package protocol LoanEligibilityGate: Sendable {
+✅     func mayLend(member: MemberKey) async -> Result<Bool, PortError>
+✅ }
+✅ // loans application takes the contract, never the membership module
+✅ package struct BorrowService: Sendable { package let eligibility: any LoanEligibilityGate }
+✅ // the runtime injects the membership module; LN-1042 is eligible
+✅ let loans = LoansWiring(inputs: inputs)   // the typed lending dependencies
+'''
+[examples.events]
+code = '''
+// the runtime fans one kernel event stream out to the loans, holds and fines surfaces;
+// one subscription list, cancelled with the runtime scope, no module collects another's
+'''
+
+[agent_instructions]
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

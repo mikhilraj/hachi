@@ -1,0 +1,118 @@
+# ============================================================
+# DESIGN RULE: Device control behind a capability flag, never in the app
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 1, section 3.4,
+# section 5.3, section 7.2, section 8; S-19, D18; the blueprint's section 7.2 rule keys.
+# The scope: binds = ["macos-app"]; the cross-target model-opacity and security rules are cited.
+
+[metadata]
+rule_id = "device-control"
+layer = "cross_cutting"
+category = "device-control"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+binds = ["macos-app"]
+
+[rule]
+name = "Device control behind a capability flag, never in the app"
+description = """
+The SDK owns macOS device control (Accessibility, Screen Recording, Automation) behind its own
+capability probe. The app owns only the flag, the consent screen and the entry point's
+visibility: DeviceControlGate combines {Project}Sdk.shared.capabilities, AppCapability.compiledIn
+and the TCC state the SDK reports. The app shows consent before the first use and hides the entry
+point when the gate is off. The app imports no ApplicationServices, ScreenCaptureKit,
+CGEvent, CGWindowList or Apple Events API, runs no AppleScript and asks for no Accessibility or
+Screen Recording permission itself. MAS builds omit -DDEVICE_CONTROL, so .deviceControl is absent
+from AppCapability.compiledIn and the gate returns .buildDisabled.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]
+
+[flag]
+build_flag = "DEVICE_CONTROL_ENABLED = YES in Debug and Release-DeveloperID; NO in Release-MAS"
+condition = "SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) DEVICE_CONTROL only where the flag is YES"
+sdk_set = "{Project}Sdk.shared.capabilities is read by the shell into CapabilitySnapshot; the app does not construct the SDK's Capability"
+tcc = "the SDK reports granted, denied, restricted, conflictingHost and unknown; the app shows the state and the reason"
+gate = "DeviceControlGate.isEnabled is true only when the build flag, the SDK capability and the permission all allow it"
+
+[consent]
+when = "before the first entry point is shown or the first probe is read"
+copy = "the consent screen names the capability, why it needs it, how to revoke it and the fallback when it is off  [confirm] (S-26)"
+actions = "Continue opens the TCC prompt or System Settings; Not now leaves the entry point hidden"
+no_prompt_on_launch = "the app never prompts on launch and never re-prompts after a denial; the preferences pane offers the path back"
+review_note = "the App Review note explains the capability and the consent screen  [confirm] (S-26)"
+
+[states]
+build_off = "the gate returns .buildDisabled and the entry point is absent"
+sdk_unsupported = "the SDK reports the capability unsupported; the entry point is absent and the reason is logged once"
+not_determined = "the consent screen is offered; the gate stays false until the user consents"
+denied = "the entry point is hidden and the preferences pane explains how to grant it in System Settings"
+restricted = "the entry point is hidden; the app cannot change it"
+authorized = "the gate can be true; the entry point is shown and calls the SDK's surface"
+
+[never_in_the_app]
+imports = ["ApplicationServices", "AXUIElement", "ScreenCaptureKit", "CGEvent", "CGWindowListCreateImage", "NSAppleScript", "OSAScript"]
+calls = ["AXIsProcessTrusted", "CGPreflightScreenCaptureAccess", "CGRequestScreenCaptureAccess", "AXUIElementCopyAttributeValue"]
+rule = "a hit is a finding; the app's only device knowledge is the SDK's capability value"
+mas = "a MAS build that shows the device-control entry point is a finding"
+
+[capability]
+rule = "the app exposes a capability only when AppCapability.compiledIn, the SDK's capability value and the TCC state all allow it"
+read = "the shell reads {Project}Sdk.shared.capabilities; a feature reads the snapshot and hides its entry point"
+entry_point = "the feature's one device-control entry point is shown only when DeviceControlGate.isEnabled"
+
+[tcc]
+states = ["granted", "denied", "restricted", "conflictingHost", "unknown"]
+owner = "the SDK's CapabilityProbe reports the state; the app shows it and starts no prompt except the consent flow"
+settings = "SystemSettingsLauncher opens the Privacy pane when the user needs to change the state"
+
+
+[invariant]
+statement = """
+A device framework import, an Accessibility or Screen Recording request, a prompt on launch, an
+entry point visible while the gate is off, or a MAS build with device control enabled is a defect.
+"""
+
+[enforcement]
+compliance_scan = "Read Sources and App for a device framework import or call, a TCC request, a consent screen, the gate's states and the build flag. Report the file, the line and the state or build that violates the rule."
+architecture_tests = "DeviceFrameworkTests fails every import in the forbidden list under macos/; SdkAccessTests checks that the capability is read only in the shell"
+ui_tests = "the device-control UI test launches with the flag off and asserts the entry point is absent; the consent test asserts the three states"
+review = "the consent and the App Review note are checked against the current guidelines  [confirm] (S-26)"
+
+[quick_check]
+check = """
+✅ Does the app import no device framework and call no TCC API?
+✅ Is the gate built from the build flag, {Project}Sdk.shared.capabilities and the TCC state?
+✅ Is consent shown before the first use?
+✅ Is the entry point hidden in every off state?
+✅ Does the MAS build omit -DDEVICE_CONTROL and return .buildDisabled from the gate?
+"""
+
+[example]
+code = '''
+struct DeviceControlGate {
+    static func isEnabled(_ snapshot: CapabilitySnapshot) -> Bool {
+        reason(snapshot) == nil
+    }
+
+    static func reason(_ snapshot: CapabilitySnapshot) -> CapabilityOffReason? {
+        guard snapshot.buildEnabled.contains(.deviceControl) else { return .buildDisabled }
+        guard snapshot.sdkCapabilities.contains(.appControl) else { return .sdkUnsupported }
+        switch snapshot.permission {
+        case .granted: return nil
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .conflictingHost: return .denied
+        case .unknown, nil: return .notDetermined
+        }
+    }
+}
+'''

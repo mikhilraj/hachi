@@ -1,0 +1,130 @@
+# ============================================================
+# DESIGN RULE: on-demand injection under activeTab
+# ============================================================
+# Applies to the action handler, scripting.executeScript and the content entry
+# (browser-extension.md section 2.3, section 3.4, section 5.4; D6, D8). There is no declarative
+# content script and no host permission at install.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_blueprints/browser-extension.md section 2.3, section 3.4,
+# section 5.4; .code-generation-config/stack/_cross_target/design-rules/contracts/
+# wire-contract.toml; .code-generation-config/stack/_cross_target/design-rules/security/
+# security-privacy.toml.
+
+[metadata]
+rule_id = "injection"
+layer = "content"
+category = "injection"
+severity = "error"
+applies_to = ["content_entry", "action"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "Inject on demand under activeTab; never declare a content script"
+description = """
+The popup's capture action sends the popup-only capture.start operation; its background handler
+resolves the active tab, injects the packaged classic content bundle with scripting.executeScript
+after the user has acted and activeTab has granted the tab, and sends that bundle one
+capture.mount message. Submission stays content-only through capture.send. The manifest has no content_scripts and no host permission
+at install. The injected bundle mounts once, tears down at the end of the flow and never runs on a
+page the user did not choose.
+"""
+
+[injection]
+api = "scripting.executeScript with the content bundle (CONTENT_SCRIPT_PATH) and the active tab's id, from routeCaptureStart"
+trigger = "the user's capture action in the popup: capture.start (allowed for the popup only) whose background handler queries the active tab of the last focused window and makes the one scripting.executeScript call; never a page load, a timer or a background sweep"
+action_click = "the toolbar click opens the manifest's action.default_popup (the owner's rule, 9th-Nov-2026), so action.onClicked does not fire and is not the injection trigger; the popup's capture action is the one trigger"
+grant = "activeTab, granted by the user's action; no host permission is assumed"
+files = "the built content bundle: one self-contained classic IIFE (no import statement, no shared chunk, no export) whose entry registers the capture.mount listener at load; no inline function body and no remote script"
+mount = "after the injection the background sends capture.mount { loanId, locale } with tabs.sendMessage; the content listener accepts it only from this extension and never from a tab, runs the capture bootstrap and answers mounted or the page bridge's typed rejection"
+once = "a second injection on the same tab reuses the mount or replaces it; it never stacks two hosts"
+teardown = "the content script removes its host when the flow ends, the tab navigates or the extension signs out"
+declarative = "no content_scripts entry, no matches pattern and no all_frames sweep"
+
+[rules]
+no_declarative = "A content_scripts entry in the manifest is a finding."
+user_action = "An injection on page load or on a timer is a finding."
+no_all_urls = "The injection targets the active tab only; an <all_urls> pattern is a finding."
+no_remote = "The injected file is built and packaged; a remote script or an eval is a finding."
+one_host = "A second host on the same page is a finding; the mount is idempotent."
+teardown = "A host left after teardown is a finding."
+origin = "The content script checks the page origin against its allowlist before it reads a selection."
+no_frames = "An all-frames injection is out of scope; the top frame is the surface."
+
+[enforcement]
+test = "an injection test asserts that only the popup may send capture.start, one executeScript of the classic bundle into the active tab, the activeTab gate, the capture.mount message, the single mount and the teardown; a bundle test parses the built content file as a classic script"
+manifest = "manifest:check fails a content_scripts entry or a host permission at install"
+review = "a declarative script, an injection without a user action, a second host or a missing teardown is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+]
+
+[quick_check]
+check = """
+- Is the content bundle injected with scripting.executeScript under activeTab, from the popup's capture.start?
+- Is the injected file one self-contained classic bundle whose entry registers the mount listener?
+- Is there no content_scripts entry and no host permission at install?
+- Does injection happen only after a user action?
+- Is the mount idempotent and torn down?
+- Is no remote script or eval injected?
+"""
+
+[example]
+code = '''
+// src/background/router/routeCaptureStart.ts: the one injection, on the popup's capture.start.
+export async function routeCaptureStart(
+  payload: CaptureStartRequest["payload"],
+  _context: SenderContext,
+): Promise<CaptureStartResponse> {
+  const { scripting, tabs } = {Project}ExtensionApi;
+  if (scripting === undefined || tabs === undefined) {
+    throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
+  }
+  const [tab] = await tabs.query({ active: true, lastFocusedWindow: true });
+  const tabId = tab?.id;
+  if (tabId === undefined) throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  await scripting.executeScript({ target: { tabId }, files: [CONTENT_SCRIPT_PATH] });
+  const mount: CaptureMountMessage = { kind: "capture.mount", ...payload };
+  // The real handler rebuilds this untrusted reply as one of the two outcomes before returning.
+  return toCaptureStartResponse(await tabs.sendMessage<unknown>(tabId, mount));
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 2.3, section 3.4 and section 5.4",
+  "design-rules/content/isolation.toml",
+  "design-rules/_cross_cutting/permissions.toml",
+]
+do = [
+  "inject after a user action under activeTab",
+  "mount once and tear down",
+  "keep the manifest free of a declarative content script",
+]
+never = [
+  "add content_scripts or <all_urls>",
+  "inject on page load or a timer",
+  "inject a remote script",
+]

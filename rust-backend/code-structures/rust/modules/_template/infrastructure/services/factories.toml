@@ -1,0 +1,965 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "factories"
+layer = "infrastructure"
+description = "Factory implementations for creating infrastructure components"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Component}Factory"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({config}) -> Self"
+description = "Creates a new factory instance"
+
+[[methods.common]]
+name = "create"
+visibility = "pub"
+signature = "fn create(&self, {params}) -> Result<{ComponentType}, RepositoryError>"
+description = "Creates a component instance"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: redis only through shared_cache_infrastructure, sqlx only through
+# shared_persistence_infrastructure, tracing only through shared_observability_infrastructure.
+# Factories implementing a domain technical_factories port return its
+# technical-free RepositoryError and expose the produced component as the
+# port's associated type (RPITIT ports are not object-safe: no Arc<dyn Port>).
+# Id and clock implementations are NOT written per module: the
+# shared_kernel_domain::IdFactory implementation lives only in shared_id_infrastructure and the
+# shared_kernel_domain::Clock implementation in shared_time_infrastructure.
+[imports]
+std = ["std::sync::Arc"]
+external = [
+    "shared_cache_infrastructure::redis",
+    "shared_observability_infrastructure::tracing",
+    "shared_persistence_infrastructure::sqlx::{postgres::PgPoolOptions, PgPool}",
+    "{module}_domain::errors::RepositoryError",
+]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/services/factories/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/infrastructure/src/services/factories/redis_cache_factory.rs
+use std::sync::Arc;
+use std::time::Duration;
+
+use shared_cache_infrastructure::redis;
+use shared_observability_infrastructure::tracing;
+use shared_persistence_infrastructure::sqlx::PgPool;
+use shared_persistence_infrastructure::sqlx::postgres::PgPoolOptions;
+use user_domain::errors::RepositoryError;
+use user_domain::interfaces::technical_contracts::CachePort;
+use user_domain::interfaces::technical_factories::CacheFactoryPort;
+
+use shared_common_infrastructure::models::config::DatabaseConfig;
+
+use crate::constants::LOG_DB_POOL_CREATION_FAILED;
+use crate::services::clients::RedisClient;
+
+/*
+Purpose: Factory that creates Redis-backed cache instances for the domain's CachePort. It
+implements the CacheFactoryPort technical factory contract, so callers ask for one cache per
+namespace and stay generic over the produced type through the port's associated `Cache` type
+(no dyn, no boxing). It holds the `redis::Client` that the composition root opens once through
+the shared_cache_infrastructure owner crate, plus the default time to live, and hands both to every
+RedisCacheAdapter it builds. Creation performs no I/O: connections open when a cache command
+runs, so the creation methods always succeed.
+
+Infrastructure Dependencies:
+- `client: redis::Client`: the Redis client opened by the composition root through
+  shared_cache_infrastructure; cloned into every cache the factory creates
+- `default_ttl: u64`: the time to live in seconds that a created cache uses when a write gives
+  none
+
+Domain Interface Implementation: Implements CacheFactoryPort from
+domain/interfaces/technical_factories/ (technical components, returning RepositoryError). The
+trait declares `type Cache: CachePort`, `create(namespace)` and
+`create_with_ttl(namespace, default_ttl)`; this factory binds `Cache` to RedisCacheAdapter and
+returns a new one per call.
+
+Object Creation Strategy: Each call clones the shared `redis::Client`, copies the namespace
+into an owned String and passes the factory's or the caller's time to live to
+RedisCacheAdapter::new, which wraps a new RedisClient; the adapter is returned by value.
+
+Validation Handling: N/A - no validation performed (only simple construction)
+
+Error Handling: The creation methods return Result<RedisCacheAdapter, RepositoryError> as
+CacheFactoryPort declares, but they perform no I/O and always return Ok; a Redis failure
+surfaces later, from the cache operations, as RepositoryError::Unavailable.
+
+Thread Safety: Immutable factory state - multiple threads can call the creation methods
+concurrently; `redis::Client` is `Send + Sync` and cheap to clone.
+
+Testing Support: The composition root injects the `redis::Client`, so integration tests point
+the factory at a disposable Redis instance; code under test depends on CacheFactoryPort, so
+unit tests substitute an in-memory factory.
+
+Usage Context:
+- The composition root (src/server/user_wiring.rs) builds it once and hands it to the
+  services that need per-namespace caches
+- Application services that cache read models create one cache per namespace (e.g. `users`)
+
+Fields: `client`: the Redis client every created cache shares, `default_ttl`: the fallback time
+to live of the created caches
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct RedisCacheFactory {
+    /// Redis client opened by the bootstrap (shared_cache_infrastructure::redis::Client)
+    client: redis::Client,
+
+    /// Default TTL in seconds
+    default_ttl: u64,
+}
+
+/*
+Purpose: Inherent constructor of RedisCacheFactory. It only stores the Redis client that the
+composition root opened and the default time to live of the caches the factory will create; no
+connection is opened and nothing is validated, so construction is infallible and cheap. The
+creation methods themselves live in the CacheFactoryPort implementation below.
+
+Infrastructure Coordination:
+- Redis client: received already opened from the composition root and stored for the caches
+- Time to live: stored as the default of every cache created without an explicit one
+
+Implementation Details: Plain constructor injection: both dependencies arrive as arguments and
+are moved into the struct, which derives Clone so that the composition root can share it.
+
+Error Handling: N/A - all methods are infallible
+
+Methods Overview:
+`new()`: Moves the injected Redis client and default time to live into the factory; no I/O and
+  no validation
+
+Trait Implementation: N/A - this is a non-trait impl block (inherent methods only)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+impl RedisCacheFactory {
+    /*
+    Purpose: Creates a RedisCacheFactory from the Redis client that the composition root
+    opened through the shared_cache_infrastructure owner crate and the default time to live, in
+    seconds, of the caches it will create. Both values are stored as given; the method opens no
+    connection, so it cannot fail and is cheap to call once at start-up.
+
+    Parameters:
+    - `client: redis::Client`: the opened Redis client, moved in and cloned into every cache
+    - `default_ttl: u64`: the fallback time to live, in seconds, of the created caches
+
+    Infrastructure Service Coordination:
+    - Redis client: stored unchanged; the created caches open connections from it later
+
+    Implementation Approach: Moves both arguments into the struct; nothing else happens.
+
+    Validation: N/A - no validation performed
+
+    Return Value: Returns the new RedisCacheFactory; the method is infallible.
+
+    Side Effects: No side effects - pure function
+
+    Error Handling: N/A - method is infallible
+
+    Thread Safety: Thread-safe - no shared state is touched; the returned factory is `Clone`,
+    `Send` and `Sync`.
+
+    Usage Context:
+    - Called once by the composition root (src/server/user_wiring.rs) while it wires the
+      module
+
+    Visibility: pub - the composition root, outside this crate, constructs the factory
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Technical Lead
+    Related_tickets: N/A
+    */
+    pub fn new(client: redis::Client, default_ttl: u64) -> Self {
+        Self {
+            client,
+            default_ttl,
+        }
+    }
+}
+
+/*
+Purpose: Implementation of the CacheFactoryPort technical factory contract for
+RedisCacheFactory. It binds the port's associated `Cache` type to RedisCacheAdapter and provides
+the two creation methods: one with the factory's default time to live and one with a
+caller-supplied time to live. Each call clones the shared Redis client into a new namespaced
+adapter without any I/O.
+
+Infrastructure Coordination:
+- Redis client: cloned into each new adapter, which wraps it in its own RedisClient
+- Namespace: copied into the adapter, which prefixes every key with it
+- Time to live: the factory default (`create`) or the caller's value (`create_with_ttl`)
+
+Implementation Details: Static dispatch through the associated type: `type Cache =
+RedisCacheAdapter` lets callers stay generic over CacheFactoryPort without boxing a trait
+object. Both methods share one construction path, RedisCacheAdapter::new, and differ only in
+the time to live they pass.
+
+Error Handling: Returns Result<RedisCacheAdapter, RepositoryError> as the contract declares;
+construction performs no I/O, so both methods always return Ok.
+
+Methods Overview:
+`create()`: Builds a RedisCacheAdapter for the namespace with the factory's default time to
+  live
+`create_with_ttl()`: Builds a RedisCacheAdapter for the namespace with the caller's time to
+  live
+
+Trait Implementation: Implements CacheFactoryPort from domain/interfaces/technical_factories/:
+`type Cache = RedisCacheAdapter`, `create(namespace)` and `create_with_ttl(namespace,
+default_ttl)`, each returning Result<Self::Cache, RepositoryError>.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+impl CacheFactoryPort for RedisCacheFactory {
+    type Cache = RedisCacheAdapter;
+
+    /// Creates a new cache instance
+    fn create(&self, namespace: &str) -> Result<RedisCacheAdapter, RepositoryError> {
+        Ok(RedisCacheAdapter::new(
+            self.client.clone(),
+            namespace.to_string(),
+            self.default_ttl,
+        ))
+    }
+
+    /// Creates a cache instance with custom configuration
+    fn create_with_ttl(
+        &self,
+        namespace: &str,
+        default_ttl: u64,
+    ) -> Result<RedisCacheAdapter, RepositoryError> {
+        Ok(RedisCacheAdapter::new(
+            self.client.clone(),
+            namespace.to_string(),
+            default_ttl,
+        ))
+    }
+}
+
+/*
+Purpose: Cache adapter that implements the domain's CachePort on top of RedisClient, scoping
+every key to one namespace. RedisCacheFactory creates it, so it is the concrete type behind the
+factory's associated `Cache` type. It prefixes each key with `{namespace}:` so that caches
+created for different namespaces share one Redis database without colliding, and it delegates
+every operation to the wrapped RedisClient, which translates Redis failures into the
+technical-free RepositoryError. The adapter holds no connection itself; each operation opens
+one through the client.
+
+Infrastructure Dependencies:
+- `client: Arc<RedisClient>`: the Redis client that sends the commands, shared by the clones
+- `namespace: String`: the key prefix that isolates this cache from the others
+
+Domain Interface Implementation: Implements CachePort from
+domain/interfaces/technical_contracts/ (set, get, delete and exists, each returning
+RepositoryError on failure) by namespacing the key and calling the matching RedisClient method.
+
+Object Creation Strategy: RedisCacheAdapter::new builds a RedisClient from the cloned
+`redis::Client` and the time to live, wraps it in an `Arc` and stores the namespace; the factory
+is the usual caller.
+
+Validation Handling: N/A - no validation performed (only simple construction)
+
+Error Handling: Construction is infallible. The CachePort methods return RedisClient's
+RepositoryError unchanged (Unavailable for any Redis failure, detail logged by the client).
+
+Thread Safety: Immutable after construction; the `Arc<RedisClient>` is shared by clones and
+every operation takes `&self`, so concurrent calls are safe.
+
+Testing Support: Callers depend on CachePort, so unit tests swap this adapter for an in-memory
+CachePort; integration tests point the injected `redis::Client` at a disposable Redis instance.
+
+Usage Context:
+- Returned by RedisCacheFactory::create and create_with_ttl as the factory's `Cache`
+- Used by application services, through CachePort, to cache read models
+
+Fields: `client`: the shared RedisClient that sends the commands, `namespace`: the prefix added
+to every key
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct RedisCacheAdapter {
+    /// Redis client
+    client: Arc<RedisClient>,
+
+    /// Namespace for key prefixing
+    namespace: String,
+}
+
+/*
+Purpose: Inherent methods of RedisCacheAdapter: the constructor that wraps a new RedisClient
+for one namespace, and the private key-namespacing helper that every CachePort method uses.
+The constructor opens no connection and cannot fail, and the helper is pure string formatting,
+so the only I/O of the adapter happens in the CachePort methods.
+
+Infrastructure Coordination:
+- RedisClient: created from the injected `redis::Client` and the time to live, then shared
+  through an `Arc`
+- Key namespacing: `namespaced_key` joins the namespace and the key with a colon
+
+Implementation Details: The constructor composes the lower-level RedisClient instead of
+talking to Redis itself, so connection handling and error translation stay in one place; the
+adapter adds only the namespace.
+
+Error Handling: N/A - all methods are infallible
+
+Methods Overview:
+`new()`: Wraps a RedisClient built from the client and the time to live, and stores the
+  namespace
+`namespaced_key()`: Formats `{namespace}:{key}` (private helper)
+
+Trait Implementation: N/A - this is a non-trait impl block (inherent methods only)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+impl RedisCacheAdapter {
+    /*
+    Purpose: Creates a RedisCacheAdapter for one namespace. It builds the RedisClient that
+    will send the commands from the cloned `redis::Client` and the default time to live, wraps
+    it in an `Arc` so that clones of the adapter share it, and stores the namespace used to
+    prefix every key. No connection is opened.
+
+    Parameters:
+    - `client: redis::Client`: the Redis client cloned by the factory, moved into the new
+      RedisClient
+    - `namespace: String`: the key prefix of this cache, moved in
+    - `default_ttl: u64`: the fallback time to live, in seconds, handed to RedisClient
+
+    Infrastructure Service Coordination:
+    - RedisClient::new: wraps the Redis client with the default time to live; opens no
+      connection
+
+    Implementation Approach: Constructs the RedisClient first, wraps it in an `Arc`, then
+    stores it with the namespace; plain composition with no I/O.
+
+    Validation: N/A - no validation performed
+
+    Return Value: Returns the new RedisCacheAdapter; the method is infallible.
+
+    Side Effects: Allocates the `Arc` that holds the RedisClient; no I/O.
+
+    Error Handling: N/A - method is infallible
+
+    Thread Safety: Thread-safe - touches no shared state; the returned adapter is `Clone`,
+    `Send` and `Sync`.
+
+    Usage Context:
+    - Called by RedisCacheFactory::create and create_with_ttl
+    - Called by wiring code or tests that need one namespaced cache without a factory
+
+    Visibility: pub - the factory hands the adapter out as its `Cache`, and wiring code may
+    build one directly
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Technical Lead
+    Related_tickets: N/A
+    */
+    pub fn new(client: redis::Client, namespace: String, default_ttl: u64) -> Self {
+        Self {
+            client: Arc::new(RedisClient::new(client, default_ttl)),
+            namespace,
+        }
+    }
+
+    /// Builds a namespaced key
+    fn namespaced_key(&self, key: &str) -> String {
+        format!("{}:{}", self.namespace, key)
+    }
+}
+
+/*
+Purpose: Implementation of the domain's CachePort technical contract for RedisCacheAdapter.
+Every method prefixes the key with the adapter's namespace and delegates to the matching
+RedisClient method, so values of different namespaces never collide and Redis failures arrive
+already translated into the technical-free RepositoryError. The methods are async fns in the
+trait impl (RPITIT), with no async-trait crate.
+
+Infrastructure Coordination:
+- Key namespacing: `namespaced_key` runs before every call
+- RedisClient: sends SET EX, GET, DEL or EXISTS and translates failures into RepositoryError
+
+Implementation Details: Uses RPITIT for zero-cost async: the trait declares
+`fn ... -> impl Future<Output = ...> + Send` and this impl writes `async fn`, so no future is
+boxed and no async-trait crate is needed. Each method builds the namespaced key, then awaits
+the client.
+
+Error Handling: Propagates RedisClient's RepositoryError unchanged (Unavailable for any Redis
+failure, detail logged by the client); nothing is added or re-mapped.
+
+Methods Overview:
+`set()`: Namespaces the key, then RedisClient::set with the optional time to live
+`get()`: Namespaces the key, then RedisClient::get
+`delete()`: Namespaces the key, then RedisClient::delete
+`exists()`: Namespaces the key, then RedisClient::exists
+
+Trait Implementation: Implements CachePort from domain/interfaces/technical_contracts/: set,
+get, delete and exists, each returning a Result with RepositoryError.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+impl CachePort for RedisCacheAdapter {
+    /// Stores a value in the cache
+    async fn set(
+        &self,
+        key: &str,
+        value: &str,
+        ttl_seconds: Option<u64>,
+    ) -> Result<(), RepositoryError> {
+        let namespaced_key = self.namespaced_key(key);
+        self.client.set(&namespaced_key, value, ttl_seconds).await
+    }
+
+    /// Retrieves a value from the cache
+    async fn get(&self, key: &str) -> Result<Option<String>, RepositoryError> {
+        let namespaced_key = self.namespaced_key(key);
+        self.client.get(&namespaced_key).await
+    }
+
+    /// Deletes a value from the cache
+    async fn delete(&self, key: &str) -> Result<(), RepositoryError> {
+        let namespaced_key = self.namespaced_key(key);
+        self.client.delete(&namespaced_key).await
+    }
+
+    /// Checks if a key exists in the cache
+    async fn exists(&self, key: &str) -> Result<bool, RepositoryError> {
+        let namespaced_key = self.namespaced_key(key);
+        self.client.exists(&namespaced_key).await
+    }
+}
+
+/*
+Purpose: Factory that creates PostgreSQL connection pools for the repositories. It holds the
+process-wide DatabaseConfig of shared-common-infrastructure (the {PROJECT}_DATABASE_URL runtime
+URL, pool limits and acquire timeout) and turns it into a `PgPool` through sqlx, reached only
+through the shared_persistence_infrastructure owner crate. It implements no domain factory trait:
+the composition root calls it while wiring the repositories, so the pool type never crosses into
+the domain. A failure to connect is logged through shared_observability_infrastructure, never
+with the URL, and reported as the technical-free RepositoryError::Unavailable, never as a
+technical String.
+
+Infrastructure Dependencies:
+- `config: Arc<DatabaseConfig>`: the runtime URL, the pool limits and the timeout
+- sqlx PgPoolOptions (shared_persistence_infrastructure): builds and connects the pool
+- shared_observability_infrastructure tracing: logs a failed connection, never the URL
+
+Domain Interface Implementation: None - a composition-root helper that implements no domain
+factory trait; repositories receive the `PgPool` it creates through their constructors.
+
+Object Creation Strategy: `create` uses the configured maximum and `create_with_config` a
+caller-chosen one. Both apply the configured minimum connections and acquire timeout, then
+connect to the configured runtime URL as it is (sqlx parses it; nothing is interpolated, so a
+percent-encoded credential arrives intact) and await the first connection.
+
+Validation Handling: N/A - no validation performed here; DatabaseConfig::validate runs when
+the configuration is loaded, and PostgreSQL rejects wrong credentials at connect time
+
+Error Handling: Returns Result<PgPool, RepositoryError>: a connection failure (unreachable
+host, refused credentials, acquire timeout) is logged without the URL and becomes
+RepositoryError::Unavailable.
+
+Thread Safety: Immutable factory state behind an `Arc` - multiple tasks can create pools
+concurrently, and each call builds an independent pool.
+
+Testing Support: The composition root injects the DatabaseConfig, so integration tests point
+it at a disposable test database and can cap the pool size with `create_with_config`.
+
+Usage Context:
+- The composition root creates the pool once at start-up and passes it to every PostgreSQL
+  repository
+- Tests create small pools with `create_with_config`
+
+Fields: `config`: the shared database configuration the pools are built from
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct DatabaseConnectionFactory {
+    /// Database configuration
+    config: Arc<DatabaseConfig>,
+}
+
+/*
+Purpose: Inherent methods of DatabaseConnectionFactory: the constructor and the two
+pool-creation methods. Pool creation applies the configured limits and timeout through sqlx's
+PgPoolOptions (reached through shared_persistence_infrastructure), connects to the configured
+PostgreSQL URL and translates a connection failure into RepositoryError::Unavailable after logging
+it without the URL. The factory implements no domain trait, so these are all of its methods.
+
+Infrastructure Coordination:
+- sqlx PgPoolOptions: the pool limits, the acquire timeout and the connect call
+- DatabaseConfig: the runtime URL and the pool settings
+- shared_observability_infrastructure tracing: the error log of a failed connection
+
+Implementation Details: `create` delegates to `create_with_config` with the configured
+maximum, so there is one construction path; the builder chain maps the config fields one to
+one, and its `map_err` is the only place where a sqlx error becomes the port error.
+
+Error Handling: Maps any sqlx connection error to RepositoryError::Unavailable after logging it
+without the URL; the constructor is infallible.
+
+Methods Overview:
+`new()`: Stores the shared configuration
+`create()`: Builds a pool with the configured maximum number of connections
+`create_with_config()`: Builds a pool with a caller-chosen maximum and the other configured
+  settings
+
+Trait Implementation: N/A - this is a non-trait impl block (inherent methods only)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Technical Lead
+Related_tickets: N/A
+*/
+impl DatabaseConnectionFactory {
+    /*
+    Purpose: Creates a DatabaseConnectionFactory from the shared database configuration that
+    the composition root loaded and validated. The configuration stays behind its `Arc`, so
+    the factory and its clones read the same settings; no connection is opened and nothing is
+    checked, so construction is infallible.
+
+    Parameters:
+    - `config: Arc<DatabaseConfig>`: the loaded database configuration, shared, moved in
+
+    Infrastructure Service Coordination:
+    - DatabaseConfig: stored for the pool-creation methods
+
+    Implementation Approach: Moves the `Arc` into the struct.
+
+    Validation: N/A - no validation performed; DatabaseConfig::validate ran when the
+    configuration was loaded
+
+    Return Value: Returns the new DatabaseConnectionFactory; the method is infallible.
+
+    Side Effects: No side effects - pure function
+
+    Error Handling: N/A - method is infallible
+
+    Thread Safety: Thread-safe - touches no shared state; the returned factory is `Clone`,
+    `Send` and `Sync`.
+
+    Usage Context:
+    - Called once by the composition root after it loaded DatabaseConfig
+
+    Visibility: pub - the composition root, outside this crate, constructs the factory
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Technical Lead
+    Related_tickets: N/A
+    */
+    pub fn new(config: Arc<DatabaseConfig>) -> Self {
+        Self { config }
+    }
+
+    /*
+    Purpose: Creates the module's PostgreSQL connection pool with the configured maximum
+    number of connections. It is the usual entry point: it delegates to `create_with_config`,
+    so the configured minimum connections, acquire timeout and connection URL apply as well,
+    and a connection failure comes back as RepositoryError::Unavailable.
+
+    Parameters:
+    - `&self`: the factory holding the shared DatabaseConfig
+
+    Infrastructure Service Coordination:
+    - `create_with_config`: builds and connects the pool with `config.max_connections`
+
+    Implementation Approach: One-line delegation to
+    `create_with_config(self.config.max_connections)`, keeping a single construction path.
+
+    Validation: N/A - no validation performed
+
+    Return Value: Returns Ok(PgPool) with at least one open connection, or
+    Err(RepositoryError::Unavailable) when PostgreSQL could not be reached in time.
+
+    Side Effects: Opens network connections to PostgreSQL; a failure is logged through
+    shared_observability_infrastructure.
+
+    Error Handling: Propagates the RepositoryError::Unavailable of `create_with_config`, which
+    already logged the detail.
+
+    Thread Safety: Thread-safe - takes `&self` and builds an independent pool per call.
+
+    Usage Context:
+    - Called by the composition root at start-up; every PostgreSQL repository then shares the
+      pool
+
+    Visibility: pub - the composition root, outside this crate, calls it
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Technical Lead
+    Related_tickets: N/A
+    */
+    pub async fn create(&self) -> Result<PgPool, RepositoryError> {
+        self.create_with_config(self.config.max_connections).await
+    }
+
+    /*
+    Purpose: Creates a PostgreSQL connection pool with a caller-chosen maximum number of
+    connections and the remaining settings from DatabaseConfig: the minimum connections, the
+    acquire timeout and the connection URL. It connects before returning, so a pool is only
+    handed out once PostgreSQL answered; a failure is logged without the URL and reported as
+    RepositoryError::Unavailable.
+
+    Parameters:
+    - `&self`: the factory holding the shared DatabaseConfig
+    - `max_connections: u32`: the upper bound of pooled connections, overriding the configured
+      maximum
+
+    Infrastructure Service Coordination:
+    - sqlx PgPoolOptions (shared_persistence_infrastructure): sets the limits and the timeout, then
+      connects
+    - DatabaseConfig::url: the {PROJECT}_DATABASE_URL runtime URL, passed to sqlx as it is
+    - shared_observability_infrastructure tracing: logs a failed connection, never the URL
+
+    Implementation Approach: Builder chain: max_connections, min_connections, acquire_timeout
+    (the configured seconds), then `connect` with the configured URL; `map_err` logs the sqlx
+    error and returns RepositoryError::Unavailable.
+
+    Validation: N/A - no validation performed; sqlx rejects a malformed URL and PostgreSQL
+    rejects wrong credentials, and both surface as connection errors
+
+    Return Value: Returns Ok(PgPool) with at least one open connection, or
+    Err(RepositoryError::Unavailable) when the connection failed (detail logged).
+
+    Side Effects: Opens network connections to PostgreSQL; a failure is logged through
+    shared_observability_infrastructure without the URL, which carries the password.
+
+    Error Handling: Maps every sqlx error (malformed URL, refused connection, failed
+    authentication, acquire timeout) to RepositoryError::Unavailable after logging it; the
+    technical detail never reaches the variant.
+
+    Thread Safety: Thread-safe - takes `&self` and builds an independent pool per call.
+
+    Usage Context:
+    - `create`, which passes the configured maximum
+    - Tests and tools that need a smaller or a larger pool than the configured one
+
+    Visibility: pub - callers outside this crate may size the pool themselves
+
+    Panics: None - this method never panics; every error is returned through Result
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Technical Lead
+    Related_tickets: N/A
+    */
+    pub async fn create_with_config(
+        &self,
+        max_connections: u32,
+    ) -> Result<PgPool, RepositoryError> {
+        PgPoolOptions::new()
+            .max_connections(max_connections)
+            .min_connections(self.config.min_connections)
+            .acquire_timeout(Duration::from_secs(self.config.connection_timeout))
+            .connect(&self.config.url)
+            .await
+            .map_err(|error| {
+                // sqlx's connect error names the failure, never the URL or its password
+                tracing::error!(error = %error, "{}", LOG_DB_POOL_CREATION_FAILED);
+                RepositoryError::Unavailable
+            })
+    }
+}
+"""
+
+
+loan_persistence_factory_example = """
+// The lending module's persistence factory: the one place loans rows and loan_lines rows become the
+// Loan aggregate and back, used by PostgresLoanRepository and LoanPersistenceModel::to_domain (the
+// same code as design-rules/_cross_cutting/patterns/factory-pattern.toml infrastructure_factory).
+// crates/lending/infrastructure/src/services/factories/loan_persistence_factory.rs
+use lending_domain::errors::RepositoryError;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::entities::LoanItem;
+use lending_domain::models::types::enums::{LoanKind, LoanStatus};
+use lending_domain::models::types::identifiers::{BookId, ItemId, LoanId};
+use lending_domain::models::types::primitives::Copies;
+use shared_kernel_domain::{Currency, Money, Timestamp, UserId};
+use shared_observability_infrastructure::tracing;
+
+use crate::constants::{LOG_LOAN_ROW_UNREADABLE, LOG_LOAN_VERSION_OUT_OF_RANGE};
+use crate::models::persistence::{LoanLineModel, LoanPersistenceModel};
+
+pub struct LoanPersistenceFactory;
+
+/// A row the domain cannot read is a storage fault: logged here, reported as the port error.
+fn unreadable() -> RepositoryError {
+    tracing::error!("{}", LOG_LOAN_ROW_UNREADABLE);
+    RepositoryError::Unavailable
+}
+
+impl LoanPersistenceFactory {
+    // Flattens the root for the loans row; the owner is the principal the save is scoped to
+    pub fn to_persistence(
+        owner: UserId,
+        loan: &Loan,
+    ) -> Result<LoanPersistenceModel, RepositoryError> {
+        let version = i64::try_from(loan.version()).map_err(|_| {
+            tracing::error!("{}", LOG_LOAN_VERSION_OUT_OF_RANGE);
+            RepositoryError::Unavailable
+        })?;
+        Ok(LoanPersistenceModel {
+            id: shared_id_infrastructure::to_uuid(*loan.id().as_bytes()),
+            account_id: shared_id_infrastructure::to_uuid(*owner.as_bytes()),
+            kind: loan.kind().as_str().to_string(),
+            title: loan.title().to_string(),
+            note: loan.note().map(str::to_string),
+            status: loan.status().as_str().to_string(),
+            cancellation_reason: loan.cancellation_reason().map(str::to_string),
+            version,
+            created_at_ms: loan.created_at().as_unix_millis(),
+            updated_at_ms: loan.updated_at().as_unix_millis(),
+        })
+    }
+
+    // One loan_lines row back into the typed entity: ids, the copies through Copies::new and
+    // the fine through Money::new in the currency stored beside it (persistence.toml
+    // money_columns), never an assumed default
+    pub fn item_from_persistence(line: LoanLineModel) -> Result<LoanItem, RepositoryError> {
+        let copies = u32::try_from(line.copies)
+            .ok()
+            .and_then(|copies| Copies::new(copies).ok())
+            .ok_or_else(unreadable)?;
+        let currency = Currency::parse(&line.fine_currency).ok_or_else(unreadable)?;
+        let fine_amount = Money::new(line.fine_amount_minor, currency).map_err(|_| unreadable())?;
+        Ok(LoanItem::new(
+            ItemId::from_bytes(shared_id_infrastructure::from_uuid(line.id)),
+            BookId::from_bytes(shared_id_infrastructure::from_uuid(line.book_id)),
+            copies,
+            fine_amount,
+        ))
+    }
+
+    // The loans row plus its typed lines back into the aggregate; Loan::reconstitute re-derives
+    // the total and refuses a row the domain cannot hold
+    pub fn from_persistence(
+        model: LoanPersistenceModel,
+        lines: Vec<LoanItem>,
+    ) -> Result<Loan, RepositoryError> {
+        let kind = LoanKind::parse(&model.kind).ok_or_else(unreadable)?;
+        let status = LoanStatus::parse(&model.status).ok_or_else(unreadable)?;
+        let version = u64::try_from(model.version).map_err(|_| unreadable())?;
+        Loan::reconstitute(
+            LoanId::from_bytes(shared_id_infrastructure::from_uuid(model.id)),
+            UserId::from_bytes(shared_id_infrastructure::from_uuid(model.account_id)),
+            kind,
+            model.title,
+            status,
+            lines,
+            model.note,
+            model.cancellation_reason,
+            version,
+            Timestamp::from_unix_millis(model.created_at_ms),
+            Timestamp::from_unix_millis(model.updated_at_ms),
+        )
+        .map_err(|_| unreadable())
+    }
+}
+"""

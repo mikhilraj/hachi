@@ -1,0 +1,1288 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "adapters"
+layer = "infrastructure"
+description = "Adapter implementations for external services and APIs"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Service}Adapter"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({config}) -> Self"
+description = "Creates a new adapter instance"
+
+# ============================================================
+# EGRESS ADAPTERS — the one outbound path (the agent split)
+# ============================================================
+# Two adapters are special because they are the backend's only outbound tool clients:
+# SsrfGuardedHttpClient (PageFetch) and IsolatedRendererClient (PageRender). They are still
+# ordinary adapters of shared-tools-infrastructure; the difference is the guard, never an extra
+# trait. server-tools.toml [egress] and [rendering] are the authority.
+[egress_adapters]
+guard_first = "Every hop calls EgressGuard::check(url) before the connection and pins the connection to the returned CheckedAddress: the first request, every redirect (at most MAX_TOOL_REDIRECTS = 3) and every reconnect. A client that follows a redirect itself, or that checks the hostname, is a violation."
+no_credentials = "No request body, no cookie, no credential and a fixed user agent; the response's content type and size are checked before the body is read, and the body is capped at MAX_FETCH_BODY_BYTES = 2 MiB after decompression."
+robots = "robots.txt is honoured for every fetch and every render; a disallowed path is refused as EgressRefusal::Robots, which the adapter maps to RepositoryError::Unavailable."
+renderer = "IsolatedRendererClient runs the renderer out of process with no credentials, a fresh profile per call, downloads and permissions disabled, script time <= MAX_RENDER_SCRIPT_MS = 5 000 and one page; it returns text and an outline only."
+refusal_mapping = "Every EgressRefusal variant becomes RepositoryError::Unavailable with the variant deciding the log line; the technical cause is logged through shared_observability_infrastructure, never put in the variant and never returned to a caller."
+provider = "The provider behind each tool port is product data (`product/contracts/providers.toml`); the ports are the stack's (L-158). A provider SDK is an owner crate before it is an adapter; the adapter names the port, not the provider, and its file name is {purpose}_adapter.rs, never the vendor's."
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: external crates only through their owner crates
+# (shared_http_infrastructure for reqwest, shared_id_infrastructure for uuid, shared_observability_infrastructure for
+# tracing, ...). Adapters implement domain contracts and map technical
+# failures onto the contract's error type ({Aggregate}Error business variant
+# or RepositoryError) - logging the technical detail through
+# shared_observability_infrastructure, never putting it into a variant.
+[imports]
+std = ["std::sync::Arc"]
+external = ["shared_http_infrastructure::reqwest", "shared_observability_infrastructure::tracing"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/adapters/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/infrastructure/src/adapters/smtp_email_adapter.rs
+use shared_observability_infrastructure::tracing;
+use user_domain::errors::UserError;
+use user_domain::interfaces::business_contracts::EmailService;
+use user_domain::models::aggregates::User;
+use user_domain::models::value_objects::EmailAddress;
+
+use crate::constants::LOG_SMTP_DELIVERY_FAILED;
+use crate::models::config::EmailConfig;
+
+/*
+Description: SMTP implementation of the EmailService business contract of the user module. It
+sends the welcome, password-reset and verification emails through SmtpClient, which reaches the
+SMTP server through its owner crate, and builds the reset and verification links from the
+configured base URL. The contract methods are async fns in the trait impl (RPITIT), with no
+async-trait crate. A delivery failure is logged with its technical detail through
+shared_observability_infrastructure and surfaces as the business variant
+UserError::NotificationNotDelivered,
+never as a technical String.
+
+Implements: EmailService trait from domain/interfaces/business_contracts/ (user module)
+
+Technical Details:
+External Service: An SMTP relay (the smtp_host and smtp_port of EmailConfig)
+Client Library: SmtpClient, over the SMTP library of its owner crate (e.g.
+shared_email_infrastructure behind shared_email_domain)
+Serialization: Plain-text email bodies, formatted in the adapter
+Authentication: The SMTP credentials of EmailConfig, used by SmtpClient
+
+Integration Approach:
+- One async send per email: each contract method renders the body, then calls `deliver`
+- `deliver` sends through SmtpClient and translates its error into the business variant
+- The links in emails are built from `config.base_url` and the token
+
+Performance Considerations:
+Connection pooling: SmtpClient owns the connection handling; the adapter adds none
+Timeout: The SMTP client's own timeouts; the adapter sets none
+
+Error Handling:
+- SmtpError mapped to UserError::NotificationNotDelivered (detail logged via
+  shared_observability_infrastructure)
+
+Fields: `config`: the email configuration (sender, base URL and SMTP settings), `client`: the
+SMTP client that sends the messages
+
+Methods:
+`new`: Creates the adapter and its SMTP client from the configuration
+`send_welcome_email`: Sends the welcome email (trait method)
+`send_password_reset_email`: Sends the password-reset link (trait method)
+`send_verification_email`: Sends the email-verification link (trait method)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct SmtpEmailAdapter {
+    config: EmailConfig,
+    client: SmtpClient,
+}
+
+/*
+Description: Inherent methods of SmtpEmailAdapter: the constructor, the body renderer and the
+one delivery path that every EmailService method uses. `deliver` is where the SMTP failure
+becomes the business variant: the technical detail is logged with the subject through
+shared_observability_infrastructure and UserError::NotificationNotDelivered is returned, so the
+contract methods stay two lines each.
+
+External Operations:
+- SMTP send of one message through SmtpClient::send_email (in `deliver`)
+
+Serialization Strategy: Bodies are plain text: `render_template` formats a template for the
+user, and the contract methods format the reset and verification links; no structured
+serialization is involved.
+
+Authentication: Handled by SmtpClient with the SMTP credentials of EmailConfig; the adapter
+passes none itself.
+
+Error Translation:
+- SmtpError → UserError::NotificationNotDelivered (detail logged, never stored in the variant)
+
+Retry Logic: None - no retry logic; a failed email is reported to the caller, which decides
+whether to retry
+
+Performance Optimizations:
+- The SMTP client is created once in `new` and reused for every email
+- Each body is built with one `format!`
+
+Methods Overview:
+`new`: Builds the SmtpClient from the configuration and stores both
+`render_template`: Formats the body of a named template for a user (private helper)
+`deliver`: Sends one email and maps an SmtpError to UserError::NotificationNotDelivered
+  (private helper)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl SmtpEmailAdapter {
+    /*
+    Description: Creates the SMTP email adapter from the email configuration that the
+    composition root loaded and validated. It builds the SmtpClient from the same configuration
+    and keeps the configuration for the base URL of the reset and verification links. No
+    connection is opened and no email is sent here, so construction cannot fail.
+
+    Algorithm: Straightforward implementation - builds the SmtpClient from `config`, then
+    stores both
+
+    External Operations: None at construction; the EmailService methods send the emails
+
+    Data Serialization: None - no serialization required
+
+    Validation Steps: None - EmailConfig::validate ran when the configuration was loaded
+
+    Side Effects: None - no I/O at construction
+
+    Technical Errors: None - construction cannot fail
+
+    Domain Errors: None - returns `Self`
+
+    Pre/Post Conditions:
+    Pre: `config` passed EmailConfig::validate
+    Post: An adapter whose client and links use that configuration
+
+    Performance: O(1); builds one SmtpClient.
+
+    Thread Safety: The returned adapter is `Clone` and holds no shared mutable state.
+
+    Retry Handling: None - nothing to retry at construction
+
+    Technical Standards: N/A
+
+    Parameters:
+    `config`: the validated email configuration, moved in
+
+    Returns: The new SmtpEmailAdapter
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn new(config: EmailConfig) -> Self {
+        let client = SmtpClient::new(&config);
+        Self { config, client }
+    }
+
+    fn render_template(&self, _template_name: &str, user: &User) -> String {
+        format!("Email content for {}", user.name().as_str())
+    }
+
+    async fn deliver(&self, to: &str, subject: &str, body: &str) -> Result<(), UserError> {
+        self.client
+            .send_email(to, subject, body)
+            .await
+            .map_err(|error| {
+                // Technical detail is logged here and never stored in the variant.
+                tracing::error!(error = %error, "{}", LOG_SMTP_DELIVERY_FAILED);
+                UserError::NotificationNotDelivered
+            })
+    }
+}
+
+/*
+Purpose: Implements the EmailService business contract of the user module for
+SmtpEmailAdapter, so that application services send the welcome, password-reset and
+verification emails without knowing about SMTP. Each method builds its body, the reset and
+verification links from the configured base URL, and sends it through the adapter's one
+delivery path.
+
+Implementation Approach: Async fns in the trait impl (RPITIT), with no async-trait crate. Every
+method renders its body with `render_template` or `format!`, then awaits `deliver` with the
+recipient and the subject; `deliver` owns the SMTP call and the error translation.
+
+Error Handling: Returns Result<(), UserError>: an SMTP failure becomes
+UserError::NotificationNotDelivered in `deliver`, with the technical detail logged and never
+stored in the variant.
+
+Usage Context:
+- User registration sends the welcome email
+- The password-reset flow sends the reset link with its token
+- Email verification sends the verification link with its token
+- Each one-time token travels in the link's fragment (#token=), which no server receives, never
+  in a query parameter (_cross_target D9)
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl EmailService for SmtpEmailAdapter {
+    async fn send_welcome_email(&self, to: &EmailAddress, user: &User) -> Result<(), UserError> {
+        let body = self.render_template("welcome", user);
+        self.deliver(to.as_str(), "Welcome!", &body).await
+    }
+
+    async fn send_password_reset_email(
+        &self,
+        to: &EmailAddress,
+        _user: &User,
+        reset_token: &str,
+    ) -> Result<(), UserError> {
+        let body = format!(
+            "Click here to reset your password: {}/reset#token={}",
+            self.config.base_url, reset_token
+        );
+
+        self.deliver(to.as_str(), "Password Reset", &body).await
+    }
+
+    async fn send_verification_email(
+        &self,
+        to: &EmailAddress,
+        _user: &User,
+        verification_token: &str,
+    ) -> Result<(), UserError> {
+        let body = format!(
+            "Click here to verify your email: {}/verify#token={}",
+            self.config.base_url, verification_token
+        );
+
+        self.deliver(to.as_str(), "Email Verification", &body).await
+    }
+}
+
+/*
+Description: Technical failure of the SMTP client: the error SmtpClient::send_email returns
+when the server cannot be reached, refuses the credentials or rejects the message. It is
+infrastructure-internal and never crosses the domain contract: SmtpEmailAdapter logs it with
+its detail through shared_observability_infrastructure and replaces it with the business variant
+UserError::NotificationNotDelivered. Display and std::error::Error come from the thiserror
+derive, the one external crate every layer may use directly.
+
+Implements: No domain contract; std::error::Error and Display through the thiserror derive
+
+Technical Details:
+External Service: The SMTP relay whose failures it describes
+Client Library: SmtpClient, over the SMTP library of its owner crate
+Serialization: None - the detail is a plain String, displayed as `smtp send failed: {0}`
+
+Integration Approach:
+- Returned by SmtpClient::send_email
+- Logged by SmtpEmailAdapter::deliver, then replaced by UserError::NotificationNotDelivered
+
+Performance Considerations:
+Connection pooling: N/A - an error value holds no connection
+Timeout: N/A - a timed-out send is reported as one of these errors
+
+Error Handling:
+- SmtpError mapped to UserError::NotificationNotDelivered by SmtpEmailAdapter::deliver
+
+Fields: `0`: the technical message of the SMTP library, kept for the log only
+
+Methods: None - Display and Error come from the thiserror derive
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, thiserror::Error)]
+#[error("smtp send failed: {0}")]
+pub struct SmtpError(String);
+
+/*
+Description: Thin wrapper around the SMTP library of its owner crate (e.g.
+shared_email_infrastructure behind shared_email_domain), so
+that SmtpEmailAdapter depends on one small interface instead of the library itself. It is
+built from EmailConfig and sends one plain-text message at a time. It implements no domain
+contract: its failures are the technical SmtpError, which the adapter logs and translates into
+the business variant UserError::NotificationNotDelivered. In this example the library handle
+is elided.
+
+Implements: No domain contract; SmtpEmailAdapter uses it directly
+
+Technical Details:
+External Service: An SMTP relay (the smtp_host and smtp_port of EmailConfig)
+Client Library: The SMTP library of its owner crate (e.g. shared_email_infrastructure behind
+shared_email_domain), never imported directly
+Serialization: Plain-text messages (recipient, subject and body)
+Authentication: The SMTP credentials of EmailConfig
+
+Integration Approach:
+- One send per message, awaited by the caller
+- Built once by SmtpEmailAdapter::new and reused for every email
+
+Performance Considerations:
+Connection pooling: Left to the SMTP library of the owner crate
+Timeout: The SMTP library's connection and send timeouts
+
+Error Handling:
+- SMTP library errors mapped to SmtpError (which the adapter maps to
+  UserError::NotificationNotDelivered)
+
+Fields: The SMTP library handle of the owner crate (elided in this example)
+
+Methods:
+`new`: Builds the client from the email configuration
+`send_email`: Sends one plain-text email
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct SmtpClient {
+    // Internal SMTP client (reached through its owner crate, e.g. shared_email_infrastructure
+    // behind shared_email_domain)
+}
+
+/*
+Description: Inherent methods of SmtpClient: the constructor and the one send operation. The
+client hides the SMTP library of its owner crate behind these two methods, returns the
+technical SmtpError on failure and leaves the translation into business errors to
+SmtpEmailAdapter, so no business type appears in the client. In this example the library calls
+are elided.
+
+External Operations:
+- SMTP send of one message (MAIL FROM, RCPT TO and DATA) through the owner crate's library
+
+Serialization Strategy: The recipient, the subject and the body are handed to the SMTP library
+as plain text; the library builds the MIME message.
+
+Authentication: The SMTP credentials of EmailConfig, applied when the library connects.
+
+Error Translation:
+- SMTP library error → SmtpError carrying the library's message
+
+Retry Logic: None - no retry logic; the adapter reports the failure to its caller
+
+Performance Optimizations:
+- One client serves the whole adapter; the library reuses its connection where it can
+
+Methods Overview:
+`new`: Builds the client from the email configuration
+`send_email`: Sends one message and maps a library error to SmtpError
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl SmtpClient {
+    /*
+    Description: Creates the SMTP client from the email configuration: the host, the port and
+    the credentials that the owner crate's SMTP library needs. SmtpEmailAdapter::new calls it
+    once. In this example the library handle is elided, so the client is an empty struct and
+    construction cannot fail.
+
+    Algorithm: Straightforward implementation - builds the library handle from `config`
+    (elided in this example)
+
+    External Operations: None at construction; `send_email` talks to the server
+
+    Data Serialization: None - no serialization required
+
+    Validation Steps: None - EmailConfig::validate ran when the configuration was loaded
+
+    Side Effects: None - no I/O at construction
+
+    Technical Errors: None - construction cannot fail
+
+    Domain Errors: None - returns `Self`
+
+    Pre/Post Conditions:
+    Pre: The configuration passed EmailConfig::validate
+    Post: A client ready to send through the configured server
+
+    Performance: O(1).
+
+    Thread Safety: The returned client is `Clone` and holds no shared mutable state.
+
+    Retry Handling: None - nothing to retry at construction
+
+    Technical Standards: N/A
+
+    Parameters:
+    `_config`: the validated email configuration, borrowed (unused while the library is
+      elided)
+
+    Returns: The new SmtpClient
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn new(_config: &EmailConfig) -> Self {
+        Self {}
+    }
+
+    /*
+    Description: Sends one plain-text email to a recipient through the SMTP server. It is the
+    only I/O of the email integration: SmtpEmailAdapter::deliver calls it for every contract
+    method. A failure is returned as the technical SmtpError, carrying the library's message
+    for the log; the adapter, not the client, turns it into a business error.
+
+    Algorithm: Straightforward implementation - hands the recipient, the subject and the body
+    to the SMTP library and awaits the send (elided in this example)
+
+    External Operations:
+    - SMTP session with the configured relay: MAIL FROM, RCPT TO and DATA
+
+    Data Serialization: The library builds a plain-text MIME message from the three arguments.
+
+    Validation Steps:
+    1. The SMTP server accepts or rejects the recipient and the message
+
+    Side Effects:
+    - One email is queued for delivery by the SMTP server
+
+    Technical Errors:
+    - Connection or TLS failure - the server could not be reached
+    - Authentication failure - the server refused the credentials
+    - Rejected recipient or message - the server refused the mail
+
+    Domain Errors: None - the technical SmtpError is returned; SmtpEmailAdapter maps it to
+    UserError::NotificationNotDelivered
+
+    Pre/Post Conditions:
+    Pre: The client was built from a validated configuration
+    Post: The SMTP server accepted the message for delivery
+
+    Performance: One SMTP session per email; dominated by network latency.
+
+    Thread Safety: Thread-safe: takes `&self`; the library handles concurrent sends.
+
+    Retry Handling: None - fails fast on errors; the caller decides whether to retry
+
+    Technical Standards: SMTP (RFC 5321) and the Internet Message Format (RFC 5322)
+
+    Parameters:
+    `&self`: the client holding the SMTP library handle
+    `_to`: the recipient address, borrowed
+    `_subject`: the subject line, borrowed
+    `_body`: the plain-text body, borrowed
+
+    Returns: `Ok(())` once the server accepted the message; `Err(SmtpError)` with the
+    library's message otherwise
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub async fn send_email(
+        &self,
+        _to: &str,
+        _subject: &str,
+        _body: &str,
+    ) -> Result<(), SmtpError> {
+        // SMTP sending logic
+        Ok(())
+    }
+}
+
+// crates/lending/infrastructure/src/adapters/fine_payment_provider_adapter.rs
+use lending_domain::errors::RepositoryError;
+use lending_domain::interfaces::business_contracts::FinePaymentService;
+use shared_http_infrastructure::reqwest;
+use shared_kernel_domain::{Money, UserId};
+use shared_observability_infrastructure::tracing;
+
+/*
+Description: FinePaymentProviderAdapter implementation of the FinePaymentService business contract
+of the loan module. It charges and refunds fine payments through FinePaymentProviderAdapter's REST
+API with reqwest, reached only through the shared_http_infrastructure owner crate, and mints fine
+payment and refund ids through shared_id_infrastructure instead of the uuid crate. A declined card
+maps to RepositoryError::Conflict, an unknown payment reference to RepositoryError::NotFound, and a
+transport failure is logged through shared_observability_infrastructure and maps to
+RepositoryError::Unavailable (carrying no technical detail; infrastructure never returns aggregate
+LoanError). In this example the API calls are elided.
+
+Implements: FinePaymentService trait from domain/interfaces/business_contracts/ (lending module)
+
+Technical Details:
+External Service: FinePaymentProviderAdapter fine-payment REST API
+Client Library: reqwest through the shared_http_infrastructure owner crate
+Serialization: Form-encoded requests and JSON responses, as the FinePaymentProviderAdapter API
+defines them
+Authentication: The secret key (`api_key`) as a Bearer token on every request
+
+Integration Approach:
+- One HTTPS request per charge or refund, awaited by the caller
+- The secret key is sent with each request and never logged
+- FinePayment and refund ids are formatted from shared_id_infrastructure random ids
+
+Performance Considerations:
+Connection pooling: One `reqwest::Client`, whose pool keeps connections to
+FinePaymentProviderAdapter alive
+Timeout: The HTTP client's default timeouts
+
+Error Handling:
+- A declined card mapped to RepositoryError::Conflict
+- An unknown payment reference mapped to RepositoryError::NotFound
+- A transport error or an unexpected status mapped to RepositoryError::Unavailable (detail
+  logged)
+
+Fields: `api_key`: the FinePaymentProviderAdapter secret key, `client`: the pooled HTTP client
+
+Methods:
+`new`: Creates the adapter with its secret key and a pooled HTTP client
+`collect_fine`: Charges a fine payment method (trait method)
+`refund_fine`: Refunds all or part of a fine payment (trait method)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct FinePaymentProviderAdapter {
+    api_key: String,
+    client: reqwest::Client,
+}
+
+/*
+Description: Inherent constructor of FinePaymentProviderAdapter. It stores the
+FinePaymentProviderAdapter secret key and
+builds the pooled `reqwest::Client`, through shared_http_infrastructure, that every charge and
+refund will reuse; no request is sent, so construction cannot fail. The FinePaymentService
+operations themselves live in the trait implementation below, where the API calls are made and their
+errors are translated.
+
+External Operations: None at construction; the FinePaymentService methods send the requests
+
+Serialization Strategy: None here - the constructor encodes nothing; the FinePaymentService methods
+encode the requests
+
+Authentication: Stores the FinePaymentProviderAdapter secret key for the Bearer authorization of
+later requests;
+the key is never logged.
+
+Error Translation: None - the constructor cannot fail
+
+Retry Logic: None - no retry logic
+
+Performance Optimizations:
+- The HTTP client and its connection pool are created once and reused by every request
+
+Methods Overview:
+`new`: Stores the secret key and builds the pooled HTTP client
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+impl FinePaymentProviderAdapter {
+    /*
+    Description: Creates the FinePaymentProviderAdapter fine payment adapter with the secret key
+    that the composition root loaded from the configuration, and builds the pooled `reqwest::Client`
+    through the shared_http_infrastructure owner crate. No request is sent and the key is not
+    checked here: FinePaymentProviderAdapter rejects an invalid key on the first charge.
+
+    Algorithm: Straightforward implementation - stores the key and creates the HTTP client
+
+    External Operations: None at construction; the FinePaymentService methods call
+    FinePaymentProviderAdapter
+
+    Data Serialization: None - no serialization required
+
+    Validation Steps: None - FinePaymentProviderAdapter validates the key on the first request
+
+    Side Effects: None - no I/O at construction
+
+    Technical Errors: None - construction cannot fail
+
+    Domain Errors: None - returns `Self`
+
+    Pre/Post Conditions:
+    Pre: `api_key` is a FinePaymentProviderAdapter secret key of the intended account
+    Post: An adapter ready to charge and refund through that account
+
+    Performance: O(1); one HTTP client allocation.
+
+    Thread Safety: The returned adapter is `Clone`, `Send` and `Sync`; clones share the pool.
+
+    Retry Handling: None - nothing to retry at construction
+
+    Technical Standards: N/A
+
+    Parameters:
+    `api_key`: the FinePaymentProviderAdapter secret key, moved in; sent with each request, never
+      logged
+
+    Returns: The new FinePaymentProviderAdapter
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn new(api_key: String) -> Self {
+        Self {
+            api_key,
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+/*
+Purpose: Implements the FinePaymentService business contract of the lending module for
+FinePaymentProviderAdapter, so that application services charge and refund fine payments without
+knowing about FinePaymentProviderAdapter. `collect_fine` charges a fine payment method for a Money
+amount and returns the fine payment id; `refund_fine` refunds all or part (Option<Money>) of a fine
+payment and returns the refund id.
+
+Implementation Approach: Async fns in the trait impl (RPITIT), with no async-trait crate. Each
+method sends one FinePaymentProviderAdapter request with the pooled client and the secret key, and
+mints the returned id from shared_id_infrastructure random bytes; in this example the API calls are
+elided.
+
+Error Handling: Returns Result<String, RepositoryError>: a declined card is
+RepositoryError::Conflict, an unknown payment reference is RepositoryError::NotFound, and a
+transport error is logged through shared_observability_infrastructure and returned as
+RepositoryError::Unavailable, with no technical detail in the variant (infrastructure never returns
+aggregate LoanError).
+
+Usage Context:
+- Loan fine payment collection charges the user's fine payment method after approval
+- Loan cancellation refunds all or part of the fine payment
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl FinePaymentService for FinePaymentProviderAdapter {
+    async fn collect_fine(
+        &self,
+        user_id: UserId,
+        amount: Money,
+        fine_payment_method_id: &str,
+    ) -> Result<String, RepositoryError> {
+        // FinePaymentProviderAdapter API call logic (self.client + self.api_key); on transport
+        // error:
+        //     tracing::error!("{}", LOG_FINE_PAYMENT_CHARGE_FAILED);
+        //     return Err(RepositoryError::Unavailable);
+        let _ = (
+            &self.client,
+            &self.api_key,
+            user_id,
+            amount.minor_units(),
+            amount.currency(),
+            fine_payment_method_id,
+        );
+        tracing::debug!("fine payment processed");
+        let fine_payment_id = format!(
+            "fine_payment_{}",
+            shared_id_domain::to_hyphenated(&shared_id_infrastructure::new_random_bytes())
+        );
+        Ok(fine_payment_id)
+    }
+
+    async fn refund_fine(
+        &self,
+        fine_payment_id: &str,
+        amount: Option<Money>,
+    ) -> Result<String, RepositoryError> {
+        // FinePaymentProviderAdapter refund logic
+        let _ = (
+            fine_payment_id,
+            amount.map(|m| (m.minor_units(), m.currency())),
+        );
+        let refund_id = format!(
+            "refund_{}",
+            shared_id_domain::to_hyphenated(&shared_id_infrastructure::new_random_bytes())
+        );
+        Ok(refund_id)
+    }
+}
+"""
+
+login_attempt_example = """
+// crates/account/infrastructure/src/adapters/login_attempt_adapter.rs
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use account_application::ports::{
+    AttemptReservation, AttemptToken, LoginAttemptPort, PhoneAttempt,
+};
+use account_domain::errors::RepositoryError;
+use account_domain::models::types::identifiers::PhoneOtpId;
+use shared_observability_infrastructure::tracing;
+
+use crate::constants::LOG_LOGIN_ATTEMPT_LOCK_POISONED;
+
+/// The maximum number of entries one sweep examines.
+const SWEEP_BATCH: usize = 64;
+
+/// A store whose expired entries are swept a bounded number at a time. Every key sits once in a
+/// rotating queue; one sweep examines at most SWEEP_BATCH keys from its front, removes the expired
+/// entries and moves the live ones to the back, so the work per call is bounded by the entries
+/// examined, never by the entries that happen to match, and every entry is reached in turn.
+struct SweptMap<K, V> {
+    entries: HashMap<K, V>,
+    queue: VecDeque<K>,
+}
+
+impl<K: Clone + Eq + Hash, V> SweptMap<K, V> {
+    /// An empty store.
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Examines at most SWEEP_BATCH queued entries and removes those `is_expired` accepts.
+    fn sweep(&mut self, is_expired: impl Fn(&V) -> bool) {
+        for _ in 0..SWEEP_BATCH.min(self.queue.len()) {
+            let Some(key) = self.queue.pop_front() else {
+                break;
+            };
+            match self.entries.get(&key).map(&is_expired) {
+                Some(true) => {
+                    self.entries.remove(&key);
+                }
+                Some(false) => self.queue.push_back(key),
+                None => {}
+            }
+        }
+    }
+
+    /// The entry of a key, created and queued for the sweep on first use.
+    fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
+        if !self.entries.contains_key(&key) {
+            self.queue.push_back(key.clone());
+        }
+        self.entries.entry(key).or_insert_with(make)
+    }
+
+    /// The entry of a key, when present.
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key)
+    }
+}
+
+/// One fixed window's count for a phone-number hash.
+#[derive(Clone, Copy)]
+struct AttemptWindow {
+    window_start: Instant,
+    count: u32,
+}
+
+/// One challenge's wrong-code budget and its outstanding reservations.
+#[derive(Clone, Copy)]
+struct ChallengeCounter {
+    window_start: Instant,
+    wrong_count: u32,
+    in_flight: u32,
+    spent_at: Option<Instant>,
+}
+
+impl ChallengeCounter {
+    /// An unspent challenge expires with its window; a spent one is kept until its spent-at
+    /// time is older than the OTP challenge TTL. A reservation in flight is never swept.
+    fn is_expired(&self, now: Instant, window: Duration, challenge_ttl: Duration) -> bool {
+        if self.in_flight > 0 {
+            return false;
+        }
+        match self.spent_at {
+            Some(spent_at) => now.duration_since(spent_at) >= challenge_ttl,
+            None => now.duration_since(self.window_start) >= window,
+        }
+    }
+}
+
+/*
+Purpose: The infrastructure implementation of the account application's LoginAttemptPort (L-137).
+It keeps two in-process stores behind mutexes: the per-phone-number-hash login window and the
+per-challenge wrong-code budget with its outstanding reservations. begin_attempt reserves one
+attempt under the challenge lock, so a burst can never admit more attempts than the budget; after
+the code is compared, settle() consumes the token, releases the reservation and counts only a
+wrong code. A correct code releases its reservation without counting. The spent state is kept
+apart from the window and carries a spent-at time that expires after the OTP challenge TTL, so
+the challenge map is bounded like the phone map. Both stores are SweptMaps: each call examines a
+bounded batch of entries from a rotating queue and removes the expired ones, so no call scans a
+whole store under its lock. The composition root builds it with the
+presentation rate-limit and OTP-TTL constants, so this crate imports no presentation type.
+
+Fields Overview: phone and challenges are the stores; phone_limit, challenge_limit, window and
+challenge_ttl are the L-137 values supplied by the wiring.
+
+Atomicity: begin_attempt reserves under the lock; settle consumes the token once and is the only
+method that increments wrong_count. At most challenge_limit wrong codes can ever be counted, even
+when every request in a burst begins before any of them settles. A reservation whose request is
+cancelled, or whose task panics, drops its token without settle: the token's release hook lowers
+in_flight under the same synchronous mutex, so a reservation cannot leak. settle disarms the token
+before it releases it, so one reservation is released exactly once.
+
+Thread Safety: Every method takes &self and the mutexes serialize the short updates; no lock is
+held across an await. The token's Drop hook takes the same synchronous mutex and never awaits. A
+poisoned lock is logged and returned as RepositoryError::Unavailable.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Infrastructure Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct LoginAttemptAdapter {
+    /// The per-phone-number-hash login windows.
+    phone: Arc<Mutex<SweptMap<String, AttemptWindow>>>,
+    /// The per-challenge wrong-code budgets and their in-flight reservations.
+    challenges: Arc<Mutex<SweptMap<PhoneOtpId, ChallengeCounter>>>,
+    /// Login starts allowed in one window per phone-number hash.
+    phone_limit: u32,
+    /// Wrong codes allowed before a challenge is spent.
+    challenge_limit: u32,
+    /// The fixed window both counters use.
+    window: Duration,
+    /// How long a spent challenge is retained before its entry expires.
+    challenge_ttl: Duration,
+}
+
+impl LoginAttemptAdapter {
+    /*
+    Purpose: Builds the adapter from the L-137 limits and the OTP challenge TTL the composition
+    root reads from the presentation constants.
+
+    Parameters:
+    `phone_limit`: login starts per window per phone-number hash
+    `challenge_limit`: wrong codes allowed before a challenge is spent
+    `window`: the fixed window length
+    `challenge_ttl`: how long a spent challenge is retained
+
+    Returns: Self.
+
+    Errors: None.
+
+    Side Effects: None.
+
+    Created_on: 25th-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Infrastructure Architect
+    Related_tickets: N/A
+    */
+    pub fn new(
+        phone_limit: u32,
+        challenge_limit: u32,
+        window: Duration,
+        challenge_ttl: Duration,
+    ) -> Self {
+        Self {
+            phone: Arc::new(Mutex::new(SweptMap::new())),
+            challenges: Arc::new(Mutex::new(SweptMap::new())),
+            phone_limit,
+            challenge_limit,
+            window,
+            challenge_ttl,
+        }
+    }
+
+    /// Logs a poisoned lock and returns the technical-free port error.
+    fn unavailable(operation: &str) -> RepositoryError {
+        tracing::error!(operation, "{}", LOG_LOGIN_ATTEMPT_LOCK_POISONED);
+        RepositoryError::Unavailable
+    }
+}
+
+impl LoginAttemptPort for LoginAttemptAdapter {
+    async fn check_phone(&self, phone_hash: &str) -> Result<PhoneAttempt, RepositoryError> {
+        let now = Instant::now();
+        let Ok(mut phone) = self.phone.lock() else {
+            return Err(Self::unavailable("check_phone"));
+        };
+        // Bounded sweep: examine at most SWEEP_BATCH windows per call, expired or not, so the
+        // map cannot grow without bound and no request scans the whole store.
+        phone.sweep(|window| now.duration_since(window.window_start) >= self.window);
+
+        let window = phone.get_or_insert_with(phone_hash.to_string(), || AttemptWindow {
+            window_start: now,
+            count: 0,
+        });
+        if now.duration_since(window.window_start) >= self.window {
+            window.window_start = now;
+            window.count = 0;
+        }
+        if window.count >= self.phone_limit {
+            let elapsed = now.duration_since(window.window_start);
+            return Ok(PhoneAttempt::Limited {
+                retry_after_s: retry_after_s(self.window.saturating_sub(elapsed)),
+            });
+        }
+        window.count += 1;
+        Ok(PhoneAttempt::Allowed)
+    }
+
+    async fn begin_attempt(
+        &self,
+        challenge_id: PhoneOtpId,
+    ) -> Result<AttemptReservation, RepositoryError> {
+        let now = Instant::now();
+        let Ok(mut challenges) = self.challenges.lock() else {
+            return Err(Self::unavailable("begin_attempt"));
+        };
+        // Bounded sweep, like the phone map: an unspent challenge expires with its window and a
+        // spent one after the OTP challenge TTL. A reservation in flight is never swept.
+        challenges.sweep(|counter| counter.is_expired(now, self.window, self.challenge_ttl));
+
+        let counter = challenges.get_or_insert_with(challenge_id, || ChallengeCounter {
+            window_start: now,
+            wrong_count: 0,
+            in_flight: 0,
+            spent_at: None,
+        });
+        if counter.spent_at.is_none()
+            && counter.in_flight == 0
+            && now.duration_since(counter.window_start) >= self.window
+        {
+            counter.window_start = now;
+            counter.wrong_count = 0;
+        }
+        if counter.spent_at.is_some()
+            || counter.wrong_count.saturating_add(counter.in_flight) >= self.challenge_limit
+        {
+            return Ok(AttemptReservation::Spent);
+        }
+        counter.in_flight += 1;
+        let store = Arc::clone(&self.challenges);
+        let reserved = challenge_id;
+        let token = AttemptToken::with_release(
+            challenge_id,
+            Box::new(move || {
+                // Recover a poisoned guard only to lower the counter; Drop never awaits.
+                let mut challenges = match store.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(counter) = challenges.get_mut(&reserved) {
+                    counter.in_flight = counter.in_flight.saturating_sub(1);
+                }
+            }),
+        );
+        Ok(AttemptReservation::Allowed(token))
+    }
+
+    async fn settle(&self, mut token: AttemptToken, correct: bool) -> Result<(), RepositoryError> {
+        let now = Instant::now();
+        let Ok(mut challenges) = self.challenges.lock() else {
+            return Err(Self::unavailable("settle"));
+        };
+        // settle owns the reservation now: disarm before the counter lookup, so Drop cannot
+        // release it a second time.
+        token.disarm();
+        let Some(counter) = challenges.get_mut(token.challenge_id()) else {
+            return Ok(());
+        };
+        counter.in_flight = counter.in_flight.saturating_sub(1);
+        if correct || counter.spent_at.is_some() {
+            return Ok(());
+        }
+        if counter.in_flight == 0 && now.duration_since(counter.window_start) >= self.window {
+            counter.window_start = now;
+            counter.wrong_count = 0;
+        }
+        counter.wrong_count += 1;
+        if counter.wrong_count >= self.challenge_limit {
+            counter.spent_at = Some(now);
+        }
+        Ok(())
+    }
+}
+
+/// The time left in a window as whole seconds, rounded up and never zero.
+fn retry_after_s(remaining: Duration) -> u32 {
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    u32::try_from(seconds).unwrap_or(u32::MAX).max(1)
+}
+"""
+
+
+enum_dispatch_adapter_example = """
+// The closed-set enum-dispatch adapter form
+// (design-rules/_cross_cutting/patterns/async-patterns.toml when_dyn_is_needed).
+pub enum AnyFinePaymentProviderAdapter {
+    Card(CardGateway),
+    FinePayment(FinePaymentGateway),
+}
+"""
+
+rate_limit_bucket_adapter_example = """
+// crates/shared/identity/infrastructure/src/adapters/postgres_rate_limit_bucket_store.rs
+// The rate_limit_buckets rows (design-rules/infrastructure/models/persistence.toml
+// rate_limit_buckets_schema): one INSERT ... ON CONFLICT DO UPDATE charges a bucket atomically
+// on the database clock, so concurrent replicas share one count, and a bucket keeps its own
+// stored window until that window elapses (the scheduled Wear sweep deletes it then).
+use std::time::Duration;
+
+use shared_common_application::errors::RepositoryError;
+use shared_identity_application::ports::RateLimitBucketStore;
+use shared_kernel_domain::BoxFuture;
+use shared_observability_infrastructure::tracing;
+use shared_persistence_infrastructure::sqlx::{self, PgPool, Row};
+
+use crate::constants::LOG_RATE_LIMIT_BUCKET_FAILURE;
+
+/// $1 the 32-byte key, $2 the window in ms, $3 the limit (the count never grows past limit + 1)
+const CHARGE_BUCKET: &str = "
+    INSERT INTO rate_limit_buckets AS bucket (bucket_key, window_started_ms, window_ms, hit_count)
+    VALUES ($1, (EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, $2, 1)
+    ON CONFLICT (bucket_key) DO UPDATE SET
+        window_started_ms = CASE
+            WHEN bucket.window_started_ms + bucket.window_ms <= EXCLUDED.window_started_ms
+            THEN EXCLUDED.window_started_ms ELSE bucket.window_started_ms END,
+        window_ms = CASE
+            WHEN bucket.window_started_ms + bucket.window_ms <= EXCLUDED.window_started_ms
+            THEN EXCLUDED.window_ms ELSE bucket.window_ms END,
+        hit_count = CASE
+            WHEN bucket.window_started_ms + bucket.window_ms <= EXCLUDED.window_started_ms
+            THEN 1 ELSE LEAST(bucket.hit_count, $3) + 1 END
+    RETURNING hit_count,
+        window_started_ms + window_ms
+            - (EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint AS remaining_ms";
+
+#[derive(Clone)]
+pub struct PostgresRateLimitBucketStore {
+    pool: PgPool,
+}
+
+impl PostgresRateLimitBucketStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl RateLimitBucketStore for PostgresRateLimitBucketStore {
+    fn charge(
+        &self,
+        key: [u8; 32],
+        limit: u32,
+        window: Duration,
+    ) -> BoxFuture<'_, Result<Option<u32>, RepositoryError>> {
+        Box::pin(async move {
+            let window_ms = i64::try_from(window.as_millis()).unwrap_or(i64::MAX);
+            let cap = i32::try_from(limit).unwrap_or(i32::MAX);
+            // Only the operation is logged, never the key or the driver's error text
+            let unavailable = |_: sqlx::Error| {
+                tracing::error!(operation = "charge", "{}", LOG_RATE_LIMIT_BUCKET_FAILURE);
+                RepositoryError::Unavailable
+            };
+            let row = sqlx::query(CHARGE_BUCKET)
+                .bind(key.as_slice())
+                .bind(window_ms)
+                .bind(cap)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(unavailable)?;
+            let hits: i32 = row.try_get("hit_count").map_err(unavailable)?;
+            let remaining_ms: i64 = row.try_get("remaining_ms").map_err(unavailable)?;
+            if hits <= cap {
+                return Ok(None);
+            }
+            Ok(Some(retry_after_s(remaining_ms)))
+        })
+    }
+}
+
+/// The time left in the stored window as whole seconds, rounded up and never zero.
+fn retry_after_s(remaining_ms: i64) -> u32 {
+    let seconds = u64::try_from(remaining_ms).unwrap_or(0).div_ceil(1000);
+    u32::try_from(seconds).unwrap_or(u32::MAX).max(1)
+}
+
+// crates/shared/identity/infrastructure/src/constants/log_messages.rs
+
+/// Log: the shared rate-limit bucket store could not be read or written
+pub const LOG_RATE_LIMIT_BUCKET_FAILURE: &str = "rate limit bucket store failure";
+"""

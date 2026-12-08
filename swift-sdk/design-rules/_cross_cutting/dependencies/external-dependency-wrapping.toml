@@ -1,0 +1,314 @@
+# ============================================================
+# CROSS-CUTTING RULE: OWNER TARGETS
+# ============================================================
+# Applies to: every Apple framework import, the generated bindings and the binary target.
+# swift-sdk.md section 5.2, section 3.3; kotlin-sdk's external-dependency-wrapping rule re-
+# expressed as the three Swift owner kinds.
+# The firewall is the same idea with fewer parts: three owners, three facades, and every other
+# target depending on a facade rather than on the thing it wraps.
+
+[metadata]
+
+rule_id = "external-dependency-wrapping"
+
+layer = "cross_cutting"
+
+category = "dependencies"
+
+severity = "error"
+
+applies_to = ["infrastructure", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "One owner per capability; every other target uses the owner's facade"
+
+description = '''
+Swift has three capability-owner families and no library owner, each strictly enclosed in DDD
+layers (`{swift_module_prefix}Shared{Capability}{Layer}`, S-68 — flat `{swift_module_prefix}Shared{Name}`
+targets are forbidden unconditionally). `{swift_module_prefix}SharedFFIInfrastructure` is the
+binary owner: it wraps the XCFramework, the Clang module and the generated Swift targets, and it is
+the only target where a generated type enters Swift. `{swift_module_prefix}SharedKeychainInfrastructure`
+is the capability owner: `Security` and the database key live there and nowhere else.
+Observability splits across three strict DDD layer targets: `{swift_module_prefix}SharedObservabilityDomain`
+(Foundation-only: `LogSinkContract`, `LogRecord`, `LogFormatter`, `Redactor`, using `LogLevel` and
+`CorrelationId` from `{swift_module_prefix}Kernel`), `{swift_module_prefix}SharedObservabilityApplication`
+(Foundation-only: `SdkLog`, `LogEvent`, `LogKey`, `CorrelationScope` — consumed by Application and
+Api with zero `SharedObservabilityDomain` imports) and
+`{swift_module_prefix}SharedObservabilityInfrastructure` (`RingBuffer` and `UnifiedLogSink`, both
+conforming to `LogSinkContract`; `UnifiedLogSink` is the sole `os` importer). Every other target uses
+the capability's domain contract or application facade, and
+a new capability owner is created the day a second Apple framework is needed, never before.
+
+The rule's test is one question per import: which target owns the symbol? If the answer is a
+capability owner, the framework import belongs strictly in that capability's `Infrastructure` target
+and everywhere else goes through its `Domain` contract or `Application` facade. If the answer is no
+owner, the symbol is Foundation or part of the language and needs no wrapper. If the answer is
+"a new framework", the work starts with a new DDD capability target, not with an import.
+The Kotlin rule's ownership registry is a TOML file read by a build check; this target has no such
+build step, so the registry is the [owners] table below and the check reads the manifest and the
+import graph. That construct is not carried over, and nothing here replaces it.
+'''
+
+# ============================================================
+# OWNER KINDS
+# ============================================================
+
+[owner_kinds]
+
+binary = "the infrastructure target that wraps the native library and the generated bindings: `{swift_module_prefix}SharedFFIInfrastructure` (S-68)"
+
+capability = "the infrastructure target that wraps one OS capability behind a kernel contract: `{swift_module_prefix}SharedKeychainInfrastructure` (S-68)"
+
+facade = "the strict 3-layer DDD shared observability capability: `{swift_module_prefix}SharedObservabilityDomain`, `{swift_module_prefix}SharedObservabilityApplication` and `{swift_module_prefix}SharedObservabilityInfrastructure` (S-68)"
+
+library = "not used: the package lists no external package, so there is nothing for a library owner to wrap (decision 10)"
+
+rule = "every shared capability target lives at `Sources/{swift_module_prefix}Shared{Capability}{Layer}/` and ends strictly in `Domain`, `Application`, `Infrastructure` or `Api` (S-68); flat `Shared{Name}` targets are forbidden unconditionally"
+
+new_owner = "a capability owner is created the day a second framework is needed, never before; the first import creates nothing"
+
+# ============================================================
+# THE OWNERS
+# ============================================================
+
+[owners]
+
+binary = "`{swift_module_prefix}SharedFFIInfrastructure` (hand-written `NativeCore.swift` + `Exports.swift`): wraps the 12 generated `{swift_module_prefix}FFI{Namespace}` targets (which are generated and exempt from the access rule and comment templates)"
+
+capability = "`{swift_module_prefix}SharedKeychainInfrastructure`: `SecRandomCopyBytes`, `SecItemAdd`, `SecItemCopyMatching`, `SecItemDelete`; `KeychainKeyProvider` only"
+
+facade = "`{swift_module_prefix}SharedObservabilityDomain` (`LogSinkContract`, `LogRecord`, `LogFormatter`, `Redactor`), `{swift_module_prefix}SharedObservabilityApplication` (`SdkLog`, `LogEvent`, `LogKey`, `CorrelationScope`), `{swift_module_prefix}SharedObservabilityInfrastructure` (`RingBuffer`, `UnifiedLogSink` conforming to `LogSinkContract`, importing `os`)"
+
+no_library = "there is no library owner: the package lists no external package (decision 10)"
+
+[owners.ffi]
+
+target = "`{swift_module_prefix}SharedFFIInfrastructure`"
+
+kind = "binary"
+
+wraps = ["the Clang module `{Project}CoreFFI`", "the generated Swift targets", "the static library the binary target links (`{Project}Core`)"]
+
+facade = "`NativeCore.load() -> Result<Void, ErrorCode>` plus the generated types the anti-corruption layer re-exports"
+
+only_importer = "`{swift_module_prefix}SharedCoreInfrastructure`; every other target depends on the facade target"
+
+version_check = "`NativeCore` compares `sdkApiVersion()` with `expectedSdkApiVersion` and maps a mismatch to `ErrorCodes.sdkApiMismatch`"
+
+[owners.keychain]
+
+target = "`{swift_module_prefix}SharedKeychainInfrastructure`"
+
+kind = "capability"
+
+wraps = ["`Security`", "`SecRandomCopyBytes`", "the keychain item queries"]
+
+facade = "`KeychainKeyProvider : KeyProvider`, `databaseKey(createIfMissing:)` only"
+
+no_signing = "there is no key pair, no `publicKey()`, no `sign()` and no handshake signature"
+
+only_caller = "`KeychainPhase` in `{swift_module_prefix}` calls `databaseKey(createIfMissing:)`; no other target imports `{swift_module_prefix}SharedKeychainInfrastructure`"
+
+[owners.observability]
+
+target = "`{swift_module_prefix}SharedObservabilityDomain`, `{swift_module_prefix}SharedObservabilityApplication`, `{swift_module_prefix}SharedObservabilityInfrastructure`"
+
+kind = "facade"
+
+wraps = ["`os` (solely inside `{swift_module_prefix}SharedObservabilityInfrastructure/UnifiedLogSink.swift`)"]
+
+facade = "Domain (`Foundation`-only): `LogSinkContract`, `LogRecord`, `LogFormatter`, `Redactor`; Application (`Foundation`-only): `SdkLog`, `LogEvent`, `LogKey`, `CorrelationScope`; Infrastructure (`os`): `RingBuffer`, `UnifiedLogSink`"
+
+why = "one DDD home for logging and redaction, matching `shared-observability-{domain,application,infrastructure}` in rust-backend (S-65, S-68); Application and Api depend only on `SharedObservabilityApplication`, domain depends on none"
+
+platform = "`os` and `OSLog` are used inside `{swift_module_prefix}SharedObservabilityInfrastructure` only; `UnifiedLogSink` is the one adapter"
+
+# ============================================================
+# EDGES
+# ============================================================
+
+[edges]
+
+ffi_consumer = "only `{swift_module_prefix}SharedCoreInfrastructure` imports `{swift_module_prefix}SharedFFIInfrastructure`; the facade target goes through `UniffiCoreFactory`"
+
+clang_consumer = "only the 12 generated targets and `{swift_module_prefix}SharedFFIInfrastructure` import `{Project}CoreFFI`"
+
+keychain_consumer = "only `{swift_module_prefix}` (`KeychainPhase`) imports `{swift_module_prefix}SharedKeychainInfrastructure` and calls `KeyProvider.databaseKey(createIfMissing:)`"
+
+observability = "application and api targets import `{swift_module_prefix}SharedObservabilityApplication` only; infrastructure targets import `{swift_module_prefix}SharedObservabilityDomain` and `{swift_module_prefix}SharedObservabilityApplication`; the composition root wires `{swift_module_prefix}SharedObservabilityInfrastructure` sinks into `SdkLog`; a host never imports any observability target"
+
+never = "no domain target imports any capability owner; no flat `{swift_module_prefix}Shared{Name}` target exists without a `{Domain,Application,Infrastructure,Api}` suffix (S-68)"
+
+[platform]
+
+rule = "Foundation is the platform every target may name. `Security`, `os`, `AVFoundation`, `UserNotifications` and `UIKit` are capabilities, not packages: not owned by a library owner and not wrapped twice"
+
+why = "the compile-time firewall: domain, application and api targets do not list a framework, so a `Security`, `os` or `UIKit` import there cannot resolve"
+
+allowed_in = ["`{swift_module_prefix}SharedKeychainInfrastructure` for `Security`", "`{swift_module_prefix}SharedObservabilityInfrastructure` for `os`", "the infrastructure adapter the layer table names for `AVFoundation` and `UserNotifications`", "no target for `UIKit` except `SettingsOpener` and the fixture"]
+
+uikit = "`UIKit` is the app's, not the SDK's; an SDK target that needs a value type uses Foundation's equivalent"
+
+[forbidden]
+
+direct_import = "`Security` outside `{swift_module_prefix}SharedKeychainInfrastructure`, `os` outside `{swift_module_prefix}SharedObservabilityInfrastructure`, `AVFoundation` or `UserNotifications` outside the one adapter the layer table names"
+
+generated_leak = "a generated type outside `{swift_module_prefix}SharedFFIInfrastructure` and `{swift_module_prefix}SharedCoreInfrastructure`; the anti-corruption layer returns first-party types"
+
+flat_shared = "a flat `{swift_module_prefix}Shared{Name}` target whose name does not end in `Domain`, `Application`, `Infrastructure` or `Api` (S-68)"
+
+second_owner = "two targets wrapping one capability, or two owners for one functionality"
+
+hidden_framework = "a framework reached through another target's transitive import: declare the owner edge, or do not use it"
+
+facade_bypass = "a target that reaches around an owner's facade to the thing it wraps, including a `@testable import` of the owner"
+
+[onboarding]
+
+steps = [
+  "1. Read the layer row: is the capability allowed in the target that needs it? If not, stop.",
+  "2. Find the owner in [owners]; if none exists, create the owner target and its facade first.",
+  "3. Name the framework only in the owner's sources; every other target depends on the facade.",
+  "4. Declare the owner kind (binary, capability or facade) once, in [owners].",
+  "5. Run `just lint`'s `ios` fan-out: the import scan and the target graph are the verdict.",
+]
+
+# ============================================================
+# DECISION FLOW
+# ============================================================
+
+[decision_flow]
+
+steps = [
+  "1. Name the symbol. Is it Foundation or part of the language? Then no owner is involved.",
+  "2. Is it a generated type or a C symbol? The answer is the binary owner and its one importer.",
+  "3. Is it an OS capability? The answer is the capability owner, or the one adapter the layer table names.",
+  "4. Is it a first-party concern with no framework? The answer is the facade owner.",
+  "5. Is it none of these? The answer is no import, and the need goes back to the rule that forbids it.",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples.bad]
+code = '''
+❌ import Security                                   // in a keychain-using application service
+❌ import {swift_module_prefix}SharedFFIInfrastructure   // in a module api target
+❌ import {swift_module_prefix}SharedObservability   // flat shared target without DDD layer suffix (S-68)
+❌ // a second owner of the same capability
+❌ import Security
+❌ // a generated type escaping into a domain signature
+❌ func open(_ loan: {swift_module_prefix}CoreLoan) {}
+'''
+
+[examples.good]
+code = '''
+✅ // Sources/{swift_module_prefix}SharedKeychainInfrastructure/KeychainKeyProvider.swift
+✅ import Security
+✅
+✅ import {swift_module_prefix}Kernel
+✅
+✅ package final class KeychainKeyProvider: KeyProvider, Sendable {
+✅     // The owner's Keychain transaction receives the store's creation policy.
+✅     private let readOrCreate: @Sendable (Bool) -> Result<SecureBytes, PortError>
+✅
+✅     package init(readOrCreate: @escaping @Sendable (Bool) -> Result<SecureBytes, PortError>) {
+✅         self.readOrCreate = readOrCreate
+✅     }
+✅
+✅     package func databaseKey(createIfMissing: Bool) -> Result<SecureBytes, PortError> {
+✅         readOrCreate(createIfMissing)
+✅     }
+✅ }
+✅
+✅ // Sources/{swift_module_prefix}LendingApplication/OpenLoan.swift
+✅ import {swift_module_prefix}SharedObservabilityApplication
+'''
+
+[examples.worked]
+title = "S-1 lending: one loan, three DDD capability owners, no framework outside them (S-68)"
+sources = '''
+// Sources/{swift_module_prefix}SharedKeychainInfrastructure/KeychainKeyProvider.swift
+import Security                                      // capability infrastructure owner
+
+// Sources/{swift_module_prefix}SharedObservabilityInfrastructure/UnifiedLogSink.swift
+import os                                            // observability infrastructure owner
+
+// Sources/{swift_module_prefix}SharedCoreInfrastructure/UniffiCoreFactory.swift
+import {swift_module_prefix}SharedFFIInfrastructure  // binary infrastructure owner, sole importer
+
+// Sources/{swift_module_prefix}LendingInfrastructure/LoanBookAdapter.swift
+import Foundation
+import {swift_module_prefix}SharedObservabilityApplication  // application facade, not `os`
+
+// Sources/{swift_module_prefix}LendingDomain/Loan.swift
+import Foundation                                    // no owner, no framework
+'''
+walkthrough = '''
+A lending request starts in `LendingApplication`, which holds a `LendingCoreContract` port.
+`SharedCoreInfrastructure` implements the core contracts and is the sole library consumer of
+`SharedFFIInfrastructure`; `KeychainPhase` in the composition root (`{swift_module_prefix}`)
+calls `KeychainKeyProvider.databaseKey(createIfMissing:)` once during bootstrap; `SharedObservabilityApplication`
+writes one redacted event through `SdkLog`. `LendingDomain` sees none of the three: it holds
+`LoanId`, `LN-1042` and the loan's dates, and imports Foundation and Kernel only.
+'''
+verdict = "every framework sits in its owner; the lending targets depend on facades; the generated type stays inside the anti-corruption layer"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+
+check = '''
+✅ Is every framework confined to its owner or the one adapter the layer table names?
+✅ Does only the shared core infrastructure target import the FFI umbrella?
+✅ Does only `KeychainPhase` call `databaseKey(createIfMissing:)`?
+✅ Does no generated type leave the anti-corruption layer?
+✅ Is there no library owner and no external package?
+✅ Does every owner declare exactly one kind in [owners]?
+✅ Is a new capability an owner change before it is an import?
+✅ Does no target reach around a facade, including through `@testable import`?
+✅ Does the `ios` job's import scan pass on every `.swift` file?
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

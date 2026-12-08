@@ -1,0 +1,271 @@
+# ============================================================
+# DESIGN RULE: Surfaces in init, one call per intent, no retry wrapper and no app cache
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 3, section 5, section 7.2,
+# section 8; the rule key list of the blueprint's section 7.2 and the Kotlin sibling's file shape.
+# The scope: binds = ["swift-app"] and an exclusion with its reason for every other registry id,
+# as L-110 and _cross_target.md section 7.2.1 require.
+
+[metadata]
+rule_id = "sdk-access"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+binds = ["swift-app"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: ios/swift-app/ is a SwiftUI client, not the axum server"
+rust-sdk = "S-2, section 9.2: the core library is rust-sdk's; the app binds swift-sdk's products"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code; its Swift counterpart is this folder"
+c-lib = "L-77, section 9.2.4: the app never imports the C header; Swift binds through UniFFI"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "L-149: web/ is a browser workspace, not an iOS app"
+graphics = "L-150, L-154: the GPU stack is the graphics target's; the app only hosts GraphicsHostView"
+swift-sdk = "S-3, section 9.2: ios/swift-sdk/ is the SDK package; the app imports its product and never its sources"
+
+[rule]
+name = "Surfaces in init, one call per intent, no retry wrapper and no app cache"
+description = """
+A view model receives its SDK surfaces as init parameter types and calls them directly (D4). One
+user intent produces one call; the call is awaited in the model's task. No SDK type appears in a
+public main signature other than a model, and {Project}Sdk is touched only in the shell. The app
+adds no retry, timeout or cache: the SDK owns them, SdkError.retryable drives the UI, and a
+correlation id is passed where a flow spans screens. A feature flag is read from
+the product-defined SDK flag reader and never spelled by the app.
+"""
+
+[cross_cutting]
+must_read = [
+  "../layer-dependencies.toml",
+  "../separation-of-concerns.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[rules]
+surfaces = """
+only as init parameter types of a view model or a {Feature}Dependencies field; never a stored global and never the {Project}Sdk object
+"""
+one_call = """
+one user intent, at most one surface call; a second call is a new intent
+"""
+no_wrapper = """
+no retry loop, no timeout wrapper and no app cache; SdkError.retryable drives Retry
+"""
+correlation = """
+the SDK's CorrelationId accompanies a flow that spans screens and appears in the error reference
+"""
+answer_paths = """
+a device-run question is answered through the surface's answer method; a server-side question is a message sent against the loan it belongs to
+"""
+flags = """
+the product-defined SDK flag reader gates an entry point; the flag name is the SDK's and the app writes no literal
+"""
+main_signature = """
+no surface type in a public signature; a model is allowed
+"""
+
+[forbidden]
+items = ["the {Project}Sdk object outside {Project}AppShell", "a hand-rolled retry or exponential backoff", "a cache of an SDK model in the app", "a flag-name literal", "a surface obtained from a global or a singleton"]
+
+[answer_paths]
+surface_answer = "a server-side question a surface answers directly: call the surface method once and map its result"
+message_answer = "a question that belongs to a loan: send a message against that loan through the messages surface, never a new endpoint"
+choice = "use the surface's answer method when one exists; the message path is for a free-form question with no dedicated method"
+rule = "one user intent -> at most one surface call; a call that fans out is the SDK's, not the app's"
+
+[flows]
+state = "an `SdkStateStream` of the SDK is iterated through `changes()` once, in the shell or the feature dependency; the view model consumes that sequence and never holds the stream type"
+events = "the SDK's event stream is observed by AppState for the gates; a feature observes only its own surface's events"
+buffering = "the stream's buffering policy is stated where the stream is created; .bufferingNewest(1) for state, .bufferingOldest(n) only with a reason"
+cancel = "leaving the screen cancels the consuming task; the SDK's read is abandoned, a state-changing call runs to completion"
+
+[feature_flags]
+rule = "a feature flag is read through the SDK's model or the shell's gate; its name is a constant the SDK owns"
+no_literal = "the app never spells a flag name and never branches on a string"
+default = "a missing or unreadable flag takes the product's default, which the SDK reports"
+
+[fakes]
+unit = "the SDK's surface fake through {Project}CoreTesting; the test sets the next result or the next failure"
+ui = "the launch argument selects a DEBUG fixture in the shell; the app does not start the SDK and every unscripted surface stays uninitialised, so the UI test never reaches the network (S-9)"
+no_fake_surface = "the app declares no SDK surface fake: those are swift-sdk's (L-50); the DEBUG UI-test fixtures in Sources/{Project}AppShell/Platform/UITest*.swift are the one exception (S-9)"
+
+[never]
+entries = [
+  "a surface held in a UiState or a view",
+  "a surface constructed in a view model",
+  "the {Project}Sdk object read outside the shell's four uses",
+  "a retry loop around a surface call",
+  "a second call after a timeout without a user intent",
+  "a network call of the app's own",
+]
+
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+answer = "A notice's question is answered through the product-defined SDK question surface or the loan's conversation, per the SDK's model."
+flag = "The renewals tab is shown only when the SDK's product-specific feature flag permits it; the app never writes the flag string."
+
+[enforcement]
+compliance_scan = "Scan every view model, mapper, screen and shell file that touches the SDK. Check that a surface is an init parameter, one call per intent, no retry or cache wrapper, retryable driving the UI, the correlation id where a flow spans screens, the two answer paths, the flag read from the product-defined SDK flag reader and no surface in a public main signature. Flag a {Project}Sdk reference in a feature, a hand-rolled retry, an app cache and a flag literal. Report each site."
+
+[quick_check]
+check = """
+✅ Is the surface an init parameter type?
+✅ Is there one call per user intent?
+✅ Is there no retry wrapper or app cache?
+✅ Does retryable drive the Retry affordance?
+✅ Is a feature flag read from the SDK?
+"""
+
+[agent_instructions]
+before_writing = "Read this file and every must_read; apply the rule to the file you are about to write, not after it."
+when_reviewing = "Report the file, the line, the rule and the smallest fix; do not restate the rule in the finding."
+when_blocked = "Stop and report the missing input; never weaken the rule, and never edit _cross_target or another target's folder."
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests, or the rule's own scan"
+script = "ios/swift-app/scripts/check-manifests.sh or check-boundaries.sh where the rule is mechanical"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// Sources/{Project}FeatureRenewals/ViewModels/RenewalDetailViewModel.swift
+@Observable
+@MainActor
+final class RenewalDetailViewModel {
+    private(set) var state: RenewalDetailUiState = .loading
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+
+    private let callbacks: RenewalsCallbacks
+    private let circulation: ApprovalsSurface
+    private let mapper: RenewalsUiMapper
+    private let messages: RenewalsErrorMessages
+    private let logger: Logger
+    private var currentId: ApprovalId?
+
+    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
+    @ObservationIgnored private let effectContinuation:
+        AsyncStream<RenewalDetailUiEffect>.Continuation
+
+    init(
+        circulation: ApprovalsSurface,
+        mapper: RenewalsUiMapper = RenewalsUiMapper(money: .live, dates: .live),
+        messages: RenewalsErrorMessages = RenewalsErrorMessages(shared: .live),
+        logger: Logger,
+        callbacks: RenewalsCallbacks
+    ) {
+        self.callbacks = callbacks
+        self.circulation = circulation
+        self.mapper = mapper
+        self.messages = messages
+        self.logger = logger
+        (effectStream, effectContinuation) = AsyncStream.makeStream(
+            of: RenewalDetailUiEffect.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+    }
+
+    func onEvent(_ event: RenewalDetailUiEvent) async throws {
+        switch event {
+        case .approveConfirmed:
+            // one call; no retry wrapper
+            try await decide(.approved)
+        case .denyClicked:
+            try await decide(.denied)
+        case .retryClicked:
+            guard let id = currentId else { return }
+            // a retry is a user intent, not a loop
+            try await load(id: id)
+        case .reviewAcknowledged:
+            state = state.reviewed()
+        case .disappeared:
+            effectContinuation.finish()
+        }
+    }
+
+    private func decide(_ outcome: ApprovalDecision) async throws {
+        guard case .content(let renewal) = state, renewal.reviewed else { return }
+        do {
+            let result: ApprovalOutcome
+            switch outcome {
+            case .approved:
+                result = try await circulation.approveStep(renewal.id)
+            case .denied:
+                result = try await circulation.denyStep(renewal.id)
+            case .unknown:
+                return
+            }
+            _ = result
+            effectContinuation.yield(.dismiss)
+        } catch let error as CancellationError {
+            // rethrown to caller; no state is written
+            throw error
+        } catch let error as SdkError {
+            if error.endsSession {
+                callbacks.onSignInRequired()
+            }
+            state = .failed(message: messages.text(for: error.code), retryable: error.retryable)
+        } catch {
+            state = .failed(message: .genericError, retryable: false)
+        }
+    }
+
+    func load(id: ApprovalId) async throws {
+        // One read of the surface's list; the Route's .task owns the lifetime and cancels it.
+        currentId = id
+        try Task.checkCancellation()
+        do {
+            let approvals = try await circulation.listApprovals()
+            try Task.checkCancellation()
+            guard let renewal = approvals.first(where: { $0.approvalId == id }) else {
+                state = .expired
+                return
+            }
+            state = .content(mapper.map(renewal))
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            let sdkError = error as? SdkError
+            state = .failed(
+                message: messages.text(for: sdkError?.code ?? .unknown),
+                retryable: sdkError?.retryable ?? false
+            )
+        }
+    }
+}
+
+// Sources/{Project}FeatureRenewals/Screens/RenewalDetailRoute.swift
+struct RenewalDetailRoute: View {
+    let id: ApprovalId
+    @State private var model: RenewalDetailViewModel
+    let callbacks: RenewalsCallbacks
+
+    var body: some View {
+        RenewalDetailScreen(
+            state: model.state,
+            onEvent: { event in Task { try? await model.onEvent(event) } },
+            callbacks: callbacks
+        )
+            // cancelled when the Route leaves
+            .task(id: id) { try? await model.load(id: id) }
+    }
+}
+
+// ❌ Refused: a surface constructed in the model, a URLSession, a retry loop, a flag string.
+'''
+
+[fixture_inputs]
+live = "The feature reads loan identifiers and the fields displayed by renewal detail through its injected dependencies. The live adapters project the SDK response after one surface call."
+debug = "The shell scripts these inputs for UI tests. The unused Loans gate remains uninitialised. Only the SDK constructs LoanSummary, PendingApproval and ApprovalOutcome."

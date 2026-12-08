@@ -1,0 +1,9257 @@
+#!/usr/bin/env python3
+"""Mechanical acceptance checks for the code-generation config tree (.code-generation-config/).
+
+The checks are the ones `stack/_blueprints/GENERATION.md` section 7 defines:
+
+  toml-parse       every TOML file parses and holds no TOML 1.1-only construct
+  citations        every inherit_from / must_read entry is a .toml path that resolves
+  comment-refs     every comment_structure_ref resolves to an existing folder
+  rule-ids         rule_id values are unique per folder; no target reuses a _cross_target rule_id
+  compliance-rows  every compliance-prompt row maps to a rule file; every rule_id has a row
+  literal-names    no literal project, forbidden other-product or provider name outside config/
+                   and the grep lists that _cross_target names
+  includes         every [[sections]] include entry resolves
+  mirrors          shared/_template mirrors modules/_template where the blueprint keeps a mirror
+  registry         every folder at the config root is a registered target; the target registry
+                   (stack/_cross_target/folder-structures/repo.toml [targets]) is well formed and its
+                   roots, tree, edges, fan-out and CI jobs agree; a repo-root script matches its
+                   stack/repo-scripts copy
+  scopes           every _cross_target rule names every registered target in binds or excludes,
+                   with cited reasons; inner scopes and coverage tables agree with them
+  product-words    a published stack file contains no word of product/vocabulary.toml (its
+                   CamelCase [words] entry, a SCREAMING_SNAKE/snake_case [forms] spelling, a
+                   [patterns] match, a manifest module name in a module-name position or a
+                   case-insensitive [phrases] hard phrase; a [phrases] entry carrying a regex
+                   metacharacter is used as written). A phrase's words may be joined as
+                   camelCase or separated by one line-internal run of spaces, tabs or punctuation
+                   ("-", "_", ".", "/", a Markdown backtick or asterisk run, any other
+                   punctuation), and its last word may carry the plural or possessive endings
+                   s, es, 's or ies; whole-word boundaries stay on the outside of the phrase.
+                   The same phrase matcher scans every path segment of every published file's
+                   relative name (a hit is reported as `<path>: file name`); file content is read
+                   with errors="replace" so an invalid-UTF-8 file is still scanned, and a file with
+                   a NUL byte in the first 8 KiB is left out of the content scan and counted in a
+                   note. [phrases] weak words are only counted. A [phrases] table with an empty
+                   hard list (or no [phrases] table) prints a note that the phrase scan had no hard
+                   phrases and does not fail: an app may have none. The scan covers the generated
+                   target folders, the blueprints, STACK.md, templates/, repo-scripts/ and every
+                   other published stack file; stack/scripts/ is the checker's own input and
+                   stack/examples/ is a different product, so both are outside this check (check
+                   18 runs the example with its own vocabulary); clean_targets.txt still selects
+                   target-level report mode. Exemptions in PRODUCT_WORD_EXEMPTIONS are per
+                   occurrence: a row (path, term, fragment, reason) covers only the hits of its
+                   term that lie inside an occurrence of its fragment on that line, a second
+                   occurrence elsewhere on the line still fails, and a row that covers no hit in
+                   a run is reported as "unused exemption". Two code guards scan every stack file
+                   outside stack/examples/<name>/ (the _blueprints/ history included): an app
+                   registry code the stack rule does not own (S-59), and a code-shaped literal
+                   that no stack rule, worked example or [local_codes] table owns, with
+                   [unknown_code_fixture] the one exception; a stack with no product vocabulary
+                   reports "no product vocabulary: skipped"
+  manifest         product/product.toml parses; every module row names a target in [targets]
+                   active, a phase (1 or 2), at least one known feature id and layers that exist
+                   in that target's folder-structures; every phase-1 feature has a module;
+                   (name, target) is unique; [targets] active names only active registry rows
+                   and always _cross_target; every target it names has a module row or an
+                   exemption row with a reason; a registry target it does not name is skipped;
+                   every literal product/... path written in a generated file of a listed target
+                   resolves
+  ledger           every L-id is in exactly one of the two ledgers, S-/P- ids are unique, a
+                   P-row that says "fills L-n" names a stack row, and every citation in product/
+                   names a row of either ledger; product-row citations under the stack are
+                   reported per target, not failed, until the content moves
+  data-refs        every [data] path of a generated target rule (the _cross_target arbiter
+                   included) resolves under product/, and every key the rule lists as required is
+                   present in the data file or in the rule (split record §2.4)
+  overrides        every product/overrides/<target>/<path> file mirrors a valid stack path shape
+                   of an active target, carries a rule_id unique within that target, and has a
+                   row in product/compliance/<target>.md (split record §2.4, check 15)
+  confirm-markers  every live [confirm] marker in stack/** and product/** outside the blueprints,
+                   STACK.md, stack/templates/onboarding.toml and the two ledgers cites a ledger
+                   row; the row exists and is confirm-later, and a stack file cites no P-n row
+                   (GENERATION.md section 5, DECISIONS.md section 1)
+  fill-markers     no [fill] marker is left in the app's config/** or product/** (the marker is
+                   case-insensitive); every file under stack/templates/ (onboarding.toml aside)
+                   is listed in exactly one [[steps]] row of stack/templates/onboarding.toml,
+                   the row exists, no file is listed twice, every path is canonical and stays
+                   inside the plan's root, and every after link names an existing earlier step
+                   (STACK.md, "Markers: [fill] and [confirm]")
+  examples         stack/examples/ holds at least one example, and every folder under it passes
+                   checks 1-17 with that folder as the app root, with the other examples' app
+                   layers out of the scan; a failure names the example, the check and the
+                   message, and the check never recurses into itself
+  declarations     every type name in a type position of a code-structure template or design-rule
+                   snippet is declared by a template of the same target, a target it may depend
+                   on (the arbiter resolves against the targets its rule binds), _cross_target's
+                   contract folder structures, the stack's worked example
+                   data, or a group of stack/scripts/declarations_allow.toml; a static call on a
+                   PascalCase receiver (`X.member(`) is a type position in Swift, Kotlin,
+                   TypeScript and Python, while a TypeScript namespace import and a Python
+                   module import bind a module, never a type; every
+                   class/struct/actor implements the protocol/interface it names; every
+                   Kotlin/Swift constructor label and every member access whose receiver type is
+                   explicit names a declared member. Wrong examples are excluded; excerpts are
+                   exempt from the conformance check only; {token} placeholders become
+                   Placeholder and are skipped. The stack is judged only against the stack's own
+                   worked-example data, never the app root's. Any finding fails the check.
+
+A target folder with no files, or a registered target with no folder, is reported as "not
+generated yet" and skipped. A reference into such a folder is reported as pending, not as a
+failure, until that folder is generated. Before _cross_target is generated, a built-in list of
+the six target folders stands in for the registry.
+
+The script is read-only: it reads files under the config root and, with --app-root, under the app
+root, and never writes, creates or deletes anything. The app root may live outside the config
+root; every path read through the onboarding plan or through app data stays inside the root that
+owns it. It needs Python 3.11 or later (for the standard tomllib module) and nothing outside the
+standard library.
+
+Usage, from the repo root:
+    python3 .code-generation-config/stack/scripts/check_config.py [--config-root PATH] [--stack-root PATH] [--app-root PATH] [--all]
+    python3 .code-generation-config/stack/scripts/check_config.py [--config-root PATH] [--stack-root PATH] [--app-root PATH] --todo
+    python3 .code-generation-config/stack/scripts/check_config.py [--config-root PATH] [--stack-root PATH] --binds ID
+
+--stack-root points directly at the stack directory (e.g. a cached S-67 checkout or a standalone
+stack checkout `.`), overriding `<config-root>/stack/`. --app-root reads config/ and product/ from
+PATH instead of the config root; without --stack-root, stack/ still comes from the config root.
+PATH may live outside the config root: it is how check 18 runs a worked example and how a reviewer
+checks an app that keeps its layers elsewhere. Check 19 always reads the stack's worked example
+data (stack/examples/library/product/) for the stack files it scans, so its findings never change
+with --app-root.
+
+--todo prints the ordered fill list from stack/templates/onboarding.toml (missing copies and
+[fill] lines, per step, for the targets product/product.toml [targets] active names), then runs
+all 19 checks (check 18 included) and prints every failure under the step of the app file it
+names; failures that name no file of this app's plan, check 18's included, go under a final
+"other checks" group. A step whose needs_targets are all absent from [targets] active is skipped
+in the fill list: each existing app copy it owns is one `delete:` item, and a per-target sample
+block for an unlisted target is one `delete:` item for its line range. It ends with one summary
+line saying how many of the 19 checks passed. --binds prints, instead of the checks, every scope that binds
+the registered target ID, every exclusion of it with its reason, and the coverage cells it owes
+(_cross_target.md section 7.2.1).
+
+Exit status: 0 when every check passes and --todo finds nothing left, 1 when at least one check
+fails or --todo finds work, 2 on a usage or environment error (bad flags, Python older than 3.11,
+config root or app root not found, a missing or malformed onboarding.toml). A TOML parse error in
+the app layer is content (check 1), not a usage error.
+"""
+
+from __future__ import annotations
+
+import sys
+
+MIN_PYTHON = (3, 11)
+
+if sys.version_info < MIN_PYTHON:
+    sys.stderr.write(
+        "check_config.py needs Python %d.%d or later: it reads TOML with the standard tomllib "
+        "module, which this interpreter (Python %d.%d) does not have. Run it with a newer "
+        "python3, for example: /opt/homebrew/bin/python3 "
+        ".code-generation-config/stack/scripts/check_config.py\n"
+        % (MIN_PYTHON + tuple(sys.version_info[:2]))
+    )
+    sys.exit(2)
+
+import argparse  # noqa: E402  (imported after the version guard on purpose)
+import os  # noqa: E402
+import posixpath  # noqa: E402
+import re  # noqa: E402
+import tomllib  # noqa: E402
+from pathlib import Path  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Layout facts (README.md, stack/_blueprints/GENERATION.md)
+# ---------------------------------------------------------------------------
+
+CONFIG_DIR_NAME = ".code-generation-config"
+# A root-anchored path starts with the config folder's name and resolves from the repo root.
+ROOT_ANCHOR = CONFIG_DIR_NAME + "/"
+
+# Layout: config/ and product/ are per-app and stay at the config root. Every other
+# config-relative path (the target folders, stack/_blueprints/ and stack/scripts/) belongs to the reusable
+# stack layer under STACK_DIR (split step 2). A logical path here never carries the prefix;
+# layer_path() adds it once.
+STACK_DIR = "stack"
+PRODUCT_DIR = "product"
+CONFIG_DIR = "config"
+# The bootstrap plan and the worked example live in the stack layer (see STACK.md). Both are
+# read from --config-root; --app-root moves only config/ and product/.
+TEMPLATES_DIR = "templates"
+ONBOARDING_FILE = TEMPLATES_DIR + "/onboarding.toml"
+EXAMPLES_DIR = "examples"
+# The stack's copies of the repo-root scripts an app runs. A new app copies them from here
+# (STACK.md, "Bootstrap for a new app"), and check 9 keeps each root copy byte-identical.
+REPO_SCRIPTS_DIR = "repo-scripts"
+
+
+def layer_path(relative):
+    """A config-relative path's physical path after the stack layer prefix is applied.
+
+    config/ and product/ stay at the config root; every other path is in the stack layer. A path
+    that already carries STACK_DIR is returned unchanged, so rewriting the root-anchored paths in
+    the config files (step 2) does not double the prefix. The single helper every config path and
+    target-folder walk goes through."""
+    value = str(relative)
+    if value.startswith(ROOT_ANCHOR):
+        value = value[len(ROOT_ANCHOR):]
+    first = value.split("/", 1)[0]
+    if first in (CONFIG_DIR, PRODUCT_DIR):
+        return value
+    if STACK_DIR and (value == STACK_DIR or value.startswith(STACK_DIR + "/")):
+        return value
+    return "/".join(part for part in (STACK_DIR, value) if part)
+
+
+def script_config_root():
+    """The config root above this script, accounting for STACK_DIR/scripts/ after step 2."""
+    root = Path(__file__).resolve().parent.parent
+    for _ in STACK_DIR.split("/") if STACK_DIR else ():
+        root = root.parent
+    return root
+
+
+ARBITER = "_cross_target"
+# The target folders before the target registry exists. From step 1 on, the active rows of
+# REGISTRY_FILE [targets] replace this list (_cross_target.md section 7.1, L-110).
+BUILTIN_TARGETS = (ARBITER, "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib")
+SUBFOLDERS = (
+    "folder-structures",
+    "design-rules",
+    "code-structures",
+    "comment-structures",
+    "compliance-test-prompts-for-llm-agent",
+)
+COMPLIANCE_DIR = "compliance-test-prompts-for-llm-agent"
+# The product layer's rule overrides and compliance rows (split record §2.4). An
+# override is a file under product/overrides/<target>/<same path under the target>; check 15
+# validates it, and checks 2, 4, 5, 7 and 10 treat it as part of that target. The compliance
+# rows of an override live in product/compliance/<target>.md rather than in the stack prompt.
+OVERRIDES_DIR = PRODUCT_DIR + "/overrides"
+PRODUCT_COMPLIANCE_DIR = PRODUCT_DIR + "/compliance"
+
+# Targets whose blueprint keeps shared/_template as a mirror of modules/_template: rust-backend
+# (the source model), rust-sdk and kotlin-sdk (their sections 7.3 and 7.4). c-lib and kotlin-app
+# keep no mirror (their section 7.6), so the mirror check skips them. From step 1 on, the
+# registry rows with mirror = true replace this list.
+BUILTIN_MIRROR_TARGETS = ("rust-backend", "rust-sdk", "kotlin-sdk")
+# Folders that are never targets. config/, product/, stack/ and the history-only _blueprints/
+# folder sit at the config root; config_folders() walks stack/, where _blueprints/, scripts/,
+# templates/, examples/ and repo-scripts/ live. The root _blueprints/ now holds only
+# COORDINATION.md, _audit.md and
+# SCAFFOLD_HANDOFF.md, so it is not a target and is never walked as one.
+ROOT_NON_TARGET_DIRS = (CONFIG_DIR, PRODUCT_DIR, "stack", "_blueprints")
+# examples/ holds the worked product check 18 runs; it is never a target, and check 9 must not
+# mistake it for one. Check 6 scans it for literal identity/provider/forbidden names, while
+# check 11 excludes stack/examples/ (each example is validated by check 18 with its own vocabulary).
+# repo-scripts/ ships the repo-root scripts (check 9 compares each root copy with its stack copy).
+# cli/ holds the standalone hachi CLI and MCP server; skills/ holds reusable agent skills (S-67).
+STACK_NON_TARGET_DIRS = (
+    "_blueprints",
+    "scripts",
+    "templates",
+    EXAMPLES_DIR,
+    REPO_SCRIPTS_DIR,
+    "cli",
+    "skills",
+)
+NON_TARGET_DIRS = ROOT_NON_TARGET_DIRS + STACK_NON_TARGET_DIRS
+
+# The target registry and the files the scope checks read (_cross_target.md sections 7.1, 7.2.1).
+# These are logical config-relative paths: Context.path() applies STACK_DIR through layer_path().
+REGISTRY_FILE = ARBITER + "/folder-structures/repo.toml"
+INDEX_FILE = ARBITER + "/design-rules/_cross_target_rules.toml"
+MONOREPO_LAYOUT_FILE = ARBITER + "/design-rules/organization/monorepo-layout.toml"
+# The ledgers a reason may cite, read in order. The stack ledger keeps the L-ids of stack and
+# mixed rows; the product ledger holds the moved product rows and the P-n values split out of
+# mixed rows. Step 4 adds the product ledger; known_citations() unions the rows of every file that
+# exists, and check 13 reads each file separately.
+DECISIONS_FILES = ("_blueprints/DECISIONS.md", "product/DECISIONS.md")
+REGISTRY_KEYS = ("roots", "languages", "builds", "status", "mirror")
+STATUSES = ("active", "later")
+# The tables whose rows need a cell per bound language, and of those, the ones whose [coverage]
+# must also name a projection per non-Rust language (_cross_target.md sections 6.1, 6.2, 9.2.8,
+# 9.2.9).
+COVERAGE_FILES = (
+    ARBITER + "/comment-structures/_element_map.toml",
+    ARBITER + "/comment-structures/_rendering.toml",
+    ARBITER + "/design-rules/naming/naming-translation.toml",
+    ARBITER + "/design-rules/contracts/shared-vocabularies.toml",
+)
+PROJECTION_FILES = (ARBITER + "/design-rules/contracts/shared-vocabularies.toml",)
+# The scopes whose exclusions must cite a ledger row naming them (_cross_target.md section 7.2.1,
+# L-110 (3)); the generated [scope_convention] safety_critical list may add to them, never drop one.
+REQUIRED_SAFETY_CRITICAL = (
+    "model-opacity",
+    "model-opacity:grep_patterns",
+    "security-privacy",
+    "redaction",
+    "cross-workspace-owners",
+    "cross-workspace-owners:banned.any_client",
+    "cross-workspace-owners:banned.single_client_path",
+    "cross-workspace-owners:banned.model_provider",
+)
+CANONICAL_LANGUAGE = "rust"
+COVERAGE_FORMS = ("rows", "keyed")
+# Citations a reason may carry: a ledger row (L-n in the stack ledger, S-n or P-n once the ledgers
+# split), a decision of _cross_target.md, one of its sections.
+LEDGER_CITE = re.compile(r"(?<![A-Za-z0-9])((?:L|S|P)-\d+)(?![0-9])")
+LEDGER_ROW = re.compile(r"^\|\s*((?:L|S|P)-\d+)\s*\|.*$", re.M)
+# A product row that holds a mixed row's value says "fills L-n" (split record §2.7).
+FILLS_CITE = re.compile(r"\bfills?\s+((?:L|S)-\d+)\b", re.I)
+DECISION_CITE = re.compile(r"(?<![A-Za-z0-9])D(\d+)(?![0-9])")
+SECTION_CITE = re.compile(r"§\s?(\d+(?:\.\d+)*)")
+# Check 16: a live [confirm] marker in a generated file. The forms are the bracketed ones of
+# GENERATION.md section 5 and DECISIONS.md section 1: [confirm], [confirm, counsel], [confirm with
+# X2], [confirm by one cbindgen run; RS-3], plus the parenthesised (confirm) and (confirm, Qn).
+# The prose spellings "to confirm" and "must be re-confirmed" stay a blueprint-review item: in
+# generated text they are ordinary English, not a marker (GENERATION.md section 5).
+CONFIRM_MARKER = re.compile(r"\[confirm\b[^\]]*\]|\(confirm\)|\(confirm,\s*Q\d+\)", re.I)
+# Check 17: a live [fill] marker in the app's own config/product copies. The marker is no answer
+# at all, distinct from [confirm], which is a chosen value awaiting the owner. The templates
+# carry one on every value a new app must answer; the check scans the app layer, never stack/.
+# Case-insensitive: [FILL], [Fill] and [ fill ] are the same marker.
+FILL_MARKER = re.compile(r"\[\s*fill\s*\]", re.I)
+# A template that is a scaffold rather than a required app output: the .gitkeep placeholders and
+# product/_blueprints/_template.md (the app copies it to one companion per target). --todo still
+# requires the entry in onboarding.toml and reports any [fill] in a copy that exists, but it does
+# not report the scaffold itself as missing.
+TEMPLATE_SCAFFOLDS = frozenset({"product/_blueprints/_template.md"})
+# A per-target sample block in a product template. `# [sample target=<registry id>]` opens it
+# and `# [end sample]` closes it; the lines between are the sample rows and comments only an app
+# that lists that target needs. --todo skips the lines of a block whose target the app does not
+# list and prints one delete item for its line range instead; check 17 still scans the block for
+# [fill], so an unlisted target's sample is never an answer. Only product/product.toml and
+# product/features/feature-scope.toml carry blocks.
+SAMPLE_BEGIN = re.compile(r"^\s*#\s*\[sample\s+target=([A-Za-z0-9_-]+)\]\s*$")
+SAMPLE_END = re.compile(r"^\s*#\s*\[end\s+sample\]\s*$")
+
+
+def sample_blocks(lines):
+    """(target, first line, last line) of every paired sample block, both markers included.
+
+    Line numbers are 1-based, so a caller can print the range and delete exactly those lines.
+    An unterminated block, or a second begin before the end, is ignored rather than guessed
+    at: the markers are a pair, and the template owns their form."""
+    blocks = []
+    first = None
+    target = None
+    for number, line in enumerate(lines, 1):
+        begin = SAMPLE_BEGIN.match(line)
+        if begin is not None:
+            if first is None:
+                first, target = number, begin.group(1).strip()
+            continue
+        if SAMPLE_END.match(line) is not None and first is not None:
+            blocks.append((target, first, number))
+            first = None
+            target = None
+    return blocks
+
+
+# Folders whose text is commentary, not a generated marker site. Context.rel strips the stack
+# prefix, so the stack's own blueprint folder appears as _blueprints/. The checker itself is
+# skipped by name: it holds the marker patterns it looks for (L-140).
+MARKER_SCAN_EXCLUDED = ("_blueprints/", PRODUCT_DIR + "/_blueprints/", "cli/", "skills/")
+MARKER_SCAN_SELF = "scripts/check_config.py"
+# Documentation that defines the markers is not a marker site: STACK.md and the onboarding plan
+# name [confirm] and [fill] to explain them, exactly as the checker holds the patterns it looks
+# for (L-140). No generated config lives in either file.
+MARKER_SCAN_DOCS = ("STACK.md", ONBOARDING_FILE)
+MARKER_LEDGER_EXCLUDED = ("_blueprints/DECISIONS.md", PRODUCT_DIR + "/DECISIONS.md")
+# A product path written as prose in a stack file: product/contracts/<target>.toml. A value carrying
+# <...>, {...} or * is a template or a token, not a literal path.
+PROSE_PRODUCT_PATH = re.compile(
+    r"(?<![/A-Za-z0-9_.-])(?:\.code-generation-config/)?product/[A-Za-z0-9_./{}$*<>-]+"
+)
+PROSE_PATH_SKIP = ("<", ">", "{", "}", "*")
+# The one folder that exists only in the shared code-structures mirror.
+SHARED_ONLY_CODE_DIRS = ("dependency_owner",)
+MODULES_SEGMENT = "comment-structures/modules/_template/"
+SHARED_SEGMENT = "comment-structures/shared/_template/"
+
+# The product layer's blueprint prose, excluded from the scans the way stack/_blueprints/ is
+# (Context.rel() sees the stack folder as _blueprints/): blueprint text is commentary, not
+# generated config.
+PRODUCT_BLUEPRINTS_DIR = PRODUCT_DIR + "/_blueprints"
+
+# Folders the literal-names check does not scan, as Context.rel() sees them (STACK_DIR is already
+# stripped): config/ is the source of the tokens, product/ is the product layer (its vocabulary is
+# the check-11 input), _blueprints/ is blueprint prose (excluded as project-identity.toml
+# [enforcement] excludes it), scripts/ holds this checker and the names it looks for, cli/ holds
+# stack CLI tooling, skills/ holds agent MCP setup snippets (which may name AI CLI tools that
+# an app lists in providers.toml), and hachi.toml holds the consumer's repo pin URL (S-67).
+LITERAL_SCAN_EXCLUDED = (
+    CONFIG_DIR,
+    PRODUCT_DIR,
+    "_blueprints",
+    "scripts",
+    "cli",
+    "skills",
+    "hachi.toml",
+)
+# Non-config stack tooling/agent-integration folders excluded from stack-wide content scans (S-67).
+STACK_TOOLING_DIRS = ("cli", "skills")
+
+# The grep lists _cross_target names. Inside these tables a literal name is the point.
+GREP_LIST_TABLES = {
+    "_cross_target/design-rules/contracts/model-opacity.toml": ("grep_patterns",),
+    "_cross_target/design-rules/naming/project-identity.toml": ("enforcement",),
+}
+MODEL_OPACITY_FILE = "_cross_target/design-rules/contracts/model-opacity.toml"
+# The provider and model word list moved to the product layer in split step 5. The stack rule
+# keeps the grep mechanism and names this file in its [data] table.
+PROVIDERS_FILE = PRODUCT_DIR + "/contracts/providers.toml"
+ARBITER_BLUEPRINT = "_blueprints/_cross_target.md"
+# Check 11 inputs: the product vocabulary, the module manifest's names and the per-target enforce
+# list. Check 12 reads the manifest and the product feature lock (the stack feature-scope rule
+# keeps the mechanism and names the file in its [data] table). Every path goes through
+# Context.path(), so a STACK_DIR move takes the clean-target list with scripts/.
+VOCABULARY_FILE = PRODUCT_DIR + "/vocabulary.toml"
+# Check 11's phrase table: market, language and feature phrases the app's vocabulary lists as
+# [phrases] hard and weak. A phrase is matched case-insensitively and whole-word: its words may be
+# joined by a camelCase join or separated by one line-internal run of spaces, tabs or punctuation
+# ("-", "_", ".", "/", a Markdown backtick or asterisk run, any other punctuation), and its last
+# word may carry a plural or possessive ending (s, es, 's, ies for y). Hard hits fail, weak hits are
+# only counted. The same matcher also scans every path segment of a published file's name. A
+# product vocabulary that predates the table simply has no phrases, and a table with no hard
+# phrases prints that the phrase scan had no hard phrases.
+VOCABULARY_PHRASES = "phrases"
+# The explicit per-line exemptions for a real stack use the phrase scan cannot tell from the app's
+# word. Each row is (config-relative path, phrase, the line fragment that makes the use real, why).
+# A row covers only the hits of its phrase that lie inside an occurrence of its fragment on that
+# line; a second occurrence elsewhere on the line still fails, and a row that covered no hit in a
+# run is printed as "unused exemption". There is no directory-wide exemption: only stack/examples/
+# (a different product by design) and stack/scripts/ (the checker and its own inputs) stay outside
+# the scan, as the brief says.
+PRODUCT_WORD_EXEMPTIONS = (
+    (
+        "STACK.md",
+        "passive inbox",
+        "`passive_inbox`",
+        "the [passive_inbox] table of product/contracts/privacy.toml is the product seam key the stack names",
+    ),
+    (
+        "_cross_target/folder-structures/contracts/api_presentation.toml",
+        "approvals",
+        "# --- Approval and consent ---",
+        "the agent mechanism's section title (G1 keeps the mechanism's Approval* names)",
+    ),
+    (
+        "_cross_target/design-rules/contracts/model-opacity.toml",
+        "merchant",
+        "merchant_names",
+        "merchant_names is the product seam key the stack must name",
+    ),
+    (
+        "_cross_target/design-rules/contracts/uniffi-contract.toml",
+        "passive inbox",
+        "passive_inbox",
+        "the [passive_inbox] table of product/contracts/privacy.toml is the product seam key the stack names",
+    ),
+    (
+        "_cross_target/design-rules/security/redaction.toml",
+        "passive inbox",
+        "passive_inbox",
+        "the [passive_inbox] table of product/contracts/privacy.toml is the product seam key the stack names",
+    ),
+    (
+        "_cross_target/design-rules/security/security-privacy.toml",
+        "passive inbox",
+        "passive_inbox",
+        "the [passive_inbox] table of product/contracts/privacy.toml is the product seam key the stack names",
+    ),
+    (
+        "kotlin-sdk/design-rules/application/messages/commands.toml",
+        "passive inbox",
+        "passive_inbox",
+        "the [passive_inbox] table of product/contracts/privacy.toml is the product seam key the stack names",
+    ),
+    (
+        "kotlin-sdk/design-rules/application/messages/queries.toml",
+        "passive inbox",
+        "passive_inbox",
+        "the [passive_inbox] table of product/contracts/privacy.toml is the product seam key the stack names",
+    ),
+    (
+        "templates/product/contracts/privacy.toml",
+        "passive inbox",
+        "[passive_inbox]",
+        "the template declares the product seam key the stack names",
+    ),
+    # The boundary checker's self-test builds fake Gradle files from real stack module ids
+    # (`:sdk:agent:api`, `:sdk:device:api`) and a fake feature (`:feature:chat`); the module-name
+    # matcher cannot tell a fixture from generated config, so each fixture line is named here.
+    (
+        "repo-scripts/check_boundaries.sh",
+        "module-name",
+        'include(":sdk:agent:api")',
+        "a check_boundaries self-test fixture, not generated config",
+    ),
+    (
+        "repo-scripts/check_boundaries.sh",
+        "module-name",
+        'include(":sdk:device:api")',
+        "a check_boundaries self-test fixture, not generated config",
+    ),
+    (
+        "repo-scripts/check_boundaries.sh",
+        "module-name",
+        'api(project(":sdk:agent:api"))',
+        "a check_boundaries self-test fixture, not generated config",
+    ),
+    (
+        "repo-scripts/check_boundaries.sh",
+        "module-name",
+        'implementation(project(":sdk:agent:api"))',
+        "a check_boundaries self-test fixture, not generated config",
+    ),
+    (
+        "repo-scripts/check_boundaries.sh",
+        "module-name",
+        'implementation(project(":sdk:device:api"))',
+        "a check_boundaries self-test fixture, not generated config",
+    ),
+    (
+        "repo-scripts/check_boundaries.sh",
+        "module-name",
+        'include(":feature:chat")',
+        "a check_boundaries self-test fixture, not generated config",
+    ),
+    (
+        "repo-scripts/check_boundaries.sh",
+        "module-name",
+        "android/feature/chat/build.gradle.kts",
+        "a check_boundaries self-test fixture, not generated config",
+    ),
+)
+# The app's domain error-code registry and the stack rule's own registry. Check 11 forbids a
+# stack file from naming an app code the stack rule does not also own (S-59); the stack names a
+# product code by role, never by its app-chosen spelling. The worked examples' registries are
+# stack illustration too: a stack snippet may use a library example code, and when the checked
+# app root is that example its own codes are not forbidden.
+APP_ERROR_CODES_FILE = PRODUCT_DIR + "/contracts/error-codes.toml"
+STACK_ERROR_CODES_FILE = ARBITER + "/design-rules/contracts/error-code-registry.toml"
+EXAMPLE_ERROR_CODES = PRODUCT_DIR + "/contracts/error-codes.toml"
+# Check 11's second code guard: a code-shaped literal in a stack file outside stack/examples/.
+# The C form is scanned in the one shape that carries a registry code (`{C_PREFIX}_NATIVE_STATUS_<code>`,
+# the old c-lib form); every other `{C_PREFIX}_*` name is an ABI constant (STATUS_*, LOAN_STATUS_*,
+# ASSERT_*, ...), not a code, so the generic prefix form would only produce false hits.
+CODE_LITERAL_FORMS = (
+    ("ERR_<CODE>", re.compile(r"(?<![A-Za-z0-9_])ERR_(?!CODE_)([A-Z][A-Z0-9_]*[A-Z0-9])(?![A-Za-z0-9_])")),
+    ("ErrorCodes.<CODE>", re.compile(r"(?<![A-Za-z0-9_])ErrorCodes\.([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])")),
+    ('"code": "<CODE>"', re.compile(r'"code"\s*:\s*"([A-Z][A-Z0-9_]*)"')),
+    ('code = "<CODE>"', re.compile(r'(?<![A-Za-z0-9_])code\s*=\s*"([A-Z][A-Z0-9_]*)"')),
+    ("code = '<CODE>'", re.compile(r"(?<![A-Za-z0-9_])code\s*=\s*'([A-Z][A-Z0-9_]*)'")),
+    ('ErrorCode::new("<CODE>")', re.compile(r'ErrorCode::new\("([A-Z][A-Z0-9_]*)"\)')),
+    ('ErrorCode("<CODE>")', re.compile(r'(?<![A-Za-z0-9_])ErrorCode\("([A-Z][A-Z0-9_]*)"\)')),
+    # A message id is a quoted catalog key (`"error.<CODE>"`); a dotted `error.CODE` is a code
+    # attribute access, not a message id.
+    ("error.<CODE>", re.compile(r'"error\.([A-Z][A-Z0-9_]*)"')),
+    (
+        "{C_PREFIX}_NATIVE_STATUS_<CODE>",
+        re.compile(r"\{C_PREFIX\}_NATIVE_STATUS_([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])"),
+    ),
+)
+# A message id is `error.<CODE>`, derived from a code the same file declares: the `code`/`code :`
+# forms (TOML, JSON, TS), `ErrorCodes.<CODE>` and `ERR_<CODE>`. The message id is checked against
+# those declarations, never treated as a second code.
+CODE_DECLARATION_FORMS = (
+    re.compile(r'"code"\s*:\s*"([A-Z][A-Z0-9_]*)"'),
+    re.compile(r'(?<![A-Za-z0-9_])code\s*[=:]\s*"([A-Z][A-Z0-9_]*)"'),
+    re.compile(r"(?<![A-Za-z0-9_])ErrorCodes\.([A-Z][A-Z0-9_]*)(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])ERR_([A-Z][A-Z0-9_]*[A-Z0-9])(?![A-Za-z0-9_])"),
+)
+# The five native statuses of c-lib/design-rules/native/support.toml; a
+# `{C_PREFIX}_NATIVE_STATUS_<name>` in this list is that ABI's own status, not a registry code.
+C_NATIVE_STATUSES = frozenset({"OK", "INVALID_ARGUMENT", "BUFFER_TOO_SMALL", "UNSUPPORTED", "OVERFLOW"})
+MANIFEST_FILE = PRODUCT_DIR + "/product.toml"
+FEATURE_SCOPE_FILE = PRODUCT_DIR + "/features/feature-scope.toml"
+CLEAN_TARGETS_FILE = "scripts/clean_targets.txt"
+# A manifest [[modules]] role: the stack text names the module through a token, and exactly one
+# phase-1 row of the role's target holds it (role -> (target, token)).
+MANIFEST_ROLES = {
+    "worker-contract": ("rust-backend", "{worker_contract_module}"),
+    "permission-module": ("kotlin-sdk", "{permission_module}"),
+    "device-module": ("kotlin-sdk", "{device_module}"),
+    "surface-module": ("kotlin-sdk", "{surface_module}"),
+}
+# A role is meaningful only when the target whose contract it serves is active: the worker
+# contract module exists for python-worker, so a product without that target owes no row.
+MANIFEST_ROLE_REQUIRES = {"worker-contract": "python-worker"}
+
+# Names of other products this app's files must never contain, from the app layer
+# (config/project.toml [naming] forbidden_names). The stack itself names no product
+# (GENERATION.md section 4); an app answers the list, and an empty list is a valid answer.
+FORBIDDEN_NAMES_FILE = "config/project.toml"
+FORBIDDEN_NAMES_TABLE = "naming"
+FORBIDDEN_NAMES_KEY = "forbidden_names"
+
+# Organisation labels too generic to scan for when they appear in kotlin_base_package.
+GENERIC_PACKAGE_LABELS = frozenset({"example", "company", "app", "apps", "android", "mobile"})
+
+# *.toml names a compliance prompt may spell that are repo files, not config files.
+REPO_TOML_NAMES = frozenset({
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "config.toml",
+    "nextest.toml",
+    "dependency-owners.toml",
+    "libs.versions.toml",
+    "uniffi.toml",
+    "cbindgen.toml",
+    "clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "deny.toml",
+    "taplo.toml",
+    "pyproject.toml",
+    "ruff.toml",
+    "project-config.toml",
+})
+# First path segments that mark a repo path (code), not a config path.
+REPO_TOP_DIRS = frozenset({
+    "backend", "sdk", "android", "contracts", "c", "workers", "ios", "src", "crates", "tests",
+    "configs", "migrations", "xtask", "fuzz", ".cargo", ".config", "gradle", "build-logic",
+    "app", "feature", "core", "scripts",
+})
+
+IGNORED_FILE_NAMES = frozenset({".DS_Store", ".gitkeep", ".meta.json"})
+IGNORED_DIR_NAMES = frozenset({"__pycache__", ".git"})
+
+# Resolution states.
+OK, PENDING, MISSING, OUTSIDE = "ok", "pending", "missing", "outside"
+FILE, DIR = "file", "dir"
+
+DEFAULT_LIMIT = 20
+
+
+def plural(count, word, many=None):
+    """'1 entry', '3 entries': the count with the right form of the word."""
+    return "%d %s" % (count, word if count == 1 else (many or word + "s"))
+
+
+# TOML 1.1 draft constructs that Python 3.15's tomllib accepts and Python
+# 3.12/3.14's rejects.  The scan below is deliberately independent of tomllib:
+# a newer interpreter must not make an invalid file pass.
+TOML10_NEWLINE = "TOML 1.0 only: an inline table stays on one line"
+TOML10_TRAILING = "TOML 1.0 only: an inline table has no trailing comma"
+TOML10_ESCAPE_E = r"TOML 1.0 only: the \e escape is not allowed (use \u001b)"
+TOML10_ESCAPE_X = r"TOML 1.0 only: the \xHH escape is not allowed (use \u00HH)"
+TOML10_TIME = "TOML 1.0 only: a time needs seconds (write HH:MM:00)"
+TOML10_HEX = frozenset("0123456789abcdefABCDEF")
+# A local time or a date-time's time, without a sign (a sign is a UTC offset)
+# and without the optional seconds of a 1.0 time (12:30:05).
+TOML10_SHORT_TIME = re.compile(r"(?<![\d:+\-])(?:[01]\d|2[0-3]):[0-5]\d(?![\d:])")
+
+
+def strict_toml10_findings(text):
+    """(line, message) for each TOML 1.1-only construct in text.
+
+    Strings (basic, literal and both multi-line forms) and comments are
+    skipped, so braces in a code sample are not inline tables.  Arrays may
+    span lines in TOML 1.0; an inline table may not, including one nested in a
+    multi-line array.
+    """
+    findings = []
+    masked = list(text)
+    n = len(text)
+
+    def add(pos, message):
+        findings.append((text.count("\n", 0, pos) + 1, message))
+
+    def blank(start, end):
+        for k in range(start, end):
+            masked[k] = "\n" if text[k] == "\n" else " "
+
+    def skip_escape(pos):
+        nxt = text[pos + 1 : pos + 2]
+        if nxt == "e":
+            add(pos, TOML10_ESCAPE_E)
+        elif nxt == "x":
+            digits = text[pos + 2 : pos + 4]
+            if len(digits) == 2 and all(c in TOML10_HEX for c in digits):
+                add(pos, TOML10_ESCAPE_X)
+
+    stack = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            for frame in stack:
+                if not frame[1]:
+                    frame[1] = True
+                    add(frame[0], TOML10_NEWLINE)
+            masked[i] = "\n"
+            i += 1
+            continue
+        if ch == "#":
+            end = text.find("\n", i)
+            if end == -1:
+                end = n
+            blank(i, end)
+            i = end
+            continue
+        if ch == '"':
+            start = i
+            if text.startswith('"""', i):
+                i += 3
+                while i < n:
+                    if text[i] == "\\":
+                        skip_escape(i)
+                        i += 2
+                        continue
+                    if text.startswith('"""', i):
+                        run = 3
+                        while run < 5 and i + run < n and text[i + run] == '"':
+                            run += 1
+                        i += run
+                        break
+                    i += 1
+            else:
+                i += 1
+                while i < n:
+                    if text[i] == "\\":
+                        skip_escape(i)
+                        i += 2
+                        continue
+                    if text[i] == '"':
+                        i += 1
+                        break
+                    if text[i] == "\n":
+                        break
+                    i += 1
+            blank(start, i)
+            continue
+        if ch == "'":
+            start = i
+            if text.startswith("'''", i):
+                end = text.find("'''", i + 3)
+                if end == -1:
+                    i = n
+                else:
+                    run = 3
+                    while run < 5 and end + run < n and text[end + run] == "'":
+                        run += 1
+                    i = end + run
+            else:
+                i += 1
+                while i < n:
+                    if text[i] == "'":
+                        i += 1
+                        break
+                    if text[i] == "\n":
+                        break
+                    i += 1
+            blank(start, i)
+            continue
+        masked[i] = ch
+        if ch == "{":
+            stack.append([i, False, "", i])
+            if len(stack) > 1:
+                stack[-2][2] = "{"
+                stack[-2][3] = i
+        elif ch == "}":
+            if stack:
+                frame = stack.pop()
+                if frame[2] == ",":
+                    add(frame[3], TOML10_TRAILING)
+                if stack:
+                    stack[-1][2] = "}"
+                    stack[-1][3] = i
+        elif not ch.isspace() and stack:
+            stack[-1][2] = ch
+            stack[-1][3] = i
+        i += 1
+
+    for match in TOML10_SHORT_TIME.finditer("".join(masked)):
+        add(match.start(), TOML10_TIME)
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Results
+# ---------------------------------------------------------------------------
+
+
+class Result:
+    """The outcome of one check: a one-line summary plus the findings behind it."""
+
+    def __init__(self, name):
+        self.name = name
+        self.summary = ""
+        self.failures = []
+        self.pending = []
+        self.notes = []
+        # Check 19's report-mode findings: listed, counted, and never a failure.
+        self.findings = []
+
+    @property
+    def passed(self):
+        return not self.failures
+
+
+# ---------------------------------------------------------------------------
+# Loading the tree
+# ---------------------------------------------------------------------------
+
+
+class Context:
+    """Everything the checks share: the file list, the targets, the parsed TOML.
+
+    config_root is the .code-generation-config folder: it always holds stack/. app_root holds
+    config/ and product/; it defaults to config_root and --app-root moves it (the example check
+    passes one of stack/examples/<name>). A root-anchored reference and Context.path() route
+    config/ and product/ to app_root and every other path to config_root, so stack/ never moves.
+    """
+
+    def __init__(self, config_root, app_root=None, stack_root=None):
+        self.config_root = config_root
+        self.root_str = os.path.abspath(str(config_root))
+        self._stack_root = (
+            Path(os.path.abspath(str(stack_root)))
+            if stack_root is not None
+            else (config_root / STACK_DIR)
+        )
+        self.stack_root_str = os.path.abspath(str(self._stack_root))
+        self.split_stack_root = (stack_root is not None) or (
+            self.stack_root_str != os.path.abspath(os.path.join(self.root_str, STACK_DIR))
+        )
+        self.app_root = (
+            Path(os.path.abspath(str(app_root))) if app_root is not None else config_root
+        )
+        self.app_root_str = os.path.abspath(str(self.app_root))
+        self.split_app_root = (self.app_root_str != self.root_str) or self.split_stack_root
+        self.examples_root = os.path.abspath(os.path.join(self.stack_root_str, EXAMPLES_DIR))
+        self.app_is_example = is_inside(self.app_root_str, self.examples_root)
+        if self.split_stack_root:
+            stack_files = walk_files(self._stack_root, exclude=self.app_root_str)
+            legacy_stack = os.path.join(self.app_root_str, STACK_DIR)
+            app_files = walk_files(self.app_root, exclude=legacy_stack)
+            self.files = stack_files + app_files
+        elif self.split_app_root:
+            # The config root still holds the default app layer (its own config/ and product/).
+            # --app-root replaces that layer, so only stack/ and the other stack files come from
+            # the config root; walking its config/ or product/ would merge two apps into one.
+            default_app = tuple(
+                os.path.join(self.root_str, name) for name in (CONFIG_DIR, PRODUCT_DIR)
+            )
+            stack_files = [
+                path
+                for path in walk_files(config_root, exclude=self.app_root_str)
+                if not any(is_inside(os.path.abspath(str(path)), root) for root in default_app)
+            ]
+            self.files = stack_files + walk_files(self.app_root)
+        else:
+            self.files = walk_files(config_root)
+        if self.app_is_example:
+            # Check 18 runs one example at a time. Every other example's config/ and product/
+            # layer is another product's answers, not stack text: drop it so two examples never
+            # read each other's ledger, vocabulary or provider rows. The checked example's own
+            # files were just added and stay.
+            examples_prefix = self.examples_root + os.sep
+            self.files = [
+                path
+                for path in self.files
+                if not (
+                    os.path.abspath(str(path)).startswith(examples_prefix)
+                    and not is_inside(os.path.abspath(str(path)), self.app_root_str)
+                )
+            ]
+        self.by_top = {}
+        for path in self.files:
+            self.by_top.setdefault(self.rel(path).split("/", 1)[0], []).append(path)
+        self.toml = {}
+        self.toml_errors = {}
+        for path in self.files:
+            if path.suffix == ".toml":
+                try:
+                    text = path.read_text(encoding="utf-8")
+                    self.toml[path] = tomllib.loads(text)
+                    # Python 3.15's tomllib accepts TOML 1.1; a file that only
+                    # parses there must still fail the TOML 1.0 contract.
+                    strict = strict_toml10_findings(text)
+                    if strict:
+                        self.toml_errors[path] = "; ".join(
+                            "line %d: %s" % finding for finding in strict
+                        )
+                except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError) as exc:
+                    self.toml_errors[path] = str(exc)
+        # The target registry once _cross_target is generated (L-110); the built-in lists before.
+        self.registry = registry_rows(self.toml.get(self.path(REGISTRY_FILE)))
+        if self.registry is None:
+            self.targets, self.mirror_targets = BUILTIN_TARGETS, BUILTIN_MIRROR_TARGETS
+        else:
+            active = [t for t, row in self.registry.items() if row_field(row, "status") == "active"]
+            self.targets = (ARBITER,) + tuple(t for t in active if t != ARBITER)
+            self.mirror_targets = tuple(
+                t for t in self.targets if row_field(self.registry.get(t), "mirror") is True
+            )
+        self.generated = {t: bool(self.by_top.get(t)) for t in self.targets}
+        self.repo_top_dirs = REPO_TOP_DIRS | registry_top_dirs(self.registry)
+        self._basenames = {}
+
+    def path(self, relative):
+        """The physical path of a config-relative path, through the layout helper."""
+        value = str(relative)
+        if value.startswith(ROOT_ANCHOR):
+            value = value[len(ROOT_ANCHOR):]
+        first = value.split("/", 1)[0]
+        if first in (CONFIG_DIR, PRODUCT_DIR):
+            return self.app_root / value
+        if STACK_DIR and (value == STACK_DIR or value.startswith(STACK_DIR + "/")):
+            value = value[len(STACK_DIR):].lstrip("/")
+        return self._stack_root / value if value else self._stack_root
+
+    @property
+    def stack_root(self):
+        """The folder the target folders, stack/_blueprints/ and stack/scripts/ live in."""
+        return self._stack_root
+
+    def rel(self, path):
+        """The logical path relative to the config root, with STACK_DIR removed."""
+        absolute = os.path.abspath(str(path))
+        if self.split_app_root and is_inside(absolute, self.app_root_str):
+            rel = Path(os.path.relpath(absolute, self.app_root_str)).as_posix()
+            return "" if rel == "." else rel
+        if is_inside(absolute, self.stack_root_str):
+            rel = Path(os.path.relpath(absolute, self.stack_root_str)).as_posix()
+            return "" if rel == "." else rel
+        relative = Path(os.path.relpath(absolute, self.root_str)).as_posix()
+        if STACK_DIR:
+            if relative == STACK_DIR:
+                return ""
+            prefix = STACK_DIR + "/"
+            if relative.startswith(prefix):
+                return relative[len(prefix):]
+        return relative
+
+    def generated_targets(self):
+        return [t for t in self.targets if self.generated[t]]
+
+    def later_targets(self):
+        """Registered targets with status later (no config folder yet)."""
+        if self.registry is None:
+            return []
+        return [t for t, row in self.registry.items() if row_field(row, "status") == "later"]
+
+    def target_of(self, path):
+        """The target folder a path falls in, or None."""
+        first = self.rel(path).split("/", 1)[0]
+        return first if first in self.targets else None
+
+    def override_target_of(self, path):
+        """(target, path under the target) for a product override, or (None, None)."""
+        relative = self.rel(path)
+        prefix = OVERRIDES_DIR + "/"
+        if not relative.startswith(prefix):
+            return None, None
+        parts = relative[len(prefix):].split("/")
+        if len(parts) < 2 or not parts[0] or not "/".join(parts[1:]):
+            return None, None
+        return parts[0], "/".join(parts[1:])
+
+    def override_tomls(self, target=None):
+        """Parsed override TOMLs as (path, data, target, path under the target)."""
+        found = []
+        for path, data in sorted(self.toml.items()):
+            owner, relative = self.override_target_of(path)
+            if owner is None or (target is not None and owner != target):
+                continue
+            found.append((path, data, owner, relative))
+        return found
+
+    def override_files(self, target):
+        """Every file under one target's override folder."""
+        prefix = OVERRIDES_DIR + "/" + target + "/"
+        return [p for p in self.files if self.rel(p).startswith(prefix)]
+
+    def tomls_under(self, prefix):
+        """Parsed TOML files whose config-root path starts with prefix."""
+        return [(p, d) for p, d in sorted(self.toml.items()) if self.rel(p).startswith(prefix)]
+
+    def target_tomls(self):
+        """Parsed TOML files inside the target folders, overrides as part of their target."""
+        stack = [(p, d) for p, d in sorted(self.toml.items()) if self.target_of(p)]
+        overrides = [
+            (p, d) for p, d, owner, _ in self.override_tomls() if owner in self.targets
+        ]
+        return sorted(stack + overrides)
+
+    def basename_index(self, target):
+        """Map file name -> paths for every file of one target folder."""
+        if target not in self._basenames:
+            index = {}
+            for path in self.by_top.get(target, []):
+                index.setdefault(path.name, []).append(path)
+            self._basenames[target] = index
+        return self._basenames[target]
+
+    def inside(self, path):
+        """True when the path stays inside the config root, stack root or app root, without touching disk."""
+        candidate = os.path.abspath(str(path))
+        return (
+            is_inside(candidate, self.root_str)
+            or is_inside(candidate, self.stack_root_str)
+            or is_inside(candidate, self.app_root_str)
+        )
+
+    def classify(self, path, kind):
+        """ok, pending (inside a target folder not generated yet), missing, or outside."""
+        if not self.inside(path):
+            return OUTSIDE
+        if os.path.islink(str(path)):
+            return MISSING
+        exists = path.is_file() if kind == FILE else path.is_dir()
+        if exists:
+            return OK
+        target = self.target_of(path)
+        if target is not None and not self.generated[target]:
+            return PENDING
+        return MISSING
+
+
+def registry_rows(data):
+    """The [targets] table of the registry file (id -> row), or None when there is none."""
+    if isinstance(data, dict) and isinstance(data.get("targets"), dict):
+        return data["targets"]
+    return None
+
+
+def row_field(row, key):
+    """One field of a registry row, or None when the row is not a table."""
+    return row.get(key) if isinstance(row, dict) else None
+
+
+def root_entry(root):
+    """The repo-root entry a registry root starts with: 'contracts/' or 'Justfile'."""
+    first = root.split("/", 1)[0]
+    return first + "/" if "/" in root else first
+
+
+def registry_top_dirs(registry):
+    """First path segments of the registry's folder roots: repo paths, not config paths."""
+    found = set()
+    for row in (registry or {}).values():
+        roots = row_field(row, "roots")
+        for root in roots if isinstance(roots, list) else []:
+            if isinstance(root, str) and "/" in root:
+                found.add(root.split("/", 1)[0])
+    return frozenset(found)
+
+
+def is_inside(candidate, root):
+    """True when candidate is root or below it, without touching disk."""
+    try:
+        return os.path.commonpath([candidate, root]) == root
+    except ValueError:
+        return False
+
+
+def realpath_inside(path, root):
+    """True when path's real path stays inside root's real path.
+
+    Containment is checked on the resolved path, so a symbolic link anywhere in the path (a
+    linked parent directory included) cannot carry a read outside its root. The consumers that
+    resolve an app or plan path check this before touching disk."""
+    return is_inside(os.path.realpath(str(path)), os.path.realpath(str(root)))
+
+
+def in_example_app_layer(path, stack_root, app_root=None):
+    """True for stack/examples/<name>/{config,product}/...: an example's app layer, not stack text.
+
+    The path is physically under stack/, but it holds the example's own identity and product
+    answers, so the stack-wide citation and marker scans leave it to check 18, which runs with
+    the example's own ledger. When the checked app root is that same example (check 18's
+    sub-run), its own layer is the app being checked, not foreign stack text: pass its absolute
+    path as app_root and it is not skipped.
+    """
+    root = os.path.join(os.path.abspath(str(stack_root)), EXAMPLES_DIR) + os.sep
+    absolute = os.path.abspath(str(path))
+    if not absolute.startswith(root):
+        return False
+    if app_root is not None and is_inside(absolute, app_root):
+        return False
+    parts = absolute[len(root):].split(os.sep)
+    return len(parts) >= 2 and parts[1] in (CONFIG_DIR, PRODUCT_DIR)
+
+
+def walk_files(top, exclude=None):
+    """Every regular file under top, sorted, without following symbolic links.
+
+    exclude is an absolute directory to leave out of the walk: --app-root can sit inside the
+    config root (stack/examples/<name>), and its config/ and product/ must not also appear as
+    stack files under examples/.
+    """
+    found = []
+    if not top.is_dir():
+        return found
+    skipped = os.path.abspath(str(exclude)) if exclude is not None else None
+    if skipped is not None and os.path.abspath(str(top)) == skipped:
+        return found
+    top_abs = os.path.abspath(str(top))
+    cli_dirs = {
+        os.path.join(top_abs, "cli"),
+        os.path.join(top_abs, STACK_DIR, "cli"),
+    }
+    for dirpath, dirnames, filenames in os.walk(str(top), followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in IGNORED_DIR_NAMES
+            and not (d == "target" and os.path.abspath(dirpath) in cli_dirs)
+            and not os.path.islink(os.path.join(dirpath, d))
+            and (
+                skipped is None
+                or os.path.abspath(os.path.join(dirpath, d)) != skipped
+            )
+        )
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if name in IGNORED_FILE_NAMES or os.path.islink(full):
+                continue
+            found.append(Path(full))
+    return found
+
+
+def resolve(ctx, base_dir, value):
+    """Resolve a reference: root-anchored through the layout helper, otherwise from base_dir."""
+    if value.startswith(ROOT_ANCHOR):
+        joined = str(ctx.path(value))
+    else:
+        joined = os.path.join(str(base_dir), value)
+    return Path(os.path.normpath(joined))
+
+
+def find_key(obj, key, trail=()):
+    """Yield (dotted location, value) for every occurrence of key at any depth."""
+    if isinstance(obj, dict):
+        for name, value in obj.items():
+            if name == key:
+                yield ".".join(trail + (name,)), value
+            yield from find_key(value, key, trail + (name,))
+    elif isinstance(obj, list):
+        for index, value in enumerate(obj):
+            yield from find_key(value, key, trail + ("[%d]" % index,))
+
+
+def read_text(path):
+    """The file's text, or None when it is not UTF-8 text."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError):
+        return None
+
+
+def state_note(state, ctx, path):
+    if state == OUTSIDE:
+        return "resolves outside the config root"
+    if state == PENDING:
+        return "points into %s/, not generated yet" % ctx.target_of(path)
+    return "does not exist"
+
+
+# ---------------------------------------------------------------------------
+# Check 1: every TOML file parses
+# ---------------------------------------------------------------------------
+
+
+def check_toml_parse(ctx):
+    result = Result("toml-parse")
+    counts = {}
+    for path in ctx.files:
+        if path.suffix == ".toml":
+            top = ctx.rel(path).split("/", 1)[0]
+            counts[top] = counts.get(top, 0) + 1
+    for path, message in sorted(ctx.toml_errors.items()):
+        result.failures.append("%s: %s" % (ctx.rel(path), message))
+    total = sum(counts.values())
+    spread = ", ".join("%s %d" % (k, counts[k]) for k in sorted(counts))
+    if result.failures:
+        result.summary = "%d of %s fail to parse" % (len(result.failures), plural(total, "TOML file"))
+    else:
+        result.summary = "%s parse (%s)" % (plural(total, "TOML file"), spread or "none found")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 2: inherit_from / must_read citations
+# ---------------------------------------------------------------------------
+
+
+def check_citations(ctx):
+    result = Result("citations")
+    total = resolved = optional = 0
+    # An inactive target may keep its stack folder; its own files are not scanned
+    # (split record §3.2). A citation from an active target into that folder still
+    # resolves, because the folder stays in stack/.
+    active = active_targets(ctx)
+    for path, data in ctx.target_tomls():
+        owner = ctx.override_target_of(path)[0] or ctx.target_of(path)
+        if active is not None and owner is not None and owner not in active:
+            continue
+        for key in ("inherit_from", "must_read"):
+            for where, value in find_key(data, key):
+                entries = value if isinstance(value, list) else [value]
+                for entry in entries:
+                    total += 1
+                    if not isinstance(entry, str):
+                        result.failures.append(
+                            "%s: %s holds a %s, not a path string"
+                            % (ctx.rel(path), where, type(entry).__name__)
+                        )
+                        continue
+                    if not entry.endswith(".toml"):
+                        result.failures.append(
+                            '%s: %s entry "%s" is not a .toml path (a bare rule_id or half '
+                            "path; _cross_target.md section 7.2 citation form)"
+                            % (ctx.rel(path), where, entry)
+                        )
+                        continue
+                    target = resolve(ctx, path.parent, entry)
+                    state = ctx.classify(target, FILE)
+                    if state == OK:
+                        resolved += 1
+                    elif entry.startswith(ROOT_ANCHOR + PRODUCT_DIR + "/overrides/"):
+                        # A stack rule may name the product's own override rule, but a new app
+                        # need not have one: product/overrides/ is the product layer's and may be
+                        # empty (check 15 passes with no overrides). The citation is optional.
+                        optional += 1
+                    elif state == PENDING:
+                        result.pending.append(
+                            '%s: %s "%s" %s' % (ctx.rel(path), where, entry, state_note(state, ctx, target))
+                        )
+                    else:
+                        result.failures.append(
+                            '%s: %s "%s" %s' % (ctx.rel(path), where, entry, state_note(state, ctx, target))
+                        )
+    # None versus N/A has one definition, cross-language-comments.toml [none_vs_na]. Each
+    # target's copy is a citation plus [local_notes] and [example]: a copy that restates a
+    # meaning, a rule or the validation has drifted from the one definition (X-22).
+    definition = ctx.path(ARBITER + "/design-rules/comments/cross-language-comments.toml")
+    copies = 0
+    for target in ctx.generated_targets():
+        for path, data in ctx.tomls_under(target + "/"):
+            if path.name != "none-vs-na.toml":
+                continue
+            copies += 1
+            cross_cutting = data.get("cross_cutting")
+            must_read = cross_cutting.get("must_read") if isinstance(cross_cutting, dict) else None
+            entries = must_read if isinstance(must_read, list) else [must_read]
+            if not any(
+                isinstance(entry, str) and resolve(ctx, path.parent, entry) == definition
+                for entry in entries
+            ):
+                result.failures.append(
+                    "%s: does not cite %s, the one None-versus-N/A definition (X-22)"
+                    % (ctx.rel(path), ctx.rel(definition))
+                )
+            restated = sorted(set(data) - {"cross_cutting", "local_notes", "example"})
+            if restated:
+                result.failures.append(
+                    "%s: restates the shared None-versus-N/A rule in %s; the copy keeps only "
+                    "[cross_cutting] must_read, [local_notes] and [example] (X-22)"
+                    % (ctx.rel(path), ", ".join(restated))
+                )
+            if not isinstance(data.get("local_notes"), dict) or not data["local_notes"]:
+                result.failures.append("%s: [local_notes] is missing or empty" % ctx.rel(path))
+    if copies:
+        result.notes.append(
+            "%d none-vs-na copies cite the one definition and keep only [local_notes]" % copies
+        )
+    if total == 0:
+        result.summary = "no inherit_from or must_read entries in the generated folders"
+    else:
+        result.summary = "%s: %d resolve" % (
+            plural(total, "inherit_from/must_read entry", "inherit_from/must_read entries"),
+            resolved,
+        )
+        if optional:
+            result.summary += ", %d optional product override(s)" % optional
+        if result.pending:
+            result.summary += ", %d pending" % len(result.pending)
+        if result.failures:
+            result.summary += ", %d fail" % len(result.failures)
+    if optional:
+        result.notes.append(
+            "%d citation(s) name product/overrides/ files, which a product may omit"
+            % optional
+        )
+    note = inactive_note(ctx, active, ctx.generated_targets())
+    if note:
+        result.notes.append(note)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 3: comment_structure_ref resolves to a folder
+# ---------------------------------------------------------------------------
+
+
+def comment_ref_candidates(ctx, decl, value):
+    """The folders a comment_structure_ref may name, in the order they are tried."""
+    target = ctx.target_of(decl)
+    target_dir = ctx.path(target)
+    if value.startswith(ROOT_ANCHOR):
+        return [resolve(ctx, target_dir, value)]
+    candidates = [resolve(ctx, target_dir, value)]
+    parts = decl.relative_to(target_dir).parts
+    # code-structures/{lang}/{group}/_template/...: the short form "comment-structures/{layer}/
+    # {category}/" resolves under the declaring template's own {group}/_template/ segment.
+    if (
+        len(parts) >= 4
+        and parts[0] == "code-structures"
+        and parts[3] == "_template"
+        and value.startswith("comment-structures/")
+        and "/_template/" not in value
+    ):
+        rest = value[len("comment-structures/"):]
+        candidates.append(resolve(ctx, target_dir, "comment-structures/%s/_template/%s" % (parts[2], rest)))
+    return candidates
+
+
+def check_comment_refs(ctx):
+    result = Result("comment-refs")
+    total = resolved = 0
+    active = active_targets(ctx)
+    targets = [t for t in ctx.generated_targets() if active is None or t in active]
+    for target in targets:
+        for path, data in ctx.tomls_under(target + "/code-structures/"):
+            for where, value in find_key(data, "comment_structure_ref"):
+                total += 1
+                if not isinstance(value, str):
+                    result.failures.append("%s: %s is not a string" % (ctx.rel(path), where))
+                    continue
+                candidates = comment_ref_candidates(ctx, path, value)
+                states = [ctx.classify(c, DIR) for c in candidates]
+                if OK in states:
+                    resolved += 1
+                elif any(ctx.inside(c) and c.is_file() for c in candidates):
+                    result.failures.append(
+                        '%s: %s "%s" names a file, not a folder' % (ctx.rel(path), where, value)
+                    )
+                elif PENDING in states:
+                    result.pending.append(
+                        '%s: %s "%s" points into a folder not generated yet' % (ctx.rel(path), where, value)
+                    )
+                else:
+                    tried = ", ".join(ctx.rel(c) + "/" for c in candidates if ctx.inside(c))
+                    result.failures.append(
+                        '%s: %s "%s" does not resolve to a folder (tried %s)'
+                        % (ctx.rel(path), where, value, tried or "nothing inside the config root")
+                    )
+    if total == 0:
+        result.summary = "no comment_structure_ref in the generated code-structures"
+    else:
+        result.summary = "%s: %d resolve to folders" % (plural(total, "comment_structure_ref value"), resolved)
+        if result.pending:
+            result.summary += ", %d pending" % len(result.pending)
+        if result.failures:
+            result.summary += ", %d fail" % len(result.failures)
+    note = inactive_note(ctx, active, ctx.generated_targets())
+    if note:
+        result.notes.append(note)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 4: rule_id uniqueness
+# ---------------------------------------------------------------------------
+
+
+def collect_rule_id(ctx, path, data, problems):
+    """Record one file's [metadata] rule_id in a caller's map, or a finding about a bad value."""
+    metadata = data.get("metadata")
+    if not isinstance(metadata, dict) or "rule_id" not in metadata:
+        return None
+    rule_id = metadata["rule_id"]
+    if not isinstance(rule_id, str) or not rule_id.strip():
+        problems.append("%s: [metadata] rule_id is not a non-empty string" % ctx.rel(path))
+        return None
+    return rule_id
+
+
+def collect_rule_ids(ctx, target):
+    """Map rule_id -> files for one target, stack design-rules/ and product overrides alike."""
+    ids = {}
+    problems = []
+    for path, data in ctx.tomls_under(target + "/design-rules/"):
+        rule_id = collect_rule_id(ctx, path, data, problems)
+        if rule_id is not None:
+            ids.setdefault(rule_id, []).append(path)
+    # An override is part of its target (split record §2.4); a folder-structures
+    # override may carry a rule_id too, which is what check 15 requires of every override.
+    for path, data, owner, _ in ctx.override_tomls(target):
+        rule_id = collect_rule_id(ctx, path, data, problems)
+        if rule_id is not None:
+            ids.setdefault(rule_id, []).append(path)
+    return ids, problems
+
+
+def check_rule_ids(ctx):
+    result = Result("rule-ids")
+    per_target = {}
+    active = active_targets(ctx)
+    for target in ctx.generated_targets():
+        if active is not None and target not in active:
+            continue
+        ids, problems = collect_rule_ids(ctx, target)
+        per_target[target] = ids
+        result.failures.extend(problems)
+        for rule_id, paths in sorted(ids.items()):
+            if len(paths) > 1:
+                result.failures.append(
+                    '%s: rule_id "%s" is declared %d times: %s'
+                    % (target, rule_id, len(paths), ", ".join(ctx.rel(p) for p in paths))
+                )
+    if ctx.generated[ARBITER]:
+        arbiter_ids = per_target.get(ARBITER, {})
+        for target, ids in per_target.items():
+            if target == ARBITER:
+                continue
+            for rule_id in sorted(set(ids) & set(arbiter_ids)):
+                result.failures.append(
+                    '%s: rule_id "%s" reuses a _cross_target rule_id (%s); a target cites the '
+                    "arbiter's rule by path and names its own file differently (rust-backend D29)"
+                    % (target, rule_id, ctx.rel(per_target[target][rule_id][0]))
+                )
+        cross = "no target reuses a _cross_target rule_id"
+    else:
+        cross = "reuse of _cross_target rule_ids pending (_cross_target not generated yet)"
+    count = sum(len(ids) for ids in per_target.values())
+    scope = "%s in %s" % (plural(count, "rule_id"), plural(len(per_target), "folder"))
+    if result.failures:
+        result.summary = "%s (%s)" % (plural(len(result.failures), "rule_id problem"), scope)
+    else:
+        result.summary = "%s, unique per folder; %s" % (scope, cross)
+    note = inactive_note(ctx, active, ctx.generated_targets())
+    if note:
+        result.notes.append(note)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 5: compliance-prompt rows map to rule files
+# ---------------------------------------------------------------------------
+
+TOML_MENTION = re.compile(r"(?<![\w./{}<>*-])([\w./{}<>*-]*\.toml)(?![\w])")
+SEPARATOR_CELL = re.compile(r"^:?-{3,}:?$")
+
+
+def split_row(line):
+    """Split a Markdown table row on unescaped pipes."""
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not text.endswith("\\|"):
+        text = text[:-1]
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", text)]
+
+
+def rule_tables(text):
+    """Yield (line number, cells) for every body row of a table whose first header is Rule ID."""
+    in_table = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.lstrip().startswith("|"):
+            in_table = False
+            continue
+        cells = split_row(line)
+        first = cells[0].strip("`* ").lower() if cells else ""
+        if first == "rule id":
+            in_table = True
+            continue
+        if not in_table or all(SEPARATOR_CELL.match(c) for c in cells if c):
+            continue
+        yield number, cells
+
+
+def normalise_row_id(cell):
+    text = cell.replace("`", "").replace("*", "").strip()
+    return re.sub(r"\s*\(.*\)\s*$", "", text).strip()
+
+
+def design_rule_folder_names(ctx, target):
+    names = set()
+    base = target + "/design-rules/"
+    for path in ctx.by_top.get(target, []):
+        relative = ctx.rel(path)
+        if relative.startswith(base):
+            names.update(relative[len(base):].split("/")[:-1])
+    override_base = OVERRIDES_DIR + "/" + target + "/design-rules/"
+    for path in ctx.override_files(target):
+        relative = ctx.rel(path)
+        if relative.startswith(override_base):
+            names.update(relative[len(override_base):].split("/")[:-1])
+    return names
+
+
+def mention_state(ctx, target, mention):
+    """Resolve a *.toml name a compliance prompt spells: ok, pending, skip or missing."""
+    if any(ch in mention for ch in "{}<>*") or mention.startswith("/"):
+        return "skip"
+    name = mention.rsplit("/", 1)[-1]
+    first = mention.split("/", 1)[0]
+    target_dir = ctx.path(target)
+    arbiter_dir = ctx.path(ARBITER)
+    candidates = []
+    if mention.startswith(ROOT_ANCHOR):
+        candidates.append(resolve(ctx, target_dir, mention))
+    elif first in ctx.targets or first in (CONFIG_DIR, PRODUCT_DIR, STACK_DIR):
+        # config/ and product/ are per-app layers at the config root; a product path in a
+        # prompt names a data file such as product/contracts/privacy.toml. A path a prompt
+        # already spells with stack/ is physical, so ctx.path() returns it unchanged.
+        candidates.append(ctx.path(mention))
+    else:
+        bases = [target_dir] + [target_dir / s for s in SUBFOLDERS]
+        code_dir = target_dir / "code-structures"
+        if code_dir.is_dir():
+            bases += [code_dir / d for d in sorted(os.listdir(str(code_dir))) if (code_dir / d).is_dir()]
+        bases += [arbiter_dir] + [arbiter_dir / s for s in SUBFOLDERS]
+        candidates += [resolve(ctx, b, mention) for b in bases]
+        if "/" not in mention:
+            candidates += ctx.basename_index(target).get(name, [])
+            candidates += ctx.basename_index(ARBITER).get(name, [])
+    states = [ctx.classify(c, FILE) for c in candidates]
+    if OK in states:
+        return OK
+    if name in REPO_TOML_NAMES or first in ctx.repo_top_dirs:
+        return "skip"
+    if mention.startswith((ROOT_ANCHOR + PRODUCT_DIR + "/overrides/", PRODUCT_DIR + "/overrides/")):
+        # A product override is optional: a new app may ship none (check 15), while the stack
+        # prompt still names this app's file. It is not a missing stack file.
+        return "skip"
+    if PENDING in states or not ctx.generated[ARBITER]:
+        return PENDING
+    return MISSING
+
+
+def compliance_prompt_files(ctx, target):
+    """The stack prompt files of one target plus its product compliance file, if any."""
+    prompts = [
+        p for p in ctx.by_top.get(target, [])
+        if ctx.rel(p).startswith(target + "/" + COMPLIANCE_DIR + "/") and p.suffix == ".md"
+    ]
+    product = ctx.path(PRODUCT_COMPLIANCE_DIR + "/" + target + ".md")
+    if product.is_file() and not os.path.islink(str(product)):
+        prompts.append(product)
+    return prompts
+
+
+def compliance_row_ids(ctx, target):
+    """Every rule-id cell in the target's stack and product compliance tables."""
+    ids = set()
+    for prompt in compliance_prompt_files(ctx, target):
+        for _, cells in rule_tables(read_text(prompt) or ""):
+            ids.add(normalise_row_id(cells[0]))
+    return ids
+
+
+def product_compliance_row_ids(ctx, target):
+    """Every rule-id cell in product/compliance/<target>.md only (check 15's requirement)."""
+    ids = set()
+    prompt = ctx.path(PRODUCT_COMPLIANCE_DIR + "/" + target + ".md")
+    if prompt.is_file() and not os.path.islink(str(prompt)):
+        for _, cells in rule_tables(read_text(prompt) or ""):
+            ids.add(normalise_row_id(cells[0]))
+    return ids
+
+
+def product_active_targets(ctx):
+    """The registry ids product.toml [targets] active names, or None when it is unusable."""
+    data = ctx.toml.get(ctx.path(MANIFEST_FILE))
+    if not isinstance(data, dict):
+        return None
+    targets = data.get("targets")
+    active = str_list(targets.get("active")) if isinstance(targets, dict) else None
+    return set(active) if active is not None else None
+
+
+def active_targets(ctx):
+    """The targets a check scans: product.toml [targets] active plus the arbiter, or None.
+
+    None means product.toml is missing or unusable; checks then behave as before the split and
+    count every registered target. The arbiter is always active (_cross_target.md section 7.2.1,
+    L-110) even when the active list omits it."""
+    active = product_active_targets(ctx)
+    return None if active is None else active | {ARBITER}
+
+
+def inactive_note(ctx, active, targets):
+    """One note naming the generated targets a check skipped, or None when it skipped none."""
+    if active is None:
+        return None
+    skipped = [t for t in targets if ctx.generated[t] and t not in active]
+    if not skipped:
+        return None
+    return "skipped %s not in %s/product.toml [targets] active: %s" % (
+        plural(len(skipped), "inactive target"),
+        PRODUCT_DIR,
+        ", ".join(skipped),
+    )
+
+
+FIXED_ROOT_CLAIM = re.compile(
+    r"Roots:\s*(?:the\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen)\s+(?:bound\s+targets|roots)"
+)
+# A fixed parenthesized root list after "Roots:" (the pre-fix defect form), or a fixed backticked
+# target set before "only" ("P9 and P11 bind `x`, `y` only"). Both are derived from binds at scan
+# time instead (MF-5, X-2). The second expression needs a target id, so "the rule binds,
+# hand-written files only" is not a hit.
+FIXED_ROOT_LIST = re.compile(
+    r"(?:Roots:[^.]{0,200}\(\s*(?:`[a-z0-9_.-]+/`\s*,\s*){2,}"
+    r"|\(roots?\s+of\b[^)]{0,220}\))",
+    re.IGNORECASE,
+)
+FIXED_BIND_ONLY = re.compile(
+    r"\bbinds?\b[^.]{0,140}`[a-z0-9_-]+`[^.]{0,140}\bonly\b"
+)
+
+
+def check_compliance_rows(ctx):
+    result = Result("compliance-rows")
+    arbiter_ids = collect_rule_ids(ctx, ARBITER)[0] if ctx.generated[ARBITER] else {}
+    arbiter_folders = design_rule_folder_names(ctx, ARBITER)
+    rows_total = files_total = mentions_ok = 0
+    # The blueprint lost its "Today <rule> [scope] scans <roots>" inventory (S-2/S-7); fail if a
+    # later edit restores a fixed root list there instead of deriving it from binds.
+    blueprint_text = read_text(ctx.path("_blueprints/_cross_target.md")) or ""
+    if re.search(
+        r"Today\s+`[a-z][a-z0-9-]*`(?:'s)?\s+`?\[[a-z_]+\]`?\s+scans", blueprint_text
+    ):
+        result.failures.append(
+            "_blueprints/_cross_target.md: a 'Today ... scans' root inventory is back; derive "
+            "the scan roots from the rule's binds at scan time (S-2/S-7)"
+        )
+    # An inactive target may keep its stack folder; the product owes no compliance rows or data
+    # for it (split record §3.2, check 9). The arbiter is always active.
+    manifest_active = active_targets(ctx)
+    for target in ctx.generated_targets():
+        if manifest_active is not None and target not in manifest_active:
+            continue
+        ids = collect_rule_ids(ctx, target)[0]
+        folders = design_rule_folder_names(ctx, target)
+        prompts = compliance_prompt_files(ctx, target)
+        if not prompts:
+            result.failures.append("%s: no %s/*.md file" % (target, COMPLIANCE_DIR))
+            continue
+        covered = set()
+        for prompt in prompts:
+            files_total += 1
+            text = read_text(prompt) or ""
+            if target == ARBITER and "Today (registry rows" in text:
+                result.failures.append(
+                    "%s: a fixed 'Today' root inventory is back; derive every root from "
+                    "[targets] at scan time (X-2)" % ctx.rel(prompt)
+                )
+            for number, cells in rule_tables(text):
+                rows_total += 1
+                row_id = normalise_row_id(cells[0])
+                where = "%s:%d" % (ctx.rel(prompt), number)
+                if target == ARBITER:
+                    claimed = FIXED_ROOT_CLAIM.search(" | ".join(cells[1:]))
+                    if claimed:
+                        result.failures.append(
+                            '%s: row "%s" claims the fixed root count "%s"; derive the roots from '
+                            "the rule's binds at scan time (X-2)"
+                            % (where, row_id, claimed.group(0))
+                        )
+                    listed = FIXED_ROOT_LIST.search(
+                        " | ".join(cells[1:])
+                    ) or FIXED_BIND_ONLY.search(" | ".join(cells[1:]))
+                    if listed:
+                        result.failures.append(
+                            '%s: row "%s" names a fixed root/target list "%s"; derive the roots '
+                            "from the rule's binds at scan time (MF-5, X-2)"
+                            % (where, row_id, listed.group(0))
+                        )
+                if row_id in ids:
+                    covered.add(row_id)
+                elif row_id in arbiter_ids:
+                    pass
+                elif row_id in folders or row_id in arbiter_folders:
+                    pass
+                elif not ctx.generated[ARBITER]:
+                    result.pending.append(
+                        '%s: row "%s" is not a rule_id of %s; it may name a _cross_target rule, '
+                        "which is not generated yet" % (where, row_id, target)
+                    )
+                else:
+                    owners = target if target == ARBITER else target + " or " + ARBITER
+                    result.failures.append(
+                        '%s: row "%s" maps to no rule file (not a rule_id of %s, not a '
+                        "design-rules folder)" % (where, row_id, owners)
+                    )
+                for mention in sorted(set(TOML_MENTION.findall(" | ".join(cells[1:])))):
+                    state = mention_state(ctx, target, mention)
+                    if state == OK:
+                        mentions_ok += 1
+                    elif state == PENDING:
+                        result.pending.append(
+                            '%s: row "%s" names %s, not found yet (_cross_target not generated)'
+                            % (where, row_id, mention)
+                        )
+                    elif state == MISSING:
+                        result.failures.append(
+                            '%s: row "%s" names %s, which does not exist' % (where, row_id, mention)
+                        )
+        for rule_id in sorted(set(ids) - covered):
+            result.failures.append(
+                '%s: rule_id "%s" (%s) has no compliance-prompt row'
+                % (target, rule_id, ctx.rel(ids[rule_id][0]))
+            )
+    if files_total == 0 and not result.failures:
+        result.summary = "no compliance prompt files in the generated folders"
+    elif result.failures:
+        result.summary = "%s in %s of %s" % (
+            plural(len(result.failures), "problem"),
+            plural(rows_total, "row"),
+            plural(files_total, "prompt file"),
+        )
+    else:
+        result.summary = "%s in %s map to rule files; every rule_id has a row; %s in prompts resolve" % (
+            plural(rows_total, "row"),
+            plural(files_total, "prompt file"),
+            plural(mentions_ok, "rule-file name"),
+        )
+        if result.pending:
+            result.summary += "; %d pending" % len(result.pending)
+    note = inactive_note(ctx, manifest_active, ctx.generated_targets())
+    if note:
+        result.notes.append(note)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 6: no literal project, forbidden other-product or provider name
+# ---------------------------------------------------------------------------
+
+TABLE_HEADER = re.compile(r"^\s*\[\[?\s*([A-Za-z0-9_-][A-Za-z0-9_.\- ]*?)\s*\]\]?\s*(?:#.*)?$")
+
+
+def carries_fill(value):
+    """True when a string value is still an unanswered [fill] placeholder.
+
+    Check 17 reports the marker under its onboarding step; check 6 must not read the placeholder
+    text as an identity, forbidden or provider name (the fresh-bootstrap failure in C7-1)."""
+    return isinstance(value, str) and "[fill]" in value.lower()
+
+
+def identity_words(ctx, result):
+    """The literal values of config/project.toml that must not appear outside config/."""
+    project_file = ctx.path("config/project.toml")
+    data = ctx.toml.get(project_file)
+    words = []
+    if not isinstance(data, dict) or not isinstance(data.get("project"), dict):
+        result.failures.append("config/project.toml: no [project] table to read the identity from")
+        return words
+    project = data["project"]
+    name = project.get("name") if isinstance(project.get("name"), str) else ""
+
+    def usable(value):
+        """A real identity value, not an unanswered [fill] placeholder."""
+        return isinstance(value, str) and value.strip() and not carries_fill(value)
+
+    for key in ("name", "display_name", "env_prefix", "c_prefix"):
+        value = project.get(key)
+        if usable(value):
+            words.append((value.strip(), "config/project.toml %s" % key))
+    package = project.get("kotlin_base_package")
+    if usable(package):
+        segments = package.strip().split(".")
+        if len(segments) >= 3 and segments[-1].lower() == name.lower():
+            label = segments[1]
+            if label.lower() not in GENERIC_PACKAGE_LABELS:
+                words.append((label, "config/project.toml kotlin_base_package (organisation)"))
+        words.append((package.strip(), "config/project.toml kotlin_base_package"))
+    for key in ("base_url_production", "base_url_staging"):
+        value = project.get(key)
+        if usable(value):
+            url = value.strip() if "://" in value else "https://" + value.strip()
+            host = urlparse(url).hostname
+            if host:
+                words.append((host, "config/project.toml %s host" % key))
+    return words
+
+
+def fill_marked_line(ctx, relative, needle):
+    """True when the line carrying `needle` still has a live [fill] marker.
+
+    A required list whose declaration line is still a fill placeholder is unfilled, not empty on
+    purpose: check 17 and --todo report the line, and check 6 must not turn it into a failure."""
+    text = read_text(ctx.path(relative))
+    if text is None:
+        return False
+    for line in text.splitlines():
+        if needle in line and "[fill]" in line.lower():
+            return True
+    return False
+
+
+def provider_words(ctx):
+    """The provider and model word list from its one home, the product providers file.
+
+    Returns (words, source, still_filled): `still_filled` is true when provider_words is empty and
+    its declaration line still carries the [fill] marker."""
+    providers = ctx.toml.get(ctx.path(PROVIDERS_FILE))
+    source = PROVIDERS_FILE + " [grep_patterns]"
+    if isinstance(providers, dict) and isinstance(providers.get("grep_patterns"), dict):
+        words = providers["grep_patterns"].get("provider_words")
+        if isinstance(words, list):
+            found = [
+                word
+                for word in words
+                if isinstance(word, str) and word.strip() and not carries_fill(word)
+            ]
+            if found:
+                return found, source, False
+    return [], source, fill_marked_line(ctx, PROVIDERS_FILE, "provider_words")
+
+
+def exempt_lines(text, tables):
+    """Line numbers that sit inside one of the named TOML tables (or their sub-tables)."""
+    exempt = set()
+    inside = False
+    for number, line in enumerate(text.splitlines(), 1):
+        header = TABLE_HEADER.match(line)
+        if header:
+            name = header.group(1).strip()
+            inside = any(name == t or name.startswith(t + ".") for t in tables)
+        if inside:
+            exempt.add(number)
+    return exempt
+
+
+def forbidden_names(ctx, result):
+    """The other products' names the app forbids, from config/project.toml [naming].
+
+    The key is optional: an absent table or key means no forbidden names, and an empty list
+    is the documented answer. A malformed table, list or entry fails the check rather than
+    silently disabling it."""
+    data = ctx.toml.get(ctx.path(FORBIDDEN_NAMES_FILE))
+    if not isinstance(data, dict):
+        return []
+    naming = data.get(FORBIDDEN_NAMES_TABLE)
+    if naming is None:
+        return []
+    if not isinstance(naming, dict):
+        result.failures.append(
+            "%s: [%s] is not a table" % (FORBIDDEN_NAMES_FILE, FORBIDDEN_NAMES_TABLE)
+        )
+        return []
+    values = naming.get(FORBIDDEN_NAMES_KEY)
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        result.failures.append(
+            "%s: [%s] %s is not a list of names"
+            % (FORBIDDEN_NAMES_FILE, FORBIDDEN_NAMES_TABLE, FORBIDDEN_NAMES_KEY)
+        )
+        return []
+    names = []
+    for index, value in enumerate(values, 1):
+        if not isinstance(value, str) or not value.strip():
+            result.failures.append(
+                "%s: [%s] %s entry %d is not a non-empty string"
+                % (
+                    FORBIDDEN_NAMES_FILE,
+                    FORBIDDEN_NAMES_TABLE,
+                    FORBIDDEN_NAMES_KEY,
+                    index,
+                )
+            )
+            continue
+        if carries_fill(value):
+            # An unfilled template answer is not a name; --todo lists the line to replace.
+            continue
+        names.append(value.strip())
+    return names
+
+
+def check_literal_names(ctx):
+    result = Result("literal-names")
+    words = identity_words(ctx, result)
+    words += [(w, "forbidden name") for w in forbidden_names(ctx, result)]
+    providers, source, providers_filled = provider_words(ctx)
+    if not providers:
+        if providers_filled:
+            result.notes.append(
+                "%s: provider word list is still a [fill] placeholder; --todo lists the line"
+                % PROVIDERS_FILE
+            )
+        else:
+            result.failures.append(
+                "cannot read the provider word list from %s [grep_patterns] provider_words"
+                % PROVIDERS_FILE
+            )
+    words += [(w, "provider word") for w in providers]
+    labels = {}
+    for word, label in words:
+        labels.setdefault(word.lower(), label)
+    if not labels:
+        result.summary = "nothing to look for"
+        return result
+    ordered = sorted(labels, key=len, reverse=True)
+    # Case-insensitive word, bounded by a non-alphanumeric before it and by anything but a
+    # lower-case letter or digit after it: a name joined to a suffix matches, a longer word does not.
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9])(?i:(%s))(?![a-z0-9])" % "|".join(re.escape(w) for w in ordered)
+    )
+    scanned = 0
+    hits = []
+    for path in ctx.files:
+        relative = ctx.rel(path)
+        if relative.split("/", 1)[0] in LITERAL_SCAN_EXCLUDED or relative.startswith(
+            PRODUCT_BLUEPRINTS_DIR + "/"
+        ):
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        scanned += 1
+        exempt = exempt_lines(text, GREP_LIST_TABLES[relative]) if relative in GREP_LIST_TABLES else set()
+        for number, line in enumerate(text.splitlines(), 1):
+            if number in exempt:
+                continue
+            for match in pattern.finditer(line):
+                found = match.group(1)
+                hits.append(
+                    '%s:%d: "%s" (%s) in: %s'
+                    % (relative, number, found, labels.get(found.lower(), "name"), line.strip()[:120])
+                )
+    result.failures.extend(hits)
+    identity = sum(1 for label in labels.values() if label.startswith("config/"))
+    forbidden_count = sum(1 for label in labels.values() if label == "forbidden name")
+    provider_count = sum(1 for label in labels.values() if label == "provider word")
+    result.summary = "%s scanned for %s, %s and %s" % (
+        plural(scanned, "file"),
+        plural(identity, "identity word"),
+        plural(forbidden_count, "forbidden name"),
+        plural(provider_count, "provider word"),
+    )
+    if source:
+        result.notes.append("provider words from %s: %s" % (source, ", ".join(providers)))
+    if hits:
+        result.summary = "%s found (%s)" % (plural(len(hits), "literal name"), result.summary)
+    elif result.failures:
+        result.summary = "the word lists could not be read in full (%s)" % result.summary
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 7: [[sections]] include entries resolve
+# ---------------------------------------------------------------------------
+
+
+def check_includes(ctx):
+    result = Result("includes")
+    total = resolved = 0
+    for path, data in ctx.target_tomls():
+        for where, sections in find_key(data, "sections"):
+            if not isinstance(sections, list):
+                continue
+            for index, section in enumerate(sections):
+                if not isinstance(section, dict) or section.get("type") != "include":
+                    continue
+                total += 1
+                label = "%s: %s[%d]" % (ctx.rel(path), where, index)
+                value = section.get("path")
+                if not isinstance(value, str) or not value.strip():
+                    result.failures.append("%s: include entry has no path" % label)
+                    continue
+                target = resolve(ctx, path.parent, value)
+                state = ctx.classify(target, FILE)
+                if state == OK:
+                    resolved += 1
+                elif state == PENDING:
+                    result.pending.append('%s "%s" %s' % (label, value, state_note(state, ctx, target)))
+                else:
+                    result.failures.append('%s "%s" %s' % (label, value, state_note(state, ctx, target)))
+    if total == 0:
+        result.summary = "no [[sections]] include entries declared in the generated folders"
+    else:
+        result.summary = "%s: %d resolve" % (plural(total, "include entry", "include entries"), resolved)
+        if result.pending:
+            result.summary += ", %d pending" % len(result.pending)
+        if result.failures:
+            result.summary += ", %d fail" % len(result.failures)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 8: shared/_template mirrors modules/_template
+# ---------------------------------------------------------------------------
+
+
+def relative_files(ctx, top):
+    base = ctx.rel(top) + "/"
+    return {ctx.rel(p)[len(base):]: p for p in ctx.files if ctx.rel(p).startswith(base)}
+
+
+def first_difference(left, right):
+    for number, (a, b) in enumerate(zip(left, right), 1):
+        if a != b:
+            return number
+    return min(len(left), len(right)) + 1
+
+
+def compare_code_mirror(ctx, result, lang_dir):
+    modules, shared = lang_dir / "modules" / "_template", lang_dir / "shared" / "_template"
+    label = ctx.rel(lang_dir)
+    if not modules.is_dir() or not shared.is_dir():
+        result.failures.append("%s: needs both modules/_template/ and shared/_template/" % label)
+        return 0, 0
+    m_files, s_files = relative_files(ctx, modules), relative_files(ctx, shared)
+    for name in sorted(set(m_files) - set(s_files)):
+        result.failures.append("%s: modules/_template/%s has no shared twin" % (label, name))
+    shared_only = 0
+    for name in sorted(set(s_files) - set(m_files)):
+        if name.split("/", 1)[0] in SHARED_ONLY_CODE_DIRS:
+            shared_only += 1
+        else:
+            result.failures.append("%s: shared/_template/%s has no modules twin" % (label, name))
+    same = 0
+    for name in sorted(set(m_files) & set(s_files)):
+        m_text, s_text = read_text(m_files[name]), read_text(s_files[name])
+        if m_text is None or s_text is None:
+            result.failures.append("%s: %s is not UTF-8 text in one mirror" % (label, name))
+            continue
+        # Each mirror's comment_structure_ref must name its own mirror, spelled in full or in the
+        # short form "comment-structures/{layer}/{category}/"; both spellings compare equal.
+        m_lines, m_wrong = normalise_refs(m_text, own=MODULES_SEGMENT, other=SHARED_SEGMENT)
+        s_lines, s_wrong = normalise_refs(s_text, own=SHARED_SEGMENT, other=MODULES_SEGMENT)
+        for number in m_wrong:
+            result.failures.append(
+                "%s: modules/_template/%s:%d comment_structure_ref names the shared mirror"
+                % (label, name, number)
+            )
+        for number in s_wrong:
+            result.failures.append(
+                "%s: shared/_template/%s:%d comment_structure_ref names the modules mirror"
+                % (label, name, number)
+            )
+        if m_lines != s_lines:
+            result.failures.append(
+                "%s: %s differs between the mirrors beyond comment_structure_ref (first at line %d)"
+                % (label, name, first_difference(m_lines, s_lines))
+            )
+        elif not m_wrong and not s_wrong:
+            same += 1
+    return same, shared_only
+
+
+def normalise_refs(text, own, other):
+    """Lines with every comment_structure_ref reduced to the short form, plus wrong-mirror lines."""
+    lines, wrong = [], []
+    for number, line in enumerate(text.splitlines(), 1):
+        if re.match(r"\s*comment_structure_ref\s*=", line):
+            if other in line:
+                wrong.append(number)
+            line = line.replace(own, "comment-structures/").replace(other, "comment-structures/")
+        lines.append(line)
+    return lines, wrong
+
+
+def compare_comment_mirror(ctx, result, comment_dir):
+    modules, shared = comment_dir / "modules" / "_template", comment_dir / "shared" / "_template"
+    label = ctx.rel(comment_dir)
+    if not modules.is_dir() or not shared.is_dir():
+        result.failures.append("%s: needs both modules/_template/ and shared/_template/" % label)
+        return 0
+    m_files, s_files = relative_files(ctx, modules), relative_files(ctx, shared)
+    for name in sorted(set(m_files) ^ set(s_files)):
+        side = "modules" if name in m_files else "shared"
+        result.failures.append("%s: %s/_template/%s has no twin" % (label, side, name))
+    same = 0
+    for name in sorted(set(m_files) & set(s_files)):
+        if m_files[name].read_bytes() == s_files[name].read_bytes():
+            same += 1
+        else:
+            result.failures.append("%s: %s differs between the two mirrors" % (label, name))
+    return same
+
+
+def check_mirrors(ctx):
+    result = Result("mirrors")
+    parts = []
+    active = active_targets(ctx)
+    for target in ctx.mirror_targets:
+        if not ctx.generated[target]:
+            continue
+        if active is not None and target not in active:
+            continue
+        target_dir = ctx.path(target)
+        code_dir = target_dir / "code-structures"
+        langs = sorted(d for d in os.listdir(str(code_dir)) if (code_dir / d).is_dir()) if code_dir.is_dir() else []
+        if not langs:
+            result.failures.append("%s: no code-structures/{lang}/ folder to compare" % target)
+        for lang in langs:
+            same, shared_only = compare_code_mirror(ctx, result, code_dir / lang)
+            parts.append(
+                "%s code-structures/%s: %s (+%d in %s)"
+                % (
+                    target,
+                    lang,
+                    plural(same, "matching twin"),
+                    shared_only,
+                    "/".join(d + "/" for d in SHARED_ONLY_CODE_DIRS),
+                )
+            )
+        same = compare_comment_mirror(ctx, result, target_dir / "comment-structures")
+        parts.append("%s comment-structures: %s" % (target, plural(same, "identical twin")))
+    skipped = [t for t in ctx.targets if t not in ctx.mirror_targets and t != ARBITER and ctx.generated[t]]
+    if not parts and not result.failures:
+        result.summary = "no generated target keeps a mirror yet"
+    else:
+        result.summary = "; ".join(parts)
+    if skipped:
+        why = "registry mirror = false" if ctx.registry is not None else "their blueprint section 7.6"
+        result.notes.append("no mirror kept (%s): %s" % (why, ", ".join(skipped)))
+    if result.failures:
+        result.summary = "%s (%s)" % (plural(len(result.failures), "mirror difference"), result.summary)
+    note = inactive_note(ctx, active, ctx.mirror_targets)
+    if note:
+        result.notes.append(note)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 9: every config folder is a registered target; the registry is well formed
+# ---------------------------------------------------------------------------
+
+
+def str_list(value):
+    """The value when it is a list of non-empty strings (an empty list included), else None."""
+    if isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value):
+        return value
+    return None
+
+
+def config_folders(ctx):
+    """(folders, links) in the target root that may be targets, non-target folders aside.
+
+    A symbolic link is returned apart: the checker never follows one, so a target behind it
+    would go unchecked."""
+    root = ctx.stack_root
+    names, links = [], []
+    if not root.is_dir():
+        return names, links
+    for name in sorted(os.listdir(str(root))):
+        if name in NON_TARGET_DIRS or name in IGNORED_DIR_NAMES:
+            continue
+        full = root / name
+        if os.path.islink(str(full)):
+            links.append(name)
+        elif full.is_dir():
+            names.append(name)
+    return names, links
+
+
+def check_repo_scripts(ctx, result):
+    """Check 9's distribution rule: a repo-root script equals the stack's shipped copy.
+
+    `scripts/<name>` at the repo root is the copy an app runs, and
+    `stack/repo-scripts/<name>` is the stack's source of it, so a root copy that exists must
+    be byte-identical. `scripts/box_gate.sh` has no stack copy and is never compared."""
+    shipped = ctx.path(REPO_SCRIPTS_DIR)
+    if not shipped.is_dir():
+        result.failures.append(
+            "%s/: missing; the stack ships the repo-root scripts a new app copies (STACK.md)"
+            % REPO_SCRIPTS_DIR
+        )
+        return
+    root = ctx.app_root.parent / "scripts"
+    files, compared, identical = [], 0, 0
+    for path in sorted(shipped.iterdir()):
+        relative = ctx.rel(path)
+        if path.is_symlink() or not path.is_file():
+            result.failures.append("%s: is not a regular file" % relative)
+            continue
+        files.append(path.name)
+        target = root / path.name
+        if not target.is_file():
+            continue
+        compared += 1
+        try:
+            same = target.read_bytes() == path.read_bytes()
+        except OSError as error:
+            result.failures.append(
+                "%s: cannot compare with scripts/%s: %s" % (relative, path.name, error)
+            )
+            continue
+        if same:
+            identical += 1
+        else:
+            result.failures.append(
+                "scripts/%s: differs from %s/%s; a repo-root copy is byte-identical to the "
+                "stack's copy" % (path.name, REPO_SCRIPTS_DIR, path.name)
+            )
+    result.notes.append(
+        "%s: %s shipped, %s compared, %s byte-identical"
+        % (REPO_SCRIPTS_DIR, plural(len(files), "file"), compared, identical)
+    )
+
+
+def check_registry(ctx):
+    result = Result("registry")
+    folders, links = config_folders(ctx)
+    for link in links:
+        result.failures.append(
+            "%s: a symbolic link at the stack root; the checker never follows links, so a target "
+            "here would go unchecked" % link
+        )
+    # The root copies are a distribution fact of the stack, not of one example's app layer.
+    if not ctx.app_is_example:
+        check_repo_scripts(ctx, result)
+    later = ctx.later_targets()
+    listed = "%s [targets]" % REGISTRY_FILE if ctx.registry is not None else "the built-in target list"
+    for folder in folders:
+        if folder in ctx.targets:
+            continue
+        if folder in later:
+            if ctx.by_top.get(folder):
+                result.failures.append(
+                    "%s/: registered with status later but holds files; a target becomes active "
+                    "through _cross_target_rules.toml [onboarding] (_cross_target.md section 7.2.1)"
+                    % folder
+                )
+            continue
+        result.failures.append(
+            "%s/: not a registered active target (%s); a new target joins only through "
+            "_cross_target_rules.toml [onboarding] (L-110)" % (folder, listed)
+        )
+    if ctx.registry is None:
+        if ctx.path(REGISTRY_FILE).is_file():
+            result.failures.append(
+                "%s: does not parse or has no [targets] table (the target registry, L-110)" % REGISTRY_FILE
+            )
+        elif ctx.generated[ARBITER]:
+            result.failures.append("%s: missing; it holds the target registry (L-110)" % REGISTRY_FILE)
+        else:
+            result.pending.append(
+                "%s [targets] is not generated yet; the built-in list of %s stands in for it"
+                % (REGISTRY_FILE, plural(len(BUILTIN_TARGETS), "target folder"))
+            )
+        if result.failures:
+            result.summary = plural(len(result.failures), "registry problem")
+        else:
+            result.summary = "%s under stack/, each a known target; the registry is pending" % plural(
+                len(folders), "folder"
+            )
+        return result
+    check_registry_rows(ctx, result)
+    check_registry_wiring(ctx, result)
+    if result.failures:
+        result.summary = "%s (%s registered)" % (
+            plural(len(result.failures), "registry problem"),
+            plural(len(ctx.registry), "target"),
+        )
+    else:
+        result.summary = (
+            "%s registered (%d active, %d later); every folder under stack/ is a registered active "
+            "target; roots, tree, edges, fan-out and CI jobs agree"
+            % (plural(len(ctx.registry), "target"), len(ctx.targets), len(later))
+        )
+    return result
+
+
+def check_registry_rows(ctx, result):
+    """The rows of [targets] and the root allow-list of [tree]."""
+    data = ctx.toml[ctx.path(REGISTRY_FILE)]
+    tree = data.get("tree") if isinstance(data.get("tree"), dict) else {}
+    root_entries = str_list(tree.get("root_entries"))
+    reserved = str_list(tree.get("reserved", []))
+    if root_entries is None:
+        result.failures.append(
+            "%s: [tree] root_entries is not a list of repo-root entries (the root allow-list, "
+            "_cross_target.md section 2.1)" % REGISTRY_FILE
+        )
+    if reserved is None:
+        result.failures.append("%s: [tree] reserved is not a list of repo-root entries" % REGISTRY_FILE)
+        reserved = []
+    for entry in sorted(set(root_entries or []) & set(reserved)):
+        result.failures.append('%s: [tree] "%s" is both a root entry and reserved' % (REGISTRY_FILE, entry))
+    if row_field(ctx.registry.get(ARBITER), "status") != "active":
+        result.failures.append("%s: [targets.%s] is missing or not active" % (REGISTRY_FILE, ARBITER))
+    owners = {}
+    for target, row in ctx.registry.items():
+        label = "%s [targets.%s]" % (REGISTRY_FILE, target)
+        if target == "all":
+            result.failures.append('%s: "all" cannot be a target id (L-110)' % label)
+        if not isinstance(row, dict):
+            result.failures.append("%s is not a table" % label)
+            continue
+        for key in sorted(set(row) - set(REGISTRY_KEYS)):
+            result.failures.append('%s: unknown key "%s" (the keys are %s)' % (label, key, ", ".join(REGISTRY_KEYS)))
+        status = row.get("status")
+        if status not in STATUSES:
+            result.failures.append("%s: status is %r, not one of %s" % (label, status, ", ".join(STATUSES)))
+        if not isinstance(row.get("mirror"), bool):
+            result.failures.append("%s: mirror is not true or false" % label)
+        elif target in BUILTIN_MIRROR_TARGETS and row.get("mirror") is not True:
+            result.failures.append(
+                "%s: mirror must be true: its blueprint keeps shared/_template as a mirror "
+                "(GENERATION.md section 7, check 8)" % label
+            )
+        languages = str_list(row.get("languages"))
+        if not languages:
+            result.failures.append("%s: languages is not a non-empty list of language names" % label)
+        elif any(lang != lang.lower() for lang in languages):
+            result.failures.append("%s: languages are written in lower case (rust, kotlin, c)" % label)
+        builds = str_list(row.get("builds"))
+        if builds is None or (status == "active" and not builds):
+            result.failures.append("%s: builds is not a list of build names (an active target has one)" % label)
+        roots = str_list(row.get("roots"))
+        if not roots:
+            result.failures.append("%s: roots is not a non-empty list of repo paths" % label)
+            continue
+        for root in roots:
+            if root.startswith("/") or ".." in root.split("/"):
+                result.failures.append('%s: root "%s" is not a relative repo path' % (label, root))
+                continue
+            if root in owners:
+                result.failures.append('%s: root "%s" is already claimed by %s' % (label, root, owners[root]))
+            owners[root] = target
+            entry = root_entry(root)
+            if root_entries is not None and entry not in root_entries:
+                result.failures.append(
+                    '%s: root "%s" starts with "%s", which [tree] root_entries does not list' % (label, root, entry)
+                )
+            if entry in reserved:
+                result.failures.append('%s: root "%s" lies in the reserved "%s"' % (label, root, entry))
+
+
+def check_registry_wiring(ctx, result):
+    """The fan-out tables, the CI jobs and the edge allow-list against the registry."""
+    data = ctx.toml[ctx.path(REGISTRY_FILE)]
+    recipes = data.get("justfile_recipes")
+    fan_out = recipes.get("fan_out") if isinstance(recipes, dict) else None
+    ci = data.get("ci")
+    jobs = ci.get("jobs") if isinstance(ci, dict) else None
+    for target in ctx.targets:
+        for build in str_list(row_field(ctx.registry.get(target), "builds")) or []:
+            if not isinstance(fan_out, dict) or not isinstance(fan_out.get(build), dict):
+                result.failures.append(
+                    '%s: %s builds "%s", but [justfile_recipes.fan_out.%s] is missing' % (REGISTRY_FILE, target, build, build)
+                )
+            if not isinstance(jobs, dict) or not isinstance(jobs.get(build), dict):
+                result.failures.append(
+                    '%s: %s builds "%s", but [ci.jobs.%s] is missing' % (REGISTRY_FILE, target, build, build)
+                )
+    layout = ctx.toml.get(ctx.path(MONOREPO_LAYOUT_FILE))
+    flow = layout.get("dependency_flow") if isinstance(layout, dict) else None
+    edges = flow.get("edges") if isinstance(flow, dict) else None
+    if not isinstance(edges, dict):
+        result.failures.append(
+            "%s: no [dependency_flow.edges] table (the edge allow-list keyed by registry id, "
+            "_cross_target.md section 2.2)" % MONOREPO_LAYOUT_FILE
+        )
+        return
+    for target in ctx.registry:
+        if target not in edges:
+            result.failures.append("%s: [dependency_flow.edges] has no entry for %s" % (MONOREPO_LAYOUT_FILE, target))
+    for target, allowed in edges.items():
+        if target not in ctx.registry:
+            result.failures.append(
+                "%s: [dependency_flow.edges] names %s, which is not a registered target" % (MONOREPO_LAYOUT_FILE, target)
+            )
+        if str_list(allowed) is None:
+            result.failures.append(
+                "%s: [dependency_flow.edges] %s is not a list of registry ids" % (MONOREPO_LAYOUT_FILE, target)
+            )
+            continue
+        for other in allowed:
+            if other == target:
+                result.failures.append("%s: [dependency_flow.edges] %s names itself" % (MONOREPO_LAYOUT_FILE, target))
+            elif other not in ctx.registry:
+                result.failures.append(
+                    "%s: [dependency_flow.edges] %s names %s, which is not a registered target"
+                    % (MONOREPO_LAYOUT_FILE, target, other)
+                )
+
+
+# ---------------------------------------------------------------------------
+# Check 10: every rule's binds/excludes names every registered target; coverage agrees
+# ---------------------------------------------------------------------------
+
+
+def known_citations(ctx):
+    """The ledger rows, the decisions and the sections a reason may cite."""
+    rows = {}
+    for relative in DECISIONS_FILES:
+        ledger = read_text(ctx.path(relative)) or ""
+        for match in LEDGER_ROW.finditer(ledger):
+            rows[match.group(1)] = match.group(0)
+    arbiter = read_text(ctx.path(ARBITER_BLUEPRINT)) or ""
+    decisions = set(re.findall(r"^\| D(\d+) \|", arbiter, re.M))
+    sections = set(re.findall(r"^#{2,6}\s+(\d+(?:\.\d+)*)\.?\s", arbiter, re.M))
+    # A section or decision of a sibling blueprint ("kotlin-sdk §3.1", "rust-backend.md §A5")
+    # neither counts as a citation nor is checked against _cross_target.md.
+    siblings = [t for t in (ctx.registry or {}) if t != ARBITER] or list(BUILTIN_TARGETS[1:])
+    sibling_cite = re.compile(
+        r"(?<![\w-])(?:%s)(?:\.md)?\s+(?:§\s?[\w.]*\w|D\d+)" % "|".join(re.escape(s) for s in siblings)
+    )
+    return rows, decisions, sections, sibling_cite
+
+
+def scope_tables(obj, trail=()):
+    """Yield (location, label, table) for every table below obj that holds binds or excludes.
+
+    The location is the dotted table path ("banned.any_client"), with an index for an element of
+    an array of tables ("principles[8]"); the label adds the element's id where it has one."""
+    if not isinstance(obj, dict):
+        return
+    for name, value in obj.items():
+        if name == "excludes":
+            continue
+        here = trail + (name,)
+        items = []
+        if isinstance(value, dict):
+            items.append((".".join(here), ".".join(here), value))
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                if isinstance(item, dict):
+                    location = "%s[%d]" % (".".join(here), index)
+                    ident = item.get("id")
+                    label = "%s (%s)" % (location, ident) if isinstance(ident, str) else location
+                    items.append((location, label, item))
+        for location, label, table in items:
+            if "binds" in table or isinstance(table.get("excludes"), dict):
+                yield location, label, table
+            yield from scope_tables(table, (location,))
+
+
+def check_pair(result, label, table, universe, known, critical, file_level):
+    """Check one binds/excludes pair; return the ids it binds, or None when binds is unusable.
+
+    critical holds the scope names ("redaction", "cross-workspace-owners:banned.any_client") one
+    of which a cited ledger row must name, with the excluded id, when the scope is
+    safety-critical; it is empty otherwise."""
+    binds, excludes = table.get("binds"), table.get("excludes")
+    scope_of = "the registry" if file_level else "its file's binds"
+    if binds is None:
+        result.failures.append(
+            "%s: no binds (every scope names the targets it binds; _cross_target.md section 7.2.1)" % label
+        )
+        return None
+    if str_list(binds) is None:
+        result.failures.append("%s: binds is not a list of registry ids" % label)
+        return None
+    if excludes is None:
+        result.failures.append("%s: no excludes table (write excludes = {} when the scope excludes none)" % label)
+        excludes = {}
+    elif not isinstance(excludes, dict):
+        result.failures.append("%s: excludes is not a table of registry id = reason" % label)
+        excludes = {}
+    bound, excluded = set(binds), set(excludes)
+    if "all" in bound or "all" in excluded:
+        result.failures.append('%s: "all" is not a registry id; name every target (L-110)' % label)
+    for target in sorted(t for t in bound if binds.count(t) > 1):
+        result.failures.append("%s: binds names %s twice" % (label, target))
+    for target in sorted(bound & excluded):
+        result.failures.append("%s: %s is both bound and excluded" % (label, target))
+    for target in sorted((bound | excluded) - set(universe) - {"all"}):
+        result.failures.append("%s: names %s, which is not in %s" % (label, target, scope_of))
+    for target in universe:
+        if target not in bound and target not in excluded:
+            result.failures.append(
+                "%s: no verdict for %s (bind it, or exclude it with a cited reason)" % (label, target)
+            )
+    if len(bound) < 2:
+        result.failures.append(
+            "%s: binds %s; a scope binds at least two targets, and a one-target rule lives in that "
+            "target's folder (_cross_target.md section 1)" % (label, plural(len(bound), "target"))
+        )
+    rows, decisions, sections, sibling_cite = known
+    for target, reason in excludes.items():
+        if not isinstance(reason, str) or not reason.strip():
+            result.failures.append("%s: the reason for excluding %s is empty" % (label, target))
+            continue
+        reason = sibling_cite.sub("", reason)
+        cited_rows = LEDGER_CITE.findall(reason)
+        cited_decisions = DECISION_CITE.findall(reason)
+        cited_sections = SECTION_CITE.findall(reason)
+        if not (cited_rows or cited_decisions or cited_sections):
+            result.failures.append(
+                "%s: the reason for excluding %s cites no D#, L-n, S-n, P-n or section"
+                % (label, target)
+            )
+        for row_id in cited_rows:
+            if row_id not in rows:
+                result.failures.append(
+                    "%s: the reason for excluding %s cites %s, which %s does not hold"
+                    % (label, target, row_id, ", ".join(DECISIONS_FILES))
+                )
+        for number in cited_decisions:
+            if number not in decisions:
+                result.failures.append(
+                    "%s: the reason for excluding %s cites D%s, which %s does not hold"
+                    % (label, target, number, ARBITER_BLUEPRINT)
+                )
+        for number in cited_sections:
+            if number not in sections:
+                result.failures.append(
+                    "%s: the reason for excluding %s cites section %s, which %s does not have"
+                    % (label, target, number, ARBITER_BLUEPRINT)
+                )
+        naming = [
+            n for n in cited_rows
+            if n in rows and target in rows[n] and any(scope in rows[n] for scope in critical)
+        ]
+        if critical and not naming:
+            result.failures.append(
+                "%s: excluding %s from a safety-critical scope needs a ledger row that names %s and "
+                "the scope (%s; _cross_target.md section 7.2.1)" % (label, target, target, " or ".join(critical))
+            )
+    return [t for t in binds if t in set(universe)]
+
+
+def safety_critical(ctx, result):
+    """The scopes whose exclusions cite a ledger row: [scope_convention] safety_critical."""
+    data = ctx.toml.get(ctx.path(INDEX_FILE))
+    convention = data.get("scope_convention") if isinstance(data, dict) else None
+    entries = str_list(convention.get("safety_critical")) if isinstance(convention, dict) else None
+    if entries is None:
+        result.failures.append(
+            "%s: no [scope_convention] safety_critical list (_cross_target.md section 7.2.1)" % INDEX_FILE
+        )
+        entries = []
+    for entry in REQUIRED_SAFETY_CRITICAL:
+        if entries and entry not in entries:
+            result.failures.append(
+                '%s [scope_convention] safety_critical: "%s" is missing (L-110 (3))' % (INDEX_FILE, entry)
+            )
+    return set(entries) | set(REQUIRED_SAFETY_CRITICAL)
+
+
+def dig(data, dotted):
+    """The table at a dotted path of a parsed TOML file, or None."""
+    for part in dotted.split("."):
+        if not isinstance(data, dict):
+            return None
+        data = data.get(part)
+    return data
+
+
+def coverage_languages(ctx, path, data, coverage):
+    """The governing rule of a [coverage] table and the languages of the targets it binds.
+
+    A design-rules file whose [coverage] names no rule is governed by itself (§9.2.8, §9.2.9)."""
+    rule_ref = coverage.get("rule")
+    if isinstance(rule_ref, str):
+        rule = ctx.toml.get(resolve(ctx, path.parent, rule_ref))
+    else:
+        rule = data if rule_ref is None else None
+    metadata = rule.get("metadata") if isinstance(rule, dict) else None
+    binds = str_list(metadata.get("binds")) if isinstance(metadata, dict) else None
+    if binds is None:
+        return rule_ref, None, None
+    languages = []
+    for target in binds:
+        for language in str_list(row_field(ctx.registry.get(target), "languages")) or []:
+            if language not in languages:
+                languages.append(language)
+    return rule_ref, binds, languages
+
+
+def check_coverage(ctx, result):
+    """Every coverage table has a cell per language of every target its rule binds."""
+    count = 0
+    for relative in COVERAGE_FILES:
+        path = ctx.path(relative)
+        data = ctx.toml.get(path)
+        coverage = data.get("coverage") if isinstance(data, dict) else None
+        if not isinstance(coverage, dict):
+            result.failures.append(
+                "%s: no [coverage] table (missing, unparsable, or without one; _cross_target.md "
+                "section 7.2.1)" % relative
+            )
+            continue
+        count += 1
+        rule_ref, binds, languages = coverage_languages(ctx, path, data, coverage)
+        if binds is None:
+            result.failures.append(
+                '%s: [coverage] rule "%s" names no _cross_target design rule with binds' % (relative, rule_ref)
+            )
+            continue
+        name, form = coverage.get("table"), coverage.get("form")
+        table = dig(data, name) if isinstance(name, str) else None
+        if not isinstance(table, dict):
+            result.failures.append("%s: [coverage] table %r names no table of this file" % (relative, name))
+            continue
+        if form not in COVERAGE_FORMS:
+            result.failures.append(
+                "%s: [coverage] form is %r, not one of %s" % (relative, form, ", ".join(COVERAGE_FORMS))
+            )
+            continue
+        if form == "keyed":
+            for language in languages:
+                if not isinstance(table.get(language), dict):
+                    result.failures.append(
+                        "%s: [%s] has no [%s.%s] table, for a language of a target its rule binds"
+                        % (relative, name, name, language)
+                    )
+        else:
+            rows = [(key, row) for key, row in table.items() if isinstance(row, dict)]
+            if not rows:
+                result.failures.append("%s: [%s] holds no rows" % (relative, name))
+            for key, row in rows:
+                for language in languages:
+                    if language not in row:
+                        result.failures.append(
+                            "%s: [%s.%s] has no %s cell (a language of a target its rule binds; "
+                            "none is a value)" % (relative, name, key, language)
+                        )
+        if relative in PROJECTION_FILES or "projections" in coverage:
+            projections = coverage.get("projections")
+            if not isinstance(projections, dict):
+                result.failures.append(
+                    "%s: [coverage] has no projections table naming the generator or mirror test of "
+                    "each non-Rust column (P13)" % relative
+                )
+                continue
+            for language in languages:
+                value = projections.get(language)
+                if language != CANONICAL_LANGUAGE and (not isinstance(value, str) or not value.strip()):
+                    result.failures.append(
+                        "%s: [coverage.projections] has no %s entry: name the generator or mirror test "
+                        "that keeps the %s column in step (P13)" % (relative, language, language)
+                    )
+    return count
+
+
+def blueprint_inner_scope_rows(ctx):
+    """The inner-scope table of _cross_target.md section 7.2 as (line, file id, table, binds, excludes).
+
+    The table has four cells (`File`, `Table`, `binds`, `excludes`); the `principle-matrix` row
+    is skipped here because its `Table` cell is `each [[principles]] row`, not one backticked
+    table, and `scope_tables` checks each principle's own binds/excludes. Returns None when the
+    table is absent, so a removed table fails the check instead of passing empty.
+    """
+    text = read_text(ctx.path(ARBITER_BLUEPRINT)) or ""
+    rows, in_table = [], False
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.lstrip().startswith("|"):
+            in_table = False
+            continue
+        cells = split_row(line)
+        if (
+            len(cells) >= 4
+            and cells[0].strip().strip("`* ").lower() == "file"
+            and cells[1].strip().strip("`* ").lower() == "table"
+        ):
+            in_table = True
+            continue
+        if not in_table or all(SEPARATOR_CELL.match(c) for c in cells if c):
+            continue
+        if len(cells) < 4:
+            continue
+        file_id = re.fullmatch(r"`([^`]+)`", cells[0].strip())
+        table_path = re.fullmatch(r"`\[([^\]]+)\]`", cells[1].strip())
+        if not file_id or not table_path:
+            continue
+        rows.append((number, file_id.group(1), table_path.group(1), cells[2], cells[3]))
+    return rows or None
+
+
+def blueprint_scope_ids(cell):
+    """The target ids a table cell names, or None when the cell is not a plain id list.
+
+    `all sixteen (...)` means the registry; `each `[[principles]]` row` is checked by
+    `scope_tables` and is not one id list.
+    """
+    text = cell.strip()
+    if "each `[[principles]]` row" in text:
+        return None
+    if text.startswith("all sixteen"):
+        return "all"
+    ids = re.findall(r"`([a-z0-9_-]+)`", text)
+    return set(ids) if ids else None
+
+
+def blueprint_scope_excludes(cell):
+    """The target ids the `excludes` cell names: a backticked id group followed by a colon."""
+    found = set()
+    for group in re.findall(r"((?:`[a-z0-9_-]+`(?:,\s*)?)+):", cell):
+        found.update(re.findall(r"`([a-z0-9_-]+)`", group))
+    return found
+
+
+def check_blueprint_inner_scopes(ctx, result, rules):
+    """Every inner-scope table row in _cross_target.md names the rule's own binds and excludes.
+
+    The blueprint's section 7.2 table is the scope record an implementer reads; a row that
+    disagrees with the rule is the defect X-2/MF-4 fixed by hand, so it is compared here (MF-4).
+    `rules` maps rule_id to its parsed TOML."""
+    rows = blueprint_inner_scope_rows(ctx)
+    if rows is None:
+        result.failures.append(
+            "%s: no inner-scope table (File | Table | binds | excludes) in section 7.2; the "
+            "scope record must stay in step with the rules (MF-4)" % ARBITER_BLUEPRINT
+        )
+        return 0, 0
+    checked = 0
+    for number, file_id, table_path, binds_cell, excludes_cell in rows:
+        bound = blueprint_scope_ids(binds_cell)
+        if bound is None:
+            continue
+        rule = rules.get(file_id)
+        if rule is None:
+            result.failures.append(
+                "%s: the inner-scope table names `%s`, which is no rule_id under %s/design-rules/"
+                % (ctx.rel(ctx.path(ARBITER_BLUEPRINT)), file_id, ARBITER)
+            )
+            continue
+        table = dig(rule, table_path)
+        if not isinstance(table, dict):
+            result.failures.append(
+                "%s: the inner-scope table row `%s` names `[%s]`, which the rule does not define"
+                % (ctx.rel(ctx.path(ARBITER_BLUEPRINT)), file_id, table_path)
+            )
+            continue
+        rule_binds = set(str_list(table.get("binds")) or [])
+        if bound == "all":
+            bound = set(ctx.registry)
+        rule_excludes = set(table.get("excludes") or {})
+        excluded = blueprint_scope_excludes(excludes_cell)
+        if bound != rule_binds:
+            result.failures.append(
+                "%s: the inner-scope row `%s [%s]` binds %s, but the rule binds %s (MF-4)"
+                % (
+                    ctx.rel(ctx.path(ARBITER_BLUEPRINT)),
+                    file_id,
+                    table_path,
+                    ", ".join(sorted(bound)) or "none",
+                    ", ".join(sorted(rule_binds)) or "none",
+                )
+            )
+        if excluded != rule_excludes:
+            result.failures.append(
+                "%s: the inner-scope row `%s [%s]` excludes %s, but the rule excludes %s (MF-4)"
+                % (
+                    ctx.rel(ctx.path(ARBITER_BLUEPRINT)),
+                    file_id,
+                    table_path,
+                    ", ".join(sorted(excluded)) or "none",
+                    ", ".join(sorted(rule_excludes)) or "none",
+                )
+            )
+        checked += 1
+    return checked, len(rows)
+
+
+def check_scopes(ctx):
+    result = Result("scopes")
+    if ctx.registry is None and ctx.generated[ARBITER]:
+        result.summary = "skipped: the target registry does not parse or has no [targets] (see the registry check)"
+        return result
+    if ctx.registry is None:
+        result.summary = "pending (_cross_target not generated yet)"
+        result.pending.append(
+            "the binds/excludes pairs and the coverage tables are read from %s/ once step 1 generates it" % ARBITER
+        )
+        return result
+    ids = list(ctx.registry)
+    known = known_citations(ctx)
+    critical = safety_critical(ctx, result)
+    seen = set()
+    rules = {}
+    files = inner = 0
+    for path, data in ctx.tomls_under(ARBITER + "/design-rules/"):
+        relative = ctx.rel(path)
+        metadata = data.get("metadata")
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("rule_id"), str):
+            result.failures.append(
+                "%s: no [metadata] rule_id; every _cross_target design-rules file is a rule with "
+                "rule_id, binds and [metadata.excludes] (_cross_target.md sections 7.2, 7.2.1)" % relative
+            )
+            continue
+        files += 1
+        rule_id = metadata["rule_id"]
+        rules[rule_id] = data
+        for where, _ in find_key(data, "applies_to"):
+            result.failures.append(
+                "%s: %s: applies_to is the target folders' layer key; a _cross_target rule names its "
+                "targets in binds and excludes (_cross_target.md section 7.2.1)" % (relative, where)
+            )
+        # Every inner scope of a safety-critical file is safety-critical too.
+        file_critical = rule_id in critical
+        if file_critical:
+            seen.add(rule_id)
+        file_binds = check_pair(
+            result, "%s [metadata]" % relative, metadata, ids, known,
+            [rule_id] if file_critical else [], file_level=True,
+        )
+        body = {key: value for key, value in data.items() if key != "metadata"}
+        for location, label, table in scope_tables(body):
+            inner += 1
+            key = "%s:%s" % (rule_id, location)
+            if key in critical:
+                seen.add(key)
+            check_pair(
+                result, "%s [%s]" % (relative, label), table, file_binds or [], known,
+                [key] if file_critical or key in critical else [], file_level=False,
+            )
+    for entry in sorted(critical - seen):
+        result.failures.append(
+            '%s [scope_convention] safety_critical: "%s" names no scope (a rule_id, or rule_id:table '
+            "holding a binds/excludes pair)" % (INDEX_FILE, entry)
+        )
+    blueprint_rows, blueprint_total = check_blueprint_inner_scopes(ctx, result, rules)
+    tables = check_coverage(ctx, result)
+    # A fixed root list must not return to the arbiter's scan roots (S-2/S-7); the roots are the
+    # registry roots of the targets [grep_patterns].binds names.
+    opacity_path = ctx.path(ARBITER + "/design-rules/contracts/model-opacity.toml")
+    opacity = ctx.toml.get(opacity_path) or {}
+    if "today" in (opacity.get("scan_roots") or {}):
+        result.failures.append(
+            "%s [scan_roots].today: a fixed root list is back; derive the scan roots from "
+            "[grep_patterns].binds at scan time (S-2/S-7)" % ctx.rel(opacity_path)
+        )
+    scope = "%s and %s over %s, %s" % (
+        plural(files, "rule file"),
+        plural(inner, "inner scope"),
+        plural(len(ids), "registered target"),
+        plural(tables, "coverage table"),
+    )
+    if blueprint_total:
+        scope += (
+            ", %d scoped rows checked in the blueprint inner-scope table "
+            "(the principle-matrix row is checked per principle)"
+        ) % blueprint_rows
+    if result.failures:
+        result.summary = "%s (%s)" % (plural(len(result.failures), "scope problem"), scope)
+    else:
+        result.summary = "%s: every scope names every target once, with cited reasons" % scope
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 11: product words in the target folders
+# ---------------------------------------------------------------------------
+
+
+def manifest_rows(ctx):
+    """The [[modules]] rows of product.toml, or [] when it is absent or not yet valid."""
+    data = ctx.toml.get(ctx.path(MANIFEST_FILE))
+    if not isinstance(data, dict):
+        return []
+    rows = data.get("modules")
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def manifest_module_names(ctx):
+    """Every non-empty module name in product.toml, once and sorted."""
+    names = set()
+    for row in manifest_rows(ctx):
+        name = row.get("name")
+        if isinstance(name, str) and name.strip():
+            names.add(name)
+    return sorted(names)
+
+
+def app_registry_codes(data):
+    """The `[[registry]]` code strings of one error-code registry, in file order."""
+    rows = data.get("registry") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    codes = []
+    for row in rows:
+        if isinstance(row, dict):
+            code = row.get("code")
+            if isinstance(code, str) and code.strip():
+                codes.append(code.strip())
+    return codes
+
+
+def example_registry_codes(ctx):
+    """The code -> example name map of every stack/examples/*/product/contracts/error-codes.toml."""
+    root = os.path.join(ctx.stack_root_str, EXAMPLES_DIR)
+    found = {}
+    if not os.path.isdir(root):
+        return found
+    for name in sorted(os.listdir(root)):
+        if name.startswith("."):
+            continue
+        path = os.path.join(root, name, EXAMPLE_ERROR_CODES)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            with open(path, "rb") as handle:
+                data = tomllib.load(handle)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        for code in app_registry_codes(data):
+            found.setdefault(code, name)
+    return found
+
+
+def app_c_prefix_upper(ctx):
+    """The expanded upper-case C prefix of this app root, or "" when it is not answered yet."""
+    data = ctx.toml.get(ctx.path("config/project.toml"))
+    project = data.get("project") if isinstance(data, dict) else None
+    prefix = project.get("c_prefix") if isinstance(project, dict) else None
+    if isinstance(prefix, str) and prefix.strip() and "[fill]" not in prefix:
+        return prefix.strip().upper()
+    return ""
+
+
+def stack_files_outside_examples(ctx):
+    """The stack files the two code guards scan, in ctx.files order."""
+    stack_root = ctx.stack_root_str
+    examples_root = os.path.abspath(os.path.join(stack_root, EXAMPLES_DIR)) + os.sep
+    tooling_roots = tuple(
+        os.path.abspath(os.path.join(stack_root, d)) + os.sep for d in STACK_TOOLING_DIRS
+    )
+    found = []
+    for path in ctx.files:
+        absolute = os.path.abspath(str(path))
+        if (
+            not is_inside(absolute, stack_root)
+            or absolute.startswith(examples_root)
+            or any(absolute.startswith(tr) for tr in tooling_roots)
+        ):
+            continue
+        found.append(path)
+    return found
+
+
+def check_app_registry_codes(ctx, result):
+    """Fail a stack file that names an app error code the stack rule does not own.
+
+    The stack may name its own `[[registry]]` codes or a worked example's codes, and it names an
+    app's domain codes by role (S-59). A stack example's codes are always exempt, for every app
+    root: a code a stack example defines is that example's illustration, and an app built from the
+    library example legitimately shares those codes, so an app's own code can enter the stack only
+    by being added to an example registry, which a review sees. The scan covers every file under
+    stack/ except the worked examples, which are app roots with their own registries, and is
+    case-sensitive and whole-word. It matches the bare code, the registry constant that carries it (`ERR_<code>`)
+    and the C-prefixed forms (`{C_PREFIX}_<code>`, `{C_PREFIX}_NATIVE_STATUS_<code>`), with the
+    expanded upper-case C prefix of config/project.toml when the app answers it. Returns the hit
+    count, the stack files scanned, the stack codes and the example codes."""
+    product_codes = app_registry_codes(ctx.toml.get(ctx.path(APP_ERROR_CODES_FILE)))
+    stack_codes = app_registry_codes(ctx.toml.get(ctx.path(STACK_ERROR_CODES_FILE)))
+    examples = example_registry_codes(ctx)
+    forbidden = sorted(set(product_codes) - set(stack_codes) - set(examples))
+    files = stack_files_outside_examples(ctx)
+    scanned = len(files)
+    hits = hit_files = 0
+    if forbidden:
+        alternatives = "|".join(
+            re.escape(code) for code in sorted(forbidden, key=len, reverse=True)
+        )
+        forms = [
+            # The bare code; a longer identifier that merely ends in the code is not a name
+            # the stack gave the code.
+            r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % alternatives,
+            r"(?<![A-Za-z0-9_])ERR_(?:%s)(?![A-Za-z0-9_])" % alternatives,
+            # The C ABI's two registry-code shapes, with the token prefix and with the expanded
+            # prefix of config/project.toml (D3a).
+            r"\{C_PREFIX\}_(?:NATIVE_STATUS_)?(?:%s)(?![A-Za-z0-9_])" % alternatives,
+        ]
+        prefix = app_c_prefix_upper(ctx)
+        if prefix:
+            forms.append(
+                r"(?<![A-Za-z0-9_])%s_(?:NATIVE_STATUS_)?(?:%s)(?![A-Za-z0-9_])"
+                % (re.escape(prefix), alternatives)
+            )
+        pattern = re.compile("|".join(forms))
+        for path in files:
+            text = read_text(path)
+            if text is None:
+                continue
+            file_hits = 0
+            for number, line in enumerate(text.splitlines(), 1):
+                for match in pattern.finditer(line):
+                    file_hits += 1
+                    hits += 1
+                    result.failures.append(
+                        '%s:%d: "%s" is an app registry code the stack rule does not own; name '
+                        "the code by role (S-59)" % (ctx.rel(path), number, match.group(0))
+                    )
+            if file_hits:
+                hit_files += 1
+    result.notes.append(
+        "registry codes: %s, %s, %s; %s forbidden in stack files, %s in %s"
+        % (
+            plural(len(product_codes), "app code"),
+            plural(len(stack_codes), "stack rule code"),
+            plural(len(examples), "example code"),
+            plural(len(forbidden), "app code"),
+            plural(hits, "hit"),
+            plural(scanned, "stack file"),
+        )
+    )
+    if hit_files:
+        result.notes.append("registry code: %s" % plural(hit_files, "file with a hit"))
+    return hits, scanned, stack_codes, examples
+
+
+def stack_local_codes(ctx):
+    """Codes a stack rule declares in its own `[local_codes] codes` list.
+
+    The desktop shell's four IPC codes and the browser extension's error union are client-local:
+    they never enter the registry and the UI maps each, so the rule that owns them declares them
+    next to its mechanism instead of the checker carrying a name list."""
+    found = set()
+    for path in stack_files_outside_examples(ctx):
+        data = ctx.toml.get(path)
+        table = data.get("local_codes") if isinstance(data, dict) else None
+        if isinstance(table, dict):
+            found.update(str_list(table.get("codes")) or ())
+    return found
+
+
+def unknown_code_fixture(ctx):
+    """The one unknown-code fixture error-code-registry.toml declares, or "".
+
+    Every stack test or example that shows an unknown code kept verbatim uses this spelling, so a
+    fixture cannot mint a second undocumented code; the guard reads it from
+    `[unknown_code_fixture] code`, never from a name list here."""
+    data = ctx.toml.get(ctx.path(STACK_ERROR_CODES_FILE))
+    table = data.get("unknown_code_fixture") if isinstance(data, dict) else None
+    code = table.get("code") if isinstance(table, dict) else None
+    return code.strip() if isinstance(code, str) and code.strip() else ""
+
+
+def check_code_literals(ctx, result, known_codes):
+    """Fail a code-shaped literal in a stack file outside stack/examples/ that the stack does not own.
+
+    The forms are `ERR_<CODE>`, `ErrorCodes.<CODE>`, JSON `"code": "<CODE>"`, TOML
+    `code = "<CODE>"` and `code = '<CODE>'`, `error.<CODE>`, Rust `ErrorCode::new("<CODE>")`,
+    Swift/Kotlin `ErrorCode("<CODE>")` and the C `{C_PREFIX}_NATIVE_STATUS_<CODE>` shape. A token
+    (a `{...}` token) never matches an upper-case literal. `ERR_CODE_*` is the
+    domain business-rule constant namespace (E9), not a registry code, the five
+    `{C_PREFIX}_NATIVE_STATUS_*` names are that ABI's own values, and `..._NATIVE_STATUS_H` is its
+    include guard; those narrowings keep the scan on codes. A message id `error.<CODE>` is
+    accepted when the same file declares `<CODE>` as a code. A code a stack rule declares in
+    `[local_codes] codes` (a client-local UI code) is known too, and the one
+    `[unknown_code_fixture]` code is the documented exception for a test that shows an unknown
+    code kept verbatim. Returns (hits, scanned, checked)."""
+    known = set(known_codes) | stack_local_codes(ctx)
+    fixture = unknown_code_fixture(ctx)
+    files = stack_files_outside_examples(ctx)
+    scanned = checked = hits = hit_files = 0
+    for path in files:
+        text = read_text(path)
+        if text is None:
+            continue
+        scanned += 1
+        declared = set()
+        for form in CODE_DECLARATION_FORMS:
+            for match in form.finditer(text):
+                declared.add(match.group(1))
+        file_hits = 0
+        for number, line in enumerate(text.splitlines(), 1):
+            for label, pattern in CODE_LITERAL_FORMS:
+                for match in pattern.finditer(line):
+                    code = match.group(1)
+                    if label == "error.<CODE>" and code in declared:
+                        # A message id derived from a code the same file declares.
+                        continue
+                    if label.startswith("{C_PREFIX}_NATIVE_STATUS_") and (
+                        code in C_NATIVE_STATUSES or code == "H"
+                    ):
+                        continue
+                    checked += 1
+                    if code in known or (fixture and code == fixture):
+                        continue
+                    file_hits += 1
+                    hits += 1
+                    result.failures.append(
+                        '%s:%d: "%s" (%s) is not a stack rule, worked-example or stack-local error '
+                        "code; name the code by role (S-59)"
+                        % (ctx.rel(path), number, match.group(0), label)
+                    )
+        if file_hits:
+            hit_files += 1
+    result.notes.append(
+        "code literals: %s checked in %s, %s known (%s stack local, %s), %s"
+        % (
+            plural(checked, "code-shaped literal"),
+            plural(scanned, "stack file"),
+            plural(len(known), "stack, example or local code"),
+            plural(len(known) - len(set(known_codes)), "code"),
+            "the [unknown_code_fixture] code" if fixture else "no unknown-code fixture",
+            plural(hits, "hit"),
+        )
+    )
+    if hit_files:
+        result.notes.append("code literal: %s" % plural(hit_files, "file with a hit"))
+    return hits, scanned, checked
+
+
+def vocabulary_forms(word):
+    """The SCREAMING_SNAKE and snake_case spellings of one vocabulary value.
+
+    A CamelCase value gains an underscore before each capital and before a digit run
+    (`WaitingUser` -> `WAITING_USER`, `OpusOgg48k` -> `OPUS_OGG_48K`); both the upper and the lower
+    spelling are scanned, and the lower one also without the digit-boundary underscore because a
+    JSON value such as `opus_ogg48k` keeps the digits with the last word."""
+    upper = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", word)
+    upper = re.sub(r"(?<=[A-Za-z])(?=[0-9])", "_", upper).upper()
+    forms = {upper, upper.lower(), re.sub(r"(?<=[A-Za-z])_(?=[0-9])", "", upper).lower()}
+    forms.discard(word)
+    return sorted(forms)
+
+
+# Check 11 phrase matching: between two words a phrase accepts a camelCase join (no separator)
+# or one line-internal run of separators. The run is either whitespace, punctuation, or
+# whitespace around one punctuation run; mixing punctuation with whitespace without a closing
+# space (`en` in`, `"en", "IN"`) is not a separator, which keeps a short locale tag from
+# matching a quoted word followed by prose. A newline is never a separator: the scan is line by
+# line.
+PHRASE_SEPARATOR = r"(?:[ \t]+|[^A-Za-z0-9\s]+|[ \t]+[^A-Za-z0-9\s]+[ \t]+)"
+
+
+def phrase_word_pattern(word):
+    """The regex for one phrase word, including its plural and possessive endings.
+
+    The last word of a phrase takes `s`, `es` and `'s` (also the typographic `’s`); a word that
+    ends in `y` also takes `ies` on its stem. The alternatives are escaped literals, so a phrase
+    stays a short finite alternation and the scan stays linear. The whole-word lookarounds around
+    the phrase are still applied by `combined_phrase_matcher`, not here."""
+    base = re.escape(word)
+    variants = [base, base + r"(?:s|es|'s|’s)"]
+    if len(word) > 1 and word[-1].lower() == "y":
+        variants.append(re.escape(word[:-1]) + "ies")
+    return "(?:%s)" % "|".join(variants)
+
+
+def phrase_pattern(phrase):
+    """The inner regex for one [phrases] entry, or None when it is blank or invalid.
+
+    A phrase without a regex metacharacter is split on spaces, tabs, "-", "_", "." and "/" and
+    rejoined with an optional `PHRASE_SEPARATOR` run, so the same name matches "money feed",
+    "money  feed", "money-feed", "money_feed", "money.feed", "money/feed", "money`feed",
+    "MoneyFeed" and "MONEY_FEED"; its last word also takes a plural or possessive ending. A
+    phrase that carries a regex metacharacter (\\d, (?:...), [...]) is used as written, still
+    case-insensitively. A phrase with trailing punctuation and no other word ("upi://") stays
+    literal rather than losing the punctuation. The caller wraps the result in the whole-word
+    lookarounds once; `INR` never matches inside an identifier and `upi` never matches
+    `occupied`."""
+    text = phrase.strip()
+    if not text:
+        return None
+    if re.search(r"[\\\[\](){}|+*?^$]", text):
+        pattern = text
+    else:
+        parts = [part for part in re.split(r"[\s._/-]+", text) if part]
+        if not parts:
+            return None
+        if len(parts) == 1:
+            pattern = (
+                phrase_word_pattern(parts[0]) if parts[0] == text else re.escape(text)
+            )
+        else:
+            joiner = "(?:%s)?" % PHRASE_SEPARATOR
+            pattern = joiner.join(
+                [re.escape(part) for part in parts[:-1]]
+                + [phrase_word_pattern(parts[-1])]
+            )
+    try:
+        re.compile(pattern, re.I)
+    except re.error:
+        return None
+    return pattern
+
+
+def combined_phrase_matcher(phrases):
+    """One alternation for a phrase list, or (None, {}) when it is empty.
+
+    A hundred separate phrase regexes run a hundred scans of every line; one alternation runs one.
+    The alternatives are short literals (not the backtracking [patterns] shapes). The whole-word
+    lookbehind and lookahead are applied once around the alternation, not once per alternative,
+    which is what keeps the scan linear on long comment lines. The first alternative that matches
+    wins; a guard only needs to know that a hard phrase fired."""
+    if not phrases:
+        return None, {}
+    parts, labels = [], {}
+    for index, phrase in enumerate(phrases):
+        pattern = phrase_pattern(phrase)
+        if pattern is None:
+            continue
+        name = "p%d" % index
+        labels[name] = phrase
+        parts.append("(?P<%s>(?:%s))" % (name, pattern))
+    if not parts:
+        return None, {}
+    return (
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_])" % "|".join(parts), re.I
+        ),
+        labels,
+    )
+
+
+def product_word_regex(ctx, result):
+    """The hard matchers, hard phrases and weak phrases check 11 scans.
+
+    The `[words]` list is one combined alternation (cheap, escaped literals). Each `[patterns]`
+    entry and each module-name-position expression is a matcher of its own: combining them into
+    one alternation makes the regex engine backtrack across every long line, which turns the scan
+    quadratic (the PATH_/WS_PATH_ patterns and the line-lookahead pattern interact). A separate
+    matcher has the same hit count and the same found text. `[phrases]` entries are separate
+    matchers too: they are case-insensitive and separator-insensitive, which a combined
+    case-sensitive alternation cannot express.
+
+    A missing product vocabulary is not a failure: the stack is a published repository of its own,
+    and an app that has not answered the vocabulary yet must still be able to run the checker. It
+    reports "no product vocabulary: skipped". Returns (matchers, hard_phrases, weak_phrases), or
+    (None, None, None) when there is no vocabulary."""
+    data = ctx.toml.get(ctx.path(VOCABULARY_FILE))
+    if data is None:
+        if ctx.path(VOCABULARY_FILE) in ctx.toml_errors:
+            result.failures.append(
+                "%s: does not parse: %s"
+                % (VOCABULARY_FILE, ctx.toml_errors[ctx.path(VOCABULARY_FILE)])
+            )
+            return [], [], []
+        result.notes.append("%s: no product vocabulary: skipped" % VOCABULARY_FILE)
+        return None, None, None
+    if not isinstance(data, dict):
+        result.failures.append("%s: missing or does not parse" % VOCABULARY_FILE)
+        return [], [], []
+    values = {}
+    for table_name in ("words", "patterns", "forms"):
+        table = data.get(table_name)
+        listed = str_list(table.get("list")) if isinstance(table, dict) else None
+        if listed is None and table_name == "forms":
+            # [forms] is optional; without it only the CamelCase word forms are scanned.
+            listed = []
+        elif listed is None:
+            result.failures.append("%s: no [%s] list array" % (VOCABULARY_FILE, table_name))
+            listed = []
+        values[table_name] = listed
+    phrase_values = {"hard": [], "weak": []}
+    phrase_table = data.get(VOCABULARY_PHRASES)
+    if phrase_table is not None:
+        if not isinstance(phrase_table, dict):
+            result.failures.append("%s: [%s] is not a table" % (VOCABULARY_FILE, VOCABULARY_PHRASES))
+        else:
+            for level in ("hard", "weak"):
+                listed = str_list(phrase_table.get(level))
+                if listed is None:
+                    result.failures.append(
+                        "%s: [%s] has no %s list array"
+                        % (VOCABULARY_FILE, VOCABULARY_PHRASES, level)
+                    )
+                    listed = []
+                # A phrase repeated in both spellings is one term; count it once.
+                phrase_values[level] = list(dict.fromkeys(listed))
+    matchers = []
+    word_parts, word_labels = [], {}
+    for index, word in enumerate(values["words"]):
+        name = "w%d" % index
+        word_labels[name] = word
+        word_parts.append(
+            "(?P<%s>(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_]))" % (name, re.escape(word))
+        )
+    for index, word in enumerate(values["forms"]):
+        if word not in values["words"]:
+            result.failures.append(
+                "%s: [forms] %r is not a [words] entry" % (VOCABULARY_FILE, word)
+            )
+            continue
+        for form_index, form in enumerate(vocabulary_forms(word)):
+            name = "f%d_%d" % (index, form_index)
+            word_labels[name] = word
+            word_parts.append(
+                "(?P<%s>(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_]))" % (name, re.escape(form))
+            )
+    if word_parts:
+        matchers.append((re.compile("|".join(word_parts)), word_labels))
+    for pattern in values["patterns"]:
+        try:
+            compiled = re.compile(
+                r"(?P<g>(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z0-9_]))" % pattern
+            )
+        except re.error as exc:
+            result.failures.append(
+                "%s: [patterns] %r is not a valid regular expression: %s"
+                % (VOCABULARY_FILE, pattern, exc)
+            )
+            continue
+        matchers.append((compiled, {"g": pattern}))
+    # A manifest module name matches only in a module-name position, never as free text: that is
+    # how a generic name (account, task, device, call, store, audio) stays out of [words].
+    names = manifest_module_names(ctx)
+    if names:
+        alternation = "|".join(
+            re.escape(name) for name in sorted(names, key=len, reverse=True)
+        )
+        for expression in (
+            r"(?<![A-Za-z0-9_])crates/(?:%s)/" % alternation,
+            r"(?<![A-Za-z0-9_])backend/crates/(?:%s)(?![A-Za-z0-9_])" % alternation,
+            r"(?<![A-Za-z0-9_])sdk/crates/(?:%s)(?![A-Za-z0-9_])" % alternation,
+            r":sdk:(?:%s):" % alternation,
+            r":feature:(?:%s)(?![A-Za-z0-9_-])" % alternation,
+            r"(?<![A-Za-z0-9_])feature/(?:%s)/" % alternation,
+            r'^[ \t]*\{?module\}?[ \t]*=[ \t]*["\'](?:%s)["\']' % alternation,
+        ):
+            try:
+                matchers.append(
+                    (re.compile("(?P<g>%s)" % expression), {"g": "module-name"})
+                )
+            except re.error as exc:
+                result.failures.append(
+                    "%s: a module-name expression does not compile: %s" % (VOCABULARY_FILE, exc)
+                )
+    hard_phrases, weak_phrases = [], []
+    for level, target in (("hard", hard_phrases), ("weak", weak_phrases)):
+        for phrase in phrase_values[level]:
+            if phrase_pattern(phrase) is None:
+                result.failures.append(
+                    "%s: [%s] %r is not a valid phrase"
+                    % (VOCABULARY_FILE, VOCABULARY_PHRASES, phrase)
+                )
+                continue
+            target.append(phrase)
+    if not hard_phrases:
+        # An app may have no hard phrases yet; the phrase scan still runs for weak phrases and
+        # the [words]/[patterns] matchers, so say that this half of the scan is empty instead of
+        # leaving a silent pass (the verification report's C2-4).
+        result.notes.append(
+            "%s: phrase scan had no hard phrases (an app may have none)" % VOCABULARY_FILE
+        )
+    return matchers, hard_phrases, weak_phrases
+
+
+def clean_targets(ctx, result):
+    """The target ids stack/scripts/clean_targets.txt puts in enforce mode; every other id reports."""
+    text = read_text(ctx.path(CLEAN_TARGETS_FILE))
+    if text is None:
+        result.notes.append("%s: not found; every target is in report mode" % CLEAN_TARGETS_FILE)
+        return set()
+    enforce = set()
+    for line in text.splitlines():
+        value = line.split("#", 1)[0].strip()
+        if value:
+            enforce.add(value)
+    unknown = sorted(enforce - set(ctx.targets))
+    if unknown:
+        result.notes.append(
+            "%s names no registered target, ignored: %s"
+            % (CLEAN_TARGETS_FILE, ", ".join(unknown))
+        )
+    return enforce & set(ctx.targets)
+
+
+def phrase_hits(text, phrase_re, phrase_labels):
+    """Every (phrase, found text, start, end) match of one combined phrase alternation."""
+    if phrase_re is None:
+        return []
+    hits = []
+    for match in phrase_re.finditer(text):
+        for name, phrase in phrase_labels.items():
+            if match.group(name) is not None:
+                hits.append((phrase, match.group(0), match.start(), match.end()))
+                break
+    return hits
+
+
+def path_phrase_text(segment):
+    """A path segment with camelCase joins and punctuation turned into word boundaries.
+
+    A file name is one token, but the phrase matcher expects words: `SwiggyNotes` becomes
+    "Swiggy Notes" and `food_orders` becomes "food orders", so the same matcher and the same
+    whole-word boundaries see a file name the way they see a line of text. The unsplit segment is
+    scanned too, so a context pattern that names punctuation (`hi.lproj`) still fires."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", segment)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    return re.sub(r"[^A-Za-z0-9]+", " ", spaced)
+
+
+def path_phrase_hits(relative, phrase_re, phrase_labels):
+    """The first hit of each phrase anywhere in one file's relative path.
+
+    Every path segment is scanned both as written and with camelCase and punctuation split; the
+    term is counted once per file so the same name in a folder and a file is not reported twice.
+    """
+    if phrase_re is None:
+        return []
+    hits, seen = [], set()
+    for segment in relative.split("/"):
+        if not segment:
+            continue
+        for text in (segment, path_phrase_text(segment)):
+            for phrase, found, _, _ in phrase_hits(text, phrase_re, phrase_labels):
+                key = phrase.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                hits.append((phrase, found))
+    return hits
+
+
+def product_word_exempt(relative, term, start, end, line):
+    """The exemption row that covers one hit, or None when no row does.
+
+    A row (path, term, fragment, reason) covers only the hits of `term` whose span lies inside
+    an occurrence of `fragment` on the same line. A second occurrence of the term elsewhere on
+    the line is not covered; `fragment in line` alone would exempt every occurrence (C2-3)."""
+    for index, (path, word, fragment, _) in enumerate(PRODUCT_WORD_EXEMPTIONS):
+        if relative != path or term.lower() != word.lower() or not fragment:
+            continue
+        at = line.find(fragment)
+        while at >= 0:
+            if start >= at and end <= at + len(fragment):
+                return index
+            at = line.find(fragment, at + 1)
+    return None
+
+
+def check_product_words(ctx):
+    result = Result("product-words")
+    matchers, hard_phrases, weak_phrases = product_word_regex(ctx, result)
+    config_problems = len(result.failures)
+    if matchers is None:
+        result.summary = "no product vocabulary: skipped"
+        return result
+    enforce = clean_targets(ctx, result)
+    targets = ctx.generated_targets()
+    # stack/examples/ is a different product by design: its own vocabulary is the input check 18
+    # uses, and the app's vocabulary must not be applied to it. The broad group below skips it,
+    # and there is no example group here.
+    groups = [(target, ctx.by_top.get(target, []), target in enforce) for target in targets]
+    # Every other published file under stack/: the blueprints, STACK.md, templates, repo-scripts
+    # and any future top-level folder. stack/examples/ is a different product by design and
+    # stack/scripts/ holds the checker and its own inputs, so neither is scanned here. The target
+    # folders are already groups above, so this loop skips their top segments. The scope comes
+    # from ctx.by_top, the same walk the other checks use, not from a second directory walk.
+    stack_root = os.path.abspath(str(ctx.stack_root))
+    target_tops = set(targets)
+    for top in sorted(ctx.by_top):
+        if top in target_tops or top in (EXAMPLES_DIR, "scripts") or top in STACK_TOOLING_DIRS:
+            continue
+        # An --app-root layer is the app being checked, not stack text: when check 18 runs the
+        # worked example, its own config/ and product/ are its vocabulary and answers, and the
+        # template product files carry the example's sample ids, so neither is scanned against
+        # the example's own words. The default run still scans templates/ with this app's words.
+        if top in (CONFIG_DIR, PRODUCT_DIR):
+            continue
+        if ctx.app_is_example and top == TEMPLATES_DIR:
+            continue
+        paths = [
+            path
+            for path in ctx.by_top[top]
+            if is_inside(os.path.abspath(str(path)), stack_root)
+        ]
+        if paths:
+            groups.append((top, paths, True))
+    group_enforced = {group: is_enforced for group, _, is_enforced in groups}
+    target_hits = {group: 0 for group, _, _ in groups}
+    target_files = {group: 0 for group, _, _ in groups}
+    hard_phrase_re, hard_phrase_labels = combined_phrase_matcher(hard_phrases)
+    weak_phrase_re, weak_phrase_labels = combined_phrase_matcher(weak_phrases)
+    word_hits = {}
+    weak_hits = {}
+    weak_files = set()
+    exempt_hits = 0
+    used_exemptions = set()
+    scanned = 0
+    binary_files = 0
+    replaced_files = 0
+    for group, paths, is_enforced in groups:
+        for path in paths:
+            relative = ctx.rel(path)
+            if relative.startswith(PRODUCT_BLUEPRINTS_DIR + "/"):
+                continue
+            file_hits = 0
+            # The file name is published text too: every path segment is scanned with the same
+            # phrase matcher, as written and with camelCase join and punctuation split.
+            for term, found in path_phrase_hits(
+                relative, hard_phrase_re, hard_phrase_labels
+            ):
+                word_hits[term] = word_hits.get(term, 0) + 1
+                file_hits += 1
+                if is_enforced:
+                    result.failures.append(
+                        '%s: file name: "%s" (%s)' % (relative, found, term)
+                    )
+            if weak_phrase_re is not None:
+                for phrase, _ in path_phrase_hits(
+                    relative, weak_phrase_re, weak_phrase_labels
+                ):
+                    weak_hits[phrase] = weak_hits.get(phrase, 0) + 1
+                    weak_files.add(relative)
+            try:
+                data = path.read_bytes()
+            except OSError:
+                data = None
+            if data is not None:
+                if b"\x00" in data[:8192]:
+                    # A NUL byte in the first 8 KiB is a binary file: its content is not text,
+                    # but its file name above still was scanned.
+                    binary_files += 1
+                else:
+                    # errors="replace" keeps an invalid-UTF-8 file in the scan instead of
+                    # skipping it (C2-2); the U+FFFD count is reported, not failed.
+                    try:
+                        text = data.decode("utf-8")
+                    except UnicodeDecodeError:
+                        text = data.decode("utf-8", errors="replace")
+                        replaced_files += 1
+                    scanned += 1
+                    for number, line in enumerate(text.splitlines(), 1):
+                        hits = []
+                        for matcher, matcher_labels in matchers:
+                            for match in matcher.finditer(line):
+                                for name, label in matcher_labels.items():
+                                    if match.group(name) is not None:
+                                        hits.append(
+                                            (
+                                                label,
+                                                match.group(0),
+                                                match.start(),
+                                                match.end(),
+                                            )
+                                        )
+                                        break
+                        hits.extend(
+                            phrase_hits(line, hard_phrase_re, hard_phrase_labels)
+                        )
+                        kept = []
+                        for term, found, start, end in hits:
+                            row = product_word_exempt(
+                                relative, term, start, end, line
+                            )
+                            if row is not None:
+                                used_exemptions.add(row)
+                                exempt_hits += 1
+                                continue
+                            kept.append((term, found))
+                            word_hits[term] = word_hits.get(term, 0) + 1
+                        for phrase, _, _, _ in phrase_hits(
+                            line, weak_phrase_re, weak_phrase_labels
+                        ):
+                            weak_hits[phrase] = weak_hits.get(phrase, 0) + 1
+                            weak_files.add(relative)
+                        file_hits += len(kept)
+                        if kept and is_enforced:
+                            for term, found in kept:
+                                result.failures.append(
+                                    '%s:%d: "%s" (%s) in: %s'
+                                    % (
+                                        relative,
+                                        number,
+                                        found,
+                                        term,
+                                        line.strip()[:120],
+                                    )
+                                )
+            target_hits[group] += file_hits
+            if file_hits:
+                target_files[group] += 1
+    registry_hits, registry_scanned, stack_codes, example_codes = check_app_registry_codes(
+        ctx, result
+    )
+    code_hits, code_scanned, code_checked = check_code_literals(
+        ctx, result, set(stack_codes) | set(example_codes)
+    )
+    result.notes.append(
+        "vocabulary values: %s lists the app's distinctive values in their CamelCase spelling, "
+        "[forms] adds the SCREAMING_SNAKE and snake_case spellings of the value words, and "
+        "[phrases] adds the market, language and feature phrases as case-insensitive whole-word "
+        "phrases (spaces, tabs and punctuation runs between words, camelCase joins, and a plural "
+        "or possessive last word; hard fails, weak is only counted). A [words] type, table or "
+        "method name keeps its CamelCase spelling because its snake or SCREAMING form is a stack "
+        "identifier, and renaming that would break the stack. The documented generic allowlist "
+        "(Queued, Running, Done, Failed, Cancelled, Payment, Purchase, Approved, Denied, Tap, "
+        "Type, Scroll, Back, Home, Wait, Fail, General, Complaint, Reminder, Transcription, "
+        "Marketing) stays unscanned because each is ordinary English"
+        % VOCABULARY_FILE
+    )
+    result.notes.append(
+        "binary files: %s left out of the content scan (a NUL byte in the first 8 KiB); every "
+        "file name was still scanned" % plural(binary_files, "file")
+    )
+    if replaced_files:
+        result.notes.append(
+            "non-UTF-8 files: %s scanned with replacement characters, not skipped"
+            % plural(replaced_files, "file")
+        )
+    hit_failures = len(result.failures) - config_problems - registry_hits - code_hits
+    generated = set(targets)
+    mode = "%d enforced, %d report" % (
+        len(generated & enforce),
+        len(generated - enforce),
+    )
+    mode += ", published stack text enforced, examples out of scope"
+    if hit_failures and (registry_hits or code_hits):
+        result.summary = "%s in %s, %s in %s and %s in %s (%s)" % (
+            plural(hit_failures, "enforced hit"),
+            plural(len(enforce), "target"),
+            plural(registry_hits, "app registry-code hit"),
+            plural(registry_scanned, "stack file"),
+            plural(code_hits, "code-literal hit"),
+            plural(code_scanned, "stack file"),
+            mode,
+        )
+    elif hit_failures:
+        result.summary = "%s in %s (%s)" % (
+            plural(hit_failures, "enforced hit"),
+            plural(len(enforce), "target"),
+            mode,
+        )
+    elif registry_hits or code_hits:
+        result.summary = "%s in %s and %s in %s (%s)" % (
+            plural(registry_hits, "app registry-code hit"),
+            plural(registry_scanned, "stack file"),
+            plural(code_hits, "code-literal hit"),
+            plural(code_scanned, "stack file"),
+            mode,
+        )
+    elif config_problems:
+        result.summary = "%s in %s (%s)" % (
+            plural(config_problems, "vocabulary problem"),
+            VOCABULARY_FILE,
+            mode,
+        )
+    elif sum(target_hits.values()):
+        result.summary = "%s in %s (%s)" % (
+            plural(sum(target_hits.values()), "product-word hit"),
+            plural(scanned, "file"),
+            mode,
+        )
+    else:
+        result.summary = "no product words in %s (%s)" % (plural(scanned, "file"), mode)
+    for group in sorted(target_hits):
+        result.notes.append(
+            "%s: %s in %s (%s)"
+            % (
+                group,
+                plural(target_hits[group], "hit"),
+                plural(target_files[group], "file"),
+                "enforce" if group_enforced.get(group) else "report",
+            )
+        )
+    top = sorted(word_hits.items(), key=lambda item: (-item[1], item[0]))[:10]
+    if top:
+        result.notes.append(
+            "top words: " + ", ".join('"%s" %d' % (word, count) for word, count in top)
+        )
+        if len(word_hits) > len(top):
+            result.notes.append("%d more word(s) with hits" % (len(word_hits) - len(top)))
+    if exempt_hits:
+        result.notes.append(
+            "%s allowed by the explicit per-line exemption list"
+            % plural(exempt_hits, "hit")
+        )
+    for index, (path, word, fragment, reason) in enumerate(PRODUCT_WORD_EXEMPTIONS):
+        if index not in used_exemptions:
+            result.notes.append(
+                'unused exemption: %s: "%s" (fragment %r): %s'
+                % (path, word, fragment, reason)
+            )
+    if weak_hits:
+        weak_top = sorted(weak_hits.items(), key=lambda item: (-item[1], item[0]))[:10]
+        result.notes.append(
+            "weak phrases: %s in %s, counted and never failed (top: %s%s)"
+            % (
+                plural(sum(weak_hits.values()), "hit"),
+                plural(len(weak_files), "file"),
+                ", ".join('"%s" %d' % (word, count) for word, count in weak_top),
+                " ..." if len(weak_hits) > len(weak_top) else "",
+            )
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 12: the module manifest
+# ---------------------------------------------------------------------------
+
+
+def active_registry_id(ctx, target):
+    """True when target is a registry id whose row is active."""
+    if ctx.registry is None or target not in ctx.registry:
+        return False
+    return row_field(ctx.registry.get(target), "status") == "active"
+
+
+def folder_structure_layers(ctx, target):
+    """The layer folders under a target's folder-structures/, or None when it has none."""
+    root = ctx.path(target + "/folder-structures")
+    if not root.is_dir():
+        return None
+    return {
+        entry.name
+        for entry in root.iterdir()
+        if entry.is_dir() and not entry.is_symlink()
+    }
+
+
+def prose_product_paths(ctx, result):
+    """(checked, notes): every product/... path written in a generated stack file exists.
+
+    A dangling path in a generated file of an active target is a failure; a path in
+    stack/STACK.md or another non-target file is a note, because the docs are tracked by their
+    own owner. A target the app does not list owes no data and no companion, so its files are
+    not read at all. A value carrying <...>, {...} or * is a template or a token and is
+    skipped. Returns the number of literal paths checked and adds a note for every dangling
+    non-target reference."""
+    checked = 0
+    notes = []
+    stack_root = os.path.abspath(str(ctx.stack_root)) + os.sep
+    active = active_targets(ctx)
+    for path in ctx.files:
+        relative = ctx.rel(path)
+        if not os.path.abspath(str(path)).startswith(stack_root):
+            continue
+        if relative.startswith("_blueprints/"):
+            continue
+        top = relative.split("/", 1)[0]
+        if top in ctx.targets and active is not None and top not in active:
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        for match in PROSE_PRODUCT_PATH.finditer(text):
+            value = match.group(0).rstrip(".,;:)]}\"'`")
+            if not value or any(char in value for char in PROSE_PATH_SKIP):
+                continue
+            checked += 1
+            target_path = ctx.path(value)
+            if not realpath_inside(target_path, ctx.app_root_str):
+                result.failures.append(
+                    '%s: prose product path "%s" leaves the app root' % (relative, value)
+                )
+                continue
+            if ctx.classify(target_path, FILE) == OK or ctx.classify(target_path, DIR) == OK:
+                continue
+            if top in ctx.targets:
+                result.failures.append(
+                    '%s: prose product path "%s" does not exist' % (relative, value)
+                )
+            else:
+                notes.append(
+                    '%s: prose product path "%s" does not exist (not a generated target file)'
+                    % (relative, value)
+                )
+    return checked, notes
+
+
+def manifest_feature_scope(ctx, result):
+    """(feature id set, phase-1 list) from the product feature lock; a missing piece is a failure."""
+    data = ctx.toml.get(ctx.path(FEATURE_SCOPE_FILE))
+    if not isinstance(data, dict):
+        result.failures.append("%s: missing or does not parse" % FEATURE_SCOPE_FILE)
+        return set(), None
+    features = data.get("features")
+    ids = set()
+    if isinstance(features, list):
+        for row in features:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                ids.add(row["id"])
+    if not ids:
+        result.failures.append("%s: no [[features]] id rows" % FEATURE_SCOPE_FILE)
+    phases = data.get("phases")
+    phase_1 = str_list(phases.get("phase_1")) if isinstance(phases, dict) else None
+    if phase_1 is None:
+        result.failures.append("%s: [phases] phase_1 is not a list of feature ids" % FEATURE_SCOPE_FILE)
+    return ids, phase_1
+
+
+def check_manifest(ctx):
+    result = Result("manifest")
+    data = ctx.toml.get(ctx.path(MANIFEST_FILE))
+    if not isinstance(data, dict):
+        result.failures.append("%s: missing or does not parse" % MANIFEST_FILE)
+        result.summary = "%s: missing or does not parse" % MANIFEST_FILE
+        return result
+
+    targets_table = data.get("targets")
+    active = str_list(targets_table.get("active")) if isinstance(targets_table, dict) else None
+    if active is None:
+        result.failures.append("%s: [targets] active is not a list of registry ids" % MANIFEST_FILE)
+        active = []
+    active_set = set(active)
+    for target in active:
+        if not active_registry_id(ctx, target):
+            result.failures.append(
+                "%s: [targets] active names %r, not an active registry id" % (MANIFEST_FILE, target)
+            )
+
+    # A target with no per-module split carries one [[targets.exemptions]] row with its reason
+    # (browser-extension: no layer-folder module split; _cross_target, c-lib, python-worker,
+    # react-web and graphics own no feature module). The exemption is the only alternative to a
+    # [[modules]] row for an active target.
+    exemptions = {}
+    exemption_rows = targets_table.get("exemptions") if isinstance(targets_table, dict) else None
+    if exemption_rows is not None and not isinstance(exemption_rows, list):
+        result.failures.append("%s: [targets] exemptions is not a list of tables" % MANIFEST_FILE)
+        exemption_rows = []
+    for index, row in enumerate(exemption_rows or [], 1):
+        label = "[[targets.exemptions]] row %d" % index
+        if not isinstance(row, dict):
+            result.failures.append("%s: is not a table" % label)
+            continue
+        target = row.get("target")
+        reason = row.get("reason")
+        if not isinstance(target, str) or not target:
+            result.failures.append("%s: target is not a registry id" % label)
+            continue
+        if target in exemptions:
+            result.failures.append("%s: target %r is exempt twice" % (label, target))
+        if not active_registry_id(ctx, target):
+            result.failures.append("%s: target %r is not an active registry id" % (label, target))
+        if not isinstance(reason, str) or not reason.strip():
+            result.failures.append("%s: target %r has no reason" % (label, target))
+        exemptions[target] = reason
+
+    rows = data.get("modules")
+    if not isinstance(rows, list) or not rows:
+        result.failures.append("%s: no [[modules]] rows" % MANIFEST_FILE)
+        result.summary = plural(len(result.failures), "manifest problem")
+        return result
+
+    feature_ids, phase_1 = manifest_feature_scope(ctx, result)
+    layer_cache = {}
+    seen = {}
+    covered = set()
+    target_rows = {}
+    phase_2_rows = []
+    role_rows = {role: [] for role in MANIFEST_ROLES}
+
+    for index, row in enumerate(rows, 1):
+        label = "[[modules]] row %d" % index
+        if not isinstance(row, dict):
+            result.failures.append("%s: is not a table" % label)
+            continue
+        name = row.get("name")
+        target = row.get("target")
+        phase = row.get("phase")
+        if isinstance(name, str) and name.strip():
+            label += ' ("%s")' % name
+        else:
+            result.failures.append("%s: name is not a non-empty string" % label)
+            name = None
+        if not isinstance(target, str) or not target:
+            result.failures.append("%s: target is not a registry id" % label)
+            target = None
+        elif not active_registry_id(ctx, target):
+            result.failures.append(
+                "%s: target %r is not an active registry id" % (label, target)
+            )
+        elif target not in active_set:
+            result.failures.append(
+                "%s: target %r is not in [targets] active" % (label, target)
+            )
+        if type(phase) is not int or phase not in (1, 2):
+            result.failures.append("%s: phase %r is not 1 or 2" % (label, phase))
+            phase = None
+
+        features = row.get("features")
+        if not isinstance(features, list) or not features:
+            result.failures.append("%s: features is not a non-empty list of feature ids" % label)
+            features = []
+        for value in features:
+            if not isinstance(value, str):
+                result.failures.append("%s: feature id %r is not a string" % (label, value))
+            elif feature_ids and value not in feature_ids:
+                result.failures.append(
+                    "%s: feature id %r is not in %s" % (label, value, FEATURE_SCOPE_FILE)
+                )
+            else:
+                covered.add(value)
+
+        layers = row.get("layers")
+        if not isinstance(layers, list):
+            result.failures.append("%s: layers is not a list of layer names" % label)
+            layers = []
+        known_layers = None
+        if target is not None:
+            if target not in layer_cache:
+                layer_cache[target] = folder_structure_layers(ctx, target)
+            known_layers = layer_cache[target]
+            if known_layers is None:
+                result.failures.append(
+                    "%s: target %r has no %s/folder-structures/" % (label, target, target)
+                )
+        for value in layers:
+            if not isinstance(value, str):
+                result.failures.append("%s: layer %r is not a string" % (label, value))
+            elif known_layers is not None and value not in known_layers:
+                result.failures.append(
+                    "%s: layer %r is not under %s/folder-structures/"
+                    % (label, value, target)
+                )
+        # Strict non-skipping 4-layer Hexagonal DDD for Rust DDD targets (S-65):
+        # unused outer layers may be omitted only in dependency order; never skip a middle layer.
+        if target in ("rust-backend", "rust-sdk"):
+            layer_set = {v for v in layers if isinstance(v, str)}
+            if not layer_set:
+                result.failures.append(
+                    "%s: %s module must declare a non-empty layers list (S-65)"
+                    % (label, target)
+                )
+            elif "domain" not in layer_set:
+                result.failures.append(
+                    "%s: %s layers %r must include 'domain' (S-65)"
+                    % (label, target, layers)
+                )
+            if "presentation" in layer_set and "application" not in layer_set:
+                result.failures.append(
+                    "%s: layers %r includes 'presentation' without 'application' (S-65)"
+                    % (label, layers)
+                )
+            if target == "rust-sdk":
+                exports = row.get("exports")
+                if not isinstance(exports, bool):
+                    result.failures.append(
+                        "%s: rust-sdk module must set boolean exports matching 'presentation' in layers %r (S-65)"
+                        % (label, layers)
+                    )
+                elif exports != ("presentation" in layer_set):
+                    result.failures.append(
+                        "%s: rust-sdk exports=%r must match presence of 'presentation' in layers %r (S-65)"
+                        % (label, exports, layers)
+                    )
+        elif target in ("kotlin-sdk", "swift-sdk"):
+            layer_set = {v for v in layers if isinstance(v, str)}
+            if not layer_set:
+                result.failures.append(
+                    "%s: %s module must declare a non-empty layers list (S-68)"
+                    % (label, target)
+                )
+            elif "domain" not in layer_set:
+                result.failures.append(
+                    "%s: %s layers %r must include 'domain' (S-68)"
+                    % (label, target, layers)
+                )
+            if "api" in layer_set and "application" not in layer_set:
+                result.failures.append(
+                    "%s: layers %r includes 'api' without 'application' (S-68)"
+                    % (label, layers)
+                )
+
+        roles = row.get("roles", [])
+        if not isinstance(roles, list):
+            result.failures.append("%s: roles is not a list of role names" % label)
+            roles = []
+        for value in roles:
+            if value not in MANIFEST_ROLES:
+                result.failures.append(
+                    "%s: role %r is not one of %s" % (label, value, ", ".join(sorted(MANIFEST_ROLES)))
+                )
+            elif target != MANIFEST_ROLES[value][0] or phase != 1:
+                result.failures.append(
+                    "%s: role %r belongs on a phase-1 %s row" % (label, value, MANIFEST_ROLES[value][0])
+                )
+            else:
+                role_rows[value].append(name)
+
+        if name is not None and target is not None:
+            key = (name, target)
+            if key in seen:
+                result.failures.append(
+                    "%s: duplicate (name, target) pair %r, already row %d"
+                    % (label, key, seen[key])
+                )
+            else:
+                seen[key] = index
+        if target is not None:
+            target_rows[target] = target_rows.get(target, 0) + 1
+        if phase == 2:
+            phase_2_rows.append("%s/%s" % (name or "?", target or "?"))
+
+    # Product-layer completeness: [targets] active is the product's own list, and it is
+    # authoritative. A registry row with status = "active" means the stack can generate that
+    # target, not that every app must use it: a registry target the product does not name is
+    # skipped and owes no data, module, exemption or companion. The arbiter is the one target
+    # every app names. Every target the product does name has a [[modules]] row or an explicit
+    # exemption with a reason.
+    if ARBITER not in active_set:
+        result.failures.append(
+            "%s: [targets] active must name %r (the arbiter every app uses)"
+            % (MANIFEST_FILE, ARBITER)
+        )
+    for target in sorted(active_set):
+        rows_for_target = target_rows.get(target, 0)
+        if rows_for_target == 0 and target not in exemptions:
+            result.failures.append(
+                "%s: active target %r has no [[modules]] row and no [[targets.exemptions]] "
+                "row with a reason" % (MANIFEST_FILE, target)
+            )
+        elif rows_for_target and target in exemptions:
+            result.failures.append(
+                "%s: target %r is exempt from the module manifest but has %s"
+                % (MANIFEST_FILE, target, plural(rows_for_target, "[[modules]] row"))
+            )
+    for target, reason in sorted(exemptions.items()):
+        if target_rows.get(target, 0):
+            continue
+        result.notes.append("exempt from [[modules]]: %s (%s)" % (target, reason))
+
+    if phase_1 is not None:
+        for feature in phase_1:
+            if feature not in covered:
+                result.failures.append(
+                    "%s: phase-1 feature %s has no module" % (MANIFEST_FILE, feature)
+                )
+
+    for role, holders in sorted(role_rows.items()):
+        # A role lives on one target (MANIFEST_ROLES); a product that does not activate that
+        # target owes no row for it. A role may also require the target whose contract it serves
+        # (worker-contract -> python-worker). This app activates all nine, so every role stays
+        # required.
+        if MANIFEST_ROLES[role][0] not in active_set:
+            continue
+        required_target = MANIFEST_ROLE_REQUIRES.get(role)
+        if required_target is not None and required_target not in active_set:
+            continue
+        if len(holders) != 1:
+            result.failures.append(
+                "%s: role %r (token %s) must be held by exactly one row, found %d"
+                % (MANIFEST_FILE, role, MANIFEST_ROLES[role][1], len(holders))
+            )
+        else:
+            result.notes.append("%s = %s" % (MANIFEST_ROLES[role][1], holders[0]))
+
+    # Gap 7: a prose reference to a product file is checked the way a [data] path is (check 14
+    # covers the declared ones). Once every generated target reference resolves, a dangling one
+    # fails; a docs-only reference stays a note.
+    checked_paths, path_notes = prose_product_paths(ctx, result)
+    result.notes.extend(path_notes)
+
+    if result.failures:
+        result.summary = "%s in the module manifest" % plural(len(result.failures), "problem")
+    else:
+        result.summary = (
+            "%d rows over %d target(s), %d phase-2 row(s), %d target(s) in [targets] active with "
+            "a module row or an exemption, %d prose product path(s) checked: every listed target "
+            "is an active registry id, every feature id known, every layer present, every "
+            "phase-1 feature covered, (name, target) unique"
+            % (
+                len(rows),
+                len(target_rows),
+                len(phase_2_rows),
+                len(active_set),
+                checked_paths,
+            )
+        )
+    for target in sorted(target_rows):
+        result.notes.append("%s: %s" % (target, plural(target_rows[target], "row")))
+    if phase_2_rows:
+        result.notes.append("phase-2 rows: " + ", ".join(phase_2_rows))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 13: the two ledgers
+# ---------------------------------------------------------------------------
+
+
+def ledger_rows(ctx, relative):
+    """One ledger's table rows (id -> [(line number, line)]), or None when it is unreadable."""
+    text = read_text(ctx.path(relative))
+    if text is None:
+        return None
+    found = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        match = LEDGER_ROW.match(line)
+        if match:
+            found.setdefault(match.group(1), []).append((number, line))
+    return found
+
+
+def check_ledger(ctx):
+    result = Result("ledger")
+    ledgers = [(relative, ledger_rows(ctx, relative)) for relative in DECISIONS_FILES]
+    for relative, rows in ledgers:
+        if rows is None:
+            result.failures.append("%s: missing or not readable as UTF-8 text" % relative)
+    stack_relative, stack = ledgers[0]
+    product_relative, product = ledgers[1] if len(ledgers) > 1 else ("", None)
+    stack = stack or {}
+    product = product or {}
+    stack_ids, product_ids = set(stack), set(product)
+    known_ids = stack_ids | product_ids
+
+    for relative, rows in ((stack_relative, stack), (product_relative, product)):
+        for rid, entries in sorted(rows.items()):
+            if len(entries) > 1:
+                result.failures.append(
+                    "%s: %s is a row %d times (lines %s)"
+                    % (relative, rid, len(entries), ", ".join(str(number) for number, _ in entries))
+                )
+
+    for rid in sorted(stack_ids & product_ids):
+        result.failures.append(
+            "%s is a row in both ledgers (%s and %s)" % (rid, stack_relative, product_relative)
+        )
+    for rid in sorted(rid for rid in stack_ids if rid.startswith("P-")):
+        result.failures.append("%s: product id %s is in the stack ledger" % (stack_relative, rid))
+    for rid in sorted(rid for rid in product_ids if rid.startswith("S-")):
+        result.failures.append("%s: stack id %s is in the product ledger" % (product_relative, rid))
+
+    filled = 0
+    for rid, entries in sorted(product.items()):
+        if not rid.startswith("P-"):
+            continue
+        for _, line in entries:
+            targets = FILLS_CITE.findall(line)
+            filled += len(targets)
+            for target in targets:
+                if target not in stack_ids:
+                    result.failures.append(
+                        "%s: %s says fills %s, but %s is not a stack row in %s"
+                        % (product_relative, rid, target, target, stack_relative)
+                    )
+
+    # A product file may cite a row of either ledger, and nothing else. The product blueprints are
+    # prose like stack/_blueprints/ and are not scanned for citations.
+    product_unknown = {}
+    for path in ctx.files:
+        relative = ctx.rel(path)
+        if not relative.startswith(PRODUCT_DIR + "/"):
+            continue
+        if relative.startswith(PRODUCT_BLUEPRINTS_DIR + "/"):
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        for rid in LEDGER_CITE.findall(text):
+            if rid not in known_ids:
+                product_unknown[rid] = product_unknown.get(rid, 0) + 1
+    for rid, count in sorted(product_unknown.items()):
+        result.failures.append(
+            "%s: %d citation(s) name %s, which is a row of neither ledger"
+            % (PRODUCT_DIR + "/", count, rid)
+        )
+
+    # A stack file cites only stack rows (split record §2.7). Only files physically under
+    # stack/ count: the history files in the config root's _blueprints/ are not stack files, and
+    # the product templates under stack/templates/product/ are product-layer text.
+    per_target = {}
+    other = [0, 0, 0]
+    top_product = {}
+    unknown = {}
+    target_set = set(ctx.targets)
+    stack_root = os.path.abspath(str(ctx.stack_root)) + os.sep
+    product_templates = os.path.join(stack_root, "templates", "product") + os.sep
+    for path in ctx.files:
+        physical = os.path.abspath(str(path))
+        if not physical.startswith(stack_root) or physical.startswith(product_templates):
+            continue
+        if in_example_app_layer(path, stack_root, ctx.app_root_str if ctx.split_app_root else None):
+            continue
+        relative = ctx.rel(path)
+        if relative == stack_relative or relative.startswith(PRODUCT_DIR + "/"):
+            continue
+        if relative.startswith(CONFIG_DIR + "/"):
+            continue
+        top = relative.split("/", 1)[0]
+        if top == "README.md" or top in STACK_TOOLING_DIRS:
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        bad = [rid for rid in LEDGER_CITE.findall(text) if rid not in stack_ids]
+        if not bad:
+            continue
+        entry = per_target.setdefault(top, [0, 0, 0]) if top in target_set else other
+        for rid in bad:
+            if rid in product_ids:
+                entry[0] += 1
+                top_product[rid] = top_product.get(rid, 0) + 1
+            else:
+                entry[1] += 1
+                unknown[rid] = unknown.get(rid, 0) + 1
+        entry[2] += 1
+
+    product_citations = sum(entry[0] for entry in per_target.values()) + other[0]
+    unknown_citations = sum(entry[1] for entry in per_target.values()) + other[1]
+    product_l_rows = [rid for rid in product if rid.startswith("L-")]
+    product_p_rows = [rid for rid in product if rid.startswith("P-")]
+    if product_citations:
+        result.failures.append(
+            "%d citation(s) under the stack name a product-ledger row (a stack file cites only "
+            "stack rows): %s"
+            % (product_citations, ", ".join("%s %d" % item for item in sorted(top_product.items())))
+        )
+    if unknown_citations:
+        result.failures.append(
+            "%d citation(s) under the stack name a row of neither ledger: %s"
+            % (unknown_citations, ", ".join("%s %d" % item for item in sorted(unknown.items())))
+        )
+    report = "every citation under the stack names a stack row"
+    if result.failures:
+        result.summary = "%s; %s" % (plural(len(result.failures), "ledger problem"), report)
+    else:
+        result.summary = (
+            "%d stack rows, %d product rows (%d moved L-ids, %d P-ids); each L-id in one ledger, "
+            "ids unique, fills valid; %s"
+            % (len(stack), len(product), len(product_l_rows), len(product_p_rows), report)
+        )
+
+    result.notes.append(
+        "%s: %d rows; %s: %d rows (%d moved L-ids, %d P-ids)"
+        % (
+            stack_relative,
+            len(stack),
+            product_relative,
+            len(product),
+            len(product_l_rows),
+            len(product_p_rows),
+        )
+    )
+    for target in ctx.targets:
+        hits, missing, files = per_target.get(target, [0, 0, 0])
+        result.notes.append(
+            "%s: %d product-row citation(s), %d unknown id(s), %d file(s)"
+            % (target, hits, missing, files)
+        )
+    if other[2]:
+        result.notes.append(
+            "other stack files (_blueprints, scripts): %d product-row citation(s), %d unknown "
+            "id(s), %d file(s)" % (other[0], other[1], other[2])
+        )
+    if filled:
+        result.notes.append("%d P-row(s) name the stack row they fill" % filled)
+    top = sorted(top_product.items(), key=lambda item: (-item[1], item[0]))[:10]
+    if top:
+        result.notes.append("top cited product rows: " + ", ".join("%s %d" % item for item in top))
+    if unknown:
+        top_unknown = sorted(unknown.items(), key=lambda item: (-item[1], item[0]))[:10]
+        result.notes.append(
+            "unknown ids (not a row of either ledger): "
+            + ", ".join("%s %d" % item for item in top_unknown)
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 14: every [data] reference in a target rule resolves under product/, with its required keys
+# ---------------------------------------------------------------------------
+
+
+def data_key_present(parsed, rule_data, entry, key):
+    """True when a dotted key (or an array row's code/id/name) is in the data or the rule.
+
+    A required key may name a table of the data file (["data_protection"]), a key inside the table the
+    [data] entry names (["PATH_HANDSHAKE"] under `paths`), or a stack-owned value the rule
+    keeps (split record §2.4: stack-owned values stay in the stack rule). An array of
+    tables is matched by the `code`, `id` or `name` field of one of its rows, which is how a
+    [[registry]] or [[features]] key is named."""
+    for source in (parsed, rule_data):
+        if not isinstance(source, dict):
+            continue
+        if dig(source, key) is not None:
+            return True
+        if dig(source, entry + "." + key) is not None:
+            return True
+    return array_row_named(parsed, key)
+
+
+def array_row_named(obj, key):
+    """True when an array of tables below obj holds a row whose code, id or name is key."""
+    if isinstance(obj, dict):
+        return any(array_row_named(value, key) for value in obj.values())
+    if isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, dict) and any(item.get(field) == key for field in ("code", "id", "name")):
+                return True
+            if array_row_named(item, key):
+                return True
+    return False
+
+
+def registry_codes(parsed):
+    """The `code` values of a file's [[registry]] rows (an empty set when it has none)."""
+    rows = parsed.get("registry") if isinstance(parsed, dict) else None
+    if not isinstance(rows, list):
+        return set()
+    return {
+        row.get("code")
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("code"), str)
+    }
+
+
+def check_data_refs(ctx):
+    result = Result("data-refs")
+    references = keys = files = 0
+    active = active_targets(ctx)
+    targets = [t for t in ctx.generated_targets() if active is None or t in active]
+    per_target = {target: [0, 0, 0] for target in targets}
+    for target in targets:
+        for path, data in ctx.tomls_under(target + "/"):
+            refs = data.get("data")
+            if not isinstance(refs, dict):
+                continue
+            relative = ctx.rel(path)
+            files += 1
+            per_target[target][1] += 1
+            for entry, value in refs.items():
+                if entry.startswith("required_"):
+                    continue
+                if not isinstance(value, str) or not value.strip():
+                    result.failures.append(
+                        "%s: [data] %s is not a file path string" % (relative, entry)
+                    )
+                    continue
+                references += 1
+                per_target[target][0] += 1
+                data_path = resolve(ctx, path.parent, value)
+                if not realpath_inside(data_path, ctx.app_root_str):
+                    result.failures.append(
+                        '%s: [data] %s = "%s" leaves the app root' % (relative, entry, value)
+                    )
+                    continue
+                target_relative = ctx.rel(data_path)
+                if not target_relative.startswith(PRODUCT_DIR + "/"):
+                    result.failures.append(
+                        '%s: [data] %s = "%s" does not resolve under %s/ (resolved to %s)'
+                        % (relative, entry, value, PRODUCT_DIR, target_relative)
+                    )
+                    continue
+                state = ctx.classify(data_path, FILE)
+                if state != OK:
+                    result.failures.append(
+                        '%s: [data] %s = "%s" %s'
+                        % (relative, entry, value, state_note(state, ctx, data_path))
+                    )
+                    continue
+                required = refs.get("required_" + entry)
+                if required is None:
+                    continue
+                if str_list(required) is None:
+                    result.failures.append(
+                        "%s: [data] required_%s is not a list of keys" % (relative, entry)
+                    )
+                    continue
+                parsed = ctx.toml.get(data_path)
+                if entry == "registry":
+                    # One home per code (X-3): the stack rule and the product data partition
+                    # the registry, so an overlapping code is a duplicate definition.
+                    overlap = registry_codes(data) & registry_codes(parsed)
+                    if overlap:
+                        result.failures.append(
+                            '%s: [data] registry = "%s" repeats code(s) %s that the stack rule '
+                            "already defines; the two code sets are disjoint (one home; X-3)"
+                            % (relative, value, ", ".join(sorted(overlap)))
+                        )
+                for key in required:
+                    keys += 1
+                    per_target[target][2] += 1
+                    if not data_key_present(parsed, data, entry, key):
+                        result.failures.append(
+                            '%s: [data] %s = "%s" lacks the required key "%s"'
+                            % (relative, entry, value, key)
+                        )
+    # The {locales} token expands to one path per tag, and the stack rules read the equal list as
+    # data: config/project.toml [project] locales and product/contracts/market.toml [market]
+    # locales stay equal (SF-7, X-14).
+    project = ctx.toml.get(ctx.path("config/project.toml"))
+    market = ctx.toml.get(ctx.path("product/contracts/market.toml"))
+    project_table = project.get("project") if isinstance(project, dict) else None
+    market_table = market.get("market") if isinstance(market, dict) else None
+    project_locales = (
+        str_list(project_table.get("locales")) if isinstance(project_table, dict) else None
+    )
+    market_locales = (
+        str_list(market_table.get("locales")) if isinstance(market_table, dict) else None
+    )
+    if not project_locales or not market_locales:
+        result.failures.append(
+            "config/project.toml [project] locales and product/contracts/market.toml [market] "
+            "locales must both be non-empty lists of BCP-47 tags; the {locales} token and the "
+            "market data list stay equal (SF-7, X-14)"
+        )
+    elif project_locales != market_locales:
+        result.failures.append(
+            "config/project.toml [project] locales %s and product/contracts/market.toml [market] "
+            "locales %s differ; the {locales} token and the market data list stay equal (SF-7, X-14)"
+            % (project_locales, market_locales)
+        )
+    else:
+        result.notes.append(
+            "config [project] locales equal market locales (%s)" % ", ".join(project_locales)
+        )
+    if result.failures:
+        result.summary = "%s in %s" % (
+            plural(len(result.failures), "data-reference problem"),
+            plural(files, "rule file"),
+        )
+    else:
+        result.summary = (
+            "%s in %s: every path resolves under %s/, every required key is present"
+            % (
+                plural(references, "[data] reference"),
+                plural(files, "rule file"),
+                PRODUCT_DIR,
+            )
+        )
+        if keys:
+            result.notes.append("%s checked" % plural(keys, "required key"))
+    for target in targets:
+        target_references, target_files, target_keys = per_target[target]
+        result.notes.append(
+            "%s: %s in %s (%s checked)"
+            % (
+                target,
+                plural(target_references, "[data] reference"),
+                plural(target_files, "rule file"),
+                plural(target_keys, "required key"),
+            )
+        )
+    note = inactive_note(ctx, active, ctx.generated_targets())
+    if note:
+        result.notes.append(note)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 15: product overrides belong to a target, mirror a stack shape, and have a row
+# ---------------------------------------------------------------------------
+
+
+def override_parent(ctx, target, relative):
+    """The stack folder an override's parent mirrors, or None when the shape is invalid."""
+    if "/" not in relative:
+        return None
+    first = relative.split("/", 1)[0]
+    if first not in SUBFOLDERS:
+        return None
+    # Only the target's sub-folder must exist: when a product-only file was the last file of a
+    # stack folder, git keeps no empty folder, so the deeper parent may be absent on a checkout.
+    stack_root = ctx.path(target + "/" + first)
+    if not stack_root.is_dir() or os.path.islink(str(stack_root)):
+        return None
+    return ctx.path(target + "/" + relative.rsplit("/", 1)[0])
+
+
+def check_overrides(ctx):
+    result = Result("overrides")
+    prefix = OVERRIDES_DIR + "/"
+    files = [p for p in ctx.files if ctx.rel(p).startswith(prefix)]
+    per_target = {}
+    for path in files:
+        relative = ctx.rel(path)
+        target, under = ctx.override_target_of(path)
+        label = relative
+        if target is None:
+            result.failures.append(
+                "%s: not overrides/<target>/<path under the target> (%s is the shape)"
+                % (label, prefix + "<target>/<path>")
+            )
+            continue
+        if target not in ctx.targets:
+            result.failures.append(
+                "%s: override for %r, which is not an active registered target" % (label, target)
+            )
+            continue
+        per_target[target] = per_target.get(target, 0) + 1
+        if path.suffix != ".toml":
+            result.failures.append("%s: an override is a .toml rule file, not a %s" % (label, path.suffix or "file"))
+            continue
+        if override_parent(ctx, target, under) is None:
+            result.failures.append(
+                "%s: does not mirror a valid stack path shape under %s/ (%s)"
+                % (label, target, "one of " + ", ".join(SUBFOLDERS))
+            )
+            continue
+        data = ctx.toml.get(path)
+        if not isinstance(data, dict):
+            result.failures.append("%s: does not parse as a TOML file" % label)
+            continue
+        problems = []
+        rule_id = collect_rule_id(ctx, path, data, problems)
+        result.failures.extend(problems)
+        if rule_id is None:
+            result.failures.append("%s: no [metadata] rule_id (every override carries one)" % label)
+            continue
+        ids = collect_rule_ids(ctx, target)[0]
+        if len(ids.get(rule_id, [])) > 1:
+            result.failures.append(
+                '%s: rule_id "%s" is not unique within %s: %s'
+                % (label, rule_id, target, ", ".join(ctx.rel(p) for p in ids[rule_id]))
+            )
+        rows = product_compliance_row_ids(ctx, target)
+        if rule_id not in rows:
+            result.failures.append(
+                '%s: rule_id "%s" has no row in %s/%s.md'
+                % (label, rule_id, PRODUCT_COMPLIANCE_DIR, target)
+            )
+    if result.failures:
+        result.summary = "%s in %s" % (
+            plural(len(result.failures), "override problem"),
+            plural(len(files), "override file"),
+        )
+    elif not files:
+        result.summary = "no product overrides"
+    else:
+        result.summary = "%s over %s: every path mirrors a stack shape, every rule_id is unique, every compliance row is present" % (
+            plural(len(files), "override"),
+            plural(len(per_target), "target"),
+        )
+    return result
+
+
+def ledger_statuses(ctx):
+    """Every ledger row's status cell (id -> status text), from both ledgers."""
+    statuses = {}
+    for relative in DECISIONS_FILES:
+        rows = ledger_rows(ctx, relative)
+        if rows is None:
+            continue
+        for rid, entries in rows.items():
+            line = entries[0][1]
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            statuses[rid] = cells[4] if len(cells) > 4 else ""
+    return statuses
+
+
+def marker_citations(line, match):
+    """The ledger ids one marker cites, in order, without duplicates.
+
+    Forms a generator writes (GENERATION.md section 5): the id inside the marker
+    (`[confirm with X2]`), in the parentheses that follow it (`[confirm] (S-34)`,
+    `[confirm] (L-151, S-35)`), or straight after it (`[confirm] L-134`). When a parenthesised
+    group follows the marker, only that group counts, so a decided row named earlier on the line
+    is not mistaken for the citation."""
+    ids = LEDGER_CITE.findall(match.group(0))
+    if ids:
+        return list(dict.fromkeys(ids))
+    after = line[match.end():]
+    group = re.match(r"\s*\(([^)]*)\)", after)
+    if group:
+        return list(dict.fromkeys(LEDGER_CITE.findall(group.group(1))))
+    direct = re.match(r"\s+((?:L|S|P)-\d+)", after)
+    if direct:
+        return [direct.group(1)]
+    before = LEDGER_CITE.findall(line[max(0, match.start() - 45):match.start()])
+    return [before[-1]] if before else []
+
+
+def check_confirm_markers(ctx):
+    """Check 16: every live marker in a generated file cites a confirm-later row of its ledger.
+
+    Scope: every file under stack/ and product/ except the blueprints (commentary), STACK.md and
+    stack/templates/onboarding.toml (they define the markers), the two ledgers, and the checker
+    itself (it holds the marker patterns it looks for, as L-140 establishes for literal names).
+    An example's config/product layer is left to check 18, which runs with the example's own
+    ledger. A marker must cite a row that exists and is confirm-later; a stack file may cite only
+    a stack row."""
+    result = Result("confirm-markers")
+    statuses = ledger_statuses(ctx)
+    markers = 0
+    files = 0
+    per_row = {}
+    stack_root = os.path.abspath(str(ctx.stack_root)) + os.sep
+    for path in ctx.files:
+        relative = ctx.rel(path)
+        physical = os.path.abspath(str(path))
+        if in_example_app_layer(path, stack_root, ctx.app_root_str if ctx.split_app_root else None):
+            continue
+        in_stack = physical.startswith(stack_root) and not (
+            ctx.split_app_root and is_inside(physical, ctx.app_root_str)
+        )
+        if not in_stack and not relative.startswith(PRODUCT_DIR + "/"):
+            continue
+        if relative.startswith(MARKER_SCAN_EXCLUDED) or relative in MARKER_LEDGER_EXCLUDED:
+            continue
+        if relative in MARKER_SCAN_DOCS or relative == MARKER_SCAN_SELF:
+            continue
+        text = read_text(path)
+        if text is None:
+            continue
+        file_markers = 0
+        for number, line in enumerate(text.splitlines(), 1):
+            for match in CONFIRM_MARKER.finditer(line):
+                file_markers += 1
+                markers += 1
+                cited = marker_citations(line, match)
+                if not cited:
+                    result.failures.append(
+                        '%s:%d: marker %r cites no ledger row'
+                        % (relative, number, match.group(0))
+                    )
+                    continue
+                for rid in cited:
+                    per_row[rid] = per_row.get(rid, 0) + 1
+                    state = statuses.get(rid)
+                    if state is None:
+                        result.failures.append(
+                            "%s:%d: marker %r cites %s, which is not a row of either ledger"
+                            % (relative, number, match.group(0), rid)
+                        )
+                    elif state.lower().startswith(("decided", "settled-dropped")):
+                        result.failures.append(
+                            "%s:%d: marker %r cites %s, a %s row"
+                            % (relative, number, match.group(0), rid, state)
+                        )
+                    elif in_stack and rid.startswith("P-"):
+                        result.failures.append(
+                            "%s:%d: marker %r cites product row %s in a stack file "
+                            "(a stack file cites only stack rows)"
+                            % (relative, number, match.group(0), rid)
+                        )
+        if file_markers:
+            files += 1
+
+    if result.failures:
+        result.summary = "%s in %s: every marker must cite a confirm-later row" % (
+            plural(len(result.failures), "marker problem"),
+            plural(files, "file"),
+        )
+    else:
+        result.summary = "%s in %s: every marker cites a confirm-later row of its ledger" % (
+            plural(markers, "marker"),
+            plural(files, "file"),
+        )
+    top = sorted(per_row.items(), key=lambda item: (-item[1], item[0]))[:12]
+    if top:
+        result.notes.append("rows cited: " + ", ".join("%s %d" % item for item in top))
+    result.notes.append(
+        "not scanned: %s, %s, STACK.md, %s, %s and %s"
+        % (
+            "stack/_blueprints/",
+            PRODUCT_BLUEPRINTS_DIR + "/",
+            ONBOARDING_FILE,
+            "stack/scripts/check_config.py",
+            "the two ledgers",
+        )
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 17: [fill] markers and the onboarding plan
+# ---------------------------------------------------------------------------
+
+
+def canonical_plan_path(value):
+    """(canonical relative path, problem) for one onboarding.toml files entry.
+
+    A plan entry is a path under config/ or product/. It is canonicalised once, here, so
+    duplicate detection, check 17 and --todo all compare the same string. Absolute paths are
+    refused, a raw `..` or `.` segment is refused, and so is a path that normalises to nothing
+    or to another root: the plan may not read outside the app root, and a raw segment is never
+    normalised into an acceptable one.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None, "file entry %r is not a non-empty string" % (value,)
+    raw = value.strip()
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", raw):
+        return None, "%s is an absolute path" % raw
+    if any(part in (".", "..") for part in raw.split("/")):
+        return None, "%s has a `..` or `.` segment" % raw
+    normal = posixpath.normpath(raw)
+    if normal in ("", "."):
+        return None, "%s does not name a file" % raw
+    parts = normal.split("/")
+    if ".." in parts or "" in parts:
+        return None, "%s has a `..` or empty segment" % raw
+    if parts[0] not in (CONFIG_DIR, PRODUCT_DIR):
+        return None, "%s is not a config/ or product/ path" % raw
+    return normal, None
+
+
+def onboarding_steps(ctx, problems):
+    """The valid [[steps]] rows of stack/templates/onboarding.toml, in fill order.
+
+    A problem is appended to problems when the file or a row is unusable. The valid rows are
+    still returned, so --todo can report the rest of the work beside a broken plan.
+    """
+    path = ctx.path(ONBOARDING_FILE)
+    data = ctx.toml.get(path)
+    if not isinstance(data, dict):
+        if path.is_file():
+            problems.append("%s: does not parse as TOML" % ONBOARDING_FILE)
+        else:
+            problems.append("%s: missing (the bootstrap plan)" % ONBOARDING_FILE)
+        return []
+    rows = data.get("steps")
+    if not isinstance(rows, list) or not rows:
+        problems.append("%s: no [[steps]] rows" % ONBOARDING_FILE)
+        return []
+    valid = []
+    numbers = {}
+    files = {}
+    for index, row in enumerate(rows, 1):
+        label = "%s [[steps]] row %d" % (ONBOARDING_FILE, index)
+        if not isinstance(row, dict):
+            problems.append("%s: is not a table" % label)
+            continue
+        number = row.get("step")
+        if type(number) is not int or number < 1:
+            problems.append("%s: step is not a positive integer" % label)
+            number = None
+        elif number in numbers:
+            problems.append("%s: step %d is already row %d" % (label, number, numbers[number]))
+            number = None
+        else:
+            numbers[number] = index
+        title = row.get("title")
+        if not isinstance(title, str) or not title.strip():
+            problems.append("%s: title is not a non-empty string" % label)
+            title = ""
+        else:
+            title = title.strip()
+        why = row.get("why")
+        if not isinstance(why, str) or not why.strip():
+            problems.append("%s: why is not a non-empty string" % label)
+            why = ""
+        else:
+            why = why.strip()
+        listed = row.get("files")
+        if not isinstance(listed, list) or not listed:
+            problems.append("%s: files is not a non-empty list of template paths" % label)
+            listed = []
+        checked = []
+        for value in listed:
+            canonical, problem = canonical_plan_path(value)
+            if problem is not None:
+                problems.append("%s: %s" % (label, problem))
+                continue
+            if canonical in files:
+                problems.append(
+                    "%s: %s is already listed in step %s" % (label, canonical, files[canonical])
+                )
+                continue
+            files[canonical] = number if number is not None else index
+            checked.append(canonical)
+        needs = row.get("needs_targets")
+        if not isinstance(needs, list) or not all(
+            isinstance(value, str) and value.strip() for value in needs
+        ):
+            problems.append("%s: needs_targets is not a list of registry ids" % label)
+            needs = []
+        else:
+            needs = [value.strip() for value in needs]
+        after = row.get("after")
+        if not isinstance(after, list) or not all(type(value) is int for value in after):
+            problems.append("%s: after is not a list of earlier step numbers" % label)
+            after = []
+        valid.append(
+            {
+                "step": number,
+                "title": title,
+                "files": checked,
+                "why": why,
+                "needs_targets": needs,
+                "after": after,
+            }
+        )
+    numbered = [step for step in valid if step["step"] is not None]
+    for previous, current in zip(numbered, numbered[1:]):
+        if current["step"] <= previous["step"]:
+            problems.append(
+                "%s: step %d follows step %d; the [[steps]] rows are in fill order"
+                % (ONBOARDING_FILE, current["step"], previous["step"])
+            )
+    known = set(ctx.targets) | set(ctx.registry or {})
+    valid_numbers = set(numbers)
+    for step in numbered:
+        for earlier in step["after"]:
+            if earlier not in valid_numbers:
+                problems.append(
+                    "%s: step %d names after = %d, which is not a step in the plan"
+                    % (ONBOARDING_FILE, step["step"], earlier)
+                )
+            elif earlier >= step["step"]:
+                problems.append(
+                    "%s: step %d names after = %d, which is not an earlier step"
+                    % (ONBOARDING_FILE, step["step"], earlier)
+                )
+        for target in step["needs_targets"]:
+            if known and target not in known:
+                problems.append(
+                    "%s: step %d needs %r, not a registry id"
+                    % (ONBOARDING_FILE, step["step"], target)
+                )
+    return sorted(numbered, key=lambda step: step["step"])
+
+
+def template_files(ctx):
+    """Every file under stack/templates/, relative to it, onboarding.toml aside.
+
+    .gitkeep files count: they are part of the folder skeleton the template copy delivers, even
+    though --todo does not report one missing (a folder may hold real files instead).
+    """
+    root = ctx.path(TEMPLATES_DIR)
+    found = []
+    if not root.is_dir() or os.path.islink(str(root)):
+        return found
+    for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in IGNORED_DIR_NAMES
+            and not os.path.islink(os.path.join(dirpath, name))
+        )
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            # A Finder or editor dotfile is not part of the template set (.DS_Store and the
+            # like); .gitkeep is, because it carries the empty-folder skeleton the app copies.
+            if name.startswith(".") and name != ".gitkeep":
+                continue
+            relative = Path(os.path.relpath(full, str(root))).as_posix()
+            if relative == "onboarding.toml":
+                continue
+            found.append(relative)
+    return found
+
+
+def check_fill_markers(ctx):
+    """Check 17: no [fill] left in the app layer, and onboarding.toml covers every template.
+
+    Every app file is scanned, including a copy of a step whose target the app does not list:
+    that copy is not an answer, and --todo reports it as a delete item. A path whose real path
+    leaves the app root is a failure and is never read, whichever layer it belongs to."""
+    result = Result("fill-markers")
+    problems = []
+    steps = onboarding_steps(ctx, problems)
+    listed = {value for step in steps for value in step["files"]}
+    expected = template_files(ctx)
+    for relative in expected:
+        if relative not in listed:
+            problems.append(
+                "%s/%s: not listed in %s" % (TEMPLATES_DIR, relative, ONBOARDING_FILE)
+            )
+    for relative in sorted(listed):
+        path = ctx.path(TEMPLATES_DIR + "/" + relative)
+        if not is_inside(os.path.realpath(str(path)), os.path.realpath(str(ctx.stack_root))):
+            problems.append(
+                "%s: %s leaves %s/" % (ONBOARDING_FILE, relative, TEMPLATES_DIR)
+            )
+        elif not path.is_file() or os.path.islink(str(path)):
+            problems.append(
+                "%s: %s is listed but does not exist under %s/"
+                % (ONBOARDING_FILE, relative, TEMPLATES_DIR)
+            )
+        app_path = ctx.path(relative)
+        if not realpath_inside(app_path, ctx.app_root_str):
+            problems.append(
+                "%s: its real path leaves the app root, so check 17 never reads it" % relative
+            )
+    result.failures.extend(problems)
+
+    markers = 0
+    marker_files = 0
+    scanned = 0
+    for path in ctx.files:
+        relative = ctx.rel(path)
+        if not (
+            relative.startswith(CONFIG_DIR + "/") or relative.startswith(PRODUCT_DIR + "/")
+        ):
+            continue
+        if not realpath_inside(path, ctx.app_root_str):
+            result.failures.append(
+                "%s: its real path leaves the app root, so check 17 never reads it" % relative
+            )
+            continue
+        text = read_text(path)
+        if text is None:
+            # The app layer is UTF-8 text. A file the checker cannot decode is a failure, not a
+            # silent skip: a [fill] could be hiding behind the encoding.
+            result.failures.append(
+                "%s: is not UTF-8 text, so check 17 cannot scan it for [fill]" % relative
+            )
+            continue
+        scanned += 1
+        file_markers = 0
+        for number, line in enumerate(text.splitlines(), 1):
+            if FILL_MARKER.search(line):
+                file_markers += 1
+                markers += 1
+                result.failures.append(
+                    "%s:%d: [fill] left: %s" % (relative, number, line.strip()[:120])
+                )
+        if file_markers:
+            marker_files += 1
+
+    if result.failures:
+        result.summary = "%s: %s, %s in %s" % (
+            plural(len(result.failures), "fill-marker problem"),
+            plural(len(steps), "step"),
+            plural(markers, "[fill] marker"),
+            plural(marker_files, "app file"),
+        )
+    else:
+        result.summary = "%s cover %s; no [fill] in %s" % (
+            plural(len(steps), "step"),
+            plural(len(expected), "template file"),
+            plural(scanned, "app file"),
+        )
+    result.notes.append(
+        "scanned %s and %s/ below the app root; %s is not scanned"
+        % (CONFIG_DIR + "/", PRODUCT_DIR, "stack/")
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 18: each worked example passes every other check as an app root
+# ---------------------------------------------------------------------------
+
+
+def check_examples(ctx):
+    """Check 18: each folder under stack/examples/ passes checks 1-17 as an app root.
+
+    The examples are a content guard, not an optional sample: missing, empty or file-only
+    stack/examples/ fails. A symlinked example is refused rather than silently dropped. Each
+    example is checked only against itself: Context drops the other examples' app layers, so
+    two examples never read each other's ledger or vocabulary. When the checked app root is
+    itself an example, that one is skipped here (the parent run already checked it) and every
+    other example is still checked.
+    """
+    result = Result("examples")
+    root = ctx.path(EXAMPLES_DIR)
+    if not root.is_dir() or os.path.islink(str(root)):
+        result.failures.append(
+            "%s/: missing or not a folder; the stack ships at least one checked example"
+            % EXAMPLES_DIR
+        )
+        result.summary = "no example folder under %s/" % EXAMPLES_DIR
+        return result
+    folders = []
+    current = None
+    for entry in sorted(root.iterdir()):
+        if entry.name in IGNORED_DIR_NAMES:
+            continue
+        if entry.is_symlink():
+            result.failures.append(
+                "%s/%s: is a symbolic link; an example is a real folder under the config root"
+                % (EXAMPLES_DIR, entry.name)
+            )
+            continue
+        if not entry.is_dir():
+            result.failures.append(
+                "%s/%s: is not a folder; every entry under %s/ is an example"
+                % (EXAMPLES_DIR, entry.name, EXAMPLES_DIR)
+            )
+            continue
+        if not (entry / CONFIG_DIR / "project.toml").is_file():
+            result.failures.append(
+                "%s/%s: has no config/project.toml, so it is not an app root"
+                % (EXAMPLES_DIR, entry.name)
+            )
+            continue
+        if ctx.app_is_example and os.path.abspath(str(entry)) == ctx.app_root_str:
+            current = entry
+            continue
+        folders.append(entry)
+    if not folders and current is not None:
+        result.summary = "the app root is the only example; it is checked as the app root"
+        result.notes.append(
+            "%s: checked by the parent run, not again through check 18"
+            % os.path.basename(ctx.app_root_str)
+        )
+        return result
+    if not folders:
+        result.failures.append(
+            "%s/: no folder is an app root (one with config/project.toml)" % EXAMPLES_DIR
+        )
+        result.summary = "no example under %s/" % EXAMPLES_DIR
+        return result
+    checked = 0
+    for folder in folders:
+        sub = Context(ctx.config_root, app_root=folder, stack_root=ctx._stack_root)
+        example_failures = 0
+        for check in CHECKS:
+            if check in (check_examples, check_declarations):
+                # Check 19 reads the whole stack, not one app's layer; the parent run does it.
+                continue
+            outcome = check(sub)
+            checked += 1
+            for message in outcome.failures:
+                example_failures += 1
+                result.failures.append(
+                    "%s: %s: %s" % (folder.name, outcome.name, message)
+                )
+        if example_failures:
+            result.notes.append(
+                "%s: %s" % (folder.name, plural(example_failures, "problem"))
+            )
+        else:
+            result.notes.append(
+                "%s: every check passes as an app root" % folder.name
+            )
+    if current is not None:
+        result.notes.append(
+            "%s: the app root, checked by the parent run" % current.name
+        )
+    if result.failures:
+        result.summary = "%s in %s (%s run)" % (
+            plural(len(result.failures), "example problem"),
+            plural(len(folders), "example"),
+            plural(checked, "check"),
+        )
+    else:
+        app_checks = len([c for c in CHECKS if c not in (check_examples, check_declarations)])
+        result.summary = "%s %s every check (%s run each)" % (
+            plural(len(folders), "example"),
+            "passes" if len(folders) == 1 else "pass",
+            plural(app_checks, "check"),
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Check 19: declarations
+# ---------------------------------------------------------------------------
+
+# Check 19 fails on any finding.
+DECLARATIONS_ALLOW_FILE = "scripts/declarations_allow.toml"
+# --all also lists one `source:` line per accepted name, so a reader sees which declaration
+# source (template, contract structure, product data or allow list) made it pass.
+DECLARATIONS_SHOW_ACCEPTED = False
+
+DECLARATIONS_LANGS = ("rust", "kotlin", "swift", "typescript", "c", "python")
+# The one target whose `presentation/` templates are the UniFFI surface the host SDKs generate
+# their records, objects, enums and errors from (uniffi-contract.toml, D40).
+DECLARATIONS_UNIFFI_PRODUCER = "rust-sdk"
+# The backend's presentation templates are the source of the generated TypeScript staff wire
+# types react-web imports (react-web.md; monorepo-layout [dependency_flow.edges]).
+DECLARATIONS_WIRE_PRODUCER = "rust-backend"
+DECLARATIONS_WIRE_SURFACE_FILES = ("responses.toml", "requests.toml")
+DECLARATIONS_CODE_KEYS = frozenset({
+    "code", "body", "output_example", "core_output_example", "private_helper_example",
+    "full_file", "rendered", "complete", "template", "full_example", "example", "sample",
+    "declaration", "signature", "constructor", "typedef", "re_export", "exports", "barrel",
+    "init", "initializer", "call", "usage", "skeleton",
+})
+DECLARATIONS_EXAMPLE_TABLES = frozenset({
+    "example", "examples", "full_example", "forbidden_examples", "allowed_examples",
+})
+DECLARATIONS_WRONG_KEY = re.compile(
+    r"(?:^|[_.-])(bad|wrong|incorrect|anti[_-]?patterns?|avoid|forbidden|not_recommended)"
+    r"(?:$|[_.-])", re.I
+)
+DECLARATIONS_WRONG_TEXT = re.compile(r"❌|(?://|#)\s*(?:BAD|WRONG)\b|\bBAD EXAMPLE\b", re.I)
+DECLARATIONS_EXCERPT = re.compile(
+    r"(?m)^\s*(?://|#|\*)?\s*(?:\.\.\.|…)\s*$|/\*\s*(?:…|\.\.\.)\s*\*/|\bexcerpt\b"
+    r"|\bthis example shows\b|\bevery other\b", re.I
+)
+DECLARATIONS_PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_-]*\}")
+DECLARATIONS_TYPE_NAME = re.compile(r"^[A-Z][A-Za-z0-9_]*$")
+DECLARATIONS_GENERIC_NAMES = frozenset({
+    "T", "U", "V", "K", "E", "R", "N", "S", "W", "C", "A", "B", "D", "F", "G", "H",
+    "I", "J", "L", "M", "O", "P", "Q", "X", "Y", "Z", "ID", "URL", "JSON", "XML",
+    "HTTP", "HTTPS", "API", "UI", "OK", "ERR",
+})
+DECLARATIONS_PRIMITIVES = {
+    "swift": frozenset(
+        "Any AnyObject Array Bool Character ClosedRange Codable Comparable Collection "
+        "CustomStringConvertible Decodable Dictionary Double Encodable Equatable Error "
+        "Float Hashable Int Int8 Int16 Int32 Int64 IteratorProtocol Never Optional Range "
+        "RawRepresentable Result Self Sequence Set SignedInteger String Substring UInt UInt8 "
+        "UInt16 UInt32 UInt64 UnsignedInteger Void Sendable Optional".split()
+    ),
+    "kotlin": frozenset(
+        "Any Array Boolean Byte Char CharSequence Collection Comparable Double Enum Error "
+        "Exception Float Int Long Map MutableList MutableMap MutableSet Nothing Number Pair "
+        "Result Sequence Set Short String Throwable Triple UInt ULong Unit".split()
+    ),
+    "rust": frozenset(
+        "Arc Box Cow HashMap HashSet Option PhantomData Rc RefCell Result Self String Vec "
+        "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize".split()
+    ),
+    "typescript": frozenset(
+        "Array BigInt Boolean Date Error Function JSON Map Number Object Promise Record RegExp "
+        "Set String Symbol WeakMap WeakSet".split()
+    ),
+    "c": frozenset(
+        "bool char double float int int8_t int16_t int32_t int64_t long short size_t ssize_t "
+        "uint8_t uint16_t uint32_t uint64_t unsigned void".split()
+    ),
+    "python": frozenset(
+        "Any AnyStr Awaitable Callable ClassVar Coroutine Dict Final FrozenSet Generic "
+        "Iterable Iterator List Literal Mapping MutableMapping MutableSequence NamedTuple "
+        "NoReturn Optional Protocol Sequence Set Tuple Type TypeVar TypedDict Union bool "
+        "bytearray bytes complex dict float frozenset int list object set str tuple type".split()
+    ),
+}
+# The platform groups live in declarations_allow.toml; these two are always safe.
+DECLARATIONS_ALWAYS_ALLOWED = frozenset({"Swift", "Self"})
+DECLARATIONS_FENCE_LANGS = {
+    "rs": "rust", "rust": "rust",
+    "kt": "kotlin", "kts": "kotlin", "kotlin": "kotlin",
+    "swift": "swift",
+    "ts": "typescript", "tsx": "typescript", "typescript": "typescript", "javascript": "typescript", "js": "typescript", "jsx": "typescript",
+    "c": "c", "h": "c",
+    "py": "python", "python": "python",
+}
+DECLARATIONS_LANG_MARKERS = {
+    "rust": [
+        (r"\bfn\s+[a-z_]\w*\s*[(<]", 4), (r"\bimpl\b", 3),
+        (r"\bpub(?:\([^)]*\))?\s+(?:struct|enum|fn|trait|mod|use)\b", 4),
+        (r"\blet\s+mut\b", 4), (r"&self\b", 4), (r"\buse\s+[a-z_]\w*::", 2),
+    ],
+    "kotlin": [
+        (r"\bfun\s+[A-Za-z_]\w*\s*\(", 4), (r"\bval\s+\w+\s*:", 2),
+        (r"\bdata class\b", 5), (r"\bcompanion object\b", 4), (r"@Composable\b", 4),
+        (r"\bimport\s+[a-z][\w.]*\.", 2), (r"\?\.", 1),
+    ],
+    "swift": [
+        (r"\bfunc\s+\w+\s*\(", 4),
+        (r"\b(?:public |package |private |internal |fileprivate |open |final )*(?:struct|class|protocol|actor|enum)\s+[A-Z]", 3),
+        (r"\b(?:let|var)\s+\w+\s*:", 1), (r"\bimport\s+(?:Foundation|SwiftUI|UIKit|Combine)\b", 5),
+        (r"\bguard\s+let\b", 3), (r"\bif\s+let\b", 2), (r"\bself\.", 1),
+    ],
+    "typescript": [
+        (r"\binterface\s+[A-Z]", 4), (r"\bfrom\s+['\"]", 3),
+        (r"\bexport\s+(?:const|function|type|interface|class|default)\b", 3),
+        (r"=>", 1), (r"\bconst\s+\w+\s*:", 1), (r"\bJSX\.Element\b", 4), (r"\bReact\.", 2),
+    ],
+    "python": [
+        (r"^\s*def\s+\w+\s*\(", 4), (r"^\s*class\s+[A-Z]", 3),
+        (r"^\s*from\s+[\w.]+\s+import\b", 3), (r"\bself\b", 2), (r"->\s*[A-Za-z_]", 1),
+    ],
+    "c": [
+        (r"#include\s*[<\"]", 5), (r"\btypedef\b", 3), (r"\bstatic\s+(?:inline\s+)?\w+", 1),
+        (r"\bstruct\s+\w+\s*\{", 1), (r"\bvoid\s+\w+\s*\(", 2),
+    ],
+}
+DECLARATIONS_QUOTES = {
+    "rust": ('"',), "swift": ('"',), "kotlin": ('"',),
+    "typescript": ('"', "'", "`"), "c": ('"', "'"), "python": ('"', "'"),
+}
+DECLARATIONS_MANIFEST_SUFFIXES = (
+    ".toml", ".yaml", ".yml", ".json", ".xml", ".plist", ".pbxproj", ".xcodeproj",
+    ".xcconfig", ".entitlements", ".gradle", ".kts", ".properties", ".lock", ".sh",
+    ".md", ".sql", ".proto", ".graphql", ".wgsl", ".glsl", ".css", ".html",
+)
+DECLARATIONS_MANIFEST_WORDS = (
+    "manifest", "gradle", "plist", "pbxproj", "xcconfig", "entitlements", "package_json",
+    "pyproject", "cargo", "package_swift", "settings", "catalog", "convention",
+    "privacy_manifest", "build_config", "buildconfig",
+)
+DECLARATIONS_UNIVERSAL_MEMBERS = frozenset({
+    "init", "self", "hashValue", "description", "debugDescription", "toString", "hashCode",
+    "equals", "copy", "component1", "component2", "copy$default", "get", "set", "invoke",
+    "let", "run", "apply", "also", "takeIf", "takeUnless", "with", "runCatching",
+    "asString", "value", "rawValue", "name", "ordinal", "values", "entries",
+})
+
+# ---------------------------------------------------------------------------
+# PRODUCT DATA THAT GENERATES TYPES
+# ---------------------------------------------------------------------------
+# Check 19 scans only files under stack/, and the stack is published on its own: every app that
+# adds it brings its own product/ data. Reading the app root here would make the same stack file a
+# finding in one app and clean in another, so the check could not be the same in every app. The
+# stack's own worked example is its sample domain, committed beside the
+# files it judges; it is the only product data this check reads, whatever --app-root says.
+DECLARATIONS_STACK_DATA_ROOT = EXAMPLES_DIR + "/library"
+# K1 reads a product data file only where a stack rule names it and says what a row generates.
+# Every row below is one such mapping: the file is under the stack's worked example, the table/key
+# is the sample-domain data, the pattern is the name shape the rule gives it, languages is the spelling set
+# the rule projects it to, and rule is the file:line that says so. No app or sample name lives
+# in this table: every name comes from the data at run time.
+#
+# Patterns:
+#   names              a list of type names, used as written
+#   keys               the keys of a table are type names
+#   keys_and_values    a table's keys and values are type names; a snake_case cell is PascalCased
+#   names_or_files     a list of names, or a table with a `files` list of snake_case file names
+#   file_stems         a list of snake_case file names; the type is the PascalCase stem
+#   camel              CamelCase type names inside a string or a list of strings
+#   row_fields         every row of a table, with the CamelCase names in the named fields
+#   record_tokens      CamelCase names ending Record, plus the named non-suffixed types
+#   event_tokens       CamelCase names ending Event
+#   aggregate_tokens   the name before "(" or "," or "and"; keys_and_facades  an object table's keys and its `facade` values
+#   screen_types       a screen name; one {Screen}<suffix> type per suffix; names_or_camel  a list of names or the CamelCase names in a string
+#   category_lines     the names after the ":" in each blueprint category line
+DECLARATIONS_DATA_MAPPINGS = (
+    {
+        "file": "product/contracts/contract-inventory.toml",
+        "tables": ("holds.kernel_ids",),
+        "pattern": "names",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/design-rules/contracts/shared-vocabularies.toml:82",
+        "note": "one {Name}Id per kernel id, the same PascalCase spelling in Rust, Kotlin, Swift and TypeScript",
+    },
+    {
+        "file": "product/contracts/contract-inventory.toml",
+        "tables": ("api_domain.enums.files", "api_domain.primitives.files",
+                   "api_domain.value_objects.files"),
+        "pattern": "file_stems",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_domain.toml:62; "
+                "stack/_cross_target/design-rules/naming/naming-translation.toml:46",
+        "note": "the enum, primitive and value-object modules; the type is the PascalCase file stem",
+    },
+    {
+        "file": "product/contracts/contract-inventory.toml",
+        "tables": ("api_domain.specifications.files", "api_domain.errors.files",
+                   "api_presentation.errors.files"),
+        "pattern": "file_stems",
+        "languages": ("rust",),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_domain.toml:162; "
+                "stack/_cross_target/folder-structures/contracts/api_domain.toml:207",
+        "note": "domain specifications and errors; Rust-only, no wire projection",
+    },
+    {
+        "file": "product/contracts/contract-inventory.toml",
+        "tables": ("api_application.dtos.files", "api_application.mappers.files",
+                   "api_application.validators.files", "api_application.errors.files"),
+        "pattern": "file_stems",
+        "languages": ("rust",),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_application.toml:31; "
+                "stack/_cross_target/folder-structures/contracts/api_application.toml:53; "
+                "stack/_cross_target/folder-structures/contracts/api_application.toml:75; "
+                "stack/_cross_target/folder-structures/contracts/api_application.toml:97",
+        "note": "application-boundary contract DTOs, mappers, validators and errors; Rust-only (S-65)",
+    },
+    {
+        "file": "product/contracts/contract-inventory.toml",
+        "tables": ("api_infrastructure.requests.files", "api_infrastructure.responses.files",
+                   "api_infrastructure.dtos.files", "api_infrastructure.errors.files"),
+        "pattern": "file_stems",
+        "languages": ("rust",),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_infrastructure.toml:34; "
+                "stack/_cross_target/folder-structures/contracts/api_infrastructure.toml:56; "
+                "stack/_cross_target/folder-structures/contracts/api_infrastructure.toml:122; "
+                "stack/_cross_target/folder-structures/contracts/api_infrastructure.toml:144",
+        "note": "outbound wire request, response, DTO and conversion-error modules; Rust-only (S-66)",
+    },
+    {
+        "file": "product/contracts/contract-inventory.toml",
+        "tables": ("api_presentation.requests.files", "api_presentation.responses.files",
+                   "api_presentation.dtos.files"),
+        "pattern": "file_stems",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_presentation.toml:60; "
+                "stack/_cross_target/folder-structures/contracts/api_presentation.toml:83; "
+                "stack/_cross_target/folder-structures/contracts/api_presentation.toml:151; "
+                "stack/_cross_target/design-rules/naming/naming-translation.toml:49",
+        "note": "the wire request, response, DTO and conversion-error modules; a generated wire type keeps the Rust name in every projection",
+    },
+    {
+        "file": "product/contracts/contract-inventory.toml",
+        "tables": ("api_presentation.handoff.dto",),
+        "pattern": "names",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/design-rules/contracts/wire-contract.toml:56",
+        "note": "the hand-off DTO the wire contract's [data] inventory names",
+    },
+    {
+        "file": "product/contracts/vocabularies.toml",
+        "tables": ("vocabulary.enums",),
+        "pattern": "keys",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_domain.toml:27; "
+                "stack/_cross_target/design-rules/contracts/shared-vocabularies.toml:183",
+        "note": "one domain enum per [vocabulary.enums] key; the Kotlin and Swift mirrors keep the name",
+    },
+    {
+        "file": "product/contracts/vocabularies.toml",
+        "tables": ("vocabulary.primitives", "vocabulary.value_objects"),
+        "pattern": "names_or_files",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_domain.toml:27; "
+                "stack/_cross_target/design-rules/contracts/shared-vocabularies.toml:65",
+        "note": "the vocabulary's primitives and value objects; a `files` list is PascalCased",
+    },
+    {
+        "file": "product/contracts/vocabularies.toml",
+        "tables": ("vocabulary.specifications", "vocabulary.errors"),
+        "pattern": "names",
+        "languages": ("rust",),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_domain.toml:27",
+        "note": "domain specifications and errors; Rust-only",
+    },
+    {
+        "file": "product/contracts/vocabularies.toml",
+        "tables": ("dto_enums",),
+        "pattern": "keys_and_values",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/folder-structures/contracts/api_presentation.toml:28; "
+                "stack/_cross_target/folder-structures/contracts/api_presentation.toml:227",
+        "note": "[dto_enums] names the DTO enum and the domain enum it mirrors",
+    },
+    {
+        "file": "product/contracts/wire-routes.toml",
+        "tables": ("paths",),
+        "pattern": "row_fields",
+        "fields": ("request", "response"),
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/_cross_target/design-rules/contracts/wire-contract.toml:56",
+        "note": "the request and response DTOs the product path rows name",
+    },
+    {
+        "file": "product/contracts/wire-routes.toml",
+        "tables": ("paths",),
+        "pattern": "row_fields",
+        "fields": ("sdk_port",),
+        "languages": ("rust",),
+        "rule": "stack/_cross_target/design-rules/contracts/wire-contract.toml:107",
+        "note": "sdk_port is the rust-sdk gateway port, a Rust type",
+    },
+    {
+        "file": "product/contracts/callback-interfaces.toml",
+        "tables": ("device_controller.methods", "device_controller.errors.type", "callbacks.list"),
+        "pattern": "camel",
+        "languages": ("rust", "kotlin", "swift"),
+        "rule": "stack/_cross_target/design-rules/contracts/uniffi-contract.toml:58; "
+                "stack/_cross_target/design-rules/contracts/uniffi-contract.toml:80",
+        "note": "the callback methods' records and errors and the three callback interfaces; UniFFI projects the names",
+    },
+    {
+        "file": "product/contracts/rust-sdk-modules.toml",
+        "tables": ("records.set", "records.cross_namespace_types", "records.description"),
+        "pattern": "record_tokens",
+        "extra_names": ("Environment", "CredentialText"),
+        "languages": ("rust", "kotlin", "swift"),
+        "rule": "stack/rust-sdk/design-rules/presentation/records.toml:45; "
+                "stack/rust-sdk/design-rules/presentation/records.toml:46",
+        "note": "the product's UniFFI record set; a generated record keeps its name in the bindings",
+    },
+    {
+        "file": "product/contracts/rust-sdk-modules.toml",
+        "tables": ("events.list",),
+        "pattern": "event_tokens",
+        "languages": ("rust", "kotlin", "swift"),
+        "rule": "stack/rust-sdk/design-rules/_cross_cutting/organization/module-communication.toml:157",
+        "note": "every cross-module event is a {EventName}Event",
+    },
+    {
+        "file": "product/contracts/rust-sdk-modules.toml",
+        "tables": ("aggregates.set",),
+        "pattern": "aggregate_tokens",
+        "languages": ("rust",),
+        "rule": "stack/rust-sdk/design-rules/domain/models/aggregates.toml:49",
+        "note": "the product's aggregate set; each name before its parenthetical",
+    },
+    {
+        "file": "product/contracts/rust-sdk-modules.toml",
+        "tables": ("exports.objects",),
+        "pattern": "keys_and_facades",
+        "languages": ("rust", "kotlin", "swift"),
+        "rule": "stack/rust-sdk/design-rules/presentation/exports.toml:43",
+        "note": "one {Resource}Api per exported object, and its {Resource}Facade",
+    },
+    {
+        "file": "product/contracts/kotlin-sdk-kernel.toml",
+        "tables": ("kernel.identifiers",),
+        "pattern": "names",
+        "languages": ("rust", "kotlin", "swift", "typescript"),
+        "rule": "stack/kotlin-sdk/design-rules/domain/models/types/identifiers.toml:28; "
+                "stack/_cross_target/design-rules/contracts/shared-vocabularies.toml:82",
+        "note": "the Kotlin kernel's id inventory; a kernel id keeps the same spelling in every language",
+    },
+    {
+        "file": "product/contracts/kotlin-sdk-kernel.toml",
+        "tables": ("kernel.enum_names", "kernel.value_names", "kernel.categories"),
+        "pattern": "category_lines",
+        "languages": ("kotlin", "swift"),
+        "rule": "stack/kotlin-sdk/design-rules/_cross_cutting/naming/type-naming.toml:62; "
+                "stack/kotlin-sdk/design-rules/_cross_cutting/organization/folder-structure-rules.toml:145",
+        "note": "the kernel's enum, value-class and category inventory; the Swift kernel mirrors the same names",
+    },
+    {
+        "file": "product/contracts/kotlin-sdk-surfaces.toml",
+        "tables": ("surfaces.list", "api_models.mirror_without_suffix"),
+        "pattern": "names_or_camel",
+        "languages": ("kotlin",),
+        "rule": "stack/kotlin-sdk/design-rules/_cross_cutting/naming/type-naming.toml:38; "
+                "stack/kotlin-sdk/design-rules/api/models.toml:29",
+        "note": "the public surfaces and the core records the Kotlin api models mirror",
+    },
+    {
+        "file": "product/contracts/swift-sdk-surfaces.toml",
+        "tables": ("surfaces.list", "api_models.mirror_without_suffix"),
+        "pattern": "names_or_camel",
+        "languages": ("swift",),
+        "rule": "stack/swift-sdk/folder-structures/testing.toml:54; "
+                "stack/swift-sdk/design-rules/api/models.toml:37",
+        "note": "the public surfaces and the core records the Swift api models mirror",
+    },
+    {
+        "file": "product/contracts/kotlin-app-modules.toml",
+        "targets": ("kotlin-app",),
+        "tables": ("feature_modules",),
+        "pattern": "screen_types",
+        "suffixes": ("Screen", "Route", "UiState", "UiEvent", "UiEffect", "ViewModel",
+                     "Previews", "Key"),
+        "languages": ("kotlin",),
+        "rule": "stack/kotlin-app/folder-structures/presentation/screens.toml:31; "
+                "stack/kotlin-app/folder-structures/presentation/state.toml:31; "
+                "stack/kotlin-app/folder-structures/presentation/navigation.toml:52",
+        "note": "one {Screen}Screen, {Screen}Route, {Screen}UiState, ... per product screen row",
+    },
+    {
+        "file": "product/contracts/swift-app-modules.toml",
+        "targets": ("swift-app",),
+        "tables": ("feature_modules",),
+        "pattern": "screen_types",
+        "suffixes": ("Screen", "Route", "UiState", "UiEvent", "UiEffect", "ViewModel",
+                     "Previews"),
+        "languages": ("swift",),
+        "rule": "stack/swift-app/folder-structures/presentation/screens.toml:29; "
+                "stack/swift-app/folder-structures/presentation/state.toml:28; "
+                "stack/swift-app/folder-structures/presentation/viewmodels.toml:27",
+        "note": "one {Screen}Screen, {Screen}Route, {Screen}UiState, ... per product screen row",
+    },
+    {
+        "file": "product/contracts/macos-app-modules.toml",
+        "targets": ("macos-app",),
+        "tables": ("feature_modules",),
+        "pattern": "screen_types",
+        "suffixes": ("Screen", "Route", "UiState", "UiEvent", "UiEffect", "ViewModel",
+                     "Previews"),
+        "languages": ("swift",),
+        "rule": "stack/macos-app/folder-structures/presentation/windows.toml:30; "
+                "stack/macos-app/folder-structures/presentation/state.toml:27; "
+                "stack/macos-app/folder-structures/presentation/viewmodels.toml:27",
+        "note": "the macOS window rows use the same {Screen}Route/{Screen}Screen pair",
+    },
+)
+
+
+class _DeclSnippet:
+    __slots__ = ("target", "lang", "file", "line", "text", "key", "table", "wrong",
+                 "excerpt", "context", "placeholders")
+
+    def __init__(self, target, lang, file, line, text, key="", table="", wrong=False,
+                 excerpt=False, context="code"):
+        self.target = target
+        self.lang = lang
+        self.file = file
+        self.line = line
+        self.text = text
+        self.key = key
+        self.table = table
+        self.wrong = wrong
+        self.excerpt = excerpt
+        self.context = context
+        self.placeholders = 0
+
+
+class _DeclType:
+    """One declared type, merged over every code-structure snippet that declares it."""
+
+    __slots__ = ("name", "kind", "lang", "target", "bases", "enclosing", "members", "fields",
+                 "funcs", "cases", "statics", "inits", "required", "defaults", "body", "start",
+                 "end", "complete", "concrete", "file", "line", "excerpt", "exported")
+
+    def __init__(self, name, kind, lang, target):
+        self.name = name
+        self.kind = kind
+        self.lang = lang
+        self.target = target
+        self.bases = set()
+        self.enclosing = set()
+        self.members = set()
+        self.fields = set()
+        self.funcs = set()
+        self.cases = set()
+        self.statics = set()
+        self.inits = []
+        self.required = set()
+        self.defaults = set()
+        self.body = ""
+        self.start = None
+        self.end = None
+        self.complete = False
+        self.concrete = False
+        self.file = ""
+        self.line = 0
+        self.excerpt = False
+        self.exported = True
+
+
+def _decl_quote_is_string(lang):
+    return DECLARATIONS_QUOTES.get(lang, ('"', "'"))
+
+
+def _decl_rust_raw_open(text, i):
+    """If text[i:] begins a Rust raw string (`r#*"`, `br#*"`, `cr#*"`), return (end_of_open, closing_delim)."""
+    n = len(text)
+    if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+        return None
+    c = text[i]
+    if c == "r":
+        j = i + 1
+    elif c in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+        j = i + 2
+    else:
+        return None
+    hashes = 0
+    while j < n and text[j] == "#":
+        hashes += 1
+        j += 1
+    if j < n and text[j] == '"':
+        return (j + 1, '"' + ("#" * hashes))
+    return None
+
+
+def _decl_swift_raw_open(text, i):
+    """If text[i:] begins a Swift extended string literal (`#+"..."#+` or `#+\"\"\"...\"\"\"#+`), return (end_of_open, closing_delim, escape_prefix)."""
+    n = len(text)
+    if text[i] != "#":
+        return None
+    j = i
+    hashes = 0
+    while j < n and text[j] == "#":
+        hashes += 1
+        j += 1
+    if j >= n or text[j] != '"':
+        return None
+    if text.startswith('"""', j):
+        return (j + 3, '"""' + ("#" * hashes), "\\" + ("#" * hashes))
+    return (j + 1, '"' + ("#" * hashes), "\\" + ("#" * hashes))
+
+
+_DECL_CHAR_LITERAL_RE = re.compile(
+    r"'\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F_]+\}|[^\n])'|'[^'\\\n]'"
+)
+_DECL_BLOCK_DELIMITER = re.compile(r"/\*|\*/")
+_DECL_TS_REGEX = re.compile(
+    r"/(?:\\[^\r\n\u2028\u2029]|\[(?:\\[^\r\n\u2028\u2029]|[^\]\\\r\n\u2028\u2029])*\]"
+    r"|[^/\\[\r\n\u2028\u2029])+/[a-zA-Z]*"
+)
+_DECL_TS_WORD = re.compile(r"[\w$]+")
+_DECL_TS_NUMBER = re.compile(
+    r"0(?:[xX][\da-fA-F](?:_?[\da-fA-F])*|[bB][01](?:_?[01])*|[oO][0-7](?:_?[0-7])*)n?"
+    r"|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?n?"
+)
+_DECL_TS_LINE_BREAK = re.compile(r"[\r\n\u2028\u2029]")
+_DECL_TS_REGEX_AFTER = frozenset("([,{;:!=?&|+-*%^~<>/") | {
+    "return", "case", "throw", "typeof", "instanceof", "void", "delete", "in",
+    "yield", "await", "else", "do", "export", "default", "=>", "...",
+}
+_DECL_TS_BODIES = {"function", "class", "interface", "enum", "namespace"}
+_DECL_TS_NON_PARAMETER_WORDS = frozenset(
+    "break case catch class const continue debugger default delete do else export extends false "
+    "finally for function if import in instanceof new null return super switch throw true try typeof "
+    "var void while with".split()
+)
+_DECL_TS_STATEMENT_KEYS = {
+    "return", "throw", "new", "class", "delete", "super", "try", "catch", "finally",
+    "while", "do", "for", "switch", "break", "continue", "debugger", "let", "var",
+}
+_DECL_TS_EXPRESSION_PREFIX = frozenset("=([,:?!~&|+*/%^<>-") | {
+    "=>", "return", "throw", "void", "typeof", "delete", "await", "yield",
+    "new", "in", "instanceof", "case", "...",
+}
+
+
+class _DeclTsScope:
+    """Slash and declaration context inside one pair of delimiters."""
+
+    __slots__ = ("after_close", "in_for", "body", "asi_decl", "var_decl", "signature_angles",
+                 "type_expr", "angles", "bare_angles", "type_group", "conditionals", "type_suffix",
+                 "requires_signature", "generic_params", "statements", "switch_block", "case_clause",
+                 "method_params", "param_head", "class_head", "member_body", "class_method_return",
+                 "computed_name", "generic_method", "decorator_generic", "member_has_type", "outer_classes")
+
+    def __init__(self, after_close=";", parent=None, opener=None, *, in_for=False):
+        self.after_close = after_close
+        self.type_expr = bool(parent and parent.in_type)
+        self.type_group = opener if parent and (parent.in_type or parent.angles or parent.bare_angles) else None
+        self.bare_angles = "nested" if parent and parent.bare_angles else None
+        self.conditionals = {}
+        self.requires_signature = None
+        self.param_head = "start"
+        self.method_params = self.class_method_return = False
+        self.class_head = self.member_body = self.computed_name = self.generic_method = False
+        self.decorator_generic = self.member_has_type = False
+        self.outer_classes = []
+        self.statements = parent is None
+        self.switch_block = False
+        self.case_clause = 0
+        self.generic_params = {}
+        self.type_suffix = None
+        self.in_for = in_for
+        self.body = self.var_decl = None
+        self.asi_decl = False
+        self.angles = self.signature_angles = 0
+
+    @property
+    def pending_decl(self):
+        return self.asi_decl or self.var_decl in {"binding", "type"}
+
+    @property
+    def in_type(self):
+        return self.type_expr or self.var_decl == "type"
+
+    def end_type(self):
+        self.conditionals.clear()
+        self.generic_params.clear()
+        self.type_suffix = None
+        self.type_expr = False
+        self.angles = 0
+        self.bare_angles = None
+
+    def parameter_token(self, token, name):
+        """Track whether this parenthesized group could be a function type's parameters."""
+        head = self.param_head
+        if head == "invalid":
+            return
+        if head in {"start", "rest"}:
+            if name and name not in _DECL_TS_NON_PARAMETER_WORDS:
+                self.param_head = "name"
+            elif token in {"{", "["}:
+                self.param_head = "pattern"
+            elif head == "start" and token == "...":
+                self.param_head = "rest"
+            elif head != "start" or token != ")":
+                self.param_head = "invalid"
+        elif token == ",":
+            self.param_head = "start"
+        elif head in {"name", "pattern"} and token == "?":
+            self.param_head = "optional"
+        elif token == ":":
+            self.param_head = "type"
+        elif head != "type" and token != ")":
+            self.param_head = "invalid"
+
+
+def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_comments=False):
+    """Mask strings and/or comments while preserving newlines and source offsets."""
+    quotes = _decl_quote_is_string(lang)
+    out = list(text)
+    i, n = 0, len(text)
+    quote = None
+    triple = None
+    raw_end = None
+    raw_esc = None
+    # An interpolation suspends its enclosing string and any enclosing expression.
+    interp_stack = []
+    opener = closer = None
+    depth = 0
+    ts_previous = ";"
+    ts_stack = [_DeclTsScope()] if lang == "typescript" else []
+    ts_token_end = 0
+    ts_name_end = -1
+    ts_label = False
+    ts_method_key = False
+    ts_setter_key = False
+    ts_string_key = False
+    ts_word_prefix = None
+    ts_member_key = None
+    ts_method_name_end = ts_method_params_end = -1
+    ts_bad_params_end = -1
+    ts_predicate_subject_end = -1
+
+    def value_expression():
+        # A value inside a nested delimiter rules out its enclosing candidate.
+        for frame in reversed(ts_stack):
+            nested = frame.bare_angles == "nested"
+            frame.end_type()
+            if not nested:
+                break
+            frame.type_group = None
+
+    def blank(start, end):
+        if mask_strings:
+            for k in range(start, min(end, n)):
+                if text[k] != "\n":
+                    out[k] = " "
+
+    while i < n:
+        if lang == "swift" and (quote or triple or raw_esc):
+            interpolation = (raw_esc or "\\") + "("
+        elif (lang == "kotlin" and (quote or triple)) or (lang == "typescript" and quote == "`"):
+            interpolation = "${"
+        else:
+            interpolation = None
+        if interpolation and text.startswith(interpolation, i):
+            interp_stack.append((quote, triple, raw_end, raw_esc, opener, closer, depth))
+            quote = triple = raw_end = raw_esc = None
+            opener, closer = ("(", ")") if lang == "swift" else ("{", "}")
+            depth = 1
+            if lang == "typescript":
+                ts_stack.append(_DeclTsScope("literal", ts_stack[-1], "template-expr"))
+                ts_previous = "("
+            blank(i, i + len(interpolation))
+            i += len(interpolation)
+            continue
+        if raw_end is not None:
+            if raw_esc and text.startswith(raw_esc, i):
+                after = i + len(raw_esc)
+                end_esc = min(after + 1, n)
+                blank(i, end_esc)
+                i = end_esc
+                continue
+            if text.startswith(raw_end, i):
+                blank(i, i + len(raw_end))
+                i += len(raw_end)
+                raw_end = None
+                raw_esc = None
+                continue
+            blank(i, i + 1)
+            i += 1
+            continue
+        if triple:
+            if lang != "kotlin" and text[i] == "\\":
+                blank(i, i + 2)
+                i += 2
+                continue
+            if text.startswith(triple, i):
+                if lang == "kotlin" and triple == '"""':
+                    while text.startswith('""""', i):
+                        blank(i, i + 1)
+                        i += 1
+                blank(i, i + len(triple))
+                i += len(triple)
+                triple = None
+                continue
+            blank(i, i + 1)
+            i += 1
+            continue
+        if quote:
+            if text[i] == "\\":
+                blank(i, i + 2)
+                i += 2
+                continue
+            if text[i] == quote:
+                blank(i, i + 1)
+                if lang == "typescript":
+                    if quote != "`" and ts_previous == "module" and ts_stack[-1].body:
+                        ts_stack[-1].asi_decl = True
+                    specifier = quote != "`" and ts_previous in {"import", "from"}
+                    ts_previous = "module-specifier" if specifier else "literal"
+                    ts_token_end = i + 1
+                    if ts_string_key:
+                        ts_method_name_end = ts_token_end
+                    ts_string_key = False
+                quote = None
+                i += 1
+                continue
+            blank(i, i + 1)
+            i += 1
+            continue
+
+        # Not inside a string token (either top-level or inside an interpolation expression).
+        if lang == "rust":
+            raw = _decl_rust_raw_open(text, i)
+            if raw is not None:
+                open_end, raw_end = raw
+                raw_esc = None
+                blank(i, open_end)
+                i = open_end
+                continue
+        elif lang == "swift":
+            raw = _decl_swift_raw_open(text, i)
+            if raw is not None:
+                open_end, raw_end, raw_esc = raw
+                blank(i, open_end)
+                i = open_end
+                continue
+        if lang in ("rust", "kotlin") and text[i] == "'":
+            cm = _DECL_CHAR_LITERAL_RE.match(text, i)
+            if cm:
+                blank(i, cm.end())
+                i = cm.end()
+                continue
+        if (lang in ("python", "kotlin", "swift") and text.startswith('"""', i)) or (
+            lang == "python" and text.startswith("'''", i)
+        ):
+            triple = text[i:i + 3]
+            blank(i, i + 3)
+            i += 3
+            continue
+        if lang == "python":
+            if text[i] == "#":
+                while i < n and text[i] != "\n":
+                    if strip_comments or interp_stack:
+                        out[i] = " "
+                    i += 1
+                continue
+        else:
+            if text.startswith("//", i):
+                while i < n and text[i] != "\n":
+                    if strip_comments or interp_stack:
+                        out[i] = " "
+                    i += 1
+                continue
+            if text.startswith("/*", i):
+                if lang in ("rust", "kotlin", "swift"):
+                    comment_depth, end_c = 1, n
+                    for delimiter in _DECL_BLOCK_DELIMITER.finditer(text, i + 2):
+                        comment_depth += 1 if delimiter.group() == "/*" else -1
+                        if comment_depth == 0:
+                            end_c = delimiter.end()
+                            break
+                else:
+                    j = text.find("*/", i + 2)
+                    end_c = n if j < 0 else j + 2
+                if strip_comments or (mask_strings and interp_stack):
+                    for k in range(i, end_c):
+                        if text[k] != "\n":
+                            out[k] = " "
+                i = end_c
+                continue
+        end = i + 1
+        if lang == "typescript" and not text[i].isspace():
+            scope = ts_stack[-1]
+            newline = _DECL_TS_LINE_BREAK.search(text, ts_token_end, i) is not None
+            number = _DECL_TS_NUMBER.match(text, i)
+            word = None if number else _DECL_TS_WORD.match(text, i)
+            # A type/signature can continue on another line. Once a fresh
+            # statement starts, its operands must get ordinary division rules.
+            c = text[i]
+            member_signature = scope.type_group == "{" and not scope.angles and (
+                ts_method_key or ts_previous in {"{", ";", ","} or scope.type_suffix == "optional")
+            parameter_list = None
+            if c == "(" and (scope.type_suffix == "member-head" or member_signature):
+                parameter_list = "member-parameters"
+            elif c == "(" and (scope.type_suffix == "function-head" or ts_word_prefix == "new"):
+                parameter_list = "parameters"
+            if parameter_list and ts_setter_key:
+                parameter_list = "setter"
+            if scope.type_suffix:
+                expected, scope.type_suffix = scope.type_suffix, None
+                if expected == "optional":
+                    if c not in ":,)]};" and not (scope.type_group == "{" and c in "(<"):
+                        value_expression()
+                elif expected == "type-parameter":
+                    if not word:
+                        value_expression()
+                elif expected in {"member-head", "function-head"}:
+                    if c != "(":
+                        value_expression()
+                elif expected in {"member-parameters", "parameters", "setter"}:
+                    if not ((expected == "parameters" and text.startswith("=>", i))
+                            or (expected == "member-parameters" and c == ":")
+                            or (expected == "setter" and c in ":;,}")):
+                        value_expression()
+                elif expected == "number":
+                    if not number:
+                        value_expression()
+                elif (word.group() if word else c) != expected:
+                    value_expression()
+            pending_decl = scope.pending_decl
+            if (newline and ts_previous not in _DECL_TS_REGEX_AFTER
+                    and not (ts_previous == "import-require" and text[i] == "(")
+                    and ts_previous not in {"as", "satisfies", "readonly", "keyof", "typeof", "infer",
+                                            "extends", "is-predicate", "type-parameters"}
+                    and not (scope.bare_angles and (scope.type_group == "{"
+                             or (ts_previous in {"new", "import"} and c == "(")
+                             or (ts_previous == "abstract" and word and word.group() == "new")))
+                    and ((word and word.group() not in {"extends", "as", "satisfies"}) or number
+                         or text[i] in "({[\"'`!+-~")):
+                if pending_decl and (not scope.angles or scope.bare_angles):
+                    scope.asi_decl = False
+                    scope.body = None
+                    scope.signature_angles = 0
+                    ts_previous = ";"
+                if scope.bare_angles:
+                    value_expression()
+                if not scope.angles or (word and word.group() in {"const", "let", "var", "type", "import", "export"}):
+                    scope.end_type()
+                    continues_initializer = scope.var_decl == "initializer" and text[i] in "([.+-`"
+                    if scope.var_decl != "name" and not continues_initializer:
+                        scope.var_decl = None
+            asi_regex = newline and (pending_decl or ts_previous in {
+                "module-specifier", "export-list", "asi-stmt", "jump",
+            })
+            if text[i] == "/" and (ts_previous in _DECL_TS_REGEX_AFTER or asi_regex):
+                regex = _DECL_TS_REGEX.match(text, i)
+                if regex:
+                    if scope.asi_decl:
+                        scope.asi_decl = False
+                        scope.body = None
+                    if newline and scope.var_decl != "initializer":
+                        scope.var_decl = None
+                    value_expression()
+                    blank(i, regex.end())
+                    ts_previous = "literal"
+                    ts_label = False
+                    ts_token_end = i = regex.end()
+                    continue
+            statement_colon = False
+            if scope.case_clause and c == "?" and not text.startswith(("?.", "??"), i) and text[i-1:i] != "?":
+                scope.case_clause += 1
+            if c == ":":
+                if scope.case_clause:
+                    scope.case_clause -= 1
+                    statement_colon = not scope.case_clause
+                else:
+                    statement_colon = ts_label and scope.statements
+            ts_label = False
+            if scope.bare_angles:
+                # A generic function nested in the type can have parameter defaults.
+                # An assignment at the candidate's outermost angle is a value operator.
+                outer_angle = scope.angles == 1 and scope.bare_angles != "nested"
+                assignment = c == "=" and not text.startswith("=>", i) and (not scope.angles or outer_angle)
+                name = word.group() if word else None
+                key_start = scope.type_group == "{" and not scope.angles and (
+                    ts_previous in {"{", ",", ";"} or ts_member_key in {"get", "set", "readonly"}
+                    or (newline and ts_previous not in _DECL_TS_REGEX_AFTER and name not in {"extends", "is"}
+                        and ts_previous not in {"typeof", "keyof", "readonly", "extends", "is-predicate", "infer", "unique", "abstract"})
+                )
+                call = c == "(" and not (scope.type_group == "{" and ts_method_key) and (
+                    ts_previous in {")", "]", "literal", "non-null"}
+                    or (ts_previous == "type-arguments" and not parameter_list)
+                    or (ts_name_end == ts_token_end and ts_previous not in
+                        {"import", "new", "extends", "keyof", "typeof", "readonly"})
+                )
+                access = c == "." and not number and ts_previous in {")", "]", "literal", "type-arguments", "import"}
+                spread = scope.type_group == "{" and text.startswith("...", i)
+                type_prefix = ts_previous in {
+                    ":", "|", "&", "=", "?", "=>", "extends", "is-predicate", "keyof", "readonly", "(", "[", "<", ",",
+                } or (scope.type_group == "mapped-key" and ts_previous in {"in", "as"})
+                tagged = c == "`" and (key_start or not type_prefix)
+                bad_member = ts_member_key is not None and not (
+                    c in ":?(<" or (ts_member_key not in _DECL_TS_STATEMENT_KEYS and c in ",;}")
+                    or (ts_member_key in {"get", "set", "readonly"} and (word or number or c in "['\""))
+                    or (ts_member_key == "abstract" and name == "new")
+                )
+                adjacent_words = (scope.type_group == "{" and not newline and ts_word_prefix and name
+                                  and ts_word_prefix not in {"abstract", "get", "set", "readonly", "keyof", "typeof",
+                                                             "unique", "infer", "asserts", "extends", "is", "in", "as"}
+                                  and name not in {"extends", "is", "in", "as"})
+                keyword_operand = ((ts_word_prefix == "typeof" and not name)
+                                   or (scope.type_group == "{" and ts_word_prefix in _DECL_TS_STATEMENT_KEYS
+                                       and c not in ":?(<")
+                                   or (ts_word_prefix == "new" and c not in "<(")
+                                   or (ts_word_prefix in {"await", "yield"} and c == "[")
+                                   or (ts_word_prefix == "yield" and c == "*")
+                                   or (ts_word_prefix in {"void", "await", "yield"} and (c in "{(`'\"" or number
+                                       or (name and name not in {"extends", "is"}))))
+                keyword = (not key_start and ts_previous not in {".", "#"} and (
+                    name in {"delete", "class", "super", "debugger"}
+                    or (name in {"as", "satisfies"} and ts_previous not in _DECL_TS_REGEX_AFTER
+                        and scope.type_group != "mapped-key")))
+                generic_signature = ("member-head" if member_signature else
+                                     "function-head" if type_prefix or ts_word_prefix == "new" else None)
+                ts_setter_key = key_start and ts_member_key == "set"
+                ts_word_prefix = name if not key_start and ts_previous not in {".", "#"} else None
+                ts_method_key = ((key_start and (word is not None or number is not None or c in "'\""))
+                                 or (c == "]" and scope.type_group == "mapped-key"))
+                ts_member_key = (name or "") if key_start and ts_method_key else None
+                if scope.type_group == "(" and c == ";":
+                    value_expression()
+                if scope.after_close == "import-call":
+                    # An import type takes a literal specifier and an optional attributes object.
+                    if scope.param_head == "start" and c in "\"'":
+                        scope.param_head = "after-specifier"
+                    elif scope.param_head == "after-specifier" and c == ",":
+                        scope.param_head = "options"
+                    elif scope.param_head == "options" and c == "{":
+                        scope.param_head = "after-options"
+                    elif scope.param_head not in {"after-specifier", "options", "after-options"} or c != ")":
+                        value_expression()
+                elif scope.type_group == "import-options":
+                    if not ((ts_previous == "{" and name == "with")
+                            or (ts_previous == "with" and c == ":")
+                            or (ts_previous == ":" and c == "{")
+                            or (ts_previous == "import-attributes" and c in ",}")
+                            or (ts_previous == "," and c == "}")):
+                        value_expression()
+                elif scope.type_group == "(" and not scope.angles:
+                    scope.parameter_token("..." if text.startswith("...", i) else c, name)
+                    if c == ",":
+                        scope.requires_signature = scope.requires_signature or "parameters"
+                    if scope.param_head == "invalid" and scope.requires_signature:
+                        value_expression()
+                empty_member = scope.type_group == "{" and not scope.angles and (
+                    (ts_previous in {"{", ",", ";"} and c in "{;")
+                    or (text[ts_token_end-1:ts_token_end] == ":" and c in ";,}"))
+                unbalanced = scope.bare_angles == "nested" and scope.angles and c in ")]}"
+                post_generic_operand = (ts_previous == "type-arguments" and (word or number or c in "'\"`")
+                                        and name not in {"extends", "is", "in", "as"}
+                                        and not (key_start and newline))
+                duplicate_colon = False
+                if scope.type_group == "{" and not scope.angles:
+                    if c in ",;" or (key_start and (word or number or c in "'\"[(<")):
+                        scope.member_has_type = False
+                    if c == ":" and scope.conditionals.get(0, [])[-1:] != [":"]:
+                        duplicate_colon = scope.member_has_type
+                        scope.member_has_type = True
+                if (assignment or call or access or spread or tagged or keyword_operand or keyword or bad_member or adjacent_words
+                        or (scope.type_group == "{" and not newline and ts_previous == ")"
+                            and (word or number or c in "'\"`"))
+                        or empty_member or unbalanced or post_generic_operand or duplicate_colon
+                        or c in "!~#" or text.startswith("==", i)
+                        or (text.startswith("=>", i) and (ts_previous != ")" or ts_bad_params_end == ts_token_end))
+                        or (c == "," and scope.type_group in {"indexed", "mapped-key", "template-expr"}
+                            and not scope.angles)
+                        or (c == "{" and ts_previous == ")") or (c == ">" and not scope.angles)):
+                    value_expression()
+            else:
+                generic_signature = False
+                ts_method_key = False
+                ts_setter_key = False
+                ts_word_prefix = None
+                ts_member_key = None
+            conditional = scope.conditionals.get(scope.angles)
+            if text.startswith("??", i):
+                value_expression()
+            elif c == "?" and conditional and conditional[-1] == "?":
+                conditional[-1] = ":"
+            elif c == ":" and conditional and conditional[-1] == ":":
+                conditional.pop()
+            elif c in "?:":
+                if not scope.type_group and not scope.angles:
+                    scope.end_type()
+                elif c == "?" and scope.bare_angles:
+                    scope.type_suffix = "optional"
+            elif c == ",":
+                scope.conditionals.pop(scope.angles, None)
+            if text[i] == ";":
+                scope.var_decl = None
+                scope.in_for = False
+                member_sep = scope.type_group == "{" and scope.bare_angles == "nested"
+                scope.end_type()
+                if member_sep:
+                    scope.bare_angles = "nested"
+            elif c in "+-" and scope.type_group == "{" and ts_previous in {"{", "]"}:
+                scope.type_suffix = "readonly" if ts_previous == "{" else "?"
+            elif c == "-" and (scope.angles or scope.type_group) and ts_previous in {
+                "(", "[", "<", ",", "|", "&", "?", ":", "=", "=>", "extends",
+            } and not text.startswith("--", i):
+                scope.type_suffix = "number"
+            elif c in "/%+-*^" or text.startswith(("&&", "||", "<="), i):
+                value_expression()
+            elif text[i] in ",=" and not text.startswith("=>", i):
+                if not scope.angles and not scope.bare_angles:
+                    scope.end_type()
+                if scope.var_decl and (not scope.angles or scope.bare_angles):
+                    scope.var_decl = "name" if text[i] == "," else "initializer"
+            method_start = scope.member_body and (ts_previous in {
+                "{", "}", ";", ",", "*", "#", "public", "protected", "private", "override", "static",
+                "async", "async-expression", "get", "set", "abstract", "declare", "readonly", "decorator", "accessor",
+            } or (ts_previous == "literal" and text[ts_token_end-1:ts_token_end] == "}")
+                or (newline and ts_previous not in _DECL_TS_REGEX_AFTER))
+            if text[i] in quotes:
+                ts_string_key = method_start and c != "`"
+            elif number:
+                ts_previous = "literal"
+                end = number.end()
+                if method_start:
+                    ts_method_name_end = end
+            elif word:
+                end = word.end()
+                value = word.group()
+                predicate = value == "is" and not newline and ts_predicate_subject_end == ts_token_end
+                if ts_previous in {":", "=>", "asserts"}:
+                    ts_predicate_subject_end = end
+                ts_name_end = end
+                if method_start:
+                    ts_method_name_end = end
+                if ts_previous == "module-specifier" and value in {"with", "assert"}:
+                    value = "module-attr"
+                elif ts_previous == "export" and value == "as":
+                    value = "export-as"
+                elif ts_previous == "export-as" and value == "namespace":
+                    value = "export-namespace"
+                restricted_break = newline and ts_previous in {"return", "yield"}
+                ts_label = (ts_previous in {";", "else", "do"} or restricted_break
+                            or (newline and ts_previous not in _DECL_TS_REGEX_AFTER))
+                member = ts_previous in {".", "#"}
+                if not member and scope.switch_block and value in {"case", "default"}:
+                    scope.case_clause = 1
+                if not member and value in {"let", "var"} and (ts_label or ts_previous == "export"):
+                    scope.var_decl = "name"
+                elif scope.var_decl == "name":
+                    scope.var_decl = "binding"
+                if ts_previous == "import-equals":
+                    scope.asi_decl = True
+                if (not member and ts_previous not in _DECL_TS_REGEX_AFTER
+                        and not (scope.type_group == "{" and (newline or ts_previous == "readonly"))
+                        and (value == "instanceof" or (value == "in" and scope.type_group != "mapped-key"))):
+                    value_expression()
+                # A completed assertion can be the LHS of a for-of loop.
+                if (value == "of" and scope.in_for and scope.var_decl != "initializer" and not scope.angles
+                        and ts_previous not in _DECL_TS_REGEX_AFTER
+                        and ts_previous not in {"as", "satisfies", "keyof", "readonly", "typeof", "infer", "extends"}):
+                    scope.end_type()
+                if not member and value == "extends" and (scope.type_expr or scope.angles or scope.bare_angles):
+                    scope.conditionals.setdefault(scope.angles, []).append("?")
+                if not member and value in {"as", "satisfies"} and ts_previous not in _DECL_TS_REGEX_AFTER:
+                    scope.type_expr = True
+                if (ts_previous in {"type-declaration", "export-namespace"}
+                        or (ts_previous == "declare" and value in {"function", "var", "let", "const"})):
+                    scope.asi_decl = True
+                if ts_previous != "." and (value in _DECL_TS_BODIES
+                        or (value == "module" and (ts_label or ts_previous in {"export", "declare"}))
+                        or (value == "global" and ts_previous == "declare")):
+                    # Both forms open a body. Only a declaration ends a statement when it closes.
+                    nested_class = scope.class_head and value == "class"
+                    if nested_class:
+                        scope.outer_classes.append(scope.body)
+                    expression = nested_class or (not restricted_break and ts_previous in _DECL_TS_EXPRESSION_PREFIX) or (
+                        ts_previous == "async-expression" and not newline)
+                    scope.body = "literal" if expression else ";"
+                    scope.class_head = value == "class"
+                if scope.member_body == "class" and ts_previous in {"@", "decorator-dot"}:
+                    ts_previous = "decorator"
+                elif value == "type" and (ts_label or ts_previous in {"export", "declare"}):
+                    ts_previous = "type-declaration"
+                elif (value == "async" and not member and not ts_label
+                      and ts_previous not in {"export", "default", "else", "do"}):
+                    ts_previous = "async-expression"
+                elif value == "await" and ts_previous == "for":
+                    ts_previous = "for await"
+                elif ts_previous == "function" and scope.asi_decl:
+                    ts_previous = "signature-name"
+                elif member:
+                    ts_previous = "member"
+                elif ts_previous == "import":
+                    ts_previous = "import-name"
+                elif ts_previous == "import-equals" and value == "require":
+                    ts_previous = "import-require"
+                elif predicate:
+                    ts_previous = "is-predicate"
+                elif (value in {"void", "await", "yield"} and (scope.type_expr or pending_decl or scope.class_method_return)
+                      and ts_previous in {"as", "satisfies", "=>", ":", "=", "|", "&", "<", ",", "(", "?", "is-predicate"}):
+                    ts_previous = "literal"
+                elif (value == "of" and scope.in_for and not scope.type_expr and scope.var_decl != "initializer"
+                      and ts_previous not in _DECL_TS_REGEX_AFTER
+                      and ts_previous not in {"let", "var", "const", "as", "satisfies"}):
+                    scope.in_for = False
+                    ts_previous = "="  # The iterable expression starts here.
+                elif value == "debugger" or (ts_previous == "jump" and not newline):
+                    ts_previous = "asi-stmt"
+                elif value in {"break", "continue"}:
+                    ts_previous = "jump"
+                else:
+                    # An identifier spelled "jump" is an ordinary division operand.
+                    ts_previous = "literal" if value == "jump" else value
+            elif text.startswith("...", i):
+                end += 2
+                ts_previous = "..."
+            elif text.startswith(("++", "--"), i):
+                end += 1
+                ts_previous = "update"
+            elif text.startswith("=>", i):
+                end += 1
+                ts_previous = "=>"
+            elif text[i] == "(":
+                control = ts_previous in {"if", "for", "for await", "while", "with", "switch", "catch"}
+                after = "import-call" if ts_previous == "import" and scope.bare_angles else ")"
+                if scope.member_body == "class" and ts_previous in {"@", "decorator"}:
+                    after = "decorator"
+                if control:
+                    after = "switch-header" if ts_previous == "switch" else ";"
+                child = _DeclTsScope(after, scope, "(", in_for=ts_previous in {"for", "for await"})
+                child.requires_signature = parameter_list
+                child.method_params = not control and ts_method_name_end == ts_token_end
+                ts_stack.append(child)
+                ts_previous = "("
+            elif text[i] == "[":
+                mapped = scope.type_group == "{" and (
+                    ts_previous in {"{", ",", ";", "get", "set"}
+                    or (ts_previous == "readonly" and not scope.member_has_type)
+                    or (newline and (not scope.bare_angles or key_start))
+                )
+                indexed = (ts_previous in {")", "]", "literal", "type-arguments"}
+                           or (ts_name_end == ts_token_end and ts_previous not in
+                               {"readonly", "keyof", "extends", "in", "is-predicate", "as"}))
+                group = "mapped-key" if mapped else "indexed" if indexed else "["
+                child = _DeclTsScope("]", scope, group)
+                child.computed_name = method_start
+                if ts_setter_key:
+                    child.computed_name = "setter"
+                ts_stack.append(child)
+                ts_previous = "["
+            elif text[i] == "{":
+                block = ts_previous in {";", "switch-header", "else", "do", "try", "finally", "catch", "static"} or (
+                    newline and ts_previous not in _DECL_TS_REGEX_AFTER)
+                statement_body = ts_method_params_end == ts_token_end
+                class_body = False
+                after = ";" if block else "literal"
+                if ts_previous in {"export", "type-declaration", "module-attr"}:
+                    after = "export-list"
+                # A return type can contain an object before the actual function body.
+                if (scope.in_type or scope.asi_decl or scope.body or scope.class_method_return) and ts_previous in {
+                    "as", "satisfies", ":", "|", "&", "<", ",", "=", "?", "extends", "=>", "readonly", "is-predicate", "keyof",
+                }:
+                    after = "literal"
+                elif scope.body or scope.class_method_return:
+                    class_body, scope.class_head = scope.class_head, False
+                    statement_body = True
+                    after, scope.body = scope.body or ";", None
+                    scope.class_method_return = False
+                    if class_body and scope.outer_classes:
+                        scope.class_head, scope.body = True, scope.outer_classes.pop()
+                    scope.asi_decl = False
+                if scope.type_group == "import-options" and scope.bare_angles:
+                    # The attributes themselves form a JS object literal, including arbitrary
+                    # property values. Its expressions do not invalidate the enclosing type.
+                    child = _DeclTsScope("import-attributes")
+                else:
+                    group = "import-options" if scope.after_close == "import-call" else "{"
+                    child = _DeclTsScope(after, scope, group)
+                child.switch_block = ts_previous == "switch-header"
+                child.statements = after == ";" or statement_body or (ts_previous == "=>" and not child.type_group)
+                child.member_body = "class" if class_body else (after == "literal" and not child.statements)
+                ts_stack.append(child)
+                ts_previous = ";" if child.statements else "{"
+            elif text[i] in ")]}" and len(ts_stack) > 1:
+                ts_previous = ts_stack.pop().after_close
+                if c == ")" and scope.param_head == "invalid":
+                    ts_bad_params_end = end
+                if scope.method_params:
+                    ts_method_params_end = end
+                if scope.computed_name:
+                    ts_method_name_end = end
+                    ts_setter_key = scope.computed_name == "setter"
+                if scope.requires_signature and ts_stack[-1].bare_angles:
+                    ts_stack[-1].type_suffix = scope.requires_signature
+            else:
+                if text[i] == ";":
+                    scope.asi_decl = False
+                    scope.signature_angles = 0
+                if text[i] == ";" or (text[i] in ":,=" and ts_previous in _DECL_TS_BODIES):
+                    scope.body = None
+                value = ";" if statement_colon else text[i]
+                if value == "." and ts_previous == "decorator":
+                    value = "decorator-dot"
+                if scope.member_body == "class":
+                    # Bodyless signatures can end at a newline before a field initializer.
+                    if c in "=;" and not scope.angles:
+                        scope.class_method_return = False
+                        scope.body = None
+                    if value in {"!", "?"} and ts_method_name_end == ts_token_end:
+                        ts_method_name_end = end
+                    if c == ":" and ts_token_end in (ts_method_name_end, ts_method_params_end):
+                        value = ":"
+                        scope.type_expr = True
+                        scope.class_method_return = ts_token_end == ts_method_params_end
+                elif value == ":" and ts_method_params_end == ts_token_end and scope.body is None:
+                    scope.body = ";"  # A method return type precedes its statement body.
+                if value == ":" and scope.var_decl == "binding":
+                    scope.var_decl = "type"
+                if value == "=" and ts_previous == "import-name":
+                    value = "import-equals"
+                if value == "!" and not newline and ts_previous not in _DECL_TS_REGEX_AFTER and not text.startswith("!=", i):
+                    value = "non-null"
+                type_close = value == ">" and scope.angles > 0
+                # Consecutive '<' tokens can open a generic function type. A
+                # value operand or a missing parameter list identifies a shift.
+                need_paren = type_close and scope.angles in scope.generic_params
+                if type_close:
+                    if scope.angles == 1 and scope.generic_method:
+                        ts_method_name_end = end
+                    if need_paren:
+                        scope.type_suffix = scope.generic_params.pop(scope.angles)
+                    scope.angles -= 1
+                    scope.conditionals.pop(scope.angles + 1, None)
+                    if not scope.angles and scope.bare_angles != "nested":
+                        if scope.bare_angles == "initializer":
+                            scope.var_decl = "initializer"
+                        scope.bare_angles = None
+                elif value == "<" and not text.startswith("<=", i):
+                    if not scope.angles:
+                        scope.generic_method = ts_method_name_end == ts_token_end
+                        scope.decorator_generic = ts_previous == "decorator"
+                    if scope.type_expr and not scope.angles and ts_previous in {
+                        "type-arguments", ")", "]", "literal", "any", "unknown", "never", "void", "boolean",
+                        "number", "string", "bigint", "symbol", "object", "undefined", "null",
+                        "true", "false", "const", "this",
+                    }:
+                        scope.end_type()
+                    elif scope.angles or scope.type_expr or scope.pending_decl or scope.bare_angles or scope.generic_method:
+                        scope.angles += 1
+                    elif ((ts_name_end == ts_token_end or ts_previous in {")", "]", "non-null"})
+                          and ts_previous not in _DECL_TS_REGEX_AFTER):
+                        scope.angles = 1
+                        scope.bare_angles = "initializer" if scope.var_decl == "initializer" else "candidate"
+                    if scope.bare_angles and generic_signature:
+                        scope.generic_params[scope.angles] = generic_signature
+                        if ts_previous == "<":
+                            scope.type_suffix = "type-parameter"
+                elif value == ">":
+                    scope.end_type()
+                # Only a generic signature head requires a following parameter list.
+                if value == "<" and scope.asi_decl and (scope.signature_angles
+                        or ts_previous in {"=", "=>", ":", "?", "|", "&", "extends", "new", "signature-name"}):
+                    scope.signature_angles += 1
+                elif value == ">" and scope.signature_angles:
+                    scope.signature_angles -= 1
+                    if not scope.signature_angles:
+                        value = "type-parameters"
+                if type_close and value == ">" and not need_paren:
+                    value = "decorator" if scope.decorator_generic and not scope.angles else "type-arguments"
+                ts_previous = value
+            ts_token_end = end
+        if text[i] in quotes:
+            quote = text[i]
+            blank(i, i + 1)
+            i += 1
+            continue
+        if interp_stack:
+            if text[i] == opener:
+                depth += 1
+            elif text[i] == closer:
+                depth -= 1
+                if depth == 0:
+                    quote, triple, raw_end, raw_esc, opener, closer, depth = interp_stack.pop()
+            blank(i, end)
+        i = end
+    return "".join(out)
+
+
+def _decl_mask_strings(text, lang):
+    return _decl_scan_strings_and_comments(text, lang, mask_strings=True, strip_comments=False)
+
+
+def _decl_strip_comments(text, lang):
+    """Remove //, # and /* */ comments outside strings, keeping every newline and offset."""
+    return _decl_scan_strings_and_comments(text, lang, mask_strings=False, strip_comments=True)
+
+
+_DECL_PROSE_LINE = re.compile(
+    r"(?m)^[ \t]*(?:"
+    r"#\s*(?:(?:Created|Updated|Reviewed)(?:_[a-z]+)?|Domain_expert|Related_tickets|"
+    r"Architecture|Bounded Context|Team)\b.*"
+    r"|(?:Pre|Post):\s.*"
+    r"|[A-Z]\d+:\s.*"
+    r")$"
+)
+
+
+def _decl_clean(text, lang):
+    """Comments and obvious prose lines blanked; offsets and line numbers stay exact."""
+    text = _DECL_PROSE_LINE.sub(lambda match: " " * len(match.group(0)), text)
+    return _decl_mask_strings(_decl_strip_comments(text, lang), lang)
+
+
+def _decl_brace_body(text, start):
+    """(body, open index, end index) of the next { ... } after start."""
+    opened = text.find("{", start)
+    if opened < 0:
+        return "", None, None
+    depth = 0
+    for i in range(opened, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[opened + 1:i], opened, i + 1
+    return text[opened + 1:], opened, len(text)
+
+
+def _decl_balanced(text, start):
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:i], i + 1
+    return text[start + 1:], len(text)
+
+
+def _decl_split_top(text, separator=","):
+    parts, current, depth, angle, quote = [], [], 0, 0, None
+    for ch in text:
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            current.append(ch)
+        elif ch in "([{":
+            depth += 1
+            current.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            current.append(ch)
+        elif ch == "<":
+            angle += 1
+            current.append(ch)
+        elif ch == ">" and angle > 0:
+            # The > of an arrow is not the end of a generic argument list.
+            angle -= 1
+            current.append(ch)
+        elif ch == separator and depth == 0 and angle == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if "".join(current).strip():
+        parts.append("".join(current))
+    return parts
+
+
+def _decl_top_lines(body):
+    """Lines at brace and parenthesis depth 0: a nested declaration's parameter list is not
+    a requirement of the enclosing interface/class."""
+    out = []
+    depth = 0
+    parens = 0
+    for line in body.splitlines():
+        if depth == 0 and parens == 0:
+            out.append(line)
+        depth += line.count("{") - line.count("}")
+        parens += line.count("(") - line.count(")")
+    return out
+
+
+def _decl_params(args, lang):
+    labels, required, types = [], set(), []
+    for part in _decl_split_top(args):
+        part = re.sub(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)+", "", part).strip()
+        if not part:
+            continue
+        if lang == "swift":
+            match = re.match(
+                r"(?:(\w+)\s+)?(\w+)\s*:\s*([^=]+?)(?:\s*=\s*(.*))?$", part, re.S
+            )
+            if match:
+                label = match.group(1) or match.group(2)
+                labels.append(label)
+                types.append(match.group(3).strip())
+                if match.group(4) is None:
+                    required.add(label)
+            continue
+        match = re.match(
+            r"(?:(?:private|public|internal|protected|override|val|var|const|mut|ref)\s+)*"
+            r"([A-Za-z_]\w*)\s*:\s*([^=]+?)(?:\s*=\s*(.*))?$", part, re.S
+        )
+        if match:
+            labels.append(match.group(1))
+            types.append(match.group(2).strip())
+            if match.group(3) is None:
+                required.add(match.group(1))
+    return labels, required, types
+
+
+def _decl_enum_variants(body):
+    names = []
+    for part in _decl_split_top(body, ","):
+        match = re.match(r"\s*(?:#\[[^\]]*\]\s*)*([A-Z]\w*)\s*(?:\(|\{|,|$)", part)
+        if match:
+            names.append(match.group(1))
+    return names
+
+
+def _decl_base_names(value, own_name):
+    """The supertypes of an inheritance/conformance list, not the generic arguments."""
+    names = set()
+    value = re.split(r"\bwhere\b", value, maxsplit=1)[0]
+    for part in _decl_split_top(value):
+        match = re.match(r"\s*([A-Z]\w*)", part)
+        if match and match.group(1) != own_name:
+            names.add(match.group(1))
+    return names
+
+
+def _decl_find_supertype_colon(before):
+    """Index of the top-level supertype `:` in a Swift/Kotlin header, skipping `<...>`, `(...)`, `[...]`, and stopping at `where`."""
+    pdepth = adepth = sdepth = 0
+    n = len(before)
+    for i, ch in enumerate(before):
+        if ch == "(":
+            pdepth += 1
+        elif ch == ")" and pdepth > 0:
+            pdepth -= 1
+        elif ch == "<":
+            adepth += 1
+        elif ch == ">" and adepth > 0 and (i == 0 or before[i - 1] != "-"):
+            adepth -= 1
+        elif ch == "[":
+            sdepth += 1
+        elif ch == "]" and sdepth > 0:
+            sdepth -= 1
+        elif pdepth == 0 and adepth == 0 and sdepth == 0:
+            if ch == ":":
+                return i
+            if (
+                ch == "w"
+                and before[i:i + 5] == "where"
+                and (i == 0 or not (before[i - 1].isalnum() or before[i - 1] == "_"))
+                and (i + 5 == n or not (before[i + 5].isalnum() or before[i + 5] == "_"))
+            ):
+                return None
+    return None
+
+
+def _decl_group_end(text, pos, step):
+    """Index just past a balanced group in either direction in masked source."""
+    opener = text[pos]
+    closer = {"(": ")", ")": "(", "[": "]", "]": "[", ">": "<", "<": ">"}[opener]
+    depth = 1
+    for i in range(pos + step, len(text) if step == 1 else -1, step):
+        ch = text[i]
+        if ch == ">" and text[i-1:i] == "-":
+            continue
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if not depth:
+                return i + step
+    return None
+
+
+_DECL_MODIFIERS = {
+    "kotlin": set("public internal private protected open final abstract sealed data enum annotation value "
+                  "inline infix operator suspend tailrec external override expect actual fun companion inner".split()),
+    "swift": set("public package internal private fileprivate open final indirect distributed nonisolated".split()),
+}
+
+
+def _decl_is_private(text, keyword, lang):
+    """Walk only the modifier and attribute sequence attached to this keyword."""
+    i = keyword - 1
+    while i >= 0:
+        while i >= 0 and text[i].isspace():
+            i -= 1
+        grouped = False
+        while i >= 0 and text[i] in ")]>":
+            grouped = True
+            i = _decl_group_end(text, i, -1)
+            if i is None:
+                return False
+            while i >= 0 and text[i].isspace():
+                i -= 1
+        end = i + 1
+        while i >= 0:
+            if text[i].isalnum() or text[i] == "_" or (lang == "swift" and text[i] == "."):
+                i -= 1
+            elif lang == "kotlin" and text[i] == "`":
+                opening = text.rfind("`", 0, i)
+                if opening < 0:
+                    return False
+                i = opening - 1
+            elif lang == "kotlin" and (text[i].isspace() or text[i] in ".:"):
+                # Only an annotation separator can join adjacent name segments.
+                sep = i
+                while sep >= 0 and text[sep].isspace():
+                    sep -= 1
+                if sep >= 0 and text[sep] == "@":
+                    i = sep
+                    break
+                if sep < 0 or text[sep] not in ".:":
+                    break
+                i = sep - 1
+                while i >= 0 and text[i].isspace():
+                    i -= 1
+            else:
+                break
+        if i >= 0 and text[i] == "@":
+            i -= 1
+            continue
+        word = text[i+1:end]
+        if grouped or word not in _DECL_MODIFIERS[lang]:
+            break
+        if word in {"private", "fileprivate"}:
+            return True
+    return False
+
+
+_DECL_SPACE = re.compile(r"\s*")
+_DECL_KOTLIN_SEGMENT = r"(?:[A-Za-z_]\w*|`[^`\n]+`)"
+_DECL_KOTLIN_DECL_NAME = r"(?=[A-Z`])" + _DECL_KOTLIN_SEGMENT
+_DECL_KOTLIN_TYPE_NAME = r"(?:[A-Z]\w*|`[A-Z][^`\n]*`)"
+_DECL_KOTLIN_ANNOTATION = re.compile(
+    r"@\s*(?:[A-Za-z_]\w*\s*:\s*)?(?:\[|" + _DECL_KOTLIN_SEGMENT + r"(?:\s*\.\s*" + _DECL_KOTLIN_SEGMENT + r")*)"
+)
+_DECL_KOTLIN_IMPORT = re.compile(
+    r"(?m)(?:^|;)[ \t]*import\s+(?P<path>(?:" + _DECL_KOTLIN_SEGMENT + r"\s*\.\s*)*"
+    r"(?P<leaf>" + _DECL_KOTLIN_SEGMENT + r"|\*))(?:\s+as\s+(?P<alias>" + _DECL_KOTLIN_SEGMENT + r"))?"
+)
+_DECL_KOTLIN_IMPORT_SEGMENT = re.compile(_DECL_KOTLIN_SEGMENT)
+
+
+def _decl_kotlin_annotation_end(text, pos, *, receiver=False):
+    """Consume one annotation on a receiver or primary constructor."""
+    match = _DECL_KOTLIN_ANNOTATION.match(text, pos)
+    if not match:
+        return None
+    pos = match.end()
+    if text[pos-1] == "[":
+        return _decl_group_end(text, pos - 1, 1)
+    for opener in "<(":
+        pos = _DECL_SPACE.match(text, pos).end()
+        if text.startswith(opener, pos):
+            end = _decl_group_end(text, pos, 1)
+            if end is None:
+                return None
+            # A parenthesized receiver can follow an annotation without arguments.
+            if receiver and opener == "(" and re.match(r"\s*\??\s*\.", text[end:]):
+                break
+            pos = end
+    return pos
+
+
+def _decl_kotlin_callable(text, pos):
+    """Read optional type parameters, then the capitalised name after any receiver."""
+    part = re.compile(r"(" + _DECL_KOTLIN_SEGMENT + r")\s*")
+    pos = _DECL_SPACE.match(text, pos).end()
+    if text[pos:pos+1] == "<":
+        pos = _decl_group_end(text, pos, 1)
+    while pos is not None:
+        pos = _DECL_SPACE.match(text, pos).end()
+        if text.startswith("@", pos):
+            pos = _decl_kotlin_annotation_end(text, pos, receiver=True)
+            continue
+        if text.startswith("(", pos):
+            pos = _decl_group_end(text, pos, 1)
+        elif match := part.match(text, pos):
+            name, pos = match.group(1).strip("`"), match.end()
+            if text.startswith("(", pos):
+                return name if name[0].isupper() else None
+            if text.startswith("<", pos):
+                pos = _decl_group_end(text, pos, 1)
+        else:
+            break
+        if pos is None:
+            break
+        dot = re.compile(r"\s*\??\s*\.").match(text, pos)
+        if not dot:
+            break
+        pos = dot.end()
+    return None
+
+
+def _decl_match_kotlin_primary_ctor(text, pos):
+    """Return index of `(` for a Kotlin primary constructor starting at `pos` (after class name), or None."""
+    i = _DECL_SPACE.match(text, pos).end()
+    if text.startswith("<", i):
+        i = _decl_group_end(text, i, 1)
+    while i is not None:
+        i = _DECL_SPACE.match(text, i).end()
+        if text.startswith("@", i):
+            i = _decl_kotlin_annotation_end(text, i)
+        elif modifier := re.compile(r"(?:private|internal|protected|public)\b").match(text, i):
+            i = modifier.end()
+        else:
+            ctor = re.compile(r"(?:constructor\s*)?\(").match(text, i)
+            return ctor.end() - 1 if ctor else None
+    return None
+
+
+_DECL_RUST_USE = re.compile(r"\b(?:(pub(?:\s*\([^()]*\))?)\s+)?use\b\s*([\w\s:#*{},]+)(?:;|$)")
+_DECL_RUST_USE_LEAF = re.compile(
+    r"\b(?:r#)?([A-Za-z_]\w*)(?:\s+as\s+(?:r#)?([A-Za-z_]\w*))?\s*(?=[,}]|$)"
+)
+
+
+def _decl_rust_imports(text):
+    """Yield leaves of use trees with original source offsets and re-export visibility."""
+    for statement in _DECL_RUST_USE.finditer(text):
+        for leaf in _DECL_RUST_USE_LEAF.finditer(text, *statement.span(2)):
+            yield leaf, statement.group(1) == "pub"
+
+
+def _decl_parse(code, lang):
+    """Parse the type declarations and members of one code snippet."""
+    cleaned = _decl_clean(code, lang)
+    found = []
+    decl_positions = []
+    patterns = []
+    if lang == "swift":
+        patterns.append(
+            r"\b(?P<kind>class|struct|enum|protocol|actor|typealias)\s+(?P<name>[A-Z]\w*)"
+        )
+    elif lang == "kotlin":
+        patterns.append(
+            r"\b(?P<kind>class|interface|object|typealias)\s+(?P<name>" + _DECL_KOTLIN_DECL_NAME + r")"
+        )
+        # A capitalised function is a callable declaration, not a type: Compose UI is built
+        # from `@Composable fun FooScreen(`. Modifiers and annotations may precede `fun`, and
+        # an extension receiver (`fun Modifier.Foo(`) may sit between `fun` and the name. The
+        # callable is kept apart from the type declarations, so a call resolves but `: Name`
+        # does not, and K3 never reads a function's parameters as constructor labels.
+        patterns.append(r"\b(?P<kind>fun)\b")
+    elif lang == "rust":
+        patterns.append(
+            r"\b(?:pub(?:\([^)]*\))?\s+)?(?P<kind>struct|enum|trait|union|type)\s+(?P<name>[A-Z]\w*)"
+        )
+    elif lang == "typescript":
+        patterns.append(
+            r"\b(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?"
+            r"(?P<kind>class|interface|enum|namespace)\s+(?P<name>[A-Z]\w*)"
+        )
+        patterns.append(r"\b(?:export\s+)?type\s+(?P<name>[A-Z]\w*)\s*(?:<[^>]*>)?\s*=")
+        patterns.append(
+            r"\b(?:export\s+)?(?:default\s+)?(?:const|let|var|function|class)\s+(?P<name>[A-Z]\w*)"
+        )
+    elif lang == "c":
+        patterns.append(r"\b(?P<kind>struct|enum|union)\s+(?P<name>[A-Z]\w*)")
+    elif lang == "python":
+        patterns.append(r"\b(?P<kind>class)\s+(?P<name>[A-Z]\w*)")
+        # Module-level type aliases at column 0: `type X = ...`, `X: TypeAlias = ...`,
+        # `X = NewType(...)`, `X = Literal[...]` / `Annotated[...]`, and a generic type
+        # expression (`dict[...]`, `Union[...]`, `Optional[...]`, `Callable[...]`, ...).
+        # An ordinary value assignment (`X = 5`, `X = "a"`, `X = SomeClass()`) is not a type.
+        patterns.append(r"(?m)^(?P<kind>type)\s+(?P<name>[A-Z]\w*)\s*=")
+        patterns.append(r"(?m)^(?P<name>[A-Z]\w*)\s*:\s*TypeAlias\s*=")
+        patterns.append(
+            r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:NewType|Literal|Annotated)\s*[\[(]"
+        )
+        patterns.append(
+            r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*(?:"
+            r"dict|list|set|tuple|frozenset|type|Union|Optional|Callable|Sequence|Mapping|"
+            r"Iterable|Iterator|ClassVar|Final|Awaitable|Coroutine|Generator|AsyncIterator|"
+            r"AsyncIterable|Type|Generic|Protocol|NamedTuple|TypedDict|Deque|DefaultDict|"
+            r"Counter|OrderedDict|ChainMap)"
+            r"\s*\["
+        )
+        # A bare capitalised name before `[` is a generic type alias only when the subscript
+        # starts with a type: another capitalised name, a builtin type, `None`, `...` or a
+        # quoted forward reference. `Items = Catalog[0]` and `X = Table["k"]` are value
+        # subscripts, not declarations.
+        patterns.append(
+            r"(?m)^(?P<name>[A-Z]\w*)\s*=\s*"
+            r"(?!(?:Literal|Annotated)\s*\[)[A-Z]\w*\s*"
+            r"\[\s*(?:[A-Z]\w*|int|str|bytes|bool|float|complex|object|list|dict|set|tuple|"
+            r"frozenset|type|None\b|\.\.\.|['\"]\s*[A-Z]\w*)"
+        )
+    if lang == "rust":
+        for leaf, exported in _decl_rust_imports(cleaned):
+            original, alias = leaf.groups()
+            if alias and alias[0].isupper() and original[0].isupper():
+                alias_decl = _DeclType(alias, "typealias", lang, "")
+                alias_decl.exported = exported
+                found.append(alias_decl)
+                decl_positions.append(leaf.start(2))
+    elif lang == "kotlin":
+        # `import a.b.Type as Alias` declares the local name Alias, which a type position may
+        # name (Compose UI uses it where a composable and an SDK model share a name). The
+        # import itself names the original type and is scanned as a use, so both must resolve.
+        for match in _DECL_KOTLIN_IMPORT.finditer(cleaned):
+            alias = match.group("alias")
+            if not alias or not (re.fullmatch(_DECL_KOTLIN_DECL_NAME, match.group("leaf"))
+                                 and re.fullmatch(_DECL_KOTLIN_DECL_NAME, alias)):
+                continue
+            alias_decl = _DeclType(alias.strip("`"), "typealias", lang, "")
+            alias_decl.exported = False
+            found.append(alias_decl)
+            decl_positions.append(match.start())
+    for pattern in patterns:
+        for match in re.finditer(pattern, cleaned):
+            kind = match.groupdict().get("kind") or "type"
+            name = _decl_kotlin_callable(cleaned, match.end()) if kind == "fun" else match.group("name")
+            if lang == "kotlin" and kind != "fun":
+                name = name.strip("`")
+            if not name or "Placeholder" in name:
+                continue
+            declaration = _DeclType(name, kind, lang, "")
+            if lang in _DECL_MODIFIERS and _decl_is_private(cleaned, match.start(), lang):
+                declaration.exported = False
+            if kind == "fun":
+                # A callable declares a call and nothing else: no bases, no constructor
+                # labels and no body members. K1 resolves `Name(` against it; a type
+                # position and K3 never see it (it lives in the callable bucket).
+                found.append(declaration)
+                decl_positions.append(match.start())
+                continue
+            tail = cleaned[match.end():]
+            body = ""
+            opened = ended = None
+            if lang == "swift":
+                before = tail.split("{", 1)[0]
+                if kind != "typealias":
+                    colon = _decl_find_supertype_colon(before)
+                    if colon is not None:
+                        declaration.bases |= _decl_base_names(before[colon + 1:], name)
+                    body, opened, ended = _decl_brace_body(cleaned, match.end())
+                    declaration.body = body
+                    declaration.start, declaration.end = opened, ended
+                else:
+                    alias = re.match(r"\s*=\s*([A-Z]\w*)", tail)
+                    if alias:
+                        declaration.bases.add(alias.group(1))
+            elif lang == "kotlin":
+                if kind == "typealias":
+                    alias = re.match(r"\s*=\s*(" + _DECL_KOTLIN_DECL_NAME + r")", tail)
+                    if alias:
+                        declaration.bases.add(alias.group(1).strip("`"))
+                else:
+                    # Bound header scanning to this declaration so bodyless Kotlin classes/objects
+                    # never steal a subsequent declaration's `{ ... }` body or supertypes.
+                    hdr_end = len(cleaned)
+                    brace_pos = None
+                    pdepth = adepth = sdepth = 0
+                    i = match.end()
+                    n_clean = len(cleaned)
+                    while i < n_clean:
+                        ch = cleaned[i]
+                        if ch == "(":
+                            pdepth += 1
+                        elif ch == ")" and pdepth > 0:
+                            pdepth -= 1
+                        elif ch == "<":
+                            adepth += 1
+                        elif ch == ">" and adepth > 0 and (i == 0 or cleaned[i - 1] != "-"):
+                            adepth -= 1
+                        elif ch == "[":
+                            sdepth += 1
+                        elif ch == "]" and sdepth > 0:
+                            sdepth -= 1
+                        elif pdepth == 0 and adepth == 0 and sdepth == 0:
+                            if ch == "{":
+                                hdr_end = i
+                                brace_pos = i
+                                break
+                            if ch in (";", "}"):
+                                hdr_end = i
+                                break
+                            if ch == "\n":
+                                before_nl = cleaned[match.end():i].rstrip()
+                                prev_non_ws = before_nl[-1:]
+                                rest = cleaned[i + 1:].lstrip()
+                                if prev_non_ws in (",", ":") or re.search(r"\bwhere$", before_nl):
+                                    i += 1
+                                    continue
+                                if rest and re.match(
+                                    r"(?:\{|:|,|where\b|(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:private|internal|public|protected)\s+)?constructor\b)",
+                                    rest,
+                                ):
+                                    i += 1
+                                    continue
+                                hdr_end = i
+                                break
+                        i += 1
+                    before = cleaned[match.end():hdr_end]
+                    colon = _decl_find_supertype_colon(before)
+                    if colon is not None:
+                        declaration.bases |= _decl_base_names(before[colon + 1:], name)
+                    if brace_pos is not None:
+                        body, opened, ended = _decl_brace_body(cleaned, brace_pos)
+                        declaration.body = body
+                        declaration.start, declaration.end = opened, ended
+            elif lang == "rust":
+                if kind != "type":
+                    # Stop at ';' so Rust tuple/unit structs do not steal the next item's `{ ... }`.
+                    pdepth = adepth = sdepth = 0
+                    brace_pos = None
+                    i = match.end()
+                    n_clean = len(cleaned)
+                    while i < n_clean:
+                        ch = cleaned[i]
+                        if ch == "(":
+                            pdepth += 1
+                        elif ch == ")" and pdepth > 0:
+                            pdepth -= 1
+                        elif ch == "<":
+                            adepth += 1
+                        elif ch == ">" and adepth > 0 and (i == 0 or cleaned[i - 1] != "-"):
+                            adepth -= 1
+                        elif ch == "[":
+                            sdepth += 1
+                        elif ch == "]" and sdepth > 0:
+                            sdepth -= 1
+                        elif pdepth == 0 and adepth == 0 and sdepth == 0:
+                            if ch == ";":
+                                break
+                            if ch == "{":
+                                brace_pos = i
+                                break
+                        i += 1
+                    if brace_pos is not None:
+                        body, opened, ended = _decl_brace_body(cleaned, brace_pos)
+                        declaration.body = body
+                        declaration.start, declaration.end = opened, ended
+            elif kind not in ("typealias", "type"):
+                body, opened, ended = _decl_brace_body(cleaned, match.end())
+                declaration.body = body
+                declaration.start, declaration.end = opened, ended
+            declaration.inits = []
+            if lang == "swift":
+                if kind == "protocol":
+                    for line in _decl_top_lines(body):
+                        stripped = line.strip()
+                        func = re.match(
+                            r"(?:@\w+(?:\([^)]*\))?\s+)*"
+                            r"(?:(?:static|class|mutating|nonisolated|consuming|borrowing)\s+)*"
+                            r"func\s+(\w+)", stripped,
+                        )
+                        if func:
+                            declaration.required.add(func.group(1))
+                        prop = re.match(
+                            r"(?:@\w+(?:\([^)]*\))?\s+)*"
+                            r"(?:(?:static|class|nonisolated)\s+)*"
+                            r"var\s+(\w+)\s*:", stripped,
+                        )
+                        if prop:
+                            declaration.required.add(prop.group(1))
+                        init = re.match(
+                            r"(?:@\w+(?:\([^)]*\))?\s+)*"
+                            r"(?:(?:required|nonisolated)\s+)*"
+                            r"init[?!]?(?:<[^>]*>)?\s*\(", stripped,
+                        )
+                        if init:
+                            declaration.required.add("init")
+                for line in _decl_top_lines(body):
+                    stripped = line.strip()
+                    prop = re.match(
+                        r"(?:@\w+(?:\([^)]*\))?\s+)*"
+                        r"(?:(?:public|package|private|internal|fileprivate|open|final|static|class|override|mutating|nonisolated|consuming|borrowing|weak|unowned|lazy|dynamic)\s+|(?:private|internal|package)\(set\)\s+)*"
+                        r"(?:let|var)\s+(\w+)\s*(?::|$)", stripped
+                    )
+                    if prop:
+                        declaration.members.add(prop.group(1))
+                        declaration.fields.add(prop.group(1))
+                    func = re.match(
+                        r"(?:@\w+(?:\([^)]*\))?\s+)*"
+                        r"(?:(?:public|package|private|internal|fileprivate|open|final|static|class|override|mutating|nonisolated|consuming|borrowing)\s+)*"
+                        r"func\s+(\w+)", stripped
+                    )
+                    if func:
+                        declaration.members.add(func.group(1))
+                        declaration.funcs.add(func.group(1))
+                    case = re.match(r"case\s+([a-z]\w*)", stripped)
+                    if case:
+                        declaration.members.add(case.group(1))
+                        declaration.cases.add(case.group(1))
+                for init in re.finditer(
+                    r"(?m)^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
+                    r"(?:(?:public|package|private|internal|fileprivate|required|convenience|override|nonisolated)\s+)*"
+                    r"(?<!\.)init[?!]?(?:<[^>]*>)?\s*\(", body,
+                ):
+                    prefix = body[:init.start()]
+                    if (prefix.count("{") != prefix.count("}")
+                            or prefix.count("(") != prefix.count(")")):
+                        continue
+                    args, _ = _decl_balanced(body, init.end() - 1)
+                    labels, required, _ = _decl_params(args, "swift")
+                    declaration.inits.append((labels, required))
+                    declaration.members.add("init")
+                if kind == "struct" and not declaration.inits:
+                    declaration.inits.append(
+                        (sorted(declaration.fields), set(declaration.fields))
+                    )
+                    declaration.members.add("init")
+            elif lang == "kotlin":
+                if kind == "interface":
+                    for line in _decl_top_lines(body):
+                        stripped = line.strip()
+                        func = re.match(
+                            r"(?:(?:public|private|internal|protected|override|open|abstract|suspend|inline|operator|infix|tailrec)\s+)*"
+                            r"fun\s+(\w+)\s*(\([^)]*\))?", stripped
+                        )
+                        if func:
+                            declaration.required.add(func.group(1))
+                            if "{" in stripped or "=" in stripped[len(func.group(0)):]:
+                                declaration.defaults.add(func.group(1))
+                        prop = re.match(
+                            r"(?:(?:public|private|internal|protected|override|open|abstract)\s+)*"
+                            r"(?:val|var)\s+(\w+)", stripped
+                        )
+                        if prop:
+                            declaration.required.add(prop.group(1))
+                            if "=" in stripped or "get(" in stripped:
+                                declaration.defaults.add(prop.group(1))
+                open_paren = _decl_match_kotlin_primary_ctor(tail, 0)
+                if open_paren is not None:
+                    args, _ = _decl_balanced(tail, open_paren)
+                    labels, required, _ = _decl_params(args, "kotlin")
+                    declaration.inits.append((labels, required))
+                    for label in labels:
+                        declaration.members.add(label)
+                        declaration.fields.add(label)
+                for line in _decl_top_lines(body):
+                    stripped = line.strip()
+                    prop = re.match(
+                        r"(?:(?:public|private|internal|protected|override|open|final|abstract|lateinit|const)\s+)*"
+                        r"(?:val|var)\s+(\w+)", stripped
+                    )
+                    if prop:
+                        declaration.members.add(prop.group(1))
+                        declaration.fields.add(prop.group(1))
+                    func = re.match(
+                        r"(?:(?:public|private|internal|protected|override|open|final|abstract|suspend|inline|operator|infix|tailrec)\s+)*"
+                        r"fun\s+(\w+)", stripped
+                    )
+                    if func:
+                        declaration.members.add(func.group(1))
+                        declaration.funcs.add(func.group(1))
+                for sec in re.finditer(
+                    r"(?m)^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
+                    r"(?:(?:public|private|internal|protected|override)\s+)*constructor\s*\(",
+                    body,
+                ):
+                    prefix = body[:sec.start()]
+                    if (prefix.count("{") != prefix.count("}")
+                            or prefix.count("(") != prefix.count(")")):
+                        continue
+                    args, _ = _decl_balanced(body, sec.end() - 1)
+                    labels, required, _ = _decl_params(args, "kotlin")
+                    declaration.inits.append((labels, required))
+                if not declaration.inits:
+                    declaration.inits.append(([], set()))
+            elif lang == "rust":
+                if kind == "trait":
+                    for line in _decl_top_lines(body):
+                        stripped = line.strip()
+                        func = re.match(
+                            r"(?:(?:pub|async|unsafe|const)\s+)*fn\s+(\w+)", stripped
+                        )
+                        if func:
+                            declaration.required.add(func.group(1))
+                            declaration.members.add(func.group(1))
+                            declaration.funcs.add(func.group(1))
+                        assoc = re.match(r"type\s+(\w+)", stripped)
+                        if assoc:
+                            declaration.required.add(assoc.group(1))
+                else:
+                    for line in _decl_top_lines(body):
+                        stripped = line.strip()
+                        field = re.match(r"(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:", stripped)
+                        if field:
+                            declaration.members.add(field.group(1))
+                            declaration.fields.add(field.group(1))
+                        func = re.match(
+                            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)",
+                            stripped
+                        )
+                        if func:
+                            declaration.members.add(func.group(1))
+                            declaration.funcs.add(func.group(1))
+                        case = re.match(r"([A-Z]\w*)\s*(?:\(|\{|,|$)", stripped)
+                        if kind == "enum" and case:
+                            declaration.cases.add(case.group(1))
+                            declaration.members.add(case.group(1))
+                    if kind == "enum":
+                        for case in _decl_enum_variants(body):
+                            declaration.cases.add(case)
+                            declaration.members.add(case)
+                    if kind == "struct":
+                        labels, required = [], set()
+                        for line in _decl_top_lines(body):
+                            field = re.match(
+                                r"\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*([^,]+)", line
+                            )
+                            if field:
+                                labels.append(field.group(1))
+                                required.add(field.group(1))
+                        declaration.inits.append((labels, required))
+            elif lang == "typescript":
+                for line in _decl_top_lines(body):
+                    stripped = line.strip()
+                    field = re.match(
+                        r"(?:(?:public|private|protected|readonly|static|abstract|override)\s+)*"
+                        r"(\w+)\??\s*[:(]", stripped
+                    )
+                    if field:
+                        declaration.members.add(field.group(1))
+                        declaration.fields.add(field.group(1))
+            elif lang == "python":
+                for line in _decl_top_lines(body):
+                    stripped = line.strip()
+                    func = re.match(r"(?:async\s+)?def\s+(\w+)\s*\(", stripped)
+                    if func:
+                        declaration.members.add(func.group(1))
+                        declaration.funcs.add(func.group(1))
+                    field = re.match(r"(\w+)\s*:\s*", stripped)
+                    if field:
+                        declaration.members.add(field.group(1))
+                        declaration.fields.add(field.group(1))
+            found.append(declaration)
+            decl_positions.append(match.start())
+    # Record enclosing outer type names for nested declarations (and Swift extension blocks).
+    ext_spans = []
+    if lang == "swift":
+        for ext in re.finditer(r"\bextension\s+(?:[A-Z]\w*\.)*([A-Z]\w*)\b", cleaned):
+            _, opened, ended = _decl_brace_body(cleaned, ext.end())
+            if opened is not None and ended is not None:
+                ext_spans.append((opened, ended, ext.group(1)))
+    if len(decl_positions) == len(found):
+        for idx, decl in enumerate(found):
+            pos = decl_positions[idx]
+            for outer in found:
+                if (outer is not decl and outer.start is not None and outer.end is not None
+                        and outer.start < pos < outer.end):
+                    decl.enclosing.add(outer.name)
+            for opened, ended, ext_name in ext_spans:
+                if opened < pos < ended:
+                    decl.enclosing.add(ext_name)
+    return found
+
+
+def _decl_manifest_reason(code, key, file):
+    lower = ("%s %s" % (file, key)).lower()
+    for word in DECLARATIONS_MANIFEST_WORDS:
+        if word in lower:
+            return word
+    stripped = code.lstrip()
+    first = stripped.splitlines()[0].strip() if stripped else ""
+    lowered = first.lower()
+    if stripped.startswith("<"):
+        return "XML"
+    if lowered.startswith("// swift-tools-version") or lowered.startswith("package.swift"):
+        return "SwiftPM manifest"
+    if re.search(r"(?m)^\s*plugins\s*\{", stripped) and re.search(r"\bid\s*\(", stripped):
+        return "Gradle build"
+    if re.search(r"(?m)^\s*dependencies\s*\{", stripped) and "implementation" in stripped:
+        return "Gradle build"
+    if re.search(r"(?m)^\s*-(?:keep|keepclassmembers|dontwarn|assumenosideeffects)\b", stripped):
+        return "ProGuard rules"
+    file_header = re.match(r"\s*(?://|#|/\*)\s*([\w./-]+\.\w+)\s*$", first)
+    if file_header:
+        name = file_header.group(1).lower()
+        if name.endswith(DECLARATIONS_MANIFEST_SUFFIXES):
+            return "file header " + name.rsplit(".", 1)[-1]
+    return None
+
+
+def _decl_detect_lang(text, target_langs):
+    if len(target_langs) == 1:
+        return target_langs[0]
+    scores = {}
+    for lang in target_langs:
+        score = 0
+        for pattern, weight in DECLARATIONS_LANG_MARKERS.get(lang, ()):
+            score += weight * len(re.findall(pattern, text, re.M))
+        scores[lang] = score
+    best = max(scores, key=scores.get) if scores else None
+    return best if best and scores[best] > 0 else (target_langs[0] if target_langs else None)
+
+
+def _decl_table_at(text, position):
+    header = None
+    for match in re.finditer(r"(?m)^\s*\[\[?([^\]]+?)\]\]?\s*(?:#.*)?$", text[:position]):
+        header = match
+    return header.group(1) if header else ""
+
+
+_DECL_TRIPLE = re.compile(
+    r"(?ms)^([ \t]*)([A-Za-z0-9_.-]+)[ \t]*=[ \t]*(?P<delim>'''|\"\"\")(?P<body>.*?)(?P=delim)"
+)
+_DECL_SINGLE = re.compile(r"^([ \t]*)([A-Za-z0-9_.-]+)[ \t]*=[ \t]*(.*)$")
+_DECL_QUOTED = re.compile(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'')
+_DECL_HEADER = re.compile(r"^\s*\[\[?([^\]]+?)\]\]?\s*(?:#.*)?$")
+_DECL_SINGLE_KEYS = frozenset({
+    "declaration", "signature", "constructor", "typedef", "re_export", "exports", "barrel",
+    "init", "initializer", "call", "usage", "skeleton", "code",
+})
+
+
+def _decl_unescape(value):
+    def replace(match):
+        char = match.group(1)
+        return {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\",
+                "b": "\b", "f": "\f"}.get(char, char)
+    return re.sub(r"\\(.)", replace, value)
+
+
+def _decl_example_key(key, segments):
+    # Example tables mix code samples with notes about the samples. Fences in
+    # those notes still declare their own code snippets.
+    return key.endswith("_example") or (key != "notes" and any(
+        segment in DECLARATIONS_EXAMPLE_TABLES for segment in segments
+    ))
+
+
+def _decl_snippets(path, rel, target, target_langs):
+    """Every code snippet in one TOML file, with 1-based file line numbers.
+
+    A file that is not UTF-8 is a decode failure, not a lossy read: the scan reports it instead
+    of judging snippets from replacement characters.
+    """
+    text = path.read_text(encoding="utf-8")
+    out = []
+    for match in _DECL_TRIPLE.finditer(text):
+        key = match.group(2)
+        body = match.group("body")
+        table = _decl_table_at(text, match.start())
+        start = match.start("body")
+        if text[start:start + 1] == "\n":
+            line = text[:start + 1].count("\n") + 1
+            body = body[1:]
+        else:
+            line = text[:start].count("\n") + 1
+        segments = table.split(".")
+        wrong = bool(DECLARATIONS_WRONG_KEY.search(key)) or any(
+            DECLARATIONS_WRONG_KEY.search(segment) for segment in segments
+        )
+        head = "\n".join(body.splitlines()[:6])
+        if DECLARATIONS_WRONG_TEXT.search(head):
+            wrong = True
+        excerpt = bool(DECLARATIONS_EXCERPT.search(body))
+        placeholders = len(DECLARATIONS_PLACEHOLDER.findall(body))
+        body = DECLARATIONS_PLACEHOLDER.sub("Placeholder", body)
+        # Whether this key holds code, independently of whether the value happens to contain a
+        # Markdown fence. A fence used to replace the surrounding code, but for a code key the
+        # whole value is code in the target's language: a fenced block inside it is a sample
+        # (often in a comment) and is scanned in its own language in addition, never instead.
+        explicit = (
+            key in DECLARATIONS_CODE_KEYS
+            or _decl_example_key(key, segments)
+            or key in ("bad", "good", "wrong", "correct", "incorrect", "right")
+        )
+        contexts = []
+        fences = list(re.finditer(
+            r"(?ms)^[ \t]*(?:```|~~~)([A-Za-z0-9_+#.-]*)[^\n]*\n(.*?)(?:^[ \t]*(?:```|~~~)[ \t]*$)",
+            body
+        ))
+        if fences:
+            for fence in fences:
+                info = fence.group(1).lower()
+                lang = DECLARATIONS_FENCE_LANGS.get(info)
+                if lang is None and info:
+                    contexts.append((None, "fence:" + info, fence.start(2), fence.group(2)))
+                    continue
+                if lang is None:
+                    lang = _decl_detect_lang(fence.group(2), target_langs)
+                fence_line = line + body[:fence.start(2)].count("\n")
+                contexts.append((lang, "fence", fence_line, fence.group(2)))
+            if explicit:
+                # The whole value is code only when code surrounds the fences. A value that is
+                # one fenced sample (`<lang>` ...) has no surrounding code: the fence's own
+                # language is authoritative, and a foreign or unknown one stays non-code.
+                surrounding = list(body)
+                for fence in fences:
+                    for index in range(fence.start(), fence.end()):
+                        if surrounding[index] != "\n":
+                            surrounding[index] = " "
+                if "".join(surrounding).strip():
+                    contexts.append(
+                        (_decl_detect_lang(body, target_langs), "key:" + key, line, body)
+                    )
+        elif explicit:
+            contexts.append((_decl_detect_lang(body, target_langs), "key:" + key, line, body))
+        else:
+            contexts.append((None, "prose", line, body))
+        for lang, context, context_line, code in contexts:
+            reason = _decl_manifest_reason(code, key, rel)
+            if reason:
+                out.append(_DeclSnippet(target, None, rel, context_line, code, key, table,
+                                        wrong, excerpt, "manifest:" + reason))
+                continue
+            lang = lang if lang in DECLARATIONS_LANGS else None
+            snippet = _DeclSnippet(target, lang, rel, context_line, code, key, table,
+                                   wrong, excerpt, context)
+            snippet.placeholders = placeholders
+            out.append(snippet)
+    # Single-line code values: declarations, signatures, constructors and example lists.
+    table = ""
+    for number, line_text in enumerate(text.splitlines(), 1):
+        header = _DECL_HEADER.match(line_text)
+        if header:
+            table = header.group(1)
+            continue
+        assignment = _DECL_SINGLE.match(line_text)
+        if not assignment:
+            continue
+        key = assignment.group(2)
+        rest = assignment.group(3)
+        if '"""' in rest or "'''" in rest:
+            continue
+        segments = table.split(".")
+        explicit = key in _DECL_SINGLE_KEYS or _decl_example_key(key, segments)
+        if not explicit:
+            continue
+        for quoted in _DECL_QUOTED.finditer(rest):
+            value = quoted.group(1) if quoted.group(1) is not None else quoted.group(2)
+            if quoted.group(1) is not None:
+                value = _decl_unescape(value)
+            placeholders = len(DECLARATIONS_PLACEHOLDER.findall(value))
+            value = DECLARATIONS_PLACEHOLDER.sub("Placeholder", value.strip())
+            if not value:
+                continue
+            if key not in ("declaration", "signature", "constructor", "typedef", "barrel",
+                           "exports", "re_export") and not re.search(r"[(){}=>]", value):
+                continue
+            if len(value) < 4 or (" " not in value and "(" not in value and "{" not in value):
+                continue
+            wrong = bool(DECLARATIONS_WRONG_KEY.search(key)) or any(
+                DECLARATIONS_WRONG_KEY.search(segment) for segment in segments
+            )
+            reason = _decl_manifest_reason(value, key, rel)
+            if reason:
+                out.append(_DeclSnippet(target, None, rel, number, value, key, table,
+                                        wrong, False, "manifest:" + reason))
+                continue
+            lang = _decl_detect_lang(value, target_langs)
+            lang = lang if lang in DECLARATIONS_LANGS else None
+            snippet = _DeclSnippet(target, lang, rel, number, value, key, table,
+                                   wrong, False, "single")
+            snippet.placeholders = placeholders
+            out.append(snippet)
+    return out
+
+
+def _decl_type_ok(name, lang, extra=()):
+    if not name or not name[0].isupper():
+        return False
+    if name.isupper() and name not in extra:
+        return False
+    if name in DECLARATIONS_GENERIC_NAMES:
+        return False
+    if "Placeholder" in name:
+        return False
+    return True
+
+
+def _decl_pascal(value):
+    """task_status / action_error / CreateTaskRequest -> TaskStatus / ActionError / CreateTaskRequest."""
+    parts = re.split(r"[^A-Za-z0-9]+", str(value))
+    return "".join(part[:1].upper() + part[1:] for part in parts if part)
+
+
+def _decl_dig(data, path):
+    """The value at a dotted table/key path, or None when the app omits that data."""
+    value = data
+    for part in str(path).split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+        if value is None:
+            return None
+    return value
+
+
+def _decl_camel_names(text):
+    return re.findall(r"\b[A-Z][A-Za-z0-9]*\b", str(text))
+
+
+def _decl_maybe_pascal(value):
+    """A data cell that is a snake_case name or file becomes PascalCase; a type name stays."""
+    text = str(value)
+    if "_" in text or text.islower():
+        return _decl_pascal(text)
+    return text
+
+
+def _decl_data_names(value, mapping):
+    """Every type name one product-data value generates, before the language filter."""
+    pattern = mapping["pattern"]
+    names = set()
+    if pattern == "names":
+        if isinstance(value, str):
+            names.add(value)
+        elif isinstance(value, list):
+            names.update(str(item) for item in value)
+    elif pattern == "keys":
+        if isinstance(value, dict):
+            names.update(str(key) for key in value)
+    elif pattern == "keys_and_values":
+        if isinstance(value, dict):
+            for key, item in value.items():
+                names.add(_decl_maybe_pascal(key))
+                names.add(_decl_maybe_pascal(item))
+    elif pattern == "names_or_files":
+        if isinstance(value, dict):
+            value = value.get("files")
+        if isinstance(value, list):
+            for item in value:
+                text = str(item)
+                if text.endswith((".rs", ".kt", ".swift", ".ts")):
+                    names.add(_decl_pascal(Path(text).stem))
+                else:
+                    names.add(text)
+    elif pattern == "file_stems":
+        if isinstance(value, list):
+            for item in value:
+                names.add(_decl_pascal(Path(str(item)).stem))
+    elif pattern == "camel":
+        if isinstance(value, list):
+            for item in value:
+                names.update(_decl_camel_names(item))
+        elif isinstance(value, str):
+            names.update(_decl_camel_names(value))
+    elif pattern == "row_fields":
+        if isinstance(value, dict):
+            for row in value.values():
+                if not isinstance(row, dict):
+                    continue
+                for field in mapping.get("fields", ()):
+                    names.update(_decl_camel_names(row.get(field, "")))
+    elif pattern == "record_tokens":
+        extra = set(mapping.get("extra_names", ()))
+        if isinstance(value, list):
+            value = "\n".join(str(item) for item in value)
+        for name in _decl_camel_names(value):
+            if name != "Record" and (name.endswith("Record") or name in extra):
+                names.add(name)
+    elif pattern == "event_tokens":
+        if isinstance(value, list):
+            value = "\n".join(str(item) for item in value)
+        for name in _decl_camel_names(value):
+            if name.endswith("Event") and name != "Event":
+                names.add(name)
+    elif pattern == "aggregate_tokens":
+        if isinstance(value, list):
+            value = "\n".join(str(item) for item in value)
+        for match in re.finditer(
+            r"\b([A-Z][A-Za-z0-9]*)\s*(?:\(|,|$|\band\b)", str(value), re.M
+        ):
+            names.add(match.group(1))
+    elif pattern == "keys_and_facades":
+        if isinstance(value, dict):
+            for key, row in value.items():
+                names.add(str(key))
+                if isinstance(row, dict) and row.get("facade"):
+                    names.add(str(row["facade"]))
+    elif pattern == "screen_types":
+        suffixes = mapping.get("suffixes", ("Screen", "Route"))
+        if isinstance(value, list):
+            for row in value:
+                if not isinstance(row, dict):
+                    continue
+                if row.get("generated") is False or row.get("phase") == 2:
+                    continue
+                for screen in row.get("screens", []) or []:
+                    match = re.search(r"\b([A-Z][A-Za-z0-9]*)", str(screen))
+                    if not match:
+                        continue
+                    for suffix in suffixes:
+                        names.add(match.group(1) + suffix)
+    elif pattern == "category_lines":
+        lines = value if isinstance(value, list) else [value]
+        for line in lines:
+            text = str(line)
+            if "{" in text:
+                # {Project}ExperimentalApi is not a type whose literal spelling is known here.
+                continue
+            if ":" in text:
+                text = text.split(":", 1)[1]
+            names.update(_decl_camel_names(text))
+    elif pattern == "names_or_camel":
+        if isinstance(value, list):
+            names.update(str(item) for item in value)
+        elif isinstance(value, str):
+            names.update(_decl_camel_names(value))
+    return names
+
+
+def _decl_stack_data(ctx, relative):
+    """One product data file from the stack's worked example, or None when it is absent/unreadable.
+
+    The context already parsed it when the file is in the walked tree; a split app root can leave
+    it out, so the fallback reads the stack-owned file directly. A malformed or missing example
+    file yields no data names, exactly as an app omitting that table did before.
+    """
+    path = ctx.path(DECLARATIONS_STACK_DATA_ROOT + "/" + relative)
+    data = ctx.toml.get(path)
+    if isinstance(data, dict):
+        return data
+    if not path.is_file():
+        return None
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+
+
+def _decl_data_sources(ctx, targets, languages):
+    """(sources[target][lang][name] = ('data', detail)) from the stack's worked-example data."""
+    sources = {}
+    for mapping in DECLARATIONS_DATA_MAPPINGS:
+        data = _decl_stack_data(ctx, mapping["file"])
+        if not isinstance(data, dict):
+            continue
+        for table in mapping["tables"]:
+            value = _decl_dig(data, table)
+            if value is None:
+                continue
+            names = _decl_data_names(value, mapping)
+            if not names:
+                continue
+            detail = "%s/%s#%s (rule %s)" % (
+                layer_path(DECLARATIONS_STACK_DATA_ROOT), mapping["file"], table,
+                mapping["rule"],
+            )
+            for name in names:
+                if not name or "Placeholder" in name:
+                    continue
+                for target in targets:
+                    if target not in languages:
+                        continue
+                    if mapping.get("targets") and target not in mapping["targets"]:
+                        continue
+                    for lang in languages.get(target, ()):
+                        if lang not in mapping["languages"]:
+                            continue
+                        if not _decl_type_ok(name, lang):
+                            continue
+                        if name in DECLARATIONS_PRIMITIVES.get(lang, ()):
+                            continue
+                        # Product data names are not UniFFI binding sources: the Rust `XError` ->
+                        # Kotlin `XException` mapping applies only to the producer's binding
+                        # templates (`_decl_uniffi_binding_sources`), never to example data.
+                        sources.setdefault(target, {}).setdefault(lang, {}).setdefault(
+                            name, ("data", detail)
+                        )
+    return sources
+
+
+# A UniFFI error enum `XError` is generated as `XException` in Kotlin and keeps `XError` in
+# Swift: `_cross_target/design-rules/contracts/uniffi-contract.toml [errors] kotlin_side`
+# ("Kotlin receives `{Object}Exception.Variant`") and `[naming-translation.suffixes]`
+# (kotlin = "Exception (generated from a UniFFI error)"). A record, object or enum keeps its
+# name (`[records]`, `[errors] objects`).
+DECLARATIONS_UNIFFI_SURFACE_FILES = ("records.toml", "errors.toml", "exports.toml", "callbacks.toml")
+
+
+def _decl_binding_name(name, lang):
+    """The UniFFI host spelling of one Rust binding declaration."""
+    if lang == "kotlin" and name.endswith("Error"):
+        return name[:-len("Error")] + "Exception"
+    return name
+
+
+def _decl_uniffi_binding_sources(targets, languages, edges, declarations):
+    """(sources[target][lang][name] = ('template', detail)) from a producer's binding templates.
+
+    A host SDK target sees the generated binding names of the records, objects, enums and
+    errors its producer target declares in `presentation/{records,errors,exports,callbacks}.toml`.
+    The declaration is a code-structure template, so the name is a template source, not a
+    platform/library allow-list row; the host language decides the generated spelling.
+    """
+    sources = {}
+    if DECLARATIONS_UNIFFI_PRODUCER not in declarations:
+        return sources
+    produced = []
+    for lang in DECLARATIONS_LANGS:
+        for declaration in declarations[DECLARATIONS_UNIFFI_PRODUCER].get(lang, {}).values():
+            if os.path.basename(declaration.file) not in DECLARATIONS_UNIFFI_SURFACE_FILES:
+                continue
+            if "/presentation/" not in declaration.file:
+                continue
+            produced.append(declaration)
+    if not produced:
+        return sources
+    for target in targets:
+        if target == ARBITER or DECLARATIONS_UNIFFI_PRODUCER not in _decl_visible_targets(
+            target, targets, edges
+        ):
+            continue
+        host_langs = [lang for lang in languages.get(target, ()) if lang in ("kotlin", "swift")]
+        if not host_langs:
+            continue
+        for declaration in produced:
+            for lang in host_langs:
+                name = _decl_binding_name(declaration.name, lang)
+                if not _decl_type_ok(name, lang):
+                    continue
+                sources.setdefault(target, {}).setdefault(lang, {}).setdefault(
+                    name,
+                    ("template", "%s:%d (%s bindings)"
+                     % (declaration.file, declaration.line, DECLARATIONS_UNIFFI_PRODUCER)),
+                )
+    return sources
+
+
+def _decl_staff_binding_sources(targets, languages, edges, declarations):
+    """(sources[target][lang][name] = ('template', detail)) from the backend staff wire types.
+
+    The browser staff client imports the generated TypeScript staff types; their names are the
+    wire request and response names the backend's presentation templates declare. react-web is
+    allowed to depend on rust-backend (monorepo-layout [dependency_flow.edges]), so the
+    generated name is a template source, never an allow-list row.
+    """
+    sources = {}
+    if DECLARATIONS_WIRE_PRODUCER not in declarations:
+        return sources
+    produced = []
+    for lang in DECLARATIONS_LANGS:
+        for declaration in declarations[DECLARATIONS_WIRE_PRODUCER].get(lang, {}).values():
+            base = os.path.basename(declaration.file)
+            if base not in DECLARATIONS_WIRE_SURFACE_FILES:
+                continue
+            if "/presentation/" not in declaration.file:
+                continue
+            produced.append(declaration)
+    if not produced:
+        return sources
+    for target in targets:
+        if target == ARBITER or DECLARATIONS_WIRE_PRODUCER not in _decl_visible_targets(
+            target, targets, edges
+        ):
+            continue
+        if "typescript" not in languages.get(target, ()):
+            continue
+        for declaration in produced:
+            if not _decl_type_ok(declaration.name, "typescript"):
+                continue
+            sources.setdefault(target, {}).setdefault("typescript", {}).setdefault(
+                declaration.name,
+                ("template", "%s:%d (%s staff wire types)"
+                 % (declaration.file, declaration.line, DECLARATIONS_WIRE_PRODUCER)),
+            )
+    return sources
+
+
+def _decl_type_uses(code, lang):
+    """(name, line offset, context) for every type-position token in one snippet."""
+    cleaned = _decl_clean(code, lang)
+    found = []
+    generic_params = set()
+    # A namespace import binds a module, not a type: `import * as Ns` in TypeScript and
+    # `import Mod` / `import a.b as Mod` in Python make `Ns.call()` a module call, never a
+    # static call on a type. The names are per snippet because one snippet may import another.
+    module_bindings = set()
+    if lang == "typescript":
+        for match in re.finditer(
+            r"(?m)^\s*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\b", cleaned
+        ):
+            module_bindings.add(match.group(1))
+    elif lang == "python":
+        for match in re.finditer(
+            r"(?m)^\s*import\s+([A-Za-z_]\w*(?:\.\w+)*)\s+as\s+([A-Za-z_]\w*)", cleaned
+        ):
+            module_bindings.add(match.group(2))
+        for match in re.finditer(r"(?m)^\s*import\s+([A-Za-z_]\w*)", cleaned):
+            module_bindings.add(match.group(1))
+    for generic in re.finditer(
+        r"\b(?:class|struct|enum|protocol|actor|interface|object|func|fun|typealias|type)\s+"
+        r"[A-Za-z_]\w*\s*<([^>]*)>", cleaned
+    ):
+        generic_params |= set(re.findall(r"\b([A-Z]\w*)\b", generic.group(1)))
+
+    def add(name, position, context):
+        if name in generic_params:
+            return
+        if name in module_bindings:
+            return
+        if not _decl_type_ok(name, lang):
+            return
+        if name in DECLARATIONS_PRIMITIVES.get(lang, ()):
+            return
+        found.append((name, cleaned[:position].count("\n"), context))
+
+    def skip_call(position):
+        prefix = cleaned[max(0, position - 24):position]
+        if re.search(r"(?:\bfn|\bfunc|\bfun|\bdef|\bclass|\bstruct|\benum|\bprotocol|\binterface|\bobject|\btype)\s+$", prefix):
+            return True
+        if prefix.rstrip().endswith(("@", "#")):
+            return True
+        return False
+
+    if lang == "swift":
+        for match in re.finditer(r"(?::|->)[ \t]*(?:some[ \t]+|any[ \t]+)?(?:@\w+[ \t]+)*\[?\(?[ \t]*([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "type")
+        for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*(?:<[^<>\n]*>)?\s*\(", cleaned):
+            if not skip_call(match.start(1)):
+                add(match.group(1), match.start(1), "ctor")
+        for match in re.finditer(r"\b([A-Z]\w*)\s*\.(?:init|self)\b", cleaned):
+            add(match.group(1), match.start(1), "metatype")
+        for match in re.finditer(r"\b(?:is|as[?!]?)\s+([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "cast")
+        for match in re.finditer(r"\btypealias\s+\w+\s*=\s*([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "typealias")
+        for match in re.finditer(r"\bextension\s+([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "extension")
+        for match in re.finditer(r"\bcase\s+\w+\s*\(([^)]*)\)", cleaned):
+            for token in re.finditer(r"\b([A-Z]\w*)", match.group(1)):
+                add(token.group(1), match.start(1) + token.start(1), "payload")
+        # A bare `import Module` names a module, never a type; only a scoped import imports a
+        # declaration, and that declaration is the last PascalCase path segment.
+        for match in re.finditer(
+            r"(?m)^\s*import\s+(?:class|struct|enum|protocol|typealias|func|var|let)\s+"
+            r"[\w.]+\.([A-Z]\w*)", cleaned
+        ):
+            add(match.group(1), match.start(1), "import")
+        for match in re.finditer(r"<\s*([A-Z]\w*)\s*(?:,|>)", cleaned):
+            add(match.group(1), match.start(1), "generic")
+        # A static call on a type (`Fixture.sdkConfig(`, `Issue.record(`) is a use of the
+        # receiver; a qualified path (`SwiftUI.Text(`) is not, because the name is preceded by `.`.
+        for match in re.finditer(
+            r"(?<![.\w])([A-Z]\w*)\s*\.\s*[a-z_]\w*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
+        ):
+            add(match.group(1), match.start(1), "receiver")
+    elif lang == "kotlin":
+        alias_positions = set()
+        for match in _DECL_KOTLIN_IMPORT.finditer(cleaned):
+            # A member, enum constant or wildcard still references its enclosing type.
+            segments = _DECL_KOTLIN_IMPORT_SEGMENT.finditer(cleaned, *match.span("path"))
+            for segment in reversed(list(segments)):
+                name = segment.group().strip("`")
+                if re.fullmatch(_DECL_KOTLIN_TYPE_NAME, segment.group()) and _decl_type_ok(name, lang):
+                    add(name, segment.start(), "import")
+                    break
+            if match.group("alias"):
+                alias_positions.add(match.start("alias"))
+        type_name = "(" + _DECL_KOTLIN_TYPE_NAME + ")"
+        for match in re.finditer(r"(?<!:):(?!:)[ \t]*(?:@\w+[ \t]+)*\(?[ \t]*" + type_name, cleaned):
+            add(match.group(1).strip("`"), match.start(1), "type")
+        for match in re.finditer(r"(?<![.\w`])" + type_name + r"\s*(?:<[^<>\n]*>)?\s*\(", cleaned):
+            if not skip_call(match.start(1)):
+                add(match.group(1).strip("`"), match.start(1), "ctor")
+        for match in re.finditer(r"\b(?:is|as[?!]?)\s+" + type_name, cleaned):
+            if match.start(1) not in alias_positions:
+                add(match.group(1).strip("`"), match.start(1), "cast")
+        for match in re.finditer(r"\btypealias\s+" + _DECL_KOTLIN_SEGMENT + r"\s*=\s*" + type_name, cleaned):
+            add(match.group(1).strip("`"), match.start(1), "typealias")
+        for match in re.finditer(r"(?<![\w`])" + type_name + r"::\w+", cleaned):
+            add(match.group(1).strip("`"), match.start(1), "metatype")
+        for match in re.finditer(r"<\s*" + type_name + r"\s*(?:,|>)", cleaned):
+            add(match.group(1).strip("`"), match.start(1), "generic")
+        # A static call or an extension declaration on a type (`TopUpAmountValidator.validate(`,
+        # `fun Fine.toUiModel(`) is a use of the receiver; a qualified path is not.
+        for match in re.finditer(
+            r"(?<![.\w`])" + type_name + r"\s*\.\s*[a-z_]\w*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
+        ):
+            add(match.group(1).strip("`"), match.start(1), "receiver")
+    elif lang == "rust":
+        for match in re.finditer(
+            r"(?<!:):(?!:)[ \t]*(?:&[ \t]*(?:'\w+[ \t]*)?)?(?:mut[ \t]+)?(?:impl[ \t]+|dyn[ \t]+)?([A-Z]\w*)",
+            cleaned
+        ):
+            add(match.group(1), match.start(1), "type")
+        for match in re.finditer(
+            r"->[ \t]*(?:impl[ \t]+|dyn[ \t]+)?(?:&[ \t]*(?:'\w+[ \t]*)?)?(?:mut[ \t]+)?([A-Z]\w*)", cleaned
+        ):
+            add(match.group(1), match.start(1), "return")
+        enum_ranges = []
+        for enum_match in re.finditer(r"\benum\s+[A-Z]\w*[^{;\n]*\{", cleaned):
+            _, opened, ended = _decl_brace_body(cleaned, enum_match.end() - 1)
+            if opened is not None:
+                enum_ranges.append((opened, ended))
+        for match in re.finditer(r"(?<![:.])\b([A-Z]\w*)\s*(?:<[^<>{};\n]*>)?\s*\(", cleaned):
+            # A variant constructor inside an enum body, or a `Type::Variant(..)` call, names a
+            # variant, not a type.
+            if any(start <= match.start(1) < end for start, end in enum_ranges):
+                continue
+            if not skip_call(match.start(1)):
+                add(match.group(1), match.start(1), "ctor")
+        for match in re.finditer(r"\b([A-Z]\w*)\s*\{", cleaned):
+            prefix = cleaned[max(0, match.start() - 64):match.start()]
+            if re.search(r"\b(?:enum|struct|trait|union|impl|fn|mod)\s+$", prefix[-12:]):
+                continue
+            # A `Name { .. }` inside an enum body is a variant declaration, not a struct literal.
+            if any(start <= match.start() < end for start, end in enum_ranges):
+                continue
+            # `Type::Variant { .. }` constructs an enum variant; the PascalCase qualifier is
+            # the type and the name beside `{` is not. `module::Type { .. }` keeps its type
+            # because a module path segment is lowercase by the stack's naming rules.
+            qualifier = re.search(r"([A-Za-z_]\w*)\s*::\s*$", prefix)
+            if qualifier and qualifier.group(1)[:1].isupper():
+                continue
+            add(match.group(1), match.start(1), "struct-lit")
+        for match in re.finditer(r"\b([A-Z]\w*)\s*::", cleaned):
+            add(match.group(1), match.start(1), "path")
+        for match in re.finditer(r"\bimpl(?:<[^>]*>)?\s+(?:[\w:]+\s+for\s+)?([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "impl")
+        for match in re.finditer(r"\bimpl(?:<[^>]*>)?\s+[\w:]+\s+for\s+([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "impl-for")
+        for match in re.finditer(r"\b(?:dyn|impl)\s+([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "bound")
+        alias_positions = set()
+        for leaf, _ in _decl_rust_imports(cleaned):
+            add(leaf.group(1), leaf.start(1), "import")
+            if leaf.group(2):
+                alias_positions.add(leaf.start(2))
+        for match in re.finditer(r"\bas\s+([A-Z]\w*)", cleaned):
+            if match.start(1) not in alias_positions:
+                add(match.group(1), match.start(1), "cast")
+        for match in re.finditer(r"\btype\s+\w+\s*=\s*([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "type")
+        for match in re.finditer(r"<\s*([A-Z]\w*)\s*(?:,|>)", cleaned):
+            add(match.group(1), match.start(1), "generic")
+    elif lang == "typescript":
+        for match in re.finditer(r"(?<!:):(?!:)[ \t]*(?:readonly[ \t]+)?([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "type")
+        for match in re.finditer(r"\bnew\s+([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "ctor")
+        for match in re.finditer(r"\b(?:extends|implements)\s+([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "heritage")
+        for match in re.finditer(r"\b(?:as|satisfies|is)\s+([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "cast")
+        for match in re.finditer(r"=\s*([A-Z]\w*)\s*(?:;|$)", cleaned):
+            add(match.group(1), match.start(1), "alias")
+        for match in re.finditer(r"<\s*([A-Z]\w*)\s*(?:,|>|\s*=)", cleaned):
+            add(match.group(1), match.start(1), "generic")
+        for match in re.finditer(r"<([A-Z]\w*)[\s/>]", cleaned):
+            add(match.group(1), match.start(1), "jsx")
+        for match in re.finditer(r"</([A-Z]\w*)>", cleaned):
+            add(match.group(1), match.start(1), "jsx")
+        for match in re.finditer(r"(?m)^\s*import\s+(?:type\s+)?\{([^}]*)\}\s+from", cleaned):
+            for token in re.finditer(r"\b([A-Z]\w*)", match.group(1)):
+                add(token.group(1), match.start(1) + token.start(1), "import")
+        for match in re.finditer(r"(?m)^\s*import\s+(?:type\s+)?(\w+)\s+from", cleaned):
+            add(match.group(1), match.start(1), "import")
+        for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\(", cleaned):
+            if not skip_call(match.start(1)):
+                add(match.group(1), match.start(1), "call")
+        # A static call on a type (`AudioEncoder.isConfigSupported(`) is a use of the receiver;
+        # `add` drops a name a namespace import binds, because that name is a module.
+        for match in re.finditer(
+            r"(?<![.\w])([A-Z]\w*)(\s*)\.\s*[a-z_]\w*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
+        ):
+            # A masked regex can have its own .test(), immediately after a UMD declaration.
+            gap = code[match.start(2):match.end(2)]
+            if gap.strip() and _decl_strip_comments(gap, lang).strip():
+                continue
+            add(match.group(1), match.start(1), "receiver")
+    elif lang == "c":
+        for match in re.finditer(r"\b(?:struct|enum|union)\s+([A-Za-z_]\w*)", cleaned):
+            if _decl_type_ok(match.group(1), lang, extra=("FILE",)):
+                add(match.group(1), match.start(1), "tag")
+        for match in re.finditer(r"\b([A-Z]\w*)\s+\**\w+\s*[;=,)\[]", cleaned):
+            add(match.group(1), match.start(1), "decl")
+        for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\(", cleaned):
+            if not skip_call(match.start(1)):
+                add(match.group(1), match.start(1), "call")
+    elif lang == "python":
+        for match in re.finditer(r"->[ \t]*([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "return")
+        for match in re.finditer(
+            r"(?<!:):(?!:)[ \t]*(?:Optional|Union|list|dict|set|tuple|Sequence|Mapping|Iterable)?\[?[ \t]*([A-Z]\w*)",
+            cleaned
+        ):
+            add(match.group(1), match.start(1), "type")
+        for match in re.finditer(r"\bclass\s+\w+\s*\(([^)]*)\)", cleaned):
+            for token in re.finditer(r"\b([A-Z]\w*)", match.group(1)):
+                add(token.group(1), match.start(1) + token.start(1), "base")
+        for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\(", cleaned):
+            if not skip_call(match.start(1)):
+                add(match.group(1), match.start(1), "ctor")
+        for match in re.finditer(r"\b(?:isinstance|issubclass)\s*\([^,]+,\s*([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "isinstance")
+        for match in re.finditer(r"(?m)^\s*from\s+[\w.]+\s+import\s+(?:\(([^)]*)\)|([^\n]+))", cleaned):
+            group = match.group(1) or match.group(2)
+            # match.start(1) is -1 for a single-line import (group 2), which used to put every
+            # name at the end of the snippet; the group that matched owns the position.
+            group_start = match.start(1) if match.group(1) is not None else match.start(2)
+            for token in re.finditer(r"\b([A-Z]\w*)", group):
+                add(token.group(1), group_start + token.start(1), "import")
+        for match in re.finditer(r"\[([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "generic")
+        # A static call on a type (`Validator.validate(`) is a use of the receiver; `add` drops a
+        # name an `import` binds, because `import X` and `import a.b as X` bind a module.
+        for match in re.finditer(
+            r"(?<![.\w])([A-Z]\w*)\s*\.\s*[a-z_]\w*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
+        ):
+            add(match.group(1), match.start(1), "receiver")
+    return found
+
+
+def _decl_dependency_closure(target, edges):
+    seen = set()
+    todo = list(edges.get(target, ()))
+    while todo:
+        item = todo.pop()
+        if item in seen:
+            continue
+        seen.add(item)
+        todo.extend(edges.get(item, ()))
+    return seen
+
+
+def _decl_visible_targets(target, targets, edges, binds=None):
+    """The targets whose code-structure templates one target's snippets resolve against.
+
+    A target sees itself and its dependency closure. _cross_target is the arbiter: it has no
+    dependency edges of its own, and a snippet in one of its rules resolves against the
+    templates of the targets that rule binds (its [metadata].binds list), never every target.
+    A bound target brings what it depends on, exactly as it would for its own snippets: a rule
+    that binds swift-app may show a type swift-sdk declares, because the app can import it. The
+    contract folder structures, the stack data and the allow list are global and are resolved
+    separately.
+    """
+    known = set(targets)
+    visible = {target} | _decl_dependency_closure(target, edges)
+    if target == ARBITER:
+        for bound in binds or ():
+            if bound not in known:
+                continue
+            visible.add(bound)
+            visible |= {
+                item for item in _decl_dependency_closure(bound, edges) if item in known
+            }
+    return [target] + sorted(visible - {target})
+
+
+def _decl_rule_binds(ctx):
+    """(relative file -> the targets its rule binds) for every _cross_target design rule.
+
+    Check 2/7 already read each rule's [metadata].binds; check 19 needs the same list to decide
+    whose templates a _cross_target snippet may resolve against. A rule with no binds resolves
+    against no target template.
+    """
+    binds = {}
+    root = ctx.path(ARBITER + "/design-rules/")
+    if not root.is_dir():
+        return binds
+    for path in sorted(root.rglob("*.toml")):
+        data = ctx.toml.get(path)
+        if not isinstance(data, dict):
+            continue
+        metadata = data.get("metadata")
+        value = str_list(metadata.get("binds")) if isinstance(metadata, dict) else None
+        if value:
+            binds[ctx.rel(path)] = [target for target in value if target != ARBITER]
+    return binds
+
+
+def _decl_registry(ctx):
+    """(targets, languages, edges) from the registry and the monorepo layout rule."""
+    if ctx.registry is None:
+        return ctx.targets, {}, {}
+    targets = [t for t, row in ctx.registry.items() if row_field(row, "status") == "active"]
+    languages = {}
+    for target in targets:
+        values = str_list(row_field(ctx.registry.get(target), "languages")) or []
+        languages[target] = [value for value in values if value in DECLARATIONS_LANGS]
+    edges = {}
+    for path, data in ctx.tomls_under(ARBITER + "/design-rules/"):
+        flow = data.get("dependency_flow") if isinstance(data, dict) else None
+        table = flow.get("edges") if isinstance(flow, dict) else None
+        if isinstance(table, dict):
+            for target, value in table.items():
+                if isinstance(value, list):
+                    edges[target] = [item for item in value if isinstance(item, str)]
+    return targets, languages, edges
+
+
+def _decl_load_allow(ctx):
+    """(allow, allow_sources, groups, errors) from stack/scripts/declarations_allow.toml.
+
+    allow[target] is the name set; allow_sources[target][name] is ('allow', section.owner.source)
+    so K1 can say which group accepted a name.
+    """
+    path = ctx.path(DECLARATIONS_ALLOW_FILE)
+    errors = []
+    groups = []
+    data = ctx.toml.get(path)
+    if data is None:
+        if not path.is_file():
+            return {}, {}, groups, [
+                "%s: missing; every platform name a target may use must be listed "
+                "in one of its groups" % DECLARATIONS_ALLOW_FILE]
+        return {}, {}, groups, ["%s: does not parse as TOML" % DECLARATIONS_ALLOW_FILE]
+    known_languages = set(DECLARATIONS_LANGS)
+    known_targets = set(ctx.targets)
+    raw = {}
+    for section in ("language", "target"):
+        owners = data.get(section)
+        if owners is None:
+            continue
+        if not isinstance(owners, dict):
+            errors.append("%s: [%s] must be a table of source groups" % (DECLARATIONS_ALLOW_FILE, section))
+            continue
+        for owner, sources in owners.items():
+            if section == "language" and owner not in known_languages:
+                errors.append("%s: unknown language %s" % (DECLARATIONS_ALLOW_FILE, owner))
+                continue
+            if section == "target" and owner not in known_targets:
+                errors.append("%s: unknown target %s" % (DECLARATIONS_ALLOW_FILE, owner))
+                continue
+            if not isinstance(sources, dict):
+                errors.append("%s: [%s.%s] must be a table of source groups"
+                              % (DECLARATIONS_ALLOW_FILE, section, owner))
+                continue
+            names = {}
+            for source, group in sources.items():
+                if not isinstance(group, dict):
+                    errors.append("%s: [%s.%s.%s] must be a table with reason and names"
+                                  % (DECLARATIONS_ALLOW_FILE, section, owner, source))
+                    continue
+                reason = group.get("reason")
+                values = group.get("names")
+                if not isinstance(reason, str) or not reason.strip():
+                    errors.append("%s: [%s.%s.%s] needs a one-line reason"
+                                  % (DECLARATIONS_ALLOW_FILE, section, owner, source))
+                if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                    errors.append("%s: [%s.%s.%s] names must be an array of strings"
+                                  % (DECLARATIONS_ALLOW_FILE, section, owner, source))
+                    continue
+                for value in values:
+                    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$", value):
+                        errors.append("%s: [%s.%s.%s] %r is not a platform type name"
+                                      % (DECLARATIONS_ALLOW_FILE, section, owner, source, value))
+                label = "%s.%s.%s" % (section, owner, source)
+                for value in values:
+                    names.setdefault(value, label)
+                groups.append((section, owner, source, len(values), reason.strip() if isinstance(reason, str) else ""))
+            key = ("language", owner) if section == "language" else ("target", owner)
+            bucket = raw.setdefault(key, {})
+            for value, label in names.items():
+                bucket.setdefault(value, label)
+    allow = {}
+    allow_sources = {}
+    for target in ctx.targets:
+        allowed = set(DECLARATIONS_ALWAYS_ALLOWED)
+        labels = {name: "always" for name in DECLARATIONS_ALWAYS_ALLOWED}
+        for lang in ctx_languages(ctx, target):
+            allowed |= set(raw.get(("language", lang), ()))
+            labels.update(raw.get(("language", lang), {}))
+        allowed |= set(raw.get(("target", target), ()))
+        labels.update(raw.get(("target", target), {}))
+        allow[target] = allowed
+        allow_sources[target] = {
+            name: ("allow", labels.get(name, "always")) for name in allowed
+        }
+    return allow, allow_sources, groups, errors
+
+
+def ctx_languages(ctx, target):
+    _, languages, _ = _decl_registry(ctx)
+    return languages.get(target, [])
+
+
+def _decl_structured_names(ctx, relative):
+    """Member names a TOML file declares outside its code block: [properties] keys and
+    [[methods.common]] name rows. A short template body plus a complete table is not a gap."""
+    data = ctx.toml.get(ctx.path(relative))
+    names = set()
+    if not isinstance(data, dict):
+        return names
+    stack = [data]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            properties = value.get("properties")
+            if isinstance(properties, dict):
+                names |= {key for key in properties if not key.startswith(("_", "notes"))}
+            name = value.get("name")
+            if isinstance(name, str) and re.match(r"^[A-Za-z_]\w*$", name):
+                names.add(name)
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return names
+
+
+def _decl_scan(ctx):
+    """The whole check-19 scan: snippets, declarations, K1/K2/K3 findings and counts."""
+    targets, languages, edges = _decl_registry(ctx)
+    allow, allow_sources, allow_groups, allow_errors = _decl_load_allow(ctx)
+    findings = []
+    for error in allow_errors:
+        findings.append({
+            "target": "", "kind": "allow-list", "file": DECLARATIONS_ALLOW_FILE,
+            "line": 0, "name": "allow-list", "context": error,
+        })
+    stats = {
+        "snippets": 0, "scanned": 0, "prose": 0, "manifests": 0, "wrong": 0,
+        "excerpt": 0, "placeholders": 0, "noncode_fences": 0, "languages": {},
+        "per_target": {}, "kinds": {"K1": 0, "K2": 0, "K3": 0},
+        "k2_checked": 0, "k2_skipped": 0, "k3_ctor_checked": 0, "k3_ctor_skipped": 0,
+        "k3_member_checked": 0, "k3_member_skipped": 0, "scan_errors": 0,
+        "accepted": {}, "accepted_kinds": {},
+    }
+    snippets = {target: [] for target in targets}
+    for target in targets:
+        target_langs = languages.get(target, [])
+        for subfolder in ("code-structures", "design-rules"):
+            root = ctx.path(target + "/" + subfolder)
+            if not root.is_dir():
+                continue
+            for path in sorted(root.rglob("*.toml")):
+                if path.suffix != ".toml":
+                    continue
+                rel = ctx.rel(path)
+                try:
+                    found = _decl_snippets(path, rel, target, target_langs or ["rust"])
+                except (OSError, UnicodeDecodeError) as exc:
+                    # A file the scan cannot read or decode hides every finding in it, so it is a
+                    # check failure with its path, never a silent skip. The kind is not K1/K2/K3
+                    # and it fails like every other finding.
+                    stats["scan_errors"] += 1
+                    findings.append({
+                        "target": target,
+                        "kind": "scan-error",
+                        "file": rel,
+                        "line": 0,
+                        "name": "scan-error",
+                        "context": "%s: cannot read or decode: %s" % (rel, exc),
+                    })
+                    continue
+                for snippet in found:
+                    stats["snippets"] += 1
+                    if snippet.wrong:
+                        stats["wrong"] += 1
+                        continue
+                    stats["placeholders"] += snippet.placeholders
+                    if snippet.excerpt:
+                        stats["excerpt"] += 1
+                    if snippet.lang is None:
+                        if snippet.context.startswith("manifest:"):
+                            stats["manifests"] += 1
+                        elif snippet.context.startswith("fence:"):
+                            stats["noncode_fences"] += 1
+                        else:
+                            stats["prose"] += 1
+                        continue
+                    if snippet.context.startswith("manifest:"):
+                        stats["manifests"] += 1
+                        continue
+                    stats["scanned"] += 1
+                    stats["languages"][snippet.lang] = stats["languages"].get(snippet.lang, 0) + 1
+                    snippets[target].append(snippet)
+    # Declarations only come from code-structure templates, never from a rule or a wrong example.
+    declarations = {
+        target: {lang: {} for lang in DECLARATIONS_LANGS} for target in targets
+    }
+    rust_use_aliases = {target: {} for target in targets}
+    # Kotlin functions are callables, not types: a `fun Name(` declaration resolves a call
+    # `Name(..)` but never a type annotation `: Name`, and it carries no constructor labels.
+    callables = {
+        target: {lang: {} for lang in DECLARATIONS_LANGS} for target in targets
+    }
+    for target in targets:
+        for snippet in snippets[target]:
+            if "/code-structures/" not in snippet.file:
+                continue
+            for declaration in _decl_parse(snippet.text, snippet.lang):
+                table = callables if declaration.kind == "fun" else declarations
+                bucket = table[target][snippet.lang]
+                if snippet.lang == "rust" and declaration.kind == "typealias":
+                    bucket = rust_use_aliases[target]
+                current = bucket.get(declaration.name)
+                if current is None:
+                    declaration.target = target
+                    declaration.file = snippet.file
+                    declaration.line = snippet.line
+                    declaration.excerpt = snippet.excerpt
+                    bucket[declaration.name] = declaration
+                    current = declaration
+                else:
+                    current.exported = current.exported or declaration.exported
+                    if declaration.kind == "fun":
+                        continue
+                    current.bases |= declaration.bases
+                    current.enclosing |= declaration.enclosing
+                    current.members |= declaration.members
+                    current.fields |= declaration.fields
+                    current.funcs |= declaration.funcs
+                    current.cases |= declaration.cases
+                    current.statics |= declaration.statics
+                    current.required |= declaration.required
+                    current.defaults |= declaration.defaults
+                    if declaration.inits:
+                        current.inits.extend(declaration.inits)
+                    if declaration.body and len(declaration.body) > len(current.body):
+                        current.body = declaration.body
+                        current.start, current.end = declaration.start, declaration.end
+                if not snippet.excerpt:
+                    current.complete = True
+                    current.excerpt = False
+                if snippet.key != "body":
+                    current.concrete = True
+    # Enum variants are constructible names: a variant literal is not a missing type.
+    for target in targets:
+        for lang, bucket in declarations[target].items():
+            for declaration in list(bucket.values()):
+                for name in declaration.cases:
+                    if name not in bucket:
+                        variant = _DeclType(name, "variant", lang, target)
+                        variant.exported = declaration.exported
+                        variant.complete = True
+                        variant.file = declaration.file
+                        variant.line = declaration.line
+                        bucket[name] = variant
+    # _cross_target's contract folder structures declare the contract vocabulary for every language.
+    contract_sources = {}
+    contract_root = ctx.path(ARBITER + "/folder-structures/contracts")
+    if contract_root.is_dir():
+        for path in sorted(contract_root.rglob("*.toml")):
+            rel = ctx.rel(path)
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for name in re.findall(r"\b([A-Z][A-Za-z0-9]{2,})\b", text):
+                contract_sources.setdefault(name, rel)
+    contract_names = set(contract_sources)
+    data_sources = _decl_data_sources(ctx, targets, languages)
+    binding_sources = _decl_uniffi_binding_sources(targets, languages, edges, declarations)
+    wire_sources = _decl_staff_binding_sources(targets, languages, edges, declarations)
+    # A use alias binds a Rust name. Generated host bindings come from the item itself,
+    # whose definition and provenance also take precedence over a same-name import.
+    for target, aliases in rust_use_aliases.items():
+        for name, alias in aliases.items():
+            declaration = declarations[target]["rust"].setdefault(name, alias)
+            declaration.exported = declaration.exported or alias.exported
+    rule_binds = _decl_rule_binds(ctx)
+    visible_cache = {}
+
+    def visible_declarations(current, binds, with_callables=False):
+        """The templates one snippet may resolve against, cached per target and binds list.
+
+        With `with_callables`, the value is a K1 source tuple; otherwise it is the declaration
+        object K2 and K3 compare against.
+        """
+        key = (current, tuple(binds or ()), with_callables)
+        if key in visible_cache:
+            return visible_cache[key]
+        sources, callable_sources = {}, {}
+        for dependency in _decl_visible_targets(current, targets, edges, binds):
+            for lang in DECLARATIONS_LANGS:
+                for name, declaration in declarations.get(dependency, {}).get(lang, {}).items():
+                    if dependency != current and not declaration.exported:
+                        continue
+                    value = (("template", "%s:%d (%s)"
+                              % (declaration.file, declaration.line, dependency))
+                             if with_callables else declaration)
+                    sources.setdefault(lang, {}).setdefault(name, value)
+                if with_callables:
+                    for name, declaration in callables.get(dependency, {}).get(lang, {}).items():
+                        if dependency != current and not declaration.exported:
+                            continue
+                        callable_sources.setdefault(lang, {}).setdefault(
+                            name, ("template", "%s:%d (%s)"
+                                   % (declaration.file, declaration.line, dependency))
+                        )
+        result = (sources, callable_sources)
+        visible_cache[key] = result
+        return result
+
+    # K1: every type position in every target's templates and rules.
+    k1_names = {}
+    for target in targets:
+        target_data = data_sources.get(target, {})
+        target_bindings = binding_sources.get(target, {})
+        target_wire = wire_sources.get(target, {})
+        target_allow = allow_sources.get(target, {})
+        for snippet in snippets[target]:
+            visible_sources, visible_callables = visible_declarations(
+                target, rule_binds.get(snippet.file) if target == ARBITER else None, True
+            )
+            lang = snippet.lang
+            visible = visible_sources.get(lang, {})
+            for name, offset, context in _decl_type_uses(snippet.text, lang):
+                source = visible.get(name)
+                if source is None and context in ("ctor", "import"):
+                    # A capitalised function is a callable: it resolves a call and an
+                    # import of that callable, never a type annotation.
+                    source = visible_callables.get(lang, {}).get(name)
+                if source is None and name in target_bindings.get(lang, {}):
+                    source = target_bindings[lang][name]
+                if source is None and name in target_wire.get(lang, {}):
+                    source = target_wire[lang][name]
+                if source is None and name in contract_sources:
+                    source = ("contract", contract_sources[name])
+                if source is None and name in target_data.get(lang, {}):
+                    source = target_data[lang][name]
+                if source is None and name in target_allow:
+                    source = target_allow[name]
+                if source is not None:
+                    key = (target, name, lang, source[0], source[1])
+                    stats["accepted"][key] = stats["accepted"].get(key, 0) + 1
+                    stats["accepted_kinds"][source[0]] = stats["accepted_kinds"].get(source[0], 0) + 1
+                    continue
+                if name in DECLARATIONS_PRIMITIVES.get(lang, ()):
+                    continue
+                findings.append({
+                    "target": target, "kind": "K1", "file": snippet.file,
+                    "line": snippet.line + offset, "name": name, "context": context,
+                })
+                k1_names[name] = k1_names.get(name, 0) + 1
+    # K2: a class/struct/actor that conforms to a protocol must implement its requirements.
+    for target in targets:
+        checked_pairs = set()
+        for snippet in snippets[target]:
+            visible = visible_declarations(
+                target, rule_binds.get(snippet.file) if target == ARBITER else None
+            )[0]
+            if snippet.excerpt:
+                continue
+            for declaration in _decl_parse(snippet.text, snippet.lang):
+                if declaration.kind not in ("class", "struct", "actor", "object"):
+                    continue
+                if not declaration.bases:
+                    continue
+                conformer = declarations[target][snippet.lang].get(declaration.name)
+                if conformer is None:
+                    # A conformer declared only by a design-rule snippet has no template entry.
+                    # Judge the snippet's own body against the protocol instead of skipping it.
+                    conformer = declaration
+                for base in sorted(declaration.bases):
+                    protocol = visible.get(snippet.lang, {}).get(base)
+                    if protocol is None or protocol.kind not in ("protocol", "interface"):
+                        continue
+                    pair = (declaration.name, protocol.name)
+                    if pair in checked_pairs:
+                        continue
+                    checked_pairs.add(pair)
+                    if not protocol.complete or protocol.excerpt or not protocol.required:
+                        stats["k2_skipped"] += 1
+                        continue
+                    if not conformer.members:
+                        # Only an excerpt may show a partial body. A complete declaration with no
+                        # parsed member does not implement a required member: report it once,
+                        # under the conformer's name, instead of passing silently.
+                        if conformer.excerpt:
+                            stats["k2_skipped"] += 1
+                            continue
+                        stats["k2_checked"] += 1
+                        missing = sorted(protocol.required - protocol.defaults)
+                        if missing:
+                            findings.append({
+                                "target": target, "kind": "K2", "file": snippet.file,
+                                "line": snippet.line, "name": declaration.name,
+                                "context": "%s conforms to %s"
+                                           % (declaration.name, protocol.name),
+                                "message": "K2 %s conforms to %s but declares none of its "
+                                           "required members"
+                                           % (declaration.name, protocol.name),
+                            })
+                        continue
+                    implemented = set(conformer.members)
+                    work = list(conformer.bases)
+                    seen = set()
+                    while work:
+                        parent_name = work.pop()
+                        if parent_name in seen or parent_name == protocol.name:
+                            continue
+                        seen.add(parent_name)
+                        parent = visible.get(snippet.lang, {}).get(parent_name)
+                        if parent is None:
+                            continue
+                        implemented |= parent.members
+                        work.extend(parent.bases)
+                    implemented |= protocol.defaults
+                    implemented |= _decl_structured_names(ctx, snippet.file)
+                    missing = sorted(protocol.required - implemented)
+                    stats["k2_checked"] += 1
+                    for member in missing:
+                        findings.append({
+                            "target": target, "kind": "K2", "file": snippet.file,
+                            "line": snippet.line, "name": member,
+                            "context": "%s conforms to %s" % (declaration.name, protocol.name),
+                        })
+    # K3: constructor labels and member access against the declaring template.
+    for target in targets:
+        for snippet in snippets[target]:
+            visible = visible_declarations(
+                target, rule_binds.get(snippet.file) if target == ARBITER else None
+            )[0]
+            lang = snippet.lang
+            if lang not in ("swift", "kotlin"):
+                continue
+            cleaned = _decl_clean(snippet.text, lang)
+            for call in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*(?:<[^<>\n]*>)?\s*\(", cleaned):
+                position = call.start(1)
+                prefix = cleaned[max(0, position - 16):position]
+                if re.search(r"(?:\bfunc|\bfun|\bclass|\bstruct|\benum|\bprotocol|\binterface|\bobject|\btype)\s+$", prefix):
+                    continue
+                if prefix.rstrip().endswith("@"):
+                    continue
+                declaration = visible.get(lang, {}).get(call.group(1))
+                if (declaration is None or not declaration.complete
+                        or not declaration.concrete or declaration.kind == "variant"):
+                    stats["k3_ctor_skipped"] += 1
+                    continue
+                if not declaration.inits or not any(labels for labels, _ in declaration.inits):
+                    stats["k3_ctor_skipped"] += 1
+                    continue
+                args, _ = _decl_balanced(cleaned, call.end() - 1)
+                words = []
+                for part in _decl_split_top(args):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if lang == "kotlin":
+                        label = re.match(r"([a-z]\w*)\s*=(?!=)", part)
+                    else:
+                        label = re.match(r"([a-z]\w*)\s*:(?!:)", part)
+                    if label:
+                        words.append(label.group(1))
+                if not words:
+                    stats["k3_ctor_checked"] += 1
+                    continue
+                known = set()
+                for labels, _ in declaration.inits:
+                    known |= set(labels)
+                unknown = [word for word in words if word not in known]
+                if unknown:
+                    for word in unknown:
+                        findings.append({
+                            "target": target, "kind": "K3", "file": snippet.file,
+                            "line": snippet.line + cleaned[:position].count("\n"),
+                            "name": word,
+                            "context": "%s(%s:)" % (call.group(1), word),
+                        })
+                else:
+                    stats["k3_ctor_checked"] += 1
+            # Receivers with an explicit type: scoped parameters, properties, typed locals, and
+            # Kotlin when/if smart-casts (never flat snippet-wide bindings that clobber siblings).
+            vis_targets = _decl_visible_targets(
+                target, targets, edges, rule_binds.get(snippet.file) if target == ARBITER else None
+            )
+            receiver_bindings = _decl_k3_receiver_scopes(cleaned, lang)
+            for access in re.finditer(r"(?<![.\w])([a-z_]\w*)\??\.([A-Za-z_]\w*)", cleaned):
+                receiver, member = access.group(1), access.group(2)
+                if receiver in ("self", "this"):
+                    continue
+                resolved = _decl_resolve_receiver(receiver_bindings, receiver, access.start())
+                if resolved is None:
+                    stats["k3_member_skipped"] += 1
+                    continue
+                qualifier, type_name = resolved
+                if qualifier:
+                    declaration = None
+                    for dep in vis_targets:
+                        cand = declarations.get(dep, {}).get(lang, {}).get(type_name)
+                        if cand is None:
+                            continue
+                        if dep != target and not cand.exported:
+                            continue
+                        if qualifier in cand.bases or qualifier in cand.enclosing:
+                            declaration = cand
+                            break
+                    if declaration is None:
+                        stats["k3_member_skipped"] += 1
+                        continue
+                else:
+                    declaration = visible.get(lang, {}).get(type_name)
+                if (declaration is None or not declaration.complete
+                        or not declaration.concrete or not declaration.members):
+                    stats["k3_member_skipped"] += 1
+                    continue
+                members = set(declaration.members) | set(declaration.cases)
+                work = list(declaration.bases)
+                seen = set()
+                while work:
+                    parent_name = work.pop()
+                    if parent_name in seen:
+                        continue
+                    seen.add(parent_name)
+                    parent = visible.get(lang, {}).get(parent_name)
+                    if parent is None:
+                        continue
+                    members |= parent.members
+                    members |= parent.defaults
+                    work.extend(parent.bases)
+                if member in members or member in DECLARATIONS_UNIVERSAL_MEMBERS:
+                    stats["k3_member_checked"] += 1
+                    continue
+                stats["k3_member_checked"] += 1
+                findings.append({
+                    "target": target, "kind": "K3", "file": snippet.file,
+                    "line": snippet.line + cleaned[:access.start()].count("\n"),
+                    "name": member, "context": "%s.%s (%s)" % (receiver, member, type_name),
+                })
+    # Deduplicate one file:line:name:kind occurrence and count the kinds.
+    unique = []
+    seen = set()
+    for finding in findings:
+        key = (finding["target"], finding["kind"], finding["file"], finding["line"],
+               finding["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(finding)
+        if finding["kind"] in stats["kinds"]:
+            stats["kinds"][finding["kind"]] += 1
+            stats["per_target"].setdefault(finding["target"], {}).setdefault(finding["kind"], 0)
+            stats["per_target"][finding["target"]][finding["kind"]] += 1
+    unique.sort(key=lambda item: (item["target"], item["kind"], item["file"], item["line"],
+                                  item["name"]))
+    stats["allow_groups"] = allow_groups
+    stats["allow_names"] = sum(len(values) for values in allow.values())
+    stats["k1_names"] = k1_names
+    return unique, stats
+
+
+def _decl_k3_receiver_scopes(cleaned, lang):
+    """Collect scoped K3 receiver bindings as (start, end, decl_pos, name, type_name, priority)."""
+    brace_stack = []
+    brace_spans = []
+    paren_stack = []
+    paren_spans = []
+    for idx, ch in enumerate(cleaned):
+        if ch == "{":
+            brace_stack.append(idx)
+        elif ch == "}" and brace_stack:
+            brace_spans.append((brace_stack.pop(), idx + 1))
+        elif ch == "(":
+            paren_stack.append(idx)
+        elif ch == ")" and paren_stack:
+            paren_spans.append((paren_stack.pop(), idx + 1))
+
+    def enclosing_brace(pos):
+        best = (0, len(cleaned))
+        for start, end in brace_spans:
+            if start < pos < end and (end - start) < (best[1] - best[0]):
+                best = (start, end)
+        return best
+
+    def inside_paren(pos):
+        for start, end in paren_spans:
+            if start < pos < end:
+                return True
+        return False
+
+    def find_body_range(after_parens):
+        pdepth = 0
+        adepth = 0
+        length = len(cleaned)
+        i = after_parens
+        while i < length:
+            ch = cleaned[i]
+            if ch == "(":
+                pdepth += 1
+            elif ch == ")" and pdepth > 0:
+                pdepth -= 1
+            elif ch == "<":
+                adepth += 1
+            elif ch == ">" and adepth > 0 and (i == 0 or cleaned[i - 1] != "-"):
+                adepth -= 1
+            elif pdepth == 0 and adepth == 0:
+                if ch == "{":
+                    _, opened, ended = _decl_brace_body(cleaned, i)
+                    if opened is not None and ended is not None:
+                        return (opened, ended)
+                    return None
+                if ch == "=" and cleaned[i:i + 2] != "==":
+                    bdepth = 0
+                    epdepth = 0
+                    sdepth = 0
+                    j = i + 1
+                    while j < length and cleaned[j] in " \t\r\n":
+                        j += 1
+                    while j < length:
+                        c2 = cleaned[j]
+                        if c2 == "{":
+                            bdepth += 1
+                        elif c2 == "}":
+                            if bdepth == 0:
+                                return (i, j)
+                            bdepth -= 1
+                        elif c2 == "(":
+                            epdepth += 1
+                        elif c2 == ")" and epdepth > 0:
+                            epdepth -= 1
+                        elif c2 == "[":
+                            sdepth += 1
+                        elif c2 == "]" and sdepth > 0:
+                            sdepth -= 1
+                        elif c2 == "\n" and bdepth == 0 and epdepth == 0 and sdepth == 0:
+                            rest = cleaned[j + 1:].lstrip()
+                            if not rest or not re.match(
+                                r"(?:\.|\?\.|\?:|\+|-|\*|/|&&|\|\||else\b|\)|\]|,)", rest
+                            ):
+                                return (i, j + 1)
+                        j += 1
+                    return (i, length)
+                if ch in ("}", ";"):
+                    return None
+                if ch == "\n":
+                    before_nl = cleaned[after_parens:i].rstrip()
+                    prev_non_ws = before_nl[-1:]
+                    if (
+                        prev_non_ws in (",", ":")
+                        or before_nl.endswith("->")
+                        or re.search(r"\bwhere$", before_nl)
+                    ):
+                        i += 1
+                        continue
+                    rest = cleaned[i + 1:].lstrip()
+                    if rest and not re.match(
+                        r"(?:\{|=|->|:|,|where\b|throws\b|rethrows\b|async\b)", rest
+                    ):
+                        return None
+            i += 1
+        return None
+
+    bindings = []
+    # 1. Function / init parameters scoped to each function body.
+    if lang == "swift":
+        fn_iter = re.finditer(r"(?<!\.)\b(?:func\s+\w+(?:<[^>]*>)?|init[?!]?(?:<[^>]*>)?)\s*\(", cleaned)
+        param_re = re.compile(
+            r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
+            r"(?:(?:\w+|_)\s+)?(\w+)\s*:\s*"
+            r"(?:(?:@\w+(?:\([^)]*\))?|some|any|inout|consuming|borrowing)\s+)*"
+            r"((?:[A-Z]\w*\.)*)([A-Z]\w*)\b(?!\s*\.\.\.)"
+        )
+    else:
+        fn_iter = re.finditer(
+            r"\bfun\s+(?:<[^>]*>\s+)?(?:(?:[A-Z]\w*(?:<[^>]*>)?\??\.)+)?\w+(?:<[^>]*>)?\s*\(",
+            cleaned,
+        )
+        # Skip `vararg` parameters: their runtime type inside the body is Array<out T>, not T.
+        # Skip Kotlin receiver function types (`Loan.() -> Unit`): not a value of type `Loan`.
+        param_re = re.compile(
+            r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
+            r"(?!vararg\b)(?:(?:noinline|crossinline|val|var)\s+)*"
+            r"(\w+)\s*:\s*((?:[A-Z]\w*\.)*)([A-Z]\w*)\b(?!\s*(?:<[^>]*>)?\??\s*\.\s*\()"
+        )
+    for match in fn_iter:
+        param_text, after_parens = _decl_balanced(cleaned, match.end() - 1)
+        body_range = find_body_range(after_parens)
+        if body_range is None:
+            continue
+        b_start, b_end = body_range
+        for part in _decl_split_top(param_text):
+            parsed = param_re.match(part)
+            if parsed:
+                qual = parsed.group(2).rstrip(".").split(".")[-1] if parsed.group(2) else None
+                bindings.append(
+                    (b_start, b_end, match.start(), parsed.group(1), (qual, parsed.group(3)), 1)
+                )
+
+    # 2. Kotlin primary constructor properties scoped to their class body.
+    if lang == "kotlin":
+        for match in re.finditer(r"\b(?:class|object)\s+" + _DECL_KOTLIN_DECL_NAME, cleaned):
+            open_paren = _decl_match_kotlin_primary_ctor(cleaned, match.end())
+            if open_paren is None:
+                continue
+            param_text, after_parens = _decl_balanced(cleaned, open_paren)
+            body_range = find_body_range(after_parens)
+            if body_range is None:
+                continue
+            b_start, b_end = body_range
+            for part in _decl_split_top(param_text):
+                parsed = re.match(
+                    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
+                    r"(?:(?:public|private|internal|protected|override)\s+)*"
+                    r"(?!vararg\b)(?:val|var)\s+(\w+)\s*:\s*((?:[A-Z]\w*\.)*)([A-Z]\w*)\b(?!\s*(?:<[^>]*>)?\??\s*\.\s*\()",
+                    part,
+                )
+                if parsed:
+                    qual = parsed.group(2).rstrip(".").split(".")[-1] if parsed.group(2) else None
+                    bindings.append(
+                        (b_start, b_end, match.start(), parsed.group(1), (qual, parsed.group(3)), 1)
+                    )
+
+    # 3. Properties and typed/ctor locals outside parameter lists, scoped to enclosing { ... }.
+    if lang == "swift":
+        typed_re = (
+            r"\b(?:let|var)\s+(\w+)\s*:\s*(?:(?:some|any|weak|unowned)\s+)*"
+            r"((?:[A-Z]\w*\.)*)([A-Z]\w*)"
+        )
+        ctor_re = r"\b(?:let|var)\s+(\w+)\s*=\s*((?:[A-Z]\w*\.)*)([A-Z]\w*)\s*\("
+    else:
+        typed_re = r"\b(?:val|var)\s+(\w+)\s*:\s*((?:[A-Z]\w*\.)*)([A-Z]\w*)\b(?!\s*(?:<[^>]*>)?\??\s*\.\s*\()"
+        ctor_re = r"\b(?:val|var)\s+(\w+)\s*=\s*((?:[A-Z]\w*\.)*)([A-Z]\w*)\s*\("
+    for match in re.finditer(typed_re, cleaned):
+        if inside_paren(match.start()):
+            continue
+        start, end = enclosing_brace(match.start())
+        qual = match.group(2).rstrip(".").split(".")[-1] if match.group(2) else None
+        bindings.append((start, end, match.start(), match.group(1), (qual, match.group(3)), 1))
+    for match in re.finditer(ctor_re, cleaned):
+        if inside_paren(match.start()):
+            continue
+        start, end = enclosing_brace(match.start())
+        qual = match.group(2).rstrip(".").split(".")[-1] if match.group(2) else None
+        bindings.append((start, end, match.start(), match.group(1), (qual, match.group(3)), 0))
+
+    # 4. Kotlin smart-casts: `when (x) { is Sub -> ... }` and `if (x is Sub) { ... }`.
+    if lang == "kotlin":
+        for match in re.finditer(r"\bwhen\s*\(", cleaned):
+            subj, after_parens = _decl_balanced(cleaned, match.end() - 1)
+            rest = cleaned[after_parens:]
+            brace_rel = len(rest) - len(rest.lstrip())
+            brace_pos = after_parens + brace_rel
+            if brace_pos >= len(cleaned) or cleaned[brace_pos] != "{":
+                continue
+            m_var = re.match(r"^\s*(?:(?:val|var)\s+([a-z_]\w*)\s*=|([a-z_]\w*)\s*$)", subj)
+            if not m_var:
+                continue
+            var_name = m_var.group(1) or m_var.group(2)
+            _, opened, ended = _decl_brace_body(cleaned, brace_pos)
+            if opened is None or ended is None:
+                continue
+            arrows = []
+            bd = pd = sd = 0
+            i = opened + 1
+            limit = ended - 1
+            while i < limit:
+                ch = cleaned[i]
+                if ch == "{":
+                    bd += 1
+                elif ch == "}" and bd > 0:
+                    bd -= 1
+                elif ch == "(":
+                    pd += 1
+                elif ch == ")" and pd > 0:
+                    pd -= 1
+                elif ch == "[":
+                    sd += 1
+                elif ch == "]" and sd > 0:
+                    sd -= 1
+                elif bd == 0 and pd == 0 and sd == 0 and cleaned[i:i + 2] == "->":
+                    arrows.append(i)
+                    i += 2
+                    continue
+                i += 1
+            guard_starts = []
+            for arrow in arrows:
+                nl = cleaned.rfind("\n", opened + 1, arrow)
+                semi = cleaned.rfind(";", opened + 1, arrow)
+                guard_starts.append(max(opened + 1, nl + 1, semi + 1))
+            for idx_a, arrow in enumerate(arrows):
+                guard = cleaned[guard_starts[idx_a]:arrow].strip()
+                m_is = re.match(r"^is\s+((?:[A-Z]\w*\.)*)([A-Z]\w*)$", guard)
+                if m_is:
+                    qual = m_is.group(1).rstrip(".").split(".")[-1] if m_is.group(1) else None
+                    branch_end = guard_starts[idx_a + 1] if idx_a + 1 < len(arrows) else limit
+                    bindings.append(
+                        (arrow + 2, branch_end, arrow, var_name, (qual, m_is.group(2)), 2)
+                    )
+        for match in re.finditer(
+            r"\bif\s*\(\s*([a-z_]\w*)\s+is\s+((?:[A-Z]\w*\.)*)([A-Z]\w*)\s*\)\s*\{",
+            cleaned,
+        ):
+            _, opened, ended = _decl_brace_body(cleaned, match.end() - 1)
+            if opened is not None and ended is not None:
+                qual = match.group(2).rstrip(".").split(".")[-1] if match.group(2) else None
+                bindings.append(
+                    (opened, ended, match.start(), match.group(1), (qual, match.group(3)), 2)
+                )
+
+    return bindings
+
+
+def _decl_resolve_receiver(bindings, receiver, pos):
+    best = None
+    for start, end, decl_pos, name, type_name, prio in bindings:
+        if name != receiver or not (start <= pos < end):
+            continue
+        span = end - start
+        before = 1 if decl_pos <= pos else 0
+        key = (-span, prio, before, decl_pos if before else -decl_pos)
+        if best is None or key > best[0]:
+            best = (key, type_name)
+    return best[1] if best is not None else None
+
+
+def _decl_finding_text(finding):
+    if finding["kind"] in ("allow-list", "scan-error"):
+        return finding["context"]
+    if finding.get("message"):
+        return "%s:%d: %s" % (finding["file"], finding["line"], finding["message"])
+    if finding["kind"] == "K1":
+        return "%s:%d: K1 undeclared type `%s` (%s)" % (
+            finding["file"], finding["line"], finding["name"], finding["context"]
+        )
+    if finding["kind"] == "K2":
+        return "%s:%d: K2 %s does not implement `%s`" % (
+            finding["file"], finding["line"], finding["context"], finding["name"]
+        )
+    return "%s:%d: K3 %s does not name `%s`" % (
+        finding["file"], finding["line"], finding["context"], finding["name"]
+    )
+
+
+def check_declarations(ctx):
+    """Check 19: every type, conformance, constructor label and member names a declaration.
+
+    K1 reads every type position of every code snippet in a target's code structures and
+    design rules and requires the name to be declared by a code-structure template of that
+    target or of a target it may depend on (for _cross_target, only the targets its rule's
+    [metadata].binds names), by _cross_target's contract folder structures, by
+    the stack's worked-example product data whose [data] rule generates it, by the binding
+    names a host SDK target generates from rust-sdk's UniFFI templates (Kotlin `XError` is
+    `XException`, Swift keeps `XError`) or react-web's generated staff types from
+    rust-backend's presentation templates, or by stack/scripts/declarations_allow.toml. A
+    static call on a PascalCase type (`X.member(`, with optional generic arguments before the
+    call) is a use of `X` in Swift, Kotlin, TypeScript and Python; a TypeScript namespace import
+    (`import * as X`) and a Python module import (`import X`, `import a.b as X`) bind a module,
+    never a type position. A code key's value is scanned as the target's language when code
+    surrounds a fenced sample; a Python module-level alias (`type X`, `X: TypeAlias`,
+    `X = NewType/Literal/Annotated[...]` or a generic type) is a declaration, while an ordinary
+    value assignment is not. A capitalised Kotlin `fun Name(` is a callable declaration: it
+    resolves a call and an import, never a type position or a constructor label. K2 compares a
+    conforming class/struct/actor with the protocol/interface it names. K3 checks Kotlin named
+    arguments and Swift labels against the declared initialiser, and a member access against the
+    type of a parameter, property or typed let/val. Wrong examples are excluded; excerpts are
+    exempt from K2 only; a {token} placeholder becomes `Placeholder` and is skipped. Any finding
+    fails the check; --all also lists one `source:` line per accepted name.
+    """
+    result = Result("declarations")
+    try:
+        findings, stats = _decl_scan(ctx)
+    except Exception as exc:  # a checker fault is content, not a traceback for the reader
+        result.failures.append(
+            "%s: check 19 could not scan: %s" % (DECLARATIONS_ALLOW_FILE, exc)
+        )
+        result.summary = "scan failed"
+        return result
+    # A malformed allow file is a checker input error and an unreadable source file is a scan
+    # failure: every finding fails the check, so both are printed with the rest.
+    result.failures = [_decl_finding_text(finding) for finding in findings]
+    result.summary = "%s in %s over %s (K1 %d, K2 %d, K3 %d)" % (
+        plural(len(findings), "finding"), plural(len(stats["per_target"]), "target"),
+        plural(stats["scanned"], "code snippet"),
+        stats["kinds"]["K1"], stats["kinds"]["K2"], stats["kinds"]["K3"],
+    )
+    if stats["allow_groups"]:
+        languages = sum(1 for group in stats["allow_groups"] if group[0] == "language")
+        targets_used = sum(1 for group in stats["allow_groups"] if group[0] == "target")
+        result.notes.append(
+            "allow list: %s, %s (%d language, %d target); %s allowed for the %d targets" % (
+                plural(len(stats["allow_groups"]), "group"),
+                plural(sum(group[3] for group in stats["allow_groups"]), "name"),
+                languages, targets_used, plural(stats["allow_names"], "name"),
+                len(stats["per_target"]) or len(ctx.targets),
+            )
+        )
+    accepted = stats.get("accepted", {})
+    if accepted:
+        by_kind = {}
+        for key, count in accepted.items():
+            kind = key[3]
+            by_kind[kind] = by_kind.get(kind, 0) + count
+        result.notes.append(
+            "declaration sources: %s across %s (%s)" % (
+                plural(sum(accepted.values()), "accepted type use"),
+                plural(len(accepted), "name-and-source row"),
+                ", ".join("%s %d" % (kind, by_kind.get(kind, 0))
+                          for kind in ("template", "contract", "data", "allow")),
+            )
+        )
+        if DECLARATIONS_SHOW_ACCEPTED:
+            for key in sorted(accepted):
+                target, name, lang, kind, detail = key
+                result.notes.append(
+                    "source: %s %s/%s <- %s %s (%d uses)" % (
+                        target, name, lang, kind, detail, accepted[key],
+                    )
+                )
+    for target in ctx.targets:
+        counts = stats["per_target"].get(target, {})
+        total = sum(counts.values())
+        result.notes.append(
+            "%s: %s (K1 %d, K2 %d, K3 %d)" % (
+                target, plural(total, "finding"), counts.get("K1", 0), counts.get("K2", 0),
+                counts.get("K3", 0),
+            )
+        )
+    result.notes.append(
+        "scanned %s in %s; skipped %s, %s, %s and %s; %s exempt from K2; %s expanded to Placeholder" % (
+            plural(stats["scanned"], "snippet"),
+            plural(stats["snippets"], "snippet read"),
+            plural(stats["prose"], "prose string"),
+            plural(stats["manifests"], "manifest"),
+            plural(stats["noncode_fences"], "non-code fence"),
+            plural(stats["wrong"], "wrong example"),
+            plural(stats["excerpt"], "excerpt"),
+            plural(stats["placeholders"], "placeholder token"),
+        )
+    )
+    result.notes.append(
+        "K2: %s checked, %s skipped; K3: %s constructor calls checked, %s skipped; "
+        "%s member accesses checked, %s skipped" % (
+            stats["k2_checked"], stats["k2_skipped"], stats["k3_ctor_checked"],
+            stats["k3_ctor_skipped"], stats["k3_member_checked"], stats["k3_member_skipped"],
+        )
+    )
+    return result
+
+
+def binds_report(ctx, target):
+    """Print every scope that binds target, every exclusion of it, and the coverage it owes."""
+    if ctx.registry is None:
+        state = (
+            "does not parse or has no [targets] table" if ctx.path(REGISTRY_FILE).is_file()
+            else "is not generated yet (generation step 1)"
+        )
+        sys.stderr.write("check_config.py --binds: the target registry %s %s\n" % (REGISTRY_FILE, state))
+        return 2
+    if target not in ctx.registry:
+        sys.stderr.write(
+            "check_config.py --binds: %s is not a registered target (registered: %s)\n"
+            % (target, ", ".join(ctx.registry))
+        )
+        return 2
+    bound, excluded = [], []
+    for path, data in ctx.tomls_under(ARBITER + "/design-rules/"):
+        metadata = data.get("metadata")
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("rule_id"), str):
+            continue
+        body = {key: value for key, value in data.items() if key != "metadata"}
+        scopes = [("[metadata]", metadata)] + [("[%s]" % label, table) for _, label, table in scope_tables(body)]
+        for label, table in scopes:
+            name = "%s %s (%s)" % (ctx.rel(path), label, metadata["rule_id"])
+            binds, excludes = table.get("binds"), table.get("excludes")
+            if isinstance(binds, list) and target in binds:
+                bound.append(name)
+            elif isinstance(excludes, dict) and target in excludes:
+                excluded.append("%s: %s" % (name, excludes[target]))
+    owed = []
+    languages = str_list(row_field(ctx.registry[target], "languages")) or []
+    for relative in COVERAGE_FILES:
+        path = ctx.path(relative)
+        data = ctx.toml.get(path)
+        coverage = data.get("coverage") if isinstance(data, dict) else None
+        if not isinstance(coverage, dict):
+            continue
+        _, binds, _ = coverage_languages(ctx, path, data, coverage)
+        if binds and target in binds:
+            owed.append("%s [%s]: %s" % (relative, coverage.get("table"), ", ".join(languages) or "no language"))
+    row = ctx.registry[target]
+    print("check_config.py --binds %s (registry: %s)" % (target, REGISTRY_FILE))
+    print(
+        "status %s; roots %s; languages %s; builds %s"
+        % (
+            row_field(row, "status"),
+            ", ".join(str_list(row_field(row, "roots")) or []),
+            ", ".join(languages),
+            ", ".join(str_list(row_field(row, "builds")) or []),
+        )
+    )
+    for title, items in (
+        ("bound by", bound),
+        ("excluded from", excluded),
+        ("coverage cells owed (a cell per row, or a table, for each language)", owed),
+    ):
+        print()
+        print("%s (%d):" % (title, len(items)))
+        print_list(items, "", 0)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+
+CHECKS = (
+    check_toml_parse,
+    check_citations,
+    check_comment_refs,
+    check_rule_ids,
+    check_compliance_rows,
+    check_literal_names,
+    check_includes,
+    check_mirrors,
+    check_registry,
+    check_scopes,
+    check_product_words,
+    check_manifest,
+    check_ledger,
+    check_data_refs,
+    check_overrides,
+    check_confirm_markers,
+    check_fill_markers,
+    check_examples,
+    check_declarations,
+)
+
+
+def print_list(items, prefix, limit):
+    shown = items if limit == 0 else items[:limit]
+    for item in shown:
+        print("        %s%s" % (prefix, item))
+    if len(items) > len(shown):
+        print("        ... %d more (run with --all to list every one)" % (len(items) - len(shown)))
+
+
+def inventory(ctx, target):
+    counts = []
+    files = ctx.by_top.get(target, [])
+    for sub in SUBFOLDERS:
+        prefix = target + "/" + sub + "/"
+        counts.append("%s %d" % (sub, sum(1 for p in files if ctx.rel(p).startswith(prefix))))
+    other = sum(1 for p in files if ctx.rel(p).split("/")[1] not in SUBFOLDERS)
+    if other:
+        counts.append("other %d" % other)
+    return "%s %s (%s)" % (target, plural(len(files), "file"), ", ".join(counts))
+
+
+APP_FILE_NAME = re.compile(
+    r"(?<![A-Za-z0-9_.-])((?:%s|%s)/[A-Za-z0-9_./-]+\.(?:toml|json|md|txt|ya?ml|kts?|rs|swift|py|sh))"
+    % (CONFIG_DIR, PRODUCT_DIR)
+)
+
+
+def failure_app_file(message):
+    """The first app file a failure message names, or None.
+
+    Check 14 prefixes a failure with the stack rule but names the product data file in the
+    body, so prefer a config/ or product/ path anywhere in the message; a plan or stack path
+    does not map to a step."""
+    for match in APP_FILE_NAME.finditer(message):
+        value = match.group(1)
+        if value.split("/", 1)[0] in (CONFIG_DIR, PRODUCT_DIR):
+            return value
+    return None
+
+
+def todo_report(ctx):
+    """Print the fill list, then every check failure by step; return the --todo exit status.
+
+    The fill list is the plan's own order: missing copies, live [fill] lines and the delete
+    items an unlisted target makes necessary, for the targets product/product.toml [targets]
+    active names. A step whose needs_targets are all absent is not filled: each existing app
+    copy it owns is one `delete: <file> (its target <id> is not listed)` item. Inside a step
+    that runs, the lines of a per-target sample block whose target is not listed are skipped
+    and reported as one `delete: <file>:<first>-<last> sample for unlisted target <id>` item.
+    A path whose real path leaves the app root is an `outside:` item and is never read.
+
+    The checks are the real ones, all 19 (checks 18 and 19 included), so --todo exits 0 only when the
+    full run passes. A failure naming an app file is printed under that file's step; everything
+    else, checks 18 and 19 included, goes under "other checks". The summary says how many of the
+    19 checks passed. Only a usage error exits 2; a TOML parse error in the app is check 1 content.
+    """
+    problems = []
+    steps = onboarding_steps(ctx, problems)
+    if problems:
+        for problem in problems:
+            sys.stderr.write("check_config.py --todo: %s\n" % problem)
+        return 2
+    active = product_active_targets(ctx)
+    steps_by_file = {
+        relative: step["step"] for step in steps for relative in step["files"]
+    }
+    companion_step = steps_by_file.get("product/_blueprints/_template.md")
+    items = 0
+    steps_with_work = 0
+    ran_steps = 0
+    fill_keys = set()
+    # Lines covered by a delete item (a skipped step's file, or a sample block for an unlisted
+    # target). Check 17 still fails them, but the delete item already reports the work once.
+    deleted_files = set()
+    deleted_lines = set()
+    fill_by_step = {}
+    for step in steps:
+        needs = set(step["needs_targets"])
+        if needs and active is not None and not (needs & active):
+            remaining = []
+            for relative in step["files"]:
+                if relative.endswith(".gitkeep") or relative in TEMPLATE_SCAFFOLDS:
+                    continue
+                path = ctx.path(relative)
+                if not path.is_file():
+                    continue
+                remaining.append(
+                    "delete: %s (its targets %s are not listed)"
+                    % (relative, ", ".join(step["needs_targets"]))
+                    if len(step["needs_targets"]) > 1
+                    else "delete: %s (its target %s is not listed)"
+                    % (relative, step["needs_targets"][0])
+                )
+                deleted_files.add(relative)
+            if remaining:
+                fill_by_step[step["step"]] = (step, remaining)
+                steps_with_work += 1
+                items += len(remaining)
+            continue
+        ran_steps += 1
+        remaining = []
+        for relative in step["files"]:
+            path = ctx.path(relative)
+            scaffold = relative.endswith(".gitkeep") or relative in TEMPLATE_SCAFFOLDS
+            if not realpath_inside(path, ctx.app_root_str):
+                if not scaffold:
+                    remaining.append(
+                        "outside: %s (its real path leaves the app root)" % relative
+                    )
+                continue
+            if not path.is_file() or os.path.islink(str(path)):
+                if not scaffold:
+                    remaining.append("missing: " + relative)
+                continue
+            text = read_text(path)
+            if text is None:
+                if not scaffold:
+                    remaining.append("missing: " + relative + " (not UTF-8 text)")
+                continue
+            lines = text.splitlines()
+            covered = set()
+            # Last block first, so deleting the printed ranges in order never shifts a later one.
+            for target, first, last in reversed(sample_blocks(lines)):
+                if active is None or target in active:
+                    continue
+                remaining.append(
+                    "delete: %s:%d-%d sample for unlisted target %s"
+                    % (relative, first, last, target)
+                )
+                covered.update(range(first, last + 1))
+                deleted_lines.update((relative, number) for number in range(first, last + 1))
+            for number, line in enumerate(lines, 1):
+                if number in covered:
+                    continue
+                if FILL_MARKER.search(line):
+                    fill_keys.add((relative, number))
+                    remaining.append("%s:%d: %s" % (relative, number, line.strip()[:120]))
+        if remaining:
+            fill_by_step[step["step"]] = (step, remaining)
+            steps_with_work += 1
+            items += len(remaining)
+
+    print("check_config.py --todo: fill order, app root %s" % ctx.app_root)
+    for number in sorted(fill_by_step):
+        step, remaining = fill_by_step[number]
+        print("step %d  %s" % (step["step"], step["title"]))
+        for line in remaining:
+            print("  " + line)
+    if not items:
+        print("fill order: nothing left in %s" % plural(ran_steps, "step"))
+
+    checks = list(CHECKS)
+    results = [(check.__name__, check(ctx)) for check in checks]
+    by_step = {}
+    other = []
+    for name, result in results:
+        for message in result.failures:
+            relative = failure_app_file(message)
+            matched = re.match(r"^([^:]+):(\d+):", message)
+            if name == "check_fill_markers" and matched is not None:
+                key = (matched.group(1), int(matched.group(2)))
+                if key in fill_keys or key in deleted_lines:
+                    # Already part of the fill list or a delete item; one item, not two.
+                    continue
+                if matched.group(1) in deleted_files:
+                    continue
+            line = "%s: %s" % (name.replace("check_", "").replace("_", "-"), message)
+            if name == "check_examples":
+                # Check 18 names the example's own app file; that file belongs to no step of
+                # this app's plan, so every check-18 failure goes under "other checks".
+                step_number = None
+            elif relative is not None and relative.startswith("product/_blueprints/"):
+                # A missing or broken companion is the companion step's work, whichever target
+                # it belongs to; the scaffold is the only file the plan can list by name.
+                step_number = companion_step
+            elif relative is not None:
+                step_number = steps_by_file.get(relative)
+            else:
+                step_number = None
+            if step_number is not None:
+                by_step.setdefault(step_number, []).append(line)
+            else:
+                other.append(line)
+
+    if by_step or other:
+        print()
+        print("check failures:")
+        for number in sorted(by_step):
+            step = next(step for step in steps if step["step"] == number)
+            print("step %d  %s" % (number, step["title"]))
+            for line in by_step[number]:
+                print("  " + line)
+        if other:
+            print("other checks:")
+            for line in other:
+                print("  " + line)
+
+    failed = [name for name, result in results if not result.passed]
+    passed = len(results) - len(failed)
+    if items or failed:
+        parts = []
+        if items:
+            parts.append("%s left in %s" % (plural(items, "item"), plural(steps_with_work, "step")))
+        else:
+            parts.append("no fill left")
+        summary = "%d of %d checks passed" % (passed, len(results))
+        if failed:
+            summary += " (failed: %s)" % ", ".join(
+                name.replace("check_", "") for name in failed
+            )
+        parts.append(summary)
+        print("todo: " + "; ".join(parts))
+        return 1
+    print(
+        "todo: nothing left (%s, %s; %d of %d checks passed)"
+        % (
+            plural(ran_steps, "step"),
+            plural(len(template_files(ctx)), "template file"),
+            passed,
+            len(results),
+        )
+    )
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="check_config.py",
+        description="Run the mechanical acceptance checks of the code-generation config "
+        "(stack/_blueprints/GENERATION.md section 7). Read-only.",
+    )
+    parser.add_argument(
+        "--config-root",
+        type=Path,
+        default=None,
+        help="the .code-generation-config folder (default: --app-root when --stack-root is set, "
+        "otherwise the layout-aware folder above this script)",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="list every finding (default: the first %d per check)" % DEFAULT_LIMIT,
+    )
+    parser.add_argument(
+        "--app-root",
+        type=Path,
+        metavar="PATH",
+        help="read config/ and product/ from PATH instead of the config root; stack/ still comes "
+        "from --config-root (or --stack-root). PATH may live outside the config root (the worked "
+        "example is a folder under stack/examples/)",
+    )
+    parser.add_argument(
+        "--stack-root",
+        type=Path,
+        metavar="PATH",
+        help="read the reusable stack directly from PATH instead of <config-root>/stack/ "
+        "(used by the hachi CLI for shared versioned cache directories and HACHI_LOCAL_PATH, S-67)",
+    )
+    parser.add_argument(
+        "--todo",
+        action="store_true",
+        help="print the fill order (missing template copies, live [fill] markers and the delete "
+        "items for unlisted targets), then run all 19 checks and print every failure under the "
+        "step of the app file it names; exit 0 only when no fill is left and the full run passes",
+    )
+    parser.add_argument(
+        "--binds",
+        metavar="ID",
+        help="instead of the checks, print every scope that binds the registered target ID, every "
+        "exclusion of it with its reason, and the coverage cells it owes",
+    )
+    args = parser.parse_args(argv)
+    global DECLARATIONS_SHOW_ACCEPTED
+    DECLARATIONS_SHOW_ACCEPTED = bool(args.all)
+    if args.todo and args.binds is not None:
+        parser.error("--todo and --binds are mutually exclusive")
+    stack_root = (
+        Path(os.path.abspath(str(args.stack_root))) if args.stack_root is not None else None
+    )
+    if args.config_root is not None:
+        config_root = Path(os.path.abspath(str(args.config_root)))
+    elif stack_root is not None and args.app_root is not None:
+        config_root = Path(os.path.abspath(str(args.app_root)))
+    else:
+        config_root = Path(os.path.abspath(str(script_config_root())))
+    app_root = (
+        Path(os.path.abspath(str(args.app_root))) if args.app_root is not None else config_root
+    )
+    if not (app_root / CONFIG_DIR / "project.toml").is_file():
+        where = "an app root" if app_root != config_root else "a config root"
+        sys.stderr.write(
+            "check_config.py: %s is not %s (no config/project.toml)\n" % (app_root, where)
+        )
+        return 2
+    effective_stack = stack_root if stack_root is not None else (config_root / STACK_DIR)
+    if not effective_stack.is_dir():
+        if stack_root is not None:
+            sys.stderr.write(
+                "check_config.py: %s is not a stack root (directory missing)\n" % stack_root
+            )
+        else:
+            sys.stderr.write(
+                "check_config.py: %s is not a config root (no stack/)\n" % config_root
+            )
+        return 2
+    limit = 0 if args.all else DEFAULT_LIMIT
+
+    ctx = Context(config_root, app_root=app_root, stack_root=stack_root)
+    if args.binds is not None:
+        return binds_report(ctx, args.binds)
+    if args.todo:
+        print("check_config.py --todo: config root %s" % config_root)
+        if ctx.split_app_root:
+            print("check_config.py --todo: app root %s" % ctx.app_root)
+        return todo_report(ctx)
+    generated = ctx.generated_targets()
+    waiting = [t for t in ctx.targets if not ctx.generated[t]]
+    print("check_config.py: config root %s" % config_root)
+    if ctx.split_app_root:
+        print("check_config.py: app root %s" % ctx.app_root)
+    print(
+        "targets (%s): generated: %s"
+        % ("registry" if ctx.registry is not None else "built-in list", ", ".join(generated) or "none")
+    )
+    if waiting:
+        print("targets: not generated yet: %s" % ", ".join(waiting))
+    if ctx.later_targets():
+        print("targets: registered for later: %s" % ", ".join(ctx.later_targets()))
+    for target in generated:
+        print("inventory: %s" % inventory(ctx, target))
+    print()
+
+    results = [check(ctx) for check in CHECKS]
+    for result in results:
+        print("%s  %-15s  %s" % ("PASS" if result.passed else "FAIL", result.name, result.summary))
+        print_list(result.failures, "- ", limit)
+        print_list(result.findings, "finding: ", limit)
+        print_list(result.pending, "pending: ", limit)
+        print_list(result.notes, "note: ", 0)
+
+    failed = [r.name for r in results if not r.passed]
+    print()
+    if failed:
+        print("result: FAIL (%d of %d checks failed: %s)" % (len(failed), len(results), ", ".join(failed)))
+        return 1
+    print("result: PASS (%d checks passed)" % len(results))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

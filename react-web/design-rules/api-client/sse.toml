@@ -1,0 +1,203 @@
+# ============================================================
+# DESIGN RULE: The SSE reader
+# ============================================================
+# Path: packages/api-client/src/sse/ (react-web.md section 10.4; L-153 decided). One in-repo
+# text/event-stream parser over a fetch ReadableStream, with Authorization and no EventSource, no
+# ticket query parameter and no polling. Reconnect refetches by cursor before trusting the stream.
+# Source: react-web.md section 10.4, section 9.1; DECISIONS L-153.
+
+[metadata]
+rule_id = "api-sse"
+layer = "packages"
+category = "api-client"
+severity = "error"
+applies_to = ["packages"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; the wire rule is cited by path"
+rust-backend = "section 9.3: web/ is a browser client; the backend serves the stream"
+rust-sdk = "L-149: the device's WebSocket is rust-sdk's; the browser does not use one"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "Fetch-streamed SSE with one parser, refetch-on-reconnect"
+description = """
+The reader calls fetch(url, { headers: { Authorization, Accept: 'text/event-stream',
+X-Correlation-Id }, signal }) and pipes response.body through TextDecoderStream and an in-repo
+parser of the fields event, data, id and retry; comment lines are keep-alives and are not
+yielded. It yields SseEvent values parsed into the generated StaffEvent or user-event union,
+keeping Unknown. EventSource is forbidden because it cannot set Authorization; a token never
+appears in the query. On every connect and reconnect the app refetches the queue and the open
+loan's messages by cursor before trusting the stream. The stream is aborted on sign-out, route
+leave and pagehide; one per tab.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/auth.toml",
+  "../_cross_cutting/observability.toml",
+  "retries.toml",
+]
+
+[sse_rules]
+transport = "fetch + ReadableStream only; EventSource, a polyfill and a WebSocket are forbidden."
+headers = "Authorization: Bearer from the Session, Accept: text/event-stream, X-Correlation-Id; no cookie and no ticket query parameter."
+parser = "Parse event, data, id and retry; a comment line is a keep-alive and is not yielded; a multi-line data field joins with a newline."
+chunks = "The parser ends a line at LF, CRLF or a lone CR as soon as the terminator arrives (a CR that ends one chunk suppresses an LF that starts the next, so `data: ok\\r\\r` dispatches at once), holds the unfinished line and frame across chunk boundaries, bounds each unfinished frame at MAX_SSE_FRAME_BYTES on its own, discards a comment line until its line ending without buffering or counting it (so a comment of any length is skipped alike in one chunk or split before its newline), so the result never depends on the network's chunking, and never lets a cancel failure in finally replace the original error or the caller's abort."
+events = "Parse the data JSON into the generated union; an unknown type is the union's Unknown member, is logged by type in development and does not stop the stream."
+plan_updates = "The user-event union includes `plan_updated`. Its payload is the task id only (`task_id`), never a PlanProgress, a step, a label or a revision: on that event the consumer refetches `PATH_TASK_PLAN` for the task and replaces the cached progress. The event is a hint, so a missed frame still converges; no consumer waits for the frame before rendering. The web progress view and the kotlin-app progress screen render the refetched progress in their own slices; no progress component is invented here."
+reconnect = "Jittered backoff with a cap and a maximum of eight consecutive failed connections; a connection counts as successful only once it delivers a data event, so an answer that ends before one (an empty body, an immediate EOF) is a failed attempt, and the first connection is tracked apart from that count for its correlation id. A server delay longer than the platform timer limit (2_147_483_647 ms) is chained in cancellable steps, never cut short. useLoanStream refetches the queue and the open loan's messages by cursor before every connect. Any 4xx except 429 RATE_LIMITED is terminal for the subscription and never reconnects; 429 honours Retry-After and server SSE retry: hints (parsed only from pure ASCII digits), and a 401 UNAUTHENTICATED or TOKEN_EXPIRED has already called ApiClientOptions.onUnauthorized inside openStream before the ApiError is thrown."
+abort = "Abort on sign-out, route leave and pagehide; one stream per tab and one per open loan view. The reader cancels a pending read when the signal aborts and checks the signal again before every yield, so no buffered event is delivered after the abort. The features/stream useLoanStream hook owns the controller and registers pagehide and route-leave cleanup."
+correlation = "One correlation id per stream subscription, refreshed on a reconnect; it is not per frame."
+no_polling = "No setInterval poll and no hidden fallback; a stream failure shows the reconnect state."
+
+[enforcement]
+test = "the parser test splits a frame across chunks, joins a multi-line data field, ignores a comment, handles CRLF, a lone CR (also split from its LF across chunks) and an unknown type, delivers two frames identically in one chunk or two, bounds each unfinished frame, skips a comment over MAX_SSE_FRAME_BYTES identically whether or not a chunk ends before its newline, and keeps the original abort when cancel fails, ends an idle read on abort and yields nothing after it, and reports a failed body as ApiError.network(); the hook test stops after eight empty answers and waits out a 30-day retry hint; a plan_updated frame carries only task_id and triggers exactly one PATH_TASK_PLAN refetch."
+e2e = "stream-reconnect.spec.ts drops the stream, asserts the refetch and that no row duplicates."
+review = "EventSource, a token in the URL, a polling fallback or a missing abort is blocking; a plan_updated handler that reads progress from the frame instead of refetching PATH_TASK_PLAN is blocking."
+
+[quick_check]
+check = """
+- Is the transport fetch + ReadableStream with Authorization?
+- Is there no EventSource, no ticket query parameter and no WebSocket?
+- Does the parser handle chunk boundaries, multi-line data and keep-alives?
+- Does a reconnect refetch by cursor before trusting the stream?
+- Does plan_updated carry only task_id, with PATH_TASK_PLAN refetched on receipt?
+- Does a 4xx (except 429 RATE_LIMITED) stop the subscription, with onUnauthorized already called on
+  a session 401?
+- Is each unfinished frame bounded on its own and is the finally non-masking?
+- Is the stream aborted on sign-out, route leave and pagehide?
+"""
+
+[example]
+code = '''
+// packages/api-client/src/sse/readEventStream.ts (parseFrame: the field parser beside it)
+const MAX_SSE_FRAME_BYTES = 1_048_576;
+const LINE_BREAK = /\r\n|\r|\n/g;
+const CARRIAGE_RETURN = "\r";
+const LINE_FEED = "\n";
+const COMMENT_PREFIX = ":";
+
+export async function* readEventStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): AsyncGenerator<SseEvent> {
+  const reader = body
+    .pipeThrough(new TextDecoderStream() as TransformStream<Uint8Array, string>)
+    .getReader();
+  const cancelRead = (): void => {
+    reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", cancelRead, { once: true });
+  const encoder = new TextEncoder();
+  let fields: string[] = [];
+  let frameBytes = 0;
+  let pending = "";
+  let pendingBytes = 0;
+  let inComment = false;
+  let skipLineFeed = false;
+  try {
+    while (!signal.aborted) {
+      const chunk = await readChunk(reader, signal);
+      if (chunk === undefined || signal.aborted) {
+        return;
+      }
+      if (chunk === "") {
+        continue;
+      }
+      const text: string = skipLineFeed && chunk.startsWith(LINE_FEED) ? chunk.slice(1) : chunk;
+      skipLineFeed = text.endsWith(CARRIAGE_RETURN);
+      let start = 0;
+      for (const match of text.matchAll(LINE_BREAK)) {
+        const piece = text.slice(start, match.index);
+        start = match.index + match[0].length;
+        if (inComment || (pending === "" && piece.startsWith(COMMENT_PREFIX))) {
+          inComment = false;
+          continue;
+        }
+        const line = pending + piece;
+        const lineBytes = pendingBytes + encoder.encode(piece).byteLength;
+        pending = "";
+        pendingBytes = 0;
+        if (line !== "") {
+          frameBytes += lineBytes + 1;
+          if (frameBytes > MAX_SSE_FRAME_BYTES) {
+            throw ApiError.parse();
+          }
+          fields.push(line);
+          continue;
+        }
+        const event = parseFrame(fields);
+        fields = [];
+        frameBytes = 0;
+        if (event !== undefined) {
+          if (signal.aborted) {
+            return;
+          }
+          yield event;
+        }
+      }
+      const rest = text.slice(start);
+      if (inComment || (pending === "" && rest.startsWith(COMMENT_PREFIX))) {
+        inComment = true;
+        continue;
+      }
+      pending += rest;
+      pendingBytes += encoder.encode(rest).byteLength;
+      if (frameBytes + pendingBytes > MAX_SSE_FRAME_BYTES) {
+        throw ApiError.parse();
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", cancelRead);
+    try {
+      await reader.cancel();
+    } catch {
+      // The reader's failure must never replace the error or the caller's abort.
+    }
+  }
+}
+
+/** Reads one decoded chunk: undefined at the end or after an abort, `network` if the body fails. */
+async function readChunk(
+  reader: ReadableStreamDefaultReader<string>,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const result = await reader.read();
+    return result.done ? undefined : result.value;
+  } catch {
+    if (signal.aborted) {
+      return undefined;
+    }
+    throw ApiError.network();
+  }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.4",
+  "_cross_target design-rules/contracts/wire-contract.toml",
+  "retries.toml",
+]
+do = [
+  "use fetch with the Authorization header",
+  "parse the four fields and keep-alives",
+  "refetch by cursor on reconnect",
+]
+never = [
+  "use EventSource or a WebSocket",
+  "put a token in the query",
+  "poll on a timer",
+]

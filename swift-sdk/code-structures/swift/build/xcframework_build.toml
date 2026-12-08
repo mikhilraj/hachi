@@ -1,0 +1,271 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "xcframework_build"
+layer = "build"
+description = '''
+The `just build-sdk-ios` recipe turns the Rust core into one XCFramework that the SwiftPM package
+links as a binary target. It builds five targets: `aarch64-apple-ios` for the device,
+`aarch64-apple-ios-sim` and `x86_64-apple-ios` for the two simulator architectures, and
+`aarch64-apple-darwin` and `x86_64-apple-darwin` for the two macOS architectures. Each pair is
+merged with `lipo` into one fat archive, and `xcodebuild -create-xcframework` combines the device
+archive with the two merged archives. The result is `Artifacts/{Project}Core.xcframework`, holding
+the slices `ios-arm64`, `ios-arm64_x86_64-simulator` and `macos-arm64_x86_64` (S-5, S-19, S-26).
+
+The recipe exists because SwiftPM cannot compile Rust and cannot merge two architectures by
+itself. A binary target in `Package.swift` points at the built framework through a local path,
+so a debug build, a test run and CI all consume the same artefact. The framework is never
+committed: `Artifacts/`, `.build/`, `DerivedData/` and `*.xcresult` are git-ignored, and CI builds
+the framework before it runs the fixture test.
+
+The five triples come from `sdk/rust-toolchain.toml` and `generated/artefacts.toml [ios]`; the
+recipe reads that list and does not invent one. A missing triple fails at `cargo build`, not later
+at link time. CI starts from a clean `Artifacts/`. The fixture checks the linked core's API version,
+and `just check-drift` checks generated bindings before build. A UniFFI checksum mismatch traps in
+generated Swift initialization. The recipe is the supported way to produce a framework with the
+recorded triple list.
+
+The reference's six build-plugin classes have no Swift equivalent; this target replaces them with
+one recipe and a local binary target.
+'''
+swift_type = "recipe"
+file_pattern = "Justfile"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+
+[template]
+visibility = "public"
+declaration = "recipe"
+name_pattern = "build-sdk-ios"
+body = '''
+build-sdk-ios:
+    cd sdk && CMAKE_POLICY_VERSION_MINIMUM=3.5 IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p \
+        {project}-core --release --target aarch64-apple-ios
+    cd sdk && CMAKE_POLICY_VERSION_MINIMUM=3.5 IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p \
+        {project}-core --release --target aarch64-apple-ios-sim
+    cd sdk && CMAKE_POLICY_VERSION_MINIMUM=3.5 IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p \
+        {project}-core --release --target x86_64-apple-ios
+    cd sdk && CMAKE_POLICY_VERSION_MINIMUM=3.5 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build -p \
+        {project}-core --release --target aarch64-apple-darwin
+    cd sdk && CMAKE_POLICY_VERSION_MINIMUM=3.5 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build -p \
+        {project}-core --release --target x86_64-apple-darwin
+    mkdir -p ios/swift-sdk/Artifacts
+    mkdir -p sdk/target/ios-arm64_x86_64-simulator
+    lipo -create sdk/target/aarch64-apple-ios-sim/release/lib{project}_core.a \
+        sdk/target/x86_64-apple-ios/release/lib{project}_core.a -output \
+        sdk/target/ios-arm64_x86_64-simulator/lib{project}_core.a
+    mkdir -p sdk/target/macos-arm64_x86_64
+    lipo -create sdk/target/aarch64-apple-darwin/release/lib{project}_core.a \
+        sdk/target/x86_64-apple-darwin/release/lib{project}_core.a -output \
+        sdk/target/macos-arm64_x86_64/lib{project}_core.a
+    rm -rf ios/swift-sdk/Artifacts/{Project}Core.xcframework
+    xcodebuild -create-xcframework -library \
+        sdk/target/aarch64-apple-ios/release/lib{project}_core.a -library \
+        sdk/target/ios-arm64_x86_64-simulator/lib{project}_core.a -library \
+        sdk/target/macos-arm64_x86_64/lib{project}_core.a -output \
+        ios/swift-sdk/Artifacts/{Project}Core.xcframework
+    lipo -info sdk/target/aarch64-apple-ios/release/lib{project}_core.a
+    lipo -info sdk/target/ios-arm64_x86_64-simulator/lib{project}_core.a
+    lipo -info sdk/target/macos-arm64_x86_64/lib{project}_core.a
+'''
+notes = '''
+A recipe, not Swift source: one command per line, no hidden variable, and every path is relative
+to the repo root, because the recipe lives in the one root Justfile. The repeated `cd sdk &&`
+prefix is needed because each recipe line runs in a fresh shell; a bare `cd` on its own line would
+not persist. The output paths of the two merged archives are fixed, so the `xcodebuild` line can
+name them without a variable.
+
+The slices are `ios-arm64`, `ios-arm64_x86_64-simulator` and `macos-arm64_x86_64` (S-5, S-19,
+S-26).
+`Artifacts/` is git-ignored. The recipe does not strip the archive: the Rust profile already
+strips, and a second strip would invalidate the debug symbols CI uploads on failure. The recipe is
+idempotent for a given source revision: it removes the previous framework first, because
+`xcodebuild -create-xcframework` refuses an output directory that already exists.
+'''
+
+[conformances]
+required = []
+notes = '''
+Not applicable; this is a build recipe, not a type. The contracts it must satisfy are the slice
+names, the static-library archive shape and the local binary-target path. A recipe that emits a
+dynamic library, a single-architecture simulator slice or a framework outside `Artifacts/` breaks
+the link even though it runs without error.
+'''
+
+[steps]
+1 = "build the five triples"
+2 = "`lipo` the simulator pair and the macOS pair"
+3 = "`xcodebuild -create-xcframework`"
+4 = "the binary target links the local path"
+5 = "`lipo -info` proves each input has the expected architecture"
+6 = "`xcodebuild` writes `Info.plist` naming all three slices"
+7 = "CI caches `sdk/target/` by lockfile hash and rebuilds `Artifacts/` from scratch"
+8 = "the fixture test links the framework and reads the core version"
+
+[rules]
+never_committed = "the framework and the `.a` files are ignored"
+slices = "`ios-arm64`, `ios-arm64_x86_64-simulator` and `macos-arm64_x86_64` (S-5, S-19, S-26)"
+ci = "the `ios` job builds it before the fixture test"
+simulator_merge = "both simulator architectures go into one archive; two `-library` entries for the simulator fail `xcodebuild`"
+device_slice = "the device archive is never merged with a simulator archive; a fat device slice fails store validation"
+topology = "one static library and one XCFramework; no dylib, no embedded framework inside the package"
+link = "the binary target links by local path, with no checksum and no remote URL"
+cleanliness = "`Artifacts/`, `.build/`, `DerivedData/` and `*.xcresult` stay ignored; a committed framework is a review failure"
+drift = "the framework is not a drift-checked artefact; the bindings and headers are"
+failure_modes = "a missing target stops at `cargo build`, a wrong architecture stops at `lipo -info`, a duplicate slice stops at `xcodebuild`"
+
+[properties]
+visibility = "n/a"
+mutable_state = []
+
+notes = '''
+Not applicable. A recipe has no field and no stored state: every value is a path, a target triple or
+an argument on the command line. A version or a path stored in a variable would be a second source
+of truth beside `rust-toolchain.toml` and `generated/artefacts.toml`, so the recipe keeps none.
+'''
+
+[methods]
+
+notes = '''
+One entry point, `build-sdk-ios`. A helper recipe is allowed only when two callers need it, and it
+must stay private; today there is one caller, so the steps live in the one recipe.
+'''
+
+[[methods.common]]
+name = "build-sdk-ios"
+signature = "just build-sdk-ios"
+returns = "Artifacts/{Project}Core.xcframework"
+description = '''
+Builds the five Rust targets, merges the simulator pair and the macOS pair with `lipo`, and writes
+the XCFramework.
+The command exits non-zero on the first failed step, so a partial framework is never linked: the
+`xcodebuild` line is the last writer and it either replaces the output directory or leaves the old
+one untouched. It reads the target list from the toolchain file and the version from the core
+crate, and it writes nothing outside `sdk/target/` and `Artifacts/`.
+
+Run it after a Rust change, before `xcodebuild test`, and in CI before the fixture test. It is not
+needed for a Swift-only change: the binary target's path is stable and SwiftPM does not rebuild it.
+'''
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+    ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file"]
+notes = '''
+`file.toml` with the `xcframework_build` role; the recipe's `#` comments carry the same sections.
+The header names the role, the purpose, the provided steps, the layer, the bounded context, the
+SwiftPM target and the team, then the stakeholder lines. There is no `class.toml` or `method.toml`
+because a recipe declares neither. The `Steps` block repeats the numbered steps so a reader who
+opens the Justfile alone sees the order without the design rule.
+'''
+
+[examples]
+output_example = '''
+```console
+# Justfile (repo root)
+#
+# Created_on: 31st-Oct-2026
+# Created_by: Rusty
+# Related_tickets: N/A
+
+build-sdk-ios:
+    cd sdk && IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p {project}-core --release --target \
+        aarch64-apple-ios
+    cd sdk && IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p {project}-core --release --target \
+        aarch64-apple-ios-sim
+    cd sdk && IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p {project}-core --release --target \
+        x86_64-apple-ios
+    cd sdk && MACOSX_DEPLOYMENT_TARGET=14.0 cargo build -p {project}-core --release --target \
+        aarch64-apple-darwin
+    cd sdk && MACOSX_DEPLOYMENT_TARGET=14.0 cargo build -p {project}-core --release --target \
+        x86_64-apple-darwin
+    mkdir -p sdk/target/ios-arm64_x86_64-simulator sdk/target/macos-arm64_x86_64 \
+        ios/swift-sdk/Artifacts
+    rm -rf ios/swift-sdk/Artifacts/{Project}Core.xcframework
+    lipo -create sdk/target/aarch64-apple-ios-sim/release/lib{project}_core.a \
+        sdk/target/x86_64-apple-ios/release/lib{project}_core.a -output \
+        sdk/target/ios-arm64_x86_64-simulator/lib{project}_core.a
+    lipo -create sdk/target/aarch64-apple-darwin/release/lib{project}_core.a \
+        sdk/target/x86_64-apple-darwin/release/lib{project}_core.a -output \
+        sdk/target/macos-arm64_x86_64/lib{project}_core.a
+    xcodebuild -create-xcframework -library \
+        sdk/target/aarch64-apple-ios/release/lib{project}_core.a -library \
+        sdk/target/ios-arm64_x86_64-simulator/lib{project}_core.a -library \
+        sdk/target/macos-arm64_x86_64/lib{project}_core.a -output \
+        ios/swift-sdk/Artifacts/{Project}Core.xcframework
+    lipo -info sdk/target/aarch64-apple-ios/release/lib{project}_core.a
+    lipo -info sdk/target/ios-arm64_x86_64-simulator/lib{project}_core.a
+    lipo -info sdk/target/macos-arm64_x86_64/lib{project}_core.a
+```
+
+```swift
+// swift-tools-version: 6.2
+// ios/swift-sdk/Package.swift
+//
+// The binary target links the built framework by local path. Artifacts/ is ignored, so a fresh
+// clone runs `just build-sdk-ios` once before the first resolve. Only
+// `{swift_module_prefix}SharedFFIInfrastructure`
+// and the 12 generated namespace targets depend on `{Project}Core` (never the composition root
+// directly, S-68).
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Related_tickets: N/A
+
+import PackageDescription
+
+let package = Package(
+    name: "{swift_module_prefix}",
+    platforms: [.iOS(.v17), .macOS(.v14)],
+    products: [
+        .library(name: "{swift_module_prefix}", targets: ["{swift_module_prefix}"]),
+    ],
+    dependencies: [],
+    targets: [
+        .binaryTarget(
+            name: "{Project}Core",
+            path: "Artifacts/{Project}Core.xcframework"
+        ),
+        .target(
+            name: "{swift_module_prefix}SharedFFIInfrastructure",
+            dependencies: ["{Project}Core"]
+        ),
+        .target(
+            name: "{swift_module_prefix}SharedCoreInfrastructure",
+            dependencies: ["{swift_module_prefix}SharedFFIInfrastructure"]
+        ),
+        .target(
+            name: "{swift_module_prefix}",
+            dependencies: ["{swift_module_prefix}SharedCoreInfrastructure"]
+        ),
+        .testTarget(
+            name: "{swift_module_prefix}Tests",
+            dependencies: ["{swift_module_prefix}"]
+        ),
+    ],
+    swiftLanguageModes: [.v6]
+)
+```
+'''

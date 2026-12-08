@@ -1,0 +1,98 @@
+# ============================================================
+# DESIGN RULE: naga translation and the committed outputs
+# ============================================================
+# Applies to: graphics/xtask build-shaders, the SPIR-V and WGSL trees and the later MSL (graphics.md
+# §2.4, §4.4, §12.6, §14; L-154, D10, D11). naga is a build tool, never shipped; every output is
+# committed and drift-checked.
+# Source: graphics.md §2.4, §4.4, §12.6; design-rules/shaders/wgsl-source.toml.
+
+[metadata]
+rule_id = "naga-translation"
+layer = "shaders"
+category = "translation"
+severity = "error"
+applies_to = ["renderer", "binding", "xtask"]
+version = "1.0.0"
+
+[rule]
+name = "One naga run writes every backend's output; the tool is build-only and the outputs are committed"
+description = """
+cargo xtask build-shaders has naga parse and validate each WGSL source, then write SPIR-V 1.3 for
+Vulkan (1.1) and the normalised WGSL for WebGPU; with metal-infrastructure it also writes MSL. naga
+is a normal dependency of graphics/xtask only, never of a shipped crate, and its version is fixed by
+graphics/Cargo.lock so equal sources give equal bytes. Every output is committed and drift-checked:
+cargo build, cargo ndk and the wasm build need no shader tool, a reviewer sees what each GPU will
+run, and a release build is reproducible from the lock file.
+"""
+
+[tool]
+owner = "graphics/xtask only; no shipped crate names naga (external-crates.toml)"
+version = "fixed by graphics/Cargo.lock; a bump regenerates every output in the same change (D11)"
+backends = "SPIR-V 1.3 for Vulkan 1.1, WGSL for WebGPU, MSL with metal-infrastructure"
+no_compiler = "No GLSL, glslc, shaderc, spirv-val or build.rs that compiles a shader; naga is the translator, not a second source language"
+validation = "naga parses, validates and translates every source in memory first; the outputs are published only after the last source validated, so a validation error fails the recipe and writes nothing"
+
+[outputs]
+spirv = "crates/vulkan/infrastructure/shaders/spirv/{kind}.{vert|frag|comp}.spv, committed, embedded by include_bytes!"
+wgsl = "crates/webgpu/infrastructure/shaders/wgsl/{kind}.wgsl, committed, embedded by include_str!"
+metal = "crates/metal/infrastructure/shaders/msl/{kind}.metal with metal-infrastructure, committed; the .metallib is built, never committed"
+banner = "naga drops comments, so xtask prepends the generated-file banner (path, generator, command, do-not-edit) to every textual output"
+complete = "every PipelineKind has one output per active backend; cargo xtask check fails a missing or extra output"
+
+[drift]
+recipe = "just build-graphics-shaders (cd graphics && cargo xtask build-shaders)"
+check = "just check-drift regenerates both trees to a temp location and diffs them; a source change without regenerated outputs fails"
+review = "a golden that moves after a translation change is reviewed as an image diff; the cross-backend golden checks the two translations against each other (§15.2)"
+reproducible = "the locked naga and the fixed naga release make the bytes reproducible; a toolchain change is reviewed with the output diff"
+
+[enforcement]
+xtask = "cargo xtask check fails naga outside xtask, a shader compiler, a missing or extra output, an unregistered source, and a source whose reflected bindings or workgroup size differ from the kind's declaration in graphics-domain (PipelineKind::bindings and workgroup_size): every bound global must be used by an entry point (naga's ModuleInfo), as WebGPU's automatic layout holds only those, so a bound binding no entry point uses fails, declared or surplus, and so does a uniform whose naga size is over UNIFORM_BLOCK_BYTES, the slot both backends bind, and a Bin2d storage element unlike the host's: binding 0 an array of BIN_2D_RECORD_BYTES records of u32 members at consecutive word offsets, binding 1 an array of atomic u32 bins"
+ci = "the graphics job runs check-drift; the Vulkan golden on the pinned software driver and the WebGPU golden in headless Chromium exercise the translated outputs"
+shader_validation = "the debug androidTest run with validation layers proves the SPIR-V is valid at run time (§12.6)"
+
+[quick_check]
+check = """
+- Is naga named only by xtask, with its version fixed by the lock file?
+- Is every PipelineKind's output present for each active backend?
+- Does every textual output carry the generated-file banner?
+- Is there no GLSL, glslc, shaderc, spirv-val or build.rs shader compilation?
+- Does check-drift pass after a source change and its regenerated outputs?
+"""
+
+[example]
+code = '''
+// graphics/xtask/src/commands/build_shaders.rs
+let mut staged = Vec::new();
+for kind in PipelineKind::ALL {
+    let source = tree.source(kind);
+    let module = naga::front::wgsl::parse_str(&read(&source)?)?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)?;
+    staged.extend(spirv_stages(&module, &info, kind)?); // SPIR-V 1.3, {kind}.{vert,frag,comp}.spv
+    staged.push(banner_and_wgsl(&module, &info, kind)?); // normalised WGSL with its banner
+}
+// Published only after every source validated: a validation failure writes nothing.
+for (path, bytes) in &staged {
+    publish(path, bytes)?;
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §2.4, §4.4, §12.6 and §14",
+  "folder-structures/shader_outputs.toml",
+  "design-rules/shaders/wgsl-source.toml",
+]
+do = [
+  "translate through the one xtask command and commit every output",
+  "pin naga by the lock file and review a bump with its diff",
+  "let check-drift prove the tree",
+]
+never = [
+  "ship naga or add a second shader compiler",
+  "hand-edit an output or commit a .metallib",
+  "compile a shader in a build step",
+]

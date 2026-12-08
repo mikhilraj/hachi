@@ -1,0 +1,353 @@
+# ============================================================
+# CROSS-CUTTING RULE: FFI async runtime and dispatch classes
+# ============================================================
+# Applies to: every #[uniffi::export] async method and the composition root.
+# One runtime per process, two dispatch classes, no host runtime.
+
+[metadata]
+rule_id = "ffi-async-runtime"
+category = "ffi"
+severity = "error"
+applies_to = ["application", "presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "One owned tokio runtime; abandon-safe and run-to-completion dispatch"
+description = """
+The sdk builds exactly one multi-thread tokio runtime, in `src/bootstrap/runtime.rs`, from
+the `RUNTIME_*` constants, and `CoreState` owns it for the life of the core. Exported
+`async fn` bodies hand their work to that runtime; they never ask UniFFI to build one
+(the exported implementation omits the `async_runtime` attribute), never call `block_on`, and never spawn an OS thread. Every
+exported call is in exactly one of two dispatch classes (`_cross_target` §9.2.3 Async, D28,
+L-29; rust-sdk decision 30): queries and reads are ABANDON-SAFE, spawned and awaited through
+`AbortOnDrop` so a cancelled Kotlin coroutine loses only the reply; `create`, `shutdown` and
+every state-changing call are RUN-TO-COMPLETION, spawned detached and awaited without
+abort-on-drop so abandoning the call completes the operation and its outcome still reaches
+the host through `AgentEventSink`. The version functions and the ten accessors are
+synchronous and never dispatched.
+"""
+
+# ============================================================
+# THE ONE RUNTIME
+# ============================================================
+
+[runtime]
+builder = "`tokio::runtime::Builder::new_multi_thread()`, built once in `src/bootstrap/runtime.rs`"
+constants = { RUNTIME_WORKER_THREADS = 2, RUNTIME_MAX_BLOCKING_THREADS = 4, RUNTIME_THREAD_KEEP_ALIVE_MS = 60_000, RUNTIME_THREAD_STACK_BYTES = 1048576 }
+thread_names = "Worker threads are named `{project}-rt-{n}`, blocking threads `{project}-blocking-{n}`, so a native stack dump names the core"
+enable_all = "`enable_all()`: time, I/O and sync are all needed by the flush actor, the instruction stream and the decision timeouts"
+one_per_process = "Exactly one runtime exists; `CoreState` owns it as `Arc<Runtime>` (through `shared_async_infrastructure`), and a second `create` returns `CoreError::Conflict { code: \"CORE_ALREADY_CREATED\" }` before any runtime is built"
+owners_only = "`shared_async_infrastructure` owns `tokio`; no crate outside it names `tokio` (dependency firewall)"
+no_host_runtime = "The export never uses `#[uniffi::export(async_runtime = \"tokio\")]`: that would build a second runtime inside UniFFI and ignore the one `CoreState` owns"
+process_globals = "The panic hook, the tracing subscriber and the TLS crypto provider are installed once behind `OnceLock` in `src/bootstrap/observability.rs`; no export re-installs one and a second `create` does not run them again"
+shutdown = "`{Project}Core::shutdown` cancels the actors' `CancellationToken`s, awaits their join handles with `shutdown_timeout`, then drops the runtime; every later call returns `ShutDown { code: \"SHUT_DOWN\" }`"
+
+# ============================================================
+# DISPATCH CLASSES (the per-method source)
+# ============================================================
+
+[dispatch_classes]
+rule = "Every exported async method is named in exactly one list below; a method added to the exports row is added here in the same change"
+abandon_safe_rule = "Queries and reads: `AbortOnDrop::new(self.runtime.spawn(fut)).await`. A cancelled coroutine aborts the task and loses only the reply; no state changes, no run is cancelled"
+run_to_completion_rule = "State changes: `self.runtime.spawn(fut).await`, the `JoinHandle` awaited WITHOUT abort-on-drop. Abandoning the call drops only the reply; the operation completes and its outcome reaches the host through `AgentEventSink`. A run ends only through `cancel_run` or the backend's cancellation over the task stream"
+sync_rule = "The free version functions and the object accessors are synchronous, return once (`create` has already built the runtime), are never dispatched, and a synchronous export returns within 50 ms or becomes async"
+sync_budget = "A synchronous method that cannot answer within 50 ms is a blueprint error: it becomes async and joins one of the two dispatch classes. A method in none of the three lists is likewise a blueprint error"
+
+[dispatch_classes.abandon_safe]
+methods = [
+    "run_status",
+    "queue_status",
+    "usage",
+    "account",
+    "list_tasks",
+    "get_task",
+    "list_approvals",
+    "list_messages",
+    "list_recordings",
+    "list_consents",
+    "is_feature_enabled",
+    "language",
+    "export_redacted_logs",
+    "list_lending_items",
+    "lending_digest",
+    "list_transactions",
+    "list_fine_alerts",
+    "fine_summary",
+    "list_screened_calls",
+    "list_reading_log_rules",
+    "reading_log_summary",
+    "has_session",
+    "task_plan",
+]
+rationale = "Each answers a query or a bounded local read; none mutates the store, spends money, sends a message or starts a run"
+task_plan_note = "`task_plan` moved here from the sync class: a read through the SQLite plan cache cannot promise the 50 ms `sync_budget`, and `sync_budget` says a synchronous method that cannot answer within 50 ms is a blueprint error that becomes async in one of the two dispatch classes. It is a query with no state change, so it joins the abandon-safe class"
+
+[dispatch_classes.run_to_completion]
+methods = [
+    "create",
+    "shutdown",
+    "start_run",
+    "approve_step",
+    "deny_step",
+    "answer_user",
+    "cancel_run",
+    "push_notification",
+    "push_frames",
+    "start_recording",
+    "stop_recording",
+    "export_recording",
+    "get_transcript",
+    "set_connectivity",
+    "flush_now",
+    "wipe",
+    "create_task",
+    "cancel_task",
+    "send_message",
+    "login",
+    "verify_otp",
+    "sign_out",
+    "handshake",
+    "startup",
+    "top_up",
+    "grant_consent",
+    "withdraw_consent",
+    "request_data_export",
+    "request_data_erasure",
+    "set_language",
+    "dismiss_lending_item",
+    "draft_reply",
+    "dismiss_fine_alert",
+    "screen_call",
+    "block_number",
+    "allow_number",
+    "push_usage_event",
+    "set_usage_limit",
+    "set_focus_schedule",
+    "refresh_plan",
+    "create_companion_token",
+    "adopt_companion_token",
+    "begin_device_authorization",
+    "approve_device_authorization",
+    "describe_device_authorization",
+    "poll_device_authorization",
+]
+rationale = """
+A half-applied approval, wipe, consent withdrawal or top-up is worse than a call that cannot
+be cancelled (`_cross_target` §9.2.3, L-29). `create` and `shutdown` are in this class
+because they build and tear down the process-global state; `create` is awaited once by the
+host before any other call. `handshake` and `startup` are here because the handshake writes
+the cached handshake and the route certificate set, and `startup` runs that same handshake;
+`get_transcript` is here because a cache miss fetches over the gateway and then saves the
+transcript. Aborting any of the three could lose a write. The six network-backed Wear sign-in
+methods (`create_companion_token`, `adopt_companion_token`, `begin_device_authorization`,
+`approve_device_authorization`, `describe_device_authorization`, `poll_device_authorization`) are
+here because each is network-backed and the adopt, approve and authorized poll paths write session
+state (S-54); `has_session` is a network-free read in `abandon_safe`; an abandoned call loses only
+its reply.
+"""
+lifecycle_note = """
+The two lifecycle calls are run-to-completion in outcome but are not both a spawned-join: `shutdown`
+calls `CoreState::shutdown` directly, because dropping the process runtime from one of its own
+workers would panic, and the host thread that awaits `shutdown` is where the runtime must be
+dropped; `create` spawns its start phase but keeps `BuildCancelGuard`, which aborts that phase
+and stops the runtime when the `create` future is dropped, so a cancelled host call cannot leak
+the one-core slot. Both are deliberate, documented exceptions to the bare-spawn shape. The
+existing `a_cancelled_create_releases_the_one_core_slot` covers the `create` exception, and the
+lifecycle scenario in `sdk/tests/main.rs` exercises the direct `shutdown`.
+"""
+
+[dispatch_classes.sync]
+methods = ["sdk_version", "sdk_api_version"]
+methods_note = "plus one object accessor per exported rust-sdk module row of product/product.toml [[modules]]; the product's accessor list is product/contracts/rust-sdk-modules.toml [accessors]"
+note = "The object accessors (one per exported module row of product/product.toml [[modules]]) are the sync exports; `create` is the constructor, so it is not an accessor. `task_plan` is not sync: its SQLite cache read cannot promise the 50 ms `sync_budget`, so it is abandon-safe"
+
+# ============================================================
+# HOW EACH CLASS IS WRITTEN
+# ============================================================
+
+[dispatch_impl]
+host_lock = "No lock is held across an `.await` that calls the host: the callback adapters release every core lock before a foreign call and reacquire nothing until it returns (`threading-send-sync.toml`)"
+abandon_safe = """
+```rust
+let handle = self.runtime.spawn(async move { facade.run_status(GetRunStatusQuery { run_id }).await });
+AbortOnDrop::new(handle).await.map_err(|_| CirculationError::Internal {
+    code: shared_api_application::constants::ERR_INTERNAL_PANIC.as_str().to_owned(),
+})?
+```
+"""
+run_to_completion = """
+```rust
+let handle = self.runtime.spawn(async move { facade.approve_step(command).await });
+handle.await.map_err(|_| CirculationError::Internal {
+    code: shared_api_application::constants::ERR_INTERNAL_PANIC.as_str().to_owned(),
+})?
+```
+"""
+join_error = "A `JoinError` (the task panicked) is `{Object}Error::Internal { code: \"INTERNAL_PANIC\" }` in both classes (`ffi-panic-safety.toml`)"
+conversion = "Each method converts record → command, dispatches on the owned runtime, converts DTO → record and `?`s into `{Object}Error`; the conversion runs on the runtime worker, never on the host's calling thread for more than the record copy"
+no_locks_across_await = "No `std::sync::MutexGuard` is held across `.await`; clippy's `await_holding_lock` is denied"
+no_block_on = "`block_on` appears in the async infrastructure owner and is called by `src/bootstrap/runtime.rs`: the session restore before `create` and one `run_sync` helper that `src/wiring/cabi_wiring.rs` calls for a synchronous C verb. `CoreState` owns `Arc<shared_async_infrastructure::Runtime>` (built once in `src/bootstrap/runtime.rs`), and `run_sync` calls `runtime.block_on(...)` on the host's calling thread — never on a runtime worker, never via `RuntimeHandle` (which exposes `spawn` only), and the C export's `IN_CALLBACK` check refuses it on a delivering sdk thread; no domain, application, other infrastructure consumer, presentation or other root file calls `block_on`"
+blocking_pool = "Blocking work (SQLite, a foreign callback) goes through `spawn_blocking` with the 1 MiB stack of `RUNTIME_THREAD_STACK_BYTES`; it is never run on a worker thread"
+
+# ============================================================
+# CANCELLATION AND THE RUN
+# ============================================================
+
+[cancellation]
+abandon_safe = "Dropping the future aborts the one task; the operation has no side effect to lose"
+run_to_completion = "Dropping the future removes only the caller's reply; the task keeps running to its end and reports through `AgentEventSink`"
+run = "A run is cancelled only by `cancel_run(run_id)` or the backend's cancellation over the task stream (`_cross_target` §9.2.3); dropping a Kotlin coroutine never cancels it"
+shutdown = "`shutdown` cancels actor tokens and awaits them; a run in flight ends as `RunFinished { status: Cancelled }` before the runtime is dropped"
+callback = "A foreign callback that misses `CALLBACK_TIMEOUT_MS` is abandoned (the adapter stops waiting and reports `TimedOut`); its late result is discarded and never resurrects a cancelled call"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is the runtime still built once, in `src/bootstrap/runtime.rs`, from the `RUNTIME_*` constants, and owned by `CoreState`?
+✅ Does the export carry no `async_runtime = "tokio"` (and no `async_runtime =` at all)?
+✅ Is every exported async method named in exactly one `[dispatch_classes]` list?
+✅ Is every query/read `AbortOnDrop::new(runtime.spawn(..)).await` and every state change a detached spawn awaited without abort?
+✅ Are `sdk_version`, `sdk_api_version` and the ten accessors synchronous and never dispatched?
+✅ No `block_on` outside the async runtime owner and `src/bootstrap/`, no `std::thread::spawn` outside `shared-async-infrastructure`, no `tokio::main`?
+✅ Does `shutdown` cancel, await and drop in that order, and every later call return `ShutDown`?
+"""
+
+[scan_greps]
+command = "Run from the repo root; `sdk/` is the scan root."
+must_not_match = [
+    "grep -rnE 'async_runtime[[:space:]]*=' sdk/crates sdk/src --include='*.rs'",
+    "grep -rn 'tokio::main' sdk/",
+    "grep -rn 'std::thread::spawn' sdk/crates sdk/src --include='*.rs' | grep -v 'shared/async/infrastructure'",
+    "grep -rnE 'block_on[[:space:]]*[(]' sdk/crates sdk/src/core.rs sdk/src/wiring --include='*.rs' | grep -v 'shared/async/infrastructure'",
+    "grep -rnE 'Runtime::new[[:space:]]*[(]' sdk/crates sdk/src --include='*.rs'",
+]
+must_match = [
+    "grep -rn 'new_multi_thread' sdk/src/bootstrap/runtime.rs",
+    "grep -rn 'RUNTIME_WORKER_THREADS' sdk/src/bootstrap/runtime.rs",
+    "grep -rn 'AbortOnDrop' sdk/crates/*/presentation/src/",
+    "grep -rn 'CORE_ALREADY_CREATED' sdk/src/",
+    "grep -rn 'run_sync' sdk/src/bootstrap/runtime.rs sdk/src/wiring/cabi_wiring.rs",
+]
+counts = "One `new_multi_thread`; one `Runtime` value; zero UniFFI `async_runtime` attributes; every `#[uniffi::export] async fn` appears in one dispatch list"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+```rust
+// ❌ UniFFI builds a second runtime; the core's runtime, its actors and its shutdown are bypassed.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn run_status(&self, run_id: String) -> Result<RunStatusRecord, CirculationError> {
+    self.facade.run_status(parse_run_id(run_id)?).await.map(Into::into)
+}
+```
+"""
+good_abandon_safe = """
+```rust
+// ✅ A query: abandoning the coroutine aborts only this task and loses only the reply.
+#[uniffi::export]
+impl CirculationApi {
+    pub async fn run_status(&self, run_id: String) -> Result<RunStatusRecord, CirculationError> {
+        if shared_common_presentation::IN_CALLBACK.with(|active| active.get()) {
+            return Err(CirculationError::Reentrant {
+                code: shared_api_application::constants::ERR_REENTRANT_CALL.as_str().to_owned(),
+            });
+        }
+        let query =
+            circulation_application::messages::queries::GetRunStatusQuery::from_hyphenated(&run_id)
+            .map_err(|_| CirculationError::Validation {
+                code: shared_api_application::constants::ERR_VALIDATION_FAILED.as_str().to_owned(),
+                field: "run_id".to_owned(),
+            })?;
+        let facade = Arc::clone(&self.facade);
+        let handle = self.runtime.spawn(async move { facade.run_status(query).await });
+        let dto = AbortOnDrop::new(handle)
+            .await
+            .map_err(|_| CirculationError::Internal {
+                code: shared_api_application::constants::ERR_INTERNAL_PANIC.as_str().to_owned(),
+            })??;
+        Ok(run_status_record(dto))
+    }
+}
+```
+"""
+good_run_to_completion = """
+```rust
+// ✅ A state change: the detached task finishes even if Kotlin abandons the call.
+#[uniffi::export]
+impl CirculationApi {
+    pub async fn approve_step(
+        &self,
+        record: DecideApprovalRecord,
+    ) -> Result<ApprovalRecord, CirculationError> {
+        if shared_common_presentation::IN_CALLBACK.with(|active| active.get()) {
+            return Err(CirculationError::Reentrant {
+                code: shared_api_application::constants::ERR_REENTRANT_CALL.as_str().to_owned(),
+            });
+        }
+        let command = record.into_command(shared_api_application::ApprovalDecision::Approved)?;
+        let facade = Arc::clone(&self.facade);
+        let handle = self.runtime.spawn(async move { facade.approve_step(command).await });
+        let dto = handle
+            .await
+            .map_err(|_| CirculationError::Internal {
+                code: shared_api_application::constants::ERR_INTERNAL_PANIC.as_str().to_owned(),
+            })??;
+        Ok(approval_record(dto))
+    }
+}
+```
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS AND CITATIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before adding an exported method:
+1. Decide its class. Does it mutate the store, spend money, send a message, start or finish a
+   run, or touch consent? Then run-to-completion. Otherwise abandon-safe.
+2. Add it to `presentation/exports.toml`, to the matching `[dispatch_classes]` list here and to
+   the C verbs row in the same change.
+3. Spawn on `self.runtime`, never on a host thread and never through `async_runtime`.
+4. Map `JoinError` to `Internal { code: "INTERNAL_PANIC" }`, never to a success.
+5. If the call blocks on SQLite or a foreign callback, it does so on `spawn_blocking`, not on
+   the worker thread.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]
+
+[local_notes]
+where = """
+The constants live in `src/bootstrap/runtime.rs` (the root owns the runtime); the class of
+each method is also carried in `presentation/exports.toml` and in the C verbs row; `shared-async-application`
+exposes `RuntimeHandle`, `TaskHandle`, `JoinError` and `AbortOnDrop` (implementing both `Future` and
+`Drop`) to presentation crates so they never import `shared-async-infrastructure` or `tokio`, while
+`shared-async-infrastructure` re-exports `tokio`, `Runtime`, `Handle`, `CancellationToken` and `AbortOnDrop`
+so no other crate names `tokio` (S-65).
+"""
+
+[cabi_runtime_bridge]
+example = """
+// sdk/src/bootstrap/runtime.rs (called from sdk/src/wiring/cabi_wiring.rs on a host thread)
+use std::future::Future;
+use shared_async_infrastructure::Runtime;
+
+pub fn run_sync<F: Future>(runtime: &Runtime, future: F) -> F::Output {
+    runtime.block_on(future)
+}
+// C exports check IN_CALLBACK before entering this helper. RuntimeHandle exposes only spawn;
+// it is passed to presentation objects, while CoreState owns the infrastructure Runtime.
+"""

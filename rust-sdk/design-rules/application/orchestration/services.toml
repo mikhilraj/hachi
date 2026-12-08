@@ -1,0 +1,179 @@
+# ============================================================
+# DESIGN RULE: Application Services
+# ============================================================
+# Path: crates/{module}/application/src/orchestration/services/
+# Shared path: crates/shared/{module}/application/src/orchestration/services/
+
+[metadata]
+rule_id = "application-services"
+layer = "application"
+category = "orchestration"
+subcategory = "services"
+applies_to = "application"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Application Services"
+description = """
+A {UseCase}ApplicationService owns one use case or one loop: the device-step executor, the
+observe-decide-act inner loop, the decision cascade, the policy and redaction stage implementations,
+the signed-route receive and replay, the slot readers, the queue flush, audio ingest, instruction
+dispatch, the task feed, the handshake and telemetry batching. Services inject ports by generics and
+return application DTOs at a use-case entry point. At the FFI seam each exporting module also
+declares the dyn-compatible {Resource}Facade trait, implemented by its service and held by the
+presentation object as Arc<dyn {Resource}Facade>. The planner is not here: the backend plans, the
+device executes the step it was given and decides only inside that step.
+"""
+
+[cross_cutting]
+inherit_from = ["../_application_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/patterns/async-patterns.toml",
+    "../../_cross_cutting/ffi/ffi-async-runtime.toml",
+    # A product may narrow or extend this rule with an override under
+    # `product/overrides/<target>/` (see `stack/STACK.md`).
+]
+
+# ============================================================
+# SERVICE-SPECIFIC RULES
+# ============================================================
+
+[service_rules]
+use_case_per_method = "Each method is one use case; a method that does two things is two services or two calls"
+orchestrates_only = "Calls domain methods and ports; the rule is in the aggregate, the specification or the value object"
+port_step_split = "Holding a port is no reason to implement a computation's port-free steps here: run the port step and call the domain computation for the rest, or the shared contract another module implements"
+contract_delegates = "A service that implements a shared stage contract over this module's pure computation only calls the value object or specification that holds it: no rule, no table read, no port"
+depends_on_interfaces = "Inject domain ports by generics; no Arc<dyn> inside application except the facade implementation itself"
+returns_dto_at_entry = "The use-case entry point the presentation object calls returns application DTOs from dtos/; an internal service another application crate calls may return domain types"
+module_error = "Return the module-level ApplicationError; {Aggregate}Error, RepositoryError and a contract error convert with #[from], and GatewayError flattens through its hand-written From"
+wear_sign_in_install = "The account service of S-54 owns five use cases: create_companion_token, adopt_companion_token, begin_device_authorization, approve_device_authorization and poll_device_authorization. One install step, install_verified_session(verified, expected_session_generation, expected_device_code), owns verify_otp's post-backend block: the session-gate write, the session-generation check, the pending-grant check for an authorized poll, the generation advance, the pending clear, the transition, wipe-if-another-account, owners.save, install_token, the account tag, the consent reload and the stream open. verify_otp, adopt_companion_token and an authorized poll_device_authorization all call it. The session generation advances on a store wipe, sign-out, erasure and every successful install, and a sign-in that starts after another install advanced the generation is serialized behind it on the write side (last install wins; a refused install drops its already-opened server session best-effort, N-2). A successful install best-effort revokes the previously installed token when it differs from the newly issued one and never the new token; a sign-in that replaces an injected (partner) token logs that token's server session out, matching sign_out; both best-effort logouts — the refused/dropped install and the replaced-token logout — run detached on the core's one runtime after the gate release, so the caller never waits. A failed install before the wipe keeps the old token installed and does not log it out; a failed install after the wipe drops the replaced token as well. The pending grant has its own generation: every begin advances it at entry and captures the new value, and it advances on a begin, sign-out, erasure, the store wipe or a successful install (the poll's own clears do not advance it), while begin's final check-and-store requires both captured generations under the read side, so two begins that answer out of order cannot resurrect the older grant (MF-1). A new begin replaces the pending grant (device code, interval, expiry and last poll, behind the service's mutex) without advancing the session generation, so a begin during an OTP verify does not refuse the OTP. The poll's install re-checks under the gate's write side that the pending grant still names the poll's device code. poll_device_authorization answers Pending without a network call when the host polls faster than the interval, and a consumed authorized answer installs the session and returns Authorized. No method logs or returns a token, device code or user code."
+flush_report = "FlushQueueApplicationService::flush_once() -> Result<Option<u32>, ApplicationError>: Some(attempt) is the queue's highest stored attempt count after the flush (0 after a success), and None is an empty successful flush. UploadFlushActor delays by delay_for(that count), so its timer follows the queue rather than its own counter"
+service_set = "ExecuteDeviceStepApplicationService (the device-step executor: admission, at-most-once, route verification, replay/divergence, decide fallback, result), RunCirculationApplicationService (the inner observe-decide-act loop, the only owner of the cascade), SlotExtractionService (the deterministic slot readers), ReceivedRouteApplicationService (routes: verify, store, next step, verdict, forget), EvaluateActionApplicationService (implements PolicyService), RedactOutboundApplicationService (implements RedactionService), DecideStepApplicationService (implements DecisionService), GridApplicationService (implements ScannerService), ConsentSnapshotApplicationService (implements ConsentService), PlanApplicationService (implements PlanProgressService::read, the async read of the tasks module's SQLite plan cache, and ::refresh over PlanGateway), CirculationFacadeService (the no-logic composition of the agent use cases behind the one CirculationFacade, wired in src/wiring/circulation_wiring.rs), ReplyTargetApplicationService (the lending module; implements ReplyTargetService), FlushQueueApplicationService, IngestAudioApplicationService, InstructionDispatchApplicationService, LoanFeedApplicationService, HandshakeApplicationService (account), TelemetryBatchApplicationService (sync)"
+device_step = "ExecuteDeviceStepApplicationService::execute(ExecuteDeviceStepCommand) -> Result<DeviceStepResultDto, ApplicationError>. In order: (1) check ConsentService and DeviceStepPermittedSpecification; refuse an unknown kind as Abandoned; (2) check the budget and deadline; (3) record (step_id, attempt) in the run store; (4) verify the offered route through RouteVerifier and store it for this step only; (5) open the app through ActionExecutor when instruction.app is not foreground; (6) loop observe -> may_capture -> redact -> route tier -> decide fallback -> resolve -> evaluate -> perform -> complete_step; (7) stop at the success hint, Done, min(budget.max_actions, run budget), deadline, DeviceStepCancelled, RouteRevoked, a policy block or a denied approval; (8) for ExtractFromApp run SlotExtractionService over the final outline and redact every value; (9) post DeviceStepResultRequest through PlanGateway::report_device_step with the one idempotency key"
+device_step_offline = "The executor may finish a held, verified route offline while every action stays on the route and every policy answer is Allow. A screen off the route or a policy RequireApproval parks the step: the decide path and approvals are online-only. The executor never plans, never invents a next step and never re-plans; it queues its result and idles"
+divergence = "A route step's expect fingerprint is compared with the observed one before its action. The first mismatch records RouteVerdict::Diverged with diverged_at = index, forgets the route and continues the same screen on the decide path; a later screen never resurrects it"
+decision_order = "The inner loop asks PolicyService -> RouteService (verified route only) -> DecisionService in that order; only the backend tier's DecisionGateway::decide_step yields a Decision, and the client-visible DecisionSource names Rule, Route, Cache or Backend"
+step_objective = "StepObjective is context for the decide path only: it is redacted before use and passed as DecideStepRequest.objective (additive). It is never an action, never a prompt, never a command and never a reason to skip policy"
+vision_step = "Before the backend tier the loop runs the vision step (ScannerService under spawn_blocking) when the screen needs the grid and passes the GridImageDto in DecisionRequestDto.grid_image (L-19)"
+budgets = "The executor enforces min(the instruction's max_actions, the device's run budget, DEVICE_MAX_STEPS_PER_RUN), the retry cap and the step deadline; a budget exhaustion ends the step as BudgetExhausted, never a panic"
+consent_before_run = "A run started by the host or a device step requested by the backend needs MemberCardScan and LoanHistory; the service checks ConsentService before the first screen read"
+at_most_once = "The (step_id, attempt) record is written before the first action. A second delivery of the same attempt re-posts the stored result and does nothing else; a new attempt is a new record. A result 409 LOAN_PLAN_STEP_SUPERSEDED is stored locally and dropped, never retried"
+no_business_rules = "No branch on a domain concept in a service; it calls the object that owns the rule"
+no_io = "No HTTP, SQL, file or codec call; the port does the I/O"
+no_uniffi = "No uniffi attribute, record or error in an application crate: the facade trait is plain Rust, and the presentation layer owns the FFI shape"
+no_wire = "No shared-api-presentation or shared-api-infrastructure type: the gateway adapter maps application DTOs and domain values to wire DTOs"
+facade_rule = "Every exporting module declares a dyn-compatible {Resource}Facade trait in orchestration/services/{resource}_facade.rs whose methods return shared_kernel_domain::BoxFuture<'_, Result<{Name}Dto, ApplicationError>>, implements it for the generic {UseCase}ApplicationService, and lets src/wiring/{module}_wiring.rs erase the concrete service to Arc<dyn {Resource}Facade>; the presentation object never names a generic service (async-patterns [when_dyn_is_needed], rust-backend D23 precedent)"
+facade_per_resource = "The facades are CirculationFacade, ReceiptsFacade, ReplicationFacade, VaultFacade, LoanFacade, MembersFacade, LendingFacade, FinesFacade, HoldsFacade and ReadingLogFacade; a module that exports no API object has no facade"
+facade_no_extra_logic = "A facade method is the use case's thin, object-safe signature: it converts nothing and decides nothing, and the service method it calls is the same code the host path uses"
+facade_exported = "A facade is pub, documented and re-exported from orchestration/services/mod.rs; it is not part of the wire contract and not a domain port"
+
+[facade]
+trait_pattern = "pub trait {Resource}Facade: Send + Sync"
+file_pattern = "{resource}_facade.rs in orchestration/services/"
+method_shape = "fn {method}(&self, {args}) -> shared_kernel_domain::BoxFuture<'_, Result<{Name}Dto, ApplicationError>>"
+async_shape = "shared_kernel_domain::BoxFuture<'a, T> (the kernel's one alias; the sdk declares no alias of its own)"
+implementation = "impl<...> {Resource}Facade for {UseCase}ApplicationService<...>; when one resource has more than one use-case service (the agent has ExecuteDeviceStepApplicationService and RunCirculationApplicationService), the wiring builds one no-logic CirculationFacadeService holding both and forwards each method to the service the host path uses; the composition adds no rule and no conversion the service does not already do"
+erasure = "src/wiring/{module}_wiring.rs builds the generic service and returns Arc<dyn {Resource}Facade>"
+presentation_hold = "pub struct {Resource}Api { facade: Arc<dyn {Resource}Facade>, runtime: shared_async_application::RuntimeHandle }"
+error = "ApplicationError, converted by one From<ApplicationError> for {Object}Error in the presentation crate"
+dto = "An application DTO, turned into a record by the presentation mapper"
+no_generics = "A facade method is object-safe: no generic parameter, no impl Trait in argument position, no RPITIT"
+one_per_resource = "One facade per exported resource, not one per module and not one per method; a composed facade is allowed only when the resource has several use-case services, and it forwards"
+
+[quick_check]
+check = """
+✅ Does each method own one use case and orchestrate only?
+✅ Does ExecuteDeviceStepApplicationService check consent, admission, budget and deadline before the first screen read?
+✅ Does it record (step_id, attempt) before acting and verify the route before storing it?
+✅ Does every route action pass resolve, evaluate and the approval path like any decide-path action?
+✅ Does the first expect mismatch end route use with Diverged and fall back to decide?
+✅ Does the run loop ask PolicyService -> RouteService -> DecisionService, in that order?
+✅ Does it run the vision step before the backend tier when the grid is needed?
+✅ Is the step budget enforced, with BudgetExhausted at the end?
+✅ Does every exporting module declare a dyn-compatible {Resource}Facade returning BoxFuture<Result<Dto, ApplicationError>>?
+✅ Does CirculationFacade expose the pure `task_plan` cache read and the separate `refresh_plan`, plus the device-step methods, without adding a second facade?
+✅ Is the concrete service erased in src/wiring/{module}_wiring.rs?
+✅ Do verify_otp, adopt_companion_token and an authorized poll_device_authorization all call the one install_verified_session step, and does the session generation advance on every successful install (S-54, SF-A)?
+✅ No uniffi, no wire type, no Arc<dyn> inside application beyond the facade impl?
+"""
+
+[example]
+code = """
+// crates/circulation/application/src/orchestration/services/circulation_facade.rs
+use shared_kernel_domain::BoxFuture;
+
+use crate::dtos::{ApprovalDto, DeviceStepResultDto, PlanProgressDto, RunStatusDto};
+use crate::errors::ApplicationError;
+use crate::messages::commands::{
+    AnswerUserCommand, CancelDeviceStepCommand, CancelRunCommand, DecideApprovalCommand,
+    ExecuteDeviceStepCommand, PushNotificationCommand, StartRunCommand,
+};
+use crate::messages::queries::GetRunStatusQuery;
+
+/// The dyn-compatible seam the presentation object holds. It is plain Rust: no UniFFI here.
+pub trait CirculationFacade: Send + Sync {
+    fn start_run(
+        &self,
+        command: StartRunCommand,
+    ) -> BoxFuture<'_, Result<RunStatusDto, ApplicationError>>;
+    fn approve_step(
+        &self,
+        command: DecideApprovalCommand,
+    ) -> BoxFuture<'_, Result<ApprovalDto, ApplicationError>>;
+    fn deny_step(
+        &self,
+        command: DecideApprovalCommand,
+    ) -> BoxFuture<'_, Result<ApprovalDto, ApplicationError>>;
+    fn answer_user(
+        &self,
+        command: AnswerUserCommand,
+    ) -> BoxFuture<'_, Result<RunStatusDto, ApplicationError>>;
+    fn cancel_run(
+        &self,
+        command: CancelRunCommand,
+    ) -> BoxFuture<'_, Result<(), ApplicationError>>;
+    fn push_notification(
+        &self,
+        command: PushNotificationCommand,
+    ) -> BoxFuture<'_, Result<(), ApplicationError>>;
+    fn run_status(
+        &self,
+        query: GetRunStatusQuery,
+    ) -> BoxFuture<'_, Result<RunStatusDto, ApplicationError>>;
+    fn task_plan(
+        &self,
+        loan_id: shared_kernel_domain::LoanId,
+    ) -> BoxFuture<'_, Result<PlanProgressDto, ApplicationError>>;
+    fn refresh_plan(
+        &self,
+        loan_id: shared_kernel_domain::LoanId,
+    ) -> BoxFuture<'_, Result<PlanProgressDto, ApplicationError>>;
+    fn execute_device_step(
+        &self,
+        command: ExecuteDeviceStepCommand,
+    ) -> BoxFuture<'_, Result<DeviceStepResultDto, ApplicationError>>;
+    fn cancel_device_step(
+        &self,
+        command: CancelDeviceStepCommand,
+    ) -> BoxFuture<'_, Result<(), ApplicationError>>;
+}
+
+// crates/circulation/application/src/orchestration/services/circulation_facade.rs
+// The complete companion and blanket implementation are in this target's service code template.
+// Every use case is implemented on CirculationUseCases; its blanket CirculationFacade adapter
+// boxes each future once. A partial impl with only start_run is not a valid facade implementation.
+
+// crates/circulation/presentation/src/exports/circulation_api.rs
+// The presentation object holds the erased facade; src/wiring/circulation_wiring.rs built it.
+pub struct CirculationApi {
+    facade: std::sync::Arc<dyn CirculationFacade>,
+    runtime: shared_async_application::RuntimeHandle,
+}
+"""
+
+[anti_patterns]
+generic_presentation = "❌ struct CirculationApi<S: CirculationService> { service: S } -> ✅ Arc<dyn CirculationFacade>, erased in wiring"
+rpitit_facade = "❌ fn start_run(&self, ..) -> impl Future<..> in the facade -> ✅ BoxFuture<'_, Result<..>>"
+business = "❌ the loop re-implements the approval rule -> ✅ PolicyService and the [api] specifications"
+direct_module = "❌ agent names lending_application -> ✅ the ReplyTargetService contract"

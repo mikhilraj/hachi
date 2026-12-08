@@ -1,0 +1,108 @@
+# ============================================================
+# DESIGN RULE: Application Handlers
+# ============================================================
+# Path: android/sdk/{module}/application/src/main/kotlin/{project_package_path}/sdk/{module}/application/orchestration/handlers/
+# Shared path: android/sdk/shared/{module}/application/src/main/kotlin/{project_package_path}/sdk/shared/{module}/application/orchestration/handlers/
+# File: {Verb}{Noun}Handler.kt -> class {Verb}{Noun}Handler
+
+[metadata]
+rule_id = "handlers"
+layer = "application"
+category = "orchestration"
+subcategory = "handlers"
+severity = "error"
+applies_to = [
+    "android/sdk/{module}/application/orchestration/handlers/",
+    "android/sdk/shared/{module}/application/orchestration/handlers/",
+]
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["../_application_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/concurrency/structured-concurrency.toml",
+    "../../_cross_cutting/error-handling/error-propagation.toml",
+    "../../_cross_cutting/separation-of-concerns.toml",
+]
+
+[rules]
+one_public_operation = "One handler per public operation and one method, suspend fun handle(command): Outcome<{Noun}Dto, ApplicationError>. A handler with two public methods is two handlers."
+fixed_shape = "The body is validate -> gate (only when the operation starts a run, starts a capture, or pushes a consent-bound signal) -> one core call -> map. No branch selects a different core call, and no loop calls the core twice."
+never_two_core_calls = "A handler makes at most one call over the core contract. The voice-note and recording handlers make one capture-control call (a gate contract) and one core call (startRecording); that pair is the sanctioned exception, and it is named in the rule's own test."
+no_business_logic = "A handler does not classify a notification, choose an action, compute a budget or decide a verdict. The core returns the decision; the handler passes it through."
+cross_project = "A handler is public with @{Project}InternalApi because the api project calls it across a Gradle boundary. It is not host API and carries no Since:."
+gate = "A run start asks PermissionGateContract and ConsentGateContract; a passive signal asks ConsentGateContract for its purpose. A refusal is GateRefused with CONSENT_REQUIRED, PERMISSION_REQUIRED or CONFLICTING_HOST, never a bespoke error."
+errors = "Every failure is an ApplicationError variant with its registry code; the api layer maps it to SdkError. A handler never names SdkError, a public model or an SdkResult."
+cancellation = "A handler is cancellable; cancelling a read abandons only the call. A run-to-completion operation still finishes and its outcome arrives as a AgentEvent, so the handler does not cancel the run on cancellation."
+test = "A handler test uses FakeAgentCore and a fake gate, asserts the one call, the mapped DTO and each error arm; no device and no Rust toolchain."
+
+[quick_check]
+check = """
+✅ One public operation, one suspend handle method, one {Noun}Dto result?
+✅ validate -> gate when needed -> one core call -> map, with no extra core call?
+✅ No business rule, no classification, no budget and no verdict?
+✅ GateRefused with a registry code on a refusal?
+✅ ApplicationError only; no SdkError or public model named?
+✅ Cancellation rethrown; a run-to-completion call still finishes?
+"""
+
+[example]
+code = """
+// android/sdk/{module}/application/src/main/kotlin/{project_package_path}/sdk/lending/application/
+// orchestration/handlers/ApproveHandler.kt
+package {project_package}.sdk.lending.application.orchestration.handlers
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kernel.models.types.results.map
+import {project_package}.sdk.kernel.models.types.results.mapErr
+import {project_package}.sdk.lending.application.dtos.ApprovalOutcomeDto
+import {project_package}.sdk.lending.application.errors.ApplicationError
+import {project_package}.sdk.lending.application.messages.commands.ApproveCommand
+import {project_package}.sdk.lending.application.transformation.mappers.ApprovalOutcomeMapper
+import {project_package}.sdk.shared.core.application.transformation.mappers.toCoreFailure
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.AgentCoreContract
+
+/**
+ * Purpose: Turns an approved approval into the one core call and the DTO the surface publishes.
+ * ...
+ */
+@{Project}InternalApi
+public class ApproveHandler(private val core: AgentCoreContract) {
+    public suspend fun handle(
+        command: ApproveCommand,
+    ): Outcome<ApprovalOutcomeDto, ApplicationError> = when (
+        val validation = command.validate()
+    ) {
+        is Outcome.Err -> Outcome.Err(ApplicationError.Validation(validation.error))
+        is Outcome.Ok -> core.approveStep(command.approvalId)
+            .mapErr { ApplicationError.from(it.toCoreFailure()) }
+            .map(ApprovalOutcomeMapper::toDto)
+    }
+}
+"""
+
+[agent_instructions]
+write = "Write the handler in the fixed shape and its fake-core test; let the core own every decision."
+never = "Never add a second core call, a loop, a retry, a policy branch, a public type or a stored scope."
+cite = "Concurrency is structured-concurrency.toml's; the error flow is error-propagation.toml's."
+
+[plan_handlers]
+get_plan = """
+`GetPlanHandler` is the one handler behind `Circulation.plan`: fun handle(query: GetPlanQuery):
+Outcome<PlanProgressDto, ApplicationError>. It makes one `AgentCoreContract.taskPlan` call, which is
+a pure cache read, maps `PlanProgress` to `PlanProgressDto` and keeps `LOAN_PLAN_NOT_FOUND` as an
+empty progress view, not an error the surface throws. It starts no second core call and no refresh.
+"""
+refresh_plan = """
+`RefreshPlanHandler` is the one handler behind `Circulation.refreshPlan`: suspend fun handle(query:
+GetPlanQuery): Outcome<PlanProgressDto, ApplicationError>. It makes one
+`AgentCoreContract.refreshPlan` call over `the loan-terms route`, maps the refreshed `PlanProgress`
+to `PlanProgressDto`, updates the cache through the core and keeps `LOAN_PLAN_NOT_FOUND` as an empty
+progress view. It is the only plan refresh; `GetPlanHandler` never calls it.
+"""
+events = """
+The plan events are not a second handler: `AgentEventSink` -> `EventsWiring` -> the one
+`AgentEvent` flow already carries `PlanUpdated`, `DeviceStepStarted` and `DeviceStepFinished`.
+`Circulation.planUpdates` filters that flow; no handler polls, replays or re-orders it.
+"""

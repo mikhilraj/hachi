@@ -1,0 +1,384 @@
+[metadata]
+rule_id = "builder-pattern"
+category = "patterns"
+description = "When and how to use the Builder pattern in Rust"
+
+[when_to_use]
+use_builder_when = """
+✅ Type has 4+ fields
+✅ Many fields are optional
+✅ Construction requires validation
+✅ Construction has multiple steps
+✅ Default values make sense for some fields
+✅ Improving API ergonomics for complex types
+"""
+
+do_not_use_when = """
+❌ Simple types with 1-3 required fields (use struct literal)
+❌ All fields are required and have no defaults
+❌ Construction is trivial with no validation
+"""
+
+[implementation_patterns]
+
+basic_builder = """
+// Domain aggregate with complex construction
+pub struct Loan {
+    id: LoanId,
+    account_id: UserId,
+    lines: Vec<LoanItem>,
+    member_branch: Address,
+    billing_address: Option<Address>,
+    notes: Option<String>,
+}
+
+pub struct LoanBuilder {
+    id: LoanId,
+    account_id: UserId,
+    lines: Vec<LoanItem>,
+    member_branch: Option<Address>,
+    billing_address: Option<Address>,
+    notes: Option<String>,
+}
+
+impl LoanBuilder {
+    pub fn new(id: LoanId, account_id: UserId) -> Self {
+        Self {
+            id,
+            account_id,
+            lines: Vec::new(),
+            member_branch: None,
+            billing_address: None,
+            notes: None,
+        }
+    }
+
+    pub fn add_line(mut self, line: LoanItem) -> Self {
+        self.lines.push(line);
+        self
+    }
+
+    pub fn with_member_branch(mut self, address: Address) -> Self {
+        self.member_branch = Some(address);
+        self
+    }
+
+    pub fn with_billing_address(mut self, address: Address) -> Self {
+        self.billing_address = Some(address);
+        self
+    }
+
+    pub fn with_notes(mut self, notes: String) -> Self {
+        self.notes = Some(notes);
+        self
+    }
+
+    pub fn build(self) -> Result<Loan, LoanError> {
+        // Validation
+        if self.lines.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        let member_branch = self.member_branch
+            .ok_or(LoanError::InvalidBranch)?;
+
+        Ok(Loan {
+            id: self.id,
+            account_id: self.account_id,
+            lines: self.lines,
+            member_branch,
+            billing_address: self.billing_address,
+            notes: self.notes,
+        })
+    }
+}
+
+// Usage:
+let loan = LoanBuilder::new(loan_id, account_id)
+    .add_line(line1)
+    .add_line(line2)
+    .with_member_branch(address)
+    .with_notes("Reading-room loan".to_string())
+    .build()?;
+"""
+
+validated_builder = """
+// Builder with typed states (compile-time validation)
+pub struct LoanBuilder<State> {
+    id: LoanId,
+    account_id: UserId,
+    member_branch: Option<Address>,
+    lines: Vec<LoanItem>,
+    _state: PhantomData<State>,
+}
+
+pub struct NeedsAddress;
+pub struct NeedsLines;
+pub struct Ready;
+
+impl LoanBuilder<NeedsAddress> {
+    pub fn new(id: LoanId, account_id: UserId) -> Self {
+        Self {
+            id,
+            account_id,
+            member_branch: None,
+            lines: Vec::new(),
+            _state: PhantomData,
+        }
+    }
+
+    pub fn with_member_branch(self, address: Address) -> LoanBuilder<NeedsLines> {
+        LoanBuilder {
+            id: self.id,
+            account_id: self.account_id,
+            member_branch: Some(address),
+            lines: self.lines,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl LoanBuilder<NeedsLines> {
+    pub fn add_line(mut self, line: LoanItem) -> LoanBuilder<Ready> {
+        self.lines.push(line);
+        LoanBuilder {
+            id: self.id,
+            account_id: self.account_id,
+            member_branch: self.member_branch,
+            lines: self.lines,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl LoanBuilder<Ready> {
+    pub fn build(self) -> Loan {
+        // Guaranteed valid at compile time (member_branch and at least one line were set)
+        let _ = (self.id, self.account_id, self.member_branch, self.lines);
+        Loan { /* ... */ }
+    }
+}
+
+// Usage: Won't compile if you forget required steps
+let loan = LoanBuilder::new(id, account_id)
+    .with_member_branch(addr)  // Required
+    .add_line(line)               // Required
+    .build();                     // Can't call build() without address and lines
+"""
+
+[layer_specific_usage]
+
+domain_layer = """
+Use builders for:
+✅ Complex aggregates with many fields
+✅ Aggregates with validation rules
+✅ Aggregates with optional components
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+impl Loan {
+    pub fn builder(id: LoanId, account_id: UserId) -> LoanBuilder {
+        LoanBuilder::new(id, account_id)
+    }
+}
+"""
+
+application_layer = """
+Use builders for:
+✅ Complex command construction in tests
+✅ DTO construction with many optional fields
+
+// crates/lending/application/src/messages/commands/create_loan_command.rs: the one
+// CreateLoanCommand (application/messages/commands.toml [example]); the builder only fills it
+pub struct CreateLoanCommand {
+    pub owner_id: UserId,
+    pub book_id: BookId,
+    pub note: Option<String>,
+    pub items: Vec<LoanItemDto>,
+}
+
+impl CreateLoanCommand {
+    pub fn builder(owner_id: UserId, book_id: BookId) -> CreateLoanCommandBuilder {
+        CreateLoanCommandBuilder::new(owner_id, book_id)
+    }
+}
+
+// Test-side construction: the owner and the book are required, the note and the extra
+// items optional
+pub struct CreateLoanCommandBuilder {
+    command: CreateLoanCommand,
+}
+
+impl CreateLoanCommandBuilder {
+    pub fn new(owner_id: UserId, book_id: BookId) -> Self {
+        Self {
+            command: CreateLoanCommand {
+                owner_id,
+                book_id,
+                note: None,
+                items: Vec::new(),
+            },
+        }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.command.note = Some(note.into());
+        self
+    }
+
+    pub fn add_item(mut self, item: LoanItemDto) -> Self {
+        self.command.items.push(item);
+        self
+    }
+
+    pub fn build(self) -> CreateLoanCommand {
+        self.command
+    }
+}
+"""
+
+infrastructure_layer = """
+Use builders for:
+✅ Complex configuration objects
+✅ External client configuration
+
+// crates/lending/infrastructure/src/services/clients/fine_payment_client.rs
+pub struct FinePaymentClientConfig {
+    pub api_key: String,
+    pub endpoint: String,
+    pub timeout: std::time::Duration,
+    pub retry_policy: RetryPolicy,
+}
+
+impl FinePaymentClientConfig {
+    pub fn builder() -> FinePaymentClientConfigBuilder {
+        FinePaymentClientConfigBuilder::default()
+    }
+}
+"""
+
+[integration_with_derive_builder]
+
+using_crate = """
+Builders are hand-written. The derive_builder crate is NOT used:
+
+❌ use derive_builder::Builder;        // external crate in the domain (domain is std-only)
+❌ #[derive(Builder)] pub struct Loan  // and no owner crate wraps derive_builder
+
+✅ Write the builder next to the type (see basic_builder above):
+- new(required fields) constructor
+- with_X()/add_X() setters that consume self
+- build() -> Result<T, {Aggregate}Error> that validates
+"""
+
+when_not_to_use_derive = """
+A generated builder would also fall short because:
+❌ It cannot run custom validation logic in build()
+❌ It cannot express typed state transitions
+❌ It cannot enforce required field order
+❌ It cannot hold domain logic (domain builders live in crates/{module}/domain/src/)
+"""
+
+[best_practices]
+
+builder_location = """
+✅ Builder in same file as the type it builds
+✅ Builder has same visibility as the type
+✅ Builder is public if type construction is public
+"""
+
+method_naming = """
+Builder setter methods MUST use prefixes to distinguish from getters:
+
+✅ with_X() for setting a single value: .with_timeout(30), .with_position(pos)
+✅ add_X() for appending to a collection: .add_line(line), .add_item(item)
+
+❌ X() for simple fields (conflicts with getter naming: loan.timeout() vs builder.timeout())
+❌ set_X() (not idiomatic in Rust)
+
+Rationale: Getters use bare field names (e.g., body.position()), so builder setters
+MUST use with_X() prefix to clearly distinguish setting from getting.
+"""
+
+consuming_self = """
+✅ Builder methods consume self (not &mut self)
+
+pub fn add_line(mut self, line: LoanItem) -> Self {
+    self.lines.push(line);
+    self  // ← Return moved self
+}
+
+Benefit: Enables chaining and prevents using partially-built state
+"""
+
+validation_in_build = """
+✅ Validate in build() method, not in setters
+
+pub fn build(self) -> Result<Loan, LoanError> {
+    // All validation here
+    if self.lines.is_empty() {
+        return Err(LoanError::ItemNotFound);
+    }
+
+    // ... more validation
+
+    Ok(Loan { /* ... */ })
+}
+
+Benefit: Flexible construction order, all errors reported at once
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Builder with mutable reference (prevents chaining)
+
+impl LoanBuilder {
+    pub fn add_line(&mut self, line: LoanItem) {
+        self.lines.push(line);
+    }
+}
+
+// Usage is ugly:
+let mut builder = LoanBuilder::new(id, account_id);
+builder.add_line(line1);
+builder.add_line(line2);
+let loan = builder.build()?;
+"""
+
+anti_pattern_2 = """
+❌ Builder that doesn't validate
+
+pub fn build(self) -> Loan {
+    Loan {
+        lines: self.lines,  // What if empty?
+        // ...
+    }
+}
+
+// Should return Result and validate!
+"""
+
+anti_pattern_3 = """
+❌ Using builder for simple types
+
+pub struct UserId([u8; 16]);
+
+impl UserIdBuilder {  // ❌ Overkill!
+    pub fn new() -> Self { /* ... */ }
+    pub fn build(self) -> UserId { /* ... */ }
+}
+
+// Just use: UserId::from_bytes(bytes)
+"""
+
+[quick_checklist]
+checklist = """
+When implementing a builder:
+□ Type has 4+ fields or complex construction?
+□ Builder methods consume self for chaining?
+□ build() returns Result with validation?
+□ Required fields are constructor parameters?
+□ Optional fields have sensible defaults?
+□ Builder is in same file as type?
+□ Documentation explains required vs optional fields?
+"""

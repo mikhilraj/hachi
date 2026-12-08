@@ -1,0 +1,225 @@
+# ============================================================
+# VulkanRenderer Code Structure
+# ============================================================
+# VulkanRenderer: the Renderer impl, its configuration and its caps; the public API names no ash type.
+# Source: stack/_blueprints/graphics.md section 10.3 and section 12.1;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "vulkan"
+layer = "renderer"
+description = """
+VulkanRenderer: the Renderer impl, its configuration and its caps; the public API names no ash type.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "struct"
+file_pattern = "crates/vulkan/infrastructure/src/renderer/{mod,vulkan_renderer,config,caps}.rs"
+primary_export = "VulkanRenderer"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/renderer/_template/vulkan/"
+use_comment_structure = true
+elements = ["module", "struct", "impl", "method", "function", "inline-constant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §10.3 and §12.1"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/vulkan/instance-device.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/render-contract.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/vulkan/infrastructure/src/renderer/vulkan_renderer.rs
+// Field order matches Rust's top-to-bottom Drop order: child GPU objects (cache, allocator, sync,
+// swapchain) drop before device, and device drops before instance. Instance (in src/vk/instance.rs)
+// owns `ash::Entry` as its last field so VkInstance drops before the Vulkan loader while keeping
+// all raw ash types strictly inside src/vk/.
+/// The Vulkan implementation of the graphics-domain Renderer port.
+pub struct VulkanRenderer {
+    frame_stats: FrameStats,
+    shaders: ShaderTable,
+    cache: PipelineCache,
+    allocator: Allocator,
+    sync: Sync,
+    swapchain: Option<Swapchain>,
+    device: Device,
+    instance: Instance,
+}
+
+/// How the composition root configures the renderer.
+pub struct VulkanConfig {
+    /// Whether the debug build enables the validation layer and its messenger.
+    pub debug_validation: bool,
+    /// The (vendor id, device id) pairs never selected; empty at launch.
+    pub deny_list: Vec<(u32, u32)>,
+}
+
+// NativeWindowHandle (and its pub unsafe fn from_raw) lives under src/vk/surface.rs
+// (see vk_owner.toml) and is re-exported here so src/renderer/vulkan_renderer.rs contains
+// zero unsafe code.
+pub use crate::vk::surface::NativeWindowHandle;
+
+impl Renderer for VulkanRenderer {
+    type Error = VulkanError;
+    fn capabilities(&self) -> RendererCaps { self.device.caps() }
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error> {
+        self.recreate_swapchain(size)
+    }
+    fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error> {
+        self.allocator.upload(delta)
+    }
+    fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
+        self.render_frame(frame)
+    }
+    fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error> {
+        self.dispatch_headless(work)
+    }
+    fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.allocator.poll(id)
+    }
+    fn frame_stats(&self) -> FrameStats { self.frame_stats }
+}
+
+'''
+
+supporting_types_example = '''
+/*
+# Vulkan renderer support types
+The two names VulkanRenderer owns beside its config and caps: VulkanError, the renderer's own
+failure enum, and ShaderTable, the table of committed SPIR-V bytes keyed by PipelineKind and stage.
+Both stay private to the renderer crate; the public API names neither an ash type nor a shader
+handle.
+
+Architecture Layer: infrastructure
+Bounded Context: vulkan
+
+Properties:
+- `VulkanError`: a loader, instance, device, surface, swapchain, out-of-memory, pipeline or stale
+  allocator-resource failure kind
+- `ShaderTable`: one embedded byte slice per PipelineKind stage and a checked lookup
+
+Invariants:
+Every PipelineKind stage has exactly one committed SPIR-V entry; a missing entry is an error, never
+an empty shader; the table is built once at session start.
+
+Thread Safety:
+Send (required by AndroidSessionPort: SessionPort + Send for SessionTable), not Sync: called
+exclusively from the binding's one render thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The Vulkan renderer's own failure: loader, instance, device, surface, swapchain, OOM,
+/// pipeline or a stale allocator resource.
+#[derive(Debug, thiserror::Error)]
+pub enum VulkanError {
+    /// No Vulkan loader could be loaded.
+    #[error("Vulkan loader unavailable")]
+    Loader,
+    /// vkCreateInstance failed.
+    #[error("Vulkan instance creation failed")]
+    Instance,
+    /// A device call failed or the device was lost.
+    #[error("Vulkan device failure")]
+    Device,
+    /// The surface is lost or unusable.
+    #[error("Vulkan surface failure")]
+    Surface,
+    /// The swapchain is out of date or could not be created.
+    #[error("Vulkan swapchain failure")]
+    Swapchain,
+    /// Host or device memory ran out.
+    #[error("Vulkan out of memory")]
+    OutOfMemory,
+    /// A pipeline, shader module or descriptor could not be created or found.
+    #[error("Vulkan pipeline or shader failure")]
+    Pipeline,
+    /// A ResourceId the allocator's table does not hold, or a held resource the frame's
+    /// declaration no longer matches (a texture never uploaded, a buffer of another declared size
+    /// or usage).
+    #[error("unknown, released or mismatched allocator resource")]
+    StaleResource,
+}
+
+// Lives under src/vk/ so ash types remain confined to src/vk/.
+impl From<ash::vk::Result> for VulkanError {
+    fn from(result: ash::vk::Result) -> Self {
+        match result {
+            ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY
+            | ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => Self::OutOfMemory,
+            ash::vk::Result::ERROR_SURFACE_LOST_KHR => Self::Surface,
+            ash::vk::Result::ERROR_OUT_OF_DATE_KHR => Self::Swapchain,
+            _ => Self::Device,
+        }
+    }
+}
+
+/// The committed SPIR-V bytes of every pipeline kind's stages, embedded at build time.
+pub struct ShaderTable {
+    /// One entry per kind and stage suffix (vert, frag or comp), from include_bytes!.
+    pub entries: Vec<(PipelineKind, &'static str, &'static [u8])>,
+}
+
+impl ShaderTable {
+    /// The committed bytes of one stage of a kind; a missing entry is VulkanError::Pipeline.
+    pub fn bytes_for(&self, kind: PipelineKind, stage: &str) -> Result<&'static [u8], VulkanError> {
+        self.entries
+            .iter()
+            .find(|(entry, suffix, _)| *entry == kind && *suffix == stage)
+            .map(|(_, _, bytes)| *bytes)
+            .ok_or(VulkanError::Pipeline)
+    }
+}
+'''
+
+[quick_check]
+check = """
+Is ash named only in this crate and only under src/vk/?
+Is the public API only VulkanRenderer, VulkanConfig and NativeWindowHandle?
+Is from_raw the one pub unsafe fn with a # Safety section?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §10.3 and §12.1",
+  "design-rules/vulkan/instance-device.toml",
+  "comment-structures/renderer/_template/vulkan/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

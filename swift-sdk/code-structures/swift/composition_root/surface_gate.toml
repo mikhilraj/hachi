@@ -1,0 +1,534 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "surface_gate"
+layer = "composition_root"
+description = '''
+The entry actor creates one stable gate for every public product surface. Each gate reads the same snapshot of the lifecycle phase and graph. Throwing members delegate through `readyGraph()`, safe-value members return their documented fallback, and collectors subscribe to the real upstream when the graph becomes ready.
+'''
+swift_type = "struct"
+file_pattern = "SurfaceGates.swift"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "package"
+declaration = "struct"
+name_pattern = "SurfaceGates"
+body = '''
+struct SurfaceGates: Sendable {
+    let loans: any Loans
+    let holds: any Holds
+    let fines: any Fines
+    let receipts: any Receipts
+    let approvals: any Approvals
+    let members: any Members
+    let diagnostics: any Diagnostics
+
+    static func makeInitial(_ snapshots: SdkStateSource<GateSnapshot>) -> Self {
+        let state = GateState(snapshots: snapshots)
+        return Self(
+            loans: LoansGate(state: state), holds: HoldsGate(state: state),
+            fines: FinesGate(state: state), receipts: ReceiptsGate(state: state),
+            approvals: ApprovalsGate(state: state), members: MembersGate(state: state),
+            diagnostics: DiagnosticsGate(state: state)
+        )
+    }
+}
+
+'''
+notes = '''
+Construct the holder in the entry actor's initializer, before a host can cache an accessor. It contains one immutable gate per product surface. The entry actor publishes the phase and optional graph in a single snapshot. A method takes one snapshot per call, so a concurrent shutdown cannot pair a ready phase with a different graph.
+A state stream publishes its initial value and distinct upstream changes. An event stream waits for readiness without inserting an idle event. The graph's root scope closes both upstreams during teardown. Reading the same accessor after a new start creates a subscription to the new graph.
+The concrete surface checks the permission and consent ports required by its operation before invoking the core. A gate propagates that surface's public error.
+'''
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+
+[annotations]
+standard = []
+opt_in = []
+notes = '''
+None. The gate carries no attribute: no `@MainActor` (a gate is called from any task), no `@available` (the package's first version is public), no `@objc` and no `@unchecked Sendable`. `@unchecked Sendable` would hide a real race, because the snapshot source and the surface references are already `Sendable`; the compiler's check is the guarantee.
+`@inline(__always)` and `@frozen` are not used: the gate is internal, the package is not a binary framework, and inlining would freeze an implementation detail. The one Kotlin-only annotation in the reference, `@OptIn(ExperimentalCoroutinesApi::class)`, has no Swift equivalent because `AsyncStream` is stable API and the gate needs no opt-in.
+'''
+
+# ============================================================
+# CONFORMANCES
+# ============================================================
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+Every field is `Sendable`; the gates are read from any task. Each gate conforms to its surface protocol, and the protocol itself requires `Sendable`, so the conformance is checked where the gate is declared, not at the call site. `SurfaceGates` also conforms to `Sendable`; its `let` surfaces exist only as an `any` protocol value and each surface protocol is `Sendable`.
+No gate adds `Equatable`, `Hashable`, `Codable`, `ObservableObject` or `Actor`. Equality is identity: a host that compares two gates compares the same created-once instance. No gate is `@MainActor`: a host may call from the main actor, but a background task and a test call the same gate without hopping. No gate is a `class`, so no deinit, no retain cycle and no lock is needed. A gate never conforms to a surface it does not implement, and a surface with no gate is a wiring defect caught by the components test.
+'''
+
+# ============================================================
+# STATES
+# ============================================================
+
+[states]
+"idle/starting" = "`notInitialised`"
+ready = "delegate to the real surface"
+failed = "rethrow the mapped `SdkError`"
+shutDown = "`shutDown`"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+registered_early = "the entry actor creates the gates in its initializer"
+normal_type = "a refusal uses the surface's declared `throws` type"
+no_throw_property = "a property never throws; the member it returns does"
+no_stored_graph = "the gate stores one snapshot source and resolves the graph from its current value"
+stream_per_collector = "a stream is computed per collector, cancelled from `onTermination`"
+failed_unchanged = "a failed start rethrows the stored error, detail code and reason kept"
+safe_value = "a non-throwing member returns its declared safe value in every non-ready state"
+gate_before_core = "the permission and consent checks run once per surface, before the one core call"
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+
+[properties]
+default_visibility = "internal"
+val_only = "true"
+notes = '''
+The holder has an immutable property for each generated surface. Each gate retains the shared snapshot source. Reading a stream constructs a view whose iterator subscribes independently. On teardown the entry actor publishes a snapshot without a graph and stops its upstream producers.
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+notes = '''
+Throwing members obtain their surface through `state.readyGraph()`. Each gate declares its safe values for nonthrowing members. State collectors use `gatedStream(idle:upstream:)` and event collectors use `gatedEventStream(_:)`.
+'''
+
+[[methods.common]]
+name = "readyGraph"
+signature = "func readyGraph() throws -> SdkGraph"
+returns = "SdkGraph"
+description = "Reads one GateSnapshot. Returns its ready graph, propagates the recorded failure or shutDown, and reports notInitialised before readiness."
+
+[[methods.common]]
+name = "gatedEventStream"
+signature = "func gatedEventStream<T>(_ upstream: @escaping @Sendable (SdkGraph) -> SdkEventStream<T>) -> SdkEventStream<T>"
+returns = "SdkEventStream<T>"
+description = "Each reader waits for readiness and subscribes directly to the graph's event producer. A failed or stopped start finishes the waiting reader."
+
+[[methods.common]]
+name = "gatedStream"
+signature = "func gatedStream<T: Equatable>(idle: T, upstream: @escaping @Sendable (SdkGraph) -> SdkStateStream<T>) -> SdkStateStream<T>"
+returns = "SdkStateStream<T>"
+description = '''
+Builds the stream a host reads. Before readiness it yields `idle` once. It forwards the real surface's upstream while `.ready`, finishes on `.failed` or `.shutDown`, and cancels its forwarding task from `onTermination`. The closure is `@Sendable`, so the stream can cross a task boundary with the gate.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = ["Foundation"]
+first_party = ["{swift_module_prefix}CommonApi", "the module api targets"]
+
+[imports.rules]
+first_party_root = "{swift_module_prefix}"
+cross_layer = "{swift_module_prefix}Kernel"
+same_layer_sibling = "none"
+module_api_only = "a gate imports the surface protocol it implements and the api models that protocol names, never a default implementation"
+no_adapters = "no adapter, no service, no handler and no wire type is imported"
+no_bindings = "no generated UniFFI binding is imported; the gate sees only api models"
+no_ui = "no UIKit, no SwiftUI and no Combine"
+no_reflection = "no Mirror and no dynamic member lookup"
+notes = '''
+A gate imports only the surface it implements, the public models that surface names, the kernel, `{swift_module_prefix}CommonApi` and the root's `Bootstrap` state. It never imports an adapter, a `Default*` implementation, the generated bindings or a reflection facility. `Foundation` is omitted unless a Foundation type is genuinely needed; dates and instants use `Timestamp` or `CalendarDay`.
+The module api target is the only module edge a gate is allowed to add. The surface protocol and its models come from that target, and the gate must not reach through it into the module's application or infrastructure folder. `{swift_module_prefix}Kernel` supplies `SdkStateStream`, `SdkEventStream`, `Money`, `Timestamp`, and the identifiers; `{swift_module_prefix}CommonApi` supplies `SdkError`, `SdkState`, `Loadable`, and `SdkResult`. A new import is a boundary change and the reviewer checks it against the module's allowed edges before it is added.
+No `Combine`: a second observation path would race `SdkStateStream`. No `UIKit`/`SwiftUI`: a gate is usable in a test target with no host app. No `@_implementationOnly` and no `@_exported`: both would change what the host sees from the package.
+'''
+
+[imports.ordering]
+groups = ["foundation", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "actor", "enum", "extension", "protocol", "method", "function", "property", "case", "static-let"]
+notes = '''
+`struct.toml`, `enum.toml` for the state check, `method.toml` and `property.toml`. The file header uses the `graph` role and names the gate as the one stable holder of every public surface. Each gate type takes `struct.toml` with `Implements:` naming its surface; each member takes `method.toml` with `Parameter`, `Returns` and `Throws`; each stream and the snapshot source takes `property.toml`.
+The DocC comment states three things a caller cannot see from the signature: a throwing member reports the state's `SdkError`; a surface cached before `initialize` starts delegating once the state is `.ready`; and a stream yields its typed idle value first, so a view has a defined state before the core answers. `Throws` lists every state error a member can raise and the errors the real surface's mapper produces, not a generic `SdkError`. `Since:` is `1.0.0` on every public member; `Created_on` is `31st-Oct-2026` and the other credit lines follow the stakeholder files.
+'''
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}/Wiring/SurfaceGates.swift
+import Foundation
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}KioskApi
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}MembersApi
+
+/// The one holder of every public surface.
+///
+/// Purpose:
+/// A host may cache a surface before `initialize`; the gate answers `notInitialised` until
+/// the state is ready, delegates when it is, and answers `shutDown` after `shutdown`. It
+/// never throws from a property and never returns a nil surface.
+///
+/// Note: The entry actor creates the holder before the host can cache a surface.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+struct SurfaceGates: Sendable {
+    let loans: any Loans
+    let holds: any Holds
+    let fines: any Fines
+    let receipts: any Receipts
+    let approvals: any Approvals
+    let members: any Members
+    let diagnostics: any Diagnostics
+
+    static func makeInitial(_ snapshots: SdkStateSource<GateSnapshot>) -> Self {
+        let state = GateState(snapshots: snapshots)
+        return Self(
+            loans: LoansGate(state: state), holds: HoldsGate(state: state),
+            fines: FinesGate(state: state), receipts: ReceiptsGate(state: state),
+            approvals: ApprovalsGate(state: state), members: MembersGate(state: state),
+            diagnostics: DiagnosticsGate(state: state)
+        )
+    }
+}
+
+/// State and graph are published together by the entry actor.
+struct GateSnapshot: Sendable {
+    let phase: SdkState
+    let graph: SdkGraph?
+
+    func readyGraph() throws -> SdkGraph {
+        switch phase {
+        case .ready:
+            guard let graph else { throw SdkError.notInitialised }
+            return graph
+        case .failed(let error): throw error
+        case .shutDown: throw SdkError.shutDown
+        case .idle, .starting: throw SdkError.notInitialised
+        }
+    }
+}
+
+/// Observes lifecycle transitions while a surface forwards its upstream.
+struct GateState: Sendable {
+    let snapshots: SdkStateSource<GateSnapshot>
+
+    func readyGraph() throws -> SdkGraph { try snapshots.value.readyGraph() }
+
+    func gatedStream<T: Equatable>(
+        idle: T, upstream: @escaping @Sendable (SdkGraph) -> SdkStateStream<T>
+    ) -> SdkStateStream<T> {
+        SdkStateStream(
+            value: { (try? self.readyGraph()).map { upstream($0).value } ?? idle },
+            changes: SdkEventStream {
+                let phases = await self.snapshots.stream.changes().subscribe()
+                return AsyncStream { continuation in
+                    let task = Task {
+                        var forward: Task<Void, Never>?
+                        var sentIdle = false
+                        phases: for await snapshot in phases {
+                            guard !Task.isCancelled else { break }
+                            switch snapshot.phase {
+                            case .idle, .starting:
+                                if !sentIdle {
+                                    continuation.yield(idle)
+                                    sentIdle = true
+                                }
+                            case .ready:
+                                guard let graph = snapshot.graph else { break phases }
+                                guard forward == nil else { continue }
+                                let initial: T? = sentIdle ? idle : nil
+                                forward = Task {
+                                    var last = initial
+                                    for await update in upstream(graph).changes() {
+                                        guard !Task.isCancelled else { break }
+                                        if last != update {
+                                            continuation.yield(update)
+                                            last = update
+                                        }
+                                    }
+                                    continuation.finish()
+                                }
+                            case .failed, .shutDown: break phases
+                            }
+                        }
+                        forward?.cancel()
+                        continuation.finish()
+                    }
+                    continuation.onTermination = { _ in task.cancel() }
+                }
+            }
+        )
+    }
+
+    func gatedEventStream<T>(
+        _ upstream: @escaping @Sendable (SdkGraph) -> SdkEventStream<T>
+    ) -> SdkEventStream<T> {
+        SdkEventStream {
+            for await snapshot in self.snapshots.stream.changes() {
+                switch snapshot.phase {
+                case .ready:
+                    if let graph = snapshot.graph {
+                        return await upstream(graph).subscribe()
+                    }
+                case .idle, .starting: continue
+                case .failed, .shutDown: break
+                }
+                break
+            }
+            return AsyncStream { $0.finish() }
+        }
+    }
+}
+
+// The worked protocol declarations for Holds and Receipts have no members.
+struct HoldsGate: Holds { let state: GateState }
+struct ReceiptsGate: Receipts { let state: GateState }
+
+struct ApprovalsGate: Approvals {
+    let state: GateState
+
+    func pendingApprovals() -> SdkStateStream<Loadable<[PendingApproval]>> {
+        state.gatedStream(idle: .loading) { $0.approvals.pendingApprovals() }
+    }
+    func listApprovals() async throws -> [PendingApproval] {
+        try await state.readyGraph().approvals.listApprovals()
+    }
+    func approveStep(_ id: ApprovalId) async throws -> ApprovalOutcome {
+        try await state.readyGraph().approvals.approveStep(id)
+    }
+    func denyStep(_ id: ApprovalId) async throws -> ApprovalOutcome {
+        try await state.readyGraph().approvals.denyStep(id)
+    }
+}
+
+struct MembersGate: Members {
+    let state: GateState
+
+    func language() async -> LanguageTag {
+        guard let graph = try? state.readyGraph() else { return .undetermined }
+        return await graph.members.language()
+    }
+    func signIn(phone: PhoneNumber) async throws -> OtpChallenge {
+        try await state.readyGraph().members.signIn(phone: phone)
+    }
+    func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws {
+        try await state.readyGraph().members.verifyOtp(challenge: challenge, code: code)
+    }
+    func setLanguage(tag: LanguageTag) async throws {
+        try await state.readyGraph().members.setLanguage(tag: tag)
+    }
+}
+
+struct DiagnosticsGate: Diagnostics {
+    let state: GateState
+
+    func exportRedactedLogs() -> RedactedLogBundle {
+        guard let graph = try? state.readyGraph() else {
+            return RedactedLogBundle(lines: [], dropped: 0)
+        }
+        return graph.diagnostics.exportRedactedLogs()
+    }
+    func log(_ entry: HostLogEntry) {
+        (try? state.readyGraph())?.diagnostics.log(entry)
+    }
+}
+
+// Sources/{swift_module_prefix}/Wiring/LoansGate.swift
+import {swift_module_prefix}Kernel
+
+
+/// The one stable `Loans` gate the entry object returns.
+///
+/// Purpose: Keeps the lending surface usable before `initialize` and after `shutdown`
+/// without a proxy. While `.ready` every member delegates to the graph's real surface;
+/// before `.ready` a call throws `SdkError.notInitialised`, and after `shutdown` it throws
+/// `SdkError.shutDown`. The error is thrown once and never wrapped.
+///
+/// Implements: `Loans`
+/// Since: 1.0.0
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+struct LoansGate: Loans, Sendable {
+    let state: GateState
+
+    var desk: SdkStateStream<Loadable<[LoanSummary]>> {
+        state.gatedStream(idle: .loading) { $0.loans.surface.desk }
+    }
+
+    func renew(_ loanId: LoanId, days: Int) async throws -> Renewal {
+        try await state.readyGraph().loans.surface.renew(loanId, days: days)
+    }
+
+    var events: SdkEventStream<LoanEvent> { state.gatedEventStream { $0.loans.surface.events } }
+
+
+}
+
+// Sources/{swift_module_prefix}/Wiring/FinesGate.swift
+import {swift_module_prefix}Kernel
+
+struct FinesGate: Fines, Sendable {
+    let state: GateState
+
+    func outstanding(for member: MemberId) async throws -> Money {
+        try await state.readyGraph().fines.surface.outstanding(for: member)
+    }
+
+    func settle(fineID: FineId) async throws -> Receipt {
+        try await state.readyGraph().fines.surface.settle(fineID: fineID)
+    }
+}
+
+// Tests/{swift_module_prefix}Tests/SurfaceGateTests.swift
+import Testing
+import {swift_module_prefix}DeviceApplication
+import {swift_module_prefix}DeviceDomain
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreApplication
+import {swift_module_prefix}SharedObservabilityApplication
+import {swift_module_prefix}Testing
+@testable import {swift_module_prefix}
+
+@Suite("Surface gates")
+struct SurfaceGateTests {
+    @Test("A cached gate answers notInitialised before ready")
+    func beforeReady() async throws {
+        let source = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
+        let gate = LoansGate(state: GateState(snapshots: source))
+        let loanId = try LoanId(validating: "LN-1042")
+        await #expect(throws: SdkError.notInitialised) {
+            _ = try await gate.renew(loanId, days: 7)
+        }
+    }
+
+    @Test("A gate after shutdown answers shutDown")
+    func afterShutdown() async throws {
+        let source = SdkStateSource(GateSnapshot(phase: .shutDown, graph: nil))
+        let gate = FinesGate(state: GateState(snapshots: source))
+        let memberId = try MemberId(validating: "MB-77")
+        await #expect(throws: SdkError.shutDown) {
+            _ = try await gate.outstanding(for: memberId)
+        }
+    }
+
+    @Test("A failed start rethrows the stored error unchanged")
+    func failedStart() async throws {
+        let failure = SdkError.unavailable(code: ErrorCodes.deviceUnavailable)
+        let source = SdkStateSource(GateSnapshot(phase: .failed(failure), graph: nil))
+        let gate = FinesGate(state: GateState(snapshots: source))
+        let fineId = try FineId(validating: "FN-31")
+        await #expect(throws: failure) {
+            _ = try await gate.settle(fineID: fineId)
+        }
+    }
+
+    @Test("A ready gate delegates and keeps the minor-unit amount")
+    func readyDelegates() async throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let expected = Money(minorUnits: 2500, currency: gbp)
+        let graph = try deskGraph(balance: expected)
+        let source = SdkStateSource(GateSnapshot(phase: .ready, graph: graph))
+        let gate = FinesGate(state: GateState(snapshots: source))
+        let balance = try await gate.outstanding(for: try MemberId(validating: "MB-77"))
+        #expect(balance == expected)
+    }
+
+    @Test(arguments: [SdkState.shutDown, .failed(.notInitialised)])
+    func openDeskStreamFinishes(on terminal: SdkState) async throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let graph = try deskGraph(balance: Money(minorUnits: 0, currency: gbp))
+        let source = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
+        let loans = LoansGate(state: GateState(snapshots: source))
+        var reader = loans.desk.changes().makeAsyncIterator()
+        #expect(await reader.next() == .loading)
+        source.send(GateSnapshot(phase: .ready, graph: graph))
+        #expect(await reader.next() == .loaded([]))
+        source.send(GateSnapshot(phase: terminal, graph: nil))
+        #expect(await reader.next() == nil)
+    }
+
+    private struct DeskClock: {swift_module_prefix}Kernel.Clock {
+        let instant: Timestamp
+        func now() -> Timestamp { instant }
+    }
+
+    private func deskGraph(balance: Money) throws -> SdkGraph {
+        let inputs = lendingInputs(amount: balance, payment: .failure(.unavailable))
+        let idle = SurfaceGates.makeInitial(SdkStateSource(GateSnapshot(phase: .idle, graph: nil)))
+        return SdkGraph(
+            core: FakeAgentCore(), clock: DeskClock(instant: try Timestamp(unixMillis: 0)),
+            isolation: SdkIsolation(root: Task {}), log: SdkLog.self, consent: inputs.consent,
+            relay: inputs.relay, notifications: NotificationService(), overlay: OverlayService(),
+            fines: FinesWiring(inputs: inputs, notifications: SilentNotifications()),
+            loans: LoansWiring(inputs: inputs), holds: idle.holds, desk: DeskWiring(inputs: inputs),
+            approvals: idle.approvals, members: idle.members, diagnostics: idle.diagnostics
+        )
+    }
+}
+'''

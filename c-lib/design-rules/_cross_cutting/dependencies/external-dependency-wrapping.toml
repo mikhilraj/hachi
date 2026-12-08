@@ -1,0 +1,242 @@
+# ============================================================
+# CROSS-CUTTING RULE: External-Dependency Wrapping (the dependency firewall)
+# ============================================================
+# Applies to: ALL LAYERS, and the first-party sdk workspace members c/ depends on
+# Source: c-lib §5.1 who may name what, §5.2 library shortlist, §5.3 banned list, §2.3
+# (the Rust side), §9 C ABI and hand-written C rows.
+# Scope: every "no other crate" below means no other FIRST-PARTY crate of the sdk/
+# [workspace] members. A third-party -sys crate (an Opus or SQLCipher binding) compiles C
+# with cc inside its own build script and is governed by rust-sdk's owner rules, not by
+# c-lib; the mechanical guard for native symbols is check_exports.cmake, not a grep for cc.
+
+[metadata]
+rule_id = "external-dependency-wrapping"
+category = "dependencies"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Every external thing has one first-party owner; c/ names the facade, never the thing"
+description = """
+The C ABI exports, the cbindgen invocation, the compiler flags, the tool pins, the cc crate,
+the hand-written C symbols, the compiler attributes and libm each have exactly one owner.
+Inside `c/`, a file names the owner's facade (the generated header, the flag list, the tool
+pin file), never a second copy of the dependency. In the sdk, `shared-cabi-presentation` owns
+every `extern "C"` export and every `#[repr(C)]` type, `sdk/xtask` owns cbindgen,
+`shared-native-infrastructure` owns `cc` and every `{c_prefix}_native_*` symbol (deferred), and no other
+first-party crate may name one of those things directly. The native FFI is checked for
+parity: the prototypes in a feature's header must match the `unsafe extern "C"` block in
+`shared-native-infrastructure` one for one.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# WHO MAY NAME WHAT
+# ============================================================
+
+[owners.public_c_abi]
+thing = "the public C ABI: every {c_prefix}_* export in the header"
+owner = "shared-cabi-presentation (sdk/crates/shared/cabi/presentation/): #[unsafe(no_mangle)] pub unsafe extern \"C\", edition 2024, #[must_use] on every status-returning export"
+everyone_else = "no other first-party sdk crate exports a C symbol; the one {c_prefix}_ symbol owned elsewhere is not part of the C ABI: the root package's Rust-ABI hook {c_prefix}_cabi_core_factory (#[unsafe(no_mangle)] fn, not extern \"C\", in src/wiring/cabi_wiring.rs under cfg(feature = \"cabi\")), which the header never declares and check_exports.cmake names in its commented allowlist"
+one_library = "the exports and the UniFFI scaffolding are compiled into the one lib{project}_core (D22); there is no second cdylib"
+
+[owners.cbindgen]
+thing = "the header generator"
+owner = "sdk/xtask: a normal dependency, pinned by sdk/Cargo.lock (>= 0.28 for #[unsafe(no_mangle)]), run by just export-header (cargo xtask export-header)"
+everyone_else = "never a [build-dependencies] of any crate; no build.rs runs it (a build script writes only to OUT_DIR, never to c/include/)"
+reason = "a build script may not write outside OUT_DIR; the committed header wants a deliberate, reviewed step; no cbindgen in device builds"
+
+[owners.compiler_flags]
+thing = "the compiler, sanitizer and C++ flags"
+owner = "c/toolchain/cflags.txt (+ cflags_werror.txt, cflags_sanitize.txt, cxxflags.txt, cflags_msvc.txt, cflags_msvc_werror.txt, ldflags_msvc.txt, cxxflags_msvc.txt, cflags_msvc_sanitize.txt; cflags_fuzz.txt deferred); read with the [file_format] protocol by toolchain/{c_prefix}_flags.cmake now and shared-native-infrastructure/build.rs at first admission"
+everyone_else = "no flag is spelled in a Rust or CMake source file; both readers apply cflags_werror.txt only when {PROJECT}_C_WERROR is set, which CI does, so no reader filters a flag out of a list and a newer compiler cannot break a developer build"
+no_c_flags_on_cpp = "the C lists are never applied to a .cpp; cxxflags.txt is the only list a C++ test reads"
+
+[owners.tool_versions]
+thing = "the tool pins"
+owner = "c/toolchain/versions.txt (clang-format major, clang-tidy major); cmake_minimum_required in c/CMakeLists.txt (the CMake minimum); sdk/Cargo.lock (cbindgen); the _cross_target generated/artefacts.toml [android] (the NDK, read by rust-sdk platform-targets)"
+everyone_else = "check-format and tidy compare --version to the pin before running; nothing else states a version"
+
+[owners.cc_crate]
+thing = "the cc crate and the compilation of c/src/**"
+owner = "shared-native-infrastructure (sdk/crates/shared/native/infrastructure/), [build-dependencies] cc + build.rs, created at the first hot-path admission (L-82 as amended on 5th-Nov-2026: the config is generated now)"
+everyone_else = "no other first-party sdk crate names cc or compiles C; a -sys crate's own build script is outside this scope"
+deferred = true
+
+[owners.native_symbols]
+thing = "the hand-written C symbols {c_prefix}_native_*"
+owner = "shared-native-infrastructure: unsafe extern \"C\" { ... } blocks plus safe wrappers mapping {c_prefix}_native_status_t to the sdk error type (RS-7)"
+everyone_else = "sdk crates call the wrappers only; the symbols have hidden visibility (-fvisibility=hidden) and never appear in lib{project}_core's dynamic table (check_exports.cmake)"
+deferred = true
+
+[owners.compiler_attributes]
+thing = "compiler attributes and builtins"
+owner = "c/src/common/{c_prefix}_native_compiler.h (deferred): the one place __attribute__, __builtin_* and _Pragma are spelled"
+everyone_else = "no __attribute__, __builtin_* or _Pragma outside it; nonnull attributes are banned everywhere because they let the compiler delete NULL checks"
+deferred = true
+
+[owners.libm]
+thing = "the math library"
+owner = "shared-native-infrastructure's build.rs (cargo:rustc-link-lib=m) and CMake for {c_prefix}_native (deferred)"
+everyone_else = "no other link library; the ABI library itself links the Rust standard library and libm as the toolchain requires, and c/ adds nothing"
+
+[owners.libc]
+thing = "the hosted libc in tests and examples"
+owner = "the platform toolchain; c/ includes only the headers dependencies/external-dependencies.toml allows and links no other library"
+everyone_else = "no third-party header, no vendored source, no argument-parsing or logging library"
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+strict_requires_scan = "A design rule alone is guidance. This becomes strict through the scans below and through the manifests: a first-party crate that does not declare the external thing cannot import it, and check_exports.cmake fails a symbol outside the contract's families."
+c_exports_owner = "grep for `extern \"C\"` and `#[unsafe(no_mangle)]` under sdk/: every definition is in rust-sdk's shared-cabi-presentation crate (sdk/crates/shared/cabi/presentation/) (the one root hook {c_prefix}_cabi_core_factory excepted, in src/wiring/cabi_wiring.rs). See compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md, rule external-dependency-wrapping."
+cbindgen_owner = "grep for `cbindgen` under sdk/: only sdk/xtask's Cargo.toml (a normal dependency) and its export-header task; no [build-dependencies] entry and no build.rs call."
+flags_owner = "grep for a compiler flag (-W, -f, -std=) under c/ outside c/toolchain/*.txt and CMakeLists.txt (where the read happens): none. A flag in a Rust or a CMake source file is a violation."
+cc_owner = "grep for `cc =` in a Cargo.toml under sdk/: only shared-native-infrastructure's [build-dependencies] (deferred); no other first-party crate compiles C."
+native_symbols = "check_exports.cmake allows ^_?({c_prefix}_|uniffi_|ffi_) or the commented allowlist, and asserts no {c_prefix}_native_* symbol is dynamic."
+
+[enforcement.native_ffi_parity]
+status = "the check's config exists now (L-82 as amended on 5th-Nov-2026); it runs at the first admission, when the header side and shared-native-infrastructure's block exist"
+what = "every prototype in c/src/{feature}/{c_prefix}_native_{feature}.h has exactly one declaration in shared-native-infrastructure's unsafe extern \"C\" block, with the same name, the same parameter order and each type mapped by [type_mapping]; and every declaration in the block has its prototype"
+why = "hand-written, no bindgen: a signature that drifts between the C header and the Rust declaration is undefined behaviour that no compiler catches across the seam"
+where = "the parity table is read by a compliance scan (the two files are named) and by shared-native-infrastructure's review; it is not a build-time code generator"
+mapping = "a C type is translated by [type_mapping] only; a type with no row is a violation that adds its row here first"
+constness = "a const C parameter maps to *const; a mutable out parameter maps to *mut; void *user_data maps to *mut c_void"
+layout = "a {c_prefix}_native_*_t struct is #[repr(C)] on the Rust side and is asserted in the feature's test_layout cases; it is not a public ABI type"
+no_public_leak = "the native header is never included by the public header and never exported in lib{project}_core's dynamic table"
+
+[type_mapping]
+"const uint8_t *" = "*const u8"
+"uint8_t *" = "*mut u8"
+"const int16_t *" = "*const i16"
+"int16_t" = "i16"
+"const float *" = "*const f32"
+"float *" = "*mut f32"
+"size_t" = "usize"
+"uint16_t" = "u16"
+"uint32_t" = "u32"
+"int32_t" = "i32"
+"float" = "f32"
+"bool" = "bool"
+"void *" = "*mut c_void"
+"const void *" = "*const c_void"
+"{c_prefix}_native_status_t" = "i32"
+"{c_prefix}_native_span_t" = "a #[repr(C)] struct { ptr: *const u8, len: usize }"
+"{c_prefix}_native_mut_span_t" = "a #[repr(C)] struct { ptr: *mut u8, len: usize }"
+"{c_prefix}_native_i16_span_t" = "a #[repr(C)] struct { ptr: *const i16, len: usize }"
+"{c_prefix}_native_f32_span_t" = "a #[repr(C)] struct { ptr: *mut f32, len: usize }"
+"const {c_prefix}_native_{feature}_params_t *" = "*const {c_prefix}_native_{feature}_params_t (#[repr(C)] struct mirrored field-for-field)"
+"{c_prefix}_native_{feature}_result_t *" = "*mut {c_prefix}_native_{feature}_result_t (#[repr(C)] struct mirrored field-for-field)"
+
+[enforcement.native_ffi_parity.mapping_rule]
+rule = "the table is exhaustive for the native surface; a new C type adds its row before the prototype is written"
+no_implicit = "no type is passed through a void * to avoid a row; a cast at the seam hides a layout mismatch the parity check exists to catch"
+
+# ============================================================
+# WHAT c/ MAY NAME (the facade side)
+# ============================================================
+
+[c_side]
+public_header = "c/ may include <{project}_core.h>; the header is the facade of shared-cabi-presentation"
+flag_lists = "c/ reads c/toolchain/*.txt through toolchain/{c_prefix}_flags.cmake; it never names a flag elsewhere"
+tool_pins = "c/ reads versions.txt in check-format/tidy; it never states a version elsewhere"
+build = "c/CMakeLists.txt imports lib{project}_core as the target {project}_core from {C_PREFIX}_CORE_LIB_DIR; it never builds the library itself"
+no_rust = "c/ holds no Rust code and no Cargo manifest; the Rust side is rust-sdk's"
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing_code = """
+1. Ask what external thing the code needs. If it is the C ABI, a cbindgen setting, a flag, a
+   pin, cc, a native symbol, a compiler attribute or libm, find its one owner above.
+2. Use the owner's facade: the generated header, the flag list, versions.txt, the safe wrapper.
+   Never import, spell or define the thing a second time.
+3. Adding a new external thing? Give it one owner first, with a reason and a scope; never
+   import it ad hoc in c/ or in a second sdk crate.
+4. A third-party -sys crate that compiles C is rust-sdk's decision, not c-lib's; it does not
+   become a second owner of cc in c/.
+5. When writing a native prototype (deferred), add its type to [type_mapping] and mirror it in
+   shared-native-infrastructure's unsafe extern "C" block in the same change; run the parity scan.
+"""
+
+when_reviewing_code = """
+1. Check the export list with check_exports.cmake: every dynamic symbol is a contract family
+   or the commented allowlist; no {c_prefix}_native_* symbol is exported.
+2. Check that no build.rs writes under c/ and that cbindgen appears only in sdk/xtask.
+3. Check that no compiler flag is spelled outside c/toolchain/*.txt and CMakeLists.txt.
+4. At first admission, diff the feature header against shared-native-infrastructure's extern block by the
+   parity table; a missing or reordered symbol is a blocker.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this name an external thing directly, or its owner's facade?"
+check = """
+✅ the C ABI is declared only in shared-cabi-presentation and rendered into the one header
+✅ cbindgen runs only through sdk/xtask and just export-header
+✅ flags live only in c/toolchain/*.txt; pins only in versions.txt / Cargo.lock / artefacts
+✅ cc and every {c_prefix}_native_* symbol have one owner, shared-native-infrastructure (deferred)
+✅ compiler attributes live in the one compiler support header (deferred)
+✅ libm is linked only by shared-native-infrastructure and CMake's native target
+✅ a native prototype and its unsafe extern "C" declaration match by [type_mapping]
+✅ the one root symbol outside the header, {c_prefix}_cabi_core_factory, is in the allowlist
+❌ a second extern "C" export outside shared-cabi-presentation
+❌ cbindgen in a build-dependency or a build.rs
+❌ a flag or a version spelled in Rust or CMake source
+❌ a native prototype with no Rust declaration, or a type with no mapping row
+❌ a native symbol in lib{project}_core's dynamic table
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ c/ names the ABI's facade: the generated header, included with angle brackets. */
+#include <{project}_core.h>
+
+/* ✅ a native prototype (deferred) uses only the mapped C types. */
+/* c/src/vad/{c_prefix}_native_vad.h */
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_vad_process(
+    void *state, {c_prefix}_native_i16_span_t input,
+    {c_prefix}_native_f32_span_t *out);
+
+/* ✅ the Rust owner mirrors it one for one in shared-native-infrastructure. */
+unsafe extern "C" {
+    pub fn {c_prefix}_native_vad_process(
+        state: *mut c_void,
+        input: {c_prefix}_native_i16_span_t,
+        out: *mut {c_prefix}_native_f32_span_t,
+    ) -> i32;
+}
+
+/* ❌ a second exporter of the C ABI outside shared-cabi-presentation. */
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {c_prefix}_core_extra(...) -> {c_prefix}_status_t { ... }
+
+/* ❌ cbindgen in a build script. */
+/* build.rs */
+let _ = cbindgen::Builder::new().generate();
+
+/* ❌ a signature that drifts from the C header. */
+pub fn {c_prefix}_native_vad_process(state: *mut u8, input: *const f32, len: usize) -> i32;
+
+/* ❌ a flag spelled in CMake source instead of read from the list. */
+target_compile_options({c_prefix}_test_support INTERFACE -Werror)
+'''

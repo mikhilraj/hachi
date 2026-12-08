@@ -1,0 +1,590 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "repositories"
+layer = "domain"
+description = "Repository trait definitions for aggregate persistence: one port per aggregate, RPITIT methods returning the module's technical-free RepositoryError"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One port per aggregate: interfaces/repositories/{aggregate}_repository.rs
+# -> {Aggregate}Repository, re-exported from interfaces/repositories/mod.rs.
+# The name is {Aggregate}Repository, never {Aggregate}Store or {Aggregate}Dao.
+name_pattern = "{Aggregate}Repository"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "find_by_key"
+visibility = "pub"
+signature = "fn find_by_key(&self, key: &RouteKey) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send"
+description = "Loads the route stored under a key; a miss is Ok(None), never NotFound, because a route that has not been recorded is normal"
+
+[[methods.common]]
+name = "save"
+visibility = "pub"
+signature = "fn save(&self, route: &Route) -> impl Future<Output = Result<(), RepositoryError>> + Send"
+description = "Persists a route (insert or replace, one transaction); the one write method, always save(&Route), never a create/update pair"
+
+[[methods.common]]
+name = "delete"
+visibility = "pub"
+signature = "fn delete(&self, key: &RouteKey) -> impl Future<Output = Result<(), RepositoryError>> + Send"
+description = "Deletes the route stored under a key; deleting a missing route is Ok(())"
+
+[[methods.common]]
+name = "list_recent"
+visibility = "pub"
+signature = "fn list_recent(&self, limit: u32) -> impl Future<Output = Result<Vec<RouteKey>, RepositoryError>> + Send"
+description = "Returns at most `limit` recently used keys, newest first, for route-suggestion and cache-eviction work"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Repository traits return the module's domain-owned, technical-free port
+# error RepositoryError { NotFound, Conflict, Unavailable } from
+# domain/src/errors/repository_error.rs - never a {Aggregate}Error and never a
+# technical error type (rusqlite::Error, reqwest::Error, ...). The signature
+# is RPITIT (`impl Future + Send`), so the async-trait crate is not used and
+# the returned future is not boxed.
+[imports]
+std = []
+external = ["shared_kernel_domain::Timestamp"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use catalogue_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/domain/interfaces/repositories/"
+use_comment_structure = true
+
+# ============================================================
+# ASYNC PATTERN
+# ============================================================
+[async_pattern]
+# RPITIT (Return Position Impl Trait in Traits), Rust 1.75+. The facade
+# companion in the application layer is the dyn-compatible exception; a
+# repository port is used through generics, never through dyn.
+style = "rpitit"
+object_safe = false
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+use std::future::Future;
+//
+// The routes module's one repository port, re-exported from
+// interfaces/repositories/mod.rs:
+//     pub mod route_repository;
+//     pub use route_repository::RouteRepository;
+//
+// A port is a trait only: no implementation, no SQL, no connection. The
+// SQLite adapter in infrastructure/repositories implements it over the
+// encrypted database, and the application layer depends on the trait.
+
+use shared_common_domain::models::value_objects::RouteKey;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::Route;
+
+/*
+Purpose: RouteRepository is the routes module's persistence port for the Route aggregate. It is
+the only way the application layer loads, stores, deletes or lists recorded routes, and it keeps
+the application free of SQLite, SQL and the encrypted-database adapter. Its four methods cover the
+whole route life cycle: the replay path loads by RouteKey, the recorder saves and deletes, and the
+cache-eviction and suggestion paths list recent keys. A miss is Ok(None) and a delete of a missing
+route is Ok(()), because a route that has never been recorded is a normal state, not a failure;
+the port's RepositoryError is reserved for an unreachable or corrupt store.
+
+Port Contract:
+- `find_by_key`: one route by key, or None; no error for absence
+- `save`: insert or replace one route in one transaction; the one write method
+- `delete`: idempotent removal by key
+- `list_recent`: at most `limit` keys, newest first
+
+Business Implications:
+- Lets the agent replay a route without knowing where it is stored
+- Keeps the encrypted store's technical detail out of the domain
+- Gives cache eviction a bounded, deterministic query
+
+Implementation Notes:
+- The SQLite adapter runs every method body in spawn_blocking and maps rusqlite errors onto
+  RepositoryError, logging the technical cause through shared_observability_infrastructure
+- An adapter may never add a method that returns a domain error; a business rule stays in the
+  aggregate
+
+Usage Context:
+- ReplayRouteApplicationService (find_by_key) and RecordRouteApplicationService (save)
+- The route cache's eviction job (list_recent, delete)
+- Unit tests use an in-memory double that stores routes in a HashMap
+
+Methods Overview:
+`find_by_key()`: loads one route by its key, Ok(None) on a miss
+`save()`: inserts or replaces the route in one transaction
+`delete()`: removes the route by key; a missing route is not an error
+`list_recent()`: returns at most `limit` keys, newest first
+
+Generics: None
+Lifetimes: The returned futures borrow &self and their arguments for the call's lifetime.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait RouteRepository {
+    /*
+    Purpose: Loads the route recorded for a key, or None when no route has been recorded for it.
+    Replay asks for the key computed from the current screen; a miss is the normal way the route
+    tier says "I have not seen this screen", so it must not be an error. The adapter reads one row
+    (and its steps) and rebuilds the aggregate; it never mutates anything.
+
+    Parameters:
+    - `key: &RouteKey`: the app package, app version and screen fingerprint of the route
+
+    Returns:
+    Ok(Some(Route)) when a route is stored, Ok(None) when none is, or
+    Err(RepositoryError) when the store cannot be read.
+
+    Error Handling: A storage failure is RepositoryError::{Unavailable, Conflict} with the
+    technical cause logged by the adapter; a missing row is not an error.
+
+    Side Effects: None - one read
+
+    Performance: One indexed lookup plus the route's steps; bounded by the device row cache.
+
+    Thread Safety: Takes &self; an implementation must be Send + Sync so the application can
+    share it behind an Arc.
+
+    Testing Support: An in-memory double seeded with one route checks the hit and the miss; a
+    double returning RepositoryError::Unavailable checks the error path.
+
+    Visibility: pub - the trait is the port every layer above imports.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The returned future borrows self, key and the route for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn find_by_key(
+        &self,
+        key: &RouteKey,
+    ) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+
+    /*
+    Purpose: Persists one route, inserting it or replacing the row stored under the same key, in
+    one transaction with all of its steps. It is the port's only write method: `save(&Route)`
+    covers creation and update, so a caller never chooses between create and update and the
+    aggregate's version is the one concurrency signal.
+
+    Parameters:
+    - `route: &Route`: the aggregate to persist, already accepted by its constructor
+
+    Returns:
+    Ok(()) when the transaction committed, or Err(RepositoryError) when it did not.
+
+    Error Handling: A version miss on the upsert is RepositoryError::Conflict, because local
+    writes are upserts and a duplicated key updates the row instead of raising; an unreachable
+    or locked store is RepositoryError::Unavailable; both are logged by the adapter.
+
+    Side Effects: Writes the route and its steps to the encrypted store.
+
+    Performance: One transaction; the step count is bounded by DEVICE_MAX_STEPS_PER_RUN.
+
+    Thread Safety: Takes &self and &Route; the aggregate is immutable during the write.
+
+    Testing Support: A double that records the saved aggregate checks that every step survived
+    the round trip.
+
+    Visibility: pub - called by the recorder and by the application service.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The returned future borrows self and route for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn save(&self, route: &Route) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /*
+    Purpose: Deletes the route stored under a key. It is idempotent: deleting a key that has no
+    route is Ok(()), because eviction may race with a recorder that never saved, and a caller
+    must not distinguish the two. The adapter deletes the route and its steps in one transaction.
+
+    Parameters:
+    - `key: &RouteKey`: the key whose route should be removed
+
+    Returns:
+    Ok(()) whether or not a row existed, or Err(RepositoryError) when the store cannot be written.
+
+    Error Handling: A write failure is RepositoryError::Unavailable or Conflict with the technical
+    cause logged by the adapter; absence is not an error.
+
+    Side Effects: Removes the route and its steps from the encrypted store.
+
+    Performance: One bounded delete.
+
+    Thread Safety: Takes &self; safe to call concurrently when the implementation is Sync.
+
+    Testing Support: A double checks that a second delete of the same key is still Ok(()).
+
+    Visibility: pub - called by the cache eviction job.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The returned future borrows self and key for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn delete(&self, key: &RouteKey) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /*
+    Purpose: Returns at most `limit` route keys, newest first, for cache eviction and for the
+    suggestion list the app shows. The port returns keys rather than aggregates because both
+    callers only need to identify a route; a caller that needs the route loads it by key. The
+    order is by last use, so eviction removes the routes the user has stopped reaching.
+
+    Parameters:
+    - `limit: u32`: the maximum number of keys to return; the adapter also caps it at
+      MAX_DECISION_CACHE_ENTRIES
+
+    Returns:
+    Ok(Vec<RouteKey>) with zero to `limit` keys, newest first, or Err(RepositoryError).
+
+    Error Handling: A read failure is RepositoryError::Unavailable with the technical cause
+    logged by the adapter.
+
+    Side Effects: None - one read
+
+    Performance: One indexed query bounded by `limit`.
+
+    Thread Safety: Takes &self; concurrent calls are safe when the implementation is Sync.
+
+    Testing Support: A double with three routes and a limit of two checks the count and the order.
+
+    Visibility: pub - called by the eviction job and the suggestion query.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The returned future borrows self for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn list_recent(
+        &self,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RouteKey>, RepositoryError>> + Send;
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE DEVICE TOKEN PORT
+# ============================================================
+[examples.device_token_port]
+example = """
+// crates/shared/gateway/domain/src/interfaces/repositories/device_token_repository.rs
+use std::future::Future;
+use crate::errors::RepositoryError;
+use crate::models::value_objects::DeviceToken;
+
+/*
+Purpose: DeviceTokenRepository is the only repository with a credential: it loads, saves and
+clears the opaque device token and the install's DeviceId. Its implementation holds the token as
+Secret<String> and persists the row in the encrypted store; clear() removes the row when
+HttpsBackendClient clears both copies on a 401. The trait speaks DeviceToken, never a String or a
+row type.
+
+Methods:
+- `load`: the stored token, or None on a first run
+- `save`: writes the one token row
+- `clear`: removes the row for a wipe or a 401
+
+Business Implications:
+- A token has exactly one persisted writer and reader
+- A cleared token cannot be resurrected by a stale in-memory copy
+
+Usage Context:
+- HttpsBackendClient
+- SqliteDeviceTokenRepository and the wipe path
+
+Methods Overview:
+`load()`, `save()`, `clear()`: RPITIT async over the encrypted store
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait DeviceTokenRepository: Send + Sync {
+    /// Returns the stored token, or None on a first run.
+    fn load(&self) -> impl Future<Output = Result<Option<DeviceToken>, RepositoryError>> + Send;
+
+    /// Writes the one token row.
+    fn save(
+        &self,
+        token: &DeviceToken,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Removes the token row.
+    fn clear(&self) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""
+# ============================================================
+# EXAMPLES: THE RECEIVED-ROUTE AND CIRCULATION-RUN PORTS
+# ============================================================
+[examples.received_route_and_run_repositories]
+example = """
+// crates/catalogue/domain/src/interfaces/repositories/received_route_repository.rs
+use std::future::Future;
+
+use shared_step_domain::models::value_objects::RouteScope;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::ReceivedRoute;
+
+/*
+Purpose: ReceivedRouteRepository is the routes module's one port for the received route: it saves
+the verified route and its steps, reads the route bound to one scope, and deletes the row at step
+end, task end, expiry or wipe. One row exists per (loan_id, step_id); the learned-route key is
+gone.
+
+Methods:
+- `find_for_step`: reads the route bound to one scope
+- `save`: saves the route and its steps as one unit
+- `delete_for_step`: removes the route bound to one scope
+
+Business Implications:
+- A route is stored for its one step and dropped at step end
+- No learned route survives a task
+
+Usage Context:
+- SignedRouteVerifierAdapter, after a route is admitted
+- ReplayRouteApplicationService and the execution loop
+
+Methods Overview:
+`find_for_step()`: reads one route or None
+`save()`: upserts the route and its steps
+`delete_for_step()`: removes the row
+
+Generics: None
+Lifetimes: The returned futures borrow self and their arguments.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait ReceivedRouteRepository: Send + Sync {
+    /// Reads the route bound to one scope.
+    fn find_for_step(
+        &self,
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>> + Send;
+
+    /// Saves the route and its steps as one unit.
+    fn save(
+        &self,
+        route: &ReceivedRoute,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Removes the route bound to one scope.
+    fn delete_for_step(
+        &self,
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+// crates/circulation/domain/src/interfaces/repositories/circulation_run_repository.rs
+use std::future::Future;
+
+use shared_common_domain::models::types::identifiers::RunId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::CirculationRun;
+
+/*
+Purpose: CirculationRunRepository is the circulation module's one port for the agent run
+aggregate: it loads the run by id and saves it with the task's PlaceholderMap and the device-step
+binding. The encrypted store is the only home.
+
+Methods:
+- `find_by_id`: reads one run by id
+- `save`: saves the run and its placeholder map
+
+Business Implications:
+- A run always reloads its placeholder map with it
+- A save is one transaction per aggregate
+
+Usage Context:
+- StartRunHandler, DecideApprovalHandler and the run loop
+- SqliteCirculationRunRepository, its one implementation
+
+Methods Overview:
+`find_by_id()`: reads one run or None
+`save()`: upserts the run
+
+Generics: None
+Lifetimes: The returned futures borrow self and their arguments.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait CirculationRunRepository: Send + Sync {
+    fn find_waiting_approval(&self, approval_id: shared_kernel_domain::ApprovalId)
+        -> impl Future<Output = Result<Option<CirculationRun>, RepositoryError>> + Send;
+    /// Reads one run by id.
+    fn find_by_id(
+        &self,
+        id: RunId,
+    ) -> impl Future<Output = Result<Option<CirculationRun>, RepositoryError>> + Send;
+
+    /// Saves the run and its placeholder map.
+    fn save(
+        &self,
+        run: &CirculationRun,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""
+
+[examples.lending_and_queue_repositories]
+example = """
+// crates/lending/domain/src/interfaces/repositories/lending_item_repository.rs
+use std::future::Future;
+use crate::errors::RepositoryError;
+use crate::models::aggregates::LendingItem;
+
+pub trait LendingItemRepository: Send + Sync {
+    fn save(&self, item: &LendingItem)
+        -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+// crates/replication/domain/src/interfaces/repositories/upload_queue_repository.rs
+use std::future::Future;
+use shared_common_domain::models::value_objects::QueuedUpload;
+use shared_kernel_domain::Timestamp;
+use crate::errors::RepositoryError;
+
+pub trait UploadQueueRepository: Send + Sync {
+    fn next_due(&self, now: Timestamp)
+        -> impl Future<Output = Result<Option<QueuedUpload>, RepositoryError>> + Send;
+    fn mark_sent(&self, id: [u8; 16], now: Timestamp)
+        -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""

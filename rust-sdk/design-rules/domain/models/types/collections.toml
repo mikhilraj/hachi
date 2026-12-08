@@ -1,0 +1,168 @@
+# ============================================================
+# DESIGN RULE: Collections
+# ============================================================
+# Path: crates/{module}/domain/src/models/types/collections/
+# Shared path: crates/shared/{module}/domain/src/models/types/collections/
+
+[metadata]
+rule_id = "collections"
+layer = "domain"
+category = "models"
+subcategory = "types"
+applies_to = "domain"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Bounded Collections"
+description = """
+A collection type wraps a Vec and enforces a device cap at construction and on every add, because
+its input comes from the host, the backend or the microphone. UiNodeTree caps nodes and depth,
+OutlineLines caps entries and bytes, RouteSteps caps steps, AudioFrames caps frame count and
+PixelBuffer checks width x stride against the byte length. An unbounded Vec fed by the device is
+the first memory exhaustion a hostile or broken host can cause.
+"""
+
+[cross_cutting]
+inherit_from = ["../../_domain_layer_rules.toml"]
+must_read = [
+    "../../../_cross_cutting/validation/constraint-validation.toml",
+    "../../../_cross_cutting/performance/performance-budgets.toml",
+]
+
+# ============================================================
+# COLLECTION-SPECIFIC RULES
+# ============================================================
+
+[collection_rules]
+wrap_collections = "Create a typed collection for every domain concept the device feeds: UiNodeTree (not Vec<UiNode>), OutlineLines (not Vec<OutlineLine>), RouteSteps, AudioFrames, PixelBuffer"
+validation_on_add = "Validate at construction and on every add or push; return the aggregate's error, never truncate silently"
+cap_at_construction = "The cap is a DEVICE_MAX_* or an application constant passed in, so a test can prove the boundary; a hard-coded magic number in a method is a violation"
+encapsulation = "Private Vec with controlled access: iter(), len(), get(index) -> Option<&T>; no Deref to Vec, no as_slice that lets a caller grow it"
+bounded_types = "UiNodeTree (DEVICE_MAX_TREE_NODES, DEVICE_MAX_TREE_DEPTH), OutlineLines (DEVICE_MAX_OUTLINE_ENTRIES, DEVICE_MAX_OUTLINE_BYTES), RouteSteps (MAX_ROUTE_STEPS; learned Route additionally enforces DEVICE_MAX_STEPS_PER_RUN), AudioFrames (a bounded frame ring), PixelBuffer (width x stride == len)"
+byte_budget = "A byte budget counts UTF-8 bytes, not chars, and is checked before the allocation grows past it; OutlineLines refuses an entry that would cross DEVICE_MAX_OUTLINE_BYTES"
+pixel_buffer = "PixelBuffer::new(width, height, stride, format: PixelFormat, pixels: Vec<u8>) checks stride >= width * format.bytes_per_pixel() and pixels.len() == stride * height; it never trusts the host's numbers"
+frame_buffer = "AudioFrames keeps at most the frames of one utterance segment and drops the oldest frame with a counter, never grows without bound"
+no_recursion = "A tree walk is iterative or depth-bounded by DEVICE_MAX_TREE_DEPTH; no recursive descent over host data"
+no_serde = "No serde derive and no UniFFI attribute on a collection; the record is flat (UiNodeRecord.children are indices) and the caps are checked once in into_dto"
+
+[tree_ownership]
+destruction = "UiNode drains children iteratively in Drop. Rejecting an arbitrarily deep owned subtree cannot recurse during cleanup. Before pushing children onto the validation stack, count both pending siblings and immediate children against the remaining cap."
+
+[quick_check]
+check = """
+✅ Is the collection typed, not a bare Vec in a public signature?
+✅ Is it validated at construction and on every add?
+✅ Does the cap come from a DEVICE_MAX_* or an application constant?
+✅ Is access read-only (iter, len, get), with no Deref to Vec?
+✅ Does PixelBuffer check width x stride against the byte length?
+✅ Is a tree walk depth-bounded, with no recursion over host data?
+"""
+
+[example]
+code = """
+// crates/shared/screen/domain/src/models/types/collections/ui_node_tree.rs
+use crate::constants::screen_constants::{DEVICE_MAX_TREE_DEPTH, DEVICE_MAX_TREE_NODES};
+use crate::errors::ScreenSnapshotError;
+use crate::models::entities::UiNode;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UiNodeTree {
+    roots: Vec<UiNode>,
+    node_count: usize,
+}
+
+impl UiNodeTree {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_root(&mut self, root: UiNode) -> Result<(), ScreenSnapshotError> {
+        let subtree_nodes = measure_subtree(&root, self.node_count)?;
+        self.node_count = self.node_count.saturating_add(subtree_nodes);
+        self.roots.push(root);
+        Ok(())
+    }
+
+    pub fn iter_in_tree_order(&self) -> impl Iterator<Item = &UiNode> {
+        self.roots.iter().flat_map(|root| walk(root))
+    }
+
+    pub fn len(&self) -> usize {
+        self.node_count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.node_count == 0
+    }
+
+    pub fn depth(&self) -> usize {
+        self.roots.iter().map(depth_of).max().unwrap_or(0)
+    }
+
+    pub fn roots(&self) -> &[UiNode] {
+        &self.roots
+    }
+}
+
+/// Iteratively validates both node count and depth caps for a subtree without recursing.
+fn measure_subtree(root: &UiNode, existing_nodes: usize) -> Result<usize, ScreenSnapshotError> {
+    let mut stack = vec![(root, 1_usize)];
+    let mut count = 0_usize;
+    while let Some((node, depth)) = stack.pop() {
+        if depth > DEVICE_MAX_TREE_DEPTH {
+            return Err(ScreenSnapshotError::TooDeep {
+                actual: depth,
+                max: DEVICE_MAX_TREE_DEPTH,
+            });
+        }
+        count = count.saturating_add(1);
+        // The current children and every pending sibling already belong to the tree.
+        // Reject a wide node before allocating work entries for its children.
+        let known_nodes = existing_nodes.saturating_add(count)
+            .saturating_add(stack.len()).saturating_add(node.children().len());
+        if known_nodes > DEVICE_MAX_TREE_NODES {
+            return Err(ScreenSnapshotError::TooManyNodes {
+                actual: known_nodes,
+                max: DEVICE_MAX_TREE_NODES,
+            });
+        }
+        for child in node.children().iter().rev() {
+            stack.push((child, depth.saturating_add(1)));
+        }
+    }
+    Ok(count)
+}
+
+/// Returns a subtree depth-first iteratively, a node before its children.
+fn walk(root: &UiNode) -> Vec<&UiNode> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        nodes.push(node);
+        for child in node.children().iter().rev() {
+            stack.push(child);
+        }
+    }
+    nodes
+}
+
+/// Returns a subtree's depth iteratively, counting the node itself as one level.
+fn depth_of(root: &UiNode) -> usize {
+    let mut deepest = 0_usize;
+    let mut stack = vec![(root, 1_usize)];
+    while let Some((node, depth)) = stack.pop() {
+        deepest = deepest.max(depth);
+        for child in node.children() {
+            stack.push((child, depth.saturating_add(1)));
+        }
+    }
+    deepest
+}
+"""
+
+[anti_patterns]
+bare_vec = "❌ pub fn nodes(&self) -> &Vec<UiNode> -> ✅ iter() and get(index)"
+truncate = "❌ self.nodes.truncate(MAX) -> ✅ return Err(ScreenSnapshotError::TooManyNodes { actual, max }) and let the caller decide"
+trust_host = "❌ PixelBuffer::new(w, h, stride, format, pixels) without a length check -> ✅ check stride >= w * format.bytes_per_pixel() and stride * h == pixels.len()"
+recursive = "❌ fn walk(&self) { self.walk() } over host data -> ✅ an explicit stack bounded by DEVICE_MAX_TREE_DEPTH"

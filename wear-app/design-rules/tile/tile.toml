@@ -1,0 +1,177 @@
+# ============================================================
+# DESIGN RULE: Tile Service
+# ============================================================
+# Path: android/wear/tile/.../service/WearTileService.kt, layout/WearTileLayouts.kt,
+#       state/WearTileState.kt, res/drawable/tile_preview.xml.
+# Source: wear-app.md §1, §2.6, §3.4, §4.4, §7.2, §9.4, S-21, D9.
+
+[metadata]
+rule_id = "tile-service"
+layer = "tile"
+category = "tile"
+severity = "error"
+applies_to = ["tile"]
+version = "1.0.0"
+
+[rule]
+name = "Tile service"
+description = """
+The ProtoLayout service and its two collaborators: the state mapper turns WearSnapshot into one of
+four states, and the layout builders turn a state into one Tile. Hilt injects the store, launch
+contract and clock. The tile sends the launcher a loan ID or a fallback surface. The system owns
+the refresh floor.
+"""
+
+[cross_cutting]
+inherit_from = ["_tile_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/wear-surfaces.toml",
+  "../_cross_cutting/performance.toml",
+  "../_cross_cutting/accessibility.toml",
+]
+
+[service_rules]
+state_mapper = "snapshot.toWearTileState() maps signedOut, needsYou, waiting and clear to exactly one state; a fifth state or a combination is a finding"
+layouts = "WearTileLayouts builds one state: a title, a count and a tap target; no scrolling list, no second row and no image beyond the preview"
+freshness = "The layout shows the snapshot's generatedAt as an as-of line when the value is stale; a stale count is never presented as live"
+tap = "A tap launches :wear:app with topLoanId (or fallback surface) through :wear:core:data's WearTileLaunchContract (implemented in :wear:app from :sdk:runtime's NotificationExtras so :wear:tile never declares :sdk:runtime); no deep link, no URL"
+refresh = "The app requests a tile update after a snapshot write through TileService.getUpdater(context).requestUpdate(...); the tile itself never schedules a refresh"
+signed_out = "The signed-out state prompts sign-in and shows no stale counts; it does not start the auth flow"
+time = "The service does no work beyond reading the snapshot and building the layout; no coroutine outlives the request"
+accessibility = "The state and count are readable by TalkBack; the tap target is at least 48 dp"
+preview = "res/drawable/tile_preview.xml is the tile picker's asset; it shows the needs-you state and is a vector drawable"
+
+[service]
+class = "WearTileService : SuspendingTileService"
+contract = "the system binds the tile service with BIND_TILE_PROVIDER; one tileRequest returns one Tile"
+lifecycle = "the service serves the request and returns; no coroutine outlives it and no other component is started"
+time_budget = "read the cached snapshot and build the layout; never wait on the SDK or the network"
+state_source = "WearSnapshot from :wear:core:data only"
+
+[tile_state]
+variants = ["SignedOut", "Empty", "NeedsYou(count)", "Clear"]
+rule = "exactly one state per request; no combination and no fifth state"
+freshness = "the as-of line shows generatedAt when stale; a stale count is never shown as live"
+tap = "topLoanId when one exists, otherwise the destination the product names"
+signed_out = "prompt sign-in, show no stale counts, do not start the auth flow"
+
+[quick_check]
+check = """
+✅ One state from the snapshot; four states total?
+✅ One layout with a title, a count and a tap target; no list?
+✅ The as-of line shows staleness honestly?
+✅ A tap carries ids only; refresh requested after a snapshot write, never by a timer?
+✅ The signed-out state shows no stale data?
+✅ The request does no other work; TalkBack can read the state?
+✅ The preview asset exists and is a vector?
+❌ Never: a scrolling list, a stale count shown as live, a second component, a timer, a deep link
+"""
+
+[example]
+code = '''
+internal fun WearSnapshot.toWearTileState(): WearTileState =
+    when {
+        !signedIn -> WearTileState.SignedOut
+        needsYou > 0 -> WearTileState.NeedsYou(needsYou)
+        waiting > 0 -> WearTileState.Clear
+        else -> WearTileState.Empty
+    }
+
+internal object WearTileLayouts {
+    internal const val RESOURCES_VERSION: String = "1"
+    private const val STALE_THRESHOLD_MILLIS: Long = 30L * 60L * 1_000L
+    private const val TAP_ID: String = "wear_tile_open"
+    private const val DEFAULT_SURFACE: String = "loans"
+    private const val ROUND_HORIZONTAL_INSET_DP: Float = 16f
+    private const val SQUARE_HORIZONTAL_INSET_DP: Float = 8f
+
+    /** One Tile for the state; the whole surface is the tap target */
+    internal fun build(
+        context: Context,
+        snapshot: WearSnapshot,
+        state: WearTileState,
+        launchContract: WearTileLaunchContract,
+        clock: Clock,
+        device: DeviceParameters,
+    ): Tile {
+        val headline = when (state) {
+            WearTileState.SignedOut -> context.getString(R.string.tile_signed_out)
+            WearTileState.Empty -> context.getString(R.string.tile_empty)
+            is WearTileState.NeedsYou -> context.resources.getQuantityString(
+                R.plurals.tile_needs_you_count,
+                state.count,
+                state.count,
+            )
+            WearTileState.Clear -> context.getString(R.string.tile_clear)
+        }
+        val activity = ActionBuilders.AndroidActivity.Builder()
+            .setPackageName(launchContract.packageName)
+            .setClassName(launchContract.activityClassName)
+            .apply {
+                val topId = snapshot.topLoanId
+                if (snapshot.signedIn && topId != null) {
+                    addKeyToExtraMapping(
+                        launchContract.taskIdExtraKey,
+                        ActionBuilders.AndroidStringExtra.Builder()
+                            .setValue(topId.value)
+                            .build(),
+                    )
+                } else {
+                    addKeyToExtraMapping(
+                        launchContract.alertSurfaceExtraKey,
+                        ActionBuilders.AndroidStringExtra.Builder()
+                            .setValue(DEFAULT_SURFACE)
+                            .build(),
+                    )
+                }
+            }
+            .build()
+        val clickable = ModifiersBuilders.Clickable.Builder()
+            .setId(TAP_ID)
+            .setOnClick(
+                ActionBuilders.LaunchAction.Builder()
+                    .setAndroidActivity(activity)
+                    .build(),
+            )
+            .build()
+        val horizontalInsetDp =
+            if (device.screenShape == DeviceParametersBuilders.SCREEN_SHAPE_ROUND) {
+                ROUND_HORIZONTAL_INSET_DP
+            } else {
+                SQUARE_HORIZONTAL_INSET_DP
+            }
+        val padding = ModifiersBuilders.Padding.Builder()
+            .setStart(DimensionBuilders.dp(horizontalInsetDp))
+            .setEnd(DimensionBuilders.dp(horizontalInsetDp))
+            .build()
+        val column = LayoutElementBuilders.Column.Builder()
+            .setModifiers(
+                ModifiersBuilders.Modifiers.Builder()
+                    .setPadding(padding)
+                    .setClickable(clickable)
+                    .build(),
+            )
+            .addContent(LayoutElementBuilders.Text.Builder().setText(headline).build())
+        val isStale = snapshot.signedIn &&
+            snapshot.generatedAt.unixMillis > 0L &&
+            (clock.now().unixMillis - snapshot.generatedAt.unixMillis) >= STALE_THRESHOLD_MILLIS
+        if (isStale) {
+            val asOf = DateTimeFormatter.ofPattern("HH:mm", Locale.forLanguageTag("en-GB"))
+                .withZone(ZoneId.of("Europe/London"))
+                .format(Instant.ofEpochMilli(snapshot.generatedAt.unixMillis))
+            column.addContent(
+                LayoutElementBuilders.Text.Builder()
+                    .setText(context.getString(R.string.tile_as_of, asOf))
+                    .build(),
+            )
+        }
+        return Tile.Builder()
+            .setResourcesVersion(RESOURCES_VERSION)
+            .setTileTimeline(Timeline.fromLayoutElement(column.build()))
+            .build()
+    }
+}
+'''

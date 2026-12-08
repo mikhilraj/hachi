@@ -1,0 +1,603 @@
+[metadata]
+rule_id = "phantom-types"
+category = "type-system"
+description = "Using phantom types for compile-time state tracking"
+
+[what_are_phantom_types]
+
+definition = """
+Phantom types = Type parameters that don't appear in struct fields, used to track state at compile time
+
+use std::marker::PhantomData;
+
+pub struct Loan<State> {
+    id: LoanId,
+    account_id: UserId,
+    lines: Vec<LoanItem>,
+    _state: PhantomData<State>,  // ← Phantom: not stored, only for type system
+}
+
+pub struct Draft;
+pub struct Active;
+pub struct Returned;
+
+// Different types at compile time:
+Loan<Draft>     // Draft loan
+Loan<Active> // Active loan
+Loan<Returned>   // Returned loan
+
+✅ Type system enforces valid state transitions
+✅ Zero runtime cost (PhantomData is zero-sized)
+✅ Invalid operations caught at compile time
+"""
+
+[when_to_use_phantom_types]
+
+use_cases = """
+Use phantom types for:
+
+✅ State machines with compile-time verification
+✅ Builder patterns with required steps
+✅ Protocol states (connected/disconnected)
+✅ Typestate pattern
+✅ Access control (read/write permissions)
+
+Don't use for:
+❌ Simple state tracking (use enum instead)
+❌ States that change frequently at runtime
+❌ When you need to check state dynamically
+"""
+
+[basic_phantom_type_pattern]
+
+simple_typestate = """
+Basic typestate pattern for Loan:
+
+use std::marker::PhantomData;
+
+// State markers (zero-sized types)
+pub struct Draft;
+pub struct Active;
+pub struct Returned;
+pub struct Closed;
+
+pub struct Loan<State> {
+    id: LoanId,
+    account_id: UserId,
+    lines: Vec<LoanItem>,
+    total: Money,
+    _state: PhantomData<State>,
+}
+
+impl Loan<Draft> {
+    pub fn new(id: LoanId, account_id: UserId, lines: Vec<LoanItem>) -> Self {
+        let total = Self::calculate_total(&lines);
+
+        Self {
+            id,
+            account_id,
+            lines,
+            total,
+            _state: PhantomData,
+        }
+    }
+
+    pub fn activate(self) -> Loan<Active> {
+        Loan {
+            id: self.id,
+            account_id: self.account_id,
+            lines: self.lines,
+            total: self.total,
+            _state: PhantomData,
+        }
+    }
+
+    // Can modify draft loans
+    pub fn add_line(&mut self, line: LoanItem) {
+        self.lines.push(line);
+        self.total = Self::calculate_total(&self.lines);
+    }
+}
+
+impl Loan<Active> {
+    pub fn mark_returned(self) -> Loan<Returned> {
+        Loan {
+            id: self.id,
+            account_id: self.account_id,
+            lines: self.lines,
+            total: self.total,
+            _state: PhantomData,
+        }
+    }
+
+    // Cannot modify active loans - method doesn't exist!
+    // add_line() not available on Loan<Active>
+}
+
+impl Loan<Returned> {
+    pub fn close(self) -> Loan<Closed> {
+        Loan {
+            id: self.id,
+            account_id: self.account_id,
+            lines: self.lines,
+            total: self.total,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl Loan<Closed> {
+    // No state transitions from closed
+}
+
+// Usage:
+let mut loan = Loan::<Draft>::new(id, account_id, lines);
+loan.add_line(new_line);  // ✅ Can modify draft
+
+let active = loan.activate();
+active.add_line(new_line);  // ❌ Compile error! Cannot modify active loan
+
+let returned = active.mark_returned();  // ✅ Valid transition
+let closed = returned.close();          // ✅ Valid transition
+
+// Cannot skip states:
+let loan = Loan::<Draft>::new(id, account_id, lines);
+loan.close();  // ❌ Compile error! Draft doesn't have close() method
+
+✅ Invalid state transitions caught at compile time
+✅ Zero runtime overhead
+✅ API guides you to correct usage
+"""
+
+[builder_with_phantom_types]
+
+typed_builder = """
+Builder with compile-time required field checking:
+
+use std::marker::PhantomData;
+
+// State markers (HasAccount carries the value directly, eliminating Option + unwrap)
+pub struct NoAccount;
+pub struct HasAccount(AccountId);
+pub struct NoLines;
+pub struct HasLines;
+
+pub struct LoanBuilder<AccountState, LinesState> {
+    id: LoanId,
+    account_state: AccountState,
+    lines: Vec<LoanItem>,
+    _lines_state: PhantomData<LinesState>,
+}
+
+impl LoanBuilder<NoAccount, NoLines> {
+    pub fn new(id: LoanId) -> Self {
+        Self {
+            id,
+            account_state: NoAccount,
+            lines: Vec::new(),
+            _lines_state: PhantomData,
+        }
+    }
+}
+
+impl<LinesState> LoanBuilder<NoAccount, LinesState> {
+    pub fn user(self, account_id: AccountId) -> LoanBuilder<HasAccount, LinesState> {
+        LoanBuilder {
+            id: self.id,
+            account_state: HasAccount(account_id),
+            lines: self.lines,
+            _lines_state: PhantomData,
+        }
+    }
+}
+
+impl<AccountState> LoanBuilder<AccountState, NoLines> {
+    pub fn add_line(mut self, line: LoanItem) -> LoanBuilder<AccountState, HasLines> {
+        self.lines.push(line);
+
+        LoanBuilder {
+            id: self.id,
+            account_state: self.account_state,
+            lines: self.lines,
+            _lines_state: PhantomData,
+        }
+    }
+}
+
+impl LoanBuilder<HasAccount, HasLines> {
+    // Only available when all required fields are set; no Option or unwrap() needed
+    pub fn build(self) -> Loan {
+        Loan {
+            id: self.id,
+            account_id: self.account_state.0,
+            lines: self.lines,
+        }
+    }
+}
+
+// Usage (loan_id minted by the caller: LoanId::from_bytes(ids.new_id())):
+let loan = LoanBuilder::new(loan_id)
+    .user(account_id)  // ← Required
+    .add_line(line1)        // ← Required
+    .build();               // ← Only available after setting required fields
+
+// Won't compile if you forget required fields:
+let loan = LoanBuilder::new(loan_id)
+    .build();  // ❌ Compile error! build() not available without user and lines
+
+✅ Impossible to forget required fields
+✅ Checked at compile time
+✅ Zero runtime cost
+"""
+
+[common_methods_across_states]
+
+shared_methods = """
+Methods available on all states use unconstrained type parameter:
+
+impl<State> Loan<State> {
+    // Available on Loan<Draft>, Loan<Active>, etc.
+
+    pub fn id(&self) -> LoanId {
+        self.id
+    }
+
+    pub fn account_id(&self) -> UserId {
+        self.account_id
+    }
+
+    pub fn total(&self) -> Money {
+        self.total
+    }
+
+    pub fn lines(&self) -> &[LoanItem] {
+        &self.lines
+    }
+
+    fn calculate_total(lines: &[LoanItem], currency: Currency) -> Result<Money, KernelError> {
+        lines
+            .iter()
+            .try_fold(Money::new(0, currency)?, |acc, l| acc.add(&l.total()))
+    }
+}
+
+// State-specific methods:
+impl Loan<Draft> {
+    pub fn add_line(&mut self, line: LoanItem) {
+        // Only available on Draft
+    }
+}
+
+impl Loan<Active> {
+    pub fn mark_returned(self) -> Loan<Returned> {
+        // Only available on Active
+    }
+}
+
+✅ Common methods available on all states
+✅ State-specific methods constrained to relevant states
+"""
+
+[fallible_transitions]
+
+transitions_with_results = """
+State transitions that can fail:
+
+impl Loan<Draft> {
+    pub fn activate(self) -> Result<Loan<Active>, LoanError> {
+        // Business rule: Loan must have at least one line
+        if self.lines.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        // Business rule: Total must not exceed limit ($100,000 = 10_000_000 minor units)
+        if self.total.minor_units() > 10_000_000 {
+            return Err(LoanError::TotalExceedsLimit {
+                total_minor: self.total.minor_units(),
+                limit_minor: 10_000_000,
+            });
+        }
+
+        Ok(Loan {
+            id: self.id,
+            account_id: self.account_id,
+            lines: self.lines,
+            total: self.total,
+            _state: PhantomData,
+        })
+    }
+}
+
+// Usage:
+let loan = Loan::<Draft>::new(id, account_id, lines);
+
+match loan.activate() {
+    Ok(active) => {
+        // Have Loan<Active>
+        let _returned = active.mark_returned();
+    }
+    Err(e) => {
+        // Transition failed and consumed the draft; return Result<Loan<Active>, (Self, LoanError)>
+        // instead if callers need to recover the original Loan<Draft> on error.
+        eprintln!("Cannot activate: {}", e);
+    }
+}
+
+✅ Type transitions only on success
+✅ Business rules enforced
+"""
+
+[protocol_states]
+
+connection_example = """
+Use phantom types to track connection state (infrastructure code - sqlx is
+reached only through its owner crate shared_persistence_infrastructure):
+
+// crates/lending/infrastructure/src/services/clients/database_connection.rs
+use shared_persistence_infrastructure::sqlx::{self, PgPool};
+
+pub struct Disconnected;
+pub struct Connected(PgPool);
+
+pub struct DatabaseConnection<State> {
+    config: DatabaseConfig,
+    state: State,
+}
+
+impl DatabaseConnection<Disconnected> {
+    pub fn new(config: DatabaseConfig) -> Self {
+        Self {
+            config,
+            state: Disconnected,
+        }
+    }
+
+    pub async fn connect(self) -> Result<DatabaseConnection<Connected>, DbError> {
+        let pool = PgPool::connect(&self.config.url).await?;
+
+        Ok(DatabaseConnection {
+            config: self.config,
+            state: Connected(pool),
+        })
+    }
+}
+
+impl DatabaseConnection<Connected> {
+    pub async fn execute(&self, query: &str) -> Result<(), DbError> {
+        sqlx::query(query).execute(&self.state.0).await?;
+        Ok(())
+    }
+
+    pub async fn disconnect(self) -> DatabaseConnection<Disconnected> {
+        self.state.0.close().await;
+
+        DatabaseConnection {
+            config: self.config,
+            state: Disconnected,
+        }
+    }
+}
+
+// Usage:
+let db = DatabaseConnection::new(config);
+db.execute("SELECT 1").await?;  // ❌ Compile error! Can't execute while disconnected
+
+let db = db.connect().await?;
+db.execute("SELECT 1").await?;  // ✅ Can execute when connected
+
+✅ Cannot use connection before connecting
+✅ Type system enforces protocol
+"""
+
+[trait_bounds_on_states]
+
+constraining_states = """
+Use trait bounds to constrain which states are valid:
+
+pub trait Shippable {}
+impl Shippable for Active {}
+impl Shippable for Returned {}
+// Draft and Closed are NOT Shippable
+
+impl<State> Loan<State> {
+    pub fn calculate_service_fee(&self) -> Result<Money, KernelError>
+    where
+        State: Shippable,  // ← Only available on Active and Returned
+    {
+        // Calculate return fee ($10.00 in integer minor units)
+        Money::new(1_000, self.total.currency())
+    }
+}
+
+// Usage:
+let draft = Loan::<Draft>::new(/* ... */);
+draft.calculate_service_fee();  // ❌ Compile error! Draft is not Shippable
+
+let confirmed = draft.activate()?;
+let _fee = confirmed.calculate_service_fee()?;  // ✅ Active is Shippable
+
+✅ Methods available only on certain states
+✅ Trait-based constraints
+"""
+
+[when_not_to_use]
+
+runtime_state_preferred = """
+When to use enum instead of phantom types:
+
+Use enum when:
+✅ State changes frequently at runtime
+✅ Need to check state dynamically
+✅ State is persisted to database
+✅ Need to serialize state
+
+pub enum LoanStatus {
+    Requested,
+    Active,
+    Returned,
+    Closed,
+}
+
+pub struct Loan {
+    id: LoanId,
+    status: LoanStatus,  // ← Runtime state
+}
+
+impl Loan {
+    pub fn activate(&mut self) -> Result<(), LoanError> {
+        match self.status {
+            LoanStatus::Requested => {
+                self.status = LoanStatus::Active;
+                Ok(())
+            }
+            _ => Err(LoanError::InvalidStatus { status: self.status }),
+        }
+    }
+}
+
+Use phantom types when:
+✅ State transitions are linear
+✅ Want compile-time safety
+✅ Building APIs that guide correct usage
+✅ State is ephemeral (not persisted)
+"""
+
+[testing_phantom_types]
+
+test_state_transitions = """
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_loan_draft_to_confirmed() {
+        let draft = Loan::<Draft>::new(LoanId::from_bytes([1; 16]), account_id, lines);
+
+        // Compile-time type annotation verifies the transition yields Loan<Active>
+        let confirmed: Loan<Active> = draft.activate().unwrap();
+        assert_eq!(confirmed.account_id(), account_id);
+    }
+
+    #[test]
+    fn test_cannot_modify_confirmed_loan() {
+        let draft = Loan::<Draft>::new(LoanId::from_bytes([1; 16]), account_id, lines);
+        let confirmed = draft.activate().unwrap();
+
+        // This won't compile:
+        // confirmed.add_line(new_line);  // ❌ Method doesn't exist
+    }
+
+    #[test]
+    fn test_builder_requires_account() {
+        // This won't compile:
+        // LoanBuilder::new(id).build();  // ❌ build() not available
+
+        // Must set user first:
+        let loan = LoanBuilder::new(id)
+            .user(account_id)
+            .add_line(line)
+            .build();  // ✅ Now build() is available
+    }
+}
+
+Note: Some tests show compile errors - these are compile-time guarantees,
+not runtime tests.
+"""
+
+[best_practices]
+
+use_zero_sized_markers = """
+✅ State markers should be zero-sized when the state carries no state-only payload:
+
+pub struct Draft;
+pub struct Active;
+
+❌ Don't put general domain fields (needed across states) onto a marker type:
+pub struct Draft {
+    created_at: Timestamp,  // ❌ General lifecycle field belongs on Loan, not on Draft
+}
+
+Put general cross-state fields on the main struct (Timestamp is shared_kernel_domain::Timestamp -
+no chrono in the domain). Only carry a state-exclusive resource inside the state parameter itself
+when doing so eliminates Option/unwrap in the active state (as in Connected(PgPool) and
+HasAccount(AccountId) above):
+
+pub struct Loan<State> {
+    id: LoanId,
+    handed_off_at: Option<Timestamp>,  // Only Some for Returned state
+    _state: PhantomData<State>,
+}
+"""
+
+consume_on_transition = """
+✅ Consume self when transitioning (move ownership):
+
+impl Loan<Draft> {
+    pub fn activate(self) -> Loan<Active> {  // ← Consumes self
+        Loan {
+            id: self.id,
+            // ...
+            _state: PhantomData,
+        }
+    }
+}
+
+✅ Cannot use old state after transition
+✅ Forces correct state tracking
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Using phantom types for simple runtime state
+
+pub struct Loan<State> {
+    status: LoanStatus,  // ❌ Also has runtime state?
+    _state: PhantomData<State>,
+}
+
+If you have runtime state, just use enum:
+
+pub struct Loan {
+    status: LoanStatus,
+}
+"""
+
+anti_pattern_2 = """
+❌ Not consuming self on transition
+
+impl Loan<Draft> {
+    pub fn activate(&mut self) -> Loan<Active> {  // ❌ Takes &mut self
+        // ...
+    }
+}
+
+// Can still use draft after activating!
+let active = draft.activate();
+draft.add_line(line);  // ❌ Should not be possible!
+
+✅ Consume self:
+
+impl Loan<Draft> {
+    pub fn activate(self) -> Loan<Active> {  // ✅ Consumes self
+        // ...
+    }
+}
+
+// draft is moved, cannot use anymore
+let active = draft.activate();
+draft.add_line(line);  // ❌ Compile error! draft was moved
+"""
+
+[quick_checklist]
+checklist = """
+When using phantom types:
+□ State markers are zero-sized types?
+□ Using PhantomData<State> in struct?
+□ Transitions consume self (not &mut self)?
+□ Common methods use unconstrained type parameter?
+□ State-specific methods constrained to relevant states?
+□ States represent compile-time guarantees?
+□ NOT mixing with runtime state enum?
+□ Fallible transitions return Result?
+"""

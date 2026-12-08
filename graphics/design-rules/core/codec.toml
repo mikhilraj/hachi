@@ -1,0 +1,113 @@
+# ============================================================
+# DESIGN RULE: The scene codec (the Android update path)
+# ============================================================
+# Applies to: graphics-application codec/ and :graphics SceneEncoder (graphics.md §4.1, §10.4). One JNI
+# call per scene update carries a direct ByteBuffer; the Rust decoder is the one implementation and
+# the Rust encoder is the reference the Kotlin fixtures come from.
+# Source: graphics.md §10.4, §15.1; versioning-compatibility.toml [[seams]] jni-graphics.
+
+[metadata]
+rule_id = "codec"
+layer = "core"
+category = "codec"
+severity = "error"
+applies_to = ["core", "binding", "kotlin"]
+version = "1.0.0"
+
+[rule]
+name = "A little-endian, length-prefixed, versioned scene update; the decoder never panics"
+description = """
+A scene update is a versioned byte stream: a header with SCENE_CODEC_VERSION: u16, then tagged
+operations (add node, set paint, set transform, set points, remove, play timeline).
+graphics-application's codec module is the decoder and the reference encoder; :graphics SceneEncoder
+is the Kotlin encoder. Parity is mechanical: cargo xtask export-kotlin writes the codec version,
+operation tags, GraphicsStatus codes, IDLE_BIT and MAX_SCENE_UPDATE_BYTES into GraphicsAbi.kt and
+writes fixtures encoded by the Rust encoder, and the Kotlin JVM test encodes the same scenes and
+compares bytes. The web needs no codec: the worker calls the WebSceneBuilder export directly.
+"""
+
+[wire]
+endianness = "little-endian for every integer and float"
+header = "SCENE_CODEC_VERSION: u16 first; every other field follows the tagged operations in order"
+tag = "one u8 operation tag (add node, set paint, set transform, set points, remove, play timeline); a tag outside the set is GraphicsApplicationError::Codec { at, kind }"
+length = "each variable-length operation carries a u32 byte length checked against MAX_SCENE_UPDATE_BYTES before any read"
+ids = "a node id in the stream is the builder's NodeId generation-checked on apply; a stale id is CoreError::StaleNode (surfaced via GraphicsApplicationError::Core), never a wrong node"
+version = "an unknown version is GraphicsApplicationError::CodecVersion, and an unknown tag, over-limit length or truncated operation is GraphicsApplicationError::Codec, never a panic"
+
+[decoder]
+strict = "The decoder consumes the whole buffer or returns GraphicsApplicationError::Codec; a trailing byte is an error"
+no_panic = "No indexing without a bounds check, no unwrap and no slice range that can panic; the fuzz target decode_scene_update proves it (§15.1)"
+allocation = "The decoder pre-checks a count or a length against the caps before allocating; an over-limit count is LimitExceeded"
+apply = "decode_scene_update decodes wire OperationTag payloads into pure-domain graphics_domain::scene::SceneUpdate (SceneOperation values, no raw wire bytes), which graphics-domain's Engine::apply consumes; a decode error leaves the scene unchanged and graphics-domain never depends on graphics-application"
+
+[encoder]
+rust = "encode_scene_update is the reference encoder the fixtures come from; it mirrors every operation and the header"
+kotlin = "SceneEncoder.kt encodes the same operations in the same order; the JVM test compares its bytes with the committed fixture"
+generated = "GraphicsAbi.kt holds SCENE_CODEC_VERSION, the operation tags, the status codes, IDLE_BIT (the nativeFrame idle flag, bit 16) and MAX_SCENE_UPDATE_BYTES (the cap the Kotlin session checks before it copies an update); it is generated, never hand-edited"
+web = "There is no TypeScript encoder: the worker calls the WebSceneBuilder export (G12)"
+
+[enforcement]
+parity = "the :graphics JVM test encodes each shared test scene and compares bytes with its fixture"
+fuzz = "the nightly job runs cargo fuzz decode_scene_update; a panic or an unbounded allocation is a failure (§15.1)"
+drift = "just export-graphics-kotlin regenerates GraphicsAbi.kt and the fixtures; just check-drift fails a difference"
+native = "nativeApplyScene maps a codec error to CODEC_MISMATCH; it never aborts the session for a malformed update"
+
+[quick_check]
+check = """
+- Is the stream little-endian, versioned first and tagged per operation?
+- Does an unknown version, tag, length or truncation return GraphicsApplicationError::CodecVersion / GraphicsApplicationError::Codec?
+- Does the decoder stay panic-free, with every read bounds-checked?
+- Are GraphicsAbi.kt and the fixtures generated and drift-checked?
+- Does the Kotlin JVM test prove byte equality with the fixtures?
+- Is there no TypeScript scene encoder?
+"""
+
+[example]
+code = '''
+// graphics/crates/graphics/application/src/codec/decode.rs
+// Decodes wire framing (private OperationTag) into pure-domain graphics_domain::scene::SceneUpdate.
+/// Decodes one versioned scene update; a wrong version, an unknown tag or a short body is an
+/// error and decodes nothing.
+pub fn decode_scene_update(bytes: &[u8]) -> Result<SceneUpdate, GraphicsApplicationError> {
+    let mut reader = Reader::new(bytes, MAX_SCENE_UPDATE_BYTES)?;
+    let version = reader.u16()?;
+    if version != SCENE_CODEC_VERSION {
+        return Err(GraphicsApplicationError::CodecVersion {
+            found: version,
+            expected: SCENE_CODEC_VERSION,
+        });
+    }
+    let mut update = SceneUpdate::default();
+    while reader.remaining() > 0 {
+        let tag = OperationTag::try_from(reader.u8()?)?;
+        let length = reader.u32()? as usize;
+        let body = reader.take(length)?;
+        update.push(match tag {
+            OperationTag::AddNode => decode_add_node(body)?,
+            OperationTag::SetPaint => decode_set_paint(body)?,
+            OperationTag::SetTransform => decode_set_transform(body)?,
+            OperationTag::SetPoints => decode_set_points(body)?,
+            OperationTag::Remove => decode_remove(body)?,
+            OperationTag::PlayTimeline => decode_play_timeline(body)?,
+        });
+    }
+    Ok(update)
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §10.4 and §15.1",
+  "design-rules/android/jni-boundary.toml",
+  "design-rules/core/frame.toml",
+]
+do = [
+  "keep the Rust decoder the one implementation and the Rust encoder the reference",
+  "bounds-check every read and return Codec on any malformed input",
+  "regenerate GraphicsAbi.kt and the fixtures with the codec change",
+]
+never = [
+  "panic, unwrap or allocate from an unchecked length",
+  "hand-edit GraphicsAbi.kt or a fixture",
+  "add a TypeScript scene encoder",
+]

@@ -1,0 +1,617 @@
+# ============================================================
+# DESIGN RULE: Async Patterns (RPITIT)
+# ============================================================
+# Consolidated guidance for async trait patterns in Rust
+
+[metadata]
+rule_id = "async-patterns"
+category = "patterns"
+description = "Async trait patterns using RPITIT for zero-cost abstraction"
+rust_version_required = "1.75+"
+
+[core_principle]
+rule = "Use RPITIT (Return Position Impl Trait in Traits): fn method(&self, ..) -> impl Future<Output = T> + Send. The async-trait crate is not used anywhere in the project."
+benefits = [
+    "Zero heap allocation (no Box<dyn Future>)",
+    "No dynamic dispatch overhead (no vtable lookup)",
+    "Compiler can inline and optimize aggressively",
+    "No external crate dependency in domain layer (std::future::Future only)",
+    "Better error messages from compiler",
+]
+
+# ============================================================
+# RPITIT SYNTAX
+# ============================================================
+[rpitit]
+
+basic_syntax = """
+RPITIT (Return Position Impl Trait in Traits) - Rust 1.75+
+
+// crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+use std::future::Future;
+
+pub trait LoanRepository: Send + Sync {
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+}
+
+❌ Never: #[async_trait] (the async-trait crate is not a dependency of any crate)
+"""
+
+why_send_sync = """
+Why `+ Send` on the Future?
+
+The `+ Send` bound is required for the future to be used across await points
+in multi-threaded async runtimes (tokio, reached through shared_async_infrastructure).
+
+// ✅ Correct - Future is Send, works with shared_async_infrastructure::tokio::spawn
+fn find_by_id(&self, owner: UserId, id: LoanId) -> impl Future<Output = Result<...>> + Send;
+
+// ❌ Wrong - Future may not be Send, won't work with spawn
+fn find_by_id(&self, owner: UserId, id: LoanId) -> impl Future<Output = Result<...>>;
+
+// A bare `async fn` in a trait cannot state `+ Send` for its callers either,
+// which is why trait DEFINITIONS use the explicit RPITIT form.
+
+// The trait itself should also be Send + Sync for thread-safe sharing:
+pub trait LoanRepository: Send + Sync { ... }
+"""
+
+full_example = """
+// crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+// (inside the lending-domain crate, so same-crate paths use crate::)
+use std::future::Future;
+
+use shared_kernel_domain::UserId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::Loan;
+use crate::models::types::identifiers::LoanId;
+
+/// Repository for Loan aggregate persistence.
+///
+/// Uses RPITIT for zero-cost async (no async-trait crate).
+/// Pair with generic handlers for compile-time monomorphization.
+pub trait LoanRepository: Send + Sync {
+    /// Finds an owner's loan by ID (L-138).
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+
+    /// Saves a loan (insert or owner-scoped update).
+    fn save(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Deletes an owner's loan by ID.
+    fn delete(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Lists an owner's loans with keyset cursor pagination (never SQL OFFSET).
+    fn list(
+        &self,
+        owner: UserId,
+        after: Option<LoanId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+}
+"""
+
+# ============================================================
+# IMPLEMENTATION
+# ============================================================
+[implementation]
+
+impl_with_async_fn = """
+Implementation uses standard `async fn` - no special syntax needed:
+
+// crates/lending/infrastructure/src/repositories/postgres_loan_repository.rs
+// (another crate, so the domain is imported by lib name). An excerpt: the full implementation,
+// with get_by_id, find_by_account, find_by_status, exists and the helpers map_sqlx_error,
+// read_snapshot, end_snapshot, reconstitute and save_loan_lines, is repository-pattern.toml
+// infrastructure_layer_impl.
+use lending_domain::errors::{NotFoundResource, RepositoryError};
+use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::types::identifiers::LoanId;
+use shared_kernel_domain::UserId;
+use shared_persistence_infrastructure::sqlx::{self, PgPool};
+
+use crate::models::persistence::LoanPersistenceModel;
+use crate::services::factories::LoanPersistenceFactory;
+
+pub struct PostgresLoanRepository {
+    pool: PgPool,
+}
+
+impl LoanRepository for PostgresLoanRepository {
+    // Just use async fn in the implementation - Rust checks it against the trait's + Send
+    async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError> {
+        // The root and its lines from one REPEATABLE READ, READ ONLY snapshot
+        let mut tx = Self::read_snapshot(&self.pool, "find_by_id").await?;
+        let row: Option<LoanPersistenceModel> =
+            sqlx::query_as("SELECT ... FROM loans WHERE id = $1 AND account_id = $2")
+                .bind(shared_id_infrastructure::to_uuid(*id.as_bytes()))
+                .bind(shared_id_infrastructure::to_uuid(*owner.as_bytes()))
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| map_sqlx_error("find_by_id", error))?;
+
+        let loan = match row {
+            None => None,
+            Some(model) => Some(Self::reconstitute(&mut tx, model).await?),
+        };
+        Self::end_snapshot(tx, "find_by_id").await?;
+        Ok(loan)
+    }
+
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+        let model = LoanPersistenceFactory::to_persistence(owner, loan)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| map_sqlx_error("save_begin", error))?;
+
+        if model.version == 0 {
+            // Only a new aggregate is inserted; an id that exists is a unique violation (Conflict)
+            sqlx::query("INSERT INTO loans (id, account_id, ..., version) VALUES ($1, $2, ..., $3)")
+                .bind(model.id)
+                .bind(model.account_id)
+                .bind(model.version)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| map_sqlx_error("save_insert", error))?;
+        } else {
+            // An existing aggregate is only updated where the owner holds it at the loaded
+            // version: a deleted, foreign or stale row matches nothing, so a stale save never
+            // recreates a deleted loan (L-138)
+            let rows = sqlx::query(
+                "UPDATE loans SET ..., version = $3
+                 WHERE id = $1 AND account_id = $2 AND version = $4",
+            )
+            .bind(model.id)
+            .bind(model.account_id)
+            .bind(model.version)
+            .bind(model.version - 1) // version > 0 on this branch, so no overflow
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_sqlx_error("save_update", error))?
+            .rows_affected();
+
+            if rows == 0 {
+                // Answer before any line is written: absent and not-owned are the same 404
+                let owned: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM loans WHERE id = $1 AND account_id = $2)",
+                )
+                .bind(model.id)
+                .bind(model.account_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| map_sqlx_error("save_owner_check", error))?;
+                return Err(if owned {
+                    RepositoryError::Conflict
+                } else {
+                    RepositoryError::NotFound {
+                        resource: NotFoundResource::Loan,
+                    }
+                });
+            }
+        }
+
+        // The lines are written only once the root row was inserted or updated
+        Self::save_loan_lines(&mut tx, model.id, loan.items()).await?;
+        tx.commit()
+            .await
+            .map_err(|error| map_sqlx_error("save_commit", error))
+    }
+
+    async fn delete(&self, owner: UserId, id: LoanId) -> Result<(), RepositoryError> {
+        let rows = sqlx::query("DELETE FROM loans WHERE id = $1 AND account_id = $2")
+            .bind(shared_id_infrastructure::to_uuid(*id.as_bytes()))
+            .bind(shared_id_infrastructure::to_uuid(*owner.as_bytes()))
+            .execute(&self.pool)
+            .await
+            .map_err(|error| map_sqlx_error("delete", error))?
+            .rows_affected();
+
+        if rows == 0 {
+            return Err(RepositoryError::NotFound {
+                resource: NotFoundResource::Loan,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        owner: UserId,
+        after: Option<LoanId>,
+        limit: usize,
+    ) -> Result<Vec<Loan>, RepositoryError> {
+        // One keyset page and all of its lines from one snapshot
+        let mut tx = Self::read_snapshot(&self.pool, "list").await?;
+        let after_uuid = after.map(|id| shared_id_infrastructure::to_uuid(*id.as_bytes()));
+        let rows: Vec<LoanPersistenceModel> = sqlx::query_as(
+            "SELECT ... FROM loans
+             WHERE account_id = $1 AND ($2::uuid IS NULL OR id > $2)
+             ORDER BY id ASC
+             LIMIT $3",
+        )
+        .bind(shared_id_infrastructure::to_uuid(*owner.as_bytes()))
+        .bind(after_uuid)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| map_sqlx_error("list", error))?;
+
+        let loans = Self::reconstitute_all(&mut tx, rows).await?;
+        Self::end_snapshot(tx, "list").await?;
+        Ok(loans)
+    }
+}
+
+// map_sqlx_error(operation, error): the one function that turns sqlx::Error into
+// RepositoryError::{NotFound, Conflict, Unavailable} and logs only the operation and the mapped
+// kind through shared_observability_infrastructure (see repository-pattern.toml).
+"""
+
+# ============================================================
+# PAIRING WITH GENERICS
+# ============================================================
+[pairing_with_generics]
+
+why_pair = """
+RPITIT + Generics = Maximum Performance
+
+RPITIT traits are NOT object-safe (cannot use `dyn Trait`).
+This is actually a feature - it forces you to use generics, which enables
+compile-time monomorphization for even better performance.
+"""
+
+handler_example = """
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+use lending_domain::events::LoanCreated;
+use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::interfaces::technical_contracts::EventPublisherPort;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::types::identifiers::LoanId;
+use shared_kernel_domain::{Clock, IdFactory};
+
+use crate::errors::ApplicationError;
+use crate::messages::commands::CreateLoanCommand;
+
+// ✅ Use generics - compiler generates specialized code for each repository type
+pub struct CreateLoanHandler<R, E, I, C>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+    I: IdFactory,
+    C: Clock,
+{
+    repository: R,
+    event_publisher: E,
+    ids: I,
+    clock: C,
+}
+
+impl<R, E, I, C> CreateLoanHandler<R, E, I, C>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+    I: IdFactory,
+    C: Clock,
+{
+    pub fn new(repository: R, event_publisher: E, ids: I, clock: C) -> Self {
+        Self { repository, event_publisher, ids, clock }
+    }
+
+    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        // The primary item from book_id plus the extra items, ids from the IdFactory
+        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+        let id = LoanId::from_bytes(self.ids.new_id());
+        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+
+        // These calls are inlined - no dynamic dispatch
+        self.repository.save(cmd.owner_id, &loan).await?;
+        // RepositoryError (the module's one port error) -> ApplicationError::Repository via #[from]
+        self.event_publisher.publish(LoanCreated::from(&loan)).await?;
+
+        Ok(loan.id())
+    }
+}
+
+// ❌ Cannot do this - RPITIT traits are not object-safe:
+// pub struct CreateLoanHandler {
+//     repository: Arc<dyn LoanRepository>,  // Compile error!
+// }
+"""
+
+# ============================================================
+# MIGRATION FROM ASYNC_TRAIT
+# ============================================================
+[migration]
+
+from_async_trait = """
+Migration away from the async-trait crate (it must not remain in any Cargo.toml)
+
+❌ BEFORE (async-trait crate - forbidden):
+```rust
+#[async_trait]
+pub trait LoanRepository: Send + Sync {
+    async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError>;
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError>;
+}
+```
+
+✅ AFTER (RPITIT - Rust 1.75+):
+```rust
+// No external crate needed!
+use std::future::Future;
+
+pub trait LoanRepository: Send + Sync {
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+
+    fn save(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+// Implementation keeps async fn - just remove the attribute
+impl LoanRepository for PostgresLoanRepository {
+    async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError> {
+        // Same implementation
+    }
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+        // Same implementation
+    }
+}
+```
+"""
+
+migration_steps = """
+Step-by-step migration:
+
+1. Remove `async-trait` from every Cargo.toml (it is not an allowed dependency in any layer)
+2. For each trait:
+   a. Remove the `#[async_trait]` attribute
+   b. Change `async fn method(&self, ...) -> T` to:
+      `fn method(&self, ...) -> impl Future<Output = T> + Send`
+   c. Add `use std::future::Future;` if not present
+3. For each impl:
+   a. Remove the `#[async_trait]` attribute
+   b. Keep `async fn` in implementation (no change needed)
+4. Replace any `dyn Trait` usage with generics (RPITIT is not object-safe)
+5. Run `cargo check` to find any issues
+"""
+
+# ============================================================
+# WHEN TO USE EACH APPROACH
+# ============================================================
+[when_to_use]
+
+use_rpitit = """
+✅ Use RPITIT for every async trait:
+- Domain contracts (repositories, services, technical contracts) - no external dependencies
+- Application and infrastructure traits alike
+- Performance-sensitive paths (hot paths, high-throughput)
+- Consumers take the trait as a generic parameter
+"""
+
+when_dyn_is_needed = """
+⚠️ Runtime polymorphism over an async trait is rare. The async-trait crate is
+still NOT used. In order of preference:
+
+1. Enum dispatch - a closed set of implementations:
+```rust
+pub enum AnyFinePaymentProviderAdapter {
+    Card(CardGateway),
+    FinePayment(FinePaymentGateway),
+}
+
+impl FinePaymentProviderAdapter for AnyFinePaymentProviderAdapter {
+    async fn charge(&self, amount: Money) -> Result<(), RepositoryError> {
+        match self {
+            Self::Card(g) => g.charge(amount).await,
+            Self::FinePayment(g) => g.charge(amount).await,
+        }
+    }
+}
+```
+
+2. A hand-written object-safe companion trait (std only) for an open set.
+   The `BoxFuture<'a, T>` alias is defined once, in the kernel
+   (`shared_kernel_domain`, `interfaces/technical_contracts/box_future.rs`); it is
+   imported, never redeclared in a workspace crate (L-102):
+```rust
+use shared_kernel_domain::BoxFuture;
+
+pub trait DynPlugin: Send + Sync {
+    fn run<'a>(&'a self, input: &'a PluginInput) -> BoxFuture<'a, Result<(), PluginError>>;
+}
+
+pub struct PluginManager {
+    plugins: Vec<Box<dyn DynPlugin>>,  // heterogeneous collection
+}
+```
+"""
+
+rust_2024_edition = """
+Rust 2024 Edition Note:
+
+`async fn` in traits is valid syntax (stable since 1.75, also in edition 2024),
+but it cannot promise callers that the returned future is Send:
+
+// Allowed by the compiler, NOT used for trait definitions here:
+pub trait LoanRepository: Send + Sync {
+    async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError>;
+}
+
+// Project form for trait definitions (explicit + Send):
+pub trait LoanRepository: Send + Sync {
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+}
+
+Implementations may use `async fn`; the compiler checks them against the + Send bound.
+"""
+
+# ============================================================
+# PERFORMANCE COMPARISON
+# ============================================================
+[performance]
+
+comparison = """
+Performance: RPITIT vs boxed futures (what async-trait generates)
+
+A boxed-future trait method looks like:
+```rust
+fn method(&self) -> Pin<Box<dyn Future<Output = T> + Send + '_>>
+```
+
+This means:
+❌ Heap allocation for Box (allocator call)
+❌ Dynamic dispatch through vtable (indirect function call)
+❌ Cannot inline the future
+❌ Cache misses from pointer chasing
+
+RPITIT does:
+```rust
+fn method(&self) -> impl Future<Output = T> + Send
+```
+
+This means:
+✅ No heap allocation (future stored inline)
+✅ No dynamic dispatch (direct function call)
+✅ Compiler can inline and optimize
+✅ Better cache locality
+
+Benchmark results (typical):
+- Simple async operations: 10-30% faster with RPITIT
+- Hot paths with many async calls: 20-50% faster
+- Memory usage: Significantly lower (no Box allocations)
+"""
+
+# ============================================================
+# COMMON PATTERNS
+# ============================================================
+[common_patterns]
+
+default_implementations = """
+Default method implementations work with RPITIT:
+
+pub trait LoanRepository: Send + Sync {
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+    fn save(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    // Default implementation using other methods
+    fn exists(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<bool, RepositoryError>> + Send {
+        async move { Ok(self.find_by_id(owner, id).await?.is_some()) }
+    }
+}
+"""
+
+associated_types = """
+RPITIT with associated types:
+
+// crates/lending/domain/src/interfaces/technical_contracts/event_publisher.rs
+pub trait EventPublisherPort: Send + Sync {
+    type Event: DomainEvent;
+
+    fn publish(
+        &self,
+        event: Self::Event,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    fn publish_batch(
+        &self,
+        events: Vec<Self::Event>,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+// Every infrastructure-implemented port of the module (repositories, technical
+// contracts such as this publisher, technical factories) returns the module's one
+// domain-owned, technical-free port error RepositoryError { NotFound, Conflict,
+// Unavailable } (crates/lending/domain/src/errors/repository_error.rs), or a
+// contract error (domain errors.toml contract_errors).
+"""
+
+lifetimes = """
+RPITIT with lifetimes (borrowing across await):
+
+pub trait Cache: Send + Sync {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Future<Output = Result<Option<String>, RepositoryError>> + Send + 'a;
+
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+        ttl: std::time::Duration,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'a;
+}
+"""
+
+# ============================================================
+# QUICK REFERENCE
+# ============================================================
+[quick_reference]
+
+checklist = """
+RPITIT Quick Checklist:
+
+[ ] Trait has `: Send + Sync` bound?
+[ ] Each async method returns `impl Future<Output = T> + Send`?
+[ ] Using `std::future::Future` (no async-trait crate anywhere)?
+[ ] Error type is a typed port/aggregate error (e.g. RepositoryError), never DomainError?
+[ ] Implementations use `async fn` (no special syntax)?
+[ ] Consumers use generics (not `dyn Trait`)?
+[ ] Rust version >= 1.75?
+"""
+
+template = """
+// Copy-paste template for new RPITIT traits:
+
+use std::future::Future;
+
+pub trait {TraitName}: Send + Sync {
+    fn {method_name}(
+        &self,
+        {params}
+    ) -> impl Future<Output = Result<{ReturnType}, {ErrorType}>> + Send;
+}
+"""

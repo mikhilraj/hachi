@@ -1,0 +1,503 @@
+# ============================================================
+# CODE STRUCTURE: app_delegate
+# ============================================================
+# The Swift shape of one category (swift-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example. Depth reference: rust-backend's matching category template
+# (section 8) translated to Swift.
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 2.3, section 3.2,
+# section 4, section 7.3, section 8; _cross_target comment-structures/_element_map.toml.
+
+[metadata]
+category = "app_delegate"
+layer = "composition_root"
+description = """
+The UIApplicationDelegate: starts the shell-owned SDK initialization task at didFinishLaunching
+(skipping it under #if DEBUG when AppLaunch.fixture() != nil, S-9), becomes the notification centre
+delegate and holds no UI. A start-up failure is logged once. The delegate also forwards a
+notification tap to the route stream the shell observes, so a cold start and a warm tap reach one
+place. It opens no screen and reads no preference; the SwiftUI scene owns the UI. No push/APNs
+delegate method is implemented (D31).
+"""
+swift_type = "final class conforming to UIApplicationDelegate"
+file_pattern = "{Project}AppDelegate.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+override_visibility = "public (referenced from the Xcode App target via @UIApplicationDelegateAdaptor)"
+
+[template]
+access = "public"
+name_pattern = "{Project}AppDelegate"
+mutability = "a delegate with no stored UI"
+body = """
+public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
+    UNUserNotificationCenterDelegate
+{
+    private var startupTask: Task<Void, Never>?
+
+    public override init() {
+        super.init()
+    }
+
+    public func application(_ application: UIApplication,
+        didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        #if DEBUG
+        if AppLaunch.fixture() == nil {
+            startSdk()
+        }
+        #else
+        startSdk()
+        #endif
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    private func startSdk() {
+        startupTask = Task {
+            do {
+                let config = try sdkConfiguration()
+                try await {Project}Sdk.shared.initialize(config: config)
+            } catch is CancellationError {
+                return
+            } catch {
+                #if DEBUG
+                let logger = OSLogLogger()
+                #else
+                let logger = NoopLogger()
+                #endif
+                logger.error(LogEvents.sdkInitializationFailed, [
+                    .errorCode((error as? SdkError)?.code ?? ErrorCodes.internal)
+                ])
+            }
+        }
+    }
+}
+"""
+notes = """
+The class conforms to the two framework protocols the app needs and holds no UI state. `didFinish`
+starts one shell-owned `Task` calling `await {Project}Sdk.shared.initialize(config:)` unless a
+DEBUG UI-test fixture launch (`AppLaunch.fixture() != nil`, S-9) is active, and logs any failure
+once; the shell's `AppState` observes the first `ready` or `failed` state and renders the gate. The
+notification centre delegate is assigned here, before any scene exists, so a tap that launches the
+app is not lost.
+
+The delegate opens no screen and implements no APNs/push delegate methods. A route from a tap goes
+into the route stream the shell consumes, not into a `NavigationStack` this object cannot see.
+Every other start-up step is either the SDK's own bootstrap or a screen's task.
+"""
+
+[attributes]
+standard = []
+swiftui = ["@UIApplicationDelegateAdaptor"]
+observation = []
+sendable = []
+notes = """
+The delegate itself carries no attribute. `@UIApplicationDelegateAdaptor` is on the SwiftUI `App`
+struct that owns it, which is how a SwiftUI app installs a `UIApplicationDelegate`; the example
+shows the pair. No `@main` here: the `App` struct is the entry point, and two `@main` types would
+not link.
+
+`Sendable` is deliberately absent: the class is main-actor isolated by UIKit's contract, and a
+`Sendable` conformance on a delegate that UIKit retains would be a promise it cannot keep. The
+route stream it writes to is its own `Sendable` type, so the delegate's only cross-boundary value
+is safe.
+"""
+
+[properties]
+visibility = "internal"
+state = "none"
+logic = "none beyond the one initialisation and the delegate assignment"
+routing = "one NotificationRouting value and the route stream; both are injected or created in init"
+notes = """
+The delegate stores the router and the route stream, not the last notification and not a view. A
+stored `UNNotificationResponse` would retain the notification's payload and attachments for the
+process lifetime, and a stored `AppState` would make the delegate the owner of UI state. The
+router is a value and the stream is a reference to a continuation, so both are safe to hold here.
+"""
+
+[methods]
+constructor = "none"
+
+[[methods.common]]
+name = "application(_:didFinishLaunchingWithOptions:)"
+signature = "func application(_:didFinishLaunchingWithOptions:) -> Bool"
+returns = "Bool"
+notes = "starts the one shell-owned SDK initialization task (skipped under DEBUG fixture launches, S-9) and assigns the notification delegate"
+
+[[methods.common]]
+name = "sdkConfiguration"
+signature = "private func sdkConfiguration() throws -> SdkConfig"
+returns = "the launch configuration"
+notes = """
+Builds the config from the app's hand-written `BuildInfo` enum in
+`composition_root/technical_adapter.toml`, which reads the standard build settings from the xcconfig;
+the SDK supplies the defaults for the optional fields, while the desk identity and receipt footer
+are required `BuildInfo` host values with no SDK default. A blank app version is refused by the
+initialiser and a blank desk id is refused during initialisation. No base URL, key or secret is
+written here, and `BuildInfo` is not generated: it is the app's one place for these build values.
+"""
+
+[[methods.common]]
+name = "userNotificationCenter(_:willPresent:)"
+signature = "func userNotificationCenter(_:willPresent:) async -> UNNotificationPresentationOptions"
+returns = "the presentation options"
+notes = """
+A foreground notification shows a banner and updates the badge; it does not navigate. The banner
+is the user's cue to open the app, and the tap is handled by the didReceive method.
+"""
+
+[[methods.common]]
+name = "userNotificationCenter(_:didReceive:)"
+signature = "func userNotificationCenter(_:didReceive:) async"
+returns = "Void"
+notes = """
+Maps the response through `NotificationRouting` and sends the route into the stream the shell
+observes. A dismiss action and an unreadable payload produce the fallback route, so the shell always
+has a defined destination.
+"""
+
+[concurrency]
+isolation = "@MainActor by UIKit's contract"
+cancellation = "none"
+sendable = "the delegate is main-actor isolated"
+notes = """
+UIKit calls every delegate method on the main actor, and the class is main-actor isolated by the
+target's default. The asynchronous `UNUserNotificationCenterDelegate` methods are main-actor too.
+The route stream's continuation is safe to write from here, and `AppState` consumes it on the main
+actor, so a route is never applied off-main.
+"""
+
+[dependency_injection]
+style = "the app constructs the delegate through @UIApplicationDelegateAdaptor; the graph is built by RootScene"
+routing = "one NotificationRouting value, created in the delegate's init"
+stream = "the route stream is a process-wide value the delegate writes and AppState reads"
+logger = "Start-up uses OSLogLogger in debug and NoopLogger until release diagnostics are ready."
+notes = """
+The delegate injects nothing: `@UIApplicationDelegateAdaptor` constructs it with its no-argument
+initialiser, so a constructor parameter would be a build error. Its two collaborators are created
+in `init` from values that need no graph. The app graph itself is built later by `RootScene`, which
+is the only `.live()` call site.
+
+The delegate selects its startup logger locally before the graph exists. A surface is never read here: a surface call at launch
+would initialise the SDK before `initialize` returns.
+"""
+
+[imports]
+ordering = "alphabetical; @testable imports last in a test; no import groups. `import UIKit` then `import UserNotifications` then the CoreCommon and SDK imports is the alphabetical order."
+reasoning = """
+The import list is the start-up boundary: UIKit, UserNotifications, the CoreCommon logger and the SDK object. A feature import here would mean a screen was being opened from launch; a design-system
+import would mean the delegate was drawing. The SDK import is the sanctioned one: `initialize` is
+one of the app's four allowed object uses.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "import {Project}Sdk (or {Project}SdkKernel in {Project}CoreCommon); never a submodule or a generated binding"
+uikit = "import UIKit for UIApplication and UIApplicationDelegate; the SwiftUI scene imports SwiftUI, not UIKit"
+notifications = "import UserNotifications for the centre and the response; the router owns the payload keys"
+forbidden = "no feature module, no design system, no surface beyond initialize and no push provider SDK"
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["file", "class", "method"]
+role = "application"
+sections = [
+    "Purpose (minimum 60 words)",
+    "Launch Sequence (one entry per step, in order: SDK initialisation task, notification delegate, route stream)",
+    "Failure Handling (minimum 30 words: what an initialisation failure does and does not do)",
+    "Parameters / Return Value (per method)",
+]
+notes = """
+`Launch Sequence` and `Failure Handling` are the two sections the `application` role requires. The
+sequence names the shell-owned SDK startup task (skipped for a DEBUG UI-test fixture, S-9), the
+notification delegate assignment and the route stream, in the order they run; the failure section
+states that an initialization failure is logged once and the app still launches, because the shell's
+gate renders the SDK's failed state. Any other background work or APNs registration is a review
+finding.
+"""
+
+[shape]
+responsibility = "start the SDK initialization task, assign the notification delegate and forward notification taps to NotificationRouteStream"
+collaborators = "BuildInfo, NotificationRouting, NotificationRouteStream, the startup Logger and {Project}Sdk.shared"
+forbidden = "UI state, a view, APNs/push registration, a second SDK call or business logic"
+state = "routing, route stream and the single startupTask handle; main-actor isolated"
+error_handling = "an SDK initialization failure is logged once without blocking launch; CancellationError returns silently"
+test_double = "AppLaunch.fixture() under #if DEBUG skips live SDK initialization"
+
+[testing]
+unit = "a Swift Testing suite in {Project}AppShellTests verifies NotificationRouting and NotificationRouteStream delivery"
+architecture = "Tests/{Project}ArchitectureTests/SdkAccessTests.swift and FirewallTests.swift check the delegate's SDK use and UIKit owner site"
+review = "a delegate that constructs UI or registers push tokens is a blocking review finding"
+
+[verification]
+architecture_test = "Tests/{Project}ArchitectureTests/SdkAccessTests.swift and FirewallTests.swift"
+script = "ios/swift-app/scripts/check-boundaries.sh verifies UIKit and SDK boundaries"
+review = "a file outside the category, a missing declared section or an inline literal is a blocking review finding"
+
+[test_expectations]
+files = ["Tests/{Project}AppShellTests/NotificationRoutingTests.swift covers notification tap routing", "Tests/{Project}ArchitectureTests/SdkAccessTests.swift checks sanctioned SDK calls"]
+
+[edge_cases]
+cases = [
+    "a cold start from a notification tap reaches didReceive after didFinish; the route stream is created before the delegate is assigned",
+    "a warm tap runs didReceive with no didFinish; the stream already exists",
+    "an initialize failure is logged once and the app still launches to the gate",
+    "a DEBUG launch with -uiTestFixture skips initialize so UI tests touch no live core (S-9)",
+    "a tap on a notification whose payload is unreadable routes to the loans list",
+    "a foreground notification shows a banner and does not navigate",
+]
+notes = """
+The cold-start ordering is the subtle case: the delegate is created by the SwiftUI app before the
+scene, so the stream exists when the system delivers the launch response. A delegate that created
+the stream in `didFinish` would lose that first response.
+"""
+
+[examples]
+output_example = """
+//
+// # {Project} App Delegate
+// Starts the SDK initialisation task once at launch (unless a DEBUG fixture is active), logs a
+// failure and sets the notification delegate.
+//
+// ## Provides
+// - `{Project}AppDelegate`: the UIApplicationDelegate
+// - the notification centre delegate and the route stream the shell observes
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import UIKit
+import UserNotifications
+import {Project}CoreCommon
+import {Project}Sdk
+
+/// The app's one `UIApplicationDelegate`.
+///
+/// Purpose: Performs the three start-up steps the SDK and the notification centre require, and
+/// nothing else. It starts one shell-owned task calling `await
+/// {Project}Sdk.shared.initialize(config:)`
+/// (skipped under `#if DEBUG` when `AppLaunch.fixture() != nil` per S-9), assigns the notification
+/// centre delegate before any scene exists, and forwards a tap to the route stream the shell
+/// observes. It holds no UI, opens no screen and registers no APNs push delegate.
+///
+/// Launch Sequence:
+/// 1. Unless a `#if DEBUG` UI-test fixture is active, `startSdk()` runs `await
+/// {Project}Sdk.shared.initialize(config:)`.
+/// 2. An initialization failure is logged once; the app continues and the shell renders the gate.
+/// 3. The notification centre delegate is assigned here, before the first scene.
+/// 4. A tap is mapped by `NotificationRouting` and sent into the route stream.
+///
+/// Failure Handling: an `initialize` failure is logged as one event and is not fatal.
+/// The SDK's own state reports a failure to `AppState`, which gates the shell; the delegate does
+/// not retry, does not block the launch and does not show an alert of its own.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
+    UNUserNotificationCenterDelegate
+{
+    private let routing = NotificationRouting()
+    private let routes: NotificationRouteStream
+    private var startupTask: Task<Void, Never>?
+
+    /// Creates the delegate with the process route stream.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public override init() {
+        routes = .shared
+        super.init()
+    }
+
+    /// Starts the shell-owned SDK initialization task and assigns the notification delegate.
+    ///
+    /// Parameters:
+    /// - `application`: the singleton app object.
+    /// - `launchOptions`: the launch dictionary; no key is read.
+    ///
+    /// Returns: `true`; the app always continues to a scene.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        #if DEBUG
+        if AppLaunch.fixture() == nil {
+            startSdk()
+        }
+        #else
+        startSdk()
+        #endif
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    /// Runs the SDK's asynchronous initialization in one shell-owned startup task.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func startSdk() {
+        startupTask = Task {
+            do {
+                let config = try sdkConfiguration()
+                try await {Project}Sdk.shared.initialize(config: config)
+            } catch is CancellationError {
+                return
+            } catch {
+                #if DEBUG
+                let logger = OSLogLogger()
+                #else
+                let logger = NoopLogger()
+                #endif
+                logger.error(LogEvents.sdkInitializationFailed, [
+                    .errorCode((error as? SdkError)?.code ?? ErrorCodes.internal)
+                ])
+            }
+        }
+    }
+
+    /// Builds the launch configuration from the hand-written build info.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func sdkConfiguration() throws -> SdkConfig {
+        try SdkConfig(
+            environment: BuildInfo.environment,
+            hostAppVersion: BuildInfo.appVersion,
+            languageTag: BuildInfo.languageTag,
+            deskId: BuildInfo.deskId,
+            receiptFooter: BuildInfo.receiptFooter,
+        )
+    }
+
+    /// Shows a foreground notification without navigating.
+    ///
+    /// Parameters:
+    /// - `center`: the notification centre.
+    /// - `notification`: the delivered notification.
+    ///
+    /// Returns: banner, sound and badge, matching the app's notification settings.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound, .badge]
+    }
+
+    /// Routes a tap into the stream the shell observes.
+    ///
+    /// Parameters:
+    /// - `center`: the notification centre.
+    /// - `response`: the user's response; only the action and the ids are read.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        routes.send(routing.route(for: response))
+    }
+}
+
+/// The one process holder of a notification's route, from the delegate to AppState.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+final class NotificationRouteStream: Sendable {
+    static let shared = NotificationRouteStream()
+
+    let routes: AsyncStream<AppRoute>
+    private let continuation: AsyncStream<AppRoute>.Continuation
+
+    private init() {
+        (routes, continuation) = AsyncStream.makeStream(
+            of: AppRoute.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+    }
+
+    func send(_ route: AppRoute) {
+        continuation.yield(route)
+    }
+}
+"""

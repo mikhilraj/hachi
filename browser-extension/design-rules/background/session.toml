@@ -1,0 +1,161 @@
+# ============================================================
+# DESIGN RULE: the background session and token store
+# ============================================================
+# Applies to src/background/session/ and the token reads in src/background/router/
+# (browser-extension.md section 3.5, section 3.6; D4, L-137, S-17). The bearer lives in
+# storage.session; the background runs the sign-in flow and the token lifetime.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_blueprints/browser-extension.md section 3.5, section 3.6;
+# .code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml
+# [secrets]; .code-generation-config/stack/_cross_target/design-rules/contracts/
+# wire-contract.toml [auth].
+
+[metadata]
+rule_id = "session"
+layer = "background"
+category = "authentication"
+severity = "error"
+applies_to = ["background_session", "background_router"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "The session store is the only token reader; the login flow is background-owned"
+description = """
+sessionStore reads and writes the bearer, the local expiry bound and the cursor in storage.session.
+The background runs session.login and session.verify, writes the token and clears everything on
+sign-out. The popup collects the number and the code and never sees the token. Firefox has no
+setAccessLevel, so the adapter is not exposed and the router never returns the token.
+"""
+
+[store]
+path = "src/background/session/sessionStore.ts"
+reads = "getToken, getExpiresAtMs, getReconcileCursor"
+writes = "setToken, setExpiresAtMs, setReconcileCursor, clear"
+clear = "clear() starts storage.session.clear(), the browser-agnostic dropRedactorMap() (Chromium offscreen + Firefox/Safari background RedactorClient teardown) and the clears of all three named alarms (captureReconcile, dueDate, sessionExpiry) together, lets every one settle and then rejects with one AggregateError naming each failure, so a redactor error never skips an alarm clear"
+access_level = "setAccessLevel(TRUSTED_CONTEXTS) where the API exists; otherwise the adapter is not exposed"
+one_reader = "the token store is imported only by background/session/, background/router/ and background/api/"
+no_cache = "the token is read from storage on each operation; a module-level copy that outlives a wake is a finding"
+
+[flow]
+login = "session.login sends the phone number; otp_expires_at_ms and resend_after_ms drive the popup's resend timer; no challenge id is on the wire or in the store"
+verify = "session.verify spends the OTP and hands the device_token to backgroundSession.startSession, which persists the local deadline, sets the bearer on the one live Session (saving it to storage.session) and schedules session-expiry, then returns a signed-in state"
+wrong_code = "a 401 UNAUTHENTICATED returns signedOut; the popup starts a new login (L-137)"
+expiry_alarm = "persist the local session deadline (sign-in time plus SESSION_LIFETIME_MS) in Unix milliseconds through setExpiresAtMs before the bearer and schedule session-expiry at it, so every worker wake enforces the same bound: the router checks backgroundSession.discardExpiredSession before each dispatch and onInstalled and onStartup check it too; the wire supplies no expiry"
+expired = "a 401 on an authenticated request clears the session; session.status returns signedOut with reason expired"
+sign_out = "session.signOut calls backgroundSession.signOut, which clears the live Session and awaits its token store's teardown (the session, the alarms and the in-flight requests) and keeps the DeviceId unless the user forgets it"
+
+[headers]
+authorization = "Authorization: Bearer from the stored token; the api-client adds it"
+device_id = "X-Device-Id from storage.local; a per-install opaque id, never derived from the member"
+app_version = "X-App-Version: {project}-extension/<version>"
+credentials = "credentials: 'omit' on every request"
+no_url = "the token never appears in a URL, a query string or a log"
+
+[rules]
+token_only_here = "A token read outside background/session/, background/router/ and background/api/ is a finding."
+no_token_to_ui = "The router returns scoped results, never the token or the challenge."
+challenge_single_use = "A challenge is spent on the first verify; a retry after a wrong code starts a new login."
+no_local = "The token is never written to storage.local, storage.sync, a cookie or a URL."
+expiry = "The local deadline drives the session-expiry alarm and the startup expiry check; a 401 on an authenticated request also clears the session."
+sign_out_complete = "Sign-out clears the session, the redactor map, the alarms and the in-flight requests."
+session_persistence = """
+After setToken or clear, the background session owner awaits Session.persisted() so the queued
+write finishes before sign-in or sign-out completes. The token-store adapter logs and rethrows
+write failures so the awaiting caller receives them.
+"""
+device_id_separate = "The DeviceId is a separate storage.local value and is not the token."
+
+[enforcement]
+test = """
+A session test asserts the wrong-code path, the session lifetime, the 401 clear and the sign-out
+steps. With the real Session queue, delay the token save and the clear and assert that sign-in
+and sign-out wait for them. Assert that a failed clear is logged and rejects sign-out.
+"""
+eslint = "the token-store import rule restricts sessionStore to background/session/, background/router/ and background/api/"
+scan = "security-privacy's secret scan looks for a token in local, sync or a URL"
+review = "a token read outside the background, a challenge retry, a token in a URL or an incomplete sign-out is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[quick_check]
+check = """
+- Is sessionStore the only token reader?
+- Does verify hand the device_token to backgroundSession.startSession and return a signed-in state?
+- Does a wrong code start a new login rather than retry?
+- Does sign-out clear the session, the redactor map and the alarms?
+- Is the token absent from local, sync, a cookie and a URL?
+"""
+
+[example]
+code = '''
+// src/background/session/sessionStore.ts
+export const sessionStore = {
+  async getToken(): Promise<string | undefined> {
+    return sessionArea.get<string>(storageKeys.SESSION_TOKEN);
+  },
+  async setToken(token: string): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_TOKEN, token);
+  },
+  async getExpiresAtMs(): Promise<number | undefined> {
+    return sessionArea.get<number>(storageKeys.SESSION_EXPIRES_AT_MS);
+  },
+  async setExpiresAtMs(expiresAtMs: number): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_EXPIRES_AT_MS, expiresAtMs);
+  },
+  async clear(): Promise<void> {
+    const alarms = {Project}ExtensionApi.alarms;
+    const outcomes = await Promise.allSettled([
+      sessionArea.clear(),
+      dropRedactorMap(),
+      alarms?.clear(alarmNames.captureReconcile),
+      alarms?.clear(alarmNames.dueDate),
+      alarms?.clear(alarmNames.sessionExpiry),
+    ]);
+    const failures = outcomes.flatMap((outcome) =>
+      outcome.status === "rejected" ? [outcome.reason] : [],
+    );
+    if (failures.length > 0) throw new AggregateError(failures, "Session teardown incomplete");
+  },
+} as const;
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 3.5 and section 3.6",
+  "design-rules/_cross_cutting/auth-session.toml",
+  "design-rules/_cross_cutting/storage.toml",
+]
+do = [
+  "read and write the token only through sessionStore",
+  "store the device_token on verify",
+  "clear the session, the map and the alarms on sign-out",
+]
+never = [
+  "return the token through the router",
+  "retry a spent challenge",
+  "write the token to local, sync or a URL",
+]

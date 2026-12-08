@@ -1,0 +1,141 @@
+# ============================================================
+# CROSS-CUTTING RULE: Strategy pattern
+# ============================================================
+# Applies to: the platform strategies of the kiosk module and of any project that has two
+# implementations of one contract.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.1, §4.1, §4.3, §10 D10/D11; the source's
+# strategy-pattern.toml. The module's factory owns the choice: the overlay once, in wiring, and
+# text entry each time text is entered, because Android attaches the accessibility service after
+# the graph is built. The call site sees the contract and never asks the version.
+
+[metadata]
+rule_id = "strategy-pattern"
+category = "patterns"
+severity = "error"
+applies_to = ["application", "infrastructure", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Two implementations, one contract, selected in the module's factory"
+description = """
+The SDK has exactly two strategy families. Text entry: `AccessibilityInputMethodAdapter`
+(API 33+, `getInputMethod()`) and `SetTextInputAdapter` (`ACTION_SET_TEXT`, API 30-32 and the
+fallback when the input method is null). Overlay: `AccessibilityOverlayAdapter`
+(`TYPE_ACCESSIBILITY_OVERLAY`, always available) and `AlertWindowOverlayAdapter` (only when the
+host declared `SYSTEM_ALERT_WINDOW` and the service is disabled). `DeviceFactory` owns both
+choices: it selects the overlay once, in `ComponentsPhase`/`GraphPhase`, and installs a private
+`TextInputContract` delegate that reads the accessibility provider on every entry and selects
+the text-entry adapter then, because Android attaches the service after the graph is built.
+Nothing downstream branches on `Build.VERSION.SDK_INT` or on a permission.
+"""
+
+# ============================================================
+# THE TWO FAMILIES
+# ============================================================
+
+[strategies.text_entry]
+contract = "TextInputContract"
+strategies = ["AccessibilityInputMethodAdapter", "SetTextInputAdapter"]
+selected_by = "the live service, focused target and input method, read inside withContext(mainDispatcher) on every entry in the factory's private TextInputContract delegate"
+api_33_plus = "AccessibilityInputMethodAdapter(service, mainDispatcher) for a matching active editor; SetTextInputAdapter(focused, mainDispatcher) when the service exposes no input method. A detached service returns PortError.Unavailable"
+api_30_32 = "SetTextInputAdapter: ACTION_SET_TEXT on the focused editable node"
+never = "ACTION_PASTE, a clipboard write, or a key-event injection"
+guard = "one TextEntryAllowedSpec check in KioskControllerService.perform, before TextInputContract and so before either strategy (security/text-entry-guard.toml)"
+
+[strategies.overlay]
+contract = "OverlayHostContract"
+strategies = ["AccessibilityOverlayAdapter", "AlertWindowOverlayAdapter"]
+selected_by = "the host's manifest declaration of SYSTEM_ALERT_WINDOW and whether the accessibility service is connected"
+primary = "AccessibilityOverlayAdapter: TYPE_ACCESSIBILITY_OVERLAY through the service's WindowManager; no extra permission"
+fallback = "AlertWindowOverlayAdapter: only when the service is disabled and the host declared SYSTEM_ALERT_WINDOW"
+api_34 = "attachAccessibilityOverlayToDisplay on 34+, the service's default display below"
+never = "TYPE_APPLICATION_OVERLAY from the SDK: that is the fallback's own window type, and only on the fallback path"
+
+[strategies.not_strategies]
+items = [
+  "a notification channel choice: fixed at build time, not a strategy",
+  "a recording format: the core encodes, Kotlin has one input format",
+  "a call verdict: the core decides, Kotlin applies",
+  "a storage engine: the core owns the store",
+]
+rule = "a second implementation exists only when the platform forces it; a 'strategy' for a business choice is a violation of Kotlin executes, Rust decides"
+
+# ============================================================
+# SELECTION AND SHAPE
+# ============================================================
+
+[selection]
+home = ":sdk:{module}:infrastructure, services/factories/{Module}Factory.kt; the overlay is chosen once when :sdk:runtime's {Module}Wiring calls create, text entry is chosen by the factory's private TextInputContract delegate on each entry"
+inputs = "Build.VERSION.SDK_INT, the host's manifest declaration and the service connection state; text entry also reads the live service type and its input method on each entry, the overlay reads the connection state once"
+output = "the contract type, injected into the application service that needs it"
+no_dynamic = "the overlay is not re-selected per call; text entry is re-selected only inside the factory's delegate, never by a service or a call site, so a service that attaches, detaches or reattaches is seen without rebuilding the graph"
+no_leak = "the contract names no Android type beyond Intent/Context where the api layer owns that (D11); the adapters hold the platform types"
+logging = "no per-call log; the text-entry branch is observable from the adapter it constructs, and the overlay choice is logged once at INFO with the API level"
+
+[shape]
+interface = "the contract in the module's interfaces/technicalcontracts (TextInputContract, OverlayHostContract)"
+implementations = "internal classes in infrastructure/adapters, each with an Implements: section and a Threading: section"
+factory = "a small factory only where construction needs the platform object (OverlayLayoutParamsFactory); selection stays in the module's {Module}Factory, and the text-entry delegate lives there too"
+tests = "each strategy has its own test against a fake platform boundary; the selection is tested once in the factory test, including a provider that is null before attach and a reattached service"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // the call site branches on the API level
+if (Build.VERSION.SDK_INT >= 33) {
+    service.getInputMethod()?.let { type(it, text) } ?: setText(node, text)
+} else {
+    setText(node, text)
+}
+❌ // a business choice dressed as a strategy
+interface ApprovalStrategy { fun decide(): ApprovalDecision }
+"""
+
+good = """
+✅ // DeviceFactory wires one delegate. It reads the live service on each guarded entry.
+✅ val textInput: TextInputContract = DeferredTextInput(accessibility, screenReader, mainDispatcher)
+✅ // Inside the delegate's withContext(mainDispatcher), after matching the checked target and
+✅ // active editor, select a strategy using the bound service and the same dispatcher:
+✅ val adapter: TextInputContract =
+✅     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && service.inputMethod != null) {
+✅         AccessibilityInputMethodAdapter(service, mainDispatcher)
+✅     } else {
+✅         SetTextInputAdapter(focused, mainDispatcher)
+✅     }
+✅ adapter.enter(entry)
+"""
+
+[examples.overlay]
+code = """
+// OverlayHostContract has two implementations; the wiring picks one.
+//   AccessibilityOverlayAdapter : TYPE_ACCESSIBILITY_OVERLAY on the service's WindowManager,
+//                                 attachAccessibilityOverlayToDisplay on 34+.
+//   AlertWindowOverlayAdapter   : TYPE_APPLICATION_OVERLAY, only when the host declared
+//                                 SYSTEM_ALERT_WINDOW and the service is disabled.
+// Neither is selected inside OverlayService: it takes OverlayHostContract and draws the status,
+// the stop control, the approval prompt and the usage-limit block screen.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does every strategy family have one contract and two implementations?
+✅ Is the overlay choice made once in wiring, and the text-entry choice made in the factory's delegate each time text is entered?
+✅ Does the call site see only the contract?
+✅ Is the text-entry guard applied once in KioskControllerService before TextInputContract (covering both text-entry strategies)?
+✅ Is the alert-window overlay used only with the host's declaration and a disabled service?
+✅ Is no business decision modelled as a strategy?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+]

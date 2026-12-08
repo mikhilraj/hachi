@@ -1,0 +1,411 @@
+# ============================================================
+# CODE STRUCTURE: relay/store
+# ============================================================
+# The Swift shape of the App Group snapshot store (watchos-app.md section 4.2, section 7.3):
+# metadata, formatting, template, attributes, properties, methods, concurrency, imports, the
+# comment reference, the store table and a complete commented output example.
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 2.4, section 4.2,
+# section 7.3, section 8; .code-generation-config/stack/watchos-app/folder-structures/relay/
+# store.toml; D20, D21, D24.
+# Depth reference: stack/swift-app/code-structures/swift/core/_template/preferences/storage.toml.
+
+# Design rule: .code-generation-config/stack/watchos-app/design-rules/relay/store.toml
+[metadata]
+category = "store"
+layer = "relay"
+description = """
+The App Group file store: `SnapshotStoring` is the read/save/delete port the shell and the tests
+share, and `SnapshotStore` is its one live implementation. It writes one file, atomically, with
+`.complete` protection, excluded from backup and deleted on sign-out. A contract version mismatch
+is `RelayError.versionMismatch` on the envelope, decided by the codec before the store is read. A
+read of a missing file is `nil`, not an error (D20). `SnapshotStoreError` is the only
+error the store throws. It is the watch's only persisted value and the only `FileManager` call
+site; the widget reads the same file through the same type, and the UI never touches the file
+system.
+"""
+swift_type = "protocol, struct and an error enum"
+file_pattern = "SnapshotStoring.swift, SnapshotStore.swift and SnapshotStoreError.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+
+[template]
+access = "public"
+name_pattern = "SnapshotStoring, SnapshotStore, SnapshotStoreError"
+mutability = "immutable"
+body = """
+public protocol SnapshotStoring: Sendable {
+    func load() throws -> WatchSnapshot?
+    func save(_ snapshot: WatchSnapshot) throws
+    func delete() throws
+}
+
+public struct SnapshotStore: SnapshotStoring, Sendable {
+    private let containerURL: URL?
+
+    public init(containerURL: URL) {
+        self.containerURL = containerURL
+    }
+
+    private init(containerURL: URL?) {
+        self.containerURL = containerURL
+    }
+
+    public static func live() -> SnapshotStore {
+        SnapshotStore(
+            containerURL: FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: "group.{bundle_id}.watchkitapp",
+            ),
+        )
+    }
+
+    private func fileURL() throws -> URL {
+        guard let containerURL else { throw SnapshotStoreError.containerUnavailable }
+        return containerURL.appending(path: "snapshot.json")
+    }
+
+    public func load() throws -> WatchSnapshot? {
+        let url = try fileURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(WatchSnapshot.self, from: data)
+        } catch {
+            throw SnapshotStoreError.readFailed
+        }
+    }
+
+    public func save(_ snapshot: WatchSnapshot) throws {
+        let url = try fileURL()
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(snapshot)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var resourceURL = url
+            try resourceURL.setResourceValues(values)
+        } catch {
+            throw SnapshotStoreError.writeFailed
+        }
+    }
+
+    public func delete() throws {
+        let url = try fileURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            throw SnapshotStoreError.writeFailed
+        }
+    }
+}
+
+public enum SnapshotStoreError: Error, Sendable, Equatable {
+    case containerUnavailable
+    case readFailed
+    case writeFailed
+    case protectionUnavailable
+}
+"""
+notes = """
+One protocol, one file, one codec, three methods. `SnapshotStoring` is the port the shell injects,
+so a test substitutes `FakeSnapshotStore` without touching the file system. The container URL
+comes from the App Group; the file name is `snapshot.json`. `save` uses `.atomic` and
+`.completeFileProtection` and sets `isExcludedFromBackup`, so a reader never sees a partial file,
+the file is unreadable while the watch is locked and it is not copied to a backup. `load` returns
+nil for a missing file; it never creates one.
+
+The store has no cache and no second file: no manifest, no index and no second store. A sign-out
+deletes the file. A contract version mismatch is `RelayError.versionMismatch` on the envelope; the
+codec refuses it before a body is decoded and the shell shows the mismatch gate. The store never
+fetches, retries or syncs.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable"]
+notes = """
+The store is a `Sendable` value holding only the immutable container URL (`FileManager.default` is
+used inside each method rather than stored, because `FileManager` is not `Sendable`). No
+`@MainActor`: the store's calls are synchronous and short, and the caller decides the actor. No
+`@Observable` and no SwiftUI attribute.
+"""
+
+[properties]
+visibility = "the optional container URL is private let"
+container = "group.{bundle_id}.watchkitapp, injected so a test uses a temporary directory; a missing group is stored as nil and every operation throws containerUnavailable"
+file = "snapshot.json, one file, at the container root"
+injection = "the container URL is an init parameter; live() resolves the App Group without throwing, a test passes a temporary directory"
+notes = """
+The container URL is a parameter so a test never writes the real App Group. The file name is a
+private constant, not a literal at three call sites. The store holds no snapshot and stores no
+`FileManager` instance: it reads and writes via `FileManager.default`, and the state object holds
+the value.
+"""
+
+[methods]
+constructor = "init(containerURL:) over an explicit container, and nonthrowing static live() resolving the App Group"
+
+[[methods.common]]
+name = "load"
+signature = "public func load() throws -> WatchSnapshot?"
+returns = "WatchSnapshot?"
+notes = "a missing file is nil; a corrupt file is SnapshotStoreError.readFailed, never a crash"
+
+[[methods.common]]
+name = "save"
+signature = "public func save(_ snapshot: WatchSnapshot) throws"
+returns = "Void"
+notes = "atomic, complete-protected and excluded from backup; a write failure is SnapshotStoreError.writeFailed"
+
+[[methods.common]]
+name = "delete"
+signature = "public func delete() throws"
+returns = "Void"
+notes = "sign-out; a missing file is a no-op, never an error"
+
+[store]
+container = "group.{bundle_id}.watchkitapp"
+file = "snapshot.json"
+path = "group.{bundle_id}.watchkitapp/snapshot.json"
+write = "atomic: a temporary file in the same container, then replace"
+protection = ".completeFileProtection: unreadable while the watch is locked"
+backup = "excluded from backup; the snapshot is a cache of the phone's state"
+deletion = "on sign-out; a read after deletion is nil"
+missing_file = "nil, never an error; the app opens on the empty snapshot state"
+size = "one file; the 16 KiB envelope cap is RelayCodec's, not the store's"
+no_userdefaults = "no UserDefaults, Keychain or database: this is the watch's only persisted value"
+widget = "the widget reads the same file through the same type; it never writes"
+
+[concurrency]
+isolation = "none: the store is a value; the caller owns the actor"
+cancellation = "none: a file read or write is synchronous and short"
+sendable = "the store is Sendable; the snapshot is a Sendable value"
+notes = """
+The shell calls the store from the main actor for a launch read and from the client for a save; the
+call is short enough that a hop would cost more than it saves. The store never starts a task and
+never performs a network call.
+"""
+
+[imports]
+ordering = "Foundation is the only import in both files."
+reasoning = """
+The store is Foundation-only so the widget can link it without a session. A SwiftUI import would
+make it a view; a logging import would make it a second logger, and the error it throws already
+carries the code the shell logs.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+foundation = "import Foundation only: URL, Data, FileManager, JSONEncoder and JSONDecoder"
+forbidden = "no SwiftUI, no WatchConnectivity, no WidgetKit and no logger at a call site"
+
+[documentation]
+comment_structure_ref = "comment-structures/relay/"
+use_comment_structure = true
+elements = ["file", "struct", "enum", "method", "case", "property", "protocol"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Conformances (Sendable and the injected container)",
+    "Isolation (the caller's actor and why the file call is synchronous)",
+    "File (the container, the name and the protection class)",
+    "Deletion (sign-out and what a missing file means)",
+]
+notes = """
+The struct header carries `Conformances`, `Isolation`, `File` and `Deletion`; the error enum
+carries `Cases`. `File` names the App Group, the one file name and `.complete` protection, so a
+second file is a visible change. The file header carries the stakeholder block, and a store file's
+domain expert is the Security Lead.
+"""
+
+[shape]
+responsibility = "persist and clear the one snapshot in the App Group"
+collaborators = "the App Group container, FileManager and WatchSnapshot"
+forbidden = "a second file, a network call, a retry, UserDefaults and a cache"
+state = "none: only the immutable container URL is stored"
+error_handling = "writeFailed, readFailed, containerUnavailable and protectionUnavailable"
+test_double = "FakeSnapshotStore (a SnapshotStoring) in {Project}WatchTesting, plus a temporary directory for the real store's test"
+
+[testing]
+unit = "{Project}WatchRelayTests writes, reads and deletes in a temporary directory and measures the write"
+snapshot = "none"
+architecture = "PlacementTests asserts FileManager appears only in the store"
+review = "a second file or a UserDefaults write is a finding"
+
+[verification]
+architecture_test = "{Project}WatchArchitectureTests PlacementTests and FirewallTests"
+script = "check-boundaries.sh asserts the relay imports Foundation only"
+review = "a non-atomic write or a missing protection class is a blocking finding"
+
+[test_expectations]
+files = ["SnapshotStoreTests covers save/load/delete, the missing file and the protection", "the contract test measures the write against the budget"]
+unit = "a missing file loads nil; a corrupt file throws readFailed; a delete of nothing is a no-op"
+review = "every error case has a test"
+
+[edge_cases]
+missing = "load returns nil and the app shows the empty state, not an error"
+corrupt = "a truncated file throws readFailed; the shell treats the read as nil and shows the empty state"
+locked = "a complete-protected file is unreadable while locked; the read throws and the app waits for the next unlock"
+mismatch = "a version mismatch is RelayError.versionMismatch on the envelope and shows contractMismatch; the store holds no version"
+sign_out = "delete removes the file; a second delete is a no-op"
+container = "a missing App Group is containerUnavailable, never a silently different directory"
+
+[examples]
+excerpt_note = "Multi-declaration excerpts show collaborating types together. Apply the element comment template and stakeholder include to each emitted declaration."
+output_example = """
+//
+// # Snapshot Store
+// The watch's one persisted value: the last snapshot, in the App Group file.
+//
+// ## Provides
+// - `SnapshotStore`: load, save and delete over one file
+// - `SnapshotStoreError`: the four failures the store can report
+//
+// ## Related Files
+// - `WatchSnapshot.swift`: the value the file holds
+// - `WatchAppState.swift`: the one caller that reads and applies it
+//
+// ## Architecture Layer: Relay
+// ## Bounded Context: relay
+// ## Swift Package: {Project}WatchRelay
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import Foundation
+
+/// The App Group snapshot store.
+///
+/// Purpose: Persists the last snapshot the phone sent, in one file in the watch-only App Group, and
+/// clears it on sign-out. A read of a missing file is nil; a save is atomic and
+/// complete-protected. The widget reads the same file through this type, and nothing
+/// else in the app touches the file system.
+///
+/// Conformances: `Sendable`; the container URL is injected so a test uses a temporary directory,
+/// and each file operation uses `FileManager.default` directly rather than storing a non-`Sendable`
+/// `FileManager` reference.
+///
+/// Isolation: none; the caller decides the actor and the call is synchronous.
+///
+/// File: `group.{bundle_id}.watchkitapp/snapshot.json`, written atomically with
+/// `.completeFileProtection`, ISO-8601 dates and excluded from backup.
+///
+/// Deletion: sign-out deletes the file; deleting a missing file is a no-op.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+public struct SnapshotStore: SnapshotStoring, Sendable {
+    private let containerURL: URL?
+
+    /// Builds the store over the watch App Group, or over a test's temporary directory.
+    public init(containerURL: URL) {
+        self.containerURL = containerURL
+    }
+
+    private init(containerURL: URL?) {
+        self.containerURL = containerURL
+    }
+
+    /// Resolves the App Group without throwing; a missing group fails on first use.
+    public static func live() -> SnapshotStore {
+        SnapshotStore(
+            containerURL: FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: "group.{bundle_id}.watchkitapp",
+            ),
+        )
+    }
+
+    private func fileURL() throws -> URL {
+        guard let containerURL else { throw SnapshotStoreError.containerUnavailable }
+        return containerURL.appending(path: "snapshot.json")
+    }
+
+    /// Reads the last snapshot; a missing file is nil, not an error.
+    public func load() throws -> WatchSnapshot? {
+        let url = try fileURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(WatchSnapshot.self, from: data)
+        } catch {
+            throw SnapshotStoreError.readFailed
+        }
+    }
+
+    /// Writes the one snapshot atomically, under complete protection and excluded from backup.
+    public func save(_ snapshot: WatchSnapshot) throws {
+        let url = try fileURL()
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(snapshot)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var resourceURL = url
+            try resourceURL.setResourceValues(values)
+        } catch {
+            throw SnapshotStoreError.writeFailed
+        }
+    }
+
+    /// Deletes the snapshot; a missing file is a no-op.
+    public func delete() throws {
+        let url = try fileURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            throw SnapshotStoreError.writeFailed
+        }
+    }
+}
+
+/// The store's one error type.
+///
+/// Purpose: Reports why the one file operation failed, without a user-facing text and without a
+/// second error taxonomy. The shell maps it to a gate or a log line.
+///
+/// Cases: `containerUnavailable`, `readFailed`, `writeFailed` and `protectionUnavailable`.
+///
+/// Stability: `Sendable` and `Equatable`; a new case is a shell switch change.
+public enum SnapshotStoreError: Error, Sendable, Equatable {
+    case containerUnavailable
+    case readFailed
+    case writeFailed
+    case protectionUnavailable
+}
+"""

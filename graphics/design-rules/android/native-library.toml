@@ -1,0 +1,112 @@
+# ============================================================
+# DESIGN RULE: The native library and its packaging
+# ============================================================
+# Applies to: lib{project}_graphics.so, the jniLibs directory and {Project}GraphicsLibraryPlugin
+# (graphics.md §4.3, §11.3, §11.6). Lazy load, 16 KB pages, one export, a per-ABI size budget and no
+# library on a screen that never adopts graphics.
+# Source: graphics.md §11.3, §11.6, §17; stack/_cross_target/design-rules/organization/generated-artefacts.toml
+# [page_alignment] (S-50); kotlin-sdk's ffi/native-libraries rule for the packaging shape.
+
+[metadata]
+rule_id = "native-library"
+layer = "android"
+category = "native"
+severity = "error"
+applies_to = ["binding", "kotlin"]
+version = "1.0.0"
+
+[rule]
+name = "Lazy load on first availability, one exported symbol, 16 KB pages and a per-ABI budget"
+description = """
+lib{project}_graphics.so is built by just build-graphics-android into
+android/graphics/src/main/jniLibs/{abi}/, git-ignored and CI-built. NativeGraphics.load() calls
+System.loadLibrary once, on the first availability(), never at process start or in
+Application.onCreate; any LinkageError from the load or the version lookup (a missing library, an
+unbound native, or the NoSuchMethodError a failed RegisterNatives leaves pending) returns
+Unsupported(MissingLibrary), and a library answering another version Unsupported(VersionMismatch).
+The library ships arm64-v8a and x86_64; armeabi-v7a devices fall back to Compose. It is outside
+the core .so budget of L-14 and has its own budget.
+"""
+
+[load]
+call = "System.loadLibrary(\"{project}_graphics\") once, inside NativeGraphics.load()"
+when = "on the first availability(); never at process start, in Application.onCreate or in a static initialiser"
+missing = "a LinkageError around System.loadLibrary and nativeApiVersion() is caught and returns Unsupported(MissingLibrary): an UnsatisfiedLinkError (no library, or a native left unbound) or the NoSuchMethodError a failed RegisterNatives leaves pending, which JNI_OnLoad returns JNI_ERR with and the VM rethrows from System.loadLibrary; a screen that never adopts graphics never maps the library"
+version = "after load, nativeApiVersion() is compared with GraphicsAbi.API_VERSION; a version it returns that differs is Unsupported(VersionMismatch), while a call that fails to link is MissingLibrary"
+cache = "the answer is one synchronized process-wide state that every runtime instance and every openSession() read; a second availability() does not reload and does not re-check; a session opened while it is Available is admitted under the same lock, joining the live set before its native start is scheduled, and that start runs only while the session is still live there, so a terminal failure committed first cancels it; only a terminal session failure (a second DEVICE_LOST, a failed recreation or nativeCreate, a PANIC) replaces Available with Unsupported(reason), permanently for the process and in one assignment of the availability every admitted session shares"
+delivery = "Play Feature Delivery is not used at launch: the library is in the base bundle and loaded lazily"
+
+[packaging]
+abis = "arm64-v8a and x86_64 from generated/artefacts.toml [graphics]; armeabi-v7a devices fall back to Compose"
+output = "android/graphics/src/main/jniLibs/{abi}/lib{project}_graphics.so, git-ignored and CI-built, like the core library"
+budget = "the stripped .so is within so_size_budget_bytes for its ABI, outside the core L-14 budget and never counted in it"
+alignment = "every LOAD segment is 16 KB aligned (0x4000), checked by checkGraphicsLibraries"
+export = "exactly JNI_OnLoad is exported; llvm-nm -D --defined-only lists nothing else (L-155)"
+release = "a release variant carries no validation-layer library; checkGraphicsLibraries fails one that does"
+no_copy = "No jniLibs copy exists outside android/graphics/src/main/jniLibs/ and no direct dependency on the .so (graphics.md §9.3)"
+
+[plugin]
+task = "checkGraphicsLibraries registers the five checks of folder-structures/android_plugin.toml"
+catalog = "the plugin reads minSdk, compileSdk, targetSdk, the JDK, AGP and Kotlin from the shared catalog; it names no number"
+namespace = "{project_package}.graphics; no AndroidManifest.xml"
+consumer_rules = "consumer-rules.pro keeps internal.NativeGraphics and its external funs from shrinking"
+
+[security]
+page_alignment = "the 16 KB page-alignment rule for lib{project}_graphics.so is governed by stack/_cross_target/design-rules/organization/generated-artefacts.toml [page_alignment] (S-50); the library ships inside the base APK and no native code is loaded from outside the APK"
+no_user_data = "the library reads no user data file and writes only the pipeline cache in the app's cacheDir"
+logging = "release logs nothing; the debug-validation feature routes Vulkan object names to logcat, never data (§9.1)"
+
+[enforcement]
+gradle = "checkGraphicsLibraries runs in the android fan-out's lint line (repo.toml [justfile_recipes.fan_out.android])"
+ci = "the graphics and android jobs build the library before lint and test; a size, alignment, export or release-purity breach fails"
+review = "a new ABI, a second loader call or a library outside jniLibs/ is a change to this file and to [graphics] first"
+
+[quick_check]
+check = """
+- Is load() called once on the first availability(), never at start-up?
+- Does a missing library or any LinkageError from the load or the version lookup return
+  Unsupported(MissingLibrary), and only a differing returned version VersionMismatch?
+- Are the packaged ABIs [graphics] abis, with armeabi-v7a falling back?
+- Is every .so 16 KB aligned, within its budget and exporting only JNI_OnLoad?
+- Does a release variant carry no validation layer?
+- Is the library built into jniLibs/ only, with no second copy?
+"""
+
+[example]
+code = '''
+internal object NativeGraphics {
+    @Volatile private var loaded = false
+
+    fun load(): GraphicsAvailability {
+        val version = try {
+            if (!loaded) {
+                System.loadLibrary("{project}_graphics")   // the one call, on first availability()
+                loaded = true
+            }
+            nativeApiVersion()
+        } catch (_: java.lang.LinkageError) {
+            // An UnsatisfiedLinkError, or the NoSuchMethodError a failed RegisterNatives leaves.
+            return GraphicsAvailability.Unsupported(GraphicsAvailability.Reason.MissingLibrary)
+        }
+        return if (version == GraphicsAbi.API_VERSION) GraphicsAvailability.Available
+        else GraphicsAvailability.Unsupported(GraphicsAvailability.Reason.VersionMismatch)
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §11.3, §11.6 and §17",
+  "folder-structures/android_plugin.toml",
+  "design-rules/android/jni-boundary.toml",
+]
+do = [
+  "load the library once on first availability and cache the answer",
+  "keep it inside jniLibs/ and gate it with checkGraphicsLibraries",
+  "report a missing or mismatched library as Unsupported",
+]
+never = [
+  "call System.loadLibrary at start-up or outside NativeGraphics",
+  "copy the .so outside android/graphics/src/main/jniLibs/",
+  "package the validation layer or a debug build in release",
+]

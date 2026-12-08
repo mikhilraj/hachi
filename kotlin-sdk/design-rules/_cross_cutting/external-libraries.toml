@@ -1,0 +1,155 @@
+# ============================================================
+# CROSS-CUTTING RULE: External libraries (the allowed and banned list)
+# ============================================================
+# Applies to: every Gradle project and every Kotlin source of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §1, §3.1, §5.1-§5.2; _cross_target
+# organization/cross-workspace-owners.toml [banned]. Renamed from the source's
+# external-crates.toml: the unit is a library, not a crate. The firewall that decides HOW an
+# allowed library enters is dependencies/external-dependency-wrapping.toml; this file decides
+# WHAT may enter at all.
+
+[metadata]
+rule_id = "external-libraries"
+category = "dependencies"
+severity = "error"
+applies_to = ["all_projects"]
+version = "1.0.0"
+
+[rule]
+name = "The SDK's library set is platform + coroutines + JNA + test libraries, and nothing else"
+description = """
+The Android SDK is a library inside a partner app: every dependency it adds is forced on that
+app and on its users. The runtime set is therefore the platform (`std`), `kotlin-stdlib`,
+`kotlinx-coroutines` and JNA through the UniFFI bindings. Test libraries are catalog-pinned
+and never published. Everything that would put a second networking stack, a UI toolkit, a DI
+graph, a push transport, a telemetry endpoint or a model runtime into the app is banned by
+name below, and the forbidden-word scan catches the ones a build file could otherwise hide.
+"""
+
+# ============================================================
+# THE ALLOWED SET
+# ============================================================
+
+[allowed]
+runtime = [
+  "kotlin-stdlib (the Kotlin runtime)",
+  "kotlinx-coroutines-core",
+  "kotlinx-coroutines-android (Android projects only, for Dispatchers.Main)",
+  "net.java.dev.jna:jna (through :sdk:shared:ffi:infrastructure only)",
+  "android.*, androidx.annotation, androidx.core (the platform, std rather than a library)",
+]
+test = [
+  "JUnit 5 (kotlin(\"jvm\") projects)",
+  "JUnit 4, Robolectric, AndroidX test (Android projects)",
+  "kotlinx-coroutines-test",
+  "Turbine",
+  "Konsist (:sdk:testing's shared architecture assertions)",
+]
+rule = "a test library is catalog-pinned and testImplementation/implementation of a test configuration; it is never published and needs no owner"
+platform = "the Android platform is not in the catalog: it arrives from compileSdk and exists only on Android projects"
+
+# ============================================================
+# THE BANNED SET
+# ============================================================
+
+[banned]
+di = ["Hilt", "Dagger", "Koin", "kotlin-inject", "any service-locator library"]
+ui = ["Jetpack Compose", "RxJava", "RxAndroid", "Material Components", "any UI toolkit"]
+work = ["WorkManager", "androidx.work", "JobScheduler wrappers"]
+push = ["Firebase", "FCM", "any push SDK or push transport"]
+analytics = ["any third-party analytics, crash-reporting, A/B-testing or remote-config SDK"]
+storage = ["Room", "SQLDelight", "DataStore", "androidx.security:security-crypto", "any database or preferences library"]
+ml = ["TFLite", "ML Kit", "ONNX Runtime for Android", "any on-device model runtime"]
+net = ["OkHttp", "Retrofit", "Ktor", "HttpURLConnection", "any WebSocket or gRPC client", "any JSON codec"]
+serialization = ["kotlinx-serialization", "Moshi", "Gson", "any wire-type codec"]
+logging = ["Timber", "any logging facade other than :sdk:shared:observability:application"]
+images = ["Glide", "Coil", "Picasso", "any image loader or JPEG encoder"]
+[banned.reasons]
+di = "no DI framework: wiring is explicit and lives in the composition root (§1, §10)"
+ui = "the SDK carries no UI beyond the accessibility overlay; the app owns screens (§1)"
+work = "the foreground service and the SDK scope own background work (§4.3, D12)"
+push = "there is no device push transport at launch; whether one ships is product data, and the SDK posts every local notification (D34)"
+analytics = "no third-party telemetry or crash SDK; the product does not adopt one, crashes go through SdkLog (D15), and telemetry goes through the SDK (L-26)"
+storage = "the core's encrypted SQLite is the only store; Keystore wraps its key (D26, L-27)"
+ml = "on-device models are rust-sdk's phase-2 work; Kotlin never runs one (§11)"
+net = "the single client path: sync lives in the Rust core (D3, L-07)"
+serialization = "no wire type reaches Kotlin; the bridge maps records (uniffi-contract.toml)"
+logging = "one logger and one redactor, in the observability owner (§5.2)"
+images = "screenshots cross as raw pixels and Rust encodes them (L-23)"
+
+[forbidden_words]
+rule = "the provider and model word list is owned by _cross_target contracts/model-opacity.toml [grep_patterns]; this file cites it and never copies it"
+scan = "the compliance row external-libraries greps the scan roots for the banned library names and the provider words with the model-opacity patterns"
+why = "a provider SDK in a client would leak the vendor's identity, which model opacity forbids on every client surface"
+
+# ============================================================
+# WHY THE SET IS THIS SMALL
+# ============================================================
+
+[reasons]
+single_client_path = "the app reaches the backend through kotlin-sdk and so through rust-sdk; a second HTTP stack in Kotlin would be a second client (D3, L-07)"
+binary_size = "every dependency is packaged into a partner app; the one `.so` and a 6 MB AAR budget leave no room for a UI toolkit or an ML runtime (§4.3, performance-budgets.toml)"
+review = "a new runtime library is a product decision: it enters through an owner project (§5.2), not through a module's build file"
+supply_chain = "the smallest set is the smallest attack surface; the SDK holds the device's screen, microphone and notification access"
+abi = "a library that changes its ABI changes the SDK's API surface for every host; the fewest libraries keep the manifest's public projects stable"
+
+[exceptions]
+coroutines = "the one named exception: suspend and Flow are the public API's vocabulary"
+platform = "not a library: the compile-time firewall keeps it out of jvm projects"
+test = "test configurations are exempt from ownership and are never published"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ implementation("com.google.firebase:firebase-messaging:24.1.0")
+❌ implementation(libs.hilt.android)
+❌ implementation("com.squareup.retrofit2:retrofit:3.0.0")
+❌ androidImplementation("io.coil-kt.coil3:coil:3.0.0")
+❌ implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
+"""
+
+good = """
+✅ implementation(project(":sdk:kiosk:domain"))
+✅ implementation(libs.kotlinx.coroutines.android)
+✅ implementation(libs.androidx.annotation)
+✅ api(project(":sdk:kernel"))
+✅ testImplementation(libs.junit5.jupiter)
+✅ // the SDK's own redaction and logging facade, not a third-party facade
+implementation(project(":sdk:shared:observability:application"))
+"""
+
+[examples.review_checklist]
+code = """
+// Before adding any library, answer in the pull request:
+// 1. Which owner project wraps it, and which kind (library, capability, facade)?
+// 2. Why can the platform, kotlinx-coroutines or the Rust core not do it?
+// 3. What does it add to the packaged AAR and to the `.so`'s transitive set?
+// 4. Does it open a network connection, a model runtime or a second store? Then it is banned.
+// 5. Is its exact version in the catalog with the date it was checked?
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every runtime library one of the allowed set (platform, coroutines, JNA, test)?
+✅ Is the JNA coordinate declared only by :sdk:shared:ffi:infrastructure?
+✅ Is no banned DI, UI, work, push, analytics, storage, ML, network, serialization, logging
+   or image library named in a build file or a source file?
+✅ Does a new library have an owner project before its first import?
+✅ Are the provider words read from model-opacity.toml, never copied into this folder?
+✅ Is a test library catalog-pinned and never published?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]

@@ -1,0 +1,786 @@
+# ============================================================
+# CODE STRUCTURE — api/main
+# The app factory: settings, the one HTTP owner, the adapters, the session service, the routers,
+# and the one exception-handler registration. There is no separate api/handlers module: the
+# handlers live here, so a reviewer reads the whole translation in one place (review finding 5).
+# Source: python-worker.md §2 (layout), §3 (layer model), §4 (api categories), §9 (transport);
+# _cross_target §11; L-92, L-111, L-120, L-121, L-126.
+# ============================================================
+
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "main"
+layer = "api"
+description = "The app factory and the process entry point. It builds Settings once, the one HttpClient, the telephony and speech adapters, the webhook client, the HmacControlCallVerifier adapter, the SessionRegistry, MediaSessionService and ToolService (over PlaywrightRenderer, DoclingExtractor and TesseractOcr); it stores the wired session service, tool service and control verifier port on app.state for the dependency providers (so api/dependencies.py never imports infrastructure); it mounts health_routes, media_session_routes and tool_routes without a prefix because CONTROL_PATH_* are full paths; it registers one exception handler per reachable error family, including ControlBodyTooLargeError -> 413, ControlAuthenticationError -> 401, CorrelationIdInvalidError -> 422, ProtocolMismatchError -> 503 and all five Tool*Error subclasses (422/413/502/504/502); it logs every failed answer with allow-listed fields only; it configures logging once; and its lifespan, on a normal or a failing exit, stops every non-terminal session and then closes the HTTP owner, both by one absolute deadline SHUTDOWN_GRACE_SECONDS after it begins (L-127(4)). A test passes an already-wired MediaSessionService, ToolService or fake ControlCallVerifierPort, so the same factory serves the route tests with fakes and production with real adapters."
+language = "python"
+python_kind = "module"
+
+# ============================================================
+# PATHS
+# ============================================================
+[paths]
+package_root = "workers/{worker_package}/src/{worker_package}"
+app_path = "workers/{worker_package}/src/{worker_package}"
+test_path = "workers/{worker_package}/tests"
+
+# ============================================================
+# FILES
+# ============================================================
+[files]
+main_file = "main.py"
+package_file = "__init__.py"
+test_file = "tests/test_main.py"
+
+# ============================================================
+# STRUCTURE
+# ============================================================
+[structure]
+creates_directory = false
+requires_package_file = true
+nesting_level = 0
+file_per_entity = false
+
+# ============================================================
+# TEMPLATE
+# ============================================================
+[template]
+factory = "create_app(*, settings: Settings, session_service: MediaSessionService | None = None, tool_service: ToolService | None = None, control_verifier: ControlCallVerifierPort | None = None) -> FastAPI builds and returns the app; supplied services skip adapter construction, which is how tests inject fakes"
+entry_point = "build_app() -> FastAPI reads get_settings() and calls create_app; uvicorn runs it with --factory, so no settings object is built at import time"
+wiring = "the real path builds build_http_client(settings), then TelephonyMediaTransport, SpeechToTextClient, BackendWebhookClient and HmacControlCallVerifier, then SessionRegistry and MediaSessionService with SystemClock and settings.worker_session_limit, and ToolService over PlaywrightRenderer, DoclingExtractor and TesseractOcr"
+handlers = "one handler per error family, defined in this module; ControlBodyTooLargeError -> 413 WORKER_REQUEST_TOO_LARGE, ControlAuthenticationError -> 401 WORKER_CONTROL_UNAUTHENTICATED, ProtocolMismatchError -> 503 WORKER_PROTOCOL_MISMATCH and the five Tool*Error handlers (422/413/502/504/502) are registered explicitly, the specific Port* handlers come first, then the PortError -> 502 fallback with the exception's own port code, before the generic SigningError and WorkerError handlers"
+state = "app.state.session_service, app.state.tool_service and app.state.control_verifier are the wired application surfaces the dependency providers read"
+surface = "FastAPI(..., openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False): the app registers the six signed contract routes and nothing else, so no unsigned /openapi.json, /docs, /docs/oauth2-redirect or /redoc route exists, and a contract path with a slash added or removed answers 404 rather than an unsigned 307 redirect"
+shutdown = "the app lifespan yields inside try/finally, so an exit that raises runs the same cleanup as a normal one: it takes one absolute deadline, SHUTDOWN_GRACE_SECONDS from the moment it begins, stops every non-terminal session through the service by it (FAILED and failed best-effort at once, then every release, relay and delivery ended by that deadline, L-127(4)), then closes the HttpClient once in an inner finally by the same deadline, so a failed shutdown still closes it and the close never outlasts the grace; a test-supplied service owns no client here but is still shut down"
+
+# ============================================================
+# ERRORS
+# ============================================================
+[errors]
+mapping = "ControlBodyTooLargeError 413, RequestValidationError/CorrelationIdInvalidError 422, ControlAuthenticationError 401, ProtocolMismatchError 503, SessionNotFoundError 404, SessionLimitReachedError 429, SpeechRefusedError 502, PortTimeoutError 504, PortRejectedError/PortUnavailableError 502, PortError 502 fallback with the error's own port code (MediaLegFailedError, SpeechUnavailableError), ToolInputRejectedError 422, ToolTooLargeError 413, ToolUnavailableError 502, ToolTimeoutError 504, ToolRefusedError 502, SigningError 503, ConfigurationError 503, WorkerError 500. Every PortError and ToolError subclass therefore has a mapped answer; none falls through to 500."
+body = "ErrorResponse(error_code=..., message=<constant phrase>); the message never carries a transcript, an audio buffer, a phone number, a secret or a provider body"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = [
+    "from __future__ import annotations",
+    "import asyncio",
+    "import logging",
+    "import re",
+    "import time",
+    "from collections.abc import AsyncIterator",
+    "from contextlib import asynccontextmanager",
+]
+third_party = [
+    "from fastapi import FastAPI, Request, status",
+    "from fastapi.exceptions import RequestValidationError",
+    "from fastapi.responses import JSONResponse",
+]
+first_party = [
+    "from {worker_package}.api.routes import health_routes, media_session_routes, tool_routes",
+    "from {worker_package}.api.schemas.media_session_schemas import (",
+    "    CORRELATION_ID_PATTERN,",
+    "    ErrorResponse,",
+    ")",
+    "from {worker_package}.application.errors import (",
+    "    ConfigurationError,",
+    "    ControlAuthenticationError,",
+    "    ControlBodyTooLargeError,",
+    "    CorrelationIdInvalidError,",
+    "    PortError,",
+    "    PortRejectedError,",
+    "    PortTimeoutError,",
+    "    PortUnavailableError,",
+    "    ProtocolMismatchError,",
+    "    SessionLimitReachedError,",
+    "    SessionNotFoundError,",
+    "    SigningError,",
+    "    SpeechRefusedError,",
+    "    ToolInputRejectedError,",
+    "    ToolRefusedError,",
+    "    ToolTimeoutError,",
+    "    ToolTooLargeError,",
+    "    ToolUnavailableError,",
+    "    WorkerError,",
+    ")",
+    "from {worker_package}.application.ports.control_call_verifier_port import ControlCallVerifierPort",
+    "from {worker_package}.application.services.media_session_service import MediaSessionService",
+    "from {worker_package}.application.services.tool_service import ToolService",
+    "from {worker_package}.application.sessions.session_registry import SessionRegistry",
+    "from {worker_package}.application.sessions.transcript import SHUTDOWN_GRACE_SECONDS",
+    "from {worker_package}.constants import errors as codes",
+    "from {worker_package}.constants.worker_contract import HEADER_CORRELATION_ID",
+    "from {worker_package}.infrastructure.browser.playwright_renderer import PlaywrightRenderer",
+    "from {worker_package}.infrastructure.config.settings import Settings, get_settings",
+    "from {worker_package}.infrastructure.extraction.docling_extractor import DoclingExtractor",
+    "from {worker_package}.infrastructure.http.http_client import HttpClient, build_http_client",
+    "from {worker_package}.infrastructure.ocr.tesseract_ocr import TesseractOcr",
+    "from {worker_package}.infrastructure.signing.control_call_verifier import HmacControlCallVerifier",
+    "from {worker_package}.infrastructure.signing.webhook_client import BackendWebhookClient",
+    "from {worker_package}.infrastructure.speech.speech_to_text_client import SpeechToTextClient",
+    "from {worker_package}.infrastructure.telephony.media_transport import TelephonyMediaTransport",
+    "from {worker_package}.observability.logging_setup import configure_logging, log_event",
+]
+
+[imports.rules]
+layer = "main.py is the one module that may name every adapter; it imports application, infrastructure and the api routers"
+never = "no provider SDK, no host literal, no second HTTP client and no request handling logic"
+cross_layer = "absolute imports from the {worker_package} package root"
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''"""The media worker's app factory, its error handlers and its process entry point.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120, L-121, L-126
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from {worker_package}.api.routes import health_routes, media_session_routes, tool_routes
+from {worker_package}.api.schemas.media_session_schemas import (
+    CORRELATION_ID_PATTERN,
+    ErrorResponse,
+)
+from {worker_package}.application.errors import (
+    ConfigurationError,
+    ControlAuthenticationError,
+    ControlBodyTooLargeError,
+    CorrelationIdInvalidError,
+    PortError,
+    PortRejectedError,
+    PortTimeoutError,
+    PortUnavailableError,
+    ProtocolMismatchError,
+    SessionLimitReachedError,
+    SessionNotFoundError,
+    SigningError,
+    SpeechRefusedError,
+    ToolInputRejectedError,
+    ToolRefusedError,
+    ToolTimeoutError,
+    ToolTooLargeError,
+    ToolUnavailableError,
+    WorkerError,
+)
+from {worker_package}.application.ports.control_call_verifier_port import (
+    ControlCallVerifierPort,
+)
+from {worker_package}.application.services.media_session_service import MediaSessionService
+from {worker_package}.application.services.tool_service import ToolService
+from {worker_package}.application.sessions.session_registry import SessionRegistry
+from {worker_package}.application.sessions.transcript import SHUTDOWN_GRACE_SECONDS
+from {worker_package}.constants import errors as codes
+from {worker_package}.constants.worker_contract import HEADER_CORRELATION_ID
+from {worker_package}.infrastructure.browser.playwright_renderer import PlaywrightRenderer
+from {worker_package}.infrastructure.config.settings import Settings, get_settings
+from {worker_package}.infrastructure.extraction.docling_extractor import DoclingExtractor
+from {worker_package}.infrastructure.http.http_client import HttpClient, build_http_client
+from {worker_package}.infrastructure.ocr.tesseract_ocr import TesseractOcr
+from {worker_package}.infrastructure.signing.control_call_verifier import (
+    HmacControlCallVerifier,
+)
+from {worker_package}.infrastructure.signing.webhook_client import BackendWebhookClient
+from {worker_package}.infrastructure.speech.speech_to_text_client import SpeechToTextClient
+from {worker_package}.infrastructure.telephony.media_transport import (
+    TelephonyMediaTransport,
+)
+from {worker_package}.observability.logging_setup import configure_logging, log_event
+
+
+class SystemClock:
+    """The wall clock the app factory wires into the session service."""
+
+    def now_ms(self) -> int:
+        """Returns the current epoch time in milliseconds.
+
+        Returns:
+            The current time in epoch milliseconds.
+        """
+        return int(time.time() * 1000)
+
+
+def _error_body(code: str, message: str) -> dict[str, str]:
+    """Builds the one error body shape.
+
+    Args:
+        code: The stable WORKER_* code.
+        message: A constant phrase with no call data.
+
+    Returns:
+        The serialised ErrorResponse.
+    """
+    return ErrorResponse(error_code=code, message=message).model_dump()
+
+
+def _json_error(request: Request, status_code: int, code: str, message: str) -> JSONResponse:
+    """Builds one JSON error answer and logs its allow-listed outcome.
+
+    Args:
+        request: The request being answered; its correlation id is logged only when it passes the
+            same token check verify_control_call applies.
+        status_code: The HTTP status the family maps to.
+        code: The stable WORKER_* code.
+        message: A constant phrase with no call data.
+
+    Returns:
+        The response the handler returns.
+    """
+    correlation_id = request.headers.get(HEADER_CORRELATION_ID)
+    if (
+        correlation_id is not None
+        and re.fullmatch(CORRELATION_ID_PATTERN, correlation_id) is not None
+    ):
+        log_event(
+            "control_request_failed",
+            level=logging.WARNING,
+            correlation_id=correlation_id,
+            status="failed",
+            error_code=code,
+        )
+    else:
+        log_event(
+            "control_request_failed",
+            level=logging.WARNING,
+            status="failed",
+            error_code=code,
+        )
+    return JSONResponse(status_code=status_code, content=_error_body(code, message))
+
+
+async def handle_validation_error(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a malformed control body with 422 and no field value.
+
+    Args:
+        request: The request being answered.
+        _exc: The framework's validation error.
+
+    Returns:
+        The 422 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_422_UNPROCESSABLE_CONTENT,
+        codes.WORKER_REQUEST_INVALID,
+        "the control request is invalid",
+    )
+
+
+async def handle_control_body_too_large(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a control body past MAX_CONTROL_BODY_BYTES with 413, before it is parsed.
+
+    Args:
+        request: The request being answered.
+        _exc: The control-body error.
+
+    Returns:
+        The 413 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_413_CONTENT_TOO_LARGE,
+        ControlBodyTooLargeError.CODE,
+        "the control request body exceeds its limit",
+    )
+
+
+async def handle_control_authentication(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a failed L-120 signature check with 401 before any session work.
+
+    Args:
+        request: The request being answered.
+        _exc: The control-authentication error.
+
+    Returns:
+        The 401 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_401_UNAUTHORIZED,
+        ControlAuthenticationError.CODE,
+        "the control call is not authenticated",
+    )
+
+
+async def handle_protocol_mismatch(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a differing protocol version with 503.
+
+    Args:
+        request: The request being answered.
+        _exc: The protocol-mismatch error.
+
+    Returns:
+        The 503 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        ProtocolMismatchError.CODE,
+        "the worker protocol version differs",
+    )
+
+
+async def handle_correlation_invalid(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a malformed correlation id with 422 before any session work (L-127(3)).
+
+    Args:
+        request: The request being answered.
+        _exc: The correlation-id error.
+
+    Returns:
+        The 422 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_422_UNPROCESSABLE_CONTENT,
+        CorrelationIdInvalidError.CODE,
+        "the correlation id header is invalid",
+    )
+
+
+async def handle_session_not_found(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers an unknown or evicted session id with 404.
+
+    Args:
+        request: The request being answered.
+        _exc: The not-found error.
+
+    Returns:
+        The 404 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_404_NOT_FOUND,
+        SessionNotFoundError.CODE,
+        "no media session has this id",
+    )
+
+
+async def handle_session_limit(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a full worker with 429.
+
+    Args:
+        request: The request being answered.
+        _exc: The limit error.
+
+    Returns:
+        The 429 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        SessionLimitReachedError.CODE,
+        "the worker session limit is reached",
+    )
+
+
+async def handle_speech_refused(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a refused speech leg with 502.
+
+    Args:
+        request: The request being answered.
+        _exc: The speech error.
+
+    Returns:
+        The 502 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_502_BAD_GATEWAY,
+        SpeechRefusedError.CODE,
+        "the speech leg refused the request",
+    )
+
+
+async def handle_port_timeout(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers an exhausted timeout with 504.
+
+    Args:
+        request: The request being answered.
+        _exc: The timeout error.
+
+    Returns:
+        The 504 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_504_GATEWAY_TIMEOUT,
+        PortTimeoutError.CODE,
+        "the outbound request timed out",
+    )
+
+
+async def handle_port_rejected(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers an exhausted rejected delivery with 502.
+
+    Args:
+        request: The request being answered.
+        _exc: The rejected error.
+
+    Returns:
+        The 502 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_502_BAD_GATEWAY,
+        PortRejectedError.CODE,
+        "the outbound request was rejected",
+    )
+
+
+async def handle_port_unavailable(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers an unreachable peer with 502.
+
+    Args:
+        request: The request being answered.
+        _exc: The unavailable error.
+
+    Returns:
+        The 502 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_502_BAD_GATEWAY,
+        PortUnavailableError.CODE,
+        "the outbound peer is unavailable",
+    )
+
+
+async def handle_port_error(request: Request, exc: Exception) -> JSONResponse:
+    """Answers any other port failure with 502 and that port's own code.
+
+    Args:
+        request: The request being answered.
+        exc: The port error, carrying the stable worker code it maps to.
+
+    Returns:
+        The 502 answer with the port's code.
+    """
+    code: str = getattr(exc, "CODE", codes.WORKER_PORT_UNAVAILABLE)
+    return _json_error(
+        request,
+        status.HTTP_502_BAD_GATEWAY,
+        code,
+        "the outbound port failed",
+    )
+
+
+async def handle_tool_input_rejected(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers an invalid server-tool input with 422.
+
+    Args:
+        request: The request being answered.
+        _exc: The tool input error.
+
+    Returns:
+        The 422 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_422_UNPROCESSABLE_CONTENT,
+        ToolInputRejectedError.CODE,
+        "the server-tool input was rejected",
+    )
+
+
+async def handle_tool_too_large(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers an over-cap server-tool payload with 413.
+
+    Args:
+        request: The request being answered.
+        _exc: The tool size-cap error.
+
+    Returns:
+        The 413 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_413_CONTENT_TOO_LARGE,
+        ToolTooLargeError.CODE,
+        "the server-tool payload exceeds its limit",
+    )
+
+
+async def handle_tool_unavailable(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a missing server-tool runtime with 502.
+
+    Args:
+        request: The request being answered.
+        _exc: The tool availability error.
+
+    Returns:
+        The 502 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_502_BAD_GATEWAY,
+        ToolUnavailableError.CODE,
+        "the server-tool runtime is unavailable",
+    )
+
+
+async def handle_tool_timeout(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a timed-out server-tool call with 504.
+
+    Args:
+        request: The request being answered.
+        _exc: The tool timeout error.
+
+    Returns:
+        The 504 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_504_GATEWAY_TIMEOUT,
+        ToolTimeoutError.CODE,
+        "the server-tool call timed out",
+    )
+
+
+async def handle_tool_refused(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers a refused server-tool execution with 502.
+
+    Args:
+        request: The request being answered.
+        _exc: The tool refusal error.
+
+    Returns:
+        The 502 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_502_BAD_GATEWAY,
+        ToolRefusedError.CODE,
+        "the server-tool runtime refused the request",
+    )
+
+
+async def handle_signing(request: Request, exc: Exception) -> JSONResponse:
+    """Answers a signing or secret failure with 503.
+
+    Args:
+        request: The request being answered.
+        exc: The signing error.
+
+    Returns:
+        The 503 answer.
+    """
+    code = exc.CODE if isinstance(exc, SigningError) else SigningError.CODE
+    return _json_error(
+        request,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        code,
+        "the worker signing configuration is unavailable",
+    )
+
+
+async def handle_configuration(request: Request, exc: Exception) -> JSONResponse:
+    """Answers a configuration failure with 503.
+
+    Args:
+        request: The request being answered.
+        exc: The configuration error.
+
+    Returns:
+        The 503 answer.
+    """
+    code = exc.CODE if isinstance(exc, ConfigurationError) else ConfigurationError.CODE
+    return _json_error(
+        request,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        code,
+        "the worker configuration is invalid",
+    )
+
+
+async def handle_unexpected(request: Request, _exc: Exception) -> JSONResponse:
+    """Answers an unclassified WorkerError with 500.
+
+    Args:
+        request: The request being answered.
+        _exc: The unexpected worker error.
+
+    Returns:
+        The 500 answer.
+    """
+    return _json_error(
+        request,
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        WorkerError.CODE,
+        "the worker failed unexpectedly",
+    )
+
+
+def create_app(
+    *,
+    settings: Settings,
+    session_service: MediaSessionService | None = None,
+    tool_service: ToolService | None = None,
+    control_verifier: ControlCallVerifierPort | None = None,
+) -> FastAPI:
+    """Builds the app, its adapters, its services and its exception handlers.
+
+    Args:
+        settings: The validated settings the process runs with.
+        session_service: An already-wired media service, used by tests; when omitted the factory
+            builds the real adapters over one HttpClient.
+        tool_service: An already-wired server-tool service, used by tests; when omitted the
+            factory wires PlaywrightRenderer, DoclingExtractor and TesseractOcr.
+        control_verifier: An optional control-call verifier port; when omitted the factory wires
+            HmacControlCallVerifier from settings.
+
+    Returns:
+        The app uvicorn serves or the route tests call in-process.
+    """
+    clock = SystemClock()
+    http_client: HttpClient | None = None
+    if session_service is None:
+        http_client = build_http_client(settings)
+        wired = MediaSessionService(
+            registry=SessionRegistry(),
+            transport=TelephonyMediaTransport(http=http_client, settings=settings),
+            speech=SpeechToTextClient(http=http_client, settings=settings),
+            backend=BackendWebhookClient(
+                base_url=settings.backend_base_url,
+                secret=settings.worker_webhook_secret.get_secret_value(),
+                http=http_client,
+            ),
+            clock=clock,
+            session_limit=settings.worker_session_limit,
+        )
+    else:
+        wired = session_service
+
+    wired_tools = (
+        tool_service
+        if tool_service is not None
+        else ToolService(
+            renderer=PlaywrightRenderer(),
+            extractor=DoclingExtractor(),
+            ocr=TesseractOcr(),
+        )
+    )
+
+    wired_verifier: ControlCallVerifierPort = (
+        control_verifier
+        if control_verifier is not None
+        else HmacControlCallVerifier(
+            control_secret=settings.worker_control_secret.get_secret_value(),
+            clock=clock,
+            correlation_id_pattern=CORRELATION_ID_PATTERN,
+        )
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Stops every session and closes the one HTTP client when the process stops.
+
+        Args:
+            _app: The app whose lifespan is running.
+
+        Yields:
+            Control while the app serves.
+        """
+        # L-127(4): the cleanup runs in a finally, so a serving phase that ends in an exception
+        # still stops every non-terminal session before the one HTTP owner closes; the close sits
+        # in its own finally, so a failed shutdown never leaks the client either. One absolute
+        # deadline bounds both, so the client's close never outlasts the shutdown grace.
+        try:
+            yield
+        finally:
+            deadline = asyncio.get_running_loop().time() + SHUTDOWN_GRACE_SECONDS
+            try:
+                await wired.shutdown(deadline=deadline)
+            finally:
+                if http_client is not None:
+                    await http_client.aclose(deadline=deadline)
+
+    # The six contract routes are the whole surface: no unsigned schema or documentation route,
+    # and no redirect from a slash variant of a contract path, which answers 404 like any other.
+    app = FastAPI(
+        title="media worker",
+        lifespan=lifespan,
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        redirect_slashes=False,
+    )
+    app.state.session_service = wired
+    app.state.tool_service = wired_tools
+    app.state.control_verifier = wired_verifier
+    configure_logging(level=settings.log_level)
+
+    app.add_exception_handler(RequestValidationError, handle_validation_error)
+    app.add_exception_handler(ControlBodyTooLargeError, handle_control_body_too_large)
+    app.add_exception_handler(ControlAuthenticationError, handle_control_authentication)
+    app.add_exception_handler(ProtocolMismatchError, handle_protocol_mismatch)
+    app.add_exception_handler(CorrelationIdInvalidError, handle_correlation_invalid)
+    app.add_exception_handler(SessionNotFoundError, handle_session_not_found)
+    app.add_exception_handler(SessionLimitReachedError, handle_session_limit)
+    app.add_exception_handler(SpeechRefusedError, handle_speech_refused)
+    app.add_exception_handler(PortTimeoutError, handle_port_timeout)
+    app.add_exception_handler(PortRejectedError, handle_port_rejected)
+    app.add_exception_handler(PortUnavailableError, handle_port_unavailable)
+    app.add_exception_handler(PortError, handle_port_error)
+    app.add_exception_handler(ToolInputRejectedError, handle_tool_input_rejected)
+    app.add_exception_handler(ToolTooLargeError, handle_tool_too_large)
+    app.add_exception_handler(ToolUnavailableError, handle_tool_unavailable)
+    app.add_exception_handler(ToolTimeoutError, handle_tool_timeout)
+    app.add_exception_handler(ToolRefusedError, handle_tool_refused)
+    app.add_exception_handler(SigningError, handle_signing)
+    app.add_exception_handler(ConfigurationError, handle_configuration)
+    app.add_exception_handler(WorkerError, handle_unexpected)
+
+    app.include_router(health_routes.router)
+    app.include_router(media_session_routes.router)
+    app.include_router(tool_routes.router)
+    return app
+
+
+def build_app() -> FastAPI:
+    """Builds the process app from the environment.
+
+    Returns:
+        The app uvicorn serves with --factory.
+    """
+    return create_app(settings=get_settings())
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+✅ create_app stores the wired session service, tool service (over PlaywrightRenderer, DoclingExtractor and TesseractOcr) and control verifier port on app.state (never forcing api/dependencies.py to import infrastructure), then mounts health_routes, media_session_routes and tool_routes without a prefix?
+✅ ControlAuthenticationError is registered before SigningError and answers 401, and all five Tool*Error subclasses answer 422/413/502/504/502?
+✅ ProtocolMismatchError is registered and answers 503, and CorrelationIdInvalidError answers 422 before any session work?
+✅ Every reachable error family has one handler and logs one allow-listed line; no route builds a status or a JSONResponse?
+✅ The handlers live in main.py, and no api/handlers module exists in folder-structures or the templates?
+✅ The real path builds one HttpClient and passes it to every adapter; the lifespan yields inside try/finally, so even an exit that raises stops every non-terminal session and then closes the owner once, both by one absolute deadline SHUTDOWN_GRACE_SECONDS after it begins (L-127(4))?
+✅ ControlBodyTooLargeError answers 413 WORKER_REQUEST_TOO_LARGE before any parse or signature check?
+✅ A test-supplied MediaSessionService skips adapter construction, so route tests use fakes?
+✅ build_app() is the uvicorn --factory entry point, so no Settings is built at import time?
+✅ FastAPI gets openapi_url=None, docs_url=None, redoc_url=None and redirect_slashes=False, so the six signed routes are the app's whole surface and a slash variant of one is 404, never 307?
+"""

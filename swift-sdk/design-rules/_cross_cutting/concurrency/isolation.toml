@@ -1,0 +1,214 @@
+# ============================================================
+# CROSS-CUTTING RULE: ISOLATION AND SENDABLE
+# ============================================================
+# Applies to: every declaration in every target, every closure that crosses a task boundary.
+# swift-sdk.md section 4.5, section 5.4, section 10 decision 11; S-4 fixes Swift 6 language mode
+# and complete concurrency checking.
+
+[metadata]
+
+rule_id = "isolation"
+
+layer = "cross_cutting"
+
+category = "concurrency"
+
+severity = "error"
+
+applies_to = ["domain", "application", "infrastructure", "api", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "Swift 6 complete checking: Sendable values, actors for mutable state, nonisolated by default"
+
+description = '''
+Every target compiles in Swift 6 language mode with complete concurrency checking, and a
+warning is an error in CI. Every public type is `Sendable`; every closure that crosses a task
+boundary is `@Sendable`. Mutable shared state lives in an `actor` or in an audited
+`final class: @unchecked Sendable` with an `NSLock`-protected cell and a `// reason:` line;
+`Synchronization.Mutex` is iOS 18 and is not used (S-4).
+`nonisolated` is the default and `nonisolated(unsafe)` is banned outside the generated bindings.
+`@unchecked Sendable` appears only on the seven audited types (the state source, the three callback adapters, the one
+audio wrapper, S-68's `SinkRegistry` in `SharedObservabilityApplication` and `RingBuffer` in
+`SharedObservabilityInfrastructure`), each with a `// reason:` line, and `@MainActor` appears only
+on `SettingsOpener` and the fixture UI.
+An actor meets a protocol requirement only through an `async` or a `nonisolated` member; a
+synchronous requirement reads no actor state. A stored `@Sendable` closure is a `let`, and its
+capture list is explicit. A lock protects one cell, is never held across an `await`, and never
+wraps a call into the core.
+'''
+
+[rules]
+
+sendable = "every public type, every model, every DTO and every closure that crosses a task boundary"
+
+mutable_state = "an `actor`, or an audited `final class: @unchecked Sendable` with `// reason:` whose one cell is protected by `NSLock`; the facade is an `actor`"
+
+default = "`nonisolated` is the default; a member states its isolation in `Isolation:` when it is not obvious"
+
+main_actor = "`SettingsOpener` and the fixture UI only; no business flow hops to the main actor"
+
+unchecked = "the seven audited types only: `SdkStateSource`, `UniffiKioskControllerAdapter`, `UniffiAgentEventSinkAdapter`, `UniffiLogSinkAdapter`, `AvAudioCaptureAdapter`, `SinkRegistry` (`SharedObservabilityApplication`, S-68), `RingBuffer` (`SharedObservabilityInfrastructure`, S-68); each carries `// reason:`"
+
+unsafe = "`nonisolated(unsafe)` is banned outside the generated bindings; `@preconcurrency import` only for the audited `AVFoundation` import"
+
+closure = "`@Sendable` on every closure that crosses a task boundary; a stored closure is a `let` and its capture list is explicit"
+
+protocol = "an `actor` meets a protocol only through `async` or `nonisolated` members; a synchronous requirement reads no actor state"
+
+lock = "`NSLock` guards one cell, is never held across an `await`, and never wraps a call into the core; `Synchronization.Mutex` is iOS 18 (S-4)"
+
+test = "tests follow the same rules; a test double is an actor; tests add no unchecked-Sendable exception"
+
+[isolation_section]
+
+required_on = "every type and every `async` member"
+
+content = "which actor, global actor or executor runs the body; what is `nonisolated`; what is `@Sendable`"
+
+override = "an override's isolation is its class's section; the protocol member carries the contract"
+
+actor = "the declaration names its actor; the members inherit it, and a member is `nonisolated` only when it reads no actor state"
+
+class = "a `final class` states its lock and the one cell the lock guards; the class is not subclassed"
+
+closure = "a closure states `@Sendable` in its type, and the `Isolation:` line of the enclosing member says where its body runs"
+
+[ownership]
+
+owner = "the type that declares the state: an `actor` for a reference shared across tasks, a `struct` for a value"
+
+default = "`nonisolated`: a `struct` and its members need no isolation; only state that is actually shared is isolated"
+
+crossing = "a value or closure that leaves the declaring task is `Sendable`; a stored `@Sendable` closure is a `let`"
+
+boundary = "the facade is an `actor`; a call into it awaits, and no member returns a mutable reference to actor state"
+
+adapters = "the seven audited types (`UniffiKioskControllerAdapter`, `UniffiAgentEventSinkAdapter`, `UniffiLogSinkAdapter`, `AvAudioCaptureAdapter`, `SdkStateSource`, `SinkRegistry`, `RingBuffer`) are `final class: @unchecked Sendable`; each carries `// reason:` and guards its cell with the `NSLock` it owns"
+
+lifecycle = "no isolation outlives a call: `shutdown()` runs on the facade actor, drains the tree and closes the core"
+
+domain = "domain holds no lock and no actor reference; application holds no lock except `SinkRegistry` in `SharedObservabilityApplication` (S-68); both take an `async` function or a sendable value by injection"
+
+[the_one_main_actor_hop]
+
+site = "`SettingsOpener`: the only production type that states `@MainActor`; the fixture UI is the only test type"
+
+why = "opening the settings page is a UI operation; the host invokes the helper after an explicit user action"
+
+shape = "`@MainActor final class SettingsOpener { func openSettings() }`; a host outside the main actor awaits the call"
+
+never = "no business flow hops to the main actor, no `DispatchQueue.main.sync`, and no `@MainActor` on a model, a service or a domain protocol"
+
+test = "the fixture UI may state `@MainActor`; production UI belongs to the app target (S-3), not this package"
+
+[decision_flow]
+
+1 = "immutable value: `struct` or `enum`, `Sendable`, `nonisolated`; there is nothing to guard"
+
+2 = "state shared by tasks: `actor`; every access awaits, and no accessor exposes the stored value"
+
+3 = "state shared with a synchronous caller (only on the audited allowlist): `final class: @unchecked Sendable` with `// reason:` and one `NSLock` cell; protect the snapshot and registration order inside the lock; invoke no client callback there"
+
+4 = "a C callback or framework delegate on the seven-type allowlist: package final class with unchecked Sendable, one reason line and an NSLock cell; no new allowlist entry"
+
+5 = "a UI-only type: `@MainActor`; every other declaration is not"
+
+[constants]
+
+audit_list = "the seven `@unchecked Sendable` types (the state source, four adapters, S-68 `SinkRegistry` and `RingBuffer`) are named once, in `[rules].unchecked`, and in the audit note of `swift-sdk.md` section 5.4"
+
+lock = "`NSLock` is the only lock type; `Synchronization.Mutex` is iOS 18 and is not used (S-4)"
+
+ban_list = "`nonisolated(unsafe)` and `@preconcurrency import`, outside the generated bindings and the audited `AVFoundation` import, are the two bans a reviewer greps for"
+
+[porting_note]
+
+not_carried = "the Kotlin reference's scope plumbing (`SupervisorJob`, `Dispatchers.Default`, `CoroutineName`, `runBlocking`) has no Swift twin in this rule; the task tree is the sibling structured-concurrency rule, and a Swift task carries no name or dispatcher."
+
+[quick_check]
+
+check = '''
+✅ Does every target compile in Swift 6 language mode, warnings as errors?
+✅ Is every public type `Sendable`?
+✅ Is mutable state in an actor or an `NSLock` cell, never a bare `var`?
+✅ Are `nonisolated(unsafe)` and `@unchecked Sendable` absent outside the audited seven?
+✅ Is `@MainActor` limited to `SettingsOpener` and the fixture?
+✅ Does every type and `async` member carry `Isolation:`?
+✅ Is every stored `@Sendable` closure a `let`, and every crossing closure `@Sendable`?
+✅ Is `NSLock` the only lock, and is no client callback invoked while it is held?
+'''
+
+[examples.bad]
+code = '''
+❌ final class Cache { var value: Loadable<[Loan]> }          // shared mutable state
+❌ nonisolated(unsafe) var lastEvent: AgentEvent?
+❌ final class Mapper: @unchecked Sendable { var seen: Int = 0 }  // no reason line
+❌ @MainActor final class LoanService { var last: Loan? }        // business flow on the main actor
+❌ func put(_ loan: Loan) async { store.value = loan }           // a bare var in an actor's shadow
+'''
+[examples.good]
+code = '''
+✅ package actor EventCache {
+✅     private var value: [Loan] = []
+✅     package func store(_ next: [Loan]) { value = next }
+✅ }
+✅
+✅ // reason: NSLock guards the single mutable lines array for synchronous log sink writes
+✅ package final class RingBuffer: @unchecked Sendable {
+✅     private let lock = NSLock()
+✅     private var lines: [String] = []   // every access under lock
+✅ }
+✅
+✅ package protocol LoanReading: Sendable { func loan(_ id: LoanId) async -> Loan? }
+✅ package actor Desk: LoanReading { package func loan(_ id: LoanId) async -> Loan? { nil } }
+'''
+
+[examples.worked]
+code = '''
+✅ // S-1: one loan, one actor, one sendable value.
+✅ package struct Loan: Sendable, Equatable { package let id: LoanId; package let dueOn: Timestamp }
+✅ package actor LoanMemoryStore {
+✅     private var byID: [LoanId: Loan] = [:]
+✅     package func put(_ loan: Loan) { byID[loan.id] = loan }
+✅ }
+✅ // the composition root creates the one store; the service receives it, never a global
+✅ // await store.put(try await reload(try LoanId(validating: "LN-1042")))
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

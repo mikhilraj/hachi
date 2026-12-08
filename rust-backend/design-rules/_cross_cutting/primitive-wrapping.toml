@@ -1,0 +1,118 @@
+# ============================================================
+# CROSS-CUTTING RULE: Primitive Wrapping
+# ============================================================
+# Applies to: ALL DOMAIN TYPES
+
+[metadata]
+rule_id = "primitive-wrapping"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["domain.aggregates", "domain.entities", "domain.value_objects"]
+version = "1.0.0"
+
+[rule]
+name = "NEVER Use Primitives in Domain Public API"
+description = "ALL primitives MUST be wrapped in domain types"
+
+# ============================================================
+# FORBIDDEN PRIMITIVES
+# ============================================================
+
+[forbidden]
+String = "Use EmailAddress, BookTitle, Description, etc."
+Uuid = "Use LoanId, AccountId, BookId, etc. ([u8; 16] newtypes — Uuid never appears in domain)"
+u32_i32 = "Use Copies, Count, Age, etc."
+f64_Decimal = "Use Money, FineAmount, Percentage, etc."
+bool = "Consider enum or named type (LoanStatus instead of is_confirmed)"
+
+# ============================================================
+# REQUIRED WRAPPINGS
+# ============================================================
+
+[[wrapping_rules]]
+primitive = "String"
+when_used_for = "Identity/ID"
+wrap_as = "TypedId (LoanId, AccountId, etc.)"
+example = "String → LoanId([u8; 16]) with from_bytes/as_bytes, minted via shared_kernel_domain::IdFactory"
+
+[[wrapping_rules]]
+primitive = "String"
+when_used_for = "Email"
+wrap_as = "EmailAddress"
+example = "String → EmailAddress(String)"
+
+[[wrapping_rules]]
+primitive = "String"
+when_used_for = "Name"
+wrap_as = "PersonName, BookTitle, etc."
+
+[[wrapping_rules]]
+primitive = "u32/i32"
+when_used_for = "Copies/Count"
+wrap_as = "Copies, Count"
+example = "u32 → Copies(u32)"
+
+[[wrapping_rules]]
+primitive = "f64/Decimal"
+when_used_for = "Money"
+wrap_as = "Money"
+example = "f64 → Money { minor_units: i64, currency: Currency }, built with Money::new(minor_units, currency) and read with minor_units() and currency()"
+note = """
+CORRECTION. An earlier version of this rule read
+`Decimal → Money { amount: Decimal, currency: Currency }`, which was wrong twice:
+
+1. It violated THIS RULEBOOK's own domain-purity rule. `Decimal` (rust_decimal)
+   is an external crate, and domain crates take std/core/alloc + thiserror +
+   shared-kernel-domain (../contracts/crates/shared/kernel/domain, package shared-kernel-domain, a path
+   dependency from contracts/ — see organization/folder-structure-rules.toml
+   [shared_kernel]) + shared-{module}-domain crates only. A
+   Decimal-backed Money is unimplementable under the dependency firewall.
+2. It contradicted the kernel's Money type. Money lives in the shared kernel
+   (../contracts/crates/shared/kernel/domain/src/models/value_objects/money.rs) and
+   is `Money { minor_units: i64, currency: Currency }`, built with
+   `Money::new(minor_units, currency)` and read with `minor_units()` and
+   `currency()` (new and minor_units() are the API of
+   domain/models/value_objects.toml; currency() is the kernel's addition) —
+   integer MINOR UNITS (the ISO minor unit of the product's currency, product/contracts/market.toml [market]), non-negative, with the
+   kernel's Currency enum in place of a free-text currency code.
+
+Integer minor units are the deliberate choice, not an approximation of decimal:
+  · exact — no representation error; i64 covers ~£90tn in cents
+  · cross-runtime — the same integers on the Rust side and in every client
+    runtime, with no dependency on two decimal libraries agreeing (IEEE-754 doubles already agree;
+    decimal libraries would be a NEW parity surface)
+  · matches integer money math — fee is `base * rate_bps / 10_000` in
+    integers, and totals are saturating integer-floor throughout
+
+Percentages are basis points (integer), never floats: 10% is 1000 bps.
+Splitting money uses an explicit largest-remainder allocation so the parts sum
+back to the whole exactly (333 + 333 + 334); neither floats nor decimals give
+you that for free.
+
+The PRINCIPLE of this rule was always right — money is a type, never a bare
+number. Only the representation was wrong.
+"""
+
+[[wrapping_rules]]
+primitive = "f64/f32"
+when_used_for = "Measured quantities (lengths, angles, ratios, positions)"
+wrap_as = "A unit-named integer type (Millimetres, Decideg, PerMille)"
+example = "f64 degrees → Decideg(i32) (tenths of a degree); f64 ratio → PerMille(u16)"
+note = "Like money's minor units: an integer in a fixed unit that the type's name states. Float math (trigonometry, square roots) may run inside a private computation ([exception]); values cross the public API as the unit-named integers, rounded at that boundary"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Am I using a primitive in public API?"
+check = """
+❌ pub email: String           → ✅ pub email: EmailAddress
+❌ pub id: Uuid                → ✅ pub id: LoanId
+❌ pub copies: u32           → ✅ pub copies: Copies
+❌ pub fine_amount: f64              → ✅ pub fine_amount: Money
+❌ pub is_active: bool         → ✅ pub status: AccountStatus
+"""
+
+[exception]
+allowed = "Private implementation details, and in the public API only: (1) free text the domain places no rule on (a summary, a description, a person's message) as String / &str; (2) the size of or a position in the type's own collection as usize; (3) a bool returned by a predicate (is_, has_ or can_, function-naming.toml); (4) an accessor that returns the inner value of a domain type (as_str(), get()), and a version counter as u64. Everything that carries a domain meaning or a rule is wrapped: ids, names, text with a format or a limit, counts with bounds, measured quantities ([[wrapping_rules]]), choices. A bool parameter that selects behaviour is an enum"

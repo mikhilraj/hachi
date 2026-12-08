@@ -1,0 +1,231 @@
+# ============================================================
+# CROSS-CUTTING RULE: External-Dependency Wrapping ("dependency firewall")
+# ============================================================
+# Applies to: ALL LAYERS, ALL MODULES
+# This is the authoritative rule for how third-party crates enter the
+# codebase, for EVERY layer. It composes with (and tightens)
+# external-crates.toml + layer-dependencies.toml + external-dependencies.toml.
+
+[metadata]
+rule_id = "external-dependency-wrapping"
+category = "dependencies"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Dependency firewall — every external crate is gated inside a DDD shared capability module"
+description = """
+No first-party code imports a third-party crate directly. Every crate under
+crates/ is strictly enclosed in {domain, application, infrastructure, presentation}
+with strict non-skipping layer edges (presentation -> application -> domain <-
+infrastructure; S-65). Flat non-layered owner crates crates/shared/{functionality}/
+do not exist. Instead:
+
+- Driven capabilities gate their third-party crates strictly inside
+  crates/shared/{capability}/infrastructure/ (package shared-{capability}-infrastructure,
+  lib shared_{capability}_infrastructure) behind first-party domain ports in
+  crates/shared/{capability}/domain/ (package shared-{capability}-domain,
+  lib shared_{capability}_domain), with crates/shared/{capability}/application/
+  added only when presentation consumes that capability (so presentation never
+  skips to domain or touches infrastructure).
+- The HTTP presentation framework (axum, tower, tower-http) is gated strictly
+  in crates/shared/web/presentation/ (package shared-web-presentation,
+  lib shared_web_presentation).
+- Wire serialization (serde, serde_json, optional ts-rs) is gated strictly in
+  contracts/crates/shared/serialization/presentation/ (shared-serialization-presentation)
+  and infrastructure JSON serialization in
+  contracts/crates/shared/serialization/infrastructure/ (shared-serialization-infrastructure),
+  so presentation never depends on infrastructure and domain/application never
+  touch serde.
+
+The ONE named exception is thiserror (see [thiserror_exception]).
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "The only `use <external_crate>` (and the only Cargo.toml entry for it) in the entire workspace lives inside that capability's designated DDD layer crate (crates/shared/{capability}/infrastructure/, crates/shared/web/presentation/, or contracts/crates/shared/serialization/{presentation,infrastructure}/). Sole exception: thiserror (S-65)."
+scope = "ALL external crates — serde, serde_json, uuid, chrono, sqlx, reqwest, redis, tokio, tracing, regex, derive_more, axum, tower, tower-http, ractor, openidconnect, sha2, hmac, hex, base64, ed25519-dalek, ring, zeroize, getrandom, and ANY future crate. thiserror is the only crate outside this scope."
+one_owner_per_functionality = "One DDD shared capability module per FUNCTIONALITY, not per crate. Related crates serving one functionality share a module (serde + serde_json -> ../contracts/crates/shared/serialization/{presentation,infrastructure}, consumed from contracts/ through [workspace.dependencies], not built here)."
+new_crate_rule = "The moment first-party code needs ANY new external crate, it MUST enter through a DDD shared capability module (domain ports in crates/shared/{capability}/domain/ + adapter in crates/shared/{capability}/infrastructure/, or presentation/ for a driving presentation framework); never create a flat crate and never import the crate ad-hoc."
+imports_not_dependencies = "This forbids naming the crate in first-party source and manifests outside its owner layer crate, NOT the crate in Cargo.lock. The crate still builds and runs; it is merely referenced from one place."
+not_used = "anyhow and async-trait are not used anywhere (errors are thiserror enums; async traits use RPITIT: fn ... -> impl Future<Output = ...> + Send)."
+
+[thiserror_exception]
+rule = "thiserror may be a direct dependency of any crate in any layer, domain included."
+reason = "Its derive output references ::thiserror:: paths itself (thiserror-impl 2.x, expand.rs) and it offers no crate-path redirect, so it cannot be hidden behind a capability crate."
+scope = "thiserror only. It is not a precedent: any other derive that cannot be redirected is hand-implemented through its capability infrastructure facade instead (e.g. sqlx::FromRow is implemented by hand via shared_persistence_infrastructure::sqlx)."
+
+[owner_module]
+shape = "Every capability is a proper DDD shared module under crates/shared/{capability}/{layer}/ (S-65) — NEVER a flat crate crates/shared/{functionality}/. Driven capabilities define first-party ports/types/errors in crates/shared/{capability}/domain/ (std + thiserror + shared-kernel-domain only), gate the third-party crate(s) strictly in crates/shared/{capability}/infrastructure/, and add crates/shared/{capability}/application/ only when presentation consumes that capability. Pure presentation frameworks live in crates/shared/web/presentation/. Serialization lives in contracts/crates/shared/serialization/{presentation,infrastructure}/. Tier-2 owners (when ever needed) place their sibling proc-macro crate under the same layer (crates/shared/{capability}/macros/{layer}/) so no flat crate exists under crates/."
+example_owners = [
+  "../contracts/crates/shared/serialization/presentation     (shared-serialization-presentation)     -> serde, serde_json, optional ts-rs  (wire DTOs, consumed from contracts/)",
+  "../contracts/crates/shared/serialization/infrastructure   (shared-serialization-infrastructure)   -> serde, serde_json  (infra JSON/config/persistence, consumed from contracts/)",
+  "crates/shared/id/{domain,application,infrastructure}      (shared-id-{domain,application,infrastructure})         -> uuid (gated in infrastructure/)",
+  "crates/shared/time/{domain,application,infrastructure}    (shared-time-{domain,application,infrastructure})       -> chrono (gated in infrastructure/)",
+  "crates/shared/errors/domain                             (shared-errors-domain)                                  -> tier-3 macro_rules! replacing derive_more (std-only; NOT thiserror)",
+  "crates/shared/async/{domain,application,infrastructure}   (shared-async-{domain,application,infrastructure})      -> tokio, tokio-util, tokio-stream, futures-util (gated in infrastructure/)",
+  "crates/shared/persistence/{domain,infrastructure}       (shared-persistence-{domain,infrastructure})            -> sqlx (gated in infrastructure/)",
+  "crates/shared/http/{domain,infrastructure}              (shared-http-{domain,infrastructure})                   -> reqwest (gated in infrastructure/)",
+  "crates/shared/cache/{domain,infrastructure}             (shared-cache-{domain,infrastructure})                  -> redis (gated in infrastructure/)",
+  "crates/shared/web/presentation                          (shared-web-presentation)                               -> axum, tower, tower-http (gated in presentation/)",
+  "crates/shared/observability/{domain,application,infrastructure} (shared-observability-{domain,application,infrastructure}) -> tracing, tracing-subscriber (gated in infrastructure/)",
+  "crates/shared/regex/{domain,infrastructure}             (shared-regex-{domain,infrastructure})                  -> regex (gated in infrastructure/)",
+  "crates/shared/crypto/{domain,application,infrastructure}  (shared-crypto-{domain,application,infrastructure})     -> sha2, hmac, hex, base64, ed25519-dalek (=3.0.0; L-159), ring (=0.17.14), zeroize (=1.9.1), getrandom (=0.4.3) (gated in infrastructure/)",
+  "crates/shared/supervision/{domain,infrastructure}       (shared-supervision-{domain,infrastructure})            -> ractor (gated in infrastructure/)",
+  "crates/shared/oidc/{domain,infrastructure}              (shared-oidc-{domain,infrastructure})                   -> openidconnect (staff OpenID Connect verifier; B4, L-152; gated in infrastructure/)",
+]
+kernel_is_not_an_owner = "../contracts/crates/shared/kernel/domain (shared-kernel-domain, a path dependency from contracts/) owns no external crate: std/core + thiserror only. It declares the technical CONTRACTS domain code needs (Clock, IdFactory) and the cross-module vocabulary (Timestamp, Money); capability infrastructure crates implement those contracts (shared-time-infrastructure implements Clock, shared-id-infrastructure implements IdFactory; S-65)."
+egress_is_not_an_owner = "crates/shared/tools/infrastructure performs the backend's one outbound web egress (fetch and render) but owns no third-party crate of its own: it reaches the HTTP client through shared-http-infrastructure (behind shared-http-domain ports) and enforces the policy itself (server-tools.toml [egress]). A provider SDK for a tool port becomes a new shared capability module first, added here before the adapter exists."
+dependency_owners_manifest = "backend/dependency-owners.toml is the machine-readable registry that `cargo xtask check` reads to enforce the dependency firewall (_cross_target/folder-structures/repo.toml [workspaces.backend]): it declares `external_owners = [\"../contracts/crates/shared/serialization/presentation\", \"../contracts/crates/shared/serialization/infrastructure\"]` for the two contracts-owned serialization gates, plus one entry mapping each backend capability owner crate (`crates/shared/{capability}/{layer}`) to the exact third-party crate(s) it owns. Every third-party dependency in the workspace (except `thiserror`) must appear in `backend/dependency-owners.toml` under its sole owner."
+
+[owner_facades]
+# The canonical first-party surface of each capability module, declared ONCE here (the tier
+# templates in code-structures/rust/shared/_template/dependency_owner/ follow it).
+# Call sites use strictly their allowed layer crate: domain/application use shared_{capability}_domain
+# (or shared_{capability}_application), presentation uses shared_{capability}_application /
+# shared_web_presentation / shared_serialization_presentation, and infrastructure/composition-root
+# use shared_{capability}_infrastructure / shared_serialization_infrastructure (S-65).
+note = "Whole-crate re-exports stay strictly inside shared_{capability}_infrastructure (or shared_web_presentation for HTTP); domain and application layers depend only on first-party domain ports in shared_{capability}_domain (and application facades in shared_{capability}_application)."
+shared_serialization_presentation = "Encode, Decode (serde's Serialize/Deserialize trait + derive, renamed); #[doc(hidden)] __serde (derive redirect: every deriving wire type carries #[serde(crate = \"shared_serialization_presentation::__serde\")]); to_json(&T) -> Result<String, JsonError>; to_json_pretty(&T) -> Result<String, JsonError>; to_json_writer(W: std::io::Write, &T) -> Result<(), JsonError>; from_json<T>(&str) -> Result<T, JsonError>; from_json_slice<T>(&[u8]) -> Result<T, JsonError>; to_json_value(&T) -> Result<JsonValue, JsonError>; from_json_value<T>(JsonValue) -> Result<T, JsonError>; JsonValue (= serde_json::Value); JsonError (= serde_json::Error); json! (= serde_json::json!); behind the optional ts-export feature only, pub use ts_rs (the one ts-rs home, X6/B1; off in every normal build; exported staff types carry #[cfg_attr(feature = \"ts-export\", derive(shared_serialization_presentation::ts_rs::TS))] and #[cfg_attr(feature = \"ts-export\", ts(crate = \"shared_serialization_presentation::ts_rs\"))]). Used strictly in presentation and xtask; never domain, application or infrastructure."
+shared_serialization_infrastructure = "Encode, Decode, #[doc(hidden)] __serde, to_json, to_json_pretty, to_json_writer, from_json, from_json_slice, to_json_value, from_json_value, JsonValue, JsonError, json! (no ts-export). Used strictly in infrastructure (persistence JSONB, config, outbound JSON adapters) and xtask; never domain, application or presentation."
+shared_id = "domain (shared_id_domain): pure-std RFC-4122 parse(&str) -> Result<[u8; 16], IdParseError>, to_hyphenated(&[u8; 16]) -> String, IdCodec port and IdParseError (IdFactory lives in shared_kernel_domain); application (shared_id_application): re-exports parse, to_hyphenated, IdParseError and shared_kernel_domain::IdFactory for presentation (zero uuid dependency); infrastructure (shared_id_infrastructure): gates uuid — new_random_bytes() -> [u8; 16], to_uuid([u8; 16]) -> Uuid and from_uuid(Uuid) -> [u8; 16] (persistence seam only), Uuid, UuidIdFactory (the only shared_kernel_domain::IdFactory implementation)."
+shared_time = "domain (shared_time_domain): TimeFormatter and OffsetTimePort ports plus pure-std to_rfc3339(unix_millis: i64) -> String (Clock lives in shared_kernel_domain); application (shared_time_application): re-exports to_rfc3339, TimeFormatter and shared_kernel_domain::Clock for presentation (zero chrono dependency); infrastructure (shared_time_infrastructure): gates chrono — to_datetime(unix_millis: i64) -> DateTime<Utc>, from_datetime(DateTime<Utc>) -> i64, to_rfc3339(unix_millis: i64) -> String, to_offset_datetime(unix_millis, offset_minutes) -> DateTime<FixedOffset>, DateTime, Utc, SystemClock (the shared_kernel_domain::Clock implementation). Callers pass Timestamp::as_unix_millis() and rebuild with Timestamp::from_unix_millis(..)."
+shared_web_presentation = "crates/shared/web/presentation/ (shared_web_presentation): axum (shared_web_presentation::axum::...), tower (shared_web_presentation::tower::...) and tower-http (shared_web_presentation::tower_http::...) whole-crate re-exports, plus bearer_token(&HeaderMap) -> Option<&str> (no axum-extra). Presentation and composition root only."
+shared_async = "domain (shared_async_domain): pure-std first-party ports TaskSpawner, CancellationPort, AsyncTimeout, AsyncStreamPort, AsyncLineReader, IntervalTicker, TickerFactory and race/RaceOutcome (std::future::poll_fn; zero tokio); application (shared_async_application): re-exports AsyncLineReader, IntervalTicker, TickerFactory, CancellationPort, AsyncStreamPort and race/RaceOutcome for presentation (zero tokio); infrastructure (shared_async_infrastructure): gates tokio (shared_async_infrastructure::tokio::...), tokio-util (CancellationToken), tokio-stream (ReceiverStream, BroadcastStream) and futures-util (StreamExt, stream, future) and implements the domain ports (TokioLineReader, TokioTickerFactory, TokioCancellationPort). tokio features: rt, rt-multi-thread, fs, io-util, io-std, net, sync, time, signal, macros, test-util; no process feature (tests pause the clock with #[shared_async_infrastructure::tokio::test(crate = \"shared_async_infrastructure::tokio\", start_paused = true)]). Attribute macros live strictly in infrastructure and composition-root binaries: #[shared_async_infrastructure::tokio::main(crate = \"shared_async_infrastructure::tokio\")]."
+shared_persistence = "domain (shared_persistence_domain): TransactionPort, MigrationRunner, DatabaseError ports; infrastructure (shared_persistence_infrastructure): gates sqlx (shared_persistence_infrastructure::sqlx::...), whole-crate re-export. FromRow is implemented by hand; queries use the function forms sqlx::query(..).bind(..) / sqlx::query_as(..) and migrations the runtime sqlx::migrate::Migrator. The query!/query_as!/migrate! macros and #[derive(FromRow)] are not used: their expansions name ::sqlx:: paths."
+shared_http = "domain (shared_http_domain): HttpClient, HttpRequest, HttpResponse, HttpError ports; infrastructure (shared_http_infrastructure): gates reqwest (shared_http_infrastructure::reqwest::...), whole-crate re-export."
+shared_cache = "domain (shared_cache_domain): CacheStore, CacheError ports; infrastructure (shared_cache_infrastructure): gates redis (shared_cache_infrastructure::redis::...), whole-crate re-export."
+shared_observability = "domain (shared_observability_domain): pure-std StructuredLogger, TelemetryRecorder and LogLevel ports (zero tracing); application (shared_observability_application): re-exports StructuredLogger, TelemetryRecorder and LogLevel for presentation middleware (zero tracing); infrastructure (shared_observability_infrastructure): gates tracing (shared_observability_infrastructure::tracing::...), whole-crate re-export, and tracing-subscriber behind one installer, install_subscriber(filter: &str) -> Result<(), SubscriberInstallError> (an EnvFilter from the {PROJECT}_LOG value and a formatter writing to stderr, installed with try_init, so an invalid filter or a second install in one process is an error, never a silent no-op; bootstrap/observability.rs maps it to BootstrapError::Observability), and implements StructuredLogger and TelemetryRecorder."
+shared_regex = "domain (shared_regex_domain): PatternMatcher, PatternError ports; infrastructure (shared_regex_infrastructure): gates regex (shared_regex_infrastructure::regex::Regex), whole-crate re-export."
+shared_supervision = "domain (shared_supervision_domain): ActorSupervisor, SupervisionError ports; infrastructure (shared_supervision_infrastructure): gates ractor (shared_supervision_infrastructure::ractor::...), whole-crate re-export."
+shared_errors = "domain (shared_errors_domain): tier-3 std-only macro_rules! helpers replacing derive_more (e.g. shared_errors_domain::newtype_from!)."
+shared_oidc = "domain (shared_oidc_domain): IdTokenVerifier port, VerifiedStaffPrincipal { subject, email: Option<String>, display_name, nonce }, OidcError { UnknownKey, BadSignature, Expired, WrongIssuer, WrongAudience, NonceMismatch, Unavailable }; infrastructure (shared_oidc_infrastructure): gates openidconnect (default-features = false; JWKS fetch via shared-http-infrastructure) implementing IdTokenVerifier::verify_id_token(token, nonce) -> Result<VerifiedStaffPrincipal, OidcError>. Values carry [confirm] (S-34) where provider details are open."
+project_additions = "{project} declares shared_crypto (crates/shared/crypto/{domain,application,infrastructure}): domain (shared_crypto_domain) defines Hasher, MacVerifier, RouteSigner, RouteVerifier, ContactCipherPort, SigningSecret, SealedContact { nonce: [u8; 12], ciphertext: Vec<u8>, key_id: i16 }, ContactCipherError, ContactCipherConfigError, a 256-bit CSPRNG port for secret/token minting, and the pure-std constant_time_eq(&[u8], &[u8]) -> bool helper (so domain/application credential checks like PhoneOtp::matches never depend on shared_crypto_infrastructure); application (shared_crypto_application) re-exports pure-std ports and helpers for presentation webhook/idempotency checks (Hasher, MacVerifier and constant_time_eq — zero sha2/hmac dependency; concrete adapters are implemented in shared-crypto-infrastructure and injected from the composition root); infrastructure (shared_crypto_infrastructure) gates sha2, hmac, hex, base64, ed25519-dalek (=3.0.0, checked 27th-Oct-2026), ring (=0.17.14), zeroize (=1.9.1, checked 8th-Nov-2026) and getrandom (=0.4.3), with whole-crate re-exports pub use {base64, hex, hmac, sha2}, the Ed25519 seam (sign_route, verify_route; the sdk's verify-only counterpart is shared-signature-infrastructure), the AES-256-GCM ContactCipher seam (from_env, from_key, with_previous_key, seal, open -> Result<Zeroizing<Vec<u8>>, ContactCipherError>, key_id, previous_key_id; env keys {PROJECT}_CONTACT_ENCRYPTION_KEY, {PROJECT}_CONTACT_ENCRYPTION_KEY_ID and optional _PREVIOUS_ pair), CSPRNG implementation on getrandom, and helpers sha256_hex, hmac_sha256, hmac_sha256_verify and re-exported constant_time_eq. A further port/helper on an existing capability module, or a new DDD shared capability module crates/shared/{capability}/{domain,infrastructure}/, is added here first when a module needs it (S-65)."
+
+# ============================================================
+# THREE WRAPPING TIERS — the owner picks ONE per the decision rule
+# ============================================================
+
+[tiers.tier_1_reexport_facade]
+summary = "DEFAULT. Re-export the crate (or its trait + derive) inside the capability's infrastructure/ or presentation/ crate under first-party names."
+how = 'pub use serde::{Serialize as Encode, Deserialize as Decode}; in shared-serialization-presentation, then presentation consumers write use shared_serialization_presentation::{Encode, Decode}; Whole-crate facades (pub use sqlx; in shared-persistence-infrastructure) are consumed as shared_persistence_infrastructure::sqlx::... inside infrastructure.'
+gives = "First-party NAMES + a swap seam. Cheapest, foolproof (uses the crate's own battle-tested derive)."
+does_not_give = "Trait independence — the types still implement the crate's actual trait."
+use_when = "Stable, heavily-used crates you will not realistically swap (serde, uuid, chrono, most)."
+note = "To fully hide the crate from consumers (no direct dependency on it — required under the firewall), pair the rename with the crate's own path redirect, e.g. `#[doc(hidden)] pub use serde as __serde;` in shared-serialization-presentation and `#[serde(crate = \"shared_serialization_presentation::__serde\")]` on each presentation wire type. A derive with no redirect is hand-implemented through the infrastructure facade."
+
+[tiers.tier_2_own_derive_delegating]
+summary = "Own the first-party trait + its own derive/attribute macro; delegate the engine to the crate internally."
+how = "A proc-macro sub-crate inside the same layer (crates/shared/{capability}/macros/{layer}/) emits impls of OUR trait; the crate is hidden behind a private re-export. A derive can only ADD items, so a DELEGATING wrapper is usually an ATTRIBUTE macro (#[encode]) that rewrites the item to inject the crate's derive + our trait impl. The emitted impl keeps the item's generics and where clause (syn's Generics::split_for_impl) and adds the one bound the delegated call needs (the item type is Serialize), so #[encode] on Envelope<T> emits impl<T> Encode for Envelope<T> where Envelope<T>: Serialize, never impl Encode for Envelope."
+gives = "A true first-party TRAIT on the public surface, AND the crate's correctness on every edge case (enums/generics/Option/nesting) because the crate is the engine."
+cost = "A proc-macro crate to maintain + private-path plumbing + attribute forwarding (e.g. keep ts-rs working). This is the only tier where a bug in OUR code breaks every consumer's compile — keep it thin/delegating, never reimplement the crate."
+use_when = "A first-party trait (not just names) is required AND the crate's value is a derive (needs field/variant introspection). e.g. serialization when trait-independence is mandatory."
+
+[tiers.tier_3_handwritten]
+summary = "No derive. Provide `macro_rules!` helpers or hand-write the impls."
+how = "Small declarative helpers in crates/shared/{capability}/domain/ (e.g. newtype From/Display conveniences replacing derive_more in shared-errors-domain). Declarative macro — no proc-macro crate, std-only expansion."
+gives = "Zero proc-macro machinery, full ownership, no third-party trait anywhere."
+weakness = "No field/variant introspection — you enumerate fields/variants yourself. Painful for serialization."
+use_when = "Trivial, small-surface impls: derive_more sugar, simple newtype conveniences. NOT errors: error enums use thiserror directly (see [thiserror_exception])."
+
+[decision_rule]
+q1_trivial = "Is the impl trivial (fixed small shape — a newtype conversion — no per-field/variant code-gen)?  ->  TIER 3."
+q2_need_trait = "Else: do you need a first-party TRAIT on the public API (no third-party trait even in a bound) AND is the crate's value a derive (field introspection)?  ->  TIER 2 (delegating)."
+q3_default = "Else (default)  ->  TIER 1 (re-export facade)."
+default = "Tier 1. Climb to Tier 2/3 only for a concrete reason."
+consistency = "A capability module declares its tier ONCE, so the whole codebase uses that crate the same way. Per-TYPE escalation (e.g. serde is Tier 1 globally, one hot type is Tier 2) is a DOCUMENTED exception, not an ad-hoc per-call choice."
+
+[worked_examples]
+errors = "thiserror  ->  NO owner: every crate derives #[derive(Debug, thiserror::Error)] directly (the named exception). derive_more  ->  crates/shared/errors/domain (shared-errors-domain), TIER 3."
+serialization = "serde / serde_json  ->  ../contracts/crates/shared/serialization/presentation (shared-serialization-presentation) for wire DTOs and ../contracts/crates/shared/serialization/infrastructure (shared-serialization-infrastructure) for infra JSON, TIER 1 by default (Encode/Decode + __serde redirect); domain and application never touch serde (S-65)."
+ids = "uuid  ->  crates/shared/id/{domain,application,infrastructure}, TIER 1. Ids are {Name}Id([u8; 16]) newtypes; shared-id-infrastructure implements shared_kernel_domain::IdFactory via uuid::Uuid::new_v4() and shared-id-domain ports, while shared-id-application bridges presentation."
+time = "chrono  ->  crates/shared/time/{domain,application,infrastructure}, TIER 1. Domain holds shared_kernel_domain::Timestamp and reads now through shared_kernel_domain::Clock; shared-time-infrastructure implements Clock and TimeFormatter with chrono."
+persistence = "sqlx  ->  crates/shared/persistence/{domain,infrastructure}. A module's infrastructure uses shared_persistence_infrastructure::sqlx::..., never sqlx directly; FromRow is implemented by hand (the derive has no redirect)."
+web = "axum / tower / tower-http  ->  crates/shared/web/presentation (shared-web-presentation). Presentation crates use shared_web_presentation::axum::... and shared_web_presentation::tower::..., never axum or tower directly."
+supervision = "ractor  ->  crates/shared/supervision/{domain,infrastructure}, TIER 1. Infrastructure actors use shared_supervision_infrastructure::ractor::..., never ractor directly."
+
+# ============================================================
+# HOW THIS COMPOSES WITH THE PER-LAYER ALLOWLISTS
+# ============================================================
+
+[layer_interaction]
+note = """
+This rule is authoritative for EVERY layer and enforces strict 4-layer DDD (S-65).
+The per-layer allowlists in external-crates.toml / layer-dependencies.toml are:
+
+  domain          = [thiserror] + shared-kernel-domain + shared-api-domain
+                    + shared-{module}-domain + shared-{capability}-domain ports only
+  application     = [thiserror] + {module}-domain + shared-kernel-domain
+                    + shared-api-domain + shared-api-application
+                    + shared-{module}-{domain,application}
+                    + shared-{capability}-{domain,application} ports;
+                    NEVER infrastructure, NEVER presentation, NEVER serde
+  infrastructure  = [thiserror] + {module}-{domain,application} + shared-kernel-domain
+                    + shared-api-domain + shared-api-application
+                    + shared-{module}-{domain,application,infrastructure}
+                    + shared-{capability}-{domain,application,infrastructure}
+                    + shared-serialization-infrastructure
+                    (+ shared-api-infrastructure in crates/shared/llm/infrastructure only);
+                    NEVER any *-presentation crate (zero exceptions, S-66)
+  presentation    = [thiserror] + {module}-application + shared-api-application
+                    + shared-api-presentation + shared-{module}-{application,presentation}
+                    + shared-{capability}-application + shared-web-presentation
+                    + shared-serialization-presentation;
+                    NEVER any domain crate and NEVER any infrastructure crate
+
+The exact lists use the same keys everywhere: allowed_external_crates (= ["thiserror"])
+and allowed_workspace_crates; see layer-dependencies.toml and
+design-rules/{layer}/_{layer}_layer_rules.toml. Where summary and exact lists differ,
+the exact lists win.
+
+No layer may name an external crate other than thiserror outside its designated
+DDD capability crate. Infrastructure gates driven third-party crates strictly inside
+crates/shared/{capability}/infrastructure/ behind crates/shared/{capability}/domain/
+ports; presentation gates HTTP frameworks inside crates/shared/web/presentation/
+and wire serialization inside contracts/crates/shared/serialization/presentation/.
+"""
+
+# ============================================================
+# ENFORCEMENT — the rule is "strict" only when scanned
+# ============================================================
+
+[enforcement]
+strict_requires_scan = "A design-rule alone is guidance. This becomes STRICT via the compliance scan below and via each crate's Cargo.toml (a crate that does not declare the external crate cannot import it)."
+compliance_scan = "For every crate under crates/, verify its directory ends in /{domain,application,infrastructure,presentation}, grep its sources (crates/**/src/**/*.rs) for `use <external_crate>` or `<external_crate>::`, and its Cargo.toml for the external crate OUTSIDE its designated DDD capability crate (crates/shared/{capability}/infrastructure/, crates/shared/web/presentation/, or contracts/crates/shared/serialization/{presentation,infrastructure}/). Any hit other than thiserror is a violation. See compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md, rule external-dependency-wrapping."
+
+[quick_checklist]
+checklist = """
+□ Does every crate under crates/ live strictly inside {domain, application, infrastructure, presentation} (no flat crates)?
+□ Does this file (or this crate's Cargo.toml) name a third-party crate directly?
+□ If yes: is it thiserror? -> OK in any crate, any layer.
+□ Otherwise: is this file inside that capability's designated layer crate (crates/shared/{capability}/infrastructure/, crates/shared/web/presentation/, or contracts/crates/shared/serialization/{presentation,infrastructure}/)?
+    - No  -> VIOLATION. Route through the capability's domain port / application bridge / layer facade.
+    - Yes -> OK — this is the single sanctioned import site.
+□ Adding a new external crate? Create/extend its DDD shared capability module first.
+□ Domain and application never touch serde (shared-serialization-*) and never import infrastructure?
+□ Presentation depends strictly on application + presentation (never domain, never infrastructure)?
+□ No anyhow, no async-trait anywhere.
+"""
+
+[agent_instructions]
+before_writing_code = """
+Before writing any `use <external_crate>`:
+1. If the crate is thiserror -> allowed in every crate; add it to that crate's Cargo.toml.
+2. Otherwise identify the capability's DDD shared module (crates/shared/{capability}/{domain,infrastructure}/ for driven capabilities, crates/shared/web/presentation/ for HTTP frameworks, contracts/crates/shared/serialization/{presentation,infrastructure}/ for serde). If none exists, CREATE the DDD shared capability module (NEVER a flat crate under crates/shared/).
+3. If you ARE inside that capability's designated infrastructure/ or presentation/ crate -> importing the crate is allowed.
+4. Otherwise -> do NOT import the crate. In domain/application, depend on shared-{capability}-domain ports and inject concrete impls from the composition root; in presentation, depend only on application/presentation bridges (shared-{capability}-application, shared-web-presentation, shared-serialization-presentation); in module infrastructure, depend on shared-{capability}-infrastructure or shared-serialization-infrastructure.
+5. Domain and application never touch serde; presentation never imports domain or infrastructure.
+6. When creating/extending a capability module, choose its tier with the decision rule and keep the whole codebase using that crate through this one capability module.
+"""
+
+[cross_cutting]
+# Citation form (every design-rules file): inherit_from and must_read name .toml paths only,
+# never a bare rule_id. A path into this config is relative and resolves from the declaring
+# file's directory (here design-rules/_cross_cutting/dependencies/); a _cross_target file is
+# cited root-anchored (".code-generation-config/stack/_cross_target/design-rules/...").
+inherit_from = ["../layer-dependencies.toml", "../external-crates.toml", "external-dependencies.toml"]
+must_read = ["../patterns/repository-pattern.toml", "../patterns/factory-pattern.toml", "../type-system/newtype-pattern.toml"]

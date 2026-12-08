@@ -1,0 +1,132 @@
+# Shared DDD capability crate — TIER 2 (own derive/trait, delegating; S-65).
+# Own the first-party trait + its own derive/attribute macro; delegate
+# the engine to the wrapped crate internally (crate hidden behind a
+# private re-export). Both crates sit inside their target layer folder so
+# every crate under crates/ is strictly enclosed in {domain, application,
+# infrastructure, presentation}. See external-dependency-wrapping.toml.
+
+[metadata]
+category = "dependency_owner"
+layer = "shared"
+tier = 2
+tier_kind = "own-derive-delegating"
+rust_type = "crate + proc-macro crate"
+description = "Tier 2 capability crate: a first-party trait + our OWN derive/attribute macro whose generated code delegates to the wrapped crate (the crate stays the hidden engine, so correctness on every edge case is preserved). A derive can only ADD items, so a DELEGATING wrapper is usually an ATTRIBUTE macro that rewrites the item."
+
+[template]
+name_pattern = "crates/shared/{capability}/{layer}"               # lib crate: package shared-{capability}-{layer}, lib shared_{capability}_{layer}
+macro_crate_pattern = "crates/shared/{capability}/macros/{layer}" # proc-macro sub-crate inside the same layer: package shared-{capability}-macros-{layer}, lib shared_{capability}_macros_{layer}
+
+[when_to_use]
+use_when = "You need a first-party TRAIT on the public API (no third-party trait even in a bound) AND the crate's value is a derive (field/variant introspection)."
+cost = "A proc-macro crate to maintain + private-path plumbing + attribute forwarding (e.g. keep ts-rs working). This is the only tier where a bug in OUR code breaks every consumer's compile — keep it thin/delegating; never reimplement the crate."
+
+[structure]
+crates = [
+  "crates/shared/{capability}/{layer}         (lib crate shared-{capability}-{layer}: the trait + private re-export of the wrapped crate + re-export of the macro)",
+  "crates/shared/{capability}/macros/{layer}  (proc-macro crate shared-{capability}-macros-{layer}: [lib] proc-macro = true; deps syn, quote; the #[encode] attribute / #[derive(..)])",
+]
+
+[examples.proc_macro_crate]
+example = '''
+// contracts/crates/shared/serialization/macros/presentation/src/lib.rs
+// (Cargo.toml: package "shared-serialization-macros-presentation"; [lib] proc-macro = true; deps:
+// syn, quote)
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{DeriveInput, parse_macro_input, parse_quote};
+
+#[proc_macro_attribute]
+pub fn encode(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    let name = &input.ident;
+
+    // Keep the item's generics: Envelope<T> gets impl<T> Encode for Envelope<T> with the item's
+    // own where clause, plus the one bound the delegated call needs (the type is Serialize).
+    let (_, ty_generics, _) = input.generics.split_for_impl();
+    let mut generics = input.generics.clone();
+    generics.make_where_clause().predicates.push(parse_quote!(
+        #name #ty_generics: ::shared_serialization_presentation::__serde::Serialize
+    ));
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    quote! {
+        // inject the crate derives, pointed at the facade's PRIVATE re-export:
+        #[derive(
+            ::shared_serialization_presentation::__serde::Serialize,
+            ::shared_serialization_presentation::__serde::Deserialize
+        )]
+        #[serde(crate = "shared_serialization_presentation::__serde")]
+        #input
+
+        // our first-party trait, delegating the real work to the crate:
+        impl #impl_generics ::shared_serialization_presentation::Encode for #name #ty_generics
+        #where_clause
+        {
+            fn to_json(
+                &self,
+            ) -> ::std::result::Result<
+                ::std::string::String,
+                ::shared_serialization_presentation::EncodeError,
+            > {
+                ::shared_serialization_presentation::__serde_json::to_string(self)
+            }
+        }
+    }
+    .into()
+}
+'''
+
+[examples.lib_crate]
+example = '''
+// contracts/crates/shared/serialization/presentation/src/lib.rs   (package
+// "shared-serialization-presentation", lib shared_serialization_presentation)
+pub use shared_serialization_macros_presentation::encode; // the #[encode] attribute
+pub type EncodeError = serde_json::Error; // first-party error alias
+pub trait Encode {
+    fn to_json(&self) -> Result<String, EncodeError>;
+} // OUR trait
+#[doc(hidden)]
+pub use serde as __serde; // the crate hidden behind private names
+#[doc(hidden)]
+pub use serde_json as __serde_json;
+'''
+
+[examples.consumer]
+example = '''
+// presentation wire DTO (test module) — depends on shared-serialization-presentation only
+// (domain/application never touch serde); the test constructs both types and encodes them
+#[cfg(test)]
+mod tests {
+    use shared_serialization_presentation::{Encode, encode};
+
+    #[encode] // our annotation (attribute, not #[derive])
+    struct LoanWireDto {
+        id: String,
+        total_minor: i64,
+    }
+
+    #[encode] // generics survive: impl<T> Encode for Envelope<T> where Envelope<T>: Serialize
+    struct Envelope<T> {
+        data: T,
+    }
+
+    #[test]
+    fn our_attribute_encodes_through_our_trait() {
+        let dto = LoanWireDto {
+            id: "abc".to_owned(),
+            total_minor: 4200,
+        };
+        // serde does the work, hidden behind Encode::to_json
+        let json = dto.to_json().expect("a plain struct encodes");
+        assert_eq!(json, r#"{"id":"abc","total_minor":4200}"#);
+        let envelope = Envelope { data: 7 }
+            .to_json()
+            .expect("a generic item encodes");
+        assert_eq!(envelope, r#"{"data":7}"#);
+    }
+}
+'''
+
+[documentation]
+rule_ref = "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml"

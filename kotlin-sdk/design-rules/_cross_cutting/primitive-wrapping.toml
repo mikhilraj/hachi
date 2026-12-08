@@ -1,0 +1,188 @@
+# ============================================================
+# CROSS-CUTTING RULE: Primitive wrapping
+# ============================================================
+# Applies to: every domain, application, infrastructure and api signature of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.3, §4.1, §4.4, §10 D28; _cross_target
+# contracts/shared-vocabularies.toml [values]; the source's primitive-wrapping.toml.
+# A raw Long, String or Int at a contract boundary is a bug: it can be swapped with the next
+# raw value and the compiler will not notice.
+
+[metadata]
+rule_id = "primitive-wrapping"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api", "kernel"]
+version = "1.0.0"
+
+[rule]
+name = "Wrap every id and measured primitive in a value class"
+description = """
+Ids, time, money, confidence, phone numbers, language tags and screen measurements are value
+classes (or, for money, a two-property data class). A raw `String` or `Long` never appears in a
+contract, a public signature, a DTO field or a record field: it appears only inside the value
+class that validates it. The wrapper is the validation point and the unit's home
+(`durationMillis`, `perMille`, `unixMillis`), so a caller cannot pass milliseconds where pixels
+are expected.
+"""
+
+# ============================================================
+# THE WRAPPINGS
+# ============================================================
+
+[[wrapping_rules]]
+type = "Timestamp"
+shape = "@JvmInline value class Timestamp(val unixMillis: Long)"
+validated = "non-negative; UTC unix milliseconds"
+source = "shared-vocabularies.toml [values.time]"
+[[wrapping_rules]]
+type = "DurationMillis"
+shape = "@JvmInline value class DurationMillis(val value: Long)"
+validated = "non-negative (require in the public constructor); a duration, never a timestamp"
+note = "the kernel's own, not a projection"
+[[wrapping_rules]]
+type = "Pixels"
+shape = "@JvmInline value class Pixels(val value: Int)"
+validated = "positive, at least 1 (require in the public constructor); the screenshot long edge cap is Pixels"
+note = "the kernel's own, not a projection"
+[[wrapping_rules]]
+type = "Confidence"
+shape = "@JvmInline value class Confidence(val perMille: Int)"
+validated = "0..1000 inclusive"
+source = "shared-vocabularies.toml [values.confidence]"
+[[wrapping_rules]]
+type = "CurrencyCode"
+shape = "@JvmInline value class CurrencyCode(val value: String)"
+validated = "ISO-4217 alpha-3, upper-case"
+source = "shared-vocabularies.toml [values.money]"
+[[wrapping_rules]]
+type = "Money"
+shape = "data class Money(val minorUnits: Long, val currency: CurrencyCode)"
+validated = "the penny is the minor unit; no Double, no float"
+note = "a data class, not a value class: two properties (D33)"
+[[wrapping_rules]]
+type = "PhoneNumber"
+shape = "@JvmInline value class PhoneNumber private constructor(val value: String) with public val e164: String get() = value, the contracted read (value stays for its existing callers), and toString() = \"<redacted>\""
+validated = "E.164: + then 8 to 15 digits"
+source = "product/contracts/vocabularies.toml [values.phone], when the app defines it"
+[[wrapping_rules]]
+type = "LanguageTag"
+shape = "@JvmInline value class LanguageTag(val value: String)"
+validated = "BCP-47 syntax only; sr-Latn is the Latin-script variant; the supported set is server-owned (D12, L-08)"
+[[wrapping_rules]]
+type = "OtpCode"
+shape = "@JvmInline value class OtpCode(val value: String)"
+validated = "exactly CoreConstants.OTP_CODE_LENGTH ASCII digits"
+note = "the kernel's own; the app wraps the field before Account.verifyOtp(challenge, code)"
+[[wrapping_rules]]
+type = "ErrorCode"
+shape = "@JvmInline value class ErrorCode(val value: String)"
+validated = "SCREAMING_SNAKE, from the generated ErrorCodes"
+[[wrapping_rules]]
+type = "the ids"
+shape = "@JvmInline value class {Name}Id(val value: String)"
+validated = "hyphenated uuid text; one class per id, never a shared Id wrapper"
+list = "the id list of product/contracts/kotlin-sdk-kernel.toml [kernel].identifiers"
+[[wrapping_rules]]
+type = "kernel UI/consent primitives"
+shape = "@JvmInline value class {Type}(val value: Int | String)"
+list = ["NodeId", "WindowId", "NoticeVersion"]
+validated = "cross-module kernel wrappers shared by shared/core, entry, kiosk and api without cross-layer edges (S-68)"
+[[wrapping_rules]]
+type = "module primitives"
+shape = "@JvmInline value class {Type}(val value: String)"
+list = ["GoalText"]
+validated = "the module's own rule: GoalText is trimmed and length-capped against MAX_GOAL_CHARS"
+
+[forbidden]
+raw_id = "fun getLoan(loanId: String) instead of loanId: LoanId"
+raw_time = "fun at(unixMillis: Long) instead of at: Timestamp"
+raw_money = "amount: Long with a separate currency: String"
+raw_unit = "duration: Long, size: Int, confidence: Int without a unit"
+raw_phone = "phone: String that a contract accepts"
+raw_otp = "code: String that a contract accepts instead of code: OtpCode"
+money_float = "Double or Float for money or confidence, anywhere"
+stringly_enum = "a String where a wire enum exists"
+
+[allowed_raw]
+items = [
+  "inside the value class itself",
+  "a platform boundary: the framework's Int flags, a Bundle key, a bit index",
+  "a test fixture",
+  "a generated binding parameter, before the bridge maps it to the kernel value class",
+]
+rule = "the raw value stops at the adapter: a generated `String` becomes a `LoanId` before it reaches the application layer"
+
+[construction]
+companion = "companion object { fun of(raw: Long): Outcome<{Type}, {Module}Error> } when the value can fail validation"
+private_constructor = "a value that cannot fail (a Pixels built from a validated cap) may expose a public constructor"
+no_throw = "validation returns Outcome, never throws for a bad input"
+invariant = "an init block may require a precondition for a value the compiler can prove valid at the construction site"
+
+[operators]
+comparison = "Comparable where ordering matters (Timestamp, Pixels, Confidence)"
+arithmetic = "no plus/minus on an id; Timestamp + DurationMillis may return Timestamp, through a named function"
+toString = """
+a value class whose value is sensitive (NotificationKey, PhoneNumber, OtpCode) overrides
+toString to redact
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ suspend fun approveStep(approvalId: String): SdkResult<ApprovalOutcome>
+❌ data class FineAlert(val amount: Double, val currency: String, val dueAt: Long)
+❌ fun takeScreenshot(maxLongEdge: Int)
+❌ fun log(confidence: Int)
+"""
+
+good = """
+✅ suspend fun approveStep(approvalId: ApprovalId): SdkResult<ApprovalOutcome>
+✅ data class FineAlert(
+✅     val alertId: FineAlertId,
+✅     val amount: Money,
+✅     val dueAt: Timestamp?,
+✅ )
+✅ suspend fun takeScreenshot(maxLongEdge: Pixels): Outcome<ScreenCapture, PortError>
+✅ @JvmInline value class Confidence(val perMille: Int) {
+✅     init { require(perMille in 0..PER_MILLE_MAX) }
+✅     companion object { const val PER_MILLE_MAX = 1000 }
+✅ }
+✅ // a payment SMS notification's amount, mapped at the bridge, never a Double
+✅ val money = Money(minorUnits = record.minorUnits, currency = CurrencyCode(record.currency))
+"""
+
+[examples.identifier]
+code = """
+// The id wrapper is the only place a raw uuid string is accepted.
+@JvmInline
+value class LoanId(val value: String) {
+    init { require(UUID_PATTERN.matches(value)) { "not a hyphenated uuid" } }
+    override fun toString(): String = value
+}
+// A record from the bridge maps once: LoanId(record.loanId), never a pass-through String.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every id a distinct value class, never a shared Id wrapper?
+✅ Is time a Timestamp, a duration a DurationMillis and a size a Pixels?
+✅ Is money a data class with minorUnits and a CurrencyCode, never a Double?
+✅ Is confidence per mille in 0..1000 and a PhoneNumber E.164?
+✅ Does a raw Long/String stop at the adapter or the value class?
+✅ Does a fallible constructor return Outcome through companion.of?
+✅ Is a sensitive value's toString redacted?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]

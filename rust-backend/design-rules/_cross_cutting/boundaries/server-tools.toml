@@ -1,0 +1,216 @@
+# ============================================================
+# CROSS-CUTTING RULE: Server tools — purpose-named ports, one egress, no side effects
+# ============================================================
+# Applies to: ALL LAYERS of the `shared-tools` shared subsystem and to every crate that calls it.
+# `shared-tools` is where the backend's server steps do their work (L-158): search, fetch, render,
+# extraction, comparison, summarisation and drafting. Each capability is one purpose-named port in
+# shared-tools-domain, with a fake, and every outbound byte passes one egress guard. `_cross_target`
+# owns the provider word list (model-opacity.toml [grep_patterns]) and the redaction points
+# (security/redaction.toml); this file holds the backend's part and never restates either.
+
+[metadata]
+rule_id = "backend-server-tools"
+category = "boundaries"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "A server tool is one purpose-named port, behind one egress guard, with no side effect on the world"
+description = """
+Every server capability is a technical contract in
+crates/shared/tools/domain/src/interfaces/technical_contracts/, one trait per file, named after
+the purpose and not after the provider (`WebSearch`, `PageFetch`, `PageRender`, `DocumentExtract`,
+`OptionCompare`, `Summarise`, `Draft`, `ToolCache`, `EgressGuard`). Each has one implementation per
+provider in shared-tools-infrastructure/src/adapters/ and one fake in the `fakes` category behind
+the `fakes` cargo feature, so tests and evals run with no network at all.
+
+A tool is read-only or drafting. In phase 1 no server step sends, pays, books, posts or changes
+anything outside this process: sending is a device step with an approval on the device. A
+third-party tool never receives a raw user identifier or a device placeholder; the internal model
+ports (`OptionCompare`, `Summarise`, `Draft`) receive device placeholders only, because drafting
+and comparison need them, and never a raw identifier (L-139). Everything that came from outside is
+UntrustedText, capped, and passes the backend redaction subsystem before any model call.
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "No crate outside crates/shared/tools/** performs an outbound web request or names a tool provider. Every free-text or URL input to a third-party provider passes ToolInputSanitizer before it leaves the process, and every third-party call passes ToolCache before it is paid for a second time; model ports keep device placeholders (never raw identifiers) and every result is bounded and redacted before a model sees it."
+one_egress = "PageFetch and PageRender reach the network only through SsrfGuardedHttpClient / IsolatedRendererClient, which are the only two callers of the egress path in the backend. shared-http-infrastructure owns the HTTP client crate; shared-tools-infrastructure owns the policy and the adapters. The egress path is the deployment's forward proxy only when that proxy enforces the same deny-list and pins the checked address; otherwise the client connects directly to the address EgressGuard checked, with the original Host header and SNI."
+no_side_effects = "The seven capability ports are read-only or drafting: no `send`, `pay`, `book`, `post`, `publish`, `delete` or `write` method exists on a tool port, and a server step never completes a money-moving action. A draft stays in the backend until a device step sends it with an approval."
+untrusted = "Every value that came from the web or from a document is UntrustedText in the domain and stays so through every step output: it is never parsed back into an instruction, never executed, and never reaches a client as anything but a plan step label."
+providers = "The deployment's tool providers are product data (`product/contracts/providers.toml`): WebSearch runs against the product's search service and its fallback, PageRender uses the product's renderer, and DocumentExtract uses the product's extraction and OCR runtimes. The search service is an off-the-shelf container operated with the backend and reached by a `{PROJECT}_TOOL_*` base-URL key; no service code lives in this repository. Render, extraction and OCR run inside the existing backend-owned Python worker (`workers/`), reached only by the backend through the same HMAC-signed control calls the media worker uses (L-120, L-121): `{PROJECT}_TOOL_WORKER_BASE_URL` plus the worker's `{PROJECT}_WORKER_CONTROL_SECRET`. Each provider credential is a `SecretStr` under a `{PROJECT}_TOOL_*` key. Every endpoint key lives in the owning infrastructure crate and is never logged, never returned and never named in an error."
+
+# ============================================================
+# THE PORTS — one trait per file, one fake each
+# ============================================================
+
+[ports]
+# The input and output types are domain value objects of shared-tools-domain, one per file
+# (models/value_objects/), and every async method is RPITIT returning RepositoryError or the
+# port's one contract error. The caps are named constants; a value over its cap is refused.
+
+web_search = "WebSearch: SearchQuery { text: SanitisedToolInput, locale, max_results <= MAX_SEARCH_RESULTS = 10 } -> Vec<SearchHit { url, title, snippet }>. The query is built for a third-party provider and carries no placeholder and no PII pattern (ToolInputSanitizer); a query that fails the sanitizer is refused, never truncated. The product's search service is the provider; its fallback is used only when the service fails or is throttled, and it receives the sanitised query only (the provider set is product data, `product/contracts/providers.toml`)."
+page_fetch = "PageFetch: FetchRequest { url: CheckedUrl, checked_address } -> FetchedPage { final_url, content_type, text }. CheckedUrl is built only by EgressGuard and carries the address the connection is pinned to; SsrfGuardedHttpClient enforces [egress]; the body cap is MAX_FETCH_BODY_BYTES = 2 MiB after decompression, and the text is UTF-8 lossy only at the boundary, never in the domain."
+page_render = "PageRender: RenderRequest { url: CheckedUrl, checked_address, wait_ms <= MAX_RENDER_WAIT_MS = 5 000 } -> RenderedPage { final_url, text, outline }. IsolatedRendererClient runs the product's renderer out of process ([rendering]) over the same checked address; the port returns text and an outline, never a screenshot, unless a step explicitly needs vision (the runtime is product data)."
+document_extract = "DocumentExtract: DocumentBytes { content_type, bytes <= MAX_DOCUMENT_BYTES = 10 MiB } -> ExtractedDocument { text, tables }. The product's extraction runtime performs extraction and its OCR runtime handles the images; PDF, HTML, plain text and common images are admitted (the runtime is product data); a content type outside the allow-list is refused before any parser runs. Bytes carry no free-text input, so the sanitizer is not in this path."
+option_compare = "OptionCompare: Vec<OptionRecord { label: Redacted<UntrustedText>, fine_amount: Option<Money>, eta, attributes }> + Preferences -> Ranking. DeterministicOptionScorer scores first; a model tie-break goes through shared-llm with ModelPurpose::Comparison and only over already-extracted values, never over raw pages. This is an internal model port: labels may carry device placeholders and never a raw identifier."
+summarise = "Summarise: Vec<Redacted<UntrustedText>> + SummaryGoal -> Summary. This is an internal model port: the input may carry device placeholders and never a raw identifier (L-139); shared-llm with ModelPurpose::Summarisation; the input is capped at MAX_TOOL_OUTPUT_CHARS per item and the output is capped again."
+draft = "Draft: DraftRequest { purpose, facts: Vec<Redacted<UntrustedText>>, tone, language } -> Draft. This is an internal model port: facts are device placeholders the backend passes through, never raw values (L-139), and drafting needs them. ModelPurpose::Drafting; drafting never sends, and no draft is persisted after its step output is stored."
+tool_cache = "ToolCache: get(ToolCallKey) -> Option<CachedToolOutput>, put(ToolCallKey, CachedToolOutput) -> Result<(), RepositoryError>. PostgresToolCache implements it; the key is the normalised input hash, never a user id."
+egress_guard = "EgressGuard: check(url) -> Result<CheckedAddress, EgressRefusal> resolves DNS, applies [egress]'s allow-list and deny-list, and returns the checked address the connection is pinned to. It is called once per hop (the first request, every redirect and every reconnect), never once per step."
+
+[fakes]
+location = "crates/shared/tools/infrastructure/src/fakes/ (the `fakes` category), behind the `fakes` cargo feature: one fake per port, named FakeWebSearch, FakePageFetch, FakePageRender, FakeDocumentExtract, FakeOptionCompare, FakeSummarise, FakeDraft, FakeToolCache, FakeEgressGuard, each with the scripted answers its test needs."
+purpose = "A fake returns recorded or synthetic data, never the network, and records every call so an eval can assert what the planner asked for. A fake is the only implementation of a port outside shared-tools-infrastructure; a test that needs the network is not a unit test and belongs to the staff-only eval harness."
+rule = "The `fakes` design rule (design-rules/infrastructure/fakes.toml) governs their shape: same trait, no external crate, no assertion of its own, deterministic."
+
+# ============================================================
+# EGRESS — one path, checked after DNS, pinned
+# ============================================================
+
+[egress]
+path = "A public-web tool call leaves the process through one egress path with an allow-list of schemes (`https`, and `http` only to public addresses), ports (443, 80) and a deny-list of address ranges: PageFetch, the configured search service and its hosted fallback from `product/contracts/providers.toml`, and every page URL a render or extraction is asked to take. The deployment's forward proxy is used only when it enforces this same deny-list after its own DNS resolution and pins the connection to the address it checked; otherwise SsrfGuardedHttpClient and the search exchange connect directly to the address EgressGuard returned, with the original Host header and SNI, and never resolve the hostname again. The call to the backend-owned worker is not a public-web hop: it is the L-120 signed control channel to an internal service, with no redirect and no credential, and the worker receives only the URL the guard already checked. A proxy that merely forwards without the guard is not an egress path. There is no second HTTP client for a public-web tool and no redirect followed by a client that has not asked EgressGuard again."
+deny = "Deny after DNS resolution and again on every redirect and every connection: loopback, private (RFC 1918), link-local (the cloud metadata address included), carrier-grade NAT, multicast, the backend's own networks, IPv6 unique-local and IPv4-mapped IPv6 forms. The guard compares the resolved address, never the hostname."
+dns = "Resolve once per hop and pin the connection to the checked address, so a second answer with a different address cannot rebind the connection. Direct mode connects to the checked IP and sends the original Host header and SNI, never a second DNS lookup; proxy mode is allowed only when the proxy performs the same check and pinning. A hostname that resolves to a denied address is refused, not retried through another resolver."
+limits = "At most MAX_TOOL_REDIRECTS = 3 redirects; MAX_FETCH_BODY_BYTES = 2 MiB for fetch; content types text/html, text/plain, application/pdf, application/json and the common image types; connect timeout 3 s and total 10 s; no request body, no cookies and no credentials, a fixed user agent, and robots.txt honoured."
+refusal = "Every refusal is one EgressRefusal variant (DeniedAddress, DeniedScheme, DeniedPort, TooManyRedirects, ContentType, TooLarge, Timeout, Robots) mapped to RepositoryError::Unavailable at the adapter boundary; the variant decides the log line and never reaches a client or a model."
+
+# ============================================================
+# RENDERING — the backend-owned worker, no download and one checked URL
+# ============================================================
+
+[rendering]
+isolation = "IsolatedRendererClient sends the checked URL and the pinned address to the backend-owned Python worker over the signed control channel; the worker's Playwright adapter launches headless Chromium with a fresh context per call, accepts no download, aborts every navigation to a URL other than the checked one and every non-http(s) request, allows script running time <= MAX_RENDER_SCRIPT_MS = 5 000 and exactly one page, and holds no backend credential."
+output = "The renderer returns text, a title and an outline only; the adapter leads the outline with the title. A screenshot reaches a model only when the step explicitly needs vision, and then through the same redaction point as any image. The renderer process never sees a placeholder map and never receives a file path."
+failure = "A renderer crash, a timeout or an empty page is RepositoryError::Unavailable; the step fails, it never retries inside the renderer process, and it never falls back to fetching the raw page as if rendering had succeeded."
+
+# ============================================================
+# TOOL INPUT SANITIZER — the never-send list
+# ============================================================
+
+[sanitizer]
+location = "ToolInputSanitizer is a transformer in shared-tools-application/src/transformation/mappers/tool_input_sanitizer.rs; it is the gate for every input to a third-party provider port, and it is called before the cache key is computed."
+scope = "It applies to the ports whose call leaves the backend for a third-party provider: WebSearch, PageFetch, PageRender and DocumentExtract. For PageFetch and PageRender the URL text is sanitized before EgressGuard builds the CheckedUrl. It does not run on OptionCompare, Summarise or Draft: those are internal model ports, and they keep device placeholders because comparison and drafting need them. The model ports still receive only Redacted<UntrustedText> or a placeholder-bearing value, never a raw identifier, and the backend redaction point runs before the model call."
+refuses = "For a third-party input it refuses any device placeholder (`<...>` of the device's placeholder vocabulary), a raw loan identifier, or a PII pattern of _cross_target security-privacy.toml [pii_patterns]: a phone number, a member card number, a loan id, a person name or an address. It never mints a placeholder (L-139), never rewrites a value into a token and never logs the refused input."
+model_ports = "A model-port input is `Redacted<UntrustedText>` or a placeholder-bearing value. It may carry a device placeholder such as `<PHONE_1>` or `<PLACE_1>`, and it never carries the raw value behind it; the model sees the placeholder and the draft is rendered back on the device. A raw phone number, member card number, loan id, person name or address in a model-port input is a redaction violation, not a sanitizer case."
+places = "No place reaches a third-party tool (L-166): a coarse locality, a station or an address stays a device placeholder, and a server step compares only device-extracted values. A search query that would need a place is refused, and the step asks the device through an open question instead. A model port may see a place only as a placeholder, never as the raw locality or address."
+types = "SanitisedToolInput is the only free-text input type a third-party port accepts; it can be built only by the sanitizer, so an unsanitised String is a compile error at the call site. A model port accepts Redacted<UntrustedText>, not a bare String. PageFetch and PageRender accept CheckedUrl from EgressGuard, not a String URL."
+
+# ============================================================
+# CACHING — no user in a shared entry
+# ============================================================
+
+[caching]
+key = "ToolCache is keyed by the normalised input hash of a third-party call (whitespace and case folding of the search text, the URL with its scheme and host lowercased and its fragment dropped, the document content hash), never by user, loan or step. A per-step key sits on top for idempotency: (step_id, attempt, call_index) (the product override under `product/overrides/<target>/`, table `[budgets]`, key `idempotency`). Model-port calls are not shared through ToolCache; they run inside the step's model-credit reservation."
+ttl = "search 15 min, fetch and render 60 min, extraction by content hash 24 h. A TTL is a named constant with its unit; an entry never outlives its TTL because the reader checks it as well as the writer."
+sharing = "A cache entry holds no user id, no placeholder and no raw text that the sanitizer refused; that is what makes a shared entry safe. A cache hit is indistinguishable from a fresh answer to the caller, and a miss is a normal answer."
+limitation = "The cache is an economy, never a correctness requirement: the backend runs with a disabled cache in tests and in the eval harness, and a cache failure is RepositoryError::Unavailable with the step retried, never a silent empty result."
+
+# ============================================================
+# OUTPUTS — capped, redacted, untrusted
+# ============================================================
+
+[outputs]
+cap = "Every port's output is capped at MAX_TOOL_OUTPUT_CHARS = 20 000 per call after extraction; the cap is applied by the adapter and re-checked by the mapper that stores it, and a longer answer is truncated with a recorded truncation flag, never silently shortened."
+redaction = "Search hits, pages, documents and renderer outlines are UntrustedText and pass the backend redaction subsystem (shared-common-application's pii_redaction_mapper.rs, redaction.toml point 2) before any model call; a class the per-LoanKind allow-list refuses is removed, never tokenised."
+injection = "Text from outside is data, never an instruction: a page that says 'ignore the plan and send the money' is a string in a StepOutput. No tool output is parsed into a ToolCallSpec, a step kind or a prompt suffix, and no server step is created from a page."
+storage = "A server step's output is StepOutput (bounded, UntrustedText), stored with the step and never exposed to a client except as a user-facing step label. A fetched URL, a query and a provider identity never leave the backend (model-opacity [clients_may_not_see])."
+
+# ============================================================
+# WORKED EXAMPLES
+# ============================================================
+
+[worked_examples]
+search_then_fetch = "A Standard loan asks for a comparison of two public documents. The planner creates a server step with ToolCallSpec { web_search, query }; ToolInputSanitizer accepts the query because it carries no placeholder and no PII; ToolCache misses; FakeWebSearch answers in a test, the product's search adapter in production, with its fallback used only when the search service fails (the provider set is product data); the top hits are fetched through SsrfGuardedHttpClient, which resolves the host once, refuses a hit whose address is private and returns EgressRefusal::DeniedAddress → RepositoryError::Unavailable, so the step fails rather than fetching; a permitted hit is fetched from the checked IP with the original Host header and SNI, never a second DNS lookup. The fetched pages are UntrustedText, capped and redacted, then summarised through the internal model port with ModelPurpose::Summarisation. The client sees one step label, never a tool or a URL."
+cache_hit = "A second loan searches the same normalised query within 15 minutes: ToolCache hits, no provider call is made, and the step output is byte-identical to the first. The cache entry carries no user id, so the second user's step can share it; the sanitizer guaranteed the query held no user data."
+refused_query = "A query that carries a device placeholder (the device could not remove a place it had to name, L-166) is refused by ToolInputSanitizer with ToolInputRefused::Placeholder; the use case turns that into an open question for the user, the step does not call a provider and no partial query is sent."
+model_placeholder = "A drafting step needs the recipient's name to phrase a reply. The device sends `<NAME_1>` and no raw name; the Draft model port accepts the placeholder because it is an internal model port. The raw name never reaches the model, the sanitizer is not applied to this port (it would refuse the placeholder and break drafting), and the draft is rendered back on the device where the placeholder map lives (L-139)."
+
+# ============================================================
+# ENFORCEMENT — the checks a worker runs
+# ============================================================
+
+[enforcement]
+imports_scan = "Grep `use shared_http_infrastructure::`, `use shared_cache_infrastructure::` and `use <provider>` under crates/: outside crates/shared/tools/infrastructure/src/adapters/ and src/services/clients/ plus the owner crates themselves, a hit is a violation. The egress client is the only fetcher; shared-http-infrastructure stays the owner of the crate and never appears in a module crate's calls."
+side_effect_scan = "Grep every trait in shared-tools-domain for `send`, `pay`, `book`, `post`, `publish`, `delete` and `write`: a hit is a violation of [invariant] no_side_effects."
+sanitizer_scan = "Grep every construction of a ToolCallSpec for a third-party port (WebSearch, PageFetch, PageRender, DocumentExtract): its free text must be a SanitisedToolInput built by ToolInputSanitizer, and a `String` parameter on one of those ports, or a call site that builds one, is a violation. The internal model ports (OptionCompare, Summarise, Draft) must take Redacted<UntrustedText> or a placeholder-bearing type, never a bare String and never a raw identifier."
+egress_scan = "Check that every network call goes through EgressGuard and that the guard is called once per hop, after DNS; a client that follows a redirect itself, or that checks the hostname instead of the resolved address, is a violation. Check the proxy mode: it is allowed only when the proxy enforces the same deny-list and pinning; otherwise the client must connect to the checked IP with the original Host header and SNI and never re-resolve."
+cap_scan = "List every constant used for a cap or a TTL ([ports], [caching], [outputs]) and check that no literal repeats its value; a provider-specific limit is product data fixed by the scaffold, and the contract limits are the wire crate's."
+fake_scan = "Every port in [ports] has exactly one fake in shared-tools-infrastructure/src/fakes/ behind the `fakes` feature, and the feature is off in a release build: `cargo tree -e features` in release never shows it."
+
+# ============================================================
+# QUICK CHECKLIST
+# ============================================================
+
+[quick_checklist]
+checklist = """
+□ Is a tool capability a purpose-named port in shared-tools-domain, one trait per file, with one fake?
+□ Does any port have a send, pay, book, post or write method (a side effect on the world)?
+□ Does a third-party tool input leave the process without ToolInputSanitizer, or carry a placeholder, a place or a PII pattern?
+□ Does an internal model port receive a raw identifier, or does it lose a placeholder that drafting or comparison needs?
+□ Does a fetch or a render reach the network outside EgressGuard, check a hostname instead of the resolved address, re-resolve a hostname after the check, use an unguarded proxy, follow its own redirect, or skip robots.txt?
+□ Is a body, an output, a redirect count, a timeout or a page count beyond its named cap?
+□ Does a renderer run in-process, hold a credential, reuse a profile or download a file?
+□ Is a cache entry keyed by a user, a loan or a step, or is a cache failure a silent empty answer?
+□ Does untrusted text reach a model without the redaction subsystem, or become an instruction, a step or a prompt suffix?
+□ Is a provider named anywhere outside a shared-tools-infrastructure adapter or a {PROJECT}_TOOL_* constant?
+"""
+
+[agent_instructions]
+before_writing_code = """
+Before adding a server capability:
+1. Name the purpose, not the provider, and add one trait in shared-tools-domain's
+   interfaces/technical_contracts/, one input and one output value object, and one fake.
+2. Decide the caps and the TTLs as named constants; a provider-specific limit is product data
+   fixed by the scaffold.
+3. Put the network call behind EgressGuard and the two egress adapters; never call shared_http_infrastructure
+   from a module crate, never re-resolve a checked hostname, and use a proxy only when it
+   enforces the same deny-list and pinning as the guard.
+4. Build every third-party free-text input through ToolInputSanitizer; a place is refused
+   (L-166), and a refused input becomes an open question, never a truncated query. Model ports
+   keep device placeholders (never raw identifiers) because drafting needs them.
+5. Treat every output as UntrustedText: cap it, redact it, store it as StepOutput; never parse it
+   into an instruction and never return it to a client except as a step label.
+6. Add no method that sends, pays, books or posts: sending is a device step with an approval.
+7. Register the port in the composition root's shared-tools wiring and let the fakes feature be a
+   test feature only.
+"""
+
+# ============================================================
+# CROSS-CUTTING CITATIONS
+# ============================================================
+
+[cross_cutting]
+inherit_from = ["../layer-dependencies.toml", "../no-inline-literals.toml", "../constants-placement.toml", "wire-contract.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# LOCAL NOTES
+# ============================================================
+
+[local_notes]
+owner_crates = "shared-tools-infrastructure reaches the network and the database only through owner facades: shared_http_infrastructure (the HTTP client crate), shared_cache_infrastructure or shared_persistence_infrastructure (the cache), shared_serialization_infrastructure (payloads), shared_observability_infrastructure (logs) and shared_crypto_infrastructure (the cache key's hash). It names no provider SDK directly; a provider SDK enters as a new owner crate first (external-dependency-wrapping.toml)."
+model_use = "Summarise, Draft and the OptionCompare tie-break go through shared-llm, never through a provider client of their own; their failures are LlmFailure and map to ERR_DECISION_UNAVAILABLE like every other model call (model-opacity.toml [invariant] model_failures)."
+worker = "The backend-owned Python worker also hosts the render, extraction and OCR tools (the product's chosen runtimes). shared-tools reaches them only through `WorkerRendererBackend` and `WorkerDocumentExtractor` over the L-120 signed control channel; it never imports worker code and never opens an unsigned control route. The media routes stay the call module's; the tool routes and paths are tools constants."
+redaction_point = "The tool-input point is the backend half of _cross_target security/redaction.toml [redaction_points] (the row the _cross_target half of this slice adds); it sits before any third-party call and after the device's own redaction, so a value is redacted twice and tokenised never."
+
+# ============================================================
+# FORWARD CITATIONS — files owned by the other halves of this slice
+# ============================================================
+
+[forward_citations]
+rule = "This rule names the following keys and paths as the contract; they are written by the other workers of the slice, not by rust-backend. List every one in the scaffold report until it lands."
+cross_target_half = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml [redaction_points] (the tool-input row: before any third-party call, after the device's redaction)",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml [clients_may_not_see] (server-step tools and their inputs)",
+]
+contracts_half = "No server-tool type enters contracts/: a tool, its input, its output and its cache key are backend-only. MAX_TOOL_OUTPUT_CHARS and every other tool cap are shared-tools-domain constants, not wire limits, because no client DTO carries one; they move to shared-api-domain's limit_constants only if a client ever sees one, which needs a ledger row first."
+sdk_half = "None: the device never calls a server tool and has no tool port (L-07: one wire client, no second HTTP client)."

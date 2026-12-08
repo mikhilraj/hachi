@@ -1,0 +1,253 @@
+# ============================================================
+# CROSS-CUTTING RULE: Model opacity, the backend's enforcement
+# ============================================================
+# Applies to: ALL LAYERS, ALL MODULES
+# _cross_target's `model-opacity` rule (cited in [cross_cutting] must_read, never restated
+# here) says what a client may and may not see. This file holds the backend's part only:
+# which backend code is client surface, where provider identifiers may live, how model
+# failures map, how long decision input is kept, and the scan that reads the provider and
+# model word list from _cross_target at check time. The rule_id carries the prefix
+# `backend-` because `model-opacity` is _cross_target's id.
+
+[metadata]
+rule_id = "backend-model-opacity"
+category = "boundaries"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Model opacity at the backend — no client learns which model, provider or prompt answered"
+description = """
+The backend is the one place that knows its model, speech, telephony, messaging, fine payment
+and SMS providers (the deployment's provider set is product data, `product/contracts/providers.toml`). It keeps that knowledge in infrastructure:
+every route a client calls, every frame on the task stream and every error body carries
+outcomes only (_cross_target model-opacity.toml [clients_may_see]). A provider, a model, a
+prompt, a model role or tier, and the class of a model failure never reach the client
+surface of [scope]; a model-side failure reaches a client only as the registry code
+ERR_DECISION_UNAVAILABLE.
+
+The provider and model word list has one owner, _cross_target's model-opacity.toml
+[grep_patterns]. This file never repeats it, and the backend keeps no list of its own; the
+provider set is product data.
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "No provider name, model name, base URL, API key, prompt text or prompt file name appears in crates/*/presentation/** outside the staff tree (the hooks request types, the hooks middleware and the hooks route constants file excepted), or in any Encode-deriving type a client-facing handler returns."
+failures_never_as_text = "Model and speech failures never cross as text: no ErrorResponse message or detail and no frame names a provider, a model or a failure class."
+model_failures = "Every model-side failure, LlmFailure::{Timeout, Upstream, RateLimited, OutputRejected} (the last after the one repair round), maps ApplicationError::Llm → ApiError::ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE } (503) on every route, the decision routes included, so the sdk falls through to its next decision tier or retries (_cross_target D36; L-101)."
+other_outages = "ERR_BACKEND_UNAVAILABLE (503) is the code for any other backend dependency that is down: the database, the object store, a channel provider."
+no_model_code = "No MODEL_* code exists, and a rejected model output is never a 400: the client sent nothing wrong."
+who_maps = "The code names are the error-code registry of shared-api-domain (ERR_* constants, error-code-registry.toml); this file records only which layer maps them. Application carries the LlmFailure in ApplicationError::Llm; the presentation crate's one From<ApplicationError> for ApiError picks the code by the [code_mapping] table of wire-contract.toml in this folder."
+
+# ============================================================
+# SCOPE — what is client surface in the backend
+# ============================================================
+
+[scope]
+client_surface = [
+  "every route under API_V1_PREFIX except the staff tree /api/v1/staff/** (the client wire contract), the plan and device-step routes of the agent split included",
+  "every ClientMessage and ServerMessage frame of the task stream (`WS_PATH_*`; product/contracts/wire-routes.toml [paths]), DeviceStepRequested, DeviceStepCancelled, RouteRevoked and PlanUpdated included",
+  "ErrorResponse, in every ApiResponse a client route returns",
+  "the whole contracts/ workspace (_cross_target scans it itself, model-opacity.toml [scan_roots])",
+]
+no_push_payload = "There is no push payload to scope: no device push exists at launch (_cross_target D34)."
+out_of_scope = [
+  "inbound vendor webhooks under /hooks/**: their request types ({Vendor}{Event}WebhookRequest), the per-vendor {vendor}_webhook_auth_middleware.rs and the hooks route constants file presentation/constants/hooks_route_constants.rs may carry the vendor name, because they are never returned to a client",
+  "the staff console /api/v1/staff/** (the carve-out of _cross_target §9.2.2, model-opacity.toml [staff_console_carve_out]): its DTOs, the SSE StaffEvent enum included, are backend DTOs that may expose model metadata to staff and never enter contracts/",
+  "logs and traces ([logging])",
+  "the ledger",
+  "migrations",
+]
+
+# ============================================================
+# PLACEMENT — where provider identifiers and prompts may live
+# ============================================================
+
+[placement]
+provider_identifiers = "Provider identifiers (the deployment's provider set, product data, listed once in _cross_target's model-opacity.toml [grep_patterns] provider_words and never repeated in this file) live only in infrastructure adapter and client file names, models/config/ and constants/ of the owning subsystem."
+owning_crates = [
+  "shared-llm-infrastructure",
+  "shared-speech-infrastructure",
+  "shared-notify-infrastructure",
+  "shared-storage-infrastructure",
+  "call-infrastructure",
+  "messaging-infrastructure",
+  "billing-infrastructure",
+]
+environment_keys = [
+  "{PROJECT}_LLM_MAIN_BASE_URL",
+  "{PROJECT}_LLM_MAIN_MODEL",
+  "{PROJECT}_LLM_MAIN_API_KEY",
+  "{PROJECT}_LLM_STRONG_*",
+  "{PROJECT}_SPEECH_*",
+  "{PROJECT}_TELEPHONY_*",
+  "{PROJECT}_WHATSAPP_*",
+  "{PROJECT}_PAYMENTS_*",
+  "{PROJECT}_SMS_*",
+  "{PROJECT}_BLOB_*",
+]
+environment_keys_rule = "Each key is an ENV_* constant in the constants/ of the owning infrastructure crate (constants-placement.toml [environment_keys]). The keys name the purpose, never the vendor (ENV_LLM_MAIN_BASE_URL); the values (hosts, model names, credentials) are deployment values, listed with a placeholder in configs/{project}.env.example and never committed."
+process_wide_keys = "crates/shared/common/infrastructure/src/constants/ holds only the process-wide keys: {PROJECT}_DATABASE_URL, {PROJECT}_DATABASE_MIGRATE_URL, {PROJECT}_MIGRATIONS_DIR, {PROJECT}_MIGRATE_ON_SERVE, {PROJECT}_GRIEVANCE_CONTACT_URL, {PROJECT}_SUPPORTED_LANGUAGES, {PROJECT}_TRUSTED_PROXY_HOPS, the bind address and the log level."
+prompts = "Prompt text, prompt files and phrase tables live only under crates/*/application/prompts/, include_str!'d into named constants of that application crate (folder-structure-rules.toml [special_folders] prompt_files)."
+action_schema = "The one include_str! outside application is ACTION_SCHEMA_JSON in crates/shared/llm/infrastructure/src/constants/ (action_schema_constants.rs): the hand-authored contracts/schemas/action.schema.json, a read monorepo-layout.toml [dependency_flow] test_time_reads sanctions. It is no prompt, and the backend keeps no copy of it."
+
+# ============================================================
+# NAMING — client-facing names are purposes
+# ============================================================
+
+[naming]
+rule = "Client-facing names are purposes, never vendors, roles or tiers."
+decision_routes = "The decision routes are the decide, shelf-classify and shelf-match routes (each a `PATH_*` row of product/contracts/wire-routes.toml [paths]), all served by decision-presentation. Their module wrappers carry the wire names: DecideStepRequest → DecisionResponse, ClassifyScreenRequest → ScreenClassResponse, MatchScreenRequest → ScreenMatchResponse. There are no constrained or full routes: the model router owns the escalation behind the decide route (_cross_target D17)."
+no_tier_hint = "DecideStepRequest carries no tier hint (_cross_target D17), and no response names the tier, model or provider that answered."
+decision_response = "DecisionResponse { action, confidence, explanation } carries user-facing text only."
+screen_class_response = "ScreenClassResponse { class, confidence } names a ScreenClassDto, never the model that classified."
+model_role = "ModelRole (Main, Strong, Classifier, ScreenMatcher) stays inside shared-llm; no model_role field in any DTO, request, response or frame."
+
+# ============================================================
+# PLANS, SERVER STEPS AND ROUTES — the agent split's opacity (L-158, L-159)
+# ============================================================
+# `_cross_target` model-opacity.toml [clients_may_not_see] gains three rows in the other half of this
+# slice: server-step tools and their inputs, route ranking, and plan reasoning. This table places
+# their backend enforcement; the product's overrides under `product/overrides/<target>/` own the
+# behaviour, and this file owns only what may not be seen.
+
+[plans_and_routes]
+client_sees = "PlanProgressDto { task_id, plan_id, revision, steps: Vec<PlanStepDto>, updated_at_ms } and PlanStepDto { step_id, seq, executor, status, label, error_code, failure_reason }, plus the tool-free instruction, result and route payloads of _cross_target wire-contract.toml. A label is user-facing text; it is the only statement of what a server step does. A failed step's error_code is a registry code (DECISION_UNAVAILABLE for any model-side failure) and its failure_reason is fixed user-safe text or a category label, never a provider, model, prompt or failure class (wire-contract.toml [plans] step_failure, 10th-Nov-2026)."
+never_on_the_wire = [
+  "a server step's tool, provider, query, fetched URL or extracted value",
+  "the planner's reasoning, its draft, a template's slot values and the reason for a re-plan other than a registry code",
+  "a route's ranking score, success rate, use count, suspension reason, entry fingerprint table or step count",
+  "a route signing key, a root key's private half, or a certificate's private material",
+  "a model role, tier or purpose (Planning, Replanning, Summarisation, Comparison, Drafting) and the model or provider that answered",
+]
+labels = "A step label is generated user-facing text in the task language (<= MAX_STEP_LABEL_CHARS of the wire crate). It names an outcome ('Comparing fines', 'Waiting for your approval'), never a tool or a model; a label may not be a query, a URL or a prompt fragment."
+tool_errors = "A failed server step surfaces as ERR_BACKEND_UNAVAILABLE or ERR_DECISION_UNAVAILABLE and nothing else; a tool's refusal, a provider's name and an extraction's content never become a client message."
+staff = "The staff plan route (/api/v1/staff/**) may expose the tool, the route and the reasoning to staff (D37 carve-out); its DTOs are backend types and never enter contracts/, and the client plan route never re-uses one."
+
+# ============================================================
+# RETENTION — the one statement for decision input
+# ============================================================
+
+[retention]
+statement = "The one statement of decision-input retention in this config (rust-backend.md A2 items 15 and 20 point here). The periods are _cross_target's (security-privacy.toml [retention]) and are cited by constant name."
+grid_image = "The optional grid_image part of the decide route is request-scoped: decision-presentation decodes it through shared_web_presentation::axum::extract::Multipart under MAX_GRID_IMAGE_BYTES (512 KiB, L-20), hands it to the model as an image part, and never persists or logs it (_cross_target D35)."
+outlines = "Screen outlines and decision requests are kept up to OUTLINE_RETENTION_DAYS and then deleted."
+audio = "Uploaded audio is a recording and follows RECORDING_RETENTION_DAYS (a user-controlled default)."
+logging = "Outlines, decision requests, grid images and audio are never logged; prompt text is never logged either (observability-correlation.toml [log_field_allowlist] never_logged)."
+processors = "The list of processors (the model, speech and telephony providers) and the residency rule (_cross_target D15; the policy is product data in `product/contracts/privacy.toml [residency]`) are owned by security-privacy.toml [residency] and implemented as infrastructure config of the owning subsystem ([placement])."
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+[logging]
+client_scope = "Backend logs and traces are not client surface ([scope] out_of_scope), so this rule's scan does not read them and no client ever receives one."
+fields = "What a backend log line or span may carry is _cross_target's observability/observability-correlation.toml [log_field_allowlist], which binds this backend and wins over this file; its never-logged list holds prompt bodies, provider names and plaintext model names. Besides the twelve allow-listed fields the backend may log, a log line may carry the prompt-debug fields of [prompt_debug] below and nothing else; a model name appears only as model_ciphertext (L-115)."
+api_keys = "API keys are redacted everywhere through the redaction constants: crates/shared/llm/infrastructure/src/constants/secret_redaction.rs for model keys, and the ApiKey value object of shared-llm-domain has a redacting Debug."
+
+# ============================================================
+# THE PROMPT-DEBUG CHANNEL (L-114)
+# ============================================================
+
+[prompt_debug]
+channel = "A separate prompt-debug store under the backend's own object-store prefix, never the tracing pipeline: no log line, span attribute, OpenTelemetry export or telemetry batch carries a prompt body."
+content = "Only the redacted prompt body, written after the redaction subsystem (_cross_target §9.2.6, point 2) has processed it: a secret class is <SECRET> and a task identifier a placeholder in the stored text."
+record = "{ prompt_ref: an opaque id, prompt_template_id, prompt_digest: a keyed HMAC of the rendered prompt, correlation_id, task_id, at_ms, ciphertext }"
+log_fields = ["prompt_ref", "prompt_template_id", "prompt_digest", "model_ciphertext", "model_digest"]
+encryption = "Envelope encryption: a per-record data key wrapped by a KMS key only a break-glass role may use; the tracing pipeline and the store's index never retain the key."
+retention = "PROMPT_DEBUG_RETENTION_DAYS = 7; the store deletes older records itself, and an erasure request deletes every record for the task."
+access = "Break-glass only, every read access-logged (who, when, why, the prompt_ref list); routine debugging uses prompt_ref and prompt_digest alone."
+model_identity = "A model name may appear in a log line only as model_ciphertext: the name envelope-encrypted with the same break-glass KMS key, never plaintext; an optional model_digest groups lines without revealing the name (L-115)."
+never = "Never a client value, never a UniFFI record, never a C struct, never in the telemetry batch; provider names stay never-logged, and a model name appears only as model_ciphertext (_cross_target §9.2.2, L-115)."
+
+# ============================================================
+# WORKED EXAMPLES
+# ============================================================
+
+[worked_examples]
+failure_mapping = "A decision whose constrained output is still rejected after the one repair round of structured_output_service.rs: LlmFailure::OutputRejected → ApplicationError::Llm(..) (#[from]) → From<ApplicationError> for ApiError → ApiError::ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE } → 503, the body's code the registry constant and its message user-safe English that names no model, provider or failure class. LlmFailure::{Timeout, Upstream, RateLimited} take the same arm, on the decide route and on every other route whose use case called shared-llm, and the sdk falls through to its next decision tier or retries. Beside it, a database outage while a task is read: RepositoryError::Unavailable → ApplicationError::Repository(..) → ApiError::ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE } → 503. Neither answer is a 400, and neither is a MODEL_* code."
+role_named_dto = "OK: DecisionResponse { action: ActionDto, confidence: u16 (per mille), explanation: Option<String> }, e.g. a tap on the provider's confirm button explained as 'Placing a hold on a title after your approval'. Rejected: a decision response shaped { action, confidence, model: \"...\", provider: \"...\" }, or one with a model_role or tier field, which would tell the client who answered; no backend presentation crate declares or wraps such a shape."
+hooks_exception = "call-presentation/src/requests/{vendor}_call_status_webhook_request.rs declares {Vendor}CallStatusWebhookRequest (decoded with shared_web_presentation::axum::Form or Json as the vendor sends it; into_command → RecordCallEventCommand) behind {vendor}_webhook_auth_middleware.rs on that vendor's hooks sub-router, whose route constants live in presentation/constants/hooks_route_constants.rs: the permitted vendor-name position, because nothing in it is ever returned to a client. This config keeps the {Vendor} token and never writes the vendor's name: in config text the provider names appear only in _cross_target's [grep_patterns]; the provider set is product data."
+
+# ============================================================
+# ENFORCEMENT — the scan reads the word list, never re-spells it
+# ============================================================
+
+[enforcement]
+strict_requires_scan = "A design-rule alone is guidance. This rule becomes strict through the opacity scan of backend/xtask and the compliance-prompt row backend-model-opacity."
+compliance_scan = '''
+backend/xtask reads .code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml at
+check time and takes exactly two data keys of its [grep_patterns] table: identifiers (case-sensitive
+whole identifiers, grep -rnw) and provider_words (case-insensitive at word boundaries, grep -rniw),
+plus its [allowlist] entries. It never reads that table's scope pair binds/excludes (rust-backend is
+excluded there precisely because this rule applies the list to the backend's client
+surface), and it never re-spells a word: there is no literal MODEL_OPACITY_DENYLIST in xtask. The
+provider and model word list (the deployment's provider set, product data in `product/contracts/providers.toml [grep_patterns] provider_words`) is owned by that file alone, generated first; the backend keeps no list of its own.
+1. Grep the scope paths of [scope] with both lists: every crates/*/presentation/** file outside the
+   staff tree, except the hooks request types, the per-vendor webhook auth middleware and
+   hooks_route_constants.rs. Every hit is a violation.
+2. Fail any MODEL_ error-code constant (ERR_MODEL_* or an ErrorCode spelled "MODEL_...") anywhere in
+   the workspace (D36).
+3. Grep include_str!( and prompts/ outside crates/*/application/: the one sanctioned include_str!
+   outside application is ACTION_SCHEMA_JSON in crates/shared/llm/infrastructure.
+4. List every Encode type in a client-facing presentation crate that is neither defined in the wire
+   crate shared-api-presentation nor a #[serde(transparent)] wrapper over one, for review against
+   [naming].
+The scope roots are xtask constants. See compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md,
+rule backend-model-opacity.
+'''
+
+[quick_checklist]
+checklist = """
+□ Does a scope path (client presentation outside the staff tree and the hooks files) name a word of _cross_target's [grep_patterns] provider_words or one of its identifiers? -> VIOLATION.
+□ Does a model or speech failure cross as text, or a model-side failure answer anything but 503 ERR_DECISION_UNAVAILABLE (a 400, a MODEL_ code)?
+□ Is a prompt, a prompt file or an include_str! outside crates/*/application/ (ACTION_SCHEMA_JSON in shared/llm/infrastructure excepted)?
+□ Does a client DTO, request, response or frame field name a model role, a tier, a model or a provider?
+□ Is decision input (grid_image, outline, decision request, audio) persisted beyond its retention, or logged?
+"""
+
+[agent_instructions]
+before_writing_code = """
+Before adding a client route, a DTO, a frame, an error mapping or a provider:
+1. Is the code client surface ([scope])? Client presentation outside the staff tree, every frame and
+   ErrorResponse are; /hooks/** and /api/v1/staff/** are not.
+2. On the client surface, name purposes (the decide route, DecisionResponse), never a vendor, a model,
+   a ModelRole or a tier; take the wire type from shared-api-presentation and wrap it.
+3. A provider name, model name, base URL or key goes only into the owning infrastructure crate: its
+   adapter and client file names, models/config/, and an ENV_* constant in constants/ whose key names
+   the purpose ([placement]).
+4. Map every LlmFailure to ApiError::ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE } on every
+   route, and any other dependency outage to ERR_BACKEND_UNAVAILABLE; never add a code (D13, D36).
+5. Keep prompts in crates/*/application/prompts/ behind named include_str! constants; never log a
+   prompt, an outline, a decision request, a grid image or audio, and never persist a grid image.
+6. Never copy the provider word list into backend code or config: the scan reads _cross_target's
+   [grep_patterns] provider_words.
+"""
+
+[cross_cutting]
+# Citation form (every design-rules file): inherit_from and must_read name .toml paths only,
+# never a bare rule_id. A path into this config is relative and resolves from the declaring
+# file's directory (here design-rules/_cross_cutting/boundaries/); a _cross_target file is
+# cited root-anchored (".code-generation-config/stack/_cross_target/design-rules/..."). The last
+# inherit_from entry is the sibling backend-wire-contract.
+inherit_from = ["../layer-dependencies.toml", "../no-inline-literals.toml", "../constants-placement.toml", "wire-contract.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# LOCAL NOTES — where backend code places the cited concepts
+# ============================================================
+
+[local_notes]
+clients_may_see = "model-opacity.toml [clients_may_see] reaches a client only through the module wrappers of the wire types (wire-contract.toml [consumers] in this folder); usage is credits (UsageResponse from billing-presentation), never money or tokens."
+staff_console_carve_out = "model-opacity.toml [staff_console_carve_out]: the staff routes are module route constants under the staff prefix in lending-presentation and conversation-presentation, gated by the StaffPrincipal extractor of shared-identity-presentation; the SSE StaffEvent enum is realtime-presentation's responses/responses/staff_event_response.rs, a backend DTO; the console itself is web/apps/staff-console (X1, D37 amended) and its generated staff types are web/packages/generated-types/src/staff/, the one web path the identifiers allow-list covers (L-149)."
+model_codes_banned = "model-opacity.toml [clients_may_not_see] error_codes: the backend's half is [invariant] model_failures here and the model-failure row of wire-contract.toml [code_mapping]."
+agent_text = "model-opacity.toml [clients_may_not_see] agent_text: agent text (DecisionResponse.explanation, conversation's agent messages, call summaries) passes the backend redaction subsystem (shared-common-application's pii_redaction_mapper.rs) and carries no model metadata."
+residency = "security-privacy.toml [residency]: the model and speech providers are reached from shared-llm-infrastructure and shared-speech-infrastructure through the ENV_* keys of [placement], on in-region hosts; the host and region stay deployment values (product residency data, `product/contracts/privacy.toml [residency]`)."

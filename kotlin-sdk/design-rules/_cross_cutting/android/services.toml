@@ -1,0 +1,236 @@
+# ============================================================
+# CROSS-CUTTING RULE: Android services and components
+# ============================================================
+# Applies to: the four system-instantiated components and the one foreground service of
+# kotlin-sdk, their registries and their manifests.
+# Authority: stack/_blueprints/kotlin-sdk.md §1, §2.3, §2.4, §3.2, §4.3 `components`, §10 D9/D12/
+# D30/D31; the source's actors rules, redefined for Android components.
+# The system starts a component before the app starts the SDK, and it never waits: every
+# component must behave when the graph is absent, and every call must be answered in time.
+
+[metadata]
+rule_id = "android-services"
+category = "android"
+severity = "error"
+applies_to = ["infrastructure", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Components attach to a registry, never throw, and answer every platform callback"
+description = """
+`{Project}AccessibilityService`, `{Project}NotificationListenerService`,
+`{Project}CallScreeningService` and `{Project}ForegroundService` are `internal`, declared in
+the manifest of the `{module}:infrastructure` project that owns them, and instantiated by the
+system. Each calls its module's `{Module}ComponentRegistry` in `onServiceConnected`,
+`onCreate`, `onListenerConnected` or `onScreenCall`. When the slot is empty (the SDK is not
+initialised) the component logs through `SdkLog`, reports `ServiceState.NotInitialised`, and
+calls `disableSelf()` (accessibility), `requestUnbind()` (listener) or `stopSelf()` (foreground
+service); the call-screening service answers the call with the allow response. A component
+never throws to the system and never blocks its callback thread.
+"""
+
+# ============================================================
+# THE COMPONENT TABLE
+# ============================================================
+
+[[components]]
+name = "{Project}AccessibilityService"
+project = ":sdk:{device_module}:infrastructure"
+extends = "android.accessibilityservice.AccessibilityService"
+attach_callback = "onServiceConnected"
+detach = "onUnbind / onDestroy -> registry.detach(this)"
+empty_slot = "log, ServiceState.NotInitialised, disableSelf()"
+events = "onAccessibilityEvent only for TYPE_WINDOW_STATE_CHANGED and TYPE_WINDOW_CONTENT_CHANGED"
+interrupt = "onInterrupt -> cancel the in-flight gesture and report PortError.Interrupted"
+permissions = "BIND_ACCESSIBILITY_SERVICE, declared with the config XML"
+platform_policy = "isAccessibilityTool=false; the prominent disclosure is the app's (play-policy.toml)"
+
+[[components]]
+name = "{Project}NotificationListenerService"
+project = ":sdk:{device_module}:infrastructure"
+extends = "android.service.notification.NotificationListenerService"
+attach_callback = "onListenerConnected"
+detach = "onListenerDisconnected / onDestroy -> registry.detach(this)"
+empty_slot = "log, ServiceState.NotInitialised, requestUnbind()"
+events = "onNotificationPosted / onNotificationRemoved -> a NotificationSnapshot -> NotificationRelayService"
+permissions = "BIND_NOTIFICATION_LISTENER_SERVICE"
+platform_policy = "notification access is the system screen; SMS content arrives only this way (no READ_SMS)"
+
+[[components]]
+name = "{Project}CallScreeningService"
+project = ":sdk:{device_module}:infrastructure"
+extends = "android.telecom.CallScreeningService"
+attach_callback = "onScreenCall"
+detach = "onDestroy -> registry.detach(this)"
+empty_slot = "log, ServiceState.NotInitialised, respond with the allow response"
+events = "onScreenCall -> CallScreeningRelayService -> CallScreeningContract"
+permissions = "BIND_SCREENING_SERVICE; ROLE_CALL_SCREENING is requested through RoleManager (permissions-and-consent.toml)"
+platform_policy = "every call is answered; ALLOW on doubt (D31)"
+
+[[components]]
+name = "{Project}ForegroundService"
+project = ":sdk:{surface_module}:infrastructure"
+extends = "android.app.Service"
+attach_callback = "onCreate"
+detach = "onDestroy -> registry.detach(this)"
+empty_slot = "log, ServiceState.NotInitialised, stopSelf()"
+events = "onStartCommand starts the run-alive notification; the SDK scope keeps the run"
+permissions = "FOREGROUND_SERVICE, plus FOREGROUND_SERVICE_MICROPHONE while capturing and FOREGROUND_SERVICE_SPECIAL_USE on 34+"
+platform_policy = "the type per API range (D12); a start failure is PortError.Denied"
+
+[wear]
+rule = "When `SdkConfig.isWear` is true the watch runs no phone-only component: `KioskController` answers `Unsupported` from every device-control method, and the watch's manifest overlay removes the SDK's accessibility, notification-listener and call-screening services (S-52, W2)."
+device_controller = "`KioskControllerService` checks `isWear` before it routes a call and returns `PortError.Unsupported` from `readScreen`, `takeScreenshot` and `perform`; the callback adapter maps it onto `KioskControllerException.Unsupported`, and it never falls back to a phone component that the overlay removed."
+manifest = "`:sdk:runtime`'s `src/main/AndroidManifest.xml` names every phone-only component once, in its `<meta-data android:name=\"{project_package}.sdk.PHONE_ONLY_COMPONENTS\">` list: `{Project}AccessibilityService`, `{Project}NotificationListenerService` and `{Project}CallScreeningService`. The watch overlay's `tools:node=\"remove\"` list cites those same names; `{Project}ForegroundService` stays for a watch-owned run (W2, W3)."
+never = "a phone component declared by the watch, a device-control call that silently succeeds on Wear, or a second hard-coded component name in the watch overlay"
+
+[registers]
+shape = "internal object {Module}ComponentRegistry { var service: {Module}ComponentService?; fun attach(c); fun detach(c) }"
+setter = "ComponentsPhase sets the slot through an @{Project}InternalApi setter before initialize() returns"
+why = "a component the system binds at boot must never find an empty slot while the core is still starting"
+never = "no {Kind}HostContract interface; the adapter reaches the live component through the registry"
+edge = "runtime -> infrastructure is allowed; infrastructure never imports the composition root"
+
+[lifecycle]
+started_before_sdk = "an empty slot path: log, state NotInitialised, disableSelf/requestUnbind/stopSelf; the call-screening service answers allow"
+started_after_sdk = "attach, then every callback hops to the SDK scope at once"
+process_death = "the registry is rebuilt by ComponentsPhase on the next process start; no state is persisted in the component"
+sdk_shutdown = "shutdown() detaches every component before closing the core"
+reconnect = "a reconnect re-attaches the same instance; the registry replaces, never accumulates"
+
+# ============================================================
+# THE FOREGROUND SERVICE TYPE (D12)
+# ============================================================
+
+[foreground_service]
+api_30_33 = "microphone while capturing; no type otherwise"
+api_34_plus = "specialUse with FOREGROUND_SERVICE_SPECIAL_USE and a <property android:name=\"android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE\">; microphone and FOREGROUND_SERVICE_MICROPHONE while capturing"
+start = "startForegroundService only while a run is alive; the host is visible or the start comes from an overlay gesture (while-in-use limits)"
+failure = "ForegroundServiceStartNotAllowedException or SecurityException -> PortError.Denied, with a PermissionSnapshot reason for the host"
+notification = "one ongoing notification while a run is alive; channel CHANNEL_RUN_STATUS"
+never = "a type the manifest did not declare, and a start with no notification"
+
+# ============================================================
+# NOTIFICATIONS AND CONFLICTS
+# ============================================================
+
+[notifications]
+rule = "the SDK posts every local notification: the run and approval notifications while a run is alive and the desk alerts of product/contracts/kotlin-sdk-surfaces.toml [notification_channels] (a fine due, a duplicate fine, a call summary, the due-date reminders); the host posts none (D34, D30)"
+channels = "the list in product/contracts/kotlin-sdk-surfaces.toml [notification_channels].list"
+poster = "the surface module's NotificationService / LocalNotificationAdapter on the SDK scope"
+extras = "NotificationExtras: ids and surface names only, never content"
+permission = "POST_NOTIFICATIONS is a runtime permission on 33+; a denial hides the notification, never the run"
+host = "the host routes a tap through the extras; it cancels nothing and posts nothing"
+
+[conflicting_host]
+detection = "HostConflictProbeAdapter checks enabled accessibility services and notification listeners for a package other than this SDK's"
+state = "PermissionState.ConflictingHost(packageName)"
+gate = "RunMayStartSpec refuses with ConflictingHost(packageName) (CONFLICTING_HOST)"
+why = "two accessibility services reading and acting on the same screen is a correctness and privacy defect"
+
+[on_interrupt]
+accessibility = "onInterrupt cancels the gesture and reports PortError.Interrupted; the run continues"
+listener = "onListenerDisconnected reports ServiceState.Disabled and requests a rebind"
+call = "a screening deadline miss answers allow, never silence or reject"
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "components-internal"
+pattern = '(^|\s)(public\s+)?class\s+\w*(Accessibility|NotificationListener|CallScreen(?:ing)|Foreground)Service\b'
+scope = "android/sdk/**/src/main/kotlin/**"
+command = "grep -rnE '<pattern>' android/sdk --include='*.kt' | grep -v 'internal class'"
+expectation = "every hit is an `internal class`; a public component fails"
+
+[[scan_greps]]
+id = "empty-slot-handling"
+pattern = '[Rr]egistry\.service[[:space:]]*!!|requireNotNull\(.*[Rr]egistry'
+scope = "android/sdk/**/components/**"
+command = "grep -rnE '[Rr]egistry\\.service[[:space:]]*!!|requireNotNull\\(.*[Rr]egistry' android/sdk --include='*.kt'"
+expectation = "no throw on an empty slot: a component logs, reports NotInitialised and disables itself"
+
+[[scan_greps]]
+id = "call-screening-answers"
+pattern = 'respondToCall'
+scope = "android/sdk/{device_module}/infrastructure/src/main/kotlin/**/components/**"
+command = "grep -rn 'respondToCall' android/sdk --include='*.kt'"
+expectation = "exactly one call site per onScreenCall path, and an allow answer on every early return"
+
+[[scan_greps]]
+id = "foreground-type"
+pattern = 'specialUse|FOREGROUND_SERVICE_SPECIAL_USE|PROPERTY_SPECIAL_USE_FGS_SUBTYPE'
+scope = "android/sdk/**/AndroidManifest.xml"
+command = "grep -rnE 'specialUse|FOREGROUND_SERVICE_SPECIAL_USE|PROPERTY_SPECIAL_USE_FGS_SUBTYPE' android/sdk --include='AndroidManifest.xml'"
+expectation = "the 34+ type is declared once, on {Project}ForegroundService, never on another component"
+
+[[scan_greps]]
+id = "no-request-permissions"
+pattern = 'requestPermissions\('
+scope = "android/sdk/**"
+command = "grep -rn 'requestPermissions(' android/sdk --include='*.kt'"
+expectation = "no hit: the SDK probes and opens a settings screen, the app requests (permissions-and-consent.toml)"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ public class {Project}AccessibilityService : AccessibilityService()     // must be internal
+❌ override fun onServiceConnected() {
+❌     val service = registry.service!!                                // throws at boot
+❌     service.onConnected()
+❌ }
+❌ override fun onScreenCall(details: Call.Details) {
+❌     if (!sdk.isInitialized) return                                   // the call is never answered
+❌ }
+❌ // the host posts its own run notification (a second poster)
+"""
+
+good = """
+✅ internal class {Project}AccessibilityService : AccessibilityService() {
+✅     override fun onServiceConnected() {
+✅         val service = registry.service
+✅         if (service == null) {
+✅             SdkLog.info(LogEvent.COMPONENT_NOT_INITIALISED)
+✅             disableSelf()
+✅             return
+✅         }
+✅         registry.attach(this)
+✅         service.onConnected()
+✅     }
+✅     override fun onInterrupt() { registry.service?.onInterrupted() }
+✅ }
+✅ // In onScreenCall, handle the empty slot before scheduling the main-looper deadline
+✅ // and SDK-scope lookup shown in infrastructure/components.toml.
+✅ if (DeviceComponentRegistry.service == null || DeviceComponentRegistry.scope == null) {
+✅     respondToCall(details, CallResponse.Builder().build())
+✅     return
+✅ }
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every component `internal` and declared in its module's manifest?
+✅ Does every component call its registry and handle an empty slot without throwing?
+✅ Does the call-screening service answer every call, with ALLOW on doubt?
+✅ Is the foreground service type the D12 range, declared in the manifest?
+✅ Is a start failure PortError.Denied with a permission reason?
+✅ Does the SDK post every local notification, with ids-only extras?
+✅ Is a conflicting host detected and refused by RunMayStartSpec?
+✅ Does onInterrupt cancel the gesture and report Interrupted?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+]

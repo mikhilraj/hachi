@@ -1,0 +1,868 @@
+# ============================================================
+# CROSS-CUTTING RULE: Application errors
+# ============================================================
+# Applies to: every application crate of sdk/ (crates/{module}/application/,
+# crates/shared/{module}/application/) and the {Resource}Facade traits.
+
+[metadata]
+rule_id = "application-errors"
+category = "error-handling"
+severity = "error"
+applies_to = "application_layer"
+version = "1.0.0"
+
+[rule]
+name = "One ApplicationError per module, wrapping domain errors with #[from]"
+description = """
+Each module declares ONE ApplicationError in
+crates/{module}/application/src/errors/application_error.rs, re-exported from
+errors/mod.rs. It is the only error a handler or a {Resource}Facade method returns, and the only error the
+presentation layer sees. A stage-contract implementation returns the domain error its trait names.
+
+It wraps the module's {Aggregate}Error and RepositoryError with #[from], collects the shared
+ValidationError as Validation(Vec<ValidationError>) through explicit From conversions, and it names the outcomes the host acts on as
+first-class variants: RunNotFound, BudgetExhausted, ConsentRequired,
+Unauthenticated, CodeRefused, Unavailable, UpdateRequired, ProtocolMismatch,
+Rejected { code }, ShutDown. It carries no Display text a user reads, no panic, no
+anyhow and no String error.
+"""
+
+[core_principles]
+one_per_module = """
+A module has exactly one ApplicationError. A handler does not declare its own error type
+unless it is an optional per-handler error in errors/.
+"""
+wraps_not_copies = """
+A domain failure is wrapped, not flattened into a string: the source chain survives and
+map_err is the exception, not the rule.
+"""
+host_visible_variants = """
+The ten variants exist because the host acts on them: a not-found run, an
+exhausted budget, a missing consent, a signed-out device, a refused login code, an
+offline device, a forced update, a protocol mismatch, a backend rejection and a
+shut-down core each drive different UI. Everything else stays inside the domain or
+the adapter.
+"""
+no_panics = """
+No handler, service or facade method panics: no unwrap, expect, panic!, unreachable!, todo! or
+slice indexing. A failure is a variant.
+"""
+no_anyhow = """
+anyhow is not used; an error that cannot be classified is Internal, and Internal is the last
+resort, not the default.
+"""
+validation_is_one_type = """
+There is exactly one ValidationError { field, message }, shared by every module, in the module
+that owns the command's inputs.
+"""
+codes_at_the_seam = """
+The presentation layer maps each variant to its registry code; ApplicationError itself does not carry a
+code string, so the mapping lives in one place (errors.toml of the presentation layer).
+"""
+error_in_errors_folder = """
+Every error type lives in the errors/ category folder; a handler file declares no error enum.
+"""
+
+# ============================================================
+# THE SHAPE
+# ============================================================
+
+[application_error_types]
+
+shape = """
+// sdk/crates/circulation/application/src/errors/application_error.rs
+use shared_api_domain::{ErrorCode, SharingPurpose};
+
+use circulation_domain::errors::{CirculationRunError, RepositoryError};
+
+use crate::errors::ValidationError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    /// The run the caller names does not exist on this device.
+    #[error("run not found")]
+    RunNotFound,
+
+    /// The run's step budget is exhausted; the run must end as budget_exhausted.
+    #[error("the step budget is exhausted")]
+    BudgetExhausted,
+
+    /// A consent purpose the operation needs is not granted.
+    #[error("consent is required for {purpose}")]
+    ConsentRequired { purpose: SharingPurpose },
+
+    /// No device token, or the backend answered 401 and it was cleared.
+    #[error("the device is not signed in")]
+    Unauthenticated,
+
+    /// The login code was refused on PATH_SESSION_VERIFY; no token existed to clear.
+    #[error("the login code was refused")]
+    CodeRefused,
+
+    /// Offline, or the backend is unreachable.
+    #[error("the service is unavailable")]
+    Unavailable,
+
+    /// The backend requires a newer app; the host shows the update screen.
+    #[error("the app must be updated to {min_app_version}")]
+    UpdateRequired { min_app_version: String },
+
+    /// The server speaks a protocol this build does not support.
+    #[error("the protocol version is not supported")]
+    ProtocolMismatch { min_app_version: String },
+
+    /// A backend rejection no closer variant names, code kept verbatim.
+    #[error("the request was rejected with {code}")]
+    Rejected { code: ErrorCode },
+
+    /// The core has been shut down; every later call answers this.
+    #[error("the core is shut down")]
+    ShutDown,
+
+    /// An aggregate rule was violated.
+    #[error("agent rule violated")]
+    Run(#[from] CirculationRunError),
+
+    /// The encrypted store failed.
+    #[error("storage failed")]
+    Repository(#[from] RepositoryError),
+
+    /// One or more input fields failed validation.
+    #[error("invalid input")]
+    Validation(Vec<ValidationError>),
+}
+
+impl From<ValidationError> for ApplicationError {
+    fn from(error: ValidationError) -> Self {
+        Self::Validation(vec![error])
+    }
+}
+
+impl From<Vec<ValidationError>> for ApplicationError {
+    fn from(errors: Vec<ValidationError>) -> Self {
+        Self::Validation(errors)
+    }
+}
+
+✅ One enum, one file, the ten host-visible outcomes plus the three wraps
+✅ Named fields, typed payloads, no pre-formatted message
+"""
+
+per_module = """
+The name is always ApplicationError and the path is always
+crates/{module}/application/src/errors/application_error.rs. What differs per
+module is the aggregate wrap and any module-specific outcome that is not one of
+the ten:
+
+  catalogue-application   Route(#[from] RouteError)
+  circulation-application    Run(#[from] CirculationRunError), plus PolicyBlocked { reason }
+  receipts-application    Utterance(#[from] UtteranceError), plus Codec { .. }
+  replication-application     Queue(#[from] OfflineQueueError)
+  lending-application    Loan(#[from] LoanViewError), Lending(#[from] LendingItemError)
+  members-application  Consent(#[from] ConsentError), plus Handshake(#[from] HandshakeError)
+
+A module that needs an eleventh host-visible outcome adds it here AND in the
+presentation layer's {Object}Error mapping table; an outcome the host ignores is a domain
+variant wrapped, not a new top-level one.
+"""
+
+not_wrapped = """
+GatewayError is NOT a variant. Its six host-visible shapes are flattened into
+ApplicationError (Unauthenticated, CodeRefused, Unavailable, UpdateRequired,
+ProtocolMismatch, Rejected) and the rest become Unavailable, because the presentation layer must expose them as their own
+variants and a nested Gateway(#[from]) would force every caller to unwrap twice.
+The conversion is one hand-written impl, not #[from]:
+
+impl From<GatewayError> for ApplicationError {
+    fn from(error: GatewayError) -> Self {
+        match error {
+            GatewayError::Unauthenticated => Self::Unauthenticated,
+            GatewayError::CodeRefused => Self::CodeRefused,
+            GatewayError::Unavailable | GatewayError::MalformedResponse => Self::Unavailable,
+            GatewayError::UpdateRequired { min_app_version } => {
+                Self::UpdateRequired { min_app_version }
+            }
+            GatewayError::ProtocolMismatch { min_app_version } => {
+                Self::ProtocolMismatch { min_app_version }
+            }
+            GatewayError::Rejected { code, retry_after_s: _ } => Self::Rejected { code },
+        }
+    }
+}
+
+✅ One place where a gateway failure becomes an application outcome
+❌ Gateway(#[from] GatewayError) plus a second mapping in presentation
+"""
+
+# ============================================================
+# THE TEN HOST-VISIBLE VARIANTS
+# ============================================================
+
+[the_variants]
+rule = """
+The ten variants below are the contract with the presentation layer. Every module
+that can produce one declares it with these fields and this meaning; a variant
+renamed here is a change in the {Object}Error mapping table too.
+"""
+
+[the_variants.run_not_found]
+when = """
+The run id names no run in the store: run_status, cancel_run, approve_step, deny_step,
+answer_user.
+"""
+payload = "none"
+registry_code = "RUN_NOT_FOUND (the sdk-only code, http_status = None)"
+binding_variant = "NotFound { code }"
+note = """
+Never used for a task, an approval or a recording: those have their own aggregate wrap or a
+RepositoryError::NotFound.
+"""
+
+[the_variants.budget_exhausted]
+when = """
+RunCirculationApplicationService has spent DEVICE_MAX_STEPS_PER_RUN, or the backend's task budget is
+exhausted.
+"""
+payload = "none"
+registry_code = "BUDGET_EXHAUSTED"
+binding_variant = "BudgetExhausted { code }"
+note = """
+The run ends as RunStatus::Failed and publishes BudgetExhausted; the error is for the
+synchronous caller.
+"""
+
+[the_variants.consent_required]
+when = "ConsentService refuses the purpose the operation needs."
+payload = "purpose: SharingPurpose (the [api] enum)"
+registry_code = "CONSENT_REQUIRED"
+binding_variant = "ConsentRequired { code, purpose }"
+note = """
+The host renders its consent prompt for that purpose and retries; the core never grants a
+purpose itself.
+"""
+
+[the_variants.unauthenticated]
+when = "No device token is stored, or an authenticated route answered 401 and the client cleared it."
+payload = "none"
+registry_code = "UNAUTHENTICATED (or TOKEN_EXPIRED where the gateway names it)"
+binding_variant = "Unauthenticated { code }"
+note = """
+The host re-runs login on every authenticated route. There is no refresh token, so no other path
+exists. This variant never means the login code was refused: that is CodeRefused.
+"""
+
+[the_variants.code_refused]
+when = "PATH_SESSION_VERIFY answered 401; the route sends no token, so there was nothing to clear."
+payload = "none"
+registry_code = "UNAUTHENTICATED"
+binding_variant = "CodeRefused { code }"
+note = """
+The host shows the wrong-code text and asks for the code again, or starts a new login; it never
+re-runs login on its own and never treats this as an expired session (L-137). The registry has no
+separate code, so on verify_otp the C side's one OPERATION_COMPLETED event carries UNAUTHORIZED
+with UNAUTHENTICATED in the detail, while the verb itself answers OK.
+"""
+
+[the_variants.unavailable]
+when = "No connectivity, the backend is unreachable, or a response could not be decoded."
+payload = "none"
+registry_code = "OFFLINE or BACKEND_UNAVAILABLE"
+binding_variant = "Unavailable { code }"
+note = """
+A queued operation is not lost: the offline queue keeps it, and this variant tells the caller
+the synchronous path could not reach the backend.
+"""
+
+[the_variants.update_required]
+when = """
+The handshake or any 426 answer reports a newer minimum app version or an unsupported
+protocol.
+"""
+payload = "min_app_version: String (from HandshakeResponse, never a constant)"
+registry_code = "APP_UPDATE_REQUIRED (or PROTOCOL_UNSUPPORTED)"
+binding_variant = "UpdateRequired { code, min_app_version }"
+note = """
+The host shows the update screen; the core does not retry. The version string is server-owned.
+"""
+
+[the_variants.protocol_mismatch]
+when = "A 426 names PROTOCOL_UNSUPPORTED, or the handshake reports a protocol newer than this build."
+payload = "min_app_version: String (from HandshakeResponse, never a constant)"
+registry_code = "PROTOCOL_UNSUPPORTED"
+binding_variant = "ProtocolMismatch { code, min_app_version }"
+note = """
+The host shows the same update screen as APP_UPDATE_REQUIRED, but the registry code stays
+PROTOCOL_UNSUPPORTED so support can tell the two apart.
+"""
+
+[the_variants.rejected]
+when = """
+A backend rejection no closer variant names: `LOAN_LIMIT_REACHED`, `INVALID_LOAN_TRANSITION`,
+the app's already-decided-approval code, IDEMPOTENCY_CONFLICT, RATE_LIMITED, PAYLOAD_TOO_LARGE, ...
+"""
+payload = "code: ErrorCode (verbatim)"
+registry_code = "the code the backend sent, unchanged"
+binding_variant = "Rejected { code }"
+note = """
+The code is never rewritten, never lower-cased and never wrapped in a message: the host maps
+it to a string resource.
+"""
+
+[the_variants.shut_down]
+when = "Any call after shutdown() completed."
+payload = "none"
+registry_code = "SHUT_DOWN"
+binding_variant = "ShutDown { code }"
+note = """
+The check is the first statement of every exported method; a shut-down core answers this
+rather than racing a torn-down runtime.
+"""
+
+# ============================================================
+# WRAPPING WITH #[from]
+# ============================================================
+
+[wrapping]
+rule = """
+A wrapped error uses #[from], so ? converts and source() chains. The three
+wraps are fixed; a fourth wrap needs a reason in the module's application error
+file and in this table.
+"""
+
+[wrapping.table]
+aggregate = """
+{Module}(#[from] {Aggregate}Error): every business-rule variant of the
+aggregate. The presentation mapper walks the chain to pick the closest {Object}Error
+variant (a RouteError::Empty is a Validation, a CirculationRunError::InvalidGoal a
+Validation, a PolicyBlocked reason a PolicyBlocked).
+"""
+repository = """
+Repository(#[from] RepositoryError): NotFound becomes NotFound {
+code: the entity's code }, Conflict becomes Conflict { code }, Unavailable
+becomes Unavailable { code: "BACKEND_UNAVAILABLE" }.
+"""
+validation = """
+Validation(Vec<ValidationError>) (with From<ValidationError> and From<Vec<ValidationError>>):
+every refused input, from into_dto in presentation and from the command validators in application.
+"""
+not_from = """
+GatewayError (hand-written From, see [application_error_types.not_wrapped]);
+CoreError (the root's, never an application error); OwnerError types
+(CodecError, ImageError, HttpError): infrastructure maps them to a domain or
+application variant before they leave the adapter, so an owner error never
+reaches application code.
+"""
+
+[wrapping.example]
+code = """
+// sdk/crates/circulation/application/src/orchestration/handlers/decide_approval_handler.rs
+pub async fn handle(
+    &self,
+    command: DecideApprovalCommand,
+) -> Result<ApprovalDto, ApplicationError> {
+    let key = IdempotencyKey::from_bytes(self.ids.new_id());
+    let response = self
+        .gateway
+        .decide_approval(command.approval_id(), command.decision(), key)
+        .await?; // GatewayError
+    let mut run = self.runs.find_waiting_approval(command.approval_id()).await?; // RepositoryError
+    run.transition(RunStatus::Running, self.clock.now())?; // CirculationRunError
+    self.runs.save(&run).await?; // RepositoryError
+    Ok(ApprovalDto::from(response))
+}
+
+✅ Two wraps, no map_err, the source chain intact
+❌ map_err(|e| ApplicationError::Internal(e.to_string()))
+"""
+
+# ============================================================
+# VALIDATION ERRORS
+# ============================================================
+
+[validation_errors]
+rule = """
+There is exactly ONE ValidationError in the whole SDK, and it is two fields:
+
+// sdk/crates/shared/common/application/src/errors/validation_error.rs
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("field {field} is invalid: {message}")]
+pub struct ValidationError {
+    /// The record or command field the host must fix.
+    pub field: String,
+    /// What is wrong, in developer words (never user-facing text).
+    pub message: String,
+}
+"""
+why_one = """
+The host renders text from the field name and the code, not from a message
+(D13). One type keeps that contract: every module reports the same two fields,
+presentation maps it to Validation { code, field }, and the C error detail fills
+its field member from it.
+"""
+field_names = """
+field carries the record field's snake_case name, exactly as the UniFFI record
+spells it (app_package, max_long_edge, notification_key). A field name invented
+at the call site breaks the host's field-to-string lookup.
+"""
+message_rule = """
+message names the violated rule in developer words; it never carries screen text, a phone
+number, a token or a goal, so the redactor has nothing to remove.
+"""
+collections = """
+A validator that checks many fields returns Vec<ValidationError>; presentation
+converts the first into the error variant and attaches the rest through a
+Validation { code, field } per call. into_dto returns
+Result<_, Vec<ValidationError>> for that reason.
+"""
+no_panic_validation = """
+❌ assert!(command.max_long_edge > 0)
+✅ if command.max_long_edge == 0 { return Err(ValidationError { field: ..., message: ... }) }
+"""
+
+# ============================================================
+# ERROR CONTEXT
+# ============================================================
+
+[error_context]
+rule = """
+Add context by adding a variant or a field, never by formatting a string. An
+application error's Display text is for developers; the host sees the code and
+the named fields.
+"""
+wrapping_a_source = """
+When a source error already carries the context, wrap it and stop:
+
+#[error("the goal is invalid")]
+InvalidGoal(#[from] GoalTextError),        ✅ the fields live in the source
+"""
+adding_a_field = """
+When the caller needs a value the source does not carry, add it to the
+application variant, not to a message:
+
+PolicyBlocked { reason: PolicyReason },     ✅ the reason is typed and mapped
+"""
+no_string_context = """
+❌ Internal { detail: String } with a formatted message as the only context
+✅ Internal, plus a redacted log line that names the operation and the
+   correlation id (observability-correlation), never the user content
+"""
+
+# ============================================================
+# ASYNC ERRORS
+# ============================================================
+
+[async_errors]
+rule = """
+A facade method returns
+shared_kernel_domain::BoxFuture<'_, Result<{Name}Dto, ApplicationError>>, and the same
+error type is used on both sides of the await. No async fn in the facade trait
+(a dyn-compatible trait, D8), no JoinError leaking out.
+"""
+join_error = """
+A spawned task that panics surfaces as JoinError. The service maps it to
+ApplicationError::Internal and logs INTERNAL_PANIC with the correlation id; it
+never panics the caller and never unwraps the join result.
+"""
+cancellation = """
+A cancelled abandon-safe call drops only the reply; the task is aborted and
+returns nothing. A cancelled run-to-completion call completes and reports
+through AgentEventSink, so cancellation is never an ApplicationError variant.
+"""
+no_block_on = """
+A handler never calls block_on: it awaits, and the runtime is the one owned by the core.
+"""
+timeouts = """
+A gateway call bounded by DECISION_TIMEOUT_MS raises Unavailable at expiry; it does not raise
+a timeout variant of its own.
+"""
+
+# ============================================================
+# PROPAGATION TO PRESENTATION
+# ============================================================
+
+[error_propagation_to_presentation]
+rule = """
+The presentation layer owns the ONE conversion from ApplicationError to the
+exported {Object}Error. ApplicationError is not exported by UniFFI and is never
+named in a C signature.
+"""
+direction = """
+application -> presentation only; presentation never returns an ApplicationError and the
+application never sees an {Object}Error.
+"""
+one_impl = """
+Each presentation crate writes impl From<ApplicationError> for {Object}Error in
+errors/{object}_error.rs, plus From<Vec<ValidationError>> and From<ValidationError>.
+"""
+table_owner = """
+The variant-to-variant table is presentation/errors.toml and ffi-error-mapping; this file only
+guarantees that the ten outcomes exist and are distinguishable.
+"""
+no_leak = """
+A domain type inside an ApplicationError variant is projected into an application-exported
+type or re-exported through shared-api-application so the presentation crate maps it
+without importing any *-domain crate directly; presentation never re-exports a domain enum.
+"""
+code_source = """
+The registry code in the {Object}Error variant comes from error_code() on the domain error or
+from the fixed row for an application variant; the presentation crate never builds a code string.
+"""
+
+# ============================================================
+# NO PANICS
+# ============================================================
+
+[no_panics]
+rule = """
+An application crate contains no panic path. The clippy deny list
+(unwrap_used, expect_used, panic, unreachable, indexing_slicing, todo,
+unimplemented) is enforced workspace-wide, and the review checks the two places
+clippy cannot see.
+"""
+specific_checks = """
+❌ `let Some(x) = opt else { unreachable!() }`
+❌ `items[0]` on a Vec the caller supplied
+❌ `u32::try_from(n).expect("fits")`
+✅ `let Some(x) = opt else { return Err(ApplicationError::Internal) };`
+✅ `items.first().ok_or(ApplicationError::Internal)?`
+✅ `u32::try_from(n).map_err(|_| ValidationError { field: ..., message: ... })?`
+"""
+why = """
+A panic in a facade method becomes a UniFFI InternalException or a C PANIC
+status: the host sees a crash-shaped failure instead of a code it can render,
+and the panic hook allocates a telemetry report on the failure path. Errors are
+cheaper and diagnosable.
+"""
+drop_safety = "No panic in a Drop impl either; a Drop that can fail logs and continues."
+
+# ============================================================
+# PER-HANDLER ERRORS
+# ============================================================
+
+[per_handler_errors]
+rule = """
+Optional and rare. A handler MAY declare its own error enum in errors/, when it
+has a failure no other handler can produce and the failure must not become an
+ApplicationError variant. The handler's error converts into ApplicationError
+with one From impl, in the same file.
+"""
+when = """
+Use one when a private step of one use case has two distinguishable failures
+that the caller (the facade) must treat differently and that no domain error
+names, e.g. FlushQueueHandler's NothingToFlush vs BackoffNotElapsed.
+"""
+shape = """
+// sdk/crates/replication/application/src/errors/flush_queue_error.rs
+#[derive(Debug, thiserror::Error)]
+pub enum FlushQueueError {
+    #[error("the queue is empty")]
+    NothingToFlush,
+
+    #[error("the backoff window has not elapsed")]
+    BackoffNotElapsed,
+}
+
+impl From<FlushQueueError> for ApplicationError {
+    fn from(error: FlushQueueError) -> Self {
+        match error {
+            FlushQueueError::NothingToFlush => Self::from(ValidationError::new("queue", "nothing to flush")),
+            FlushQueueError::BackoffNotElapsed => Self::Unavailable,
+        }
+    }
+}
+"""
+never = """
+❌ One error enum per handler as a habit (twelve enums, twelve mappings)
+❌ A handler error that leaks into a facade signature
+❌ A handler error with its own code string
+"""
+
+# ============================================================
+# TESTING
+# ============================================================
+
+[testing_application_errors]
+rule = "Assert the variant and its fields, and assert the source chain where a wrap is used."
+example = """
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_run_is_run_not_found() {
+        let service = RunCirculationApplicationService::with_no_runs();
+
+        let result = service.run_status(RunId::from_bytes([7; 16]));
+
+        assert!(matches!(result, Err(ApplicationError::RunNotFound)));
+    }
+
+    #[test]
+    fn a_consent_refusal_names_the_purpose() {
+        let service = RunCirculationApplicationService::without_consent();
+
+        let error = service.start_run(command()).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ApplicationError::ConsentRequired { purpose: SharingPurpose::LoanHistory }
+        ));
+    }
+
+    #[test]
+    fn a_storage_failure_keeps_its_source() {
+        use std::error::Error;
+
+        let error = service.save_failing().unwrap_err();
+
+        assert!(matches!(error, ApplicationError::Repository(_)));
+        assert!(error.source().is_some());
+    }
+}
+
+✅ Exact variants, named fields, source chain
+❌ assert!(error.to_string().contains("not found"))
+"""
+fake_errors = """
+A test double returns the error it is scripted with
+(FakeGateway::fail_with(GatewayError::Unauthenticated)); no test constructs application
+internals to force a failure.
+"""
+
+# ============================================================
+# BEST PRACTICES
+# ============================================================
+
+[best_practices]
+
+map_err_is_the_exception = """
+✅ #[from] and ? at the boundary:
+let route = Route::record(key, steps, now)?;
+self.routes.save(&route)?;
+
+❌ map_err(|e| ApplicationError::Internal(e.to_string())) at every call
+"""
+
+add_a_variant_not_a_message = """
+✅
+Rejected { code },
+✅
+UpdateRequired { min_app_version: String },
+
+❌
+Internal { detail: format!("backend said {code} for {}", task_id) }
+"""
+
+one_error_per_module = """
+✅ circulation-application/src/errors/application_error.rs
+✅ catalogue-application/src/errors/application_error.rs
+
+❌ a shared sdk-application-errors crate that every module depends on
+   (it would let a module name another module's outcomes)
+"""
+
+keep_domain_vocabulary = """
+✅ ConsentRequired { purpose: SharingPurpose }
+❌ ConsentRequired { purpose: String }   (a re-typed enum invites a typo)
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+
+[anti_patterns]
+
+panic_in_a_handler = """
+❌
+let run = self.runs.find(id).unwrap();     // ❌ panics on an unknown run
+
+✅
+let run = self.runs.find(id)?.ok_or(ApplicationError::RunNotFound)?;
+"""
+
+string_error = """
+❌
+pub async fn handle(&self, cmd: StartRunCommand) -> Result<(), String> {
+    Err(format!("consent missing for {:?}", cmd.purpose))
+}
+
+✅
+pub async fn handle(&self, cmd: StartRunCommand) -> Result<(), ApplicationError> {
+    Err(ApplicationError::ConsentRequired { purpose: cmd.purpose })
+}
+"""
+
+god_application_error = """
+❌ One ApplicationError for the whole sdk with 60 variants, imported everywhere.
+
+✅ One per module, each wrapping its own aggregate, all sharing ValidationError.
+"""
+
+anyhow = """
+❌
+pub async fn handle(&self, cmd: StartRunCommand) -> anyhow::Result<()> {
+    anyhow::bail!("no consent");
+}
+
+✅ a typed variant; anyhow is banned in every crate.
+"""
+
+error_as_control_flow = """
+❌ Using ApplicationError::Internal for "the queue is empty" because it is easy.
+
+✅ A per-handler error (FlushQueueError::NothingToFlush) converted once, or a
+   boolean return where the outcome is not a failure at all.
+"""
+
+wrapped_gateway = """
+❌
+Gateway(#[from] GatewayError),
+
+✅ the flattened four (Unauthenticated, Unavailable, UpdateRequired, Rejected)
+   plus one hand-written From, so presentation maps one level.
+"""
+
+losing_the_code = """
+❌
+Rejected { message: code.as_str().to_string() },   // and then a local string code
+
+✅
+Rejected { code: ErrorCode },                      // the registry value survives
+"""
+
+# ============================================================
+# QUICK CHECKLIST
+# ============================================================
+
+[quick_checklist]
+checklist = """
+When creating or reviewing application errors:
+□ Exactly one ApplicationError per module, in errors/application_error.rs?
+□ The ten host-visible variants declared with the fields of [the_variants]?
+□ {Aggregate}Error and RepositoryError wrapped with #[from], and validation collected in Vec<ValidationError>?
+□ GatewayError converted by ONE hand-written From, not wrapped?
+□ Exactly one ValidationError { field, message } in the whole SDK?
+□ field names the record field's snake_case spelling?
+□ No panic, unwrap, expect, unreachable, todo or indexing in the crate?
+□ No anyhow, no String error, no String code?
+□ A per-handler error only where two private failures must be distinguished,
+  and converted with one From?
+□ Async: BoxFuture in the facade trait, JoinError mapped to Internal, no
+  block_on?
+□ The presentation mapping table covers every variant this enum adds?
+□ Tests assert the variant, its fields and the source chain?
+"""
+
+[agent_instructions]
+before_writing = """
+Before adding an application error:
+1. Does the failure already have a domain variant? Wrap it (with #[from]) or let
+   the mapper walk the chain; do not re-spell it here.
+2. Is it one of the eight host-visible outcomes? Use that variant with its
+   documented fields.
+3. Is it a backend rejection? Rejected { code } with the registry value; never a
+   message.
+4. Is it private to one handler and not a host outcome? Add a per-handler error
+   in errors/ and one From impl.
+5. Is it a panic path? Replace it with a variant; if no variant fits, Internal
+   plus a redacted log line with the correlation id.
+6. Update the presentation mapping table in the same change.
+"""
+after_writing = """
+Run: cargo clippy -p {module}-application --all-targets -D warnings (the deny
+list catches the panic paths), then cargo xtask check (the errors/ folder and
+the single-ApplicationError rule).
+"""
+
+[examples]
+wrong = """
+❌ A handler that panics, loses the code and re-invents validation text
+
+// sdk/crates/members/application/src/orchestration/handlers/top_up_handler.rs
+pub async fn handle(&self, command: TopUpCommand) -> Result<TopUpDto, String> {
+    let consent = self.consents.get(SharingPurpose::LoanHistory)
+        .expect("consent must exist");                 // ❌ panics
+
+    let response = self.gateway.top_up(command).await
+        .map_err(|e| format!("top up failed: {e}"))?;  // ❌ String, code lost
+
+    Ok(response)
+}
+
+❌ and a second ValidationError type in the same module
+"""
+
+right = """
+✅ One ApplicationError, the ten outcomes, one ValidationError, no panic
+
+// sdk/crates/members/application/src/errors/application_error.rs
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("consent is required for {purpose}")]
+    ConsentRequired { purpose: SharingPurpose },
+
+    #[error("the app must be updated to {min_app_version}")]
+    UpdateRequired { min_app_version: String },
+
+    #[error("the request was rejected with {code}")]
+    Rejected { code: ErrorCode },
+
+    #[error("the device is not signed in")]
+    Unauthenticated,
+
+    #[error("invalid input")]
+    Validation(Vec<ValidationError>),
+    // ... RunNotFound, BudgetExhausted, Unavailable, ShutDown, the wraps
+}
+
+// sdk/crates/members/application/src/orchestration/handlers/top_up_handler.rs
+pub async fn handle(&self, command: TopUpCommand) -> Result<TopUpDto, ApplicationError> {
+    self.consents.require(SharingPurpose::LoanHistory)?;   // ConsentRequired
+    let response = self.gateway.top_up(command).await?;        // flattened GatewayError
+    Ok(TopUpDto::from(response))
+}
+"""
+
+[failure_modes]
+string_return = """
+`Result<_, String>` in an application crate -> replace with ApplicationError; the clippy deny
+list and the review both catch the type.
+"""
+panic_path = """
+`unwrap()` in a handler -> `ok_or(ApplicationError::RunNotFound)?`; clippy::unwrap_used is
+denied.
+"""
+second_validation = """
+A second `ValidationError` under sdk/ -> delete it and use shared-common-application's;
+presentation maps exactly one.
+"""
+gateway_wrap = """
+`Gateway(#[from] GatewayError)` -> flatten the four host-visible shapes and hand-write the
+From.
+"""
+missing_code = """
+An application variant with no row in the presentation mapping table -> add both in one change
+(presentation/errors.toml).
+"""
+
+[local_notes]
+where = """
+The sdk's ApplicationError is narrower than the backend's: it names only the
+outcomes the HOST acts on, because presentation must expose each one as its own
+{Object}Error variant and a C status. The backend's ApplicationError can afford
+a wider set (it renders an HTTP problem document); the sdk cannot, because
+every variant costs a Kotlin exception subclass and a row in the C status
+mapping. That is also why GatewayError is flattened rather than wrapped.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]

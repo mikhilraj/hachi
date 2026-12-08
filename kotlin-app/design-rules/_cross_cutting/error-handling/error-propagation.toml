@@ -1,0 +1,192 @@
+# ============================================================
+# CROSS-CUTTING RULE: Error Propagation
+# ============================================================
+# Applies to: every ViewModel, mapper and screen that receives a result from the SDK.
+# Source: kotlin-app.md §3.2, §4.1 (mappers, state), §7.2 (error-propagation), §9 versioning
+# row; DECISIONS D24, D39; _cross_target contracts/error-code-registry.toml,
+# observability/observability-correlation.toml.
+
+[metadata]
+rule_id = "error-propagation"
+layer = "cross_cutting"
+category = "error-handling"
+severity = "error"
+applies_to = ["feature_presentation", "core"]
+version = "1.0.0"
+
+[rule]
+name = "One path: Outcome -> ViewModel -> ErrorMessageMapper -> UiText -> Screen"
+description = """
+The SDK answers every call with Outcome<T, SdkError>; it never throws across a surface and the
+app never wraps it in a second result type. The ViewModel handles the Outcome exhaustively, logs
+once with the correlation id and the registry code, and reduces the failure to a UiText through
+:core:ui's ErrorMessageMapper. The Screen renders the UiText. A retry affordance appears only when
+SdkError.retryable says so; an authentication failure becomes the app's one sign-in callback
+(D39); a CancellationException is rethrown, never turned into a message.
+"""
+
+# ============================================================
+# THE PATH
+# ============================================================
+
+[path]
+surface = "Outcome<T, SdkError>; SdkError carries the kernel ErrorCode, a retryable flag and, where it applies, a typed detail (UpdateRequired(minAppVersion), PermissionRequired(kind), retryAfter)."
+viewmodel = "collect or launch, then when (outcome) { is Outcome.Ok -> ...; is Outcome.Err -> ... }: exhaustive, no else, no getOrNull with a silent default."
+mapper = "ErrorMessageMapper (in :core:ui) maps the SdkError and its ErrorCode to a UiText; the feature's {Feature}ErrorMessages overrides one code where its wording differs."
+ui_state = "the failure becomes a UiState variant (Error(uiText, canRetry)) or an inline field error; never a Boolean + a String pair."
+screen = "renders uiText.asString() or the resource; no screen formats an SdkError itself."
+never = ["an exception caught around a surface call", "a second result type or a wrapper (AppError, SdkCall)", "a raw message shown from SdkError or from the backend's message field", "a silent default (?: \"\" or ?: 0) on a failed call"]
+
+# ============================================================
+# EACH KIND OF FAILURE
+# ============================================================
+
+[failures]
+cancellation = "A CancellationException is rethrown: it is coroutine control flow, not a failure. Catching it turns a cancelled screen into an error message."
+authentication = "UNAUTHENTICATED and TOKEN_EXPIRED call the app's one onSignInRequired callback (D39); the screen does not show a sign-in form of its own and the callback is wired in :app. `SdkError.CodeRefused` is not an authentication failure: it stays on the OTP entry, shows the wrong-code text and never calls onSignInRequired."
+code_refused = "`SdkError.CodeRefused` means the OTP was refused, not that the session expired. The OtpEntry ViewModel keeps the code field editable, shows \"wrong code, try again\" through ErrorMessageMapper (error_wrong_otp) and offers resend after the SDK's delay; it never calls onSignInRequired, because the person is already on the sign-in screen and a callback would restart it."
+retryable = "SdkError.retryable drives the Retry affordance: a retryable failure shows Retry with the core_ui_retry text; a non-retryable one shows the message and, where useful, the next step."
+offline = "OFFLINE is its own case: a banner or an inline state with the offline text, and the retry follows the SDK's queueing (the call may already be queued)."
+rate_limited = "RATE_LIMITED carries its delay; the retry affordance shows the wait and does not auto-retry."
+update_required = "APP_UPDATE_REQUIRED (the backend's 426), PROTOCOL_UNSUPPORTED (SdkError.ProtocolMismatch) and SDK_API_MISMATCH gate the shell with :core:ui's UpdateRequiredScreen through {Project}AppState, not a feature's error state (§9 versioning row)."
+consent = "CONSENT_REQUIRED names the missing purpose and links to its consent row; the screen does not silently retry."
+renewal = "the app's expired-approval code and the app's already-decided-approval code have their own states on RenewalDetail (the product's error override under product/overrides/<target>/, see stack/STACK.md); they do not become a generic error."
+unknown = "An unmapped code: the generic message, a short correlation reference and the Report affordance; the full id is in the log and in the report."
+
+# ============================================================
+# LOGGING ONCE
+# ============================================================
+
+[logging]
+rule = "The ViewModel logs a failure once, with the correlation id and the registry code; no other layer logs the same failure."
+fields = "AppLogField.CorrelationIdField(correlationId) and AppLogField.ErrorCodeField(error.code), plus the typed fields the call has (LoanIdField, status, duration_ms); nothing else (common/logging.toml)."
+why_once = "A second log at the Screen or the mapper duplicates the event and doubles the log volume; the ViewModel is the one place that knows the whole operation."
+no_pii = "The log carries no message, no user text and no backend prose (security-and-privacy.toml [logging])."
+debug = "A debug-only LogcatLogger writes the same fields; a printStackTrace is not a log call."
+
+# ============================================================
+# UI SHAPE
+# ============================================================
+
+[presentation]
+banner = "A connectivity or update condition that affects the whole screen: an inline banner above the content."
+inline = "A failure of one field or one control: an inline message under it, with the field's own error state."
+snackbar = "A one-off failure of an action (a decision that failed, a copy that failed): a snackbar through the feature's UiEffect.ShowMessage(UiText)."
+full_screen = "A failure that leaves nothing to show: the Error variant with Retry when retryable."
+decision_table = """
+| Failure                                   | Where it shows                                  |
+|-------------------------------------------|-------------------------------------------------|
+| OFFLINE while a screen loads               | banner + Retry (the screen keeps cached content) |
+| a surface call for one list fails          | the list's Error variant, Retry if retryable     |
+| a field's validation fails                 | inline under the field, a UiText                 |
+| a decision or a send fails                 | snackbar; the screen stays in its review state   |
+| UNAUTHENTICATED / TOKEN_EXPIRED            | the onSignInRequired callback, no local form     |
+| `SdkError.CodeRefused` (wrong OTP)         | inline under the OTP field, "wrong code, try again" |
+| APP_UPDATE_REQUIRED / PROTOCOL_UNSUPPORTED / SDK_API_MISMATCH | UpdateRequiredScreen at the shell |
+| a renewal already decided                | the AlreadyDecided state, no generic error        |
+"""
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+konsist = "the LayerDependenciesTest checks that no presentation file catches a Throwable around a surface call and that the only ErrorCodes -> UiText table is ErrorMessageMapper plus the feature overrides."
+scan = "grep -rn 'runCatching\\|try {' android/feature android/core/ui --include=*.kt: a hit around a surface call is a violation; a CancellationException rethrow is the exception."
+scan_else = "grep -rn 'is SdkError\\|when (error)' android/core/ui --include=*.kt: the mapping is in ErrorMessageMapper, not in a screen."
+review = "a new failure path names its state, its text key and whether it is retryable; a raw message or a default value is rejected."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this failure follow the one path?"
+check = """
+✅ The surface returns Outcome; the ViewModel handles Ok and Err exhaustively
+✅ The failure becomes a UiText through ErrorMessageMapper (with a {Feature}ErrorMessages override)
+✅ The Screen renders the UiText; it does not format an SdkError or show a backend message
+✅ Retry appears only when SdkError.retryable; OFFLINE has its own banner; RATE_LIMITED shows the wait
+✅ UNAUTHENTICATED/TOKEN_EXPIRED call onSignInRequired (D39), not a local sign-in form
+✅ `SdkError.CodeRefused` shows the wrong-code text on OtpEntry and never calls onSignInRequired
+✅ APP_UPDATE_REQUIRED/PROTOCOL_UNSUPPORTED/SDK_API_MISMATCH gate the shell with UpdateRequiredScreen
+✅ The failure is logged once in the ViewModel, with correlation_id and error_code
+✅ CancellationException is rethrown; no runCatching around a surface call
+❌ Never: a second result type, a silent default, a raw message, a per-screen error formatter
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// The ViewModel observes Loadable state without catching exceptions and handles every Outcome
+// exhaustively; SdkError is never a Throwable and is never thrown or cast in Flow.catch.
+internal fun approve(loanId: LoanId, onSignInRequired: () -> Unit) {
+    viewModelScope.launch {
+        when (val result = agent.approveStep(approvalId)) {
+            is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+            is Outcome.Err -> onFailure(result.error, loanId, onSignInRequired)
+        }
+    }
+}
+
+private fun onFailure(
+    error: SdkError,
+    loanId: LoanId,
+    onSignInRequired: () -> Unit,
+) {
+    // SdkError carries the code and its retryability; the ViewModel logs once with typed fields.
+    logger.warn(
+        event = LogEvents.APPROVAL_DECISION_FAILED,
+        AppLogField.ErrorCodeField(error.code),
+        AppLogField.LoanIdField(loanId),
+    )
+    when {
+        // A refused OTP shares UNAUTHENTICATED's code but is not an expired session.
+        error is SdkError.CodeRefused -> uiState.value = RenewalDetailUiState.Failed(
+            message = errorMapper.toUiText(error),
+            retryable = false,
+        )
+        error.code == ErrorCodes.UNAUTHENTICATED ||
+            error.code == ErrorCodes.TOKEN_EXPIRED -> onSignInRequired()
+        error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ->
+            uiState.value = RenewalDetailUiState.Expired
+        error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED ->
+            uiState.value = RenewalDetailUiState.Expired
+        else -> uiState.value = RenewalDetailUiState.Failed(
+            message = errorMapper.toUiText(error),
+            retryable = error.retryable,
+        )
+    }
+}
+
+// :core:ui: the one code -> UiText table; the feature override is a second, narrower table.
+public class ErrorMessageMapper {
+    public fun toUiText(error: SdkError): UiText = when (error) {
+        is SdkError.CodeRefused -> UiText.Resource(R.string.error_wrong_otp)
+        else -> toUiText(error.code)
+    }
+
+    private fun toUiText(code: ErrorCode): UiText = when (code) {
+        ErrorCodes.UNAUTHENTICATED -> UiText.Resource(R.string.error_unauthenticated)
+        ErrorCodes.TOKEN_EXPIRED -> UiText.Resource(R.string.error_token_expired)
+        ErrorCodes.OFFLINE -> UiText.Resource(R.string.error_offline)
+        ErrorCodes.RATE_LIMITED -> UiText.Resource(R.string.error_rate_limited)
+        ErrorCodes.RENEWAL_TIME_BOX_ENDED -> UiText.Resource(R.string.error_renewal_expired)
+        else -> UiText.Resource(R.string.error_generic)
+    }
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]

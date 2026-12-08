@@ -1,0 +1,204 @@
+# ============================================================
+# CROSS-CUTTING RULE: CAPABILITY GATING
+# ============================================================
+# Applies to: every device adapter, every surface member with a device effect and the capability probe.
+# swift-sdk.md section 1, section 4.3, section 10 decision 8, section 10.1 (Q5); S-5; the
+# capability set replaces the Kotlin text-entry guard.
+
+[metadata]
+
+rule_id = "capability-gating"
+
+layer = "cross_cutting"
+
+category = "security"
+
+severity = "error"
+
+applies_to = ["domain", "infrastructure", "api"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "The Swift successor of the text-entry guard: a capability is present before its adapter is called"
+
+description = '''
+The one deterministic rule the Kotlin SDK duplicates is the text-entry guard; on iOS there is
+no cross-app text entry, so the duplicated rule becomes a capability guard. Every adapter asks
+`CapabilityProbe` first and returns `.unsupported` instead of pretending, and
+`CapabilityAvailableSpec` is the domain form of the check. A surface member whose effect needs an
+absent capability throws `SdkError.capabilityUnsupported` (S-5); the fallback
+`unavailable(code: DEVICE_UNAVAILABLE)` with a `capability` field is used only if the scaffold
+proves the registry code impossible. The core's documented fallback is
+tree-only/no-device operation; the SDK never crashes and never silently does nothing.
+
+The probe answers a value, never a permission dialog: the host asks the user, the SDK asks the
+probe. Permission authorization is checked again after a host grant; it never changes the hardware
+capability answer. A refusal is never cached for the life of the process. The refusal names the capability, the
+operation and the fallback the caller can take.
+'''
+
+[chain]
+
+domain = "`CapabilityAvailableSpec` answers before a device service runs"
+
+adapter = "`CapabilityProbeAdapter` is the one table of platform capability and iOS version"
+
+surface = "a member whose effect needs an absent capability throws `capabilityUnsupported`"
+
+core = "the device controller answers `KioskControllerError.unsupported`; the core falls back"
+
+[rules]
+
+probe_first = "the probe answers before the platform call, never after a denial"
+
+no_noop = "a silent no-op is a lie; a refusal is the answer"
+
+no_crash = "an absent capability never traps and never force-unwraps a platform object"
+
+report = "`{swift_module_prefix}.capabilities` and `CapabilitySnapshot` tell the host what exists"
+
+marker = "the refusal code is decided (S-5): `CAPABILITY_UNSUPPORTED` is in the registry"
+
+fallback = "`unavailable(code: DEVICE_UNAVAILABLE)` carries the capability only if the scaffold proves the registry code impossible or the surface cannot throw"
+
+observable = "a refusal logs the capability and the operation, never a device identifier"
+
+[cases]
+
+simulator = "the probe reports screen reading unavailable; the member throws `capabilityUnsupported(.screenReading)` and the host offers manual entry"
+
+denied = "the user denied the microphone; the hardware capability remains present in `CapabilitySnapshot` while `PermissionSnapshot` reports `.denied`, surfacing `GateReason.missingPermission(kind: .microphone)` / `SdkError.policyBlocked(code: ErrorCodes.permissionRequired, reason:)` (with the settings action) rather than `capabilityUnsupported`"
+
+restricted = "a profile restricts microphone permission; the hardware capability stays present, PermissionSnapshot reports restricted and the gate returns missingPermission before capture"
+
+granted_later = "the user grants microphone permission in Settings; the next permission probe reports granted, the hardware capability stays present and the call proceeds"
+
+core_fallback = "the device controller answers `.unsupported`; the core keeps the tree-only path and the SDK reports the refusal"
+
+[decision_flow]
+
+flow = '''
+1. The surface member starts and names the capability its effect needs.
+2. The application passes the supported `Set<Capability>` from the probe into pure `CapabilityAvailableSpec`.
+3. Probe present: the adapter calls the platform service.
+4. Probe absent: throw `SdkError.capabilityUnsupported(capability)` (S-5).
+5. The core is told; a device controller that cannot run answers `.unsupported`.
+6. The host reads `CapabilitySnapshot` and renders its own fallback copy.
+'''
+
+[constants]
+
+probe = "`CapabilityProbeAdapter` in the infrastructure target is the only table of capability and iOS version"
+
+capability = "`Capability` in `{swift_module_prefix}Kernel` is the closed set; no string capability crosses a boundary"
+
+refusal = "`SdkError.capabilityUnsupported` in the api target carries the capability and the S-5 decision"
+
+snapshot = "`CapabilitySnapshot` in the api target is the host-readable form"
+
+log = "`LogKey.capability` and `LogEvent.capabilityRefused` in `{swift_module_prefix}SharedObservabilityApplication`"
+
+[enforcement]
+
+manifest = "`Package.swift` fails an external package and the import scan fails a platform framework outside the adapter target"
+
+grep = "a scan for a platform call outside `CapabilityProbeAdapter` and for a trap in a device path"
+
+review = "a platform call before the probe is a design error, not a missing guard"
+
+[quick_check]
+
+check = '''
+✅ Does every adapter ask the probe before the platform call?
+✅ Does an absent capability become a refusal, never a no-op and never a trap?
+✅ Does the surface throw `capabilityUnsupported` with the S-5 decision?
+✅ Does the device controller answer `.unsupported` to the core?
+✅ Is the capability set reported to the host?
+✅ Is a refusal logged with the capability and the operation?
+✅ Is a granted-later permission read again without changing the hardware capability answer?
+✅ Is the `DEVICE_UNAVAILABLE` fallback used only if the scaffold proves the registry code impossible
+  or a throw is impossible?
+'''
+
+[examples.bad]
+code = '''
+❌ func startCapture() { engine.start() }   // no probe, no refusal on a simulator
+❌ try! capture.start()                      // a trap where a refusal belongs
+❌ UserDefaults.standard.set(false, forKey: "screenReading")   // a cached refusal
+❌ if capabilities.contains(.screenReading) == false { return } // a silent no-op
+'''
+[examples.good]
+code = '''
+✅ package func startCapture(
+✅     capabilities: CapabilitySnapshot, start: @Sendable () async throws -> Void
+✅ ) async throws {
+✅     // (S-5)
+✅     guard capabilities.supports(.microphone) else {
+✅         throw SdkError.capabilityUnsupported(.microphone)
+✅     }
+✅     try await start()
+✅ }
+✅
+✅ package func requireScreenReading(_ snapshot: CapabilitySnapshot) throws {
+✅     guard snapshot.supports(.screenReading) else {
+✅         throw SdkError.capabilityUnsupported(.screenReading)
+✅     }
+✅ }
+'''
+
+[examples.worked]
+
+title = "A self-service kiosk reads a loan reference from its screen"
+
+scenario = "The kiosk asks to read the displayed loan reference. In this example the probe reports screen reading available on the device and absent on the simulator."
+
+steps = [
+  "The kiosk asks `CapabilityAvailableSpec` for `.screenReading`.",
+  "On the device the adapter reads the displayed loan reference.",
+  "On the simulator the probe reports absent and the member throws `SdkError.capabilityUnsupported(.screenReading)` (S-5).",
+  "The host offers manual entry for the loan reference.",
+  "On the device the host receives LN-1042 from the same member.",
+]
+
+[not_carried]
+
+note = "The Kotlin text-entry guard has no iOS twin: iOS has no cross-app text entry, so this capability guard replaces it. Gradle product flavours and Hilt modules have no Swift twin; `Package.swift` conditions and the composition root replace them."
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

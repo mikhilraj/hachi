@@ -1,0 +1,120 @@
+# Installing `hachi` and registering `hachi mcp`
+
+## 1. Install the `hachi` binary
+
+Install the standalone Rust binary once per developer machine or CI image:
+
+```sh
+cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
+```
+
+From a local checkout of this repository:
+
+```sh
+cargo install --path cli --locked
+```
+
+Verify installation:
+
+```sh
+hachi --version
+```
+
+> **Note on Python 3.11+**: `hachi check`, `hachi upgrade` (unless `--no-check`), and `hachi mcp`'s `hachi_run_gates` (`check`/`todo`) invoke the pinned stack's `scripts/check_config.py`, auto-discovering Python 3.11+ (via `HACHI_PYTHON`, `python3.15`..`python3.11`, `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `python3`, or `uv`). `init`, `fetch`, `module-files`, `rename`, and the six MCP query tools run without Python. `hachi boundaries` (and `hachi_run_gates` `boundaries`) is plain shell with one exception: when the repository contains `ios/swift-sdk/Scripts/check_boundaries.py`, the gate runs that checker with the `python3` on `PATH` and reports a violation if it fails. Every gate runs with `PYTHONDONTWRITEBYTECODE=1`.
+
+---
+
+## 2. Register `hachi mcp` in your coding agent
+
+Register the single stdio MCP server globally once. Every tool accepts `repo_path` and resolves that repository's own `.code-generation-config/hachi.toml` (or legacy `.code-generation-config/stack/`). `repo_path` must be an absolute path and is used exactly as given (no whitespace trimming); a relative path is rejected as invalid params rather than resolved against the server's working directory.
+
+The server speaks MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26` (including that revision's JSON-RPC batches, up to 100 messages each, whose responses are written one by one into the reply array) and `2024-11-05`. A session starts with `initialize`, which is accepted once: before it only `ping` is answered (`tools/list` and `tools/call` get error `-32002`), and the revision it negotiates holds for the whole session (a second `initialize` is an invalid request). `params` may be left out or be a JSON object; an explicit `"params": null` is invalid params (`-32602`). `tools/list` returns every tool in one page, so any `cursor` is rejected. One tool call gathers at most 8 MiB of text (each file at most 2 MiB, plus the names, identifiers and warnings it collects), and its serialized result at most 16 MiB; a larger result is refused with a request to narrow it, for example with `category`. The query tools read only regular files inside the stack and `.code-generation-config/` roots, refusing every symlink: on Unix each root is opened once and every read and listing goes through directory handles, and a file's type is checked before it is opened and again on the opened descriptor (POSIX has no open that accepts only regular files, so a FIFO or device swapped in between can be opened, without blocking, but is never read); on other platforms the same checks are made by path name. The six query tools are annotated read-only. `hachi_run_gates` is not: it executes the resolved stack's gate scripts (and any repository checker they call) with the server's permissions, so a client may ask for approval before running it.
+
+### Claude Code
+
+```sh
+claude mcp add -s user hachi -- hachi mcp
+```
+
+Or project-scoped (`.mcp.json`, shared with the team) inside a consumer repository:
+
+```sh
+claude mcp add -s project hachi -- hachi mcp
+```
+
+(Omitting `-s` registers `hachi` in Claude Code's local scope for the current directory only.)
+
+### Antigravity (`agy`)
+
+```sh
+agy mcp add hachi -- hachi mcp
+```
+
+### Codex
+
+```sh
+codex mcp add hachi -- hachi mcp
+```
+
+### Cursor
+
+Add `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (user-level):
+
+```json
+{
+  "mcpServers": {
+    "hachi": {
+      "command": "hachi",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+---
+
+## 3. Install the reusable skill (optional)
+
+Copy or symlink `skills/hachi/` into your agent skills folder so coding agents automatically follow the scoped `hachi_*` workflow:
+
+```sh
+mkdir -p ~/.agents/skills
+cp -R /path/to/hachi/skills/hachi ~/.agents/skills/hachi
+```
+
+---
+
+## 4. Shared cache, CI, offline mode, and local stack testing
+
+| Setting | Purpose |
+|---|---|
+| `XDG_CACHE_HOME` | Defaults shared cache to `$XDG_CACHE_HOME/hachi/<version>-<hash>/stack/` (fallback `~/.cache/hachi/<version>-<hash>/stack/`). |
+| `HACHI_CACHE_DIR` | Overrides the cache root directly (useful for CI cache mounts). Every read takes a shared lock in `<cache>/.locks/` and holds it until the command or tool call has finished with the cached tree; the one exception, on Unix only, is an offline read of a cache on a file system mounted read-only (an immutable snapshot), which goes ahead without it. Other platforms have no read-only-mount check, so there every read takes the lock. |
+| `HACHI_OFFLINE=1` or `--offline` | Fails closed if the pinned stack version is not already cached. |
+| `HACHI_LOCAL_PATH=/path/to/hachi` | Bypasses the cache and points directly at a local uncommitted `hachi` checkout. |
+| `HACHI_PYTHON=/path/to/python3.12` | Overrides Python 3.11+ auto-discovery for `hachi check`. A relative path such as `.venv/bin/python` is resolved against the directory `hachi` starts in. |
+| `HACHI_GATE_TIMEOUT_SECS` | Overrides the timeout in seconds for mechanical gate subprocesses (default `120`, max `86400`). A gate that times out fails with exit code `124`. On Unix (Linux, macOS) a gate runs in its own process group, which is killed as a whole at the timeout and also when `hachi` itself receives `SIGINT`, `SIGTERM` or `SIGHUP` (`hachi` then reaps the gate and exits with that signal). On other platforms only the gate's direct process is stopped, and only at the timeout: processes it started are not terminated and may keep running. Output they write within about 200 ms after the timeout (while `hachi` drains the pipes) may still be captured; later output is not. A background reader that `hachi` left blocked on a pipe such a process keeps open ends only when the pipe closes or the process next writes to it, so a quiet descendant can keep that reader, and the pipe, alive for as long as it runs. |
+| `HACHI_GIT_TIMEOUT_SECS` | Overrides the timeout in seconds for `git` subprocesses: cache fetch/clone/export and the work-tree check before a shell gate (default `120`, max `86400`). |
+
+Two rules hold in every mode:
+
+- **No credentials in the pin**: `[hachi] repo` must not embed credentials (`https://user:token@host/...` and `file://user@host/...` are rejected and never echoed), and an `http(s)://` URL must not carry a query string or fragment (where signed URLs keep their tokens). Diagnostics never print a rejected URL's credentials, query or fragment, nor the values of a malformed `hachi.toml`. Authenticate a private stack repository through a git credential helper or an SSH key.
+- **Gates inspect the repository they were pointed at**: gate scripts run from the root of the repository that `--repo-dir` / `repo_path` resolves to, without the caller's `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`, so running `hachi` from a git hook of another repository cannot redirect them. The shell gates (`boundaries`, `module-files`, `rename`) scan every tracked file of the git work tree, so they run only when `git rev-parse --show-toplevel` succeeds and names the project root itself: a project configured in a subdirectory of a larger repository gets a gate scope error instead of a scan of its sibling projects, and so does a project that is not in a git work tree at all (run `git init` there first).
+
+### CI caching example (GitHub Actions)
+
+```yaml
+- name: Cache hachi stack
+  uses: actions/cache@v4
+  with:
+    path: ~/.cache/hachi
+    key: hachi-${{ hashFiles('.code-generation-config/hachi.toml') }}
+
+- name: Fetch pinned stack and run gates
+  run: |
+    hachi fetch
+    hachi check --offline
+    hachi boundaries --offline
+    hachi module-files --offline
+    hachi rename --check --offline
+```

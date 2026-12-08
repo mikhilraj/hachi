@@ -1,0 +1,159 @@
+# ============================================================
+# CROSS-CUTTING RULE: Separation of concerns
+# ============================================================
+# Applies to: every layer and every Gradle project of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §1, §3.1, §4, §10 D1; the source's
+# separation-of-concerns.toml, with this target's one rule added: Kotlin executes, Rust decides.
+# Each layer has one job, and the boundary between device facts and product decisions is the
+# sharpest one in this SDK.
+
+[metadata]
+rule_id = "separation-of-concerns"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "One job per layer, and Kotlin executes while Rust decides"
+description = """
+The domain models device facts and their rules; the application orchestrates one call and the
+gates; the infrastructure adapts the platform; the api converts and exposes; the composition
+root wires. On top of that, the SDK's one product rule holds everywhere: Kotlin reads the
+screen, taps, types, records, shows an overlay, posts notifications and reports; it never
+chooses the next action, replays a route, classifies a screen, a notification or a call,
+decides a usage-limit block or budgets. The one deterministic rule duplicated in Kotlin is the
+text-entry guard, because Kotlin is the layer that physically types.
+"""
+
+# ============================================================
+# THE LAYER JOBS
+# ============================================================
+
+[domain]
+job = "value objects, primitives, identifiers, envelopes, specifications and domain errors"
+holds = ["UiNode", "NotificationSnapshot", "PermissionSnapshot", "ConsentState", "RunMayStartSpec", "TextEntryAllowedSpec", "DeviceError"]
+never = ["a repository", "an aggregate", "a network call", "a platform type", "a decision the core makes"]
+test = "a specification is a pure function and is tested without a platform"
+
+[application]
+job = "one handler per public operation: validate, gate, one core call, map to a DTO; services that own a relay loop"
+holds = ["StartRunHandler", "KioskControllerService", "NotificationRelayService", "CallScreeningRelayService", "ApplicationError"]
+never = ["a second core call in one handler", "a loop over core calls", "an Android type", "an exception for an expected failure"]
+orchestration = "the handler is the only place a gate and a core call meet"
+
+[infrastructure]
+job = "adapt the platform to a contract: read the tree, dispatch a gesture, type, capture audio, post a notification, answer a call, read usage, wrap the key, load the library"
+holds = ["NodeTreeReaderAdapter", "GestureAdapter", "CallScreeningAdapter", "AndroidKeystoreKeyProvider", "UniffiCoreFactory", "the four components"]
+never = ["a business rule", "a decision", "a public API", "a second logging facade"]
+threading = "each class states its thread in Threading:"
+
+[api]
+job = "convert a param to a command, call one handler, convert the DTO to a model, map the error"
+holds = ["Circulation", "Loans", "Desk", "SdkConfig", "AgentEvent", "PlanProgress", "PlanStep", "AccountErrorMapper"]
+never = ["a condition on domain state", "a platform call beyond Intent/Context as a parameter or return value", "a second handler call", "an infrastructure import"]
+
+[composition_root]
+job = "wire the graph, run the phases, own the SDK scope and the one public entry object"
+holds = ["{Project}Sdk", "SdkGraph", "DeviceWiring", "EventsWiring", "Bootstrap", "LogcatSink"]
+never = ["a business condition", "a `when` over domain state", "an Android component class", "an adapter other than LogcatSink", "a `Default{Surface}` or an adapter constructor: the module factories own them"]
+
+[kernel]
+job = "the shared vocabulary, Outcome, the technical contracts and the two annotations"
+never = ["a first-party import", "a platform type", "a log call"]
+
+[shared]
+job = "the seam (shared/core), the cross-module questions (shared/gate), the public config types (shared/common), the logging facade (observability), the key (keystore), the native binding (ffi)"
+never = ["a business module's rule", "a branch of unrelated helpers"]
+
+# ============================================================
+# KOTLIN EXECUTES, RUST DECIDES
+# ============================================================
+
+[executes_vs_decides]
+kotlin_executes = [
+  "read the screen and screenshots",
+  "tap, scroll, type (with the guard), press back",
+  "record audio and push frames",
+  "push notifications, reply through a notification's action",
+  "screen a call with the core's verdict",
+  "read usage, draw the block screen",
+  "post every local notification",
+  "wrap the database key and report",
+]
+rust_decides = [
+  "the next action and the step loop",
+  "route replay and classification",
+  "notification classification and the digest buckets",
+  "call-screening verdicts",
+  "usage limits and block verdicts",
+  "budgets and retries",
+  "consent truth and task truth",
+]
+the_one_duplication = "TextEntryAllowedSpec: the password/PIN and wrong-package guard, because Kotlin is the layer that types"
+never = "no `if (problem) { decide in Kotlin }`: a missing decision is a CoreError or a AgentEvent, not a Kotlin rule"
+test = "a Kotlin test may assert the SDK applied a verdict; it never asserts a verdict the SDK computed"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // a business decision in an api surface
+if (run.steps > MAX_STEPS) return Outcome.Err(SdkError.BudgetExhausted)
+❌ // a platform call in application
+val tree = service.rootInActiveWindow
+❌ // a second handler call from a surface
+accountHandler.handle(topUp); analyticsHandler.handle(topUp)
+❌ // classification in Kotlin
+val isBlocked = callerNumber.startsWith("+44")
+"""
+
+good = """
+✅ // The surface converts, calls one handler and maps both value and error.
+✅ override suspend fun approveStep(approvalId: ApprovalId): SdkResult<ApprovalOutcome> =
+✅     handler.handle(ApproveCommand(approvalId))
+✅         .map { it.toModel() }
+✅         .mapErr { it.toSdkError() }
+✅ // Application lifts each error into its own family before flat-mapping the core call.
+✅ suspend fun handle(command: ApproveCommand): Outcome<ApprovalOutcomeDto, ApplicationError> =
+✅     command.validate().mapErr(ApplicationError::from)
+✅         .andThen {
+✅             core.approveStep(command.approvalId).mapErr(ApplicationError::from)
+✅         }
+✅         .map(ApprovalOutcomeMapper::toDto)
+✅ // Apply the core verdict; allow a real call when the lookup fails.
+✅ callScreening.respond(core.screenCall(incomingCall).getOrElse { CallVerdict.ALLOW })
+"""
+
+[examples.layers]
+code = """
+// A tap on a fine-payment screen travels:
+//   ui (kotlin-app) -> Circulation.approveStep -> ApproveHandler -> core.approveStep
+//   core -> AgentEventSink -> EventsWiring -> Circulation.events -> the app renders
+//
+// Kotlin never decides that the approval should be granted; it forwards the user's decision.
+// The only Kotlin decision in the path is TextEntryAllowedSpec, and it only refuses.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does each layer do only its job, as [domain] .. [shared] state?
+✅ Is there no business decision in Kotlin beyond the one text-entry guard?
+✅ Is a verdict, a limit or a classification always the core's?
+✅ Does a surface make one handler call and no platform call beyond Intent/Context?
+✅ Does a handler make one core call, with no loop over core calls?
+✅ Is the composition root free of business conditions?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+]

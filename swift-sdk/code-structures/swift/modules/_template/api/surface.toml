@@ -1,0 +1,723 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "surface"
+layer = "api"
+description = '''
+A surface is `public protocol {Surface}: Sendable` in `{Surface}.swift`, with its
+`package struct Default{Surface}` (or `package actor` when owning mutable state) in a separate file
+`Default{Surface}.swift` (matching `file-naming.toml` and L-148). It is the thin outward adapter of the SDK: convert params to one command, call one
+handler or service, convert the DTO to the public model, map the application error to
+`SdkError`. It holds no business condition, no `switch` over domain state and no adapter; the
+core decides, the handler maps the answer and the surface only carries it. Every `async` member
+is cancellable and main-safe; a run-to-completion call (`settle`, `cancel`) documents that it
+finishes even when the caller cancels. A stream member is cold (`SdkEventStream`) or a read-only
+state view (`SdkStateStream`), never a callback and never a stored `AnyCancellable`; the upstream
+lives in the application layer and the surface maps its DTO to the api model, so no core record,
+wire type or application DTO appears in a signature.
+'''
+swift_type = "protocol"
+file_pattern = "{Surface}.swift + Default{Surface}.swift"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "public"
+declaration = "protocol"
+name_pattern = "{Surface}"
+body = '''
+// {Surface}.swift — public protocol only.
+public protocol {Surface}: Sendable {
+    /// One operation; convert, one handler call, map the DTO and the error.
+    func {member}(_ {argument}: {Type}) async throws -> {Model}
+
+    /// The module events; cold and collector-scoped.
+    var events: SdkEventStream<{Event}> { get }
+}
+
+// Default{Surface}.swift — package implementation in its own file (file-naming.toml, L-148).
+package struct Default{Surface}: {Surface} {
+    private let handler: {Verb}{Surface}Handler
+    private let relay: CoreEventRelayService
+
+    /// Creates the surface from the graph's one handler and relay.
+    package init(handler: {Verb}{Surface}Handler, relay: CoreEventRelayService) {
+        self.handler = handler
+        self.relay = relay
+    }
+
+    /// Runs one command and maps both outcomes; see `{Surface}.{member}`.
+    public func {member}(_ {argument}: {Type}) async throws -> {Model} {
+        let result = await handler.handle({Verb}{Surface}Command({argument}: {argument}))
+        switch result {
+        case .success(let dto): return {Surface}ApiMapper.toModel(dto)
+        case .failure(let error): throw {Surface}ErrorMapper.toSdkError(error)
+        }
+    }
+
+    /// The module events; see `{Surface}.events`.
+    public var events: SdkEventStream<{Event}> { relay.{event}Events() }
+}
+'''
+notes = '''
+The app binds its product facade accessors from the emitted public properties. For the library product, `{members_surface}` resolves to `members` (Members) and `{diagnostics_surface}` to `diagnostics` (Diagnostics). The host dependency named `account` receives `sdk.members`.
+
+Two files per surface (matching `file-naming.toml` and L-148): `{Surface}.swift` holds ONLY
+`public protocol {Surface}: Sendable`, and `Default{Surface}.swift` holds ONLY
+`package struct Default{Surface}` (or `package actor`). Every public member carries `Since:`; a stream is cold or a read-only state
+view, never a callback and never a `Combine` publisher the host stores. The body is four lines:
+convert the params to one command, call one handler, convert the DTO to the model, map the
+application error to `SdkError`. The `init` takes the handler and the relay the graph already
+built, so the surface never constructs a service, reads `SdkConfig` or opens a channel.
+
+`Default{Surface}` is a `struct` unless it owns mutable state that outlives one call; an
+`actor` is then allowed, but the protocol does not change. The handler is named after the one
+verb it carries, and the command is built from the surface's params, so a host cannot pass a
+command, a DTO or a wire type across the boundary. A test builds the default with a stub handler
+and an empty relay, which is the only seam a surface test needs.
+
+The default is `package` (with `package init`), never `public`: the composition root target in
+the same SwiftPM package constructs `Default{Surface}` and returns only the `public protocol`
+existential on the facade, so a host outside the package sees only the protocol and never the
+concrete implementation. No stored public property,
+no `ObservableObject`, no `@Published` and no UIKit import; the surface is usable from an app, a
+widget and a test target alike. A member that needs a platform type (a settings URL, a share
+sheet) converts it inside the default and stores nothing.
+'''
+
+# ============================================================
+# CONFORMANCES
+# ============================================================
+
+[conformances]
+required = ["Sendable"]
+conditional = []
+notes = '''
+The protocol requires `Sendable`; the implementation is a `package struct`, or a `package actor`
+when it owns mutable state across calls. No `@unchecked Sendable`, no `final class` and no
+superclass. The struct holds only `let` dependencies, so it conforms without an annotation.
+Conformance is declared on the default type only: `package struct Default{Surface}: {Surface}`.
+Because the protocol is `Sendable`, a surface can cross a task boundary, but a host normally
+keeps one instance in its composition root and hands it to the feature that needs it.
+`Equatable` and `Hashable` are not required: a test compares the mapped models, not the surface.
+'''
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+
+[properties]
+default_visibility = "public"
+val_only = true
+constructor_properties = true
+notes = '''
+A stream property only: `SdkEventStream` for a cold event feed, `SdkStateStream` for a read-only
+state view. No stored public property, no `var`, no `Combine.Publisher` and no `AnyCancellable`
+on the protocol. The default keeps its dependencies in `private let` and its relay mapping in a
+computed property, so a collector never sees the DTO. A state view is fed by the application
+layer; a cold stream starts at subscribe and stops when the last collector leaves. A constant
+the default needs once, such as a stop timeout, is a `private static let`, not a companion
+object (a Kotlin construct with no Swift equivalent here).
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+notes = '''
+One method per operation the product companion lists. Every operation converts, delegates once
+and converts back, and no method contains a business condition, a retry loop or a `switch` over
+domain state. `async throws` is the only shape: the return is the api model, and a failure is a
+`SdkError` thrown from the module's one error mapper. `Cancellation:` states the abandon rule:
+reads and commands abandon only the caller's reply, while a run-to-completion call (`settle`,
+`cancel`) finishes even if the caller cancels. `@MainActor` is not put on a member; the surface
+is main-safe because the handler it calls is, and a host may call it from any task.
+
+A parameter is an api type (an id, a primitive, a params struct) and never a command, a DTO or a
+wire type. A completion callback is not offered; a host awaits. Overloads are avoided: a second
+spelling of the same operation belongs in a params struct, so the api baseline stays small. A
+read method returns the model, a command returns the written record or `Void` when the core
+returns nothing a host can use, and a stream is a property rather than a method.
+
+The mapping is fixed. A success DTO goes through the module's `{Surface}Mapper`; a failure goes
+through `{Surface}ErrorMapper.toSdkError` and keeps its registry code, so a host can branch on
+`SdkError` cases without reading a message. The surface never logs, never retries and never
+turns a cancellation into an `SdkError`.
+'''
+
+[[methods.common]]
+name = "{member}"
+signature = "func {member}(_ {argument}: {Type}) async throws -> {Model}"
+returns = "{Model}"
+description = '''
+One public operation: build the command, call the handler once, map the DTO and the error. It
+contains no business condition. The default implementation is four lines and one `switch`: a
+success maps the DTO with the module's mapper, a failure throws the mapped `SdkError`. It never
+catches `CancellationError` to turn it into an `SdkError`; cancellation stays cancellation.
+
+A test asserts three things on this member: the command carries the host's params unchanged,
+the returned model carries the core's values (money stays in pence, never a formatted string),
+and the failure case is the exact `SdkError` case the registry names.
+'''
+
+[[methods.common]]
+name = "{stream}"
+signature = "var events: SdkEventStream<{Event}> { get }"
+returns = "SdkEventStream<{Event}>"
+description = '''
+A read-only state view or a cold event feed, fed by the application layer. Collecting it never
+triggers work: the upstream exists for the SDK's lifetime, and the surface maps every DTO to the
+public model once. A cold stream starts per collector and stops when the last one leaves, which
+is the right shape for an event feed; a state view is the right shape for a list the desk shows.
+The property is computed in the default and returns `relay.{event}Events()` unchanged.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = []
+
+[imports.rules]
+notes = '''
+The module's api models and params, the application handlers and DTOs, the kernel and the common
+api's `SdkError`. Foundation only from the platform; no UIKit, no SwiftUI and no observability
+client in a surface. The api layer imports its own application project for the one handler and
+its DTO, and never an infrastructure adapter. `@testable import` appears in tests only, and the
+test target imports the module, not the application project, so a test proves the public seam.
+A stream needs no `Combine` import: `SdkEventStream` and `SdkStateStream` come from `{swift_module_prefix}Kernel`,
+and the surface never bridges a publisher.
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/api/surface.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/api/surface/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "protocol", "struct", "method", "property"]
+notes = '''
+`{Surface}.swift` takes `protocol.toml`, `Default{Surface}.swift` takes `struct.toml`, and each
+member takes `method.toml` or `property.toml`. Every public member carries `Since:`, and the
+protocol file header carries the module title, role and architecture layer. Use plain labelled DocC
+sections (`Purpose:`, `Parameters:`, `Returns:`, `Throws:` naming the concrete `SdkError` cases,
+and `Cancellation:` for the abandon rule — never `- Parameter` / `- Returns:` block tags, per
+`no_block_tags = true`). The default's DocC names `Implements:`
+and points every override back to the protocol member with "see". The two files carry the same
+module title, one file header each. A stream's `Cancellation:` line says collector-scoped; a
+run-to-completion command says it finishes after cancellation. The file header dates are written
+like `31st-Oct-2026`. A test target adds no DocC: its function names state the expectation.
+'''
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}LendingApi/Surface/Loans.swift
+// The public protocol only. DefaultLoans.swift holds the default implementation.
+import Foundation
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
+
+/// The loans surface: the host's one entry point to the loan desk.
+///
+/// Purpose:
+/// A host reads the loans the desk holds, renews one loan and watches loan events without
+/// seeing a core record, a wire type or an application DTO. `renew` maps one request to one
+/// command and calls one handler; `events` replays the core's loan relay. The surface owns no
+/// rule: the desk decides whether a renewal is allowed, the handler maps its answer, and
+/// `LendingErrorMapper` carries the failure to `SdkError`.
+///
+/// A hold that is ready for pickup blocks renewal, because the copy sits on the hold shelf. The
+/// core returns that condition as a conflict; the surface never re-derives it from a status.
+/// Money is always pence: the surface neither divides nor formats it.
+///
+/// Threading:
+/// Every member is main-safe. `renew` is cancellable and does not block.
+///
+/// Since: 1.0.0
+public protocol Loans: Sendable {
+    /// The loans on the desk, newest first.
+    ///
+    /// Purpose:
+    /// The one read the desk collects. Subscribing never triggers a core call, because the
+    /// application state view is already fed by the core's loan relay.
+    ///
+    /// Returns:
+    /// A read-only state view of the last snapshot the core delivered.
+    ///
+    /// Since: 1.0.0
+    var desk: SdkStateStream<Loadable<[LoanSummary]>> { get }
+
+    /// Renews one loan and returns the record the core wrote.
+    ///
+    /// Purpose:
+    /// The host's one renewal action. `days` is a request, not a rule: the core clamps it,
+    /// counts the renewals already used and prices the fee in pence.
+    ///
+    /// Parameters:
+    /// - `loanId`: the loan the host showed.
+    /// - `days`: the requested extension in whole days; the core rejects a value below one.
+    ///
+    /// Returns:
+    /// The renewal with its new due date, its fee in pence and the receipt id.
+    ///
+    /// Throws:
+    /// `SdkError.notFound` for an unknown loan, `SdkError.conflict` when the loan is overdue, a
+    /// hold is ready for pickup, or the renewal limit is reached, `SdkError.invalidInput` for a
+    /// term below one day, or `SdkError.unavailable` when the core is not ready.
+    ///
+    /// Cancellation:
+    /// Cancelling abandons only the caller's reply. A renewal the core accepted stays
+    /// recorded, and the next desk snapshot shows the new due date.
+    ///
+    /// Since: 1.0.0
+    func renew(_ loanId: LoanId, days: Int) async throws -> Renewal
+
+    /// The loan events of this surface; cold and collector-scoped.
+    ///
+    /// Since: 1.0.0
+    var events: SdkEventStream<LoanEvent> { get }
+}
+
+// Sources/{swift_module_prefix}LendingApi/Models/LoanSummary.swift
+import {swift_module_prefix}Kernel
+
+/// One loan as the desk shows it. Money is in pence, never a decimal string.
+///
+/// Since: 1.0.0
+// LoanSummary is declared once under LendingApi/Models/LoanSummary.swift.
+
+// Sources/{swift_module_prefix}LendingApi/Surface/DefaultLoans.swift
+import Foundation
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}SharedCoreApplication
+
+/// The default implementation of `Loans`, with one handler and two read-only lending streams.
+///
+/// Implements: `Loans`
+package struct DefaultLoans: Loans {
+    private let renewLoan: RenewLoanHandler
+    public let desk: SdkStateStream<Loadable<[LoanSummary]>>
+    public let events: SdkEventStream<LoanEvent>
+
+    /// The product graph supplies the lending projections and the command handler.
+    package init(
+        renewLoan: RenewLoanHandler, desk: SdkStateStream<Loadable<[LoanSummary]>>,
+        events: SdkEventStream<LoanEvent>
+    ) {
+        self.renewLoan = renewLoan
+        self.desk = desk
+        self.events = events
+    }
+
+    /// Renews one loan; see `Loans.renew`.
+    ///
+    /// Since: 1.0.0
+    public func renew(_ loanId: LoanId, days: Int) async throws -> Renewal {
+        guard let gbp = CurrencyCode(alpha3: "GBP") else {
+            throw SdkError.invalidInput(code: ErrorCodes.validationFailed)
+        }
+        let command = RenewLoanCommand(
+            loanId: loanId,
+            renewalDays: days,
+            fee: Money(minorUnits: 0, currency: gbp),
+            deskId: try DeskId(validating: "desk-3")
+        )
+        let result = await renewLoan.handle(command)
+        switch result {
+        case .success(let dto): return RenewalApiMapper.toModel(dto)
+        case .failure(let error): throw LendingErrorMapper.toSdkError(error)
+        }
+    }
+
+
+}
+
+// Sources/{swift_module_prefix}LendingApi/Surface/LendingApiMappers.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}SharedCoreApplication
+import {swift_module_prefix}CommonApi
+
+/// Converts application DTOs to public API models inside `{swift_module_prefix}LendingApi` (zero `*Domain`
+/// imports, S-68).
+package enum RenewalApiMapper {
+    package static func toModel(_ dto: RenewalDto) -> Renewal {
+        Renewal(dueOn: dto.dueOn, receipt: dto.receipt, fee: dto.fee)
+    }
+}
+
+package enum LoanSummaryApiMapper {
+    package static func toModel(_ dto: LoanSummaryDto) -> LoanSummary {
+        LoanSummary(
+            loanId: dto.loanId,
+            memberReference: dto.memberReference,
+            dueAt: dto.dueAt,
+            outstanding: dto.outstanding,
+            holdCount: dto.holdCount,
+            renewedCount: dto.renewedCount
+        )
+    }
+}
+
+/// Converts the lending projection with the desk currency supplied by composition.
+package enum LoanEventApiMapper {
+    package static func toModel(_ dto: LoanEventDto, currency: CurrencyCode) -> LoanEvent {
+        switch dto {
+        case .renewalRequested(let request):
+            return .renewalRequested(
+                approvalId: request.approvalId, loanId: request.loanId,
+                amount: Money(minorUnits: request.amountPence, currency: currency),
+                dueOn: request.dueOn, correlationId: request.correlationId
+            )
+        case .holdReady(let hold):
+            guard let id = HoldId(rawValue: hold.holdId) else { return .unknown }
+            return .holdReady(
+                holdId: id, title: hold.title, shelf: hold.shelf, correlationId: hold.correlationId
+            )
+        case .fineRaised(let fine):
+            return .fineRaised(
+                fineId: fine.fineId,
+                amount: Money(minorUnits: fine.amountPence, currency: currency),
+                dueOn: fine.dueOn, correlationId: fine.correlationId
+            )
+        case .unknown:
+            return .unknown
+        }
+    }
+}
+
+package enum SettlementApiMapper {
+    package static func toModel(_ dto: SettlementDto) -> Settlement {
+        Settlement(
+            fineId: dto.fineId, receiptNumber: dto.receiptNumber, amount: dto.amount,
+            correlationId: dto.correlationId
+        )
+    }
+}
+
+package enum RenewalOutcomeApiMapper {
+    package static func toModel(_ dto: RenewalOutcomeDto) -> RenewalOutcome {
+        RenewalApiMapper.toModel(dto)
+    }
+}
+
+// LendingErrorMapper is declared once by the api/errors template.
+
+// Tests/{swift_module_prefix}LendingApiTests/LoansSurfaceTests.swift
+import Testing
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}SharedCoreApplication
+import {swift_module_prefix}Testing
+@testable import {swift_module_prefix}LendingApi
+
+@Suite("Loans surface")
+struct LoansSurfaceTests {
+    private func surface(_ core: FakeLendingCore) -> DefaultLoans {
+        DefaultLoans(
+            renewLoan: RenewLoanHandler(core: core, gates: FakeConsentGate(.granted)),
+            desk: SdkStateSource(.loading).stream,
+            events: SdkEventStream { AsyncStream { $0.finish() } }
+        )
+    }
+
+    @Test func renewMapsTheDTOAndKeepsPence() async throws {
+        let day = CalendarDay(2026, 10, 31)
+        let number = ReceiptNumber(rawValue: "rcpt-9")
+        let fee = Money(minorUnits: 2_500, currency: try #require(CurrencyCode(alpha3: "GBP")))
+        let core = FakeLendingCore(renewal: .success(.init(
+            reference: LoanReference("loan-42"), dueOn: day, receipt: number, fee: fee
+        )))
+        let loan = try LoanId(validating: "loan-42")
+        let renewal = try await surface(core).renew(loan, days: 14)
+        #expect(renewal.dueOn == day)
+        #expect(renewal.fee == fee)
+        #expect(renewal.receipt == number)
+        #expect(await core.calls == ["renewLoan"])
+    }
+
+    @Test func renewWithAHoldReadyThrowsConflict() async throws {
+        let core = FakeLendingCore(renewal: .failure(.conflict(code: ErrorCodes.itemNotAvailable)))
+        let loan = try LoanId(validating: "loan-7")
+        let loans = surface(core)
+        await #expect(throws: SdkError.conflict(code: ErrorCodes.itemNotAvailable)) {
+            _ = try await loans.renew(loan, days: 7)
+        }
+    }
+
+    @Test func deskSummaryKeepsTheOutstandingAmount() throws {
+        let fee = Money(minorUnits: 1_200, currency: try #require(CurrencyCode(alpha3: "GBP")))
+        let dto = LoanSummaryDto(
+            loanId: try LoanId(validating: "loan-42"), memberReference: "member-7",
+            dueAt: try Timestamp(unixMillis: 1_793_491_200_000), outstanding: fee,
+            holdCount: 0, renewedCount: 1
+        )
+        #expect(LoanSummaryApiMapper.toModel(dto).outstanding == fee)
+    }
+}
+
+// Expected results:
+// - The success test records one command with `days = 14` and reads 2,500 pence back.
+// - The hold test throws `SdkError.conflict` and never calls the success mapper.
+// - The desk test reads `LoanSummary`, never `LoanSummaryDto`.
+// - The renewal keeps the typed day, Money and ReceiptNumber from the core response.
+'''
+
+# The approval mechanism's public surface. Every app has it, so its shape is stack mechanism
+# while the concrete module that declares it is product data. The fake in
+# `code-structures/swift/testing/fakes.toml` implements exactly this protocol.
+approval_surface_example = '''
+// Sources/{swift_module_prefix}LendingApi/Surface/Approvals.swift
+// The public protocol only. DefaultApprovals.swift holds the default implementation.
+import Foundation
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+
+/// The approval surface: the host's one entry point to the agent's pending approvals.
+///
+/// Purpose:
+/// A host reads the approvals the agent waits on, watches the pending stream and sends one
+/// approve or deny decision per approval without seeing a core record, a wire type or an
+/// application DTO. The surface owns no rule: the backend gates the decision, the handler maps
+/// the answer and the surface only carries it.
+///
+/// Since: 1.0.0
+public protocol Approvals: Sendable {
+    /// The pending approvals, newest first; a read-only state view.
+    ///
+    /// Since: 1.0.0
+    func pendingApprovals() -> SdkStateStream<Loadable<[PendingApproval]>>
+
+    /// Reads the approvals the core holds now.
+    ///
+    /// Since: 1.0.0
+    func listApprovals() async throws -> [PendingApproval]
+
+    /// Approves one approval and returns the recorded outcome.
+    ///
+    /// Parameters:
+    /// - `approvalId`: the approval the host showed.
+    ///
+    /// Since: 1.0.0
+    func approveStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome
+
+    /// Denies one approval and returns the recorded outcome.
+    ///
+    /// Parameters:
+    /// - `approvalId`: the approval the host showed.
+    ///
+    /// Since: 1.0.0
+    func denyStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome
+}
+'''
+
+fines_surface_example = '''
+// Sources/{swift_module_prefix}LendingApi/Surface/Fines.swift
+// The public protocol only. DefaultFines.swift holds the default implementation.
+import {swift_module_prefix}Kernel
+
+/// The fine ledger surface: one member's unpaid total and one settlement.
+///
+/// Purpose:
+/// A host reads what a member owes and settles one fine without naming a core record or a wire
+/// DTO. The amount is pence and the receipt is the one the desk would print; the surface owns no
+/// rule, because the core decides whether the fine may be settled.
+///
+/// Since: 1.0.0
+public protocol Fines: Sendable {
+    /// The member's unpaid total in pence; `.zero` when the ledger is clear.
+    func outstanding(for member: MemberId) async throws -> Money
+
+    /// Settles one fine and returns the receipt.
+    func settle(fineID: FineId) async throws -> Receipt
+}
+'''
+
+members_surface_example = '''
+// Sources/{swift_module_prefix}MembersApi/Surface/Members.swift
+import {swift_module_prefix}CommonApi
+// The public protocol only. DefaultMembers.swift holds the default implementation.
+import {swift_module_prefix}Kernel
+
+/// The members surface: sign-in, the language choice and the stored session.
+///
+/// Purpose:
+/// A host enters a phone number, sends the OTP back and chooses the agent language without
+/// naming a core record. The challenge and the stored language are the surface's own models, and
+/// a refused code stays `SdkError.codeRefused`; the surface holds no rule.
+///
+/// Since: 1.0.0
+public protocol Members: Sendable {
+    /// The current language, or BCP-47 `und` before initialization. Async so an actor
+    /// fake can answer it without a `nonisolated` stored property.
+    func language() async -> LanguageTag
+
+    /// Starts sign-in and returns the challenge the host renders; throws `SdkError` on refusal.
+    func signIn(phone: PhoneNumber) async throws -> OtpChallenge
+
+    /// Verifies the code and opens the session; throws `SdkError` on refusal.
+    func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws
+
+    /// Stores the agent language; the handshake validates the tag when known; throws `SdkError` on
+    /// refusal.
+    func setLanguage(tag: LanguageTag) async throws
+}
+'''
+
+remaining_surfaces_example = '''
+// Sources/{swift_module_prefix}LendingApi/Surface/Desk.swift
+/// The desk surface: the loans issued and returned at the staff desk.
+public protocol Desk: Sendable {}
+
+// Sources/{swift_module_prefix}LendingApi/Surface/Receipts.swift
+/// The receipt surface: the receipts the desk issued and can reprint.
+public protocol Receipts: Sendable {}
+
+// Sources/{swift_module_prefix}LendingApi/Surface/Holds.swift
+/// The holds surface: the reservations waiting for a copy to come back.
+public protocol Holds: Sendable {}
+
+// Sources/{swift_module_prefix}LendingApi/Surface/CirculationSurface.swift
+import {swift_module_prefix}Kernel
+
+/// The circulation surface the error mapper extends.
+public protocol CirculationSurface: Sendable {
+    func placeHold(loanId: LoanId, until: Timestamp) async throws -> Receipt
+}
+
+// Sources/{swift_module_prefix}LendingApi/Surface/DefaultDesk.swift
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}SharedCoreApplication
+
+/// The default desk surface, a thin adapter over the desk service and the relay.
+package struct DefaultDesk: Desk {
+    /// Creates the surface from the graph's desk service and relay.
+    package init(service: DeskService, relay: CoreEventRelayService) {
+        // ...
+    }
+}
+
+// Sources/{swift_module_prefix}LendingApi/Surface/DefaultReceipts.swift
+import {swift_module_prefix}LendingApplication
+
+/// The default receipts surface, a thin adapter over the receipt service.
+package struct DefaultReceipts: Receipts {
+    /// Creates the surface from the graph's receipt service.
+    package init(service: ReceiptService) {
+        // ...
+    }
+}
+
+// Sources/{swift_module_prefix}LendingApi/Surface/DefaultFines.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}SharedCoreApplication
+
+/// The default fines surface: one read of the outstanding total and one settlement.
+package struct DefaultFines: Fines {
+    /// The handler that owns the settlement command.
+    package typealias Balance = @Sendable (MemberId) async -> Result<Money, ApplicationError>
+    package typealias Settle = @Sendable (FineId) async -> Result<ReceiptDto, ApplicationError>
+
+    private let balance: Balance
+    private let settleFine: Settle
+
+    package init(balance: @escaping Balance, settle: @escaping Settle) {
+        self.balance = balance
+        self.settleFine = settle
+    }
+
+    public func outstanding(for member: MemberId) async throws -> Money {
+        try await balance(member).mapError(LendingErrorMapper.toSdkError).get()
+    }
+
+    public func settle(fineID: FineId) async throws -> Receipt {
+        let dto = try await settleFine(fineID).mapError(LendingErrorMapper.toSdkError).get()
+        return DeskReceipt(
+            receiptNumber: dto.receiptNumber, loanId: dto.loanId, amount: dto.amount,
+            issuedAt: dto.issuedAt, correlationId: dto.correlationId
+        )
+    }
+}
+'''
+
+diagnostics_surface_example = '''
+// Sources/{swift_module_prefix}KioskApi/Surface/Diagnostics.swift
+// The public protocol only. DefaultDiagnostics.swift holds the default.
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+
+/// The diagnostics surface: the host's one redacted-log path.
+///
+/// Purpose: A host logs an entry into the SDK's ring buffer and exports the redacted bundle for a
+/// support report without naming an internal logger or a core type.
+///
+/// Threading: Every member is main-safe; the log write never blocks the caller.
+///
+/// Since: 1.0.0
+public protocol Diagnostics: Sendable {
+    /// Exports the redacted bundle: the core's export plus the Swift ring buffer.
+    func exportRedactedLogs() -> RedactedLogBundle
+
+    /// Adds one already-built host entry to the redacted ring buffer.
+    func log(_ entry: HostLogEntry)
+}
+'''
+
+[diagnostics_surface]
+note = """
+`Diagnostics` is the one public logging surface of the boundary target; a host calls `log` and
+reads the redacted buffer through the export the rule names. DefaultDiagnostics and the fake in
+the testing target satisfy the protocol.
+"""

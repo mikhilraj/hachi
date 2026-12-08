@@ -1,0 +1,140 @@
+# ============================================================
+# CROSS-CUTTING RULE: Structured concurrency
+# ============================================================
+# Applies to: every coroutine and every scope in kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.2, §5.4, §10 D8/D33; the source's async-patterns
+# analogue (replaced by this file and its two siblings). One SDK scope owns every coroutine;
+# nothing outlives `shutdown()`, and the one blocking bridge adapter is named.
+
+[metadata]
+rule_id = "structured-concurrency"
+category = "concurrency"
+severity = "error"
+applies_to = ["application", "infrastructure", "api", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "One SDK scope, children only, no GlobalScope, one sanctioned runBlocking"
+description = """
+`ScopePhase` creates the one SDK scope: `SupervisorJob() + Dispatchers.Default +
+CoroutineExceptionHandler + CoroutineName("{project}-sdk")`. The runtime's `SurfaceGates` also
+declares one process-lifetime `gateScope` (`SupervisorJob() + Dispatchers.Default +
+CoroutineName("{project}-sdk-gates")`) for the stable surface flows; `Bootstrap.shutdown`
+cancels the SDK scope, never `gateScope`, which ends only with the process. Every other
+coroutine is a child of the SDK scope or of a caller's scope. `GlobalScope`, `Thread`, an
+unstructured `async` outside a scope and a scope held by a domain object are violations.
+`runBlocking` appears exactly once: `UniffiDeviceControllerAdapter`, because the core calls from
+a `spawn_blocking` thread and the work must hop to the main thread. `shutdown()` cancels the
+scope, detaches components and closes the core.
+"""
+
+# ============================================================
+# SCOPE OWNERSHIP
+# ============================================================
+
+[scope]
+owner = ":sdk:runtime, bootstrap/ScopePhase.kt"
+job = "SupervisorJob()"
+dispatcher = "Dispatchers.Default (the scope's default; a use site names a dispatcher from SdkDispatchers)"
+name = "CoroutineName(\"{project}-sdk\")"
+handler = "CoroutineExceptionHandler: logs through SdkLog and reports through UncaughtExceptionReporter (no core telemetry export, L-26)"
+children = "every launched coroutine; a failed child does not cancel its siblings (SupervisorJob), and its exception reaches the handler"
+shutdown = """
+shutdown() cancels the scope, detaches the four components and closes the core; no coroutine on
+the SDK scope survives; gateScope ends only with the process.
+"""
+domain = "domain and application never create a scope; they take a CoroutineScope or a dispatcher by constructor injection"
+
+[rules]
+children_only = "launch/async inside the SDK scope or a caller's scope; an async is always awaited in the same scope"
+no_global = """
+no GlobalScope, no ad-hoc `CoroutineScope(Dispatchers.Default)` except the one gateScope, no
+`runBlocking` outside the one adapter.
+"""
+no_thread = "no Thread, no Executor, no HandlerThread: dispatchers are the mechanism"
+no_scope_in_value = "a value class, a data class or a domain type never holds a CoroutineScope or a Job"
+no_detached_work = "a fire-and-forget launch must be a child of the SDK scope and named in the wiring, never a local scope"
+cancellation = "cooperative: ensureActive() in every loop (AudioRecord.read, node traversal); withTimeout around every platform call that can hang"
+exception = "CancellationException is rethrown; a platform exception is caught at the adapter and becomes a PortError; the scope's handler logs the rest"
+
+[the_one_run_blocking]
+site = "android/sdk/shared/core/infrastructure/adapters/UniffiDeviceControllerAdapter.kt"
+why = "the core calls the device-control callback from a spawn_blocking thread; the work must hop to the main thread and the call must return inside CALLBACK_TIMEOUT_MS"
+shape = "runBlocking(dispatchers.callback) { withTimeout(CALLBACK_TIMEOUT_MS - CALLBACK_MARGIN_MS) { ... } }"
+never = "any other production runBlocking; Konsist fails one"
+test = "test code may use runBlocking/runTest; that is not production code"
+
+[bootstrap_phases]
+synchronous = ["ConfigPhase", "ObservabilityPhase", "ScopePhase", "ComponentsPhase"]
+asynchronous = ["KeystorePhase", "NativeLibraryPhase", "CorePhase"]
+rule = "initialize() is synchronous and returns only a synchronous failure; the asynchronous outcome is state: StateFlow<SdkState> (D33)"
+never = "initialize() blocks on the keystore unwrap or the core's create"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ GlobalScope.launch { core.flushNow() }
+❌ CoroutineScope(Dispatchers.IO).launch { service.readScreen() }
+❌ Thread { audioRecord.read(buffer, 0, buffer.size) }.start()
+❌ runBlocking { core.startRun(goal) }                 // outside the one adapter
+❌ class RunState(val scope: CoroutineScope)           // a value holding a scope
+"""
+
+good = """
+✅ // ScopePhase: the one scope
+✅ val scope = CoroutineScope(
+✅     SupervisorJob() + dispatchers.default +
+✅         CoroutineExceptionHandler { _, e -> reporter.report(e) } +
+✅         CoroutineName("{project}-sdk"),
+✅ )
+✅ // a child of the SDK scope, awaited in the same scope
+✅ scope.launch {
+✅     while (isActive) {
+✅         ensureActive()
+✅         val read = audioRecord.read(buffer, 0, buffer.size)
+✅         core.pushFrames(buffer.toFrames(read))
+✅     }
+✅ }
+✅ // shutdown: one cancellation point
+✅ fun shutdown() { scope.cancel(); components.detachAll(); core.close() }
+"""
+
+[examples.callback_adapter]
+code = """
+// UniffiDeviceControllerAdapter: the one sanctioned runBlocking.
+override fun readScreen(): ScreenTreeRecord = runBlocking(dispatchers.callback) {
+    withTimeoutOrNull(CoreConstants.CALLBACK_TIMEOUT_MS - CALLBACK_MARGIN_MS) {
+        when (val result = deviceController.readScreen()) {
+            is Outcome.Ok -> result.value.toRecord()
+            is Outcome.Err -> throw result.error.toKioskControllerException()
+        }
+    } ?: throw KioskControllerException.Interrupted()
+}
+// The body hops to the main thread inside deviceController.readScreen(); the adapter never
+// calls an exported method on this stack (rust-sdk would answer REENTRANT_CALL).
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every coroutine a child of the SDK scope or of a caller's scope?
+✅ Is GlobalScope absent, and is there no ad-hoc CoroutineScope?
+✅ Is runBlocking present only in UniffiDeviceControllerAdapter?
+✅ Is there no Thread, Executor or HandlerThread?
+✅ Does shutdown() cancel the scope and close the core?
+✅ Does every loop check ensureActive(), and every hanging platform call carry withTimeout?
+✅ Is a domain or value type free of a scope or Job?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]

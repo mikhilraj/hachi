@@ -1,0 +1,249 @@
+# ============================================================
+# CROSS-CUTTING RULE: Unidirectional Data Flow
+# ============================================================
+# Applies to: every Screen, Route and ViewModel of the app.
+# Source: kotlin-app.md §3.1, §4.1 (screens, state, viewmodels), §7.2
+# (unidirectional-data-flow); DECISIONS D7; _cross_target comment-structures.
+
+[metadata]
+rule_id = "unidirectional-data-flow"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation"]
+version = "1.0.0"
+
+[rule]
+name = "State flows down, events flow up; one-off effects are a channel with a contract"
+description = """
+A screen renders one UiState from a StateFlow and reports what the user did through onEvent(UiEvent).
+The composable never mutates state, never calls a surface and never holds a mutable value the
+ViewModel must observe. A one-off effect (a snackbar, a navigation, a hand-off) is not state: it
+travels on a Channel(BUFFERED) exposed as receiveAsFlow(), a documented deviation from "events as
+state" (D7), and the Route collects it once under repeatOnLifecycle(STARTED). The contract is
+narrow on purpose: an effect carries nothing the user must still see after process death.
+"""
+
+# ============================================================
+# THE CONTRACT
+# ============================================================
+
+[state]
+down = "the ViewModel exposes uiState: StateFlow<{Screen}UiState>, built with stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial)."
+render = "the Screen takes uiState: {Screen}UiState as a value; it never takes the ViewModel."
+initial = "the UiState has a named Initial (or Loading) default; a screen never starts from null."
+immutable = "@Immutable on the UiState and its variants; collections ImmutableList/ImmutableMap."
+no_mutation = "a composable never writes to the UiState, a mutable holder the ViewModel reads, or a var it received."
+local_ui = "scroll position, an expanded flag and an animation are local UI state (remember/rememberSaveable), not the screen's UiState, when no ViewModel decision depends on them (state-hoisting.toml)."
+
+[events]
+up = "the Screen reports user intent through onEvent: (UiEvent) -> Unit; the ViewModel has one onEvent that handles the sealed UiEvent exhaustively."
+intent = "an event is the user's action (ApproveClicked, AmountChanged, QuestionAnswered), not a command (DoApprove, SetAmount)."
+payload = "an event carries what the user produced (a String, a Boolean, a kernel id) or nothing."
+no_viewmodel_call = "a component never receives the ViewModel: it takes data and callbacks, so it is previewable and testable."
+
+[effects]
+mechanism = "Channel<{Screen}UiEffect>(Channel.BUFFERED) + receiveAsFlow() in the ViewModel; the Route collects it."
+deviation = "D7 records this as the one documented deviation from 'events as state': a buffered channel gives exactly-once delivery to the current collector, which a StateFlow does not."
+collector = "exactly one collector, in the Route, inside repeatOnLifecycle(Lifecycle.State.STARTED) (or a LaunchedEffect that follows it); a second collector would split the effects."
+contents = "transient messages (ShowMessage(UiText)), immediate navigation (NavigateBack), a hand-off (OpenCheckout(handoff)), a link (OpenLink(url)) and the SDK's settings Intent (OpenSystemSettings(intent))."
+never = ["a value the user must see after process death (that is state)", "a decision the ViewModel must retry (that is state + a call)", "a UiState field duplicated as an effect", "an effect collected from the Screen or a component", "a SharedFlow with replay for a message"]
+
+# ============================================================
+# THE ROUTE AND THE SCREEN
+# ============================================================
+
+[route_and_screen]
+route = "the Route is the only stateful composable: hiltViewModel, collectAsStateWithLifecycle, the effect collector, the launchers, the navigation callbacks and SecureScreen where D19/D40 asks."
+screen = "the Screen is stateless: uiState, onEvent and the callbacks it needs; every state variant has a preview."
+split = "a Route does not render layout beyond the effect wiring and a theme wrapper; a Screen does not collect a flow or launch a coroutine."
+preview = "a preview and a screenshot test render the Screen with a sample UiState; they never construct a ViewModel."
+
+# ============================================================
+# WHAT GOES WRONG
+# ============================================================
+
+[anti_patterns]
+two_way = "a StateFlow the Screen can write (a MutableStateFlow exposed) : the ViewModel has no single entry point."
+effect_as_state = "a message: String? field cleared after showing: it is lost on process death, re-shown on rotation, and racy with a second message."
+viewmodel_in_screen = "a Screen taking the ViewModel or a surface: it cannot be previewed and its test needs Hilt."
+mutable_param = "a Screen taking a mutable list or a var: recomposition cannot see the change."
+collect_in_component = "a component collecting the effect flow: two collectors, one effect each, or one effect lost."
+debounce_in_screen = "a debounce or a delayed job in a composable: it dies with recomposition; it belongs to the ViewModel (input-validation.toml [timing])."
+navigation_in_screen = "a Screen calling the nav controller: the Route receives the callbacks and the nav host owns the stack (module-communication.toml)."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+konsist = "the PlacementTest checks that a Screen has no ViewModel parameter and no surface import, that a ViewModel exposes a StateFlow, and that the effect channel is the only non-State flow."
+review = "a new effect is justified against [effects] never; a new state field is justified against [state] no_mutation."
+ui_tests = "a Screen test renders the stateless Screen and sends events through a lambda; a ViewModel test collects effects with Turbine (viewmodel-tests.toml)."
+scan = "grep -rn 'MutableStateFlow' android/feature/*/presentation/screens --include=*.kt: must be empty."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is the flow one-way?"
+check = """
+✅ The Screen takes uiState and onEvent; the Route owns hiltViewModel and the effect collector
+✅ The ViewModel exposes StateFlow<UiState> with stateIn(WhileSubscribed(5_000)) and a named Initial
+✅ The UiState is @Immutable with ImmutableList collections; a composable never writes to it
+✅ A one-off effect is a Channel(BUFFERED) + receiveAsFlow(), collected once under repeatOnLifecycle(STARTED)
+✅ An effect is a transient message, immediate navigation or a hand-off, never something to survive process death
+✅ Local UI state (scroll, expanded) is remember/rememberSaveable, not the screen UiState
+✅ The Screen has no ViewModel, no surface, no nav controller and no coroutine
+❌ Never: a message field cleared after showing, a MutableStateFlow exposed, a second effect collector
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+@HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
+internal class RenewalDetailViewModel @AssistedInject constructor(
+    @Assisted approvalId: String,
+    private val agent: Circulation,
+    private val mapper: RenewalUiMapper,
+    private val errorMessages: ErrorMessageMapper,
+    private val logger: Logger,
+) : ViewModel() {
+
+    @AssistedFactory
+    internal interface Factory {
+        fun create(approvalId: String): RenewalDetailViewModel
+    }
+
+    private val approvalId: ApprovalId = ApprovalId(approvalId)
+
+    private val contentState =
+        MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+    private val submitting = MutableStateFlow(false)
+
+    val uiState: StateFlow<RenewalDetailUiState> = combine(contentState, submitting) {
+            state,
+            submitting,
+        ->
+        state.withSubmitting(submitting)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        RenewalDetailUiState.Loading,
+    )
+
+    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+
+    fun onEvent(event: RenewalDetailUiEvent) {
+        when (event) {
+            RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
+            RenewalDetailUiEvent.HoldConfirmed -> confirm()
+            RenewalDetailUiEvent.DenyClicked -> deny()
+            RenewalDetailUiEvent.RetryClicked -> observe()
+        }
+    }
+
+    private fun markReviewed() {
+        contentState.update { state -> state.withReviewed() }
+    }
+
+    private fun confirm() {
+        if (!submitting.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                when (val result = agent.approveStep(approvalId)) {
+                    is Outcome.Ok -> {
+                        val handoff = result.value.handoff
+                        if (handoff != null) {
+                            _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
+                        } else {
+                            _effects.send(RenewalDetailUiEffect.NavigateBack)
+                        }
+                    }
+                    is Outcome.Err -> contentState.update { state ->
+                        state.withError(errorMessages.toUiText(result.error))
+                    }
+                }
+            } finally {
+                submitting.value = false
+            }
+        }
+    }
+
+    private fun deny() {
+        if (!submitting.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                when (val result = agent.denyStep(approvalId)) {
+                    is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+                    is Outcome.Err -> contentState.update { state ->
+                        state.withError(errorMessages.toUiText(result.error))
+                    }
+                }
+            } finally {
+                submitting.value = false
+            }
+        }
+    }
+}
+
+// The Route is the one stateful composable and the one effect collector.
+@Composable
+internal fun RenewalDetailRoute(
+    approvalId: ApprovalId,
+    onNavigateBack: () -> Unit,
+    onNavigateToLoan: (LoanId) -> Unit,
+    viewModel: RenewalDetailViewModel = hiltViewModel<
+        RenewalDetailViewModel,
+        RenewalDetailViewModel.Factory,
+        >(creationCallback = { factory -> factory.create(approvalId.value) }),
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val checkoutLauncher = rememberCheckoutLauncher()
+    val linkLauncher = rememberLinkLauncher()
+    val settingsLauncher = rememberSystemSettingsLauncher()
+    ObserveEffects(viewModel.effects) { effect ->
+        when (effect) {
+            RenewalDetailUiEffect.NavigateBack -> onNavigateBack()
+            // the shell's snackbar host shows it
+            is RenewalDetailUiEffect.ShowMessage -> Unit
+            is RenewalDetailUiEffect.OpenCheckout ->
+                checkoutLauncher.launch(effect.handoff)
+            is RenewalDetailUiEffect.OpenLink -> linkLauncher.launch(effect.url)
+            is RenewalDetailUiEffect.OpenSystemSettings ->
+                settingsLauncher.launch(effect.intent)
+        }
+    }
+    SecureScreen {
+        RenewalDetailScreen(
+            uiState = state,
+            onEvent = viewModel::onEvent,
+            onNavigateToLoan = onNavigateToLoan,
+        )
+    }
+}
+
+// The Screen is stateless: a value in, an event out.
+@Composable
+internal fun RenewalDetailScreen(
+    uiState: RenewalDetailUiState,
+    onEvent: (RenewalDetailUiEvent) -> Unit,
+    onNavigateToLoan: (LoanId) -> Unit,
+    modifier: Modifier = Modifier,
+) { /* ... */ }
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]

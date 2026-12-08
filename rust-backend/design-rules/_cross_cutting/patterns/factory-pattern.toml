@@ -1,0 +1,480 @@
+[metadata]
+rule_id = "factory-pattern"
+category = "patterns"
+description = "When and how to use Factory pattern in Clean Architecture"
+
+[when_to_use]
+use_factory_when = """
+✅ Object creation has complex logic
+✅ Creation requires external dependencies (repos, services)
+✅ Creation varies based on runtime conditions
+✅ Need to hide implementation details from caller
+✅ Creating domain objects from infrastructure data (persistence models)
+✅ Creating DTOs from domain objects
+"""
+
+do_not_use_when = """
+❌ Simple construction with no logic (use constructor or builder)
+❌ Only one way to create the object
+❌ No external dependencies needed
+"""
+
+[factory_types]
+
+domain_factory_trait = """
+// Domain layer defines the contract
+// crates/lending/domain/src/interfaces/business_factories/loan_factory.rs
+use shared_kernel_domain::{Timestamp, UserId};
+
+use crate::errors::LoanError;
+use crate::models::aggregates::Loan;
+use crate::models::types::identifiers::LoanId;
+use crate::models::value_objects::LoanDraft;
+
+pub trait LoanFactory: Send + Sync {
+    // A complete loan from a finished draft, under the id and time the caller passes in
+    fn create_from_draft(
+        &self,
+        id: LoanId,
+        draft: LoanDraft,
+        now: Timestamp,
+    ) -> Result<Loan, LoanError>;
+
+    // An empty draft: its own type and state, because a Loan always has at least one item
+    fn create_draft(&self, user_id: UserId) -> LoanDraft;
+}
+
+✅ Interface in crates/{module}/domain/src/interfaces/business_factories/
+✅ Async (RPITIT + Send) only if construction needs external data; this pair is sync
+✅ Returns Result<_, {Aggregate}Error>
+"""
+
+application_factory_impl = """
+// Application layer implements domain factory
+// crates/lending/application/src/transformation/factories/loan_factory_impl.rs
+use lending_domain::errors::LoanError;
+use lending_domain::interfaces::business_factories::LoanFactory;
+use lending_domain::interfaces::services::FineCalculationService;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::types::identifiers::LoanId;
+use lending_domain::models::value_objects::LoanDraft;
+use shared_kernel_domain::{Timestamp, UserId};
+
+// Generic dependencies: RPITIT traits are not object-safe (no Arc<dyn ...>).
+// The caller mints LoanId via IdFactory and reads Timestamp via Clock, then passes them in.
+pub struct LoanFactoryImpl<P>
+where
+    P: FineCalculationService,
+{
+    fine_calculation: P,
+}
+
+impl<P> LoanFactoryImpl<P>
+where
+    P: FineCalculationService,
+{
+    pub fn new(fine_calculation: P) -> Self {
+        Self { fine_calculation }
+    }
+}
+
+impl<P> LoanFactory for LoanFactoryImpl<P>
+where
+    P: FineCalculationService,
+{
+    fn create_from_draft(
+        &self,
+        id: LoanId,
+        draft: LoanDraft,
+        now: Timestamp,
+    ) -> Result<Loan, LoanError> {
+        // 1. The aggregate's one validated constructor applies the item, cap and total rules
+        //    to the draft's items and keeps its note.
+        let (user_id, items, note) = draft.into_parts();
+        let loan = Loan::new(id, user_id, items, note, now)?;
+
+        // 2. The calculation service reads the whole aggregate; it refuses a negative total
+        //    before the new loan leaves the factory.
+        self.fine_calculation.calculate_loan_fine(&loan)?;
+
+        Ok(loan)
+    }
+
+    fn create_draft(&self, user_id: UserId) -> LoanDraft {
+        // An empty draft: no items and no note yet, never an empty Loan
+        LoanDraft::new(user_id)
+    }
+}
+
+✅ Implementation in crates/{module}/application/src/transformation/factories/
+✅ Can depend on repositories and services (as generics)
+✅ Ids from IdFactory, time from Clock - never generated inside the domain
+✅ Encapsulates complex creation logic
+"""
+
+dto_factory = """
+// Application layer DTO factories
+// crates/lending/application/src/transformation/factories/loan_dto_factory.rs
+use lending_domain::models::aggregates::Loan;
+
+use crate::dtos::LoanDto;
+use crate::transformation::mappers::LoanMapper;
+
+pub struct LoanDtoFactory;
+
+impl LoanDtoFactory {
+    // The one LoanDto (application/dtos.toml [example]) has one producer, LoanMapper::to_dto:
+    // the factory delegates instead of building a second field list that could drift from it
+    pub fn from_domain(loan: &Loan) -> LoanDto {
+        LoanMapper::new().to_dto(loan)
+    }
+}
+
+✅ Stateless (no dependencies)
+✅ Pure transformation
+✅ In crates/{module}/application/src/transformation/factories/
+✅ HTTP response shapes are built in presentation from the DTO (not here)
+"""
+
+infrastructure_factory = """
+// Infrastructure layer factories for persistence
+// crates/lending/infrastructure/src/services/factories/loan_persistence_factory.rs
+use lending_domain::errors::RepositoryError;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::entities::LoanItem;
+use lending_domain::models::types::enums::{LoanKind, LoanStatus};
+use lending_domain::models::types::identifiers::{BookId, ItemId, LoanId};
+use lending_domain::models::types::primitives::Copies;
+use shared_kernel_domain::{Currency, Money, Timestamp, UserId};
+use shared_observability_infrastructure::tracing;
+
+use crate::constants::{LOG_LOAN_ROW_UNREADABLE, LOG_LOAN_VERSION_OUT_OF_RANGE};
+use crate::models::persistence::{LoanLineModel, LoanPersistenceModel};
+
+pub struct LoanPersistenceFactory;
+
+/// A row the domain cannot read is a storage fault: logged here, reported as the port error.
+fn unreadable() -> RepositoryError {
+    tracing::error!("{}", LOG_LOAN_ROW_UNREADABLE);
+    RepositoryError::Unavailable
+}
+
+impl LoanPersistenceFactory {
+    // Flattens the root for the loans row; the owner is the principal the save is scoped to
+    pub fn to_persistence(
+        owner: UserId,
+        loan: &Loan,
+    ) -> Result<LoanPersistenceModel, RepositoryError> {
+        let version = i64::try_from(loan.version()).map_err(|_| {
+            tracing::error!("{}", LOG_LOAN_VERSION_OUT_OF_RANGE);
+            RepositoryError::Unavailable
+        })?;
+        Ok(LoanPersistenceModel {
+            id: shared_id_infrastructure::to_uuid(*loan.id().as_bytes()),
+            account_id: shared_id_infrastructure::to_uuid(*owner.as_bytes()),
+            kind: loan.kind().as_str().to_string(),
+            title: loan.title().to_string(),
+            note: loan.note().map(str::to_string),
+            status: loan.status().as_str().to_string(),
+            cancellation_reason: loan.cancellation_reason().map(str::to_string),
+            version,
+            created_at_ms: loan.created_at().as_unix_millis(),
+            updated_at_ms: loan.updated_at().as_unix_millis(),
+        })
+    }
+
+    // One loan_lines row back into the typed entity: ids, the copies through Copies::new and
+    // the fine through Money::new in the currency stored beside it (persistence.toml
+    // money_columns), never an assumed default
+    pub fn item_from_persistence(line: LoanLineModel) -> Result<LoanItem, RepositoryError> {
+        let copies = u32::try_from(line.copies)
+            .ok()
+            .and_then(|copies| Copies::new(copies).ok())
+            .ok_or_else(unreadable)?;
+        let currency = Currency::parse(&line.fine_currency).ok_or_else(unreadable)?;
+        let fine_amount = Money::new(line.fine_amount_minor, currency).map_err(|_| unreadable())?;
+        Ok(LoanItem::new(
+            ItemId::from_bytes(shared_id_infrastructure::from_uuid(line.id)),
+            BookId::from_bytes(shared_id_infrastructure::from_uuid(line.book_id)),
+            copies,
+            fine_amount,
+        ))
+    }
+
+    // The loans row plus its typed lines back into the aggregate; Loan::reconstitute re-derives
+    // the total and refuses a row the domain cannot hold
+    pub fn from_persistence(
+        model: LoanPersistenceModel,
+        lines: Vec<LoanItem>,
+    ) -> Result<Loan, RepositoryError> {
+        let kind = LoanKind::parse(&model.kind).ok_or_else(unreadable)?;
+        let status = LoanStatus::parse(&model.status).ok_or_else(unreadable)?;
+        let version = u64::try_from(model.version).map_err(|_| unreadable())?;
+        Loan::reconstitute(
+            LoanId::from_bytes(shared_id_infrastructure::from_uuid(model.id)),
+            UserId::from_bytes(shared_id_infrastructure::from_uuid(model.account_id)),
+            kind,
+            model.title,
+            status,
+            lines,
+            model.note,
+            model.cancellation_reason,
+            version,
+            Timestamp::from_unix_millis(model.created_at_ms),
+            Timestamp::from_unix_millis(model.updated_at_ms),
+        )
+        .map_err(|_| unreadable())
+    }
+}
+
+✅ In crates/{module}/infrastructure/src/services/factories/
+✅ Handles domain ↔ persistence transformation
+✅ uuid reached only through shared_id_infrastructure helpers
+✅ Failures surface as RepositoryError (no technical text)
+"""
+
+[layer_specific_rules]
+
+domain_layer = """
+Domain layer:
+✅ Defines factory TRAITS (contracts)
+✅ No implementations (except simple associated functions on aggregates)
+❌ No external dependencies
+
+// crates/lending/domain/src/interfaces/business_factories/
+pub trait LoanFactory { /* ... */ }
+pub trait ReturnFactory { /* ... */ }
+"""
+
+application_layer = """
+Application layer:
+✅ Implements domain factory traits
+✅ Can inject repositories and services
+✅ Contains complex creation orchestration
+✅ DTO factories (domain → DTO)
+
+// crates/lending/application/src/transformation/factories/
+pub struct LoanFactoryImpl<P> { /* ... */ }
+pub struct LoanDtoFactory { /* ... */ }
+"""
+
+infrastructure_layer = """
+Infrastructure layer:
+✅ Factories for persistence transformation
+✅ Factories for external API clients
+❌ Should NOT implement domain factory traits (that's application's job)
+
+// crates/lending/infrastructure/src/services/factories/
+pub struct LoanPersistenceFactory { /* ... */ }
+pub struct FinePaymentClientFactory { /* ... */ }
+"""
+
+presentation_layer = """
+Presentation layer:
+✅ Response construction (DTO → API response) in responses/
+❌ Should NOT create domain objects directly
+
+// crates/lending/presentation/src/responses/responses/loan_response.rs: the module's wrapper over
+// the wire LoanResponse, projected from the one LoanDto (responses/responses.toml [example])
+impl From<LoanDto> for LoanResponse {
+    fn from(loan: LoanDto) -> Self { /* ... */ }
+}
+"""
+
+[dependency_injection]
+
+registering_factories = """
+// Composition root: per-module wiring in the root package's src/server/
+// src/server/loan_wiring.rs
+
+let fine_calculation = FineCalculationServiceImpl::new();
+
+let loan_factory = LoanFactoryImpl::new(fine_calculation);
+
+// Inject into handlers (generic parameters are inferred)
+let create_loan_handler = CreateLoanHandler::new(
+    PgLoanRepository::new(db_pool.clone()),
+    loan_factory,  // ← Factory injected
+    event_bus,
+    UuidIdFactory,
+    SystemClock,
+);
+
+// UuidIdFactory (shared_id_infrastructure) and SystemClock (shared_time_infrastructure) come from
+// the only crates that implement the kernel's IdFactory and Clock contracts.
+"""
+
+[advanced_patterns]
+
+abstract_factory = """
+// When you need to create families of related objects.
+// RPITIT factory traits are not object-safe, so the family uses associated types:
+
+pub trait DomainFactorySet {
+    type Loans: LoanFactory;
+    type Returns: ReturnFactory;
+
+    fn loan_factory(&self) -> &Self::Loans;
+    fn return_factory(&self) -> &Self::Returns;
+}
+
+pub struct DefaultFactorySet<O: LoanFactory, R: ReturnFactory> {
+    loan_factory: O,
+    return_factory: R,
+}
+
+impl<O: LoanFactory, R: ReturnFactory> DomainFactorySet for DefaultFactorySet<O, R> {
+    type Loans = O;
+    type Returns = R;
+
+    fn loan_factory(&self) -> &O {
+        &self.loan_factory
+    }
+
+    fn return_factory(&self) -> &R {
+        &self.return_factory
+    }
+}
+"""
+
+factory_method_on_aggregate = """
+// Simple factory methods directly on aggregates (no external dependencies)
+
+impl Loan {
+    // Factory methods for the common creation scenario: an empty draft is a LoanDraft, never an
+    // empty Loan, and a finished draft becomes a Loan through Loan::new (id and time passed in)
+    pub fn create_draft(user_id: UserId) -> LoanDraft {
+        LoanDraft::new(user_id)
+    }
+
+    pub fn create_from_draft(
+        id: LoanId,
+        draft: LoanDraft,
+        now: Timestamp,
+    ) -> Result<Self, LoanError> {
+        let (user_id, items, note) = draft.into_parts();
+        Self::new(id, user_id, items, note, now)
+    }
+
+    // Factory method for reconstitution (event sourcing)
+    pub fn reconstitute_from(
+        id: LoanId,
+        events: Vec<LoanEvent>,
+    ) -> Result<Self, LoanError> {
+        let mut loan = Self::empty(id);
+        for event in events {
+            loan.apply_event(event)?;
+        }
+        Ok(loan)
+    }
+}
+
+✅ Use for simple creation (no external dependencies)
+✅ Keep in same file as aggregate
+❌ Don't use if needs repos/services (use factory trait instead)
+❌ Don't read the clock or generate ids here (take Timestamp / Id parameters)
+"""
+
+[best_practices]
+
+naming_conventions = """
+✅ Trait: LoanFactory (in crates/{module}/domain/src/interfaces/business_factories/)
+✅ Implementation: LoanFactoryImpl (in crates/{module}/application/src/transformation/factories/)
+✅ DTO factory: LoanDtoFactory (in crates/{module}/application/src/transformation/factories/)
+✅ Persistence factory: LoanPersistenceFactory (in crates/{module}/infrastructure/src/services/factories/)
+"""
+
+factory_should_not = """
+❌ Validate business rules (that's aggregate's job in constructor)
+❌ Save to database (use repository after factory creates object)
+❌ Publish events (aggregate publishes events)
+❌ Orchestrate multi-aggregate creation (use application service)
+
+Factory's job: Create valid object, nothing more
+"""
+
+testing_factories = """
+// Test factories for easy test data creation
+#[cfg(test)]
+pub mod test_factories {
+    pub struct LoanTestFactory;
+
+    impl LoanTestFactory {
+        pub fn create_valid_loan() -> Loan {
+            Loan::create(
+                LoanId::from_bytes([1; 16]),
+                UserId::from_bytes([2; 16]),
+                vec![LoanItem::test_default()],
+                Address::test_default(),
+                Timestamp::from_unix_millis(0),
+            ).unwrap()
+        }
+
+        pub fn create_loan_with_status(status: LoanStatus) -> Loan {
+            let mut loan = Self::create_valid_loan();
+            loan.set_status(status);
+            loan
+        }
+    }
+}
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Factory doing too much (violates SRP)
+
+impl LoanFactory for LoanFactoryImpl {
+    async fn create_and_save(&self, data: CreateLoanData) -> Result<LoanId, ApplicationError> {
+        let loan = self.create(data)?;
+        self.repo.save(&loan).await?;  // ❌ Repository concern!
+        self.event_bus.publish(LoanCreated::from(&loan)).await?;  // ❌ Event concern!
+        Ok(loan.id())
+    }
+}
+
+✅ Factory should only CREATE, not save or publish
+"""
+
+anti_pattern_2 = """
+❌ God factory (creates everything)
+
+pub struct UniversalFactory {
+    // Dependencies for 20 different types
+}
+
+impl UniversalFactory {
+    pub fn create_loan(...) { }
+    pub fn register_account(...) { }
+    pub fn create_service(...) { }
+    // ... 17 more methods
+}
+
+✅ One factory per aggregate type
+"""
+
+anti_pattern_3 = """
+❌ Factory in wrong layer
+
+// crates/lending/domain/src/models/aggregates/loan_factory.rs
+pub struct LoanFactory<R: BookRepository> {
+    books: R,  // ❌ Domain can't hold repository implementations!
+}
+
+✅ Factory TRAIT in domain (interfaces/business_factories/), IMPL in application
+"""
+
+[quick_checklist]
+checklist = """
+When implementing a factory:
+□ Creation logic is non-trivial?
+□ Trait in crates/{module}/domain/src/interfaces/business_factories/?
+□ Implementation in crates/{module}/application/src/transformation/factories/?
+□ Async trait methods use RPITIT (no async-trait), dependencies are generics?
+□ Ids via IdFactory, time via Clock (never generated inside the factory's domain types)?
+□ Factory is stateless or has only read-only dependencies?
+□ Returns Result with the aggregate's typed error?
+□ Factory does NOT save/publish/orchestrate?
+□ Injected via dependency injection (composition root)?
+□ Named with "Factory" suffix?
+"""

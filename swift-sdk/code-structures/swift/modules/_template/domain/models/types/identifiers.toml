@@ -1,0 +1,440 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "identifiers"
+layer = "domain"
+description = '''
+Kernel-only typed identifiers: `struct {Type}Id: Sendable, Hashable, RawRepresentable`, one per id the core mints. The set belongs to the kernel - `LoanId`, `MemberId`, `ApprovalId`, `FineId`, `DeskId`, `DeskItemId`, `ReceiptId`, `ItemId` - and a module that needs another one asks the kernel to add it, because the core's record must already carry it before a client can name it. A module never mints an id and never declares one of its own: the core is the only factory, and a device cannot know whether an id exists, so the kernel validates shape only and leaves existence to the core.
+
+The wrapper exists to stop an id of one kind reaching a method of another. A raw `String` crosses the bridge, the record mapper and the use-case boundary without complaint, so a hold id can be handed to `renew(loan:)` and the mistake only surfaces as a missing row. The distinct struct makes that a compile error. It also gives one place to decide whether an id may be printed: a loan or receipt reference is safe in a log line, a member or device value is not, and the type says which is which before the first `print` is written.
+'''
+swift_type = "struct"
+file_pattern = "{Type}Id.swift"
+kernel_only = true
+id_shape = "1 to 64 characters after trimming; the core's spelling, never re-derived on the device"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+[template]
+visibility = "public"
+declaration = "struct"
+name_pattern = "{Type}Id"
+body = '''
+public struct {Type}Id: Sendable, Hashable, RawRepresentable {
+    /// The text the core minted; never derived on the device.
+    public let rawValue: String
+
+    /// Parses id text; the kernel is the only validating parser.
+    public init(validating text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= KernelConstants.maxIdentifierLength else {
+            throw KernelError.invalidIdentifier
+        }
+        self.rawValue = trimmed
+    }
+
+    /// The RawRepresentable form, kept for generic code and the bridge mapper.
+    public init?(rawValue: String) {
+        guard let parsed = try? Self(validating: rawValue) else { return nil }
+        self = parsed
+    }
+
+    /// Wraps a value the core already validated; accessible across package targets for the bridge
+    /// only.
+    package init(unchecked rawValue: String) { self.rawValue = rawValue }
+}
+'''
+notes = '''
+One stored `let` and three initialisers: the throwing parser the kernel calls, the failable `RawRepresentable` requirement, and the `package` unchecked path for the bridge (`SharedCoreInfrastructure`). The type is declared in the kernel only, so a module cannot re-declare it, and it is `public` because a feature target names it in a signature even though it can never build one.
+
+The failable form forwards to the throwing one, so the guard exists once and `nil` is never a domain value: the bridge mapper turns `nil` straight back into `KernelError.invalidIdentifier`. The unchecked path performs no trim and no length check, and it is `package`, so `SharedCoreInfrastructure` can construct validated ids across targets while no external host can call it. A `typealias` would erase the distinction between two ids, and a class would add identity and a heap allocation to a value the core already owns.
+'''
+
+[conformances]
+required = ["Sendable", "Hashable", "RawRepresentable"]
+conditional = ["CustomStringConvertible"]
+notes = '''
+`Sendable`, `Hashable` and `RawRepresentable` on every id. `Sendable` holds because the only stored property is an immutable `String`, so an id crosses an actor boundary or a `Task` without a wrapper. `Hashable` is synthesised from `rawValue`, which makes two ids of the same type equal exactly when the core's text is equal; it also makes an id usable as a dictionary key when a screen groups rows by loan.
+
+`RawRepresentable` gives the `rawValue` label the record mapper reads and the failable initialiser generic code asks for. `CustomStringConvertible` is conditional: added where the id is safe to print, omitted for an id that embeds a member, a device or a contact value. A printed id that names a person is a privacy leak that no later redaction can undo, so the default is silence.
+
+No `Codable` and no `CodingKeys`: an id becomes a `String` only in the bridge's record mapper, never by a synthesiser on the domain type. No `Comparable`: an id has no meaningful order, and a list is ordered by the core's order or by the desk's own sort key.
+'''
+
+[properties]
+default_visibility = "public"
+val_only = true
+constructor_properties = true
+notes = '''
+One property, `rawValue`, a `String` the core minted. It is `public let` so a caller can read and print it, and it is immutable so no caller can edit an id in place. There is no `id`, `value` or `uuid` alias: one spelling keeps the mapper and the tests honest.
+
+No `nil` sentinel and no `empty` static: a missing id is an `{Type}Id?` at the call site, never a magic `""` that the next guard forgets to check. No cached hash, no derived display text and no formatted reference - a receipt number shown to a reader is the desk's formatting decision, not the id's.
+'''
+
+[methods]
+
+notes = '''
+`init(validating:)` throwing, `init(rawValue:)` failable for the protocol, `package init(unchecked:)` for the bridge, and `var description` only where the id is safe to print. There is no `mint`, `generate` or `random` member on any id: a client that could mint one could invent an id the core has never seen. The kernel has no companion object and no static factory namespace, so the throwing parser is an initialiser rather than a factory method; that is the one place the Swift shape differs from a language with companion objects.
+'''
+
+[[methods.common]]
+name = "init(validating:)"
+signature = "public init(validating text: String) throws"
+returns = "{Type}Id"
+description = '''
+Trims surrounding whitespace, rejects empty and over-long text with `KernelError.invalidIdentifier`, and stores the rest. It validates shape only: it does not check that the id exists, that it belongs to the signed-in member, or that it names the kind the record claims, because those are the core's facts and a device cannot know them.
+
+Throwing rather than returning `nil` is deliberate. A malformed record must fail at the bridge with a reason and a log line, not disappear as a silently skipped row; the failable form exists only to satisfy `RawRepresentable` and is converted straight back to the error by the mapper.
+'''
+
+[[methods.common]]
+name = "init(rawValue:)"
+signature = "public init?(rawValue: String)"
+returns = "{Type}Id?"
+description = '''
+The `RawRepresentable` requirement, kept so generic code and the bridge's record mapper can build an id through the protocol. It forwards to `init(validating:)`, so the trim and the length guard are written once and the two paths cannot drift.
+
+`nil` is not a domain value. The mapper turns it into `KernelError.invalidIdentifier` before a use case sees the record, and a test that builds an id from bad text asserts the error, never the absence.
+'''
+
+[[methods.common]]
+name = "init(unchecked:)"
+signature = "package init(unchecked rawValue: String)"
+returns = "{Type}Id"
+description = '''
+The bridge's path for a value the core validated in the same call: no trim, no length check, no throw. It is `package`, so `SharedCoreInfrastructure` can reach it across targets while no host outside the SwiftPM package can see it. Every call site is a place where dropping the guard is justified by the record having been produced by the core moments earlier.
+
+It is not a shortcut for tests. A test builds ids through `init(validating:)` so the test proves the public parser, and a test that needs the unchecked path is a sign the fixture is bypassing the contract it claims to exercise.
+'''
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = []
+
+[imports.rules]
+notes = '''
+No first-party import in a kernel id file: `KernelError` is in the same module, so importing it would be a cycle and a build error. Foundation is imported only for the whitespace trim; an id file that does not trim needs no import at all.
+
+Never import the bridge, a feature module or a wire-contract type here. The id is the innermost domain value, and an id file that reaches outward makes the kernel depend on the layer that is supposed to depend on it.
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/domain/models/types/identifiers.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/domain/models/types/identifiers/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "struct", "extension", "method", "property"]
+notes = '''
+`struct.toml` for the type, `property.toml` for `rawValue`, `method.toml` for each initialiser, and `file.toml` for the header that names the id's role. An extension that adds `CustomStringConvertible` takes `extension.toml`, and its `description` takes `method.toml` like any other member.
+
+An id file has no variant element: an id has no cases, so there is no enum-case block and no switch to document. The `Purpose` paragraph names the two or three places the id travels; `Invariants` states the length rule; `Recovery Guidance` says that bad text is an internal mapping failure, never a user error.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}Kernel/Models/Types/Identifiers/LoanId.swift
+//
+// LoanId: the identity of one loan the desk has on the counter.
+//
+// Provides:
+// - One type for every place a loan is named: the loan row, the renewal, the hold queue,
+//   the fine and the receipt line
+// - A parse that rejects empty and over-long text before a use case sees it
+// - No minting: the core creates the id and the kernel only carries it
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import Foundation
+
+/// The identity of a loan, minted by the core.
+///
+/// Purpose: Keeps a loan reference from travelling as a bare `String` through the loan row,
+/// the renewal request, the hold queue, the fine alert and the receipt, where a hold id or a
+/// desk item id could be passed by mistake.
+///
+/// Invariants:
+/// - The text is 1 to 64 characters after trimming and is never empty
+/// - The text is exactly what the core's record carries; the kernel never rewrites it
+///
+/// Note: A module receives a loan id from a use case and never builds one from a display
+/// string, so the parser runs once, at the edge where a record becomes a domain value.
+///
+/// Since: 1.0.0
+public struct LoanId: Sendable, Hashable, RawRepresentable {
+    /// The text the core minted; never derived on the device.
+    public let rawValue: String
+
+    /// Parses loan id text.
+    ///
+    /// Parameters:
+    /// - `text`: the text from the core's record or from a desk scan.
+    ///
+    /// Throws: `KernelError.invalidIdentifier` when the text is empty or longer than
+    /// `KernelConstants.maxIdentifierLength`.
+    public init(validating text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= KernelConstants.maxIdentifierLength else {
+            throw KernelError.invalidIdentifier
+        }
+        self.rawValue = trimmed
+    }
+
+    /// The RawRepresentable form, kept for generic code and the bridge mapper.
+    public init?(rawValue: String) {
+        guard let parsed = try? LoanId(validating: rawValue) else { return nil }
+        self = parsed
+    }
+
+    /// Wraps a value the core already validated.
+    package init(unchecked rawValue: String) { self.rawValue = rawValue }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Types/Identifiers/ReceiptId.swift
+import Foundation
+
+//
+// ReceiptId: the identity of one receipt the desk printed for a fine payment.
+// A receipt id is safe to print, so it is the one id that adds CustomStringConvertible.
+
+/// The identity of a receipt, minted by the core when a fine is paid at the desk.
+///
+/// Purpose: Names the printed receipt that a member shows at the counter. The fine itself is
+/// carried as an integer number of pence - 4500 pence is 45 pounds - and the receipt id is
+/// what a dispute quotes, never the amount alone.
+///
+/// Since: 1.0.0
+public struct ReceiptId: Sendable, Hashable, RawRepresentable {
+    /// The text the core minted for the receipt.
+    public let rawValue: String
+
+    /// Parses receipt id text from the core's record.
+    public init(validating text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= KernelConstants.maxIdentifierLength else {
+            throw KernelError.invalidIdentifier
+        }
+        self.rawValue = trimmed
+    }
+
+    public init?(rawValue: String) {
+        guard let parsed = try? ReceiptId(validating: rawValue) else { return nil }
+        self = parsed
+    }
+}
+
+extension ReceiptId: CustomStringConvertible {
+    /// A receipt reference is safe to print: it names a desk transaction, not a person.
+    public var description: String { rawValue }
+}
+
+// Tests/{swift_module_prefix}KernelTests/LoanIdTests.swift
+import Testing
+@testable import {swift_module_prefix}Kernel
+
+@Suite("LoanId")
+struct LoanIdTests {
+    @Test
+    func keepsTheDeskReference() throws {
+        #expect(try LoanId(validating: "LN-1042").rawValue == "LN-1042")
+        #expect(try LoanId(validating: " LN-1042 ") == LoanId(validating: "LN-1042"))
+    }
+
+    @Test
+    func rejectsEmptyText() {
+        #expect(throws: KernelError.invalidIdentifier) {
+            _ = try LoanId(validating: "   ")
+        }
+    }
+
+    @Test
+    func rawRepresentableFormIsNil() {
+        #expect(LoanId(rawValue: "") == nil)
+    }
+}
+
+// Error path: the bridge reads a loan record whose id field is empty. The mapper calls
+// `LoanId(rawValue:)`, gets `nil`, and reports `CoreError.`internal`` naming the field; the
+// loan list shows its retry state and the desk scans the slip again. The member never sees a
+// validation message, because an id the core minted cannot be the member's mistake.
+'''
+
+ids_example = '''
+// Sources/{swift_module_prefix}Kernel/Models/Types/Identifiers/RunId.swift
+//
+// RunId: the identity of one device run the core started.
+//
+// Provides:
+// - One type for every run reference: the status, the started event and the log field
+// - A parse that rejects empty and over-long text before a use case sees it
+// - No minting: the core creates the id and the kernel only carries it
+//
+// Since: 1.0.0
+import Foundation
+
+/// The identity of one device run, minted by the core.
+///
+/// Since: 1.0.0
+public struct RunId: Sendable, Hashable, RawRepresentable {
+    /// The text the core minted; never derived on the device.
+    public let rawValue: String
+
+    /// Parses run id text.
+    public init(validating text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= KernelConstants.maxIdentifierLength else {
+            throw KernelError.invalidIdentifier
+        }
+        self.rawValue = trimmed
+    }
+
+    /// The RawRepresentable form, kept for generic code and the bridge mapper.
+    public init?(rawValue: String) {
+        guard let parsed = try? RunId(validating: rawValue) else { return nil }
+        self = parsed
+    }
+
+    /// Wraps a value the core already validated.
+    package init(unchecked rawValue: String) { self.rawValue = rawValue }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Types/Identifiers/StepId.swift
+import Foundation
+
+//
+// StepId: the identity of one step within a device run.
+//
+// Since: 1.0.0
+/// The identity of one step within a device run, minted by the core.
+///
+/// Since: 1.0.0
+public struct StepId: Sendable, Hashable, RawRepresentable {
+    /// The text the core minted; never derived on the device.
+    public let rawValue: String
+
+    /// Parses step id text.
+    public init(validating text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= KernelConstants.maxIdentifierLength else {
+            throw KernelError.invalidIdentifier
+        }
+        self.rawValue = trimmed
+    }
+
+    /// The RawRepresentable form, kept for generic code and the bridge mapper.
+    public init?(rawValue: String) {
+        guard let parsed = try? StepId(validating: rawValue) else { return nil }
+        self = parsed
+    }
+
+    /// Wraps a value the core already validated.
+    package init(unchecked rawValue: String) { self.rawValue = rawValue }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Types/Identifiers/FineAlertId.swift
+import Foundation
+
+//
+// FineAlertId: the identity of one fine alert the core raised.
+//
+// Since: 1.0.0
+/// The identity of one fine alert, minted by the core.
+///
+/// Since: 1.0.0
+public struct FineAlertId: Sendable, Hashable, RawRepresentable {
+    /// The text the core minted; never derived on the device.
+    public let rawValue: String
+
+    /// Parses fine-alert id text.
+    public init(validating text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= KernelConstants.maxIdentifierLength else {
+            throw KernelError.invalidIdentifier
+        }
+        self.rawValue = trimmed
+    }
+
+    /// The RawRepresentable form, kept for generic code and the bridge mapper.
+    public init?(rawValue: String) {
+        guard let parsed = try? FineAlertId(validating: rawValue) else { return nil }
+        self = parsed
+    }
+
+    /// Wraps a value the core already validated.
+    package init(unchecked rawValue: String) { self.rawValue = rawValue }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Types/Identifiers/HoldId.swift
+import Foundation
+
+//
+// HoldId: the identity of one hold the core raised.
+//
+// Since: 1.0.0
+/// The identity of one hold, minted by the core.
+///
+/// Since: 1.0.0
+public struct HoldId: Sendable, Hashable, RawRepresentable {
+    /// The text the core minted; never derived on the device.
+    public let rawValue: String
+
+    /// Parses hold id text.
+    public init(validating text: String) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= KernelConstants.maxIdentifierLength else {
+            throw KernelError.invalidIdentifier
+        }
+        self.rawValue = trimmed
+    }
+
+    /// The RawRepresentable form, kept for generic code and the bridge mapper.
+    public init?(rawValue: String) {
+        guard let parsed = try? HoldId(validating: rawValue) else { return nil }
+        self = parsed
+    }
+
+    /// Wraps a value the core already validated.
+    package init(unchecked rawValue: String) { self.rawValue = rawValue }
+}
+'''
+
+recording_id_example = '''
+// Sources/{swift_module_prefix}Kernel/Models/Types/Identifiers/RecordingId.swift
+/// The kernel's identifier for one recording the core made.
+public struct RecordingId: Sendable, Hashable {
+    /// The identity the core minted.
+    public let rawValue: String
+
+    /// Wraps the core's identity without parsing it.
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+}
+'''

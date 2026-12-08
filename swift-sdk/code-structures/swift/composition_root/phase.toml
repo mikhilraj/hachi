@@ -1,0 +1,410 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "phase"
+layer = "composition_root"
+description = '''
+One file per start-up phase: `ConfigPhase`, `ObservabilityPhase`, `ScopePhase`,
+`ComponentsPhase`, `KeychainPhase`, `NativeLibraryPhase`, `CorePhase`. A phase is a `struct`
+with `run(_:) async throws -> Context`, one responsibility and one failure kind. It never
+starts a task the facade does not own and never swallows an error.
+
+Each phase owns one piece of the root and returns the context it enriched. `ConfigPhase`
+derives the config and creates the data directory, `ObservabilityPhase` installs the sinks,
+`ScopePhase` creates the task tree and the `SdkIsolation`, `ComponentsPhase` registers the
+gates and the router, `KeychainPhase` reads the database key, `NativeLibraryPhase` loads the
+bindings and checks their version, and `CorePhase` creates the core and zeroises the key.
+
+A phase reads only the context fields its predecessors set and leaves every other field
+untouched. It does not call another phase, retry, or decide that start-up may continue after
+a failure: `Bootstrap` names the order once and maps the one error a phase throws. That is
+what keeps a failed start-up from leaving a half-built graph behind.
+'''
+swift_type = "struct"
+file_pattern = "{Phase}Phase.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+[template]
+visibility = "internal"
+declaration = "struct"
+name_pattern = "{Phase}Phase"
+body = '''
+/// One start-up phase.
+///
+/// Purpose:
+/// Builds or installs exactly one piece of the root and returns the context the next phase
+/// receives.
+struct {Phase}Phase: BootstrapPhase {
+    /// Runs the phase.
+    ///
+    /// Parameters:
+    /// - `context`: the context handed over by the previous phase.
+    ///
+    /// Returns: the same context with this phase's one field set.
+    ///
+    /// Throws: `BootstrapError` when the one thing this phase does fails.
+    func run(_ context: BootstrapContext) async throws -> BootstrapContext {
+        var next = context
+        // One responsibility: read, build or install one piece, then return.
+        return next
+    }
+}
+'''
+notes = '''
+A phase is a `struct`, not a class and not an actor: it stores nothing, so two calls cannot
+observe each other and the threaded context is the only state. The context goes in and comes
+back out; a phase never reads a global, a singleton or a task-local.
+
+A synchronous phase does fast, local work (derive strings, create a directory, read a key) and
+is `async` only because the facade awaits every phase the same way. An asynchronous phase does
+the work that can block (load a library, open the store) on the isolation its `Threading:` or
+`Isolation:` line names; it never hops to the main actor to do it.
+
+A Kotlin `companion object` has no Swift twin: a phase that needs a constant declares a
+`static let`, which the formatting rules place last. A phase normally needs none.
+
+No phase starts a `Task`, a detached task or a task group the facade does not own; a task that
+outlives start-up is a leak the facade cannot cancel. No phase catches an error it cannot
+handle: it throws its one `BootstrapError` and lets the facade map it once.
+'''
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+`struct` with no stored property, so the implicit `Sendable` conformance is unconditional and
+the phase can be held by the facade without an isolation hop. The context it receives is
+`Sendable` for the same reason. A phase that ever needs a stored dependency is a phase that
+should take the dependency from the context instead; a `final class` or an `actor` here would
+make start-up order harder to read, not safer.
+'''
+
+[rules]
+one_job = "one responsibility per phase; a second one is a second phase"
+failure = "throws its `BootstrapError`; the facade maps it once and stops the sequence"
+order = "only `Bootstrap` names the order; a phase never calls another phase"
+no_task = "no `Task` the facade does not own; a phase awaits and returns"
+context = "reads only the fields its predecessors set; returns a copy, never mutates the input"
+cancellation = "checks `Task.isCancelled` before the one blocking call and lets `CancellationError` propagate"
+
+[phases]
+Config = "maps the public config and creates the data directory"
+Observability = "installs the sinks"
+Scope = "creates the task tree and `SdkIsolation`"
+Components = "registers the gates and the router"
+Keychain = "reads the database key"
+NativeLibrary = "loads the bindings and checks the version"
+Core = "creates the core and zeroises the key"
+
+[properties]
+default_visibility = "internal"
+val_only = "true"
+mutable_state = []
+notes = '''
+No stored property, no cache and no constructor. The only values a phase touches are the
+`context` parameter and the local `next` copy it returns. The database key lives in the
+context for exactly the span between `KeychainPhase` and `CorePhase`; the phase never keeps it
+in a property, so there is nothing to clear when `run` returns. A constant that belongs to the
+phase itself (a service name, a table name) is a `static let` placed last in the type.
+'''
+
+[methods]
+notes = '''
+One `run`. Every phase conforms to `BootstrapPhase` and takes `context: BootstrapContext` (reading
+`context.config` or predecessor fields) and returns the enriched `BootstrapContext`. The declarations
+are `ConfigPhase.run(_:)`, `ObservabilityPhase.run(_:)`, `ScopePhase.run(_:)` and
+`ScopePhase.stop(_:)`, `ComponentsPhase.run(_:)`, `KeychainPhase.run(_:)`,
+`NativeLibraryPhase.run(_:)` and `CorePhase.run(_:)`. A private helper is allowed only when the phase
+builds more than one value, and it takes the one-line helper comment form.
+'''
+
+[[methods.common]]
+name = "run"
+signature = "func run(_ context: BootstrapContext) async throws -> BootstrapContext"
+returns = "BootstrapContext"
+throws = "BootstrapError"
+parameters = ["context: BootstrapContext"]
+description = '''
+Runs this phase: build or install one piece of the root and return the enriched context. On
+the expected failure it throws its `BootstrapError` case and nothing else; the facade turns
+that into the public error and stops the sequence before the next phase runs.
+'''
+
+[imports]
+foundation = ["Foundation"]
+first_party = ["{swift_module_prefix}Kernel", "{swift_module_prefix}CommonApi"]
+
+[imports.rules]
+first_party_root = "{swift_module_prefix}"
+cross_layer = "{swift_module_prefix}Kernel"
+no_wildcards = true
+notes = '''
+A phase imports the bootstrap types, `BootstrapError`, its result type, the config it reads and
+the module contract it builds. It never imports a public facade or another phase, because
+`Bootstrap` owns the order. It may import the adapter or factory it owns, because the phase is
+the wiring point. Foundation is the only system import; a platform framework is imported by
+the one phase that needs it and nowhere else, so the other phases stay portable.
+'''
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "actor", "enum", "extension", "protocol", "method", "function", "property", "case", "static-let"]
+notes = '''
+The struct takes `struct.toml` and `run` takes `method.toml`. DocC uses `///` with plain labelled
+`Parameters:`, `Returns:` and `Throws:` sections (never `- Parameter` / `- Returns:` block tags, per
+`no_block_tags = true`); the file header sits before the first `import` as bare `//` lines and keeps
+the metadata block and the `Threading:` or `Isolation:` line that says which executor runs the phase
+and what it may block on. A private helper takes the one-line comment form. The example below shows
+the header, the struct comment, the method comment and the error path in one file each.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}/Bootstrap/ConfigPhase.swift
+// ConfigPhase: the first phase, which turns the host config into the bootstrap config.
+//
+// Provides:
+// - CoreConfigInput with the environment, language tag and desk identity
+// - The data directory under the app support directory, created once
+// - The settings used to register notification channels
+//
+// Architecture Layer: composition root
+// Bounded Context: bootstrap
+// Swift Target: {swift_module_prefix}
+// Team: SDK
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import Foundation
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingInfrastructure
+import {swift_module_prefix}SharedCoreApplication
+
+/// Derives the bootstrap config once, before anything is launched.
+///
+/// Purpose:
+/// The one place a host config becomes an internal config. It creates the data directory,
+/// projects the environment, language tag, host version and desk into the core input, and
+/// derives notification routing from the host configuration.
+/// The database key is not here: `KeychainPhase` reads it, because only that phase owns the
+/// key reader.
+///
+/// Threading:
+/// Runs on the caller's executor. It does string and file-system work only and never opens
+/// the store, so it cannot block start-up on a database or a network call.
+struct ConfigPhase: BootstrapPhase {
+    func run(_ context: BootstrapContext) async throws -> BootstrapContext {
+        guard !context.config.deskId.isEmpty else {
+            throw BootstrapError.invalidConfig(field: "deskId")
+        }
+        var next = context
+        next.configuredChannels = NotificationChannelConfig(
+            extraLoanId: NotificationIdentifiers.loanIdKey,
+            extraApprovalId: NotificationIdentifiers.approvalIdKey,
+            extraHoldId: NotificationIdentifiers.holdIdKey,
+            extraFineId: NotificationIdentifiers.fineIdKey,
+            extraReceiptId: NotificationIdentifiers.receiptIdKey,
+            extraSurface: NotificationIdentifiers.surfaceKey,
+            surfaceLoans: NotificationIdentifiers.surfaceLoans,
+            holdsSurface: NotificationIdentifiers.surfaceHolds,
+            foregroundTitle: context.config.notifications.foregroundTitle,
+            foregroundText: context.config.notifications.foregroundText
+        )
+        var directory: URL
+        do {
+            let support = try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
+                create: true
+            )
+            directory = support.appending(path: "{project}_sdk", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory,
+                withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try directory.setResourceValues(values)
+        } catch {
+            throw BootstrapError.invalidConfig(field: "dataDirectory")
+        }
+        next.dataDirectory = directory
+        let coreEnvironment: CoreEnvironmentInput
+        switch context.config.environment {
+        case .production: coreEnvironment = .production
+        case .staging: coreEnvironment = .staging
+        case .local(let baseURL): coreEnvironment = .local(baseURL)
+        }
+        next.coreConfig = CoreConfigInput(
+            environment: coreEnvironment,
+            dataDirectory: directory.path,
+            deviceToken: context.config.deviceToken,
+            hostAppVersion: context.config.hostAppVersion,
+            languageTag: context.config.languageTag,
+            deskId: context.config.deskId
+        )
+        return next
+    }
+}
+
+// Sources/{swift_module_prefix}/Bootstrap/KeychainPhase.swift
+import Foundation
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedKeychainInfrastructure
+
+/// Reads the 32-byte database key once, during start-up.
+///
+/// Purpose:
+/// Asks the key reader for the key and puts it into the context `CorePhase` consumes. It
+/// does not zeroise the key: `CorePhase` does that after `create` returns, on every exit path, so
+/// the window in which the key is readable is one phase long.
+struct KeychainPhase: BootstrapPhase {
+    /// Runs the phase.
+    ///
+    /// Parameters:
+    /// - `context`: the context with the configured database directory.
+    ///
+    /// Returns: the context with `databaseKey` set.
+    ///
+    /// Throws: `BootstrapError.keychainUnavailable` when the key is absent, unreadable or
+    /// not 32 bytes long.
+    func run(_ context: BootstrapContext) async throws -> BootstrapContext {
+        guard let directory = context.dataDirectory else {
+            throw BootstrapError.keychainUnavailable
+        }
+        let file = directory.appending(path: Self.databaseFilename)
+        let databaseExists: Bool
+        do {
+            databaseExists = try file.checkResourceIsReachable()
+        } catch CocoaError.fileReadNoSuchFile {
+            databaseExists = false
+        } catch {
+            throw BootstrapError.keychainUnavailable
+        }
+        let provider = KeychainKeyProvider(
+            service: KeychainConstants.service, account: KeychainConstants.account
+        )
+        switch provider.databaseKey(createIfMissing: !databaseExists) {
+        case .success(let key):
+            var next = context
+            next.databaseKey = key
+            return next
+        case .failure:
+            throw BootstrapError.keychainUnavailable
+        }
+    }
+
+    private static let databaseFilename = "core.sqlite3"
+}
+
+// Sources/{swift_module_prefix}/Bootstrap/CorePhase.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreApplication
+import {swift_module_prefix}SharedCoreDomain
+import {swift_module_prefix}SharedCoreInfrastructure
+
+/// Creates the core and clears the key that made it usable.
+///
+/// Purpose:
+/// The last asynchronous phase. It hands the bootstrap config and the shared `SecureBytes` buffer
+/// to the factory, stores the created core in the context and zeroises the buffer in place even
+/// when `create` throws. A failed create is a failed start-up, not a degraded one.
+struct CorePhase: BootstrapPhase {
+    func run(_ context: BootstrapContext) async throws -> BootstrapContext {
+        guard let coreConfig = context.coreConfig, let key = context.databaseKey,
+              let compose = context.compose, let device = context.device,
+              let events = context.events, let logs = context.logs else {
+            throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
+        }
+        let core: any AgentCoreContract
+        do {
+            core = try await UniffiCoreFactory.create(
+                config: coreConfig,
+                key: key,
+                device: device,
+                events: events,
+                logs: logs
+            )
+        } catch is CancellationError {
+            await key.zeroise()
+            throw CancellationError()
+        } catch let error as CoreError {
+            await key.zeroise()
+            switch error {
+            case .invalidConfig(_, let field):
+                throw BootstrapError.invalidConfig(field: field)
+            case .conflict(let code) where code == ErrorCodes.coreAlreadyCreated:
+                throw BootstrapError.alreadyInitialised
+            case .incompatible:
+                throw BootstrapError.coreIncompatible
+            case .validation(let code, _), .notFound(let code), .conflict(let code),
+                 .unauthenticated(let code), .codeRefused(let code), .unavailable(let code),
+                 .policyBlocked(let code, _), .budgetExhausted(let code),
+                 .consentRequired(let code, _), .updateRequired(let code, _),
+                 .protocolMismatch(let code, _), .rejected(let code), .shutDown(let code),
+                 .reentrant(let code), .internal(let code), .storeLocked(let code),
+                 .storeSchemaTooNew(let code):
+                throw BootstrapError.coreStartFailed(code: code)
+            }
+        } catch {
+            await key.zeroise()
+            throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
+        }
+        var next = context
+        await key.zeroise()
+        next.core = core
+        next.databaseKey = nil
+        do {
+            next.graph = try compose(core)
+        } catch {
+            _ = await core.shutdown()
+            throw error
+        }
+        return next
+    }
+}
+
+
+// Tests/{swift_module_prefix}Tests/BootstrapTests.swift
+import Testing
+@testable import {swift_module_prefix}
+
+/// The core receives the desk and directory selected by the config phase.
+@Test
+func configPhaseProjectsTheDesk() async throws {
+    let context = try await ConfigPhase().run(BootstrapContext.initial(config: deskConfig()))
+    #expect(context.coreConfig?.deskId == context.config.deskId)
+    #expect(context.coreConfig?.dataDirectory == context.dataDirectory?.path)
+}
+
+@Test func keychainPhaseRequiresTheConfigDirectory() async throws {
+    let context = try BootstrapContext.initial(config: deskConfig())
+    await #expect(throws: BootstrapError.keychainUnavailable) {
+        _ = try await KeychainPhase().run(context)
+    }
+}
+'''
+
+[cross_cutting]
+
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]

@@ -1,0 +1,157 @@
+# ============================================================
+# CROSS-CUTTING RULE: Out-Parameters
+# ============================================================
+# Applies to: abi (every exported function with a result), verification
+# Source: c-lib §4.1 functions/buffers, §7.2 out-parameter, §10 D9 and D13;
+# _cross_target c-abi-contract [records_and_results], [strings_and_buffers], [blocking].
+# Out-parameters last; written only on OK.
+
+[metadata]
+rule_id = "out-parameter"
+category = "patterns"
+severity = "error"
+applies_to = ["abi", "verification"]
+version = "1.0.0"
+
+[rule]
+name = "Status return, out-parameters last, written only on OK"
+description = """
+Every exported function returns `{c_prefix}_status_t`; the value the function produces comes
+back through a pointer placed after the inputs, and it is written only when the return is
+`{C_PREFIX}_STATUS_OK`. A bounded local method verb returns its value, a scalar included, as
+UTF-8 JSON in a Rust-owned `{c_prefix}_buf_t`. Typed caller storage is reserved for the outputs
+the contract declares that way: the handle of `_core_new`, a network-backed verb's correlation id
+and the dedicated helper outputs. A network-backed verb has exactly one out-parameter,
+`{c_prefix}_id_t *out_correlation_id`, written with the correlation id on OK; its result never
+comes back through an out but in the one `{C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED`
+event carrying that id. The one out-parameter the host itself fills is a request/response
+callback's host-owned view.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# SHAPE
+# ============================================================
+
+[shape]
+return = "{c_prefix}_status_t, with {C_PREFIX}_MUST_USE on every fallible function"
+order = "handle, then inputs, then out-parameters; the out-parameters are always last"
+write_on_ok = "an out is written only after the status is known to be OK; a failure leaves it untouched"
+null_out = "a NULL out pointer is {C_PREFIX}_STATUS_NULL_POINTER and nothing is written"
+absent_optional_in = "an absent optional input is a NULL id or money pointer or a zero-length view, documented on the parameter"
+no_caller_buffer = "the ABI has no caller-buffer two-call sizing protocol; that belongs to the native layer (deferred)"
+no_return_struct = "a function never returns a struct by value; it writes through an out or returns a buffer"
+
+# ============================================================
+# WHICH OUT
+# ============================================================
+
+[which_out]
+local_command = """
+a local command (network_backed = false and returning no record) has no out at all: its status
+return is the whole answer, with no buffer and no correlation id (c-abi-contract.toml
+[records_and_results].local_command)
+"""
+rust_owned_buffer = "the one output of a bounded local method verb: `{c_prefix}_buf_t *out`, Rust-owned, holding UTF-8 JSON of the UniFFI return value and released with {c_prefix}_buf_free (c-abi-contract.toml [records_and_results] local_verbs)"
+record_json = "a record, an enum with payload or a list that a bounded local read returns is UTF-8 JSON of the UniFFI record's fields in a `{c_prefix}_buf_t *out` (the JSON forms of _cross_target §9.2.8)"
+scalar_json = "a scalar result uses the same signature and the same buffer: a JSON integer for `usage`, a JSON boolean for `has_session`, a JSON string for `language`. A count, a flag, a timestamp, an enumeration value, money or an id that a method verb RETURNS is never written into typed caller storage; ids, scalars and money stay typed only as INPUT parameters"
+typed_outputs = "typed caller storage exists for exactly the outputs the contract declares so (c-abi-contract.toml [records_and_results] other_outputs): the handle of `_core_new` (`{c_prefix}_core_t **out`), a network-backed verb's `{c_prefix}_id_t *out_correlation_id`, and the dedicated helper output `{c_prefix}_error_detail_t *out` of `_last_error_detail`. `_id_to_string` writes its text into a `{c_prefix}_buf_t *out`, and `_abi_version` and `_status_message` return their value directly. No method verb adds a typed out of its own"
+correlation_id = "a network-backed verb's one out is `{c_prefix}_id_t *out_correlation_id`, written only on OK; the call returns `OK` at once and the result is the one completion event"
+error_detail = "the thread-local detail is filled by `{c_prefix}_last_error_detail`, not by an out on each verb"
+callback_view = "the one out the host fills is a request/response callback's `{c_prefix}_bytes_t *out_tree`, `{c_prefix}_screenshot_t *out` or `{c_prefix}_action_outcome_t *out` (patterns/callback-registration.toml)"
+
+[correlation_id]
+name = "out_correlation_id, always, on a network-backed verb"
+written = "written with the operation's correlation id when the call returns OK; not written on a validation status"
+one_out = "a network-backed verb has exactly one out-parameter; a fixed id, a count or a record never shares the signature"
+event = "the result arrives as exactly one {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED event carrying that id, the status, the registry code and the result JSON"
+ordinary = "ordinary events a command also causes follow as before; they do not replace the one completion event"
+no_result_out = "a network-backed verb never has a `{c_prefix}_buf_t *out` for its result; a host that needs the result reads it from the event payload"
+
+[blocking]
+rule = "No exported function blocks on network or model work: it validates and returns. A local command, a bounded local read and every getter complete in bounded time; a network-backed verb's result is the completion event of [correlation_id]."
+reason = "a blocking ABI would force threads onto every host; the host owns its threading and matches the event by the correlation id"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this out-parameter last, and written only on OK?"
+check = """
+✅ the function returns {c_prefix}_status_t and carries {C_PREFIX}_MUST_USE
+✅ the out-parameters come after every input
+✅ an out is written only on OK; a failure leaves it untouched
+✅ a NULL out pointer answers NULL_POINTER
+✅ a bounded local read returns UTF-8 JSON in a Rust-owned {c_prefix}_buf_t, freed with {c_prefix}_buf_free
+✅ a scalar result (a count, a flag, a tag) is JSON in the same {c_prefix}_buf_t, never typed caller storage
+✅ typed caller storage is only the handle of _core_new, out_correlation_id and the error-detail helper's out
+✅ a record, payload enum or list is UTF-8 JSON in a {c_prefix}_buf_t
+✅ a local command has no out at all; its status return is the whole answer
+✅ a network-backed verb has exactly one out, out_correlation_id, and its result is the completion event
+✅ the host-owned out of a request/response callback is the one out the host fills
+❌ an out before an input, or a result written on a failure
+❌ a caller-buffer two-call protocol in the ABI
+❌ a network-backed result returned through an out
+❌ a method verb's scalar result written into a typed out (`uint32_t *out_count`, `bool *out`)
+❌ a struct returned by value
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ a local command: no out, no correlation id, status only. */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_set_language(
+    {c_prefix}_core_t *core,
+    {c_prefix}_str_t tag);
+
+/* ✅ a bounded local read: OUT is last, written only on OK. */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_run_status(
+    {c_prefix}_core_t *core,                    /* handle */
+    const {c_prefix}_id_t *run_id,              /* input */
+    {c_prefix}_buf_t *out);                     /* out, last, only on OK */
+
+/* ✅ a bounded local read of a scalar: the same buffer, holding a JSON integer. */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_usage(
+    {c_prefix}_core_t *core,                    /* handle */
+    {c_prefix}_buf_t *out);                     /* UTF-8 JSON, e.g. 42; never uint32_t *out */
+
+/* ✅ typed caller storage, the contract's declared cases only: the handle of _core_new ... */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_new(
+    const {c_prefix}_core_config_t *config,
+    {c_prefix}_core_t **out);
+
+/* ✅ ... and a network-backed verb: exactly one out, the correlation id. */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_top_up(
+    {c_prefix}_core_t *core,
+    const {c_prefix}_money_t *amount,           /* input */
+    {c_prefix}_id_t *out_correlation_id);       /* the one out */
+
+/* ❌ an out before an input and a result written on failure. */
+{C_PREFIX}_MUST_USE {c_prefix}_status_t {c_prefix}_core_run_status(
+    {c_prefix}_buf_t *out, {c_prefix}_core_t *core, const {c_prefix}_id_t *run_id);
+*out = local_result;
+return {C_PREFIX}_STATUS_NOT_FOUND;
+
+/* ❌ the caller-buffer two-call protocol in the ABI. */
+{C_PREFIX}_MUST_USE {c_prefix}_status_t {c_prefix}_core_run_status(
+    {c_prefix}_core_t *core, const {c_prefix}_id_t *run_id,
+    uint8_t *buf, size_t buf_len, size_t *out_required);
+
+/* ❌ a method verb's scalar result in typed caller storage: the ABI returns JSON in a _buf_t. */
+{C_PREFIX}_MUST_USE {c_prefix}_status_t {c_prefix}_core_usage(
+    {c_prefix}_core_t *core, uint32_t *out_count);
+
+/* ❌ a network-backed result through an out. */
+{C_PREFIX}_MUST_USE {c_prefix}_status_t {c_prefix}_core_top_up(
+    {c_prefix}_core_t *core, const {c_prefix}_money_t *amount,
+    {c_prefix}_buf_t *out_result, {c_prefix}_id_t *out_correlation_id);
+'''

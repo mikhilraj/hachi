@@ -1,0 +1,220 @@
+# ============================================================
+# DESIGN RULE: Screens
+# ============================================================
+# Path: feature/{feature}/src/main/kotlin/{project_package_path}/feature/{feature}/presentation/
+#       screens/; core: core/ui/.../components/ for shared shell screens (e.g. UpdateRequiredScreen).
+# Files: {Screen}Route.kt (stateful entry), {Screen}Screen.kt (stateless renderer).
+
+[metadata]
+rule_id = "screens"
+layer = "presentation"
+category = "screens"
+severity = "error"
+applies_to = ["presentation"]
+version = "1.0.0"
+
+[rule]
+name = "Screens"
+description = """
+A screen is a pair: the Route is the stateful entry that obtains the ViewModel, collects state and
+effects with the lifecycle, owns the launchers and permission requests, and passes navigation
+callbacks; the Screen is a stateless composable that renders one UiState and reports events. The
+pair keeps Compose code testable and keeps Android objects out of the ViewModel.
+"""
+
+[cross_cutting]
+inherit_from = ["_presentation_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/patterns/unidirectional-data-flow.toml",
+  "../_cross_cutting/patterns/navigation-pattern.toml",
+  "../_cross_cutting/patterns/state-hoisting.toml",
+  "../_cross_cutting/patterns/sdk-access.toml",
+  "../_cross_cutting/accessibility.toml",
+  "../_cross_cutting/play-policy.toml",
+  "../_cross_cutting/security-and-privacy.toml",
+  "../_cross_cutting/error-handling/error-propagation.toml",
+]
+
+[screens_rules]
+route_screen_split = """
+{Screen}Route.kt holds the stateful composable: it calls hiltViewModel(), collects uiState with
+collectAsStateWithLifecycle(), collects effects exactly once, builds the launchers and passes
+callbacks. {Screen}Screen.kt holds the stateless composable taking uiState, onEvent and callbacks;
+it may be rendered in a Robolectric test without a ViewModel or Hilt.
+"""
+route_collects_with_lifecycle = """
+The Route collects uiState with collectAsStateWithLifecycle() (repeatOnLifecycle(STARTED)), never
+collectAsState(). The Screen receives the value; it never holds the StateFlow. This is what stops
+collection while the app is in the background.
+"""
+effects_collected_once = """
+Effects are collected once, in a LaunchedEffect keyed by the effect flow, inside
+repeatOnLifecycle(STARTED). OpenCheckout(handoff) goes to rememberCheckoutLauncher();
+OpenLink(url) goes to rememberLinkLauncher(); OpenSystemSettings(intent) goes to
+rememberSystemSettingsLauncher(). The Route never builds an Intent or a Custom Tab itself
+(:core:ui owns those, D34, D41).
+"""
+screen_is_stateless = """
+The Screen has no rememberSaveable state of its own beyond transient UI (a scroll position or an
+animation), no ViewModel, no surface and no coroutine that changes data. Every value it renders
+comes from uiState; every action leaves through onEvent or a callback.
+"""
+callbacks_not_navcontroller = """
+The Route receives navigation callbacks (onBack, onNavigateToRenewal, onSignInRequired) from the
+feature's navigation builder. No NavController or NavBackStackEntry is passed into a Screen, and a
+feature never navigates to another feature by route string.
+"""
+secure_screen_wrapper = """
+Wrap the content in `SecureScreen()` from `:core:ui` on all seven sensitive screens: `RenewalDetail`,
+`RenewalHistory`, and `ReceiptDetail` (D19), plus `LoansList`, `FineDetail`, `DueDateReminders`,
+and `CallSummary` (D40). The wrapper sets `FLAG_SECURE` while composed; the Route owns it so a
+preview and a test see the plain screen.
+"""
+runtime_permission_request = """
+RECORD_AUDIO (LD-05 capture) and POST_NOTIFICATIONS are requested only after their disclosure,
+through rememberRuntimePermissionRequester() from :core:ui, which uses activity-compose's
+RequestPermission contract (D42). After a permanent denial the Route opens the SDK-supplied settings
+intent through SystemSettingsLauncher; it never sends the user to a guessed settings page
+(play-policy.toml [runtime_permissions]).
+"""
+predictive_back_handler = """
+A screen that intercepts back uses PredictiveBackHandler (the one activity-compose import a feature
+may make, through :core:ui's api, D42). It registers a handler only while there is something to
+intercept, and completes or cancels the gesture; nothing else from activity-compose is imported.
+"""
+loading_error_empty_states = """
+Every Route renders the four states its UiState models: loading (a skeleton or indicator), error
+(the UiText from ErrorMessageMapper with Retry when SdkError.retryable), empty (a message and the
+one action that changes it) and content. A screen with no empty state still says why it is empty.
+"""
+
+[quick_check]
+check = """
+✅ Route stateful (hiltViewModel, lifecycle, effects once, launchers) and Screen stateless?
+✅ collectAsStateWithLifecycle, not collectAsState?
+✅ Effects routed to CheckoutLauncher / LinkLauncher / SystemSettingsLauncher, never built inline?
+✅ Navigation through callbacks, no NavController in the Screen?
+✅ SecureScreen on D19 and D40 screens?
+✅ Runtime permission after disclosure through rememberRuntimePermissionRequester()?
+✅ PredictiveBackHandler only where back is intercepted?
+✅ Loading, error, empty and content states all rendered?
+"""
+
+[example]
+code = '''
+// RenewalDetailRoute.kt
+@Composable
+internal fun RenewalDetailRoute(
+    approvalId: ApprovalId,
+    onNavigateBack: () -> Unit,
+    onNavigateToLoan: (LoanId) -> Unit,
+    viewModel: RenewalDetailViewModel = hiltViewModel<
+        RenewalDetailViewModel,
+        RenewalDetailViewModel.Factory,
+        >(creationCallback = { factory -> factory.create(approvalId.value) }),
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val checkoutLauncher = rememberCheckoutLauncher()
+    val linkLauncher = rememberLinkLauncher()
+    val settingsLauncher = rememberSystemSettingsLauncher()
+
+    ObserveEffects(viewModel.effects) { effect ->
+        when (effect) {
+            is RenewalDetailUiEffect.OpenCheckout ->
+                checkoutLauncher.launch(effect.handoff)
+            is RenewalDetailUiEffect.OpenLink ->
+                linkLauncher.launch(effect.url)
+            is RenewalDetailUiEffect.OpenSystemSettings ->
+                settingsLauncher.launch(effect.intent)
+            RenewalDetailUiEffect.NavigateBack -> onNavigateBack()
+            is RenewalDetailUiEffect.ShowMessage -> Unit // snackbar host in the shell
+        }
+    }
+
+    SecureScreen {
+        RenewalDetailScreen(
+            uiState = uiState,
+            onEvent = viewModel::onEvent,
+            onNavigateToLoan = onNavigateToLoan,
+        )
+    }
+}
+
+// RenewalDetailScreen.kt
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun RenewalDetailScreen(
+    uiState: RenewalDetailUiState,
+    onEvent: (RenewalDetailUiEvent) -> Unit,
+    onNavigateToLoan: (LoanId) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(title = { Text(stringResource(R.string.renewals_detail_title)) })
+        },
+    ) { padding ->
+        when (uiState) {
+            RenewalDetailUiState.Loading -> Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator()
+            }
+            is RenewalDetailUiState.Renew -> RenewalRenewBody(
+                state = uiState,
+                onEvent = onEvent,
+                onNavigateToLoan = onNavigateToLoan,
+                modifier = Modifier.padding(padding),
+            )
+            is RenewalDetailUiState.WaiveFine -> RenewalWaiveFineBody(
+                state = uiState,
+                onEvent = onEvent,
+                modifier = Modifier.padding(padding),
+            )
+            is RenewalDetailUiState.Generic -> RenewalGenericBody(
+                state = uiState,
+                onEvent = onEvent,
+                modifier = Modifier.padding(padding),
+            )
+            RenewalDetailUiState.Expired -> Column(
+                modifier = Modifier
+                    .padding(padding)
+                    .padding({Project}Theme.spacing.lg),
+                verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md),
+            ) {
+                {Project}EmptyState(
+                    message = stringResource(
+                        {project_package}.core.ui.R.string.error_renewal_expired,
+                    ),
+                    actionLabel = null,
+                    onAction = {},
+                )
+            }
+            is RenewalDetailUiState.Failed -> Column(
+                modifier = Modifier
+                    .padding(padding)
+                    .padding({Project}Theme.spacing.lg),
+                verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md),
+            ) {
+                {Project}EmptyState(
+                    message = uiState.message.asString(),
+                    actionLabel = if (uiState.retryable) {
+                        stringResource({project_package}.core.ui.R.string.core_ui_retry)
+                    } else {
+                        null
+                    },
+                    onAction = { onEvent(RenewalDetailUiEvent.RetryClicked) },
+                )
+            }
+        }
+    }
+}
+'''

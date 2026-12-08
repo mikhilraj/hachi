@@ -1,0 +1,192 @@
+# ============================================================
+# CROSS-CUTTING RULE: Module Communication
+# ============================================================
+# Applies to: every pair of modules of the app build (feature to feature, feature to core, core
+# to :app).
+# Source: kotlin-app.md §3.2, §3.3, §4.5, §7.2 (module-communication); D4, D6, D7;
+# _cross_target organization/monorepo-layout.toml [dependency_flow].
+
+[metadata]
+rule_id = "module-communication"
+layer = "cross_cutting"
+category = "organization"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Features never import each other: state is the SDK's, moves are callbacks wired in :app"
+description = """
+A feature is a leaf: it knows its own screens and the SDK's surfaces, and it knows nothing about
+another feature. Shared state lives in the SDK (the backend is the source of truth) or in
+PreferencesRepository; a cross-feature move is a callback that :app's {Project}NavDisplay passes into
+each feature's navigation builder. There is no in-app event bus, no shared singleton and no
+feature-to-feature Gradle dependency. :core:ui never injects an SDK surface: it renders what it is
+given.
+"""
+
+# ============================================================
+# THE RULES
+# ============================================================
+
+[rules]
+no_feature_imports = "A feature's source folder never imports another feature's package, and its build.gradle.kts never declares another :feature:* project."
+state = "Shared state is the SDK's (a surface Flow) or :core:preferences' (a UI preference). A feature reads it through its own ViewModel, never through another feature's ViewModel."
+navigation = "A cross-feature move is a lambda parameter: the feature's screen calls onNavigateToRenewal(approvalId), and :app decides what that means (D6)."
+nav_host = "{Project}NavDisplay composes every feature's entry/section builder and passes the callbacks: onNavigateToRenewal, onNavigateToLoan, onSignInRequired, and the top-level moves."
+app_state = "{Project}AppState owns the back stack, the current top-level destination and the pending intent destination; a feature receives only what it needs and never reads app state itself."
+events = "No event bus, no shared Flow in a singleton, no static mutable state, no LocalCompositionProvider that carries another feature's state. A one-off event is the feature's own UiEffect."
+core = "A core module never imports a feature and never reads a feature's flag or state. :core:ui takes data and callbacks; it injects no surface (a surface is a ViewModel's parameter)."
+preferences = "A preference is read and written through PreferencesRepository by the feature that owns the setting; another feature never opens DataStore."
+returning = "A feature returns a result through :app: the nav host calls the destination callback, and the destination re-reads the SDK model; no feature hands a model object to another."
+deep_link = "An incoming intent reaches a destination only through IntentRouting and the app state; a feature never parses an intent."
+
+# ============================================================
+# THE DECISION TABLE
+# ============================================================
+
+[decision_table]
+table = """
+| Need                                            | Mechanism                                        |
+|-------------------------------------------------|--------------------------------------------------|
+| A loan another feature created                  | re-read it from the SDK by LoanId                |
+| An approval reached from notices or a loan          | onNavigateToRenewal(approvalId) callback        |
+| A sign-in prompt from any feature                | onSignInRequired callback (D39)                  |
+| A top-level destination change                   | the nav host's top-level move + the preference   |
+| A setting another feature also shows             | PreferencesRepository (or the SDK's account)     |
+| A one-off message within the feature             | the feature's own UiEffect                       |
+| A result from a screen the user left             | the destination re-reads the SDK, no shared object|
+| A UI preference such as the theme                | PreferencesRepository                            |
+| The agent's language | SdkConfig.languageTag is the first-run default; Account.language is the current choice, changed through Account.setLanguage(tag); a loan tag overrides it for that loan |
+"""
+
+# ============================================================
+# WHAT IS FORBIDDEN, AND WHY
+# ============================================================
+
+[forbidden]
+feature_to_feature = "A Gradle project dependency between two :feature:* modules, or an import of one feature's package: it couples two independently reviewed surfaces and breaks the one-way graph."
+event_bus = "An event bus (SharedFlow in a singleton, a static channel, a third-party bus): the ordering is invisible, the lifecycle is wrong, and a process death loses it."
+shared_viewmodel = "A ViewModel scoped to the activity and shared by two features: each screen owns its state; a shared object is state without an owner."
+model_handoff = "Passing a UiModel or an SDK model from one feature to another: the destination takes the id and re-reads."
+core_surface = ":core:ui injecting a surface (or a repository) to fetch what it renders: it is a view layer, not a feature."
+hidden_global = "A mutable global, a companion object with state, or a static cache: the SDK's store is the cache (sdk-access.toml)."
+back_stack_ownership = "A feature manipulating the nav controller directly: it calls the callbacks and the nav host owns the stack."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+gradle = "A feature's build file declares :core:ui, :core:designsystem, :core:common, :core:preferences (only when it reads a preference) and :sdk:runtime; a :feature:* entry is a violation the dependency review catches."
+konsist = "the LayerDependenciesTest checks that no file under feature/{a}/ imports feature/{b}/, and that :core:ui has no surface-typed constructor injection."
+boundaries = "scripts/check_boundaries.sh reads the Gradle project dependencies; a feature-to-feature edge fails `just check-boundaries`."
+review = "the NavDisplay is the only place a cross-feature move is defined; a new callback is added there and in the feature's navigation builder, in one change."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this feature need another feature?"
+check = """
+✅ The data it needs is in the SDK: read it through its own ViewModel, by id
+✅ The move is a callback the nav host passes: onNavigateToRenewal, onNavigateToLoan, onSignInRequired
+✅ Shared state is the SDK's or PreferencesRepository's, never a feature's ViewModel
+✅ A one-off event is the feature's own UiEffect, not a bus
+✅ :core:ui takes data and callbacks and injects no surface
+❌ Never: a :feature:* dependency, an import of another feature's package, an event bus,
+   a shared ViewModel, a model object handed between features, a static mutable cache
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// :app owns the wiring: the display passes callbacks into each feature's entry builder.
+@Composable
+internal fun {Project}NavDisplay(
+    appState: {Project}AppState,
+    modifier: Modifier = Modifier,
+) {
+    NavDisplay(
+        backStack = appState.backStack,
+        onBack = appState::navigateBack,
+        modifier = modifier,
+        entryProvider = entryProvider {
+            noticesEntries(
+                callbacks = NoticesCallbacks(
+                    onNavigateToRenewal = appState::navigateToRenewal,
+                    onNavigateToLoan = appState::navigateToLoan,
+                    onNavigateToDesk = appState::navigateToDesk,
+                    onNavigateToHolds = appState::navigateToHolds,
+                ),
+            )
+            lendingEntries(
+                callbacks = LendingCallbacks(
+                    onNavigateToRenewal = appState::navigateToRenewal,
+                    onSignInRequired = appState::navigateToSignIn,
+                ),
+            )
+            renewalsEntries(
+                onBack = appState::navigateBack,
+                callbacks = RenewalsCallbacks(
+                    onNavigateToLoan = appState::navigateToLoan,
+                    onNavigateToRenewal = appState::navigateToRenewal,
+                ),
+            )
+            preferencesEntries(onNavigateToReadingLog = appState::navigateToReadingLog)
+        },
+    )
+}
+
+// A feature declares only the callbacks it needs; it never sees the app-owned back stack.
+public fun EntryProviderScope<NavKey>.renewalsEntries(
+    onBack: () -> Unit,
+    callbacks: RenewalsCallbacks,
+) {
+    entry<RenewalDetailKey> { key ->
+        RenewalDetailRoute(
+            approvalId = ApprovalId(key.approvalId),
+            onNavigateBack = onBack,
+            onNavigateToLoan = callbacks.onNavigateToLoan,
+        )
+    }
+}
+
+// A feature that needs a renewal re-reads it from the SDK by id; nothing is handed over.
+@HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
+internal class RenewalDetailViewModel @AssistedInject constructor(
+    @Assisted approvalId: String,
+    private val agent: Circulation,
+    private val mapper: RenewalUiMapper,
+) : ViewModel() {
+    @AssistedFactory
+    internal interface Factory {
+        fun create(approvalId: String): RenewalDetailViewModel
+    }
+
+    private val approvalId: ApprovalId = ApprovalId(approvalId)
+
+    val uiState: StateFlow<RenewalDetailUiState> = agent.pendingApprovals
+        .map { renewals -> mapper.toDetailState(renewals, this.approvalId) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            RenewalDetailUiState.Loading,
+        )
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+]

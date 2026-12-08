@@ -1,0 +1,433 @@
+# ============================================================
+# CROSS-CUTTING RULE: Storage encryption
+# ============================================================
+# Applies to: every persisted byte of the sdk, the composition root and the store module.
+# The store is the one place on the device where tasks, lending-desk data, recordings, placeholder
+# maps and the client credential rest; one uniform encryption layer protects all of it.
+
+[metadata]
+rule_id = "storage-encryption"
+category = "security"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "SQLCipher over the whole store, keyed by the host's raw 32-byte key"
+description = """
+Every persisted byte lives in one SQLCipher database opened through
+`shared_sqlite_infrastructure::open_encrypted`: recordings are files in the app-private directory whose path
+is a row, and everything else is a table. The key is 32 random bytes the host generates once
+and hands over in `CoreConfigRecord.database_key` at `create`; Rust holds it in `Secret`,
+applies it as a raw-key PRAGMA (`x'<64 hex>'`, no KDF), then zeroizes the hex buffer and the
+key. A key that does not open the store fails bootstrap with `STORE_LOCKED`; there is no
+plaintext fallback, no second database and no per-column AEAD layer. Rust never persists the
+key, writes no file outside the app-private directory the `data_dir` names, and lets the host
+own backup policy (`allowBackup=false`).
+"""
+
+# ============================================================
+# ENGINE (decided, L-27)
+# ============================================================
+
+[engine]
+crate = "rusqlite with bundled-sqlcipher-vendored-openssl, behind the shared-sqlite-infrastructure owner"
+open = "shared_sqlite_infrastructure::open_encrypted(path: &str, key: &Secret<[u8; 32]>) -> Result<Connection, SqliteError>"
+scope = """
+One database holds every module's tables; migrations are per module, the connection is one.
+"""
+contents = [
+    "recordings as files under data_dir, each with its path, length and kind in a row",
+    "placeholder maps (redaction.toml [tokenisation_rules].mapping_home), a task's lifetime",
+    "the device_token (the one client credential) and the install's DeviceId",
+    "the lending-desk data of _cross_target §1.1: catalogue search, borrow and return, due-date reminders,",
+    "approval state and fine notices",
+    "routes, decision cache, agent runs, task views, consent records, memory facts and the queue",
+]
+rejected = """
+Plain `bundled` SQLite plus a per-column AEAD owner is the rejected alternative (L-27). The
+whole store is sensitive, so per-column classification would leave a gap with every new column,
+and one uniform layer gives one open path, one key and one failure mode.
+"""
+one_connection = """
+One `Connection` per process behind `Arc<std::sync::Mutex<Connection>>`, every method body in
+`spawn_blocking`, one transaction per aggregate save (`repository-pattern.toml
+[blocking_access]`). No second connection, no in-memory database and no `Connection::open` call
+outside the owner.
+"""
+
+# ============================================================
+# KEY HANDOVER
+# ============================================================
+
+[key_handover]
+source = """
+The host generates 32 random bytes once, wraps them under a Keystore AES-GCM key and stores the
+wrapped blob in its app-private keystore file (`_cross_target` D26). It unwraps once and passes
+the bytes in `CoreConfigRecord.database_key: Vec<u8>` at `create`; the sdk reads no key from a
+file, an environment variable, a preference or a system setting.
+"""
+validation = """
+`CoreConfigValidator` rejects any length but 32 with `CoreError::InvalidConfig { code:
+"INVALID_CONFIG", field: "database_key" }` before the store is touched. The bytes are copied
+into `Secret<[u8; 32]>` and the `Vec` the record carried is zeroized at once.
+"""
+raw_key_pragma = """
+The key is applied as the raw-key form `PRAGMA key = "x'<64 lowercase hex>'"; SQLCipher then uses
+the bytes as the key and runs no KDF. A passphrase form is forbidden: it would add a KDF to
+every open and make the start-up budget unmeasurable.
+"""
+zeroize = """
+The `String` that holds the hex, its `Vec<u8>` backing buffer and the `Secret` are zeroized
+through `shared-secrets-infrastructure` (the owner of `zeroize`) immediately after `PRAGMA key` succeeds. The
+key stays only inside SQLCipher's own key schedule for the life of the connection.
+"""
+never_persisted = """
+Rust never persists the key: not in the database (a table would defeat the encryption), not in
+a file, not in a preference and not in a log, an error detail, a crash report or a telemetry
+event. A key that has to survive a process restart is the host's wrapped blob, not Rust's.
+"""
+
+# ============================================================
+# PRAGMA ORDER (fixed, before the first read)
+# ============================================================
+
+[pragma_order]
+rule = """
+The six PRAGMAs run in this order inside `shared_sqlite_infrastructure::open_encrypted` (called by
+`EncryptedDatabaseAdapter::open`), before the first read and before any migration: key, page size,
+memory security, journal mode, cache size, foreign keys. Each PRAGMA name and value is a `PRAGMA_*`
+constant defined in `shared-sqlite-infrastructure` and re-exported from
+`crates/shared/common/infrastructure/src/constants/`; no literal SQL statement or `"PRAGMA key"`
+string appears in any crate and no other code path applies a PRAGMA.
+"""
+order = [
+    "PRAGMA_KEY_NAME",
+    "PRAGMA_CIPHER_PAGE_SIZE_NAME",
+    "PRAGMA_CIPHER_MEMORY_SECURITY_NAME",
+    "PRAGMA_JOURNAL_MODE_NAME",
+    "PRAGMA_CACHE_SIZE_NAME",
+    "PRAGMA_FOREIGN_KEYS_NAME",
+]
+key = """
+`PRAGMA_KEY_NAME` (`"key"`) applies the raw-key `x'<64 hex>'` value held in `Secret<String>` via
+`pragma_update`; it runs first because every later PRAGMA needs an open key.
+"""
+page_size = """
+`PRAGMA_CIPHER_PAGE_SIZE_NAME` (`"cipher_page_size"`) with `CIPHER_PAGE_SIZE = 4096` must match the
+page size the store was created with, which SQLCipher records in the file header; a mismatch fails
+the open rather than rewriting pages.
+"""
+memory_security = """
+`PRAGMA_CIPHER_MEMORY_SECURITY_NAME` (`"cipher_memory_security"`) with
+`PRAGMA_CIPHER_MEMORY_SECURITY_VALUE = "ON"` asks SQLCipher to wipe its internal allocations; it is
+set before any page is decrypted.
+"""
+journal_mode = """
+`PRAGMA_JOURNAL_MODE_NAME` (`"journal_mode"`) with `PRAGMA_JOURNAL_MODE_VALUE = "WAL"` is set once
+at open; the sdk never switches journal mode later.
+"""
+cache_size = """
+`PRAGMA_CACHE_SIZE_NAME` (`"cache_size"`) with `PRAGMA_CACHE_SIZE_VALUE = -2000` is a negative KiB
+value (a per-connection page cache), set once; the device budget is in `performance-budgets.toml`.
+"""
+foreign_keys = """
+`PRAGMA_FOREIGN_KEYS_NAME` (`"foreign_keys"`) with `PRAGMA_FOREIGN_KEYS_VALUE = "ON"` is last,
+after the store is open, so every later write enforces the schema's foreign keys.
+"""
+before_first_read = """
+No `SELECT`, no migration and no schema probe runs between the key and the last PRAGMA; a unit
+test records the issued statement order.
+"""
+verify = """
+A failed PRAGMA propagates from `open_encrypted` as `rusqlite::Error`.
+`EncryptedDatabaseAdapter::open` classifies SQLITE_NOTADB as
+`shared_common_infrastructure::adapters::SqliteError::NotADatabase` for bootstrap's
+`STORE_LOCKED`. Other engine failures retain their underlying error.
+"""
+
+# ============================================================
+# OPEN FAILURE AND MIGRATIONS
+# ============================================================
+
+[open_failure]
+key_mismatch = """
+A key that does not open the store (a wrong key, a re-wrapped blob from another install or a
+corrupt file) fails bootstrap with `STORE_LOCKED` (`error-code-registry.toml`; the registry's
+`c_status` is `INTERNAL`). The host sees `CoreError::StoreLocked { code: "STORE_LOCKED" }` from
+`create`; the sdk does not retry with another key.
+"""
+no_fallback = """
+No fallback exists: no plaintext database, no delete-and-recreate, no "try the key again after
+wiping". A wrong key on a store with data is a support case, not a recovery path; the only
+sanctioned reset is the user's own `wipe` with a valid key.
+"""
+schema_too_new = """
+A store written by a newer build fails with `STORE_SCHEMA_TOO_NEW`: a recorded `schema_version`
+higher than the code's is never downgraded, and no migration runs.
+"""
+migrations = """
+Migrations are per module: `crates/{module}/infrastructure/migrations/{NNNN}_{name}.sql`, loaded
+by `include_str!` into `MIGRATION_{NNNN}_{NAME}` and listed in the crate's `MIGRATIONS`.
+`bootstrap/storage.rs` collects every list and applies them in order against the
+`schema_version (module, version)` table, one transaction per module. A test pins each file's
+hash so an edited migration fails before it ships.
+"""
+no_root_migrations = """
+No `migrations/` folder at the workspace root and no sqlx: the sdk uses rusqlite and per-module
+SQL files.
+"""
+
+# ============================================================
+# PATHS AND FILES
+# ============================================================
+
+[layout]
+app_private = """
+Every path is under the app-private `data_dir` the host passes in `CoreConfigRecord.data_dir`.
+The validator rejects an empty path, a path outside the app's own files directory and a
+world-readable parent; Rust creates no directory outside it.
+"""
+database_file = """
+The database file is `{data_dir}/sdk/store.db`, its WAL and SHM files beside it; no temp file is
+written outside `data_dir`.
+"""
+recordings = """
+A recording is a file in `{data_dir}/recordings/{receipt_id}.opus`; the row holds its path,
+length, `RecordingKind` and created-at. The path is always inside the app-private directory and
+is re-validated on read, so a tampered row cannot point the sdk at another app's file. Listing a
+recording is a read: it reports the path only when the file already exists and never materialises
+one. `export_recording` is the one writer; no playback-preparation call exists in this slice.
+"""
+files_on_wipe = """
+Every recording file, every queue body file and the database's WAL and SHM are deleted by
+`WipeStoreCommand` (see [wipe]). A sign-in for a different account runs the same full store wipe
+before it installs the new token (L-157), so every recording file is deleted there too.
+"""
+backups = """
+The host sets `android:allowBackup="false"` and excludes the sdk's directory from any auto-backup
+or device-transfer rule; the sdk itself declares no backup agent. A backed-up encrypted database
+plus a wrapped key from another device would be a cross-device restore the product never offers.
+"""
+no_other_store = """
+No SharedPreferences, DataStore, plist, file or second database holds task, lending-desk, recording or
+identity data (`security-privacy.toml [encrypted_store].no_other_persistence`). The host's
+wrapped key blob in its keystore file is the one storage location outside the store.
+"""
+route_keys = """
+The route-key certificates from `HandshakeResponse.route_keys` are rows of the routes module's
+`route_key_certificates` table in this store, replaced whole in one transaction on each accepted
+handshake and loaded into memory before the first route verification at every process start. They
+are public keys, not secrets, but they stay inside the encrypted store so an offline restart can
+finish a route it already received; they are deleted by the wipe and by a handshake that no longer
+names them. No plaintext file caches them.
+"""
+
+# ============================================================
+# THE DEVICE TOKEN (the one client credential)
+# ============================================================
+
+[device_token]
+only_credential = """
+The opaque `device_token` is the only client credential (`_cross_target` D26): no device key
+pair, no refresh token, no handshake signature and no `DeviceSigner` callback exists. It is
+issued by the backend at phone-OTP login (`PATH_SESSION_LOGIN`, `PATH_SESSION_VERIFY`).
+"""
+single_owner = """
+`DeviceTokenRepository` (implemented by `SqliteDeviceTokenRepository`) is the only writer and the
+only reader of the persisted row; the domain newtype has a redacting `Debug` and no `Display`
+(`log-redaction.toml [debug_impls]`). The one in-memory holder is `HttpsBackendClient`: it keeps
+`Secret<String>` built from the loaded `DeviceToken::as_str()` and hands that port the clear.
+"""
+where_it_may_appear = """
+A token appears in exactly three places: the encrypted row, the inbound
+`CoreConfigRecord.device_token` (a partner-embedded host's one-time handover) and the
+`Authorization: Bearer` header the gateway client builds. It appears in no log, event, error
+detail, exported record, telemetry batch, database dump or file. Two copies sit outside the
+zeroizing `Secret`: the `http::HeaderValue` the request builder holds until the request drops (a
+transport copy that is not zeroized) and a token lock that was poisoned, which answers `None`
+rather than a token (N-5).
+"""
+clear_on_401 = """
+A 401 `UNAUTHENTICATED` or `TOKEN_EXPIRED` outside `PATH_SESSION_VERIFY` makes
+`HttpsBackendClient` reuse `forget_token`, which clears both its in-memory `Secret<String>` and the
+persisted row through `DeviceTokenRepository`, then surface `Unauthenticated`; the host re-runs
+login. A failing store clear is logged with allow-listed fields only and still surfaces
+`Unauthenticated`; it never hides the 401 behind `Unavailable`. No adapter clears anything and
+there is nothing to refresh. `PATH_SESSION_VERIFY` has no token: its 401 is `CodeRefused`, and the
+host asks for the code again.
+"""
+
+# ============================================================
+# THE ONE TOKEN-OWNER CALL SITES
+# ============================================================
+
+[single_owner]
+install_token = "`HttpsBackendClient::install_token(DeviceToken)` writes the `DeviceTokenRepository` row first, then the in-memory `Secret<String>`; the SessionGateway adapter calls it after a successful `PATH_SESSION_VERIFY`"
+forget_token = "`HttpsBackendClient::forget_token()` clears the in-memory `Secret<String>` and then the persisted row through `DeviceTokenRepository`; it also implements the gateway-domain `TokenForgetter` trait, and wipe calls it through that injected port"
+on_unauthorized = "The 401 path reuses `forget_token`, logs a failed store clear with allow-listed fields only, and still returns `GatewayError::Unauthenticated`; it never hides the 401 behind `Unavailable`"
+
+# ============================================================
+# WIPE (local erasure)
+# ============================================================
+
+[wipe]
+command = """
+`WipeStoreCommand` is the local-erasure path of `VaultApi::wipe`; the data-protection rights against the
+backend are `members`' `request_data_export` and `request_data_erasure`.
+"""
+deletes = [
+    "every table of every module (the database is dropped and recreated empty)",
+    "every recording file and every queue body file under data_dir",
+    "the device_token and the install's DeviceId",
+    "the placeholder maps, the decision cache, the task views and the routes",
+]
+new_device_id = """
+The next start mints a new `DeviceId` through `IdFactory` and keeps it in the encrypted store;
+the old id is never reused.
+"""
+token = """
+The wipe path calls `TokenForgetter::forget_token` on the injected gateway-domain port before the
+database is dropped, so the in-memory `Secret<String>` and the persisted row are both cleared; the
+drop then removes any remaining copy. If `forget_token` fails, the wipe continues: the handler
+logs the failure with allow-listed fields only (no token, no driver text and no error body) and
+completes the file unlink and database drop, which erase the remaining copy. The handler never
+names `HttpsBackendClient`; the gateway's client implements the trait.
+"""
+transaction = """
+The wipe is one operation that reports success only after the files are unlinked and the new
+empty database is opened and migrated. A failed `forget_token` is reported in that log and does
+not abort the wipe, because the drop is the erasure of record.
+"""
+not_remote = """
+`WipeStoreCommand` is local erasure only; the backend's copy is erased by `PATH_DATA_ERASURE`
+within `ERASURE_SLA_DAYS` (the product's erasure deadline,
+`product/contracts/privacy.toml [data_protection]`).
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every persisted byte inside the SQLCipher store, except recordings and queue bodies as
+   files under `data_dir`?
+✅ Does every open go through `shared_sqlite_infrastructure::open_encrypted` with the raw-key PRAGMA?
+✅ Is the key exactly 32 bytes, held in `Secret`, zeroized after `PRAGMA key`, never persisted?
+✅ Do the six PRAGMAs run in the fixed order before the first read, with no literal statement?
+✅ Does a wrong key fail bootstrap with `STORE_LOCKED` and no fallback?
+✅ Does a newer `schema_version` fail with `STORE_SCHEMA_TOO_NEW`, and is every migration pinned?
+✅ Is the path app-private, with recordings as files whose path is a validated row?
+✅ Does the token live only in `DeviceTokenRepository`, and does `wipe` delete it and the `DeviceId`?
+✅ Does a failed `forget_token` leave the wipe running and log allow-listed fields only?
+"""
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[scan_greps]
+command = "Run from the repo root; scan roots sdk/crates and sdk/src."
+must_not_match = [
+    "grep -rn 'Connection::open(' sdk/crates --include='*.rs' | grep -v 'shared/sqlite/infrastructure'",
+    "grep -rn 'open_in_memory' sdk/crates --include='*.rs'",
+    "grep -rniE 'PRAGMA[[:space:]]+key[[:space:]]*=' sdk/crates --include='*.rs'",
+    "grep -rn 'rusqlite' sdk/crates --include=Cargo.toml | grep -v 'shared/sqlite/infrastructure'",
+]
+must_match = [
+    "grep -rn 'open_encrypted' sdk/crates/shared/common/infrastructure/src/",
+    "grep -rn 'STORE_LOCKED' sdk/crates/shared/common/infrastructure/src/",
+    "grep -rn 'STORE_SCHEMA_TOO_NEW' sdk/crates/shared/common/infrastructure/src/",
+    "grep -rn 'pub const PRAGMA_KEY_NAME' sdk/crates/shared/sqlite/infrastructure/src/",
+    "grep -rn 'Secret<String>' sdk/crates/shared/gateway/infrastructure/src/",
+    "grep -rn 'device_token' sdk/crates/shared/common/presentation/src/records/core_config_record.rs",
+]
+counts = """
+One `open_encrypted` call site, in `EncryptedDatabaseAdapter::open` (shared-common-infrastructure,
+called once by `bootstrap/storage.rs`); one `PRAGMA_KEY_NAME` definition in
+`shared-sqlite-infrastructure` (re-exported in `shared-common-infrastructure::constants`); one
+`DeviceTokenRepository` implementation; zero `Connection::open` and zero `rusqlite` dependency
+outside `shared-sqlite-infrastructure`; zero `device_token` field in any exported record but `CoreConfigRecord`.
+"""
+test_code = """
+The `[test_code]` exemption of `formatting.toml` applies to `sdk/tests/` and `#[cfg(test)]`
+modules: an in-memory database is allowed there, and the wrong-key test asserts `STORE_LOCKED`
+without writing a real store.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad_token_storage = """
+// ❌ The credential leaves the encrypted store and lands in a plaintext preference file.
+// (Host side, Kotlin; the sdk must offer no API that makes this look supported.)
+prefs.edit().putString("device_token", token).apply();
+
+// ❌ And the store is opened with a passphrase string, adding a KDF and a second key form.
+let conn = Connection::open(path)?;
+conn.execute_batch(&format!("PRAGMA key = '{passphrase}'"))?;
+"""
+
+good_token_storage = """
+// ✅ One persisted writer and reader, one in-memory holder.
+self.device_token_repository.save(&token).await?;
+let stored: Option<DeviceToken> = self.device_token_repository.load().await?;
+// ✅ The client builds its Secret<String> from the domain accessor; String: Zeroize, so no
+//    foreign Zeroize impl is needed. The repository never hands out a plain String.
+let held: Option<Secret<String>> =
+    stored.map(|token| Secret::new(token.as_str().to_owned()));
+
+// ✅ One open path: raw key, fixed PRAGMA order, zeroize after the key statement.
+let database = EncryptedDatabaseAdapter::open(&config)?;
+// DatabaseConfig { path, key: Secret<[u8; 32]> } carries both (`{data_dir}/sdk/store.db` and the
+// raw 32-byte key); EncryptedDatabaseAdapter::open passes them to the one open path, which applies
+// PRAGMA_KEY_NAME first, then the five ordered PRAGMAs, then migrations.
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before adding a table, a file or an open path:
+1. Is the value already in the store? A second store is a violation, not a shortcut.
+2. Is it a large body (a recording, an audio chunk, a big report)? Write a file under
+   `data_dir` and keep its validated path in a row.
+3. Does the open path go through `open_encrypted`? If not, stop: there is one open path.
+4. Does the new PRAGMA belong in `PRAGMA_*` and in the fixed order? It runs before any read.
+5. Does the value hold the token, a key or personal data? Then it never enters a log or a record.
+6. Does the new table need a migration? Add `{NNNN}_{name}.sql` and its `MIGRATION_*` constant.
+"""
+
+when_reviewing = """
+When reviewing persistence:
+1. Grep for a second `Connection`, a second database file and a preference write.
+2. Read the open sequence and confirm the six PRAGMAs and their order.
+3. Confirm the key is zeroized and appears in no `Debug`, log or error detail.
+4. Confirm `wipe` covers the new table and any file the change introduced.
+"""
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+]
+
+[local_notes]
+where = """
+`shared-sqlite-infrastructure` owns `open_encrypted`, `Migration`, `migrate`, `rusqlite` and the
+`PRAGMA_*` constants; `shared-common-infrastructure` owns `EncryptedDatabaseAdapter`,
+`DatabaseConfig` and re-exports the `PRAGMA_*` constants;
+`shared-gateway-infrastructure` owns `SqliteDeviceTokenRepository`; `bootstrap/storage.rs`
+calls `EncryptedDatabaseAdapter::open` and collects every module's `MIGRATIONS`; `vault` owns `WipeStoreCommand`.
+"""

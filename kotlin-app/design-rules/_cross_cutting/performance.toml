@@ -1,0 +1,201 @@
+# ============================================================
+# CROSS-CUTTING RULE: Performance
+# ============================================================
+# Applies to: every module, the release build and the benchmark module. The app targets 2-3 GB
+# Android phones, so a budget is a build gate, not an aspiration.
+# Source: kotlin-app.md §2.5 (baseline profile), §4.1 (compose-performance), §7.2 (performance),
+# §9.1 K5; _cross_target folder-structures/generated/artefacts.toml [android] (D27, L-13, L-14,
+# L-15, L-107) and organization/generated-artefacts.toml [android_facts].
+
+[metadata]
+rule_id = "performance"
+layer = "cross_cutting"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root", "baselineprofile"]
+version = "1.0.0"
+
+[rule]
+name = "A measured budget on a low-end phone, and the build settings that keep it"
+description = """
+The app must start fast, download small and scroll without jank on the reference low-end device.
+Each number below is a gate: a regression fails the benchmark job or the size check, it does not
+become a later ticket. The build settings that make the budgets reachable (R8 full mode with
+resource shrinking, the baseline profile, strong skipping plus the stability configuration file,
+16 KB page alignment) are part of the rule, because a code change that trips one of them shows up
+as a budget failure somewhere else.
+"""
+
+# ============================================================
+# THE BUDGETS
+# ============================================================
+
+[budgets]
+reference_device = "a 2-3 GB RAM Android phone, the Macrobenchmark target; the same device for every run, on an API level at or above minSdk 30."
+cold_start_ttid_ms = 1500
+cold_start_note = "time to initial display, cold start, measured by StartupBenchmark (Macrobenchmark); the median of 5 runs, not the best."
+aab_download_mb = 15
+aab_note = "<= 15 MB for each ABI split, measured on arm64-v8a first; x86_64 is emulator-only."
+graphics_aab_note = "when :graphics is adopted, the per-ABI AAB budget above includes lib{project}_graphics.so; check16KbAlignment covers it in the merged bundle and the [graphics] benchmark journey gates its frames (K3)."
+so_size_budget_bytes = { "arm64-v8a" = 16777216, "armeabi-v7a" = 12582912, "x86_64" = 16777216 }  # per-ABI hard gates, stripped, with SQLCipher in (L-14 amended on 28th-Oct-2026)
+so_size_scope = "lib{project}_core.so, stripped, each ABI against its own entry; read from _cross_target generated/artefacts.toml [android] and checked by kotlin-sdk's checkNativeLibraries and rust-sdk's size-gate"
+pss_mb = 150
+pss_note = "total PSS in the steady state on LoanList after 5 minutes of use; a leak that grows past it fails."
+jank_percent = 5
+jank_note = "frame overrun rate on the loans list scroll (ScrollBenchmark), and on the renewals list; measured on the release build."
+baseline_profile_journeys = ["cold start -> notices", "open loans", "open a renewal"]
+
+[budgets.android_versions]
+min_sdk = 30  # decided (L-15); the shared catalog row both Kotlin targets read
+compile_sdk = 37  # pinned 22nd-Oct-2026 (L-107); read from the shared catalog, never written in a module file
+target_sdk = 37  # pinned 22nd-Oct-2026 (L-107)
+jvm_toolchain = 17  # pinned 22nd-Oct-2026 (L-107): Temurin 17.0.21+9, jvmTarget equal
+kotlin = "2.4.21"  # pinned 22nd-Oct-2026 (L-107), for its built-in ABI validation
+agp = "9.4.1"  # pinned 22nd-Oct-2026 (L-107)
+note = "Every number here is cited, not owned: the record is _cross_target generated/artefacts.toml [android] (min_sdk 30, compile_sdk 37, target_sdk 37, JNA 5.19.1, NDK 30.0.16248370). A module build file names none of them."
+
+# ============================================================
+# THE GRAPHICS ADOPTION (K1, K3)
+# ============================================================
+
+[graphics]
+compose_first = "Compose animation, Canvas and AGSL RuntimeShader first; :graphics is adopted only when a profile on the reference device shows the platform default misses the frame budget (the graphics adoption rule, L-150)."
+fallback = "An adopting feature keeps its Compose version as GraphicsSurface's fallback; text, semantics and the accessible data-table alternative stay in Compose (K1)."
+profile = "The trace, device and numbers go in the PR that adds the first :graphics dependency; a :graphics import without them is a finding."
+size = "when :graphics is adopted, the per-ABI AAB budget includes lib{project}_graphics.so and check16KbAlignment covers it in the merged bundle (K3)."
+benchmark = "when a screen adopts :graphics, :baselineprofile adds one FrameTimingMetric journey over that screen; it is a release gate, not a PR check (K3)."
+no_text = "the stack never draws text: labels, semantics and the accessible data table remain Compose's (L-154)."
+
+# ============================================================
+# BUILD SETTINGS THAT KEEP THE BUDGET
+# ============================================================
+
+[release_build]
+r8 = "R8 full mode (android.enableR8.fullMode=true) in the release build; no -dontobfuscate, no keep rule without a consumer of the kept name."
+shrinking = "isShrinkResources = true; an unused drawable or string is removed, so a dead resource is also a size defect."
+debuggable = "release is not debuggable; a debug-only dependency (LeakCanary, a layout inspector) never reaches it."
+baseline_profile = "the generated profile ships in the release APK from :baselineprofile (src/release/generated/baselineProfiles/); baseline-prof.txt is never hand-edited."
+startup = "StartupBenchmark asserts TTID <= 1500 ms and fails the job; the profile is regenerated when a start-up regression is traced to a code path."
+profileinstaller = "declared by :app so a profile can be installed on a test device outside the Play flow."
+
+[compose]
+strong_skipping = "default since Kotlin 2.0.20; a composable with a stable parameter set is skippable — a composer lambda, an unstable parameter or a mismatched key loses it."
+stability_config = "android/compose_compiler_config.conf lists the :sdk:kernel and :sdk:{module}:api model packages as stable; composeCompiler { stabilityConfigurationFiles += rootProject.file(...) } in every Compose module's plugin (D29)."
+metrics = "the Compose compiler metrics are generated in CI for the release build; a composable that becomes unskippable is reviewed, not ignored."
+immutable_state = "@Immutable on UiState/UiModel, ImmutableList for collections, stable keys in lazy lists (compose-performance.toml)."
+
+[alignment]
+rule = "Every packaged .so is 16 KB page-aligned: the NDK is r28 or later and every LOAD segment's alignment is 0x4000."
+check = "check16KbAlignment (build-logic) inspects the merged bundle and fails on an unaligned library, the SDK's included; the value is _cross_target generated/artefacts.toml [android] page_alignment_bytes = 16384."
+why = "A 4 KB-aligned library will not load on a 16 KB-page device; the check is on the packaged bundle because a dependency can break it without the app changing."
+
+[libraries]
+rule = "No reflection-heavy or startup-heavy library: no annotation scanner at runtime, no large Kotlin-reflect user, no image loader at launch, no analytics SDK."
+existing_choices = "material-icons-core is pinned and frozen (D38); media3-exoplayer is one feature's; androidx.biometric is one screen's; browser and appcompat are :core:ui's. No library is added for animation, charting or images."
+
+# ============================================================
+# WHAT THE CODE DOES
+# ============================================================
+
+[code_rules]
+lazy_lists = "LazyColumn/LazyRow items take key = and contentType =; no LazyColumn inside a verticalScroll column; the list is the scroll container."
+deferred_reads = "A value read only in a lambda is read in the lambda (Modifier.offset { }), so a scroll does not recompose the whole screen."
+remember = "remember(key) where the key changes; remember { } for a value that must survive recomposition; rememberSaveable for user input (state-hoisting.toml)."
+derived_state = "derivedStateOf for a value computed from scroll or another State, so the reader recomposes, not the writer."
+no_allocations = "No allocation in draw/layout: a Brush, a Path or a formatter is remembered, not created per frame."
+no_modifier_composed = "Modifier.composed is avoided: a factory function or a Modifier.Node replaces it."
+effects = "LaunchedEffect(Unit) for a one-shot, DisposableEffect for a registration, repeatOnLifecycle(STARTED) for a flow; no work in a composable body."
+sdk_flows = "collectAsStateWithLifecycle / stateIn(WhileSubscribed(5_000)): a flow stops when the screen is not visible."
+threads = "No blocking call on the main thread; the app's own CPU work takes the injected dispatcher; the SDK's surfaces are main-safe (sdk-access.toml)."
+startup = "No SDK surface, DataStore read or disk I/O in {Project}Application.onCreate beyond initialize and the two start-up logs; the shell reads preferences asynchronously."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+macrobenchmark = "StartupBenchmark and ScrollBenchmark run on the reference device; a budget miss fails the benchmark job."
+size = "the AAB download is read per split; the .so budget is read from _cross_target and checked by checkNativeLibraries and the sdk size-gate."
+alignment = "check16KbAlignment on the merged bundle, run by just lint."
+compose_metrics = "the compiler metrics report is archived per release build; a new unskippable composable is a review item."
+lint = "Android Lint's performance checks and compose-lints' unstable-parameter warnings are errors in CI, not warnings."
+ci = "the android job of _cross_target repo.toml [ci] runs lint, ktlintCheck, test, konsistCheck, screenshotCheck, localeParityCheck and check16KbAlignment (L-106)."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this change fit the budget?"
+check = """
+✅ Cold start TTID <= 1.5 s, AAB download <= 15 MB per ABI split, PSS <= 150 MB, jank <= 5 %
+✅ The .so budgets are the recorded per-ABI table (arm64-v8a 16 MiB, x86_64 16 MiB, armeabi-v7a 12 MiB; L-14 amended on 28th-Oct-2026), never a number in a module file
+✅ minSdk 30, compileSdk/targetSdk 37 (pinned 22nd-Oct-2026, L-107), jvmToolchain 17
+✅ R8 full mode + resource shrinking on; baseline profile generated, never hand-edited
+✅ Strong skipping kept: @Immutable state, ImmutableList, stable keys, no unstable parameter added
+✅ 16 KB alignment checked on the merged bundle
+✅ A :graphics adoption has a profile, keeps the Compose fallback, adds lib{project}_graphics.so to the AAB budget and a FrameTimingMetric journey (K1, K3)
+✅ Lazy list has key and contentType; no LazyColumn inside a scrollable column; no per-frame allocation
+✅ SDK flows collected with lifecycle; no I/O in onCreate; no reflection-heavy library
+❌ Never: a debug tool in release, an image loader at launch, an unbounded flow on the main thread
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// A lazy list: stable keys, a content type per row shape, a deferred read where it matters.
+@Composable
+internal fun LoanList(
+    loans: ImmutableList<LoanCardUiModel>,
+    onOpen: (LoanId) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues({Project}Theme.spacing.lg),
+        verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.sm),
+    ) {
+        items(
+            items = loans,
+            key = { loan -> loan.key },
+            contentType = { loan -> loan.kindLabel },
+        ) { loan ->
+            LoanCard(loan = loan, onClick = { onOpen(LoanId(loan.key)) })
+        }
+    }
+}
+
+// The one place a budget number is read: the expected values come from the record, not the app.
+// benchmark/src/main/kotlin/.../StartupBenchmark.kt
+@RunWith(AndroidJUnit4::class)
+class StartupBenchmark {
+    @get:Rule
+    val rule: MacrobenchmarkRule = MacrobenchmarkRule()
+
+    @Test
+    fun startup() = rule.measureRepeated(
+        packageName = "app package",
+        metrics = listOf(StartupTimingMetric()),
+        iterations = 5,
+        startupMode = StartupMode.COLD,
+    ) {
+        pressHome()
+        startActivityAndWait()
+        device.wait(Until.hasObject(By.text("Notices")), 5_000)
+    }
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+]

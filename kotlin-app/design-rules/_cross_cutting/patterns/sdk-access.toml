@@ -1,0 +1,194 @@
+# ============================================================
+# CROSS-CUTTING RULE: SDK Access
+# ============================================================
+# Applies to: every ViewModel that calls the SDK, and every screen that shows the result.
+# Source: kotlin-app.md §1 (the SDK edge), §3.1-§3.3, §7.2 (sdk-access); DECISIONS D4, D5, D22,
+# D34; _cross_target contracts/shared-vocabularies.toml, product/features/feature-scope.toml.
+
+[metadata]
+rule_id = "sdk-access"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core"]
+version = "1.0.0"
+
+[rule]
+name = "Presentation calls the SDK's surfaces directly: injected, main-safe, owned by the SDK"
+description = """
+The SDK is the app's application layer (D4). A ViewModel injects a surface as an interface, calls
+it, and handles its Outcome; there is no repository, use case, cache or retry wrapper in between.
+The surfaces are main-safe by contract, so the app does not push them onto IO; they own retry,
+timeout and queueing, so the app does not add them; their store is the cache, so the app does not
+cache. A flow that spans screens carries the correlation id, and a question the agent asks is
+answered by the one path its origin decides.
+"""
+
+# ============================================================
+# THE CALL
+# ============================================================
+
+[call]
+injection = "a surface is a constructor parameter typed as its interface (Circulation, Tasks, Notices, Receipts, Diagnostics, Access, Account, Overlay, Desk, Fines, Holds, ReadingLog); never the {Project}Sdk object."
+result = "Outcome<T, SdkError>; the ViewModel handles Ok and Err exhaustively and reduces the error to a UiText (error-propagation.toml)."
+main_safe = "a surface call is main-safe: no withContext(Dispatchers.IO) and no dispatcher parameter for it. An @Dispatcher is for the app's own CPU work."
+no_retry = "no retry loop, backoff or timeout around a surface call: the SDK owns them, and SdkError.retryable drives the Retry affordance."
+no_cache = "no in-memory or on-disk cache: the SDK's encrypted store is the cache; the app reads the Flow and renders it."
+no_polling = "no poll loop: a surface exposes a Flow; the ViewModel collects it with stateIn."
+one_call_one_launch = "one user action launches at most one call; a second tap is prevented by the disabled state, not by a debounce."
+no_wrapper = "no repository, use case, adapter or mapper class over a surface; the ViewModel is the orchestration (D4)."
+
+[flows]
+collect = "stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial) so the flow stops 5 s after the last collector and survives a quick rotation."
+parameterised = "flatMapLatest when a stream depends on a changing parameter (a selected day, an id); the old stream is cancelled."
+one_shot = "a suspend call that answers once is launched from viewModelScope; a stream is collected."
+errors_in_flow = "a flow that carries a failure exposes it as a typed state or a sealed wrapper from the SDK; the app does not catch around collect."
+scope = "the ViewModel's own viewModelScope; never a GlobalScope, a custom scope or runBlocking."
+
+# ============================================================
+# THE ANSWER PATHS
+# ============================================================
+
+[answer_paths]
+rule = "A question the agent asks is answered by the path its origin decides; the two are never merged."
+device_run = "a device run's question arrives as AgentEvent.QuestionAsked; the answer calls Circulation.answer(questionId, text)."
+server_loan = "a question a server-side loan asks arrives as an agent message on the loan (the backend created it from Messaging, a call, a voice note or a passive signal); the answer calls Notices.send(text, loanId), the loan id always passed."
+where = "Notices and LoanDetail both implement both paths: Notices has the inline question prompt and the reply field; LoanDetail has both answer fields in its awaiting-answer state."
+events = "the UiEvents are QuestionAnswered (Circulation.answer) and LoanReplySent (Notices.send); the names keep the paths apart (function-naming.toml)."
+why = "A question with no QuestionAsked has no question id: sending it to Circulation.answer would fail or answer the wrong question. The task id is the only correct key."
+no_pending = "with no pending QuestionAsked, LoanDetail uses the loan's latest agent message as the question and the LoanReplySent path."
+
+# ============================================================
+# FEATURE FLAGS
+# ============================================================
+
+[feature_flags]
+rule = "A feature flag is read from the SDK (Account.isEnabled, fed by HandshakeResponse.features); the app never spells a flag name as app configuration and never ships a flag default."
+entry_points = "a feature's entry points are hidden while its flag is absent: the Notices top-bar entries to Desk and Holds, the LoansList/FineDetail/DueDateReminders screens and actions, the approval sign-off action and fines' promoted titles."
+not_a_secret = "a flag is not a permission: the consent purpose and the special access gate the capability; the flag gates the visible entry point."
+no_local_override = "no developer toggle, no build-type flag and no remote-config SDK: the SDK's handshake is the one source."
+absent = "an absent flag hides the entry point and leaves the rest of the app working; a screen reached by a stale link re-reads the flag and shows its own absence state."
+
+# ============================================================
+# WHAT THE APP NEVER DOES
+# ============================================================
+
+[never]
+list = [
+  "an HTTP, WebSocket or gRPC call",
+  "a JSON wire model",
+  "a base URL or an API key",
+  "a prompt or a provider name",
+  "a JNI or UniFFI binding call",
+  "a repository or use case over a surface",
+  "a second result type",
+  "a retry or timeout wrapper",
+  "a cache",
+  "a surface in a Screen, a UiState or a composable",
+]
+payment = "a payment ends in the SDK's CheckoutHandoff opened by CheckoutLauncher; the app never builds a payment request and never types a PIN (the product's hand-off override under product/overrides/<target>/ [handoff], see stack/STACK.md)."
+telemetry = "device telemetry is the SDK's consent-gated batch (L-26); the app calls no telemetry endpoint and adds no analytics SDK."
+
+# ============================================================
+# THE FAKES
+# ============================================================
+
+[fakes]
+rule = "The surface fakes are kotlin-sdk's :sdk:testing-android ones, re-exported by :core:testing; the app writes none (L-50)."
+reexport = ":core:testing declares api(project(\":sdk:testing-android\")) in its main source set and is consumed only in test configurations (L-21)."
+never = "no FakeCirculation, FakeTasks, FakeNotices or Fake{Surface} of the app's own; no :sdk:testing (its fakes target contracts the app may not reference)."
+own_doubles = "the app's own doubles are its ports and utilities: FakePreferencesRepository, FakeClock, RecordingLogger."
+test = "a ViewModel test injects the SDK's fakes and asserts the UiState and the effects (viewmodel-tests.toml)."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+konsist = "the SdkAccessTest allows the {Project}Sdk object only in :app's four sanctioned uses, and a surface type only as a ViewModel constructor parameter or in :core:ui/:core:testing types; the FirewallTest rejects every other :sdk:* project."
+scan = "grep -rn 'withContext(Dispatchers.IO)\\|retry(\\|timeout(' android/feature android/core --include=*.kt: a hit around a surface call is a violation."
+scan_flag = "grep -rniE 'feature[_ ]?flag|isEnabled\\(\"' android/feature android/core --include=*.kt: the only reader is Account.isEnabled, and no flag name is spelled."
+review = "a new surface call names its Outcome handling, its UiState state and, if it is a stream, its stateIn."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this the app's one way to call the SDK?"
+check = """
+✅ The surface is an injected constructor parameter typed as the interface, never {Project}Sdk
+✅ Outcome is handled exhaustively; the error becomes a UiText through ErrorMessageMapper
+✅ No withContext(IO), no retry, no timeout and no cache around a surface call
+✅ A stream is stateIn(WhileSubscribed(5_000)); a parameterised stream uses flatMapLatest
+✅ A device run's question uses Circulation.answer(questionId, text); a server loan's question uses Notices.send(text, loanId)
+✅ A feature flag comes from Account.isEnabled; the app spells no flag name; an absent flag hides the entry point
+✅ A payment is the SDK's CheckoutHandoff opened by CheckoutLauncher; the app builds nothing and types no PIN
+✅ Test fakes are :sdk:testing-android's, through :core:testing; the app writes no Fake{Surface}
+❌ Never: a repository, a use case, a wire model, a second result type, a surface in a Screen
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+@HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
+internal class RenewalDetailViewModel @AssistedInject constructor(
+    @Assisted approvalId: String,
+    private val agent: Circulation,
+    private val notices: Notices,
+    private val account: Account,
+    private val formatter: MoneyFormatter,
+) : ViewModel() {
+
+    @AssistedFactory
+    internal interface Factory {
+        fun create(approvalId: String): RenewalDetailViewModel
+    }
+
+    private val approvalId: ApprovalId = ApprovalId(approvalId)
+
+    private val pendingQuestion = agent.events
+        .filterIsInstance<AgentEvent.QuestionAsked>()
+        .map { event -> event.prompt }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val uiState: StateFlow<RenewalDetailUiState> = combine(
+        agent.pendingApprovals,
+        pendingQuestion,
+    ) { approvals, question -> approvals.toUiState(formatter, question) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            RenewalDetailUiState.Loading,
+        )
+
+    fun onEvent(event: RenewalDetailUiEvent) {
+        when (event) {
+            RenewalDetailUiEvent.ReviewCompleted -> Unit
+            RenewalDetailUiEvent.HoldConfirmed ->
+                viewModelScope.launch { agent.approveStep(approvalId) }
+            RenewalDetailUiEvent.DenyClicked ->
+                viewModelScope.launch { agent.denyStep(approvalId) }
+            RenewalDetailUiEvent.RetryClicked -> Unit
+        }
+    }
+
+    // A feature flag is the SDK's, and an absent flag hides the entry point.
+    val showPromotedTitles: StateFlow<Boolean> = account.isEnabled(FeatureFlags.PROMOTED_TITLES)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]

@@ -1,0 +1,542 @@
+[metadata]
+rule_id = "strategy-pattern"
+category = "patterns"
+description = "When and how to use Strategy pattern for varying algorithms"
+
+[when_to_use]
+use_strategy_when = """
+✅ Multiple algorithms for the same operation that need to be interchangeable
+✅ Algorithm selection depends on runtime conditions
+✅ Want to avoid conditional logic (if/match) for algorithm selection
+✅ Algorithms have complex implementation that clutters the context class
+✅ Need to add new algorithms without modifying existing code (Open/Closed Principle)
+"""
+
+do_not_use_when = """
+❌ Only one algorithm exists
+❌ Algorithm is simple (2-3 lines)
+❌ Algorithm never changes
+❌ Algorithm selection is compile-time only
+"""
+
+[basic_implementation]
+
+domain_strategy_trait = """
+// Domain layer defines strategy contract
+// crates/lending/domain/src/interfaces/services/fee_schedule.rs
+
+pub trait FeeSchedule: Send + Sync {
+    fn calculate_fine(&self, base_fine: Money, copies: u32) -> Result<Money, KernelError>;
+    fn name(&self) -> &str;
+}
+
+✅ Trait in crates/{module}/domain/src/interfaces/services/
+✅ Pure domain logic (no infrastructure)
+✅ Send + Sync for thread safety
+"""
+
+concrete_strategies = """
+// Domain value objects implement the strategies over domain values (one file per strategy)
+// crates/lending/domain/src/models/value_objects/standard_fee_schedule.rs
+
+pub struct StandardFeeSchedule;
+
+impl FeeSchedule for StandardFeeSchedule {
+    fn calculate_fine(&self, base_fine: Money, copies: u32) -> Result<Money, KernelError> {
+        base_fine.checked_mul(i64::from(copies))
+    }
+
+    fn name(&self) -> &str {
+        "standard"
+    }
+}
+
+// crates/lending/domain/src/models/value_objects/bulk_loan_fee_schedule.rs
+// Rates use integer basis points (10_000 bps = 100%); never f64 for money (L-113).
+pub struct BulkLoanFeeSchedule {
+    threshold: u32,
+    waiver_bps: u32,
+}
+
+impl BulkLoanFeeSchedule {
+    pub fn new(threshold: u32, waiver_bps: u32) -> Self {
+        Self { threshold, waiver_bps }
+    }
+}
+
+impl FeeSchedule for BulkLoanFeeSchedule {
+    fn calculate_fine(&self, base_fine: Money, copies: u32) -> Result<Money, KernelError> {
+        let total = base_fine.checked_mul(i64::from(copies))?;
+
+        if copies >= self.threshold {
+            let waiver = total
+                .minor_units()
+                .checked_mul(i64::from(self.waiver_bps))
+                .map(|v| v / 10_000)
+                .ok_or(KernelError::Overflow)?;
+            Money::new(total.minor_units() - waiver, total.currency())
+        } else {
+            Ok(total)
+        }
+    }
+
+    fn name(&self) -> &str {
+        "bulk_loan"
+    }
+}
+
+// crates/lending/domain/src/models/value_objects/priority_fee_schedule.rs
+pub struct PriorityFeeSchedule {
+    waiver_bps: u32,
+}
+
+impl PriorityFeeSchedule {
+    pub fn new(waiver_bps: u32) -> Self {
+        Self { waiver_bps }
+    }
+}
+
+impl FeeSchedule for PriorityFeeSchedule {
+    fn calculate_fine(&self, base_fine: Money, copies: u32) -> Result<Money, KernelError> {
+        let total = base_fine.checked_mul(i64::from(copies))?;
+        let waiver = total
+            .minor_units()
+            .checked_mul(i64::from(self.waiver_bps))
+            .map(|v| v / 10_000)
+            .ok_or(KernelError::Overflow)?;
+        Money::new(total.minor_units() - waiver, total.currency())
+    }
+
+    fn name(&self) -> &str {
+        "priority_member"
+    }
+}
+
+✅ Each strategy is separate struct
+✅ Strategy implementations that need a port in crates/{module}/application/src/orchestration/services/
+   (the trait stays in crates/{module}/domain/src/interfaces/services/); a strategy over domain
+   values only is a value object that implements the trait (value_objects.toml pure_computation), as the three above.
+   A shared contract that another module calls is implemented in the owning module's application (value_objects.toml cross_module_use)
+✅ Each implements the same trait
+"""
+
+context_using_strategy = """
+// Application service uses strategy
+// crates/lending/application/src/orchestration/services/loan_fine_calculation_service.rs
+
+pub struct LoanFineCalculationService {
+    strategy: Arc<dyn FeeSchedule>,
+}
+
+impl LoanFineCalculationService {
+    pub fn new(strategy: Arc<dyn FeeSchedule>) -> Self {
+        Self { strategy }
+    }
+
+    pub fn calculate_loan_total(
+        &self,
+        loan: &Loan,
+        currency: Currency,
+    ) -> Result<Money, KernelError> {
+        let mut total = Money::new(0, currency)?;
+
+        for item in loan.items() {
+            let item_fine = self.strategy.calculate_fine(
+                item.fine_amount(),
+                item.copies(),
+            )?;
+            total = total.add(&item_fine)?;
+        }
+
+        Ok(total)
+    }
+
+    // Change strategy at runtime
+    pub fn set_strategy(&mut self, strategy: Arc<dyn FeeSchedule>) {
+        self.strategy = strategy;
+    }
+}
+
+✅ Context holds strategy as trait object
+✅ Can change strategy at runtime
+✅ Delegates algorithm to strategy
+"""
+
+[strategy_selection]
+
+factory_for_strategy_selection = """
+// Factory selects strategy based on runtime conditions
+// crates/lending/application/src/transformation/factories/fee_schedule_factory.rs
+
+pub struct FeeScheduleFactory;
+
+impl FeeScheduleFactory {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn create_for_member(account_tier: MemberTier) -> Arc<dyn FeeSchedule> {
+        match account_tier {
+            MemberTier::Standard => Arc::new(StandardFeeSchedule),
+            MemberTier::Volume => Arc::new(BulkLoanFeeSchedule::new(100, 1_000)),
+            MemberTier::Priority => Arc::new(PriorityFeeSchedule::new(1_500)),
+        }
+    }
+
+    pub fn create_for_rule(rule_key: Option<String>) -> Arc<dyn FeeSchedule> {
+        match rule_key.as_deref() {
+            Some("CAP_10") => Arc::new(TimeBoundFeeSchedule::fixed_window()),
+            Some("CAP_50") => Arc::new(TimeWindowFeeSchedule::new(5_000)),
+            _ => Arc::new(StandardFeeSchedule),
+        }
+    }
+}
+
+// Usage in handler:
+let strategy = FeeScheduleFactory::create_for_member(member.tier());
+let fine_calculation_service = LoanFineCalculationService::new(strategy);
+let total = fine_calculation_service.calculate_loan_total(&loan, currency)?;
+"""
+
+registry_pattern = """
+// Registry for dynamic strategy lookup
+// crates/lending/application/src/orchestration/services/fee_schedule_registry.rs
+
+pub struct FeeScheduleRegistry {
+    strategies: HashMap<String, Arc<dyn FeeSchedule>>,
+}
+
+impl FeeScheduleRegistry {
+    pub fn new() -> Self {
+        let mut registry = Self {
+            strategies: HashMap::new(),
+        };
+
+        // Register strategies
+        registry.register("standard", Arc::new(StandardFeeSchedule));
+        registry.register("volume", Arc::new(BulkLoanFeeSchedule::new(100, 1_000)));
+        registry.register("priority_member", Arc::new(PriorityFeeSchedule::new(1_500)));
+
+        registry
+    }
+
+    pub fn register(&mut self, name: &str, strategy: Arc<dyn FeeSchedule>) {
+        self.strategies.insert(name.to_string(), strategy);
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn FeeSchedule>> {
+        self.strategies.get(name).cloned()
+    }
+}
+
+// Usage:
+let registry = FeeScheduleRegistry::new();
+let strategy = registry
+    .get("priority_member")
+    .unwrap_or_else(|| Arc::new(StandardFeeSchedule));
+let fine_calculation_service = LoanFineCalculationService::new(strategy);
+"""
+
+[layer_specific_usage]
+
+domain_layer = """
+Domain layer:
+✅ Define strategy TRAITS for domain logic
+✅ Implement strategies that use only domain concepts, as value objects (models/value_objects/)
+❌ No infrastructure dependencies
+
+Examples:
+- Validation strategies (different validation rules)
+- Calculation strategies (fine calculation, fees, waivers)
+- Specification strategies (complex business rules)
+"""
+
+application_layer = """
+Application layer:
+✅ Implement strategies that orchestrate domain logic
+✅ Strategy factories for selection logic
+✅ Strategy registries
+
+Examples:
+- Notification strategies (email, SMS, push)
+- Export strategies (CSV, JSON, XML)
+- Authentication strategies
+"""
+
+infrastructure_layer = """
+Infrastructure layer:
+✅ Implement strategies for infrastructure concerns
+❌ Don't implement domain strategy traits here
+
+Examples:
+- Persistence strategies (SQL, NoSQL, file)
+- Caching strategies (Redis, in-memory)
+- Message queue strategies (RabbitMQ, in-process publisher)
+"""
+
+[advanced_patterns]
+
+composite_strategy = """
+// Combine multiple strategies
+pub struct CompositeStrategy {
+    strategies: Vec<Arc<dyn FeeSchedule>>,
+}
+
+impl CompositeStrategy {
+    pub fn new(strategies: Vec<Arc<dyn FeeSchedule>>) -> Self {
+        Self { strategies }
+    }
+}
+
+impl FeeSchedule for CompositeStrategy {
+    fn calculate_fine(&self, base_fine: Money, copies: u32) -> Result<Money, KernelError> {
+        // Apply copies once on the first strategy, then chain subsequent waiver schedules with
+        // copies = 1
+        let mut iter = self.strategies.iter();
+        let Some(first) = iter.next() else {
+            return base_fine.checked_mul(i64::from(copies));
+        };
+        let initial = first.calculate_fine(base_fine, copies)?;
+        iter.try_fold(initial, |running, strategy| strategy.calculate_fine(running, 1))
+    }
+
+    fn name(&self) -> &str {
+        "composite"
+    }
+}
+
+// Usage: Apply the priority waiver and the time-bound rule
+let composite = CompositeStrategy::new(vec![
+    Arc::new(PriorityFeeSchedule::new(1_000)),
+    Arc::new(TimeBoundFeeSchedule::new(500)),
+]);
+"""
+
+strategy_with_state = """
+// Strategy that maintains state (integer basis points, never f64; L-113)
+pub struct DynamicFeeSchedule {
+    base_waiver_bps: u32,
+    adjustment_history: Vec<i32>,
+}
+
+impl DynamicFeeSchedule {
+    pub fn new(base_waiver_bps: u32) -> Self {
+        Self {
+            base_waiver_bps,
+            adjustment_history: Vec::new(),
+        }
+    }
+
+    pub fn adjust_waiver_bps(&mut self, adjustment_bps: i32) {
+        self.base_waiver_bps = self
+            .base_waiver_bps
+            .saturating_add_signed(adjustment_bps)
+            .min(10_000);
+        self.adjustment_history.push(adjustment_bps);
+    }
+}
+
+impl FeeSchedule for DynamicFeeSchedule {
+    fn calculate_fine(&self, base_fine: Money, copies: u32) -> Result<Money, KernelError> {
+        let total = base_fine.checked_mul(i64::from(copies))?;
+        let waiver = total
+            .minor_units()
+            .checked_mul(i64::from(self.base_waiver_bps))
+            .map(|v| v / 10_000)
+            .ok_or(KernelError::Overflow)?;
+        Money::new(total.minor_units() - waiver, total.currency())
+    }
+
+    fn name(&self) -> &str {
+        "dynamic"
+    }
+}
+
+⚠️  Mutable strategies require careful handling (consider using Arc<Mutex<>>)
+"""
+
+async_strategy = """
+// Strategy with async operations
+// Uses RPITIT for zero-cost async (no async-trait crate); async traits are not
+// object-safe, so async strategies are selected with generics or enum dispatch,
+// not Arc<dyn ...>
+// crates/lending/domain/src/interfaces/services/async_fee_schedule.rs
+use std::future::Future;
+
+pub trait AsyncFeeSchedule: Send + Sync {
+    fn calculate_fine(
+        &self,
+        book_id: BookId,
+        copies: u32,
+    ) -> impl Future<Output = Result<Money, FineCalculationError>> + Send;
+}
+
+// crates/lending/application/src/orchestration/services/real_time_fee_schedule.rs
+pub struct RealTimeFeeSchedule<A: FineCalculationApiClient> {
+    fine_calculation_api: A,
+}
+
+impl<A: FineCalculationApiClient> AsyncFeeSchedule for RealTimeFeeSchedule<A> {
+    async fn calculate_fine(
+        &self,
+        book_id: BookId,
+        copies: u32,
+    ) -> Result<Money, FineCalculationError> {
+        // Fetch real-time fine_amount through the client trait (infrastructure implements it)
+        let current_fine = self.fine_calculation_api.current_fine(book_id).await?;
+        current_fine
+            .checked_mul(i64::from(copies))
+            .map_err(|_| FineCalculationError::Overflow)
+    }
+}
+
+// FineCalculationError: domain-owned, technical-free error in
+// crates/lending/domain/src/errors/fine_calculation_error.rs
+"""
+
+[dependency_injection]
+
+injecting_strategies = """
+// Composition root: per-module wiring in the root package's src/server/{module}_wiring.rs
+
+let fee_schedule: Arc<dyn FeeSchedule> = if is_holiday_season {
+    Arc::new(TimeBoundFeeSchedule::new(1_500))
+} else {
+    Arc::new(StandardFeeSchedule)
+};
+
+let loan_fine_calculation_service = LoanFineCalculationService::new(fee_schedule);
+
+// Or inject factory:
+let strategy_factory = FeeScheduleFactory::new();
+let handler = CreateLoanHandler::new(
+    loan_repo,
+    strategy_factory,
+);
+"""
+
+[testing_strategies]
+
+testing_individual_strategies = """
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bulk_loan_waiver_applies_when_threshold_met() {
+        let strategy = BulkLoanFeeSchedule::new(100, 1_000);
+
+        let base_fine = Money::new(1_000, Currency::Usd).unwrap(); // $10
+        let copies = 150;
+
+        let result = strategy.calculate_fine(base_fine, copies).unwrap();
+
+        // Expected: 150 * $10 = $1500, minus 10% (1000 bps) = $1350
+        assert_eq!(result, Money::new(135_000, Currency::Usd).unwrap());
+    }
+}
+"""
+
+mock_strategy_for_testing = """
+#[cfg(test)]
+pub struct MockFeeSchedule {
+    fine_amount_to_return: Money,
+}
+
+#[cfg(test)]
+impl FeeSchedule for MockFeeSchedule {
+    fn calculate_fine(&self, _base_fine: Money, _copies: u32) -> Result<Money, KernelError> {
+        Ok(self.fine_amount_to_return)
+    }
+
+    fn name(&self) -> &str {
+        "mock"
+    }
+}
+
+// Test context with mock strategy:
+#[test]
+fn test_loan_total_calculation() {
+    let mock_strategy = Arc::new(MockFeeSchedule {
+        fine_amount_to_return: Money::new(10_000, Currency::Usd).unwrap(),
+    });
+
+    let service = LoanFineCalculationService::new(mock_strategy);
+    // Test service logic without worrying about fine calculation algorithm
+}
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Using match/if instead of strategy when you have many algorithms
+
+pub fn calculate_fine(strategy_type: FineCalculationType, fine_amount: Money, qty: u32) -> Money {
+    match strategy_type {
+        FineCalculationType::Standard => fine_amount * qty,
+        FineCalculationType::Bulk => {
+            // 20 lines of logic
+        },
+        FineCalculationType::Priority => {
+            // 15 lines of logic
+        },
+        FineCalculationType::TimeBound => {
+            // 25 lines of logic
+        },
+        // Adding new strategy requires modifying this function ❌
+    }
+}
+
+✅ Use strategy pattern instead - each algorithm is separate class
+"""
+
+anti_pattern_2 = """
+❌ Strategy with no state that could be a function
+
+pub trait SimpleStrategy {
+    fn execute(&self, value: i32) -> i32;
+}
+
+pub struct AddTenStrategy;
+
+impl SimpleStrategy for AddTenStrategy {
+    fn execute(&self, value: i32) -> i32 {
+        value + 10  // ❌ This should just be a function
+    }
+}
+
+✅ Use function pointer or closure for simple cases:
+type SimpleStrategy = fn(i32) -> i32;
+"""
+
+anti_pattern_3 = """
+❌ God strategy (does too much)
+
+impl FeeSchedule for ComplexFeeSchedule {
+    fn calculate_fine(&self, ...) -> Money {
+        // 1. Calculate base fine_amount
+        // 2. Apply fees
+        // 3. Apply the processing fee
+        // 4. Apply waivers
+        // 5. Handle currency conversion
+        // 6. Log to analytics
+        // ❌ Too many responsibilities
+    }
+}
+
+✅ Single responsibility - compose multiple strategies instead
+"""
+
+[quick_checklist]
+checklist = """
+When implementing strategy pattern:
+□ Multiple algorithms for the same operation?
+□ Algorithm selection depends on runtime?
+□ Trait in crates/{module}/domain/src/interfaces/services/?
+□ Each strategy implements same interface?
+□ Strategies are stateless (or minimally stateful)?
+□ Context delegates to strategy (doesn't know implementation)?
+□ New strategies can be added without modifying context?
+□ Strategy selection logic is centralized (factory/registry)?
+□ Each strategy has single responsibility?
+"""

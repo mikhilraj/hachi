@@ -1,0 +1,534 @@
+# ============================================================
+# Options Hook Code Structure
+# ============================================================
+# One use* hook of the options page: the preference query and the permission mutation, with the
+# denial remembered and the in-flight request cancelled on unmount.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: stack/_blueprints/browser-extension.md section 2.2, section 3.4, section 5.4;
+# design-rules/ui/options.toml and the comment structures of this folder.
+
+[metadata]
+category = "hooks"
+layer = "options"
+description = '''
+One options hook: it reads the account and preferences through the message client. For site
+access, it starts the native prompt synchronously in the click handler, then sends the chosen
+origin to the background, which verifies the grant and remembers a denial.
+'''
+typescript_type = "React hook"
+file_pattern = "use{Name}.ts"
+primary_export = "usePermissions"
+owner = "web/extensions/browser-extension/src/options/hooks"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import { useRef } from "react";
+import { useMutation } from "@tanstack/react-query";
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { OPTIONAL_HOST_PATTERNS } from "../../shared/constants/permissionConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { messageTypes } from "../../shared/protocol";
+import { newRequestId } from "../../shared/protocol/newRequestId";
+import { useMessageClient } from "./useMessageClient";
+import { usePreferences } from "./usePreferences";
+
+import type {
+  ExtensionError,
+  HostPattern,
+  PermissionsRemoveResponse,
+  PermissionsRequestResponse,
+} from "../../shared/protocol";
+
+/** One deliberate site-access action, with the permission prompt already started for a grant. */
+type HostPermissionWrite =
+  | { readonly origin: HostPattern; readonly prompt: Promise<boolean | ExtensionError> }
+  | { readonly origin: HostPattern; readonly prompt?: never };
+
+/**
+ * Purpose:
+ * Exposes verified site access, remembered denials and the grant and revoke click handlers.
+ *
+ * Query Key:
+ * Successful permission mutations refetch `[messageTypes.preferencesGet]` after the background
+ * verifies a grant, remembers a completed refusal or processes a revocation. The panel uses the
+ * returned grants and denials.
+ *
+ * Mutation:
+ * The grant click invokes permissions.request before any asynchronous hop. After the prompt
+ * settles, the mutation sends permissions.request for background verification. Revocation
+ * sends permissions.remove. The mutation does not retry, and duplicate clicks are ignored.
+ *
+ * Errors:
+ * `PERMISSION_UNSUPPORTED` or `PERMISSION_DENIED` for a failed native call; router errors render
+ * from their message ids. A resolved refusal reaches the background so it can remember it.
+ *
+ * Cancellation:
+ * The preference read is abortable. An initiated write runs to completion so browser state
+ * and the remembered denial are reconciled even if the page unmounts.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Design Lead
+ * Related_tickets: N/A
+ */
+export function usePermissions() {
+  const client = useMessageClient();
+  const preferences = usePreferences();
+  const pending = useRef(false);
+
+  const write = useMutation<
+    PermissionsRequestResponse | PermissionsRemoveResponse,
+    ExtensionError,
+    HostPermissionWrite
+  >({
+    mutationFn: async ({ origin, prompt }) => {
+      const payload = { patterns: [origin] };
+      if (prompt === undefined) {
+        return client.request<PermissionsRemoveResponse>({
+          type: messageTypes.permissionsRemove,
+          requestId: newRequestId(),
+          payload,
+        });
+      }
+
+      const result = await prompt;
+      if (typeof result !== "boolean") throw result;
+      return client.request<PermissionsRequestResponse>({
+        type: messageTypes.permissionsRequest,
+        requestId: newRequestId(),
+        payload,
+      });
+    },
+    networkMode: "always",
+    retry: false,
+    onSuccess: () => preferences.refetch(),
+    onSettled: () => {
+      pending.current = false;
+    },
+  });
+
+  /** Pass directly to the site-access grant click; keep the prompt on its activation stack. */
+  const requestHost = (origin: HostPattern): void => {
+    if (pending.current || !OPTIONAL_HOST_PATTERNS.includes(origin)) return;
+    pending.current = true;
+
+    const permissions = {Project}ExtensionApi.permissions;
+    const prompt =
+      permissions === undefined
+        ? Promise.resolve(toExtensionError({ code: "PERMISSION_UNSUPPORTED" }))
+        : permissions.request({ origins: [origin] }).catch(() =>
+            toExtensionError({ code: "PERMISSION_DENIED" }),
+          );
+
+    write.mutate({ origin, prompt });
+  };
+
+  /** Sends one deliberate revocation through the message client. */
+  const revokeHost = (origin: HostPattern): void => {
+    if (pending.current || !OPTIONAL_HOST_PATTERNS.includes(origin)) return;
+    pending.current = true;
+    write.mutate({ origin });
+  };
+
+  return {
+    ...preferences,
+    requestHost,
+    revokeHost,
+    permissionPending: write.isPending,
+    permissionError: write.error,
+  } as const;
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = []
+barrel = '''
+The options context has no barrel; a section imports the hook by name.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["react", "@tanstack/react-query", "@{project}/*", "relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+react = "useRef guards concurrent permission clicks before the pending state renders"
+tanstack = "@tanstack/react-query's useQuery and useMutation only"
+
+[imports.forbidden]
+paths = [
+  "api-client",
+  "storage.session or the token store",
+  "background/* internals",
+  "a permission request on mount",
+  "a literal operation name outside messageTypes",
+]
+reason = '''
+The options page reaches the account and the preferences through the typed message client. The
+native prompt runs synchronously inside the grant click before an await or a message hop.
+'''
+
+# ============================================================
+# CONTEXT
+# ============================================================
+[context]
+name = "options"
+dom = true
+trust = "trusted"
+entry = "src/options/main.tsx"
+may_import = ["@{project}/ui", "@{project}/i18n", "@{project}/generated-types", "shared/protocol", "shared/constants/permissionConstants", "shared/browser (permissions.request synchronously inside a click handler only)", "shared/errors (toExtensionError)"]
+must_never = ["api-client", "the token", "background/* internals", "a mount-time permission request", "a permission request outside the member's click", "a silent catch"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/options/"
+use_comment_structure = true
+elements = [
+  "file",
+  "hook",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Extension Context",
+  "Bounded Context",
+  "Team",
+  "Query Key",
+  "Mutation",
+  "Errors",
+  "Cancellation",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/browser-extension.md section 2.2, section 3.4, section 5.4"
+design_rules = [
+  ".code-generation-config/stack/browser-extension/design-rules/ui/options.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/permissions.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/runtime-messaging.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/observability.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/external-dependencies.toml",
+]
+folder_structures = ".code-generation-config/stack/browser-extension/folder-structures/options.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# usePermissions
+Reads the optional host state and exposes the two site-access actions. The grant button opens
+the permission prompt synchronously; the mutation sends the selected origin for verification
+after it settles. Denials are remembered across page loads.
+## Provides
+- `usePermissions`: the preference query and the request mutation
+## Architecture Layer: options
+## Extension Context: options
+## Bounded Context: permissions
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Design Lead
+Related_tickets: N/A
+*/
+
+import { useRef } from "react";
+import { useMutation } from "@tanstack/react-query";
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { OPTIONAL_HOST_PATTERNS } from "../../shared/constants/permissionConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { messageTypes } from "../../shared/protocol";
+import { newRequestId } from "../../shared/protocol/newRequestId";
+import { useMessageClient } from "./useMessageClient";
+import { usePreferences } from "./usePreferences";
+
+import type {
+  ExtensionError,
+  HostPattern,
+  PermissionsRemoveResponse,
+  PermissionsRequestResponse,
+} from "../../shared/protocol";
+
+/** One deliberate site-access action, with the permission prompt already started for a grant. */
+type HostPermissionWrite =
+  | { readonly origin: HostPattern; readonly prompt: Promise<boolean | ExtensionError> }
+  | { readonly origin: HostPattern; readonly prompt?: never };
+
+/**
+ * Purpose:
+ * Exposes verified site access, remembered denials and the grant and revoke click handlers.
+ *
+ * Query Key:
+ * Successful permission mutations refetch `[messageTypes.preferencesGet]` after the background
+ * verifies a grant, remembers a completed refusal or processes a revocation. The panel uses the
+ * returned grants and denials.
+ *
+ * Mutation:
+ * The grant click invokes permissions.request before any asynchronous hop. After the prompt
+ * settles, the mutation sends permissions.request for background verification. Revocation
+ * sends permissions.remove. The mutation does not retry, and duplicate clicks are ignored.
+ *
+ * Errors:
+ * `PERMISSION_UNSUPPORTED` or `PERMISSION_DENIED` for a failed native call; router errors render
+ * from their message ids. A resolved refusal reaches the background so it can remember it.
+ *
+ * Cancellation:
+ * The preference read is abortable. An initiated write runs to completion so browser state
+ * and the remembered denial are reconciled even if the page unmounts.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Design Lead
+ * Related_tickets: N/A
+ */
+export function usePermissions() {
+  const client = useMessageClient();
+  const preferences = usePreferences();
+  const pending = useRef(false);
+
+  const write = useMutation<
+    PermissionsRequestResponse | PermissionsRemoveResponse,
+    ExtensionError,
+    HostPermissionWrite
+  >({
+    mutationFn: async ({ origin, prompt }) => {
+      const payload = { patterns: [origin] };
+      if (prompt === undefined) {
+        return client.request<PermissionsRemoveResponse>({
+          type: messageTypes.permissionsRemove,
+          requestId: newRequestId(),
+          payload,
+        });
+      }
+
+      const result = await prompt;
+      if (typeof result !== "boolean") throw result;
+      return client.request<PermissionsRequestResponse>({
+        type: messageTypes.permissionsRequest,
+        requestId: newRequestId(),
+        payload,
+      });
+    },
+    networkMode: "always",
+    retry: false,
+    onSuccess: () => preferences.refetch(),
+    onSettled: () => {
+      pending.current = false;
+    },
+  });
+
+  /** Pass directly to the site-access grant click; keep the prompt on its activation stack. */
+  const requestHost = (origin: HostPattern): void => {
+    if (pending.current || !OPTIONAL_HOST_PATTERNS.includes(origin)) return;
+    pending.current = true;
+
+    const permissions = {Project}ExtensionApi.permissions;
+    const prompt =
+      permissions === undefined
+        ? Promise.resolve(toExtensionError({ code: "PERMISSION_UNSUPPORTED" }))
+        : permissions.request({ origins: [origin] }).catch(() =>
+            toExtensionError({ code: "PERMISSION_DENIED" }),
+          );
+
+    write.mutate({ origin, prompt });
+  };
+
+  /** Sends one deliberate revocation through the message client. */
+  const revokeHost = (origin: HostPattern): void => {
+    if (pending.current || !OPTIONAL_HOST_PATTERNS.includes(origin)) return;
+    pending.current = true;
+    write.mutate({ origin });
+  };
+
+  return {
+    ...preferences,
+    requestHost,
+    revokeHost,
+    permissionPending: write.isPending,
+    permissionError: write.error,
+  } as const;
+}
+'''
+
+preferences_example = '''
+/*
+# usePreferences
+Reads the options page's preferences (the host patterns, the UI locale and the notification state)
+and exposes the two writes: a locale save and the notification opt-in, whose permission prompt runs
+inside the member's click before preferences.set asks the background to store the consent.
+## Provides
+- `usePreferences`: the preference query, the locale save and the notification consent toggle
+## Architecture Layer: options
+## Extension Context: options
+## Bounded Context: preferences
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Design Lead
+Related_tickets: N/A
+*/
+
+import { useMutation, useQuery } from "@tanstack/react-query";
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { NOTIFICATIONS_PERMISSION } from "../../shared/constants/permissionConstants";
+import { messageTypes } from "../../shared/protocol";
+import { newRequestId } from "../../shared/protocol/newRequestId";
+import { useMessageClient } from "./useMessageClient";
+
+import type {
+  ExtensionError,
+  PreferencesGetResponse,
+  PreferencesSetRequest,
+  PreferencesSetResponse,
+} from "../../shared/protocol";
+
+/** One preferences.set payload: the changed locale, the changed opt-in or both. */
+type PreferencesWrite = PreferencesSetRequest["payload"];
+
+/**
+ * Purpose:
+ * Reads preferences.get and writes preferences.set for the options page's locale and
+ * notification sections. Turning reminders on requests the optional notifications permission
+ * synchronously inside the member's click, which the browser requires for the prompt, and then
+ * sends the granted state; the background stores an opt-in only while that grant holds.
+ *
+ * Query Key:
+ * `["preferences.get"]`, refetched after every successful write so the page shows stored values.
+ * This read also returns verified host access and whether notifications are available in the
+ * browser.
+ *
+ * Mutation:
+ * `preferences.set` sends only the changed preference fields. Each write gets a new request id
+ * and retry is disabled. The notification toggle saves the permission result as the opt-in.
+ *
+ * Errors:
+ * `VALIDATION_FAILED`, `PERMISSION_DENIED` and `PERMISSION_UNSUPPORTED` arrive as an
+ * ExtensionError and render from their message ids; a refused prompt stores the opt-out.
+ *
+ * Cancellation:
+ * The read passes the TanStack Query signal with the request id; a write runs to completion.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Design Lead
+ * Related_tickets: N/A
+ */
+export function usePreferences() {
+  const client = useMessageClient();
+
+  const preferences = useQuery<PreferencesGetResponse, ExtensionError>({
+    queryKey: [messageTypes.preferencesGet],
+    queryFn: ({ signal }) =>
+      client.request<PreferencesGetResponse>(
+        { type: messageTypes.preferencesGet, requestId: newRequestId(), payload: {} },
+        signal,
+      ),
+    retry: false,
+  });
+
+  const save = useMutation<PreferencesSetResponse, ExtensionError, PreferencesWrite>({
+    mutationFn: (payload) =>
+      client.request<PreferencesSetResponse>({
+        type: messageTypes.preferencesSet,
+        requestId: newRequestId(),
+        payload,
+      }),
+    retry: false,
+    onSuccess: () => preferences.refetch(),
+  });
+
+  /** Called from the reminder toggle's click: the prompt runs inside that user activation. */
+  const setNotifications = (enabled: boolean): void => {
+    const permissions = {Project}ExtensionApi.permissions;
+    const granted =
+      enabled && permissions !== undefined
+        ? permissions.request(NOTIFICATIONS_PERMISSION)
+        : Promise.resolve(false);
+    void granted.then(
+      (notificationsEnabled) => save.mutate({ notificationsEnabled }),
+      () => save.mutate({ notificationsEnabled: false }),
+    );
+  };
+
+  return { ...preferences, save, setNotifications } as const;
+}
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
+✅ Does the hook read and write preferences through the typed message client?
+✅ Does permissions.request run directly in the grant click before an await or message hop?
+✅ Is a denial remembered and a revocation refetched?
+✅ Does the query pass the request id and abort signal, with permission writes settling?
+✅ Is there no token, api-client or background internals?
+✅ The TSDoc sections present in order, the stakeholder include last?
+'''

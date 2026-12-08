@@ -1,0 +1,1048 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "services"
+layer = "application"
+description = "Application services coordinating use cases and workflows"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{UseCase}ApplicationService"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({dependencies}) -> Self"
+description = "Creates a new application service instance"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "generics"
+note = """
+Use generics instead of Arc<dyn Trait> for compile-time monomorphization.
+This allows the compiler to inline method calls and optimize aggressively.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Errors: services return the crate's module-level ApplicationError; domain
+# {Aggregate}Error, RepositoryError and ValidationError convert with ?.
+[imports]
+std = []
+external = ["shared_kernel_domain::Clock", "{module}_domain::interfaces::repositories::{Aggregate}Repository"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/application/orchestration/services/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/application/src/orchestration/services/user_application_service.rs
+use shared_kernel_domain::{Clock, IdFactory, UserId};
+use user_domain::interfaces::repositories::UserRepository;
+
+use crate::dtos::{CreateUserResponseDto, UserDto, UserListDto};
+use crate::errors::ApplicationError;
+use crate::messages::commands::{CreateUserCommand, DeleteUserCommand, UpdateUserCommand};
+use crate::messages::queries::{GetUserQuery, ListUsersQuery};
+use crate::orchestration::handlers::UserHandlers;
+use crate::transformation::mappers::UserMapper;
+
+/*
+Purpose: Application service for the user management use cases of the user module: creating a
+user, reading one user, listing users one cursor page at a time, renaming a user and deleting one.
+It is the one entry point the presentation layer's UserController calls for these use cases.
+Creation, single reads and renames are delegated to UserHandlers, which validates, scopes every
+phone-hash read and every write to the principal (L-138), mints ids and reads the clock; listing
+and deleting are orchestrated here over the UserRepository port, and UserMapper turns every User
+aggregate of a page into a DTO before it leaves the layer. The service implements no domain
+service interface; its generic parameters keep every call statically dispatched (no
+Arc<dyn Trait>).
+
+Use Case Responsibilities:
+- Route create_user, get_user and update_user to UserHandlers, which own validation, the
+  owner-scoped phone-hash lookup and the persistence of those use cases, and narrow the created
+  user to the CreateUserResponseDto of the create route
+- Read one keyset cursor page of an owner's users: decode the query's cursor via after_id() and
+  its status filter via status(), read one user more than the page size to learn whether a next
+  page exists (never OFFSET), and mint the next cursor from the last returned UserId
+- Soft-delete an owner's user through the repository's owner-scoped delete
+- Map every User aggregate of a page to a DTO before it leaves the application layer
+
+Domain Coordination: Works on the User aggregate only, through UserHandlers for the writes and the
+single read, and through the repository for the page and the delete. The service never sets
+aggregate fields itself and holds no business rule of its own. A missing user becomes
+ApplicationError::UserNotFound in the handlers, and a delete that matches no owned row is the
+repository's RepositoryError::NotFound { resource: NotFoundResource::User }.
+
+Infrastructure Dependencies:
+- `handlers: UserHandlers<R, I, C>`: the create, update and get use cases; they reach the
+  UserRepository, the IdFactory and the Clock themselves
+- `user_repository: R where R: UserRepository`: the user port (list, delete) called by list_users
+  and delete_user
+- `user_mapper: UserMapper`: the stateless domain-to-DTO mapper of list_users
+
+Workflow Description: create_user forwards the command to UserHandlers::handle_create_user and
+converts its UserDto into a CreateUserResponseDto. get_user forwards a GetUserQuery built from
+(owner_id, user_id) to handle_get_user, and update_user forwards the command to
+handle_update_user; both return the handler's UserDto unchanged. list_users (1) decodes the keyset
+cursor with query.after_id() and the filter with query.status(), (2) reads page_size + 1 users
+with list(query.owner_id, after_id, page_size + 1, status) (never OFFSET; the status applies
+before the limit), (3) keeps page_size of them and mints the next keyset cursor from the last
+returned UserId when one more came back, (4) maps each user to a UserListItemDto and wraps the
+page in a UserListDto. delete_user soft-deletes the owner's user with delete(command.owner_id,
+command.user_id). Every step returns early through ? on the first error.
+
+Transaction Management: N/A - no transactional requirements: each use case writes at most once
+(the handler's save, or the delete), so that repository call is its own unit of work; list_users
+reads its page in one call.
+
+Error Handling: Every method returns Result<_, ApplicationError>, the crate's module-level error.
+RepositoryError from the port converts into ApplicationError::Repository and ValidationError into
+ApplicationError::Validation through their #[from] conversions and the ? operator. The handlers'
+errors are returned unchanged. Nothing is logged or retried here: the infrastructure adapter has
+already logged the operation and the mapped kind, and the presentation layer maps
+ApplicationError to an HTTP status.
+
+Input Validation: The service validates nothing itself. Commands and queries arrive decoded by
+presentation into typed ids and values; UserHandlers runs CreateUserValidator and
+UpdateUserValidator, a list query's page size was checked against the wire limits at the
+presentation edge (the Pagination extractor), and list_users refuses a cursor it did not mint or a
+status filter that names no status.
+
+Output Transformation: Returns DTOs, never aggregates: create_user returns the
+CreateUserResponseDto converted from the handler's UserDto, get_user and update_user the handler's
+UserDto, and list_users a UserListDto built from UserMapper::to_list_item_dto and the next cursor.
+Ids become hyphenated strings and timestamps their unix milliseconds in the mapper, so no domain
+type reaches the presentation contract.
+
+Thread Safety: The service holds no mutable state: every method takes &self, and the handlers,
+repository and mapper are owned values called through shared references. It is Send and Sync when
+its type parameters are, so the composition root shares one instance behind an Arc across request
+tasks. Two updates of the same user race at the repository, whose optimistic version check refuses
+the stale one.
+
+Testing Support: Every dependency is a type parameter, so unit tests build the service with
+in-memory doubles: a fake UserRepository holding users in a Vec, a sequential IdFactory and a fixed
+Clock behind UserHandlers. Tests check the cursor paging and the status filter of list_users, the
+create response, the owner-scoped create and get paths and the delete of an owned and an unowned
+user, without a database.
+
+Usage Context:
+- The presentation layer's UserController (create, get, list, update and delete routes), one
+  method per route
+- The composition root (src/server/user_wiring.rs), which builds one instance with the concrete
+  adapters and hands it, behind an Arc, to UserController
+
+Fields: One handler set (handlers) runs the delegated use cases; one port (user_repository) serves
+the page and the delete done here; one mapper (user_mapper) performs the domain-to-DTO step of the
+page. Each field has its own /// doc.
+
+Generics: R: UserRepository (the user port), I: IdFactory (id minting) and C: Clock (the time
+source), the parameters of UserHandlers<R, I, C>; the composition root clones the repository (a
+pooled handle) into the handlers and the service, so every call is statically dispatched.
+
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: 7th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct UserApplicationService<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    /// The create, update and get use cases (validation, owner scoping, ids and times)
+    handlers: UserHandlers<R, I, C>,
+
+    /// Repository for the list and delete use cases
+    user_repository: R,
+
+    /// Mapper for user data
+    user_mapper: UserMapper,
+}
+
+/*
+Purpose: Inherent impl of UserApplicationService holding its constructor and the five user use
+cases: create_user, get_user and update_user delegate to UserHandlers, while list_users and
+delete_user coordinate the UserRepository port (and UserMapper for the page) themselves. There is
+no transaction manager, because each use case writes at most once, and every error reaches the
+caller as the module-level ApplicationError through ? and #[from].
+
+Use Case Orchestration:
+- Delegation: create_user, get_user and update_user hand the command or query to UserHandlers;
+  create_user narrows the result to CreateUserResponseDto
+- Reads: list_users reads one cursor page from the repository, then maps the page to DTOs and
+  mints the next cursor
+- Deletes: delete_user soft-deletes the owner's user through the repository
+- Errors: each step stops at the first failure through ?, converting port and validation errors
+  into ApplicationError
+
+Implementation Details: A thin application service over the handler pattern: the use cases that
+need validation and business checks live in UserHandlers, and the ones that are a plain read or a
+single owner-scoped write are written inline. Every dependency is a field with a generic type, so
+calls are statically dispatched and tests can substitute doubles; the where clause repeats the
+struct's bounds. The use case methods are async because the repository and handler calls are.
+
+Error Handling: Methods return Result<_, ApplicationError>. RepositoryError converts to
+ApplicationError::Repository and ValidationError to ApplicationError::Validation through #[from];
+the handlers' UserNotFound and validation errors pass through. Nothing is retried or logged here;
+presentation maps the error to an HTTP status.
+
+Methods Overview:
+`new()`: stores the handlers, the repository and the mapper; no validation, cannot fail
+`create_user()`: awaits handlers.handle_create_user(command) and converts the UserDto into a
+  CreateUserResponseDto
+`get_user()`: builds GetUserQuery::new(owner_id, user_id) and awaits handlers.handle_get_user
+`list_users()`: decodes the cursor via after_id() and the filter via status(), awaits
+  list(owner_id, after_id, page_size + 1, status), maps each user of the page with
+  to_list_item_dto and builds a UserListDto with the next keyset cursor
+`update_user()`: awaits handlers.handle_update_user(command)
+`delete_user()`: awaits delete(owner_id, user_id)
+
+Trait Implementation: N/A - this is a non-trait impl block (inherent methods only)
+
+Generics: Same parameters and bounds as the struct: R: UserRepository, I: IdFactory, C: Clock. The
+impl adds no parameter and no bound.
+
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: 7th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl<R, I, C> UserApplicationService<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    /*
+    Purpose: Constructor of UserApplicationService. It stores the handlers, the user repository and
+    the mapper exactly as given, so the composition root chooses every concrete type once at
+    start-up. It performs no I/O and no validation and returns the ready service; the use case
+    methods then borrow these fields on every call.
+
+    Parameters:
+    - `handlers: UserHandlers<R, I, C>`: the create, update and get use cases
+    - `user_repository: R`: the user port called by list_users and delete_user
+    - `user_mapper: UserMapper`: the mapper that turns users into list DTOs
+
+    Workflow Orchestration: One step: move each argument into its field and return Self.
+
+    Domain Coordination: Touches no domain object; the User aggregate is reached later by the use
+    case methods.
+
+    Infrastructure Coordination:
+    - `user_repository`: stored, not called; list_users and delete_user call it
+
+    Transaction Management: N/A - no transactional operations
+
+    Input Validation: N/A - no input validation required: the arguments are typed dependencies
+
+    Return Value: Self, the service holding the given dependencies; construction cannot fail.
+
+    Side Effects: None
+
+    Error Handling: N/A - method is infallible
+
+    Thread Safety: Takes its arguments by value and touches no shared state; safe to call from any
+    thread.
+
+    Testing Support: Tests call new with UserHandlers over doubles and a fake repository to build
+    the service under test.
+
+    Usage Context:
+    - The composition root, once at start-up, with the concrete handlers and adapters
+    - Unit tests of the service, with doubles
+
+    Visibility: pub - the composition root, in another crate, builds the service.
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(
+        handlers: UserHandlers<R, I, C>,
+        user_repository: R,
+        user_mapper: UserMapper,
+    ) -> Self {
+        Self {
+            handlers,
+            user_repository,
+            user_mapper,
+        }
+    }
+
+    /*
+    Purpose: Runs the create-user use case by handing the CreateUserCommand to
+    UserHandlers::handle_create_user and narrowing the UserDto it returns to the
+    CreateUserResponseDto of the create route. The handler validates the command, looks the
+    phone_hash up within the caller's own users (phone-OTP upsert semantics, L-138), creates the
+    User aggregate and saves it; this method adds only the response conversion.
+
+    Parameters:
+    - `command: CreateUserCommand`: the owner id, keyed phone hash and display name as decoded by
+      presentation; passed to the handler untouched
+
+    Workflow Orchestration: (1) Await handlers.handle_create_user(command), (2) convert the UserDto
+    with CreateUserResponseDto::from.
+
+    Domain Coordination: Delegated: the handler creates the User aggregate and the aggregate
+    enforces its own creation rules; this method never sees the aggregate.
+
+    Infrastructure Coordination:
+    - `handlers.handle_create_user()`: the only call; the handler reaches the UserRepository, the
+      IdFactory and the Clock itself
+
+    Transaction Management: N/A - no transactional operations: the handler's single save is its own
+    unit of work.
+
+    Input Validation: N/A - no input validation required here: the handler runs
+    CreateUserValidator before any domain call.
+
+    Return Value: Ok(CreateUserResponseDto) with the caller's new or existing user's id and name.
+    Err(ApplicationError) with the handler's failure: Validation for a rejected field,
+    UserNotFound when another owner's live user holds the phone hash, Repository for a storage
+    failure.
+
+    Side Effects: Those of the handler: at most one new user saved through the repository. The
+    method itself changes nothing.
+
+    Error Handling: Returns the handler's ApplicationError unchanged; no mapping, logging or retry
+    here.
+
+    Thread Safety: Takes &self and only awaits the handler, so concurrent calls are safe when the
+    parameters are Sync. Concurrent registrations of one owner with the same phone_hash converge
+    in the handler.
+
+    Testing Support: A fake repository shows the new user's id and name in the response, the same
+    response for a second registration of the same owner, and UserNotFound for another owner's
+    phone hash.
+
+    Usage Context:
+    - UserController::create_user (POST PATH_USERS), after it has built the command from the
+      request body
+
+    Visibility: pub - the entry point presentation calls to create a user.
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn create_user(
+        &self,
+        command: CreateUserCommand,
+    ) -> Result<CreateUserResponseDto, ApplicationError> {
+        let user = self.handlers.handle_create_user(command).await?;
+        Ok(CreateUserResponseDto::from(user))
+    }
+
+    /*
+    Purpose: Runs the get-user query: wraps the ids in a GetUserQuery and hands it to
+    UserHandlers::handle_get_user, which loads the owner's User aggregate from the repository and
+    maps it to a UserDto. Building the query here means presentation passes only the ids, and the
+    handler stays the one place that reads a single user. Returns the handler's result unchanged.
+
+    Parameters:
+    - `owner_id: UserId`: the authenticated principal's UserId (L-138 ownership filter)
+    - `user_id: UserId`: the id of the user to read, already decoded from the path by presentation
+
+    Workflow Orchestration: (1) Build GetUserQuery::new(owner_id, user_id), (2) await
+    handlers.handle_get_user(query) and return its Result.
+
+    Domain Coordination: Delegated: the handler reads the User aggregate and maps it; this method
+    never sees it.
+
+    Infrastructure Coordination:
+    - `handlers.handle_get_user()`: the only call; the handler calls UserRepository::find_by_id
+
+    Transaction Management: N/A - no transactional operations (one read)
+
+    Input Validation: N/A - no input validation required: a UserId is valid by construction.
+
+    Return Value: Ok(UserDto) for the stored user; Err(ApplicationError::UserNotFound) when no user
+    owned by owner_id has the id; Err(ApplicationError::Repository) when the read fails.
+
+    Side Effects: None - the handler's read changes nothing
+
+    Error Handling: Returns the handler's ApplicationError unchanged.
+
+    Thread Safety: Takes &self and builds its query locally; safe to call concurrently when the
+    parameters are Sync.
+
+    Testing Support: A fake repository holding another owner's user shows UserNotFound for that id
+    and the UserDto for the caller's own.
+
+    Usage Context:
+    - UserController::get_user (GET PATH_USER)
+
+    Visibility: pub - the entry point presentation calls to read one user.
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn get_user(
+        &self,
+        owner_id: UserId,
+        user_id: UserId,
+    ) -> Result<UserDto, ApplicationError> {
+        let query = GetUserQuery::new(owner_id, user_id);
+        self.handlers.handle_get_user(query).await
+    }
+
+    /*
+    Purpose: Runs the list-users query: reads one cursor page of the owner's users, optionally only
+    those in one status, from the UserRepository, maps each User aggregate to a UserListItemDto and
+    wraps the page in a UserListDto with the next cursor (cursor pagination, _cross_target §9.2.1:
+    no total, no page number). It is written here rather than in a handler because it is a plain
+    read with no business rule. Returns the page, or the first error.
+
+    Parameters:
+    - `query: ListUsersQuery`: owner_id (L-138), the opaque keyset cursor of the previous page
+      (None for the first), page_size already checked at the edge, and an optional status filter
+
+    Workflow Orchestration: (1) Decode the keyset cursor with query.after_id() and the status filter
+    with query.status(), refusing text this backend did not mint or a status it does not know,
+    (2) await user_repository.list(query.owner_id, after_id, page_size + 1, status), one user more
+    than the page so that the method learns whether a next page exists without a count or SQL
+    OFFSET; the repository applies the status before its LIMIT, (3) keep page_size users and mint
+    the next cursor from the last returned user's hyphenated id when the extra user came back,
+    (4) map every user of the page with user_mapper.to_list_item_dto, (5) return
+    UserListDto::new(user_dtos, next_cursor). Steps 1 and 2 stop the method at the first error.
+
+    Domain Coordination: Reads User aggregates and passes them to the mapper; no method that changes
+    an aggregate is called, and no business rule applies to a list.
+
+    Infrastructure Coordination:
+    - `user_repository.list()`: one keyset page of users plus one, in the given status when one was
+      given, Result<Vec<User>, RepositoryError>, the error converted to ApplicationError::Repository
+
+    Transaction Management: N/A - no transactional operations: a single read.
+
+    Input Validation: The cursor and the filter only: after_id() refuses text that is not a valid
+    hyphenated keyset id as a ValidationError on cursor, and status() refuses a status filter that
+    names no UserStatus as a ValidationError on status_filter (400 VALIDATION_FAILED at the edge);
+    the page size was checked against the wire limits by the presentation's Pagination extractor
+    before the query was built.
+
+    Return Value: Ok(UserListDto) with the page's items and the next cursor, None on the last page;
+    the items are empty when the cursor lies past the end. Err(ApplicationError::Validation) for a
+    foreign cursor or an unknown status, Err(ApplicationError::Repository) when the read fails.
+
+    Side Effects: None - one read, no state change
+
+    Error Handling: The ValidationErrors of after_id() and status() convert to
+    ApplicationError::Validation and the RepositoryError of list to ApplicationError::Repository
+    through ? and #[from]; the method returns at the first failure and does not retry.
+
+    Thread Safety: Takes &self; the reads and the mapping use only local values, so concurrent calls
+    are safe when R is Sync.
+
+    Testing Support: A fake repository holding users of mixed statuses checks the first page, the
+    next keyset cursor, the page it names, the absent cursor of the last page and that an
+    active-only page holds no suspended user; a foreign cursor and an unknown status check the
+    validation path and a fake returning RepositoryError::Unavailable the repository path.
+
+    Usage Context:
+    - UserController::list_users (for example GET /users?status_filter=active&cursor=<id>), after
+      the Pagination extractor has checked the page size
+
+    Visibility: pub - the entry point presentation calls to list users.
+
+    Panics: None - page_size.saturating_add(1) saturates instead of overflowing.
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn list_users(&self, query: ListUsersQuery) -> Result<UserListDto, ApplicationError> {
+        // Decode the opaque keyset cursor this backend minted and the optional status filter
+        // (ValidationError -> ApplicationError)
+        let after_id = query.after_id()?;
+        let status = query.status()?;
+
+        // Read one user more than the page (keyset cursor, never OFFSET): its presence means a
+        // next page exists; the repository applies the status before its LIMIT
+        let mut users = self
+            .user_repository
+            .list(
+                query.owner_id,
+                after_id,
+                query.page_size.saturating_add(1),
+                status,
+            )
+            .await?;
+
+        let page_size = query.page_size as usize;
+        let next_cursor = if users.len() > page_size {
+            users.truncate(page_size);
+            users
+                .last()
+                .map(|user| shared_id_domain::to_hyphenated(user.id().as_bytes()))
+        } else {
+            None
+        };
+
+        // Map to DTOs
+        let user_dtos: Vec<_> = users
+            .iter()
+            .map(|user| self.user_mapper.to_list_item_dto(user))
+            .collect();
+
+        Ok(UserListDto::new(user_dtos, next_cursor))
+    }
+
+    /*
+    Purpose: Runs the update-user use case by handing the UpdateUserCommand to
+    UserHandlers::handle_update_user, which validates it, loads the owner's User aggregate,
+    applies the new name through User::update_name with the clock's time, saves it scoped to the
+    owner and returns it as a UserDto. Returns the handler's result unchanged, so the
+    load-change-save sequence has one home.
+
+    Parameters:
+    - `command: UpdateUserCommand`: the owner id (L-138), the target user id and the optional new
+      display name
+
+    Workflow Orchestration: One step: await handlers.handle_update_user(command) and return its
+    Result.
+
+    Domain Coordination: Delegated: the handler calls User::update_name, which stores the validated
+    PersonName, bumps the version and records the update time it is given.
+
+    Infrastructure Coordination:
+    - `handlers.handle_update_user()`: the only call; the handler calls find_by_id and save
+
+    Transaction Management: N/A - no transactional operations beyond the handler's single save; the
+    repository's optimistic version check refuses a stale save.
+
+    Input Validation: N/A here: the handler runs UpdateUserValidator before loading, rejecting
+    empty updates or invalid display names as ApplicationError::Validation.
+
+    Return Value: Ok(UserDto) of the updated (or unchanged) user. Err(ApplicationError::Validation)
+    when UpdateUserValidator rejects the command, Err(ApplicationError::UserNotFound) for an
+    unknown or unowned id, Err(ApplicationError::Repository) when the read or the save fails.
+
+    Side Effects: Those of the handler: the user is saved only when a field changed.
+
+    Error Handling: Returns the handler's ApplicationError unchanged.
+
+    Thread Safety: Takes &self and only awaits the handler; two concurrent updates of one user are
+    told apart by the repository's version check.
+
+    Testing Support: A fake repository seeded with one user shows the saved name and update time,
+    and UserNotFound for another owner's user id.
+
+    Usage Context:
+    - UserController::update_user (PUT PATH_USER), after it has built the command from the path and
+      the body
+
+    Visibility: pub - the entry point presentation calls to change a user.
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn update_user(
+        &self,
+        command: UpdateUserCommand,
+    ) -> Result<UserDto, ApplicationError> {
+        self.handlers.handle_update_user(command).await
+    }
+
+    /*
+    Purpose: Runs the delete-user use case: soft-deletes the owner's user through the repository's
+    owner-scoped delete, which marks the row deleted and frees its phone hash for a new
+    registration. A user the caller does not own matches no row and is reported as not found,
+    never as forbidden (L-138).
+
+    Parameters:
+    - `command: DeleteUserCommand`: the owner id (L-138), the target user id and the reason
+
+    Workflow Orchestration: One step: await user_repository.delete(command.owner_id,
+    command.user_id).
+
+    Domain Coordination: None - the soft delete is a status change the repository owns; no
+    aggregate is loaded.
+
+    Infrastructure Coordination:
+    - `user_repository.delete()`: the owner-scoped soft delete, Result<(), RepositoryError>
+
+    Transaction Management: N/A - one statement, its own unit of work.
+
+    Input Validation: N/A - the ids are typed values decoded by presentation.
+
+    Return Value: Ok(()) once the user is deleted. Err(ApplicationError::Repository) with
+    RepositoryError::NotFound { resource: NotFoundResource::User } when no live user owned by
+    owner_id has the id (404 at the edge), or Unavailable when storage failed.
+
+    Side Effects: The user's row is marked deleted; find_by_id and both phone-hash lookups no
+    longer return it.
+
+    Error Handling: RepositoryError converts to ApplicationError::Repository through ? and #[from].
+
+    Thread Safety: Takes &self; two concurrent deletes of one user end with one success and one
+    not-found.
+
+    Testing Support: A fake repository shows Ok for the caller's own user and the User not-found
+    resource for another owner's user.
+
+    Usage Context:
+    - UserController::delete_user (DELETE PATH_USER)
+
+    Visibility: pub - the entry point presentation calls to delete a user.
+
+    Panics: None - this method never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn delete_user(&self, command: DeleteUserCommand) -> Result<(), ApplicationError> {
+        self.user_repository
+            .delete(command.owner_id, command.user_id)
+            .await?;
+        Ok(())
+    }
+}
+
+// crates/user/application/src/ports/mod.rs (excerpt)
+// The port the presentation controller names in its bounds, re-exported so presentation never
+// imports user_domain (S-65), like shared_identity_application::ports::SessionVerifier:
+//     pub use user_domain::interfaces::repositories::UserRepository;
+"""
+
+
+loan_service_examples = """
+// The lending module's application services (design-rules/application/orchestration/services.toml
+// [example]). crates/lending/application/src/orchestration/services/loan_services.rs holds the
+// use-case contracts and the one generic implementation; the cancellation contract is re-exported
+// from lending_application::ports for the command-line handlers.
+
+// The cancellation contract a long-running command passes to its use case
+// (design-rules/presentation/commands/handlers.toml cancellation): the composition root builds it
+// over the binary's shutdown token, and the use case asks it between units of work.
+pub trait CancellationSignal: Send + Sync {
+    fn is_cancelled(&self) -> bool;
+}
+
+// The bulk cancellation the cancel_loans command runs, in the object-safe form the command-line
+// handler holds: one loan, or every open loan of an account, cancelled one at a time; it stops
+// between loans once the signal trips and returns the loans it cancelled.
+pub trait CancelLoansUseCase: Send + Sync {
+    fn cancel_loans<'a>(
+        &'a self,
+        command: CancelLoansCommand,
+        signal: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, Result<Vec<LoanDto>, ApplicationError>>;
+}
+
+// One loan use case in the object-safe companion form (async-patterns.toml when_dyn_is_needed;
+// BoxFuture is the kernel's, never redeclared). Each lending use case, generic over its ports,
+// implements it for its message and result; the composition root (src/server/loan_wiring.rs)
+// hands the specialized use cases to LoanApplicationService as Arc<dyn LoanUseCase<..>>.
+pub trait LoanUseCase<Message, Output>: Send + Sync {
+    fn run(&self, message: Message) -> BoxFuture<'_, Result<Output, ApplicationError>>;
+}
+
+// The concrete entry point the loan controller calls
+// (design-rules/presentation/endpoints/controllers.toml [example]): one method per loan route,
+// each delegating to its use case with the signature the controller consumes, so the controller
+// holds one non-generic Arc<LoanApplicationService>.
+pub struct LoanApplicationService {
+    create: Arc<dyn LoanUseCase<CreateLoanCommand, LoanDto>>,
+    get: Arc<dyn LoanUseCase<GetLoanQuery, LoanDto>>,
+    list: Arc<dyn LoanUseCase<ListLoansQuery, LoanListDto>>,
+    cancel: Arc<dyn LoanUseCase<CancelLoanCommand, LoanDto>>,
+}
+
+impl LoanApplicationService {
+    pub fn new(
+        create: Arc<dyn LoanUseCase<CreateLoanCommand, LoanDto>>,
+        get: Arc<dyn LoanUseCase<GetLoanQuery, LoanDto>>,
+        list: Arc<dyn LoanUseCase<ListLoansQuery, LoanListDto>>,
+        cancel: Arc<dyn LoanUseCase<CancelLoanCommand, LoanDto>>,
+    ) -> Self {
+        Self {
+            create,
+            get,
+            list,
+            cancel,
+        }
+    }
+
+    pub async fn create_loan(
+        &self,
+        command: CreateLoanCommand,
+    ) -> Result<LoanDto, ApplicationError> {
+        self.create.run(command).await
+    }
+
+    pub async fn get_loan(
+        &self,
+        owner: UserId,
+        loan_id: LoanId,
+    ) -> Result<LoanDto, ApplicationError> {
+        self.get.run(GetLoanQuery::new(owner, loan_id)).await
+    }
+
+    pub async fn list_loans(&self, query: ListLoansQuery) -> Result<LoanListDto, ApplicationError> {
+        self.list.run(query).await
+    }
+
+    pub async fn cancel_loan(
+        &self,
+        command: CancelLoanCommand,
+    ) -> Result<LoanDto, ApplicationError> {
+        self.cancel.run(command).await
+    }
+}
+
+// The lending use cases over their ports, generic so the calls inside are statically dispatched
+// (async-patterns.toml: generics first, the dyn companion only at the edge). One value implements
+// the four LoanUseCase entry points LoanApplicationService holds and the CancelLoansUseCase the
+// cancel_loans command runs; src/server/loan_wiring.rs builds it once and hands it out as the
+// Arc<dyn ..> each caller holds. Every read and save is scoped to the owner (L-138).
+pub struct LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    loans: R,
+    ids: I,
+    clock: C,
+    mapper: LoanMapper,
+    item_mapper: LoanItemMapper,
+}
+
+impl<R, I, C> LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    pub fn new(loans: R, ids: I, clock: C) -> Self {
+        Self {
+            loans,
+            ids,
+            clock,
+            mapper: LoanMapper::new(),
+            item_mapper: LoanItemMapper::new(),
+        }
+    }
+
+    /// Cancels one of the owner's loans through the aggregate, recording the optional reason,
+    /// and saves it under the owner: the transition advances the version once, so the save
+    /// updates the loaded row.
+    async fn cancel_one(
+        &self,
+        owner: UserId,
+        loan_id: LoanId,
+        reason: Option<String>,
+    ) -> Result<LoanDto, ApplicationError> {
+        let mut loan = self.loans.get_by_id(owner, loan_id).await?;
+        loan.cancel(reason, self.clock.now())?;
+        self.loans.save(owner, &loan).await?;
+        Ok(self.mapper.to_dto(&loan))
+    }
+}
+
+/// The owner a command-line account names: loans are stored under their owner's id
+/// (loans.account_id), so the account the operator names scopes every read and save (L-138).
+fn account_owner(account: Option<AccountId>) -> Result<UserId, ValidationError> {
+    account
+        .map(|account| UserId::from_bytes(*account.as_bytes()))
+        .ok_or_else(|| ValidationError::new(FIELD_ACCOUNT_ID, MSG_ACCOUNT_ID_REQUIRED))
+}
+
+impl<R, I, C> LoanUseCase<CreateLoanCommand, LoanDto> for LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    fn run(&self, command: CreateLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
+        Box::pin(async move {
+            CreateLoanValidator::validate(&command)?;
+            let items = self
+                .item_mapper
+                .to_domain(&self.ids, command.book_id, &command.items)?;
+            let id = LoanId::from_bytes(self.ids.new_id());
+            // The validated note travels with the loan and is stored with it
+            let now = self.clock.now();
+            let loan = Loan::new(id, command.owner_id, items, command.note, now)?;
+            self.loans.save(command.owner_id, &loan).await?;
+            Ok(self.mapper.to_dto(&loan))
+        })
+    }
+}
+
+impl<R, I, C> LoanUseCase<GetLoanQuery, LoanDto> for LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    fn run(&self, query: GetLoanQuery) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
+        Box::pin(async move {
+            let loan = self.loans.get_by_id(query.owner_id, query.loan_id).await?;
+            Ok(self.mapper.to_dto(&loan))
+        })
+    }
+}
+
+impl<R, I, C> LoanUseCase<ListLoansQuery, LoanListDto> for LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    fn run(&self, query: ListLoansQuery) -> BoxFuture<'_, Result<LoanListDto, ApplicationError>> {
+        Box::pin(async move {
+            // HTTP lists the principal's loans; the command line lists the account it names
+            let owner = match query.owner_id {
+                Some(owner) => owner,
+                None => account_owner(query.account_id)?,
+            };
+            // The account filter applies with the ownership, before paging: loans are stored
+            // under their owner's id (loans.account_id), so a filter naming another account
+            // matches none of the principal's loans and the page is empty (L-138)
+            if query
+                .account_id
+                .is_some_and(|account| account.as_bytes() != owner.as_bytes())
+            {
+                return Ok(LoanListDto {
+                    loans: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+            // The cursor is the last loan id of the previous page, minted below
+            let after = match query.cursor.as_deref() {
+                Some(cursor) => Some(
+                    shared_id_domain::parse(cursor)
+                        .map(LoanId::from_bytes)
+                        .map_err(|_| ValidationError::new(FIELD_CURSOR, MSG_INVALID_CURSOR))?,
+                ),
+                None => None,
+            };
+            // One row past the page tells whether another page exists: the cursor (the last
+            // delivered id) is issued only then, so an exactly full last page has none
+            let fetch = query.limit.saturating_add(1);
+            let mut loans = self.loans.list(owner, after, fetch).await?;
+            let next_cursor = if loans.len() > query.limit {
+                loans.truncate(query.limit);
+                loans
+                    .last()
+                    .map(|last| shared_id_domain::to_hyphenated(last.id().as_bytes()))
+            } else {
+                None
+            };
+            Ok(LoanListDto {
+                loans: self.mapper.to_dtos(&loans),
+                next_cursor,
+            })
+        })
+    }
+}
+
+impl<R, I, C> LoanUseCase<CancelLoanCommand, LoanDto> for LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    fn run(&self, command: CancelLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
+        // The HTTP route records no reason
+        Box::pin(self.cancel_one(command.user_id, command.loan_id, None))
+    }
+}
+
+impl<R, I, C> CancelLoansUseCase for LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    fn cancel_loans<'a>(
+        &'a self,
+        command: CancelLoansCommand,
+        signal: &'a dyn CancellationSignal,
+    ) -> BoxFuture<'a, Result<Vec<LoanDto>, ApplicationError>> {
+        Box::pin(async move {
+            let owner = account_owner(command.account_id)?;
+            // One named loan of the account, or every open loan of it
+            let targets = match command.loan_id {
+                Some(loan_id) => vec![loan_id],
+                None => {
+                    let mut open = Vec::new();
+                    for status in [
+                        LoanStatus::Requested,
+                        LoanStatus::Active,
+                        LoanStatus::Overdue,
+                    ] {
+                        let loans = self.loans.find_by_status(owner, status).await?;
+                        open.extend(loans.iter().map(Loan::id));
+                    }
+                    open
+                }
+            };
+            let mut cancelled = Vec::with_capacity(targets.len());
+            for loan_id in targets {
+                // Between loans only: a loan is cancelled and saved whole, or not touched
+                if signal.is_cancelled() {
+                    break;
+                }
+                // --reason is recorded on each cancelled loan
+                let reason = command.reason.clone();
+                cancelled.push(self.cancel_one(owner, loan_id, reason).await?);
+            }
+            Ok(cancelled)
+        })
+    }
+}
+"""

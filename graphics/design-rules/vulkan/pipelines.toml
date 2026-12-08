@@ -1,0 +1,93 @@
+# ============================================================
+# DESIGN RULE: Vulkan graphics pipelines
+# ============================================================
+# Applies to: vulkan-infrastructure vk/pipeline.rs (graphics.md §4.2, §12.4, §12.6). One graphics pipeline
+# per RenderKind, from the committed SPIR-V, with the layout the kind declares in graphics-domain.
+# Source: graphics.md §12.4, §4.4, §10.3; design-rules/shaders/naga-translation.toml.
+
+[metadata]
+rule_id = "pipelines"
+layer = "vulkan"
+category = "vulkan"
+severity = "error"
+applies_to = ["renderer"]
+version = "1.0.0"
+
+[rule]
+name = "One graphics pipeline per RenderKind, from its SPIR-V and its declared layout"
+description = """
+Each RenderKind has exactly one graphics pipeline: its vertex input layout matches Vertex,
+its colour attachment is the swapchain's sRGB format at 4x MSAA, and its descriptor
+layout matches the kind's binding layout in graphics-domain. The pipeline is created lazily at the
+first use of the kind from its committed SPIR-V and recorded in the session's pipeline cache; it is
+never created in the frame loop and never duplicated for a variant of the same kind. A dynamic
+state (viewport, scissor) is declared dynamic rather than baked per surface size.
+"""
+
+[per_kind]
+solid_fill = "one colour from the uniform block; the vertex carries position only"
+gradient = "two to MAX_GRADIENT_STOPS stops and the GradientShape word from the uniform block (Gradient::uniform_block), each fragment placed by the gradient-frame uv at location 2 (Gradient::project): uv.x along the line for a linear gradient and length(uv), the distance from the centre in radii, for a radial one; the physical-pixel to clip transform is in the same block; the heatmap cell and the fine strip"
+points = "position and size from the vertex; the point size is a host argument, not a constant"
+lines = "position and a per-vertex width factor; the polyline is pre-stroked in geometry/"
+mesh = "position, uv and index buffer; a compute job or the tessellator produced the vertices"
+composite = "a second texture, the draw's own (DrawCommand.texture), sampled over the mesh through a sampled-image and a sampler binding beside the uniform block; the overlay path"
+layout = "The vertex stride, attributes, descriptor set and push/uniform size are the ones graphics-domain declares for the kind; cargo xtask check fails a mismatch (D10)"
+
+[state]
+vertex_input = "the interleaved Vertex layout of graphics-domain render/vertex.rs"
+attachment = "the swapchain's sRGB format, 4x MSAA with a transient attachment resolved in the pass"
+blend = "premultiplied linear RGBA in, sRGB out: src = ONE, dst = ONE_MINUS_SRC_ALPHA"
+dynamic = "viewport and scissor are dynamic; a pipeline is not recreated on a resize"
+descriptor = "one descriptor-set layout per kind, matching the kind's declared bindings; the uniform block is updated through the upload ring"
+depth = "no depth attachment at launch: the scene is 2D, and a node's order is its paint order"
+
+[cache]
+lazy = "a kind's pipeline is created on first use and kept for the session"
+persisted = "the pipeline cache of the session is loaded from cacheDir and written on destroy (§12.4)"
+discard = "a cache whose header's vendor id, device id or pipeline-cache UUID differs from this device is discarded"
+no_frame_loop = "No pipeline creation, no shader module creation and no descriptor-layout creation inside render()"
+
+[enforcement]
+xtask = "cargo xtask check reads the PipelineKind set and the shader set and fails a kind with no SPIR-V or a second pipeline for a kind"
+validation = "the validation layer flags a descriptor mismatch, a wrong attachment format and an invalid dynamic state; a message fails the androidTest suite"
+goldens = "each render kind is covered by at least one golden scene; a pipeline change that moves a pixel fails it until blessed and reviewed (§15.2)"
+
+[quick_check]
+check = """
+- Is there exactly one graphics pipeline per RenderKind?
+- Does each pipeline's layout match the kind's declared layout in graphics-domain?
+- Is the attachment sRGB at 4x MSAA, with premultiplied blending?
+- Is the pipeline created lazily and never in render()?
+- Is the pipeline cache persisted and discarded on a device change?
+"""
+
+[example]
+code = '''
+// The interleaved Vertex input is fixed by the builder; the layout comes from the kind's declared
+// bindings (Layouts::create), the attachment from the swapchain's render pass.
+let kind = PipelineKind::Render(RenderKind::Gradient);
+let pipeline = GraphicsPipeline::builder()
+    .kind(RenderKind::Gradient)
+    .layout(self.layouts.pipeline_layout(kind)?)
+    .attachment(self.render_pass, SampleCount::Four)
+    .blend(Blend::premultiplied())
+    .spirv(self.shaders.bytes_for(kind, "vert")?, self.shaders.bytes_for(kind, "frag")?)
+    .build(&self.device, self.cache)?;
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §12.4, §12.6 and §4.4",
+  "design-rules/shaders/naga-translation.toml",
+  "design-rules/vulkan/synchronisation.toml",
+]
+do = [
+  "create one pipeline per kind, with the kind's declared layout",
+  "use the swapchain's sRGB format and premultiplied blending",
+  "persist the cache and discard it on a device change",
+]
+never = [
+  "create a pipeline or a shader module in render()",
+  "add a second pipeline for a variant of a kind",
+  "bake a surface size into the pipeline",
+]

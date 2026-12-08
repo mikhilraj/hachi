@@ -1,0 +1,185 @@
+# ============================================================
+# FOLDER STRUCTURE: webgpu-infrastructure (crates/webgpu/infrastructure/) + webgpu-presentation (crates/webgpu/presentation/) + webgpu-cdylib (webgpu-cdylib/)
+# ============================================================
+# Under strict 4-layer DDD (S-65; graphics.md §2.3, §4.2, §13):
+# - crates/webgpu/infrastructure/ (webgpu-infrastructure, rlib): WebGPU Renderer + compute adapter
+#   gating web-sys, js-sys and wasm-bindgen-futures (for JsFuture on requestAdapter/requestDevice/
+#   device.lost/mapAsync and spawn_local for the device.lost watch and the map observers;
+#   depends on graphics-domain, graphics-application, shared-math-{domain,infrastructure}; NEVER wasm-bindgen).
+# - crates/webgpu/presentation/ (webgpu-presentation, rlib): #[wasm_bindgen] exports in src/exports/
+#   gating wasm-bindgen and wasm-bindgen-futures (for #[wasm_bindgen] pub async fn create expansion;
+#   depends strictly on graphics-application ONLY; NEVER graphics-domain or webgpu-infrastructure).
+# - graphics/webgpu-cdylib/ (webgpu-cdylib, cdylib+rlib outside crates/): platform composition root
+#   wiring webgpu-presentation + webgpu-infrastructure via a #[wasm_bindgen(start)] factory-registration
+#   hook (src/start.rs, declared from src/lib.rs per L-148) for wasm32-unknown-unknown.
+# Depth reference: rust-sdk's shared-wasm-presentation crate (the export shape and the wasm build).
+
+name = "render_webgpu"
+description = """
+webgpu-infrastructure (crates/webgpu/infrastructure/, rlib) implements Renderer with WebGPU through
+web-sys (behind --cfg=web_sys_unstable_apis). webgpu-presentation (crates/webgpu/presentation/, rlib)
+exports the small wasm-bindgen surface the worker calls (graphics_api_version, WebGpuSession::create,
+resize, scene, WebSceneBuilder setters, play, frame, stats, dispose — with JS .free() provided by
+wasm-bindgen's Drop glue) depending strictly on graphics-application ONLY (S-65).
+graphics/webgpu-cdylib/ (outside crates/, cdylib+rlib) wires both into the shipped wasm module.
+All three are #![deny(unsafe_code)] with no hand-written unsafe; a panic traps in the wasm-release
+profile and the worker's RuntimeError handler degrades the feature to its Canvas 2D / SVG version.
+"""
+
+[crate]
+package = "webgpu-infrastructure"
+lib = "webgpu_infrastructure"
+crate_type = ["rlib"]
+path = "graphics/crates/webgpu/infrastructure/"
+presentation_crate = "graphics/crates/webgpu/presentation/ (package webgpu-presentation, rlib, depends strictly on graphics-application + thiserror + wasm-bindgen + wasm-bindgen-futures)"
+composition_root_cdylib = "graphics/webgpu-cdylib/ (package webgpu-cdylib, crate_type = [\"cdylib\", \"rlib\"], depends on webgpu-presentation + webgpu-infrastructure + graphics-application + wasm-bindgen solely for #[wasm_bindgen(start)] in src/start.rs)"
+publish = false
+target = "wasm32-unknown-unknown only"
+unsafe = "#![deny(unsafe_code)]; cargo xtask check greps the source for the unsafe keyword and fails on any hit (§5.4)"
+dependencies = "graphics-domain, graphics-application, shared-math-domain, shared-math-infrastructure, thiserror, wasm-bindgen-futures, js-sys, web-sys (only the WebGPU, OffscreenCanvas, worker and console features), pinned exactly because its WebGPU API is unstable"
+
+# ============================================================
+# CATEGORIES: webgpu-infrastructure (crates/webgpu/infrastructure/)
+# ============================================================
+
+[[categories]]
+name = "render"
+crate = "webgpu-infrastructure"
+path = "crates/webgpu/infrastructure/src/render/"
+files = ["mod.rs", "webgpu_renderer.rs", "device.rs", "canvas.rs", "pipelines.rs", "passes.rs"]
+owns = "WebGpuRenderer (the Renderer impl), opaque JsValue -> OffscreenCanvas validation, adapter and device request, canvas configuration, one pipeline per PipelineKind (with render/pipelines.rs embedding committed naga-normalised crate-root shaders/wgsl/*.wgsl files via include_str!) and the one command encoder per frame"
+doc_file = "design-rules/web/webgpu-renderer.toml"
+
+[[categories]]
+name = "compute"
+crate = "webgpu-infrastructure"
+path = "crates/webgpu/infrastructure/src/compute/"
+files = ["mod.rs", "pipelines.rs", "dispatch.rs", "readback.rs"]
+owns = "the compute pipelines and passes: compute passes first in the frame's one encoder, then the render pass; a MAP_READ staging buffer and mapAsync for poll_readback"
+doc_file = "design-rules/web/webgpu-compute.toml"
+
+[[categories]]
+name = "errors"
+crate = "webgpu-infrastructure"
+path = "crates/webgpu/infrastructure/src/errors/"
+files = ["mod.rs", "webgpu_error.rs"]
+owns = "WebGpuError (adapter, device, surface, pipeline, map) and its mapping into GraphicsApplicationError::Renderer at the infrastructure boundary"
+doc_file = "design-rules/web/webgpu-renderer.toml"
+
+[[categories]]
+name = "constants"
+crate = "webgpu-infrastructure"
+path = "crates/webgpu/infrastructure/src/constants/"
+files = ["mod.rs", "formats.rs", "sizes.rs"]
+owns = "the preferred canvas format lookup, the sRGB view format, alphaMode \"premultiplied\" and the staging-buffer sizes"
+doc_file = "design-rules/_cross_cutting/no-inline-literals.toml"
+
+# ============================================================
+# CATEGORIES: webgpu-presentation (crates/webgpu/presentation/)
+# ============================================================
+
+[[categories]]
+name = "exports"
+crate = "webgpu-presentation"
+path = "crates/webgpu/presentation/src/exports/"
+files = ["mod.rs", "api_version.rs", "session.rs", "resize.rs", "scene.rs", "scene_builder.rs", "play.rs", "frame.rs", "stats.rs", "dispose.rs"]
+owns = "one #[wasm_bindgen] item per file (9 export files): graphics_api_version, WebGpuSession (holding shared Rc<RefCell<Option<Box<dyn SessionPort>>>> wired by webgpu-cdylib, taking opaque JsValue for canvas), resize, scene, WebSceneBuilder (in scene_builder.rs, taking &[f32] for set_points), play, frame, stats and dispose (JS .free() comes from wasm-bindgen Drop glue; never declare pub fn free); depends strictly on graphics-application ONLY (never webgpu-infrastructure, graphics-domain, web-sys or js-sys; S-65)"
+doc_file = "design-rules/web/worker-exports.toml"
+
+[[categories]]
+name = "factory"
+crate = "webgpu-presentation"
+path = "crates/webgpu/presentation/src/factory/"
+files = ["mod.rs", "session_factory.rs"]
+owns = "the session-factory hook slot registered by graphics/webgpu-cdylib/ (via its #[wasm_bindgen(start)] init hook in src/start.rs) so WebGpuSession::create passes the opaque JsValue canvas to webgpu-infrastructure without a presentation -> infrastructure edge"
+doc_file = "design-rules/web/worker-exports.toml"
+
+[[categories]]
+name = "presentation_errors"
+crate = "webgpu-presentation"
+path = "crates/webgpu/presentation/src/errors/"
+files = ["mod.rs", "js_error.rs"]
+owns = "conversion from graphics_application::errors::GraphicsApplicationError into a typed wasm_bindgen::JsValue error; no panic containment on the web"
+doc_file = "design-rules/web/worker-exports.toml"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+no_unsafe = "No hand-written unsafe: #![deny(unsafe_code)] and a source grep in cargo xtask check (the #[wasm_bindgen] expansions are the macro's, not ours)"
+worker_only = "Every export runs in the dedicated module Worker, presenting on an OffscreenCanvas the page transfers, or on none for headless compute; no DOM, no window and no SharedArrayBuffer (§13.1)"
+one_encoder = "One command encoder per frame, the compute passes first and the render pass after; one submit per frame"
+readback = "A readback uses a MAP_READ staging buffer and mapAsync, published only after its encoder was submitted; poll_readback never blocks, a failed map is reported once and its staging buffer destroyed, and a readback is never on the frame path"
+device_lost = "device.lost is watched from device creation; the loss is terminal for the renderer and reaches the worker's on_device_lost callback even while it requests no frame"
+srgb = "The canvas view uses an sRGB format and alphaMode \"premultiplied\", so blending matches the Vulkan attachment (§10.3)"
+no_gl = "No WebGL or WebGL2 path and no second renderer (react-web D18)"
+owner = "web-sys and js-sys are named in webgpu-infrastructure and nowhere else; wasm-bindgen is granted to webgpu-presentation (exports) and webgpu-cdylib (solely for #[wasm_bindgen(start)] in src/start.rs) and nowhere else; wasm-bindgen-futures is granted to webgpu-presentation (for #[wasm_bindgen] pub async fn create expansion) and webgpu-infrastructure (for JsFuture on requestAdapter/requestDevice/device.lost/mapAsync and spawn_local for the device.lost watch and the map observers) and nowhere else (S-65)"
+
+[enforcement]
+xtask = "cargo xtask check runs clippy with --target wasm32-unknown-unknown, greps the source for unsafe, checks the export table and the shader set"
+wasm_test = "wasm-bindgen-test in headless Chromium renders the goldens on the software adapter and reads back through copyTextureToBuffer (§15.2)"
+build = "just build-graphics-web checks the wasm-bindgen cli version against the lock, runs wasm-opt -Oz and the gzip size gate"
+
+[quick_check]
+check = """
+- Is the crate wasm32-unknown-unknown only, with #![deny(unsafe_code)] and no unsafe keyword?
+- Is every export one #[wasm_bindgen] item per file, in exports/?
+- Does one encoder per frame hold the compute passes and then the render pass?
+- Is the canvas sRGB with alphaMode "premultiplied"?
+- Does poll_readback use mapAsync and never block?
+- Is there no WebGL, no DOM and no SharedArrayBuffer?
+"""
+
+[example]
+code = '''
+// graphics/crates/webgpu/presentation/src/exports/api_version.rs
+/// The graphics ABI version this module was built with; the worker compares it with the version
+/// its glue expects before it creates a session.
+#[wasm_bindgen]
+pub fn graphics_api_version() -> u32 {
+    graphics_application::constants::GRAPHICS_API_VERSION
+}
+
+// graphics/crates/webgpu/presentation/src/exports/session.rs
+#[wasm_bindgen]
+impl WebGpuSession {
+    #[wasm_bindgen]
+    /// `canvas` is the transferred OffscreenCanvas, or null for a headless compute session, and
+    /// `on_device_lost` the worker's function device.lost calls, idle or not.
+    pub async fn create(
+        canvas: wasm_bindgen::JsValue,
+        on_device_lost: wasm_bindgen::JsValue,
+    ) -> Result<WebGpuSession, wasm_bindgen::JsValue> {
+        let session = crate::factory::open_session(canvas, on_device_lost)
+            .await
+            .map_err(crate::errors::to_js_error)?;
+        Ok(Self { session: std::rc::Rc::new(std::cell::RefCell::new(Some(session))) })
+    }
+}
+
+// graphics/webgpu-cdylib/src/lib.rs declares `mod start; pub use webgpu_presentation::exports::*;`
+// (L-148), and src/start.rs (using webgpu-cdylib's wasm-bindgen grant solely for
+// #[wasm_bindgen(start)])
+// installs webgpu-infrastructure's OffscreenCanvas validation and WebGpuRenderer into
+// graphics-application's SessionPort behind the factory hook so WebGpuSession::create works without
+// a presentation -> infrastructure edge.
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §5.4, §13 and §15.2",
+  "design-rules/web/webgpu-renderer.toml",
+  "design-rules/web/worker-exports.toml",
+  "code-structures/rust/webgpu/_template/wasm_export.toml",
+]
+do = [
+  "keep the export surface to the nine items (one item per file under exports/, using dispose rather than reserved free)",
+  "run the frame's compute passes before its render pass in one encoder",
+  "let the worker own the canvas and forward device loss to the TypeScript side",
+]
+never = [
+  "write unsafe, touch the DOM or block on a readback",
+  "add a WebGL path or a second renderer",
+  "pin web-sys loosely; it moves with the unstable WebGPU API",
+]

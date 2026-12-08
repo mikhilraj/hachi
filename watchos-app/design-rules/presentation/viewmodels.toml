@@ -1,0 +1,198 @@
+# ============================================================
+# DESIGN RULE: View models: one state, one entry point, one send
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 4.1, section 7.2,
+# section 8; D7, D19; S-20.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "viewmodels"
+layer = "presentation"
+category = "presentation/viewmodels"
+severity = "error"
+applies_to = ["presentation"]
+version = "1.0.0"
+
+[rule]
+name = "View models: one state, one entry point, one send"
+description = """
+A view model is @Observable @MainActor final class with private(set) var state and one
+func onEvent. It receives WatchRelaying, AppClock and Logger in init, sends one action at a time
+and maps a RelayError or reply code to a localised text. The state is a value enum beside it; the
+UiEvent enum is the intents; the Route forwards the shell's last reply to onReply(_:).
+"""
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/watchos-app/design-rules/presentation/_presentation_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/patterns/observation.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/patterns/concurrency.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/patterns/dependency-injection.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/error-handling.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/relay-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+]
+
+[viewmodel_rules]
+state = "private(set) var state: {Screen}UiState, initialised explicitly; a view cannot assign it"
+one_entry = "func onEvent(_ event: {Screen}UiEvent) async; one entry point and no second perform or handle"
+reply = "func onReply(_ reply: WatchReply) async; the Route forwards the shell's last reply once"
+one_send = "one action in flight: while waiting a second confirm is ignored, so one tap is one action and one action_id (D19)"
+ports_in_init = "WatchRelaying, AppClock and Logger arrive in init; no global and no environment read in a model"
+no_decode = "the model never decodes JSON, reads the store or imports WatchConnectivity"
+error_mapping = "a RelayError or reply code becomes a localised text through ErrorMessageMapper; a retryable error offers Retry"
+cancellation = "the send task is cancelled with the Route; the model clears its pending id and returns"
+timeout = "after RelayContract.replyTimeout the model clears the pending id, offers Retry and ignores late replies"
+no_business_rule = "the model never decides whether a renewal may be approved; the phone answers applied, alreadyApplied or rejected(reason:code:)"
+state_equatable = "the UiState enum is Equatable and Sendable; the view model is not Sendable"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = "RenewalDetailViewModel(argument:relay:clock:logger:) with onEvent and onReply."
+forbidden = "A model that calls WCSession.default, decodes a reply and shows a decision as done before the reply."
+
+[enforcement]
+compliance_scan = "Scan Sources/{Project}WatchUI/ViewModels for a second entry point, a public state setter, a session, a store read, a decode, a second send in flight and a swallowed CancellationError. Report file:line and the method or call that must move."
+
+[quick_check]
+check = """
+✅ Is state private(set) and initialised?
+✅ Is onEvent the one entry point?
+✅ Is onReply forwarded by the Route?
+✅ Is exactly one send in flight?
+✅ Does every error pass through ErrorMessageMapper?
+✅ Is the model free of decode, store and session?
+"""
+
+[test_expectations]
+files = ["Tests/{Project}WatchUITests/ViewModelTests.swift", "Tests/{Project}WatchArchitectureTests/PlacementTests.swift", "Tests/{Project}WatchArchitectureTests/FirewallTests.swift"]
+rule = "the unit suite asserts each event's state transition and the one-send rule; the architecture suite asserts the shape"
+
+[example]
+code = '''
+// Sources/{Project}WatchUI/ViewModels/RenewalDetailViewModel.swift
+@Observable @MainActor
+final class RenewalDetailViewModel {
+    private(set) var state: RenewalDetailUiState = .loading
+    private let argument: ApprovalId
+    private var pendingActionId: UUID?
+    @ObservationIgnored private var replyTimeoutTask: Task<Void, Never>?
+    private let relay: any WatchRelaying
+    private let clock: any AppClock
+    private let logger: any Logger
+    private var messages: ErrorMessageMapper = .live
+
+    init(argument: ApprovalId, relay: any WatchRelaying, clock: any AppClock, logger: any Logger) {
+        self.argument = argument
+        self.relay = relay
+        self.clock = clock
+        self.logger = logger
+    }
+
+    func load() async {
+        clearPendingAction()
+        state = .loading
+        do {
+            let snapshot = try await relay.snapshot()
+            messages = ErrorMessageMapper(
+                correlationId: snapshot.correlationId?.rawValue ?? "unknown",
+            )
+            guard let renewal = snapshot.renewals.first(where: { $0.id == argument }) else {
+                state = .empty
+                return
+            }
+            state = .content(
+                RenewalUiMapper(
+                    clock: clock,
+                    deadline: DeadlineFormatter(locale: AppInfo.current.locale, calendar: .current),
+                ).model(for: renewal),
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            state = .failed(message: messages.text(for: error), retryable: error.isRetryable)
+        }
+    }
+
+    func onEvent(_ event: RenewalDetailUiEvent) async {
+        switch event {
+        case .approveConfirmed:
+            await decide(.approved)
+        case .declineConfirmed:
+            await decide(.declined)
+        case .retryTapped:
+            await load()
+        }
+    }
+
+    func onReply(_ reply: WatchReply) async {
+        guard reply.actionId == pendingActionId else { return }
+        clearPendingAction()
+        switch reply.outcome {
+        case .applied, .alreadyApplied:
+            state = .decided(reply.outcome)
+        case .rejected(let reason, let code):
+            state = .failed(message: messages.text(for: reason, code: code), retryable: false)
+        case .unknown:
+            state = .failed(message: .coreErrorGeneric, retryable: false)
+        }
+    }
+
+    private func decide(_ decision: RelayDecision) async {
+        guard pendingActionId == nil else { return }
+        let actionId = UUID()
+        let action = WatchAction(actionId: actionId, approvalId: argument, decision: decision)
+        pendingActionId = actionId
+        state = .waiting
+        do {
+            try await relay.send(
+                RelayEnvelope(
+                    contractVersion: RelayContract.contractVersion,
+                    kind: .action,
+                    body: .action(action),
+                ),
+            )
+            guard pendingActionId == actionId else { return }
+            replyTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: RelayContract.replyTimeout)
+                guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
+                self.clearPendingAction()
+                self.fail(RelayError.unreachable)
+            }
+        } catch is CancellationError {
+            guard pendingActionId == actionId else { return }
+            clearPendingAction()
+        } catch {
+            guard pendingActionId == actionId else { return }
+            clearPendingAction()
+            fail(error)
+        }
+    }
+
+    private func clearPendingAction() {
+        pendingActionId = nil
+        replyTimeoutTask?.cancel()
+        replyTimeoutTask = nil
+    }
+
+    private func fail(_ error: Error) {
+        let message = messages.text(for: error)
+        logger.error(
+            LogEvents.approvalDecisionFailed,
+            [
+                .errorCode(messages.code(for: error)),
+                .correlationId(messages.correlationId(for: error)),
+            ],
+        )
+        state = .failed(message: message, retryable: error.isRetryable)
+    }
+}
+'''

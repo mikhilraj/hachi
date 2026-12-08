@@ -1,0 +1,347 @@
+# ============================================================
+# CODE STRUCTURE: testing rules
+# ============================================================
+# The Swift shape of one category (macos-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example.
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.4, section 4.3,
+# section 7.3, section 8; design-rules/testing/rules.toml; D12; _cross_target
+# comment-structures/_element_map.toml.
+
+[metadata]
+category = "rules"
+layer = "testing"
+description = """
+TestLifetime is the @MainActor helper that makes a test deterministic: it tracks the tasks the test
+starts, cancels them when the test ends, fails on an un-awaited effect and resets AppDependencies
+between tests. It owns the FakeClock a test advances. It asserts no product rule; it owns lifetime,
+clock and cleanup. A test that leaks a task or shares a fake fails.
+"""
+swift_type = "final class with task tracking and a fake clock"
+file_pattern = "TestLifetime.swift"
+source_set = "test support"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+The tracked tasks first, the clock next, the reset closures last, then `init`, `track`, `finish` and
+the failure helper. A tracked task is stored by id so it can be cancelled; a finished task removes
+itself from the set.
+"""
+
+[template]
+access = "public"
+name_pattern = "TestLifetime"
+mutability = "a final class with mutable tracked state"
+body = """
+@MainActor
+public final class TestLifetime {
+    public let clock: FakeClock
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var resets: [() -> Void] = []
+    private var unconsumedEffects: [String] = []
+
+    public init(clock: FakeClock = FakeClock()) {
+        self.clock = clock
+    }
+
+    public func track(_ task: Task<Void, Never>) {
+        let id = UUID()
+        tasks[id] = task
+        Task { @MainActor in
+            _ = await task.value
+            self.tasks[id] = nil
+        }
+    }
+
+    public func expectEffect(_ name: String) {
+        unconsumedEffects.append(name)
+    }
+
+    public func effectConsumed(_ name: String) {
+        unconsumedEffects.removeAll { $0 == name }
+    }
+
+    public func registerReset(_ reset: @escaping () -> Void) {
+        resets.append(reset)
+    }
+
+    public func finish() async {
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
+        resets.forEach { $0() }
+        resets.removeAll()
+        if !unconsumedEffects.isEmpty {
+            Issue.record("Unconsumed effects: \\(unconsumedEffects)")
+        }
+    }
+}
+"""
+notes = """
+One helper, one file. A test creates a `TestLifetime`, registers its resets and calls `finish()` at
+the end. `track` keeps the task so `finish` can cancel it; a task that completes removes itself.
+`expectEffect` and `effectConsumed` make an unconsumed effect a failure, which is the most common
+view-model test bug. The helper asserts no product rule.
+"""
+
+[attributes]
+standard = []
+swiftui = []
+observation = []
+sendable = []
+notes = """
+`@MainActor` is on the class: the helper touches test state from the test's main actor and from the
+model's tasks. No `@Observable` and no property wrapper. The class is not `Sendable`; it is used
+from one test's main actor, which is the test discipline that keeps it safe.
+"""
+
+[properties]
+visibility = "public"
+clock = "the FakeClock a test advances"
+tasks = "the tasks the test started, tracked by id"
+resets = "the closures that reset the graph between tests"
+effects = "the effects expected but not yet consumed"
+notes = """
+The helper owns no product value. It stores the clock, the tracked tasks, the reset closures and the
+effect names. A test reads `clock` to advance time; it never reads the task set directly. The
+helper's state is cleared by `finish`, so a second test starts from zero.
+"""
+
+[methods]
+constructor = "init(clock:) with a fresh FakeClock by default"
+
+[[methods.common]]
+name = "track"
+visibility = "public"
+signature = "func track(_ task: Task<Void, Never>)"
+returns = "Void"
+notes = "Stores the task so finish can cancel it; the task removes itself when it completes."
+
+[[methods.common]]
+name = "expectEffect"
+visibility = "public"
+signature = "func expectEffect(_ name: String)"
+returns = "Void"
+notes = "Marks an effect the test will consume; finish fails if it is still unconsumed."
+
+[[methods.common]]
+name = "effectConsumed"
+visibility = "public"
+signature = "func effectConsumed(_ name: String)"
+returns = "Void"
+notes = "Clears one expected effect; a second call with the same name is a no-op."
+
+[[methods.common]]
+name = "finish"
+visibility = "public"
+signature = "func finish() async"
+returns = "Void"
+notes = "Cancels every tracked task, runs every reset, then fails on an unconsumed effect."
+
+[dependency_injection]
+style = "the test constructs the helper; the helper constructs the clock and takes reset closures"
+implementations = [
+    "a view model test constructs a lifetime and registers the fake resets",
+    "a shell test constructs a lifetime and registers the graph reset",
+    "a snapshot test does not need one: it renders a value",
+]
+wiring = "the test creates the lifetime first, then the model, and calls finish last"
+notes = """
+The helper is the test's own lifetime. It has no dependency beyond the clock and the resets the test
+registers. A test never reaches into another test's lifetime; one lifetime per test is the rule, and
+a shared one is the leak the helper is meant to prevent.
+"""
+
+[concurrency]
+isolation = "@MainActor, like the models it tests"
+cancellation = "finish cancels every tracked task"
+sendable = "the class is main-actor isolated; the clock is a value"
+notes = """
+The helper is main-actor isolated, so it can call a `@MainActor` model's `finish` path. It cancels
+the tasks it tracks and waits for nothing: a cancelled task's `value` completes. A test that starts
+a task without tracking it is the leak the helper cannot see, which is why the review checks that
+every task is passed to `track`.
+"""
+
+[imports]
+ordering = "alphabetical; Testing sorts before the first-party modules"
+notes = """
+The helper imports Foundation for `UUID` and Testing for `Issue.record`. It never imports AppKit or
+SwiftUI: a test helper is not a view. It never imports a real clock or a store; the clock is the
+fake, and the graph reset is a closure.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "never: the helper names no SDK type"
+foundation = "Foundation for UUID"
+first_party = "the testing target's FakeClock; callers pass () -> Void reset closures rather than importing {Project}AppShell"
+test_only = "import Testing for Issue.record"
+forbidden = "AppKit, SwiftUI, a real clock, a sleep and a product assertion"
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/testing/rules/"
+use_comment_structure = true
+elements = ["file", "struct", "function"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Tracked State (the tasks, the clock and the resets)",
+    "Cleanup (what finish cancels and fails)",
+    "Never (a product assertion and a real sleep)",
+]
+notes = """
+The helper's DocC names the three things it owns: lifetime, clock and cleanup. `Cleanup:` states
+what `finish` cancels and what it fails. `Never:` keeps the helper from becoming a test framework:
+it asserts no product rule and uses no real sleep.
+"""
+
+[shape]
+responsibility = "one test's task lifetime, clock and cleanup"
+collaborators = "the test that builds it and the fakes it registers"
+forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
+state = "the tracked tasks, the clock and the reset closures"
+error_handling = "an unconsumed effect is recorded as a test issue"
+test_double = "it is the test helper"
+
+[testing]
+self = "TestLifetimeTests in {Project}CoreTestingTests"
+negative = "the test asserts the positive and the negative case"
+review = "a leaked task, an unconsumed effect or a real sleep is a finding"
+
+[verification]
+architecture_test = "UnitTestShapeTests in {Project}ArchitectureTests"
+script = "macos/macos-app/scripts/check-boundaries.sh for an import edge"
+review = "a task not passed to track or a real sleep is a blocking finding"
+
+[test_expectations]
+files = [
+    "the helper's self-test asserts cancel and the un-awaited effect failure",
+    "the reset test asserts no fake leaks into the next test",
+    "the clock test advances time explicitly",
+]
+
+[edge_cases]
+cases = [
+    "a tracked task is cancelled by finish",
+    "an un-awaited effect fails the test with its name",
+    "a reset runs after the tasks are cancelled",
+    "a second test starts from zero because finish cleared the state",
+    "a test that advances the clock never sleeps",
+    "a test that forgets finish is caught by the suite's teardown convention",
+]
+notes = """
+The most common defect is a test that starts a task and never tracks it, so the task outlives the
+test and touches a fake the next test reuses. The second is a real sleep instead of advancing the
+fake clock. Both are review findings.
+"""
+
+[examples]
+output_example = """
+//
+// # Test Lifetime
+// One test's task lifetime, fake clock and cleanup.
+//
+// ## Provides
+// - `TestLifetime`: the helper a view model test creates first and finishes last
+//
+// ## Related Files
+// - `../Fakes/FakeClock.swift`: the clock the helper owns
+// - `../Snapshots/SnapshotHarness.swift`: the helper the snapshot suite uses instead
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: test support
+// ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: macOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import Testing
+
+/// One test's task lifetime, fake clock and cleanup.
+///
+/// Purpose: Makes a test deterministic: it tracks the tasks the test starts, cancels them in
+/// `finish`, fails on an effect the test expected but never consumed, and runs the reset closures
+/// so no fake leaks into the next test. It owns the fake clock a test advances.
+///
+/// Tracked State: the tasks, the `FakeClock` and the reset closures.
+///
+/// Cleanup: cancels every tracked task, runs every reset, then records an issue for each unconsumed
+/// effect.
+///
+/// Never: a product assertion, a real sleep and a shared lifetime between tests.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+@MainActor
+public final class TestLifetime {
+    public let clock: FakeClock
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var resets: [() -> Void] = []
+    private var unconsumedEffects: [String] = []
+
+    public init(clock: FakeClock = FakeClock()) {
+        self.clock = clock
+    }
+
+    /// Tracks a task so finish can cancel it.
+    public func track(_ task: Task<Void, Never>) {
+        let id = UUID()
+        tasks[id] = task
+        Task { @MainActor in
+            _ = await task.value
+            self.tasks[id] = nil
+        }
+    }
+
+    /// Marks an effect the test will consume.
+    public func expectEffect(_ name: String) {
+        unconsumedEffects.append(name)
+    }
+
+    /// Clears one expected effect.
+    public func effectConsumed(_ name: String) {
+        unconsumedEffects.removeAll { $0 == name }
+    }
+
+    /// Registers a reset performed at finish.
+    public func registerReset(_ reset: @escaping () -> Void) {
+        resets.append(reset)
+    }
+
+    /// Cancels the tasks, resets the graph and fails on an unconsumed effect.
+    public func finish() async {
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
+        resets.forEach { $0() }
+        resets.removeAll()
+        if !unconsumedEffects.isEmpty {
+            Issue.record("Unconsumed effects: \\(unconsumedEffects)")
+        }
+    }
+}
+"""

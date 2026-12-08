@@ -1,0 +1,177 @@
+# ============================================================
+# CROSS-CUTTING RULE: External Dependencies (one allowlist)
+# ============================================================
+# Applies to: ALL LAYERS (abi, native deferred, verification, examples)
+# Source: c-lib §3.1 dependency table, §5.1 firewall, §5.2 library shortlist, §5.3 banned list.
+# This is the ONE allowlist of system headers, functions and libraries in c/. There is no
+# second list: external-crates.toml's role is played by this file (c-lib §4.6).
+
+[metadata]
+rule_id = "external-dependencies"
+category = "dependencies"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "No third-party header anywhere; the hosted libc only where a layer needs it"
+description = """
+`c/` contains no vendored code and no third-party header. A codec, a DSP library or any other
+external dependency enters the rust-sdk as a Rust crate behind a rust-sdk owner crate, never
+through `c/`. Inside `c/`, a layer may include only the system headers this file lists for it:
+the generated header includes three; native includes a small libc subset plus the two
+`<math.h>` sets; tests and examples may use the hosted libc (but not `<assert.h>` or
+`<dlfcn.h>`). The only link libraries are the hosted libc for tests and examples and `libm`
+for native hot paths. `cc` and `cbindgen` are build tools with one owner each, not link
+dependencies (dependencies/external-dependency-wrapping.toml).
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# ALLOWED BY LAYER
+# ============================================================
+
+[allowed.abi]
+headers = ["<stdint.h>", "<stddef.h>", "<stdbool.h>"]
+functions = "none: the header declares types and functions and calls nothing"
+libraries = "none: the header links nothing"
+rule = "the three includes are cbindgen's sys_includes; no other include reaches the header"
+
+[allowed.native]
+status = "code deferred until the first hot-path admission (L-82 as amended on 5th-Nov-2026: this allowlist is generated now)"
+headers = ["<stdint.h>", "<stddef.h>", "<stdbool.h>", "<limits.h>", "<float.h>", "<string.h>", "<math.h>"]
+string_h = "memcpy, memmove and memset only; no strlen, strcpy, strcat, sprintf, memcmp or memset_s"
+math_h = "the two f-suffixed sets in [math_functions]; the double functions never cross the ABI"
+libraries = "libm (-lm), linked by shared-native-infrastructure's build.rs and by CMake for {c_prefix}_native"
+rule = "no other header; no stdio, stdlib, time, errno, threads, atomics or assert"
+
+[allowed.verification]
+headers = ["<stdio.h>", "<stdlib.h>", "<string.h>", "<stddef.h>", "<stdint.h>", "<stdbool.h>", "<math.h>"]
+functions = "the hosted libc a test needs: printf/fprintf for the report, getenv and atoi/strtoul for configuration, memcmp/memcpy for a vector check, offsetof from <stddef.h>; <math.h> in feature tests only (deferred)"
+libraries = "the imported CMake target {project}_core; CTest and CMake; ASan and UBSan; libFuzzer at first admission"
+banned = "<assert.h> (the harness counts every failure and reports it) and <dlfcn.h> (the tests link the library through CMake, D22; no dlopen)"
+
+[allowed.examples]
+headers = ["<stdint.h>", "<stdio.h>", "<stdlib.h>", "<string.h>"]
+functions = "printf/fprintf for output, getenv for {PROJECT}_* configuration, exit status 0/1, memcpy if an example copies a buffer"
+libraries = "the imported CMake target {project}_core; the platform thread library through CMake's Threads::Threads when the example waits for a completion; no other library"
+rule = "no assert.h, no dlfcn.h, no test support header"
+host_synchronisation = "A host example that waits for a completion event must share one record with the sdk thread that delivers it, so it alone may include <time.h> (timespec_get for the absolute deadline) and the platform's mutex and condition-variable header: <pthread.h> on a POSIX host, C11 <threads.h> on Windows, selected by one #if defined(_WIN32) block. It uses only the mutex and condition-variable calls (init, destroy, lock, unlock, signal, timed wait). It creates no thread: the only second thread is the sdk's. The exception is c/examples/ only; c/src/ and c/tests/ keep every ban below."
+
+# ============================================================
+# <math.h>: TWO SETS (bit-exact-safe vs platform-approximate)
+# ============================================================
+
+[math_functions]
+split_reason = "libm's transcendental functions differ in the last ulp between Bionic, glibc and Apple libm; a bit-exact test may use only the set that is correctly rounded or exactly specified, and a platform-approximate result is tested with a documented tolerance."
+bit_exact_safe = ["sqrtf", "fabsf", "fminf", "fmaxf", "copysignf", "floorf", "ceilf", "truncf", "roundf", "fmaf"]
+platform_approximate = ["sinf", "cosf", "expf", "logf", "powf", "tanhf", "atanf", "asinf", "acosf", "log2f", "log10f", "exp2f"]
+rule = "a bit-exact vector is written only for a data flow on the bit-exact-safe set and integer or fixed-point arithmetic; a flow on the platform-approximate set uses a documented tolerance, or a deterministic in-unit table/polynomial that keeps the function bit-exact"
+double_banned = "the double versions never appear in c/ outside a unit's internal computation with a justifying comment; no double crosses the ABI"
+
+# ============================================================
+# BANNED FUNCTIONS (with reasons)
+# ============================================================
+
+[banned_functions]
+allocation = "malloc, calloc, realloc, free and alloca: a hot path allocates nothing, and a state's storage is the caller's (memory-ownership.toml)"
+stdio = "printf, fprintf, sprintf, snprintf, puts, fputs and the rest of <stdio.h> in c/src/: no I/O in a hot path; tests and examples may print"
+process = "exit, abort, atexit and quick_exit: a library never ends the process; a failure is a status"
+signals = "signal, raise, sigaction and the rest of <signal.h>: a library installs no handler"
+non_local_jump = "setjmp and longjmp: no non-local jump, and a callback never longjmps (error-handling/panic-boundary.toml)"
+threads = "pthread_* and thrd_*: the library owns its threads; C holds no lock and no thread. The one exception is the mutex and the condition variable of a host example's own record ([allowed.examples] host_synchronisation); thread creation (pthread_create, thrd_create) stays banned everywhere"
+atomics = "atomic_* and the <stdatomic.h> macros: no shared mutable state in C"
+time = "time, clock, gettimeofday and clock_gettime: a hot path is deterministic and takes its timestamps as arguments; the sdk owns time. A host example may call timespec_get once to form the deadline of its completion wait ([allowed.examples] host_synchronisation)"
+errno = "errno and the errno macros: a function reports a status, not a thread-local C error"
+assert = "assert from <assert.h>: the test harness asserts; production C has no abort path"
+environment = "getenv and setenv in c/src/: configuration is a typed parameter; only an example reads {PROJECT}_* variables"
+dynamic_loading = "dlopen, dlsym and the rest of <dlfcn.h>: the library is linked, not opened"
+banned_everywhere = "any third-party header, any vendored source, any argument-parsing or logging library, and any CMakePresets.json (no comment possible; options live in CMakeLists.txt)"
+
+[banned_language]
+vla = "variable-length arrays: -Wvla; every length is bounded at entry and storage is caller-owned"
+goto = "goto: one forward goto cleanup is allowed only in examples and tests, never in c/src or the ABI"
+recursion = "direct or mutual recursion (misc-no-recursion): the call graph stays acyclic"
+restrict = "restrict is banned outright: no benchmark layer exists to justify it"
+volatile = "volatile: no memory-mapped, signal-shared or device state exists in this subset"
+union_punning = "a union for type punning: a flat struct with an explicit kind, never a union"
+const_cast = "casting away const"
+pointer_arithmetic = "pointer arithmetic beyond a span; an index is bounded by a validated length"
+inline_asm = "inline assembly"
+attributes = "__attribute__, __builtin_* and _Pragma outside the one compiler support header; nonnull attributes anywhere, because they let the compiler delete NULL checks"
+pragma = "#pragma other than none: include guards only, no #pragma once"
+fast_math = "-ffast-math and -fno-strict-aliasing: they change floating semantics or the aliasing model"
+globals = "a non-const file-scope or function-static mutable variable"
+double_ffi = "The public C ABI header c/include/{project}_core.h forbids float and double. Native units in c/src/ and native FFI headers (c/src/{feature}/{c_prefix}_native_{feature}.h) may use float, including {c_prefix}_native_f32_span_t. A double is allowed only inside a native unit with a justifying comment."
+integer_types = "int, long, short and char as data types"
+implicit_conversion = "an implicit narrowing or sign conversion; -Wconversion and -Wsign-conversion are errors"
+knr = "a K&R declaration; -Wold-style-definition is an error"
+long_inline_comment = "a // comment longer than two lines in a body"
+policy = "a policy constant of any kind; the sdk owns policy and C holds none"
+
+[banned_headers]
+list = ["<assert.h> (in c/src/ and c/tests/; the harness asserts)", "<dlfcn.h> (everywhere in c/)", "<stdio.h> (in c/src/)", "<stdlib.h> (in c/src/)", "<time.h> (in c/src/ and c/tests/; a host example may use it for its deadline)", "<pthread.h> and <threads.h> (in c/src/ and c/tests/; a host example may use the one its platform provides for its record's mutex and condition variable)", "<stdatomic.h> (everywhere)", "<errno.h> (in c/src/)", "<signal.h> (everywhere)", "<setjmp.h> (everywhere)"]
+rule = "a header not in an allowed list is a violation even when the function used from it would be allowed somewhere else"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this header, function or library on the one allowlist for this layer?"
+check = """
+✅ abi: <stdint.h>, <stddef.h>, <stdbool.h> only
+✅ native (deferred): the five support headers plus <string.h>'s three functions and the two <math.h> sets
+✅ verification: the hosted libc a test needs, never <assert.h> or <dlfcn.h>
+✅ examples: <stdint.h>, <stdio.h>, <stdlib.h>, <string.h> for output and {PROJECT}_* configuration
+✅ a host example that waits for a completion: <time.h> plus <pthread.h> (POSIX) or <threads.h> (Windows), mutex and condition variable only, no thread creation
+✅ libm is the only link library beyond the hosted libc
+✅ a bit-exact vector uses only the bit-exact-safe <math.h> set
+❌ a third-party or vendored header anywhere in c/
+❌ malloc, stdio, threads, atomics, errno, time or assert in c/src/
+❌ a double-valued math function in the ABI
+❌ a second allowlist in another file
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ the public header includes exactly the three system headers. */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+/* ✅ a native unit (deferred) uses the allowed subset. */
+#include "common/{c_prefix}_native_checked.h"
+
+#include <math.h>            // sqrtf, fminf: the bit-exact-safe set
+#include <string.h>          // memcpy only
+
+/* ✅ a test uses the hosted libc but not assert.h or dlfcn.h. */
+#include <stdio.h>
+#include <string.h>
+
+/* ❌ a third-party header and a vendored source. */
+#include "opus/opus.h"
+#include "third_party/fft.c"
+
+/* ❌ allocation, stdio and threads in a hot path. */
+#include <stdlib.h>
+#include <stdio.h>
+#include <pthread.h>
+
+/* ❌ a platform-approximate function in a bit-exact vector. */
+float y = sinf(x);           /* differs in the last ulp across the three libms */
+
+/* ❌ the double version crossing the ABI. */
+double {c_prefix}_score(...);
+'''

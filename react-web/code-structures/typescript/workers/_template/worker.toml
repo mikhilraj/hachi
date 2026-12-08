@@ -1,0 +1,796 @@
+# ============================================================
+# Module Worker Code Structure
+# ============================================================
+# One module worker: its typed message protocol, the wasm it owns and the memory it never shares.
+# Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
+# _cross_target design-rules and the comment structures of this folder.
+
+[metadata]
+category = "worker"
+layer = "workers"
+description = '''
+One module worker: its typed message protocol, the wasm it owns and the memory it never shares.
+'''
+typescript_type = "module worker entry"
+file_pattern = "{name}.worker.ts"
+primary_export = "(the worker's message handler; the module exports nothing)"
+owner = "web/packages/wasm-redactor/src/worker"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import init, {
+  clear,
+  detokenise,
+  redact,
+  wasm_api_version,
+} from "../../pkg/shared_wasm_presentation.js";
+import type { RedactorRequest } from "../protocol/RedactorRequest";
+import type { RedactResult, RedactorResponse } from "../protocol/RedactorResponse";
+import { WasmLoadError } from "../protocol/WasmLoadError";
+
+let expectedApiVersion: number | undefined;
+let ready: Promise<void> | undefined;
+const loanIds = new Set<string>();
+
+async function ensureReady(): Promise<void> {
+  if (expectedApiVersion === undefined) {
+    throw new WasmLoadError("SDK_API_MISMATCH");
+  }
+  ready ??= (async () => {
+    try {
+      await init();
+    } catch {
+      throw new WasmLoadError("WASM_LOAD_FAILED");
+    }
+    if (wasm_api_version() !== expectedApiVersion) {
+      throw new WasmLoadError("SDK_API_MISMATCH");
+    }
+  })().catch((error: unknown) => {
+    ready = undefined;
+    throw error;
+  });
+  await ready;
+}
+
+function errorCode(error: unknown): WasmLoadError["code"] {
+  return error instanceof WasmLoadError ? error.code : "WORKER_ERROR";
+}
+
+function assertNever(_value: never): never {
+  throw new WasmLoadError("UNSUPPORTED_REQUEST");
+}
+
+async function handleMessage(request: RedactorRequest): Promise<void> {
+  try {
+    switch (request.kind) {
+      case "init": {
+        expectedApiVersion = request.expectedApiVersion;
+        await ensureReady();
+        self.postMessage({
+          kind: "ready",
+          id: request.id,
+          apiVersion: wasm_api_version(),
+        } satisfies RedactorResponse);
+        return;
+      }
+      case "redact": {
+        await ensureReady();
+        if (request.loanId !== undefined) {
+          loanIds.add(request.loanId);
+        }
+        const result: RedactResult = { text: redact(request.text, request.loanId) };
+        self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
+        return;
+      }
+      case "detokenise": {
+        await ensureReady();
+        loanIds.add(request.loanId);
+        const result: RedactResult = { text: detokenise(request.text, request.loanId) };
+        self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
+        return;
+      }
+      case "clear": {
+        await ensureReady();
+        clear(request.loanId);
+        loanIds.delete(request.loanId);
+        self.postMessage({ kind: "cleared", id: request.id } satisfies RedactorResponse);
+        return;
+      }
+      case "signOut": {
+        for (const loanId of loanIds) {
+          clear(loanId);
+        }
+        loanIds.clear();
+        self.postMessage({ kind: "signed-out", id: request.id } satisfies RedactorResponse);
+        return;
+      }
+      default:
+        assertNever(request);
+    }
+  } catch (error: unknown) {
+    self.postMessage({
+      kind: "error",
+      id: request.id,
+      code: errorCode(error),
+    } satisfies RedactorResponse);
+  }
+}
+
+self.onmessage = (event: MessageEvent<RedactorRequest>): void => {
+  void handleMessage(event.data);
+};
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = []
+barrel = '''
+The worker is addressed by URL, never imported by a slice.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+relative = "the wasm-bindgen glue and the typed protocol only"
+
+[imports.forbidden]
+paths = [
+  "a DOM import",
+  "a window or document access",
+  "a fetch of unredacted text",
+]
+reason = '''
+The layer, package and owner rules of this target forbid the entry.
+'''
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/workers/_template/worker/"
+use_comment_structure = true
+elements = [
+  "method",
+  "file",
+  "function",
+  "union",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Bounded Context",
+  "Team",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+  "Variants",
+  "Unknown Handling",
+  "Rendering",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
+design_rules = [
+  ".code-generation-config/stack/react-web/design-rules/wasm/redactor.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/errors.toml",
+]
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Redactor Worker Entry
+Declares the redactor worker's entry. It owns the wasm instance and the per-loan placeholder map,
+performs the version handshake with the page's expected version, answers one typed request at a time
+and drops every map on sign-out; the page never sees the map. Every request receives exactly one
+answer, an error code included, because the whole dispatch is one try/catch, so no promise on the
+page is left waiting for a reply.
+
+## Provides
+- the worker's `message` handler (the module exports nothing and is loaded only as a worker).
+
+## Architecture Layer: Worker
+## Bounded Context: redaction
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import init, {
+  clear,
+  detokenise,
+  redact,
+  wasm_api_version,
+} from "../../pkg/shared_wasm_presentation.js";
+import type { RedactorRequest } from "../protocol/RedactorRequest";
+import type { RedactResult, RedactorResponse } from "../protocol/RedactorResponse";
+import { WasmLoadError } from "../protocol/WasmLoadError";
+
+/**
+ * The API version the client's init sent - the module's own version must equal it.
+ * Used by: handleMessage, which records it, and ensureReady, which compares it
+ */
+let expectedApiVersion: number | undefined;
+
+/**
+ * The one module load and version check of this worker - every request awaits it.
+ * Used by: ensureReady, which starts it once, and handleMessage
+ */
+let ready: Promise<void> | undefined;
+
+/**
+ * The loan ids whose placeholder maps the module holds - signOut clears every one.
+ * Used by: handleMessage, which adds on redact and drops on clear or signOut
+ */
+const loanIds = new Set<string>();
+
+/** Loads the wasm module once and checks its API version before the worker accepts any text. */
+async function ensureReady(): Promise<void> {
+  if (expectedApiVersion === undefined) {
+    throw new WasmLoadError("SDK_API_MISMATCH");
+  }
+  ready ??= (async () => {
+    try {
+      await init();
+    } catch {
+      throw new WasmLoadError("WASM_LOAD_FAILED");
+    }
+    if (wasm_api_version() !== expectedApiVersion) {
+      throw new WasmLoadError("SDK_API_MISMATCH");
+    }
+  })().catch((error: unknown) => {
+    ready = undefined;
+    throw error;
+  });
+  await ready;
+}
+
+/** Returns the closed code a failure carries, or `WORKER_ERROR` for an unexpected exception. */
+function errorCode(error: unknown): WasmLoadError["code"] {
+  return error instanceof WasmLoadError ? error.code : "WORKER_ERROR";
+}
+
+/** Refuses a request kind outside the closed union with UNSUPPORTED_REQUEST at runtime. */
+function assertNever(_value: never): never {
+  throw new WasmLoadError("UNSUPPORTED_REQUEST");
+}
+
+/**
+ * Purpose:
+ * Handles one RedactorRequest: performs the init handshake, redacts or detokenises the text
+ * through the wasm module, clears a loan's placeholders or drops every map on sign-out, and posts
+ * the matching typed response or a fail-closed error.
+ *
+ * Parameters:
+ * - `request`: the typed request from the page, one member of the closed `RedactorRequest` union.
+ *
+ * Returns:
+ * Nothing; the answer is posted to the page.
+ *
+ * Errors:
+ * Posts `{ kind: "error", id, code }` for every failure of the dispatch: `WASM_LOAD_FAILED` when
+ * the module does not load, `SDK_API_MISMATCH` when the version differs, `WORKER_ERROR` for an
+ * unexpected throw and `UNSUPPORTED_REQUEST` for an unknown kind. Every request gets an answer,
+ * so no page promise hangs.
+ *
+ * Side Effects:
+ * Mutates the wasm module's in-memory placeholder map, drops it on sign-out and posts a message.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The worker thread; the wasm calls are synchronous inside it.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+async function handleMessage(request: RedactorRequest): Promise<void> {
+  try {
+    switch (request.kind) {
+      case "init": {
+        expectedApiVersion = request.expectedApiVersion;
+        await ensureReady();
+        self.postMessage({
+          kind: "ready",
+          id: request.id,
+          apiVersion: wasm_api_version(),
+        } satisfies RedactorResponse);
+        return;
+      }
+      case "redact": {
+        await ensureReady();
+        if (request.loanId !== undefined) {
+          loanIds.add(request.loanId);
+        }
+        const result: RedactResult = { text: redact(request.text, request.loanId) };
+        self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
+        return;
+      }
+      case "detokenise": {
+        await ensureReady();
+        loanIds.add(request.loanId);
+        const result: RedactResult = { text: detokenise(request.text, request.loanId) };
+        self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
+        return;
+      }
+      case "clear": {
+        await ensureReady();
+        clear(request.loanId);
+        loanIds.delete(request.loanId);
+        self.postMessage({ kind: "cleared", id: request.id } satisfies RedactorResponse);
+        return;
+      }
+      case "signOut": {
+        for (const loanId of loanIds) {
+          clear(loanId);
+        }
+        loanIds.clear();
+        self.postMessage({ kind: "signed-out", id: request.id } satisfies RedactorResponse);
+        return;
+      }
+      default:
+        assertNever(request);
+    }
+  } catch (error: unknown) {
+    self.postMessage({
+      kind: "error",
+      id: request.id,
+      code: errorCode(error),
+    } satisfies RedactorResponse);
+  }
+}
+
+self.onmessage = (event: MessageEvent<RedactorRequest>): void => {
+  void handleMessage(event.data);
+};
+'''
+
+output_example_union = '''
+/*
+# Redactor Request Union
+The closed request union the page posts to the redactor worker: the version handshake, a redaction,
+a detokenisation, the clearing of one loan's map and the sign-out that drops every map. Every
+request carries its own id, so the worker can answer each one exactly once and the client can match
+the answer to the waiting call; no other message kind exists, and an unknown kind is refused.
+
+## Provides
+- `RedactorRequest`: the closed discriminated request union the page sends to the worker.
+
+## Architecture Layer: Worker
+## Bounded Context: redaction
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+/**
+ * Purpose:
+ * The five requests the redactor worker accepts: the init handshake with the page's expected
+ * wasm API version, redact a text with an optional loan scope, detokenise a text for its loan,
+ * clear one loan's placeholders, and sign out.
+ *
+ * Variants:
+ * - `{ kind: "init"; id; expectedApiVersion }`: open the wasm module and compare its version before
+ *   any text,
+ * - `{ kind: "redact"; id; text; loanId? }`: replace secrets and loan identifiers with stable
+ *   placeholders per loan,
+ * - `{ kind: "detokenise"; id; text; loanId }`: restore the loan's placeholders in the given text
+ *   from its map,
+ * - `{ kind: "clear"; id; loanId }`: drop one loan's placeholder map inside the worker and keep
+ *   every other map,
+ * - `{ kind: "signOut"; id }`: drop every map before the page terminates the worker on sign-out.
+ *
+ * Unknown Handling:
+ * The union is closed; an unrecognised kind is answered with `UNSUPPORTED_REQUEST` and no text
+ * crosses the worker boundary.
+ *
+ * Rendering:
+ * The composer renders an error response as `error.reference`, never as unredacted text, so a
+ * failure blocks the send.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RedactorRequest =
+  /** Opens the wasm module and compares its API version before the worker accepts any text. */
+  | {
+      /** The discriminator of the handshake request, always the first one a new worker receives. */
+      readonly kind: "init";
+      /** The page-minted request id that the worker echoes on its one response to this request. */
+      readonly id: string;
+      /** The committed wasm API version the worker compares with `wasm_api_version()` first. */
+      readonly expectedApiVersion: number;
+    }
+  /** Replaces secrets and loan identifiers in the text with placeholders kept in the worker. */
+  | {
+      /** The discriminator of a redaction request, answered with a `result` or an `error`. */
+      readonly kind: "redact";
+      /** The page-minted request id that the worker echoes on its one response to this request. */
+      readonly id: string;
+      /** The raw text to redact, posted to the worker and never kept on the page afterwards. */
+      readonly text: string;
+      /** The optional loan whose placeholder map keeps the replacements for a later restore. */
+      readonly loanId?: string;
+    }
+  /** Restores one loan's placeholders in the text from the map that its redactions filled. */
+  | {
+      /** The discriminator of a restore request, answered with a `result` or an `error`. */
+      readonly kind: "detokenise";
+      /** The page-minted request id that the worker echoes on its one response to this request. */
+      readonly id: string;
+      /** The text holding placeholders that the worker replaces with the loan's original values. */
+      readonly text: string;
+      /** The loan whose placeholder map the worker restores the original values from. */
+      readonly loanId: string;
+    }
+  /** Drops one loan's placeholder map inside the worker and keeps every other loan's map. */
+  | {
+      /** The discriminator of a clear request, answered with `cleared` once the map is gone. */
+      readonly kind: "clear";
+      /** The page-minted request id that the worker echoes on its one response to this request. */
+      readonly id: string;
+      /** The loan whose placeholder map the worker drops, leaving every other loan's map intact. */
+      readonly loanId: string;
+    }
+  /** Drops every placeholder map before the page terminates the worker on a sign-out. */
+  | {
+      /** The discriminator of the sign-out request, answered with `signed-out` before it ends. */
+      readonly kind: "signOut";
+      /** The page-minted request id that the worker echoes on its one response to this request. */
+      readonly id: string;
+    };
+'''
+
+output_example_response = '''
+/*
+# Redactor Response Union
+The closed response union the worker posts to the page: ready, result, cleared, signed-out or a
+typed error. Every answer carries the request id it echoes, so exactly one response settles a
+request. `RedactResult` and `RedactorErrorCode` live beside `RedactorResponse` in
+`src/protocol/RedactorResponse.ts`. The page reads nothing else from the worker, so the placeholder
+map can never leave the worker's own memory.
+
+## Provides
+- `RedactResult`: the redacted text returned by the worker, never the placeholder map,
+- `RedactorErrorCode`: the closed set of worker error codes every fail-closed error response
+  carries,
+- `RedactorResponse`: the closed response union the worker posts back to the page for every request.
+
+## Architecture Layer: Worker
+## Bounded Context: redaction
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+/**
+ * Purpose:
+ * The redacted text returned by the redactor worker; the placeholder map stays inside the worker,
+ * so the page only ever receives the text it may display or send and never the mapping between the
+ * placeholders and the original values.
+ *
+ * Properties:
+ * - `text`: the redacted or detokenised text string the worker produced for one request.
+ *
+ * Invariants:
+ * Never contains the raw placeholder map, and never contains unredacted personal data after a
+ * redact call.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RedactResult = {
+  /** The redacted or restored text the worker produced; the placeholder map never leaves it. */
+  readonly text: string;
+};
+
+/**
+ * Purpose:
+ * Closed set of fail-closed worker error codes posted on a load, version or dispatch failure, which
+ * the client turns into a `WasmLoadError` so the composer refuses to send and shows the reference
+ * id instead.
+ *
+ * Variants:
+ * - `SDK_API_MISMATCH`: `wasm_api_version()` differed from `expectedApiVersion`, so no text is ever
+ *   accepted,
+ * - `WASM_LOAD_FAILED`: the worker or the wasm module failed to load, so redaction fails closed,
+ * - `UNSUPPORTED_REQUEST`: an unknown request kind was received by the worker and refused
+ *   unprocessed,
+ * - `WORKER_ERROR`: an unexpected runtime exception inside the worker's dispatch, reported instead
+ *   of text,
+ * - `MESSAGE_ERROR`: message deserialisation failed on the worker port, so the request is refused.
+ *
+ * Unknown Handling:
+ * Closed union; an unexpected exception inside the worker collapses to `WORKER_ERROR`, so the page
+ * never receives a code it cannot map.
+ *
+ * Rendering:
+ * Mapped to a translated fail-closed refusal with the reference id; the raw text is never sent
+ * instead.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RedactorErrorCode =
+  /** `wasm_api_version()` differed from the expected version, so the worker accepts no text. */
+  | "SDK_API_MISMATCH"
+  /** The worker script or its wasm module failed to load, so every redaction fails closed. */
+  | "WASM_LOAD_FAILED"
+  /** The worker received a request kind it does not know and refused it unprocessed. */
+  | "UNSUPPORTED_REQUEST"
+  /** An unexpected exception inside the worker's dispatch, reported instead of any text. */
+  | "WORKER_ERROR"
+  /** A message could not be deserialised on the worker port, so its request is refused. */
+  | "MESSAGE_ERROR";
+
+/**
+ * Purpose:
+ * Closed discriminated union of every message the redactor worker posts back to the main thread, so
+ * the client can settle each waiting request with the one answer whose id matches and treat
+ * anything else as a protocol failure.
+ *
+ * Variants:
+ * - `ready`: the version handshake passed, reporting the worker's `apiVersion` to the page,
+ * - `result`: the redact or detokenise result payload carrying only the processed text,
+ * - `cleared`: one loan's placeholder map was dropped inside the worker after a clear request,
+ * - `signed-out`: all placeholder maps were dropped before the page terminates the worker,
+ * - `error`: the fail-closed error response carrying `RedactorErrorCode` instead of any text.
+ *
+ * Unknown Handling:
+ * Closed union; every request id receives exactly one response variant, and a message with an
+ * unknown id is ignored by the client.
+ *
+ * Rendering:
+ * Error variants block the send and render the translated refusal view with the reference id, never
+ * raw text.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type RedactorResponse =
+  /** The version handshake passed, and the worker reports the API version it found. */
+  | {
+      /** The discriminator of a successful handshake, the reply to the `init` request. */
+      readonly kind: "ready";
+      /** The id of the `init` request this response answers, as the page minted it. */
+      readonly id: string;
+      /** The wasm module's own API version, which equals the version the page expected. */
+      readonly apiVersion: number;
+    }
+  /** A redaction or restore succeeded, carrying only the processed text back to the page. */
+  | {
+      /** The discriminator of a successful redact or detokenise request's one response. */
+      readonly kind: "result";
+      /** The id of the redact or detokenise request this response answers, as minted. */
+      readonly id: string;
+      /** The processed text, never the placeholder map, which stays inside the worker. */
+      readonly result: RedactResult;
+    }
+  /** One loan's placeholder map was dropped inside the worker after a clear request. */
+  | {
+      /** The discriminator of a completed clear request, which carries no other payload. */
+      readonly kind: "cleared";
+      /** The id of the clear request this response answers, as the page minted it. */
+      readonly id: string;
+    }
+  /** Every placeholder map was dropped, so the page may terminate the worker safely. */
+  | {
+      /** The discriminator of a completed sign-out, sent just before the page terminates it. */
+      readonly kind: "signed-out";
+      /** The id of the sign-out request this response answers, as the page minted it. */
+      readonly id: string;
+    }
+  /** A fail-closed error that carries a closed code instead of any text at all. */
+  | {
+      /** The discriminator of a failed request, which the client turns into a WasmLoadError. */
+      readonly kind: "error";
+      /** The id of the request that failed, so the page rejects exactly that one call. */
+      readonly id: string;
+      /** The closed error code that tells the page which part of the pipeline failed. */
+      readonly code: RedactorErrorCode;
+    };
+'''
+
+output_example_error = '''
+/*
+# WASM Load Error
+The typed failure the client rejects with: the wasm module, a worker message or the API-version
+handshake failed, and the code says which. The composer renders the reference id and refuses to
+send; no raw-text fallback exists. Keeping one error class with a closed code means the UI can map
+every failure to a translated message without ever inspecting an error string.
+
+## Provides
+- `WasmLoadError`: the typed fail-closed worker error class every redactor failure rejects with.
+
+## Architecture Layer: Worker
+## Bounded Context: redaction
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import type { RedactorErrorCode } from "./RedactorResponse";
+
+/**
+ * Purpose:
+ * Fail-closed `Error` subclass rejected by `RedactorClient` when worker creation, wasm loading,
+ * message transfer or API-version verification fails, so the composer can refuse to send and show
+ * the reference id without parsing a message.
+ *
+ * Properties:
+ * - `code`: one member of `RedactorErrorCode`, the reason the redactor could not answer.
+ *
+ * Invariants:
+ * Always carries a closed `RedactorErrorCode` and never leaks raw user text or a placeholder value.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export class WasmLoadError extends Error {
+  /** One member of `RedactorErrorCode`, the reason the redactor could not answer. */
+  public readonly code: RedactorErrorCode;
+
+  /**
+   * Purpose:
+   * Creates a typed worker error from a closed redactor failure code, using the code as the message
+   * so a log line or a test assertion names the failure without carrying any user text or
+   * placeholder value.
+   *
+   * Parameters:
+   * - `code`: the redactor error code used as the error message and read by the caller's checks.
+   *
+   * Returns:
+   * A `WasmLoadError` carrying the supplied code, ready for the client to reject with.
+   *
+   * Errors:
+   * None - constructs the error for the caller to handle.
+   *
+   * Side Effects:
+   * None - only constructs the error value.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * The main thread in `RedactorClient` or the redactor worker thread when module load, version
+   * verification or message handling fails.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  public constructor(code: RedactorErrorCode) {
+    super(code);
+    this.name = "WasmLoadError";
+    this.code = code;
+  }
+}
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
+✅ One primary export, named; a barrel only re-exports by name?
+✅ The TSDoc sections of the element templates present, stakeholder include last?
+✅ Is the whole dispatch in one try/catch that posts {kind:"error", id, code}?
+✅ Imports in the order React, TanStack, @{project}/*, relative, types?
+✅ No inline colour, size, duration, breakpoint or user-visible string?
+✅ Test file or story carries the file header only?
+'''

@@ -1,0 +1,672 @@
+[metadata]
+rule_id = "folder-structure-rules"
+category = "organization"
+description = "Rules for navigating and maintaining the project folder structure"
+
+[root_structure]
+overview = """
+CRITICAL: every DDD layer of every module is its OWN crate (crate per module-layer).
+Business modules live at crates/{module}/{layer}/, shared DDD modules at
+crates/shared/{module}/{layer}/. Each layer crate has a Cargo.toml and a src/lib.rs,
+and its category folders sit under src/.
+
+All paths are driven from ONE placeholder root:
+    {module_root} = crates/{module}/{layer}/src              (business module)
+    {module_root} = crates/shared/{module}/{layer}/src       (shared DDD module)
+    {module_root} = crates/shared/{module}/{submodule}/{layer}/src   (deep shared form)
+{module} is a snake_case bounded context (e.g. lending); {layer} is one of
+domain | application | infrastructure | presentation.
+
+<workspace root>/
+├── Cargo.toml                       # [workspace] members + the root [package] (the composition root)
+├── xtask/                           # Dev tool member (package "xtask", bin): `cargo xtask check`,
+│                                    #   export-staff-ts-types and check-staff-ts-drift; a dependency of nothing (B1)
+├── src/                             # Root package = composition root: entry points + wiring ONLY (see [special_folders] bin_folder)
+│   ├── main.rs                      # Main binary entry point
+│   ├── lib.rs                       # Re-exports bootstrap + server for every binary and tests/
+│   ├── bootstrap/                   # Process start-up phases: config, observability, migrate, state, router, serve
+│   ├── server/                      # Per-module wiring: {module}_wiring.rs builds adapters, injects them, returns routers + command handlers
+│   └── bin/                         # Additional binaries ([[bin]] entries): thin, run one presentation command each
+│
+└── crates/
+    ├── {module}/                    # Business module / bounded context (e.g. lending, holds)
+    │   ├── domain/                  # package "{module}-domain",         lib "{module}_domain"
+    │   │   ├── Cargo.toml
+    │   │   └── src/lib.rs           # + category folders (see [layer_structure])
+    │   ├── application/             # package "{module}-application",    lib "{module}_application"
+    │   ├── infrastructure/          # package "{module}-infrastructure", lib "{module}_infrastructure"
+    │   └── presentation/            # package "{module}-presentation",   lib "{module}_presentation"
+    │
+    └── shared/
+        ├── {module}/                # Shared DDD module (e.g. identity, common, llm, tools, realtime, scheduler)
+        │   ├── domain/              # package "shared-{module}-domain", lib "shared_{module}_domain"
+        │   ├── application/         # package "shared-{module}-application"
+        │   ├── infrastructure/      # package "shared-{module}-infrastructure"
+        │   └── presentation/        # package "shared-{module}-presentation"
+        ├── {capability}/            # Shared DDD capability module (e.g. id, time, persistence, http, async, observability, crypto, cache, regex, supervision, oidc)
+        │   ├── domain/              # package "shared-{capability}-domain" — first-party ports, std + thiserror only
+        │   ├── application/         # optional: only when presentation consumes this capability (never skip a middle layer)
+        │   └── infrastructure/      # package "shared-{capability}-infrastructure" — the ONLY manifest naming its third-party crate(s)
+        └── web/
+            └── presentation/        # package "shared-web-presentation" — gates axum, tower, tower-http strictly in presentation
+
+WRONG (layers without a module, flat non-layered crates under crates/, or single-crate layouts):
+❌ src/domain/  src/application/  src/infrastructure/  src/presentation/
+❌ crates/domain/  crates/application/                 (layer crate with no module)
+❌ crates/shared/domain/  crates/shared/infrastructure/ (shared layer with no module)
+❌ crates/shared/id/  crates/shared/web/               (flat non-layered crate under crates/; S-65)
+❌ src/modules/{module}/...  src/app/{module}/...       (single-crate layouts are not used)
+
+CORRECT (every crate under crates/ strictly enclosed in {domain, application, infrastructure, presentation}, S-65):
+✅ crates/{module}/domain/src/
+✅ crates/{module}/application/src/
+✅ crates/shared/{module}/domain/src/
+✅ crates/shared/{module}/application/src/
+✅ ../contracts/crates/shared/kernel/domain/src/   (the kernel domain: a path dependency from contracts/, see [shared_kernel])
+✅ crates/shared/{capability}/domain/src/ + crates/shared/{capability}/infrastructure/src/
+✅ crates/shared/web/presentation/src/
+"""
+
+crate_naming = """
+| Crate kind            | Directory                                   | Cargo package                  | Lib name (use ...)            |
+|-----------------------|---------------------------------------------|--------------------------------|-------------------------------|
+| Module layer          | crates/{module}/{layer}/                     | {module}-{layer}               | {module}_{layer}              |
+| Shared module layer   | crates/shared/{module}/{layer}/              | shared-{module}-{layer}        | shared_{module}_{layer}       |
+| Shared submodule layer| crates/shared/{module}/{submodule}/{layer}/  | shared-{module}-{submodule}-{layer} | shared_{module}_{submodule}_{layer} |
+| Shared kernel domain (contracts/) | ../contracts/crates/shared/kernel/domain/ | shared-kernel-domain | shared_kernel_domain        |
+| Shared capability layer | crates/shared/{capability}/{layer}/        | shared-{capability}-{layer}    | shared_{capability}_{layer}   |
+| Tier-2 capability macros | crates/shared/{capability}/macros/{layer}/ | shared-{capability}-macros-{layer} | shared_{capability}_macros_{layer} |
+| Root package (composition root) | ./ (src/main.rs, src/lib.rs, src/bootstrap/, src/server/, src/bin/) | {project}-backend | {project}_backend (lib) |
+
+Deep shared form: {submodule} is a snake_case sub-context and may NOT be a layer name
+(domain, application, infrastructure, presentation), so crates/shared/{module}/{layer}/ and
+crates/shared/{module}/{submodule}/{layer}/ never collide (e.g. crates/shared/identity/presentation/
+and crates/shared/identity/{submodule}/presentation/ -> packages shared-identity-presentation and
+shared-identity-{submodule}-presentation). A shared {module} may not reuse a capability name,
+"kernel", "serialization" or "api" (reserved under crates/shared/: the seven contracts crates
+shared-kernel-domain, shared-serialization-presentation, shared-serialization-infrastructure,
+shared-api-domain, shared-api-application, shared-api-infrastructure and shared-api-presentation
+are path dependencies from ../contracts/, and no contracts/ package name is reused in this
+workspace; S-65, S-66).
+
+Imports:
+- Across crates, ALWAYS use the lib name: use lending_domain::..., use lending_application::...,
+  use shared_kernel_domain::..., use shared_{module}_{layer}::...,
+  use shared_{module}_{submodule}_{layer}::..., use shared_{capability}_{layer}::...
+- crate:: ONLY for paths inside the same crate (e.g. crate::models::aggregates::Loan inside lending-domain).
+- Never crate::domain::, crate::application::, crate::modules::... — layers are separate crates.
+"""
+
+[critical_rule]
+rule = """
+NEVER create DDD layers (domain/, application/, infrastructure/, presentation/)
+at the project root, directly under src/, directly under crates/, or directly
+under crates/shared/.
+NEVER create a flat non-layered crate under crates/ or crates/shared/ (S-65).
+
+ALWAYS put every crate under crates/ strictly inside a module/capability layer folder:
+- crates/{module}/{layer}/            (package {module}-{layer})
+- crates/shared/{module}/{layer}/     (package shared-{module}-{layer})
+- crates/shared/{capability}/{layer}/ (package shared-{capability}-{layer})
+
+Every shared path has a REAL module or capability segment AND a layer segment
+(domain | application | infrastructure | presentation). Unused outer layers may be
+omitted ONLY in dependency order — never skip a middle layer (e.g., presentation
+never depends directly on domain; S-65).
+
+The root package (src/main.rs, src/lib.rs, src/bootstrap/, src/server/, src/bin/)
+is the composition root outside crates/ and outside the four layers; it only composes
+modules and contains no DDD layers and no business logic.
+"""
+
+[shared_kernel]
+definition = """
+The kernel lives at ../contracts/crates/shared/kernel/domain (package "shared-kernel-domain", lib "shared_kernel_domain"),
+consumed through [workspace.dependencies]; this workspace has no crates/shared/kernel/.
+
+It is a contracts/ domain crate: its contents (e.g. Timestamp, Money, the shared ids, Clock, IdFactory,
+BoxFuture) and its file list are defined once in
+.code-generation-config/stack/_cross_target/folder-structures/contracts/kernel_domain.toml, and this
+workspace consumes it and adds nothing to it. The root Cargo.toml declares
+    shared-kernel-domain = { path = "../contracts/crates/shared/kernel/domain" }
+in [workspace.dependencies], and domain/application/infrastructure member crates write shared-kernel-domain.workspace = true
+(presentation crates never depend on domain crates directly and reach kernel vocabulary through shared-api-application; S-65).
+
+Dependencies: std/core/alloc + thiserror ONLY (no capability crates, no serde).
+Its two ports are implemented here by capability infrastructure crates: Clock by shared-time-infrastructure (SystemClock),
+IdFactory only by shared-id-infrastructure (UuidIdFactory, the one crate that owns uuid).
+
+Inside src/ it uses the DOMAIN category folder layout, e.g.:
+    ../contracts/crates/shared/kernel/domain/src/models/types/primitives/timestamp.rs
+    ../contracts/crates/shared/kernel/domain/src/models/types/identifiers/user_id.rs
+    ../contracts/crates/shared/kernel/domain/src/models/value_objects/money.rs
+    ../contracts/crates/shared/kernel/domain/src/interfaces/technical_contracts/clock.rs
+    ../contracts/crates/shared/kernel/domain/src/interfaces/technical_factories/id_factory.rs
+and its lib.rs re-exports this vocabulary at the crate root, so domain/application/infrastructure consumers write
+use shared_kernel_domain::{Clock, IdFactory, Money, Timestamp, UserId};
+"""
+
+[layer_structure]
+domain_layer = """
+crates/{module}/domain/src/
+├── lib.rs                    # pub mod for each category below
+├── models/
+│   ├── aggregates/           # Aggregate roots
+│   ├── entities/             # Entities
+│   ├── value_objects/        # Value objects and their pure computations
+│   └── types/
+│       ├── identifiers/      # ID types (LoanId) — [u8; 16] newtypes
+│       ├── enums/            # Domain enums
+│       ├── primitives/       # Wrapped primitives (Copies, BookTitle)
+│       └── collections/      # Domain collections
+│
+├── interfaces/
+│   ├── repositories/         # Repository traits (return Result<T, RepositoryError>)
+│   ├── services/             # Domain service traits
+│   ├── business_contracts/   # Business logic contracts
+│   ├── business_factories/   # Business factory traits
+│   ├── technical_contracts/  # Technical contracts (email, sms)
+│   └── technical_factories/  # Technical factory traits
+│
+├── events/                   # Domain events
+├── specifications/           # Business rule specifications
+├── errors/                   # {aggregate}_error.rs ({Aggregate}Error) + repository_error.rs (RepositoryError)
+└── constants/                # Domain constants
+"""
+
+application_layer = """
+crates/{module}/application/src/
+├── lib.rs
+├── messages/
+│   ├── commands/             # Write operations
+│   └── queries/              # Read operations
+│
+├── orchestration/
+│   ├── handlers/             # Command/query handlers
+│   └── services/             # Application services (incl. cross-module sagas / process managers)
+│
+├── transformation/
+│   ├── factories/            # DTO factories
+│   ├── mappers/              # Domain ↔ DTO mappers
+│   └── validators/           # Input validators
+│
+├── dtos/                     # Data transfer objects
+├── ports/                    # Application-owned ports (e.g. LoginAttemptPort, DeviceApprovalPort)
+├── errors/                   # application_error.rs (ApplicationError) + validation_error.rs (ValidationError)
+└── constants/                # Application constants
+"""
+
+infrastructure_layer = """
+crates/{module}/infrastructure/src/
+├── lib.rs
+├── models/
+│   ├── persistence/          # Database models
+│   └── config/               # Configuration models
+│
+├── services/
+│   ├── clients/              # External API clients
+│   └── factories/            # Infrastructure factories
+│
+├── adapters/                 # External service adapters
+├── repositories/             # Repository implementations
+├── actors/                   # Long-running actors / background tasks
+├── fakes/                    # Test doubles: one Fake{PortName} per technical contract, behind `fakes`
+└── constants/                # Infrastructure constants
+"""
+
+presentation_layer = """
+crates/{module}/presentation/src/
+├── lib.rs
+├── endpoints/
+│   ├── controllers/          # Route controllers
+│   └── handlers/             # Request handlers
+│
+├── requests/                 # HTTP input DTOs: {name}_request.rs → {Name}Request
+├── responses/
+│   ├── responses/            # Response DTOs
+│   └── errors/               # API error responses
+│
+├── middleware/               # HTTP middleware
+├── extractors/               # Request extractors
+├── websocket/                # WebSocket endpoints and message types
+│
+├── commands/                 # Command-line entry points (the command line is an adapter, like HTTP)
+│   ├── args/                 # {command_name}_args.rs → {CommandName}Args (parse: syntax; into_command: values)
+│   ├── handlers/             # {command_name}_cli_handler.rs → {CommandName}CliHandler (args → application → printers)
+│   ├── printers/             # {output_name}_printer.rs → {OutputName}Printer (plain text / JSON lines, port printers)
+│   ├── readers/              # {input_name}_reader.rs → {InputName}Reader (REPL lines, prompts, confirmations)
+│   └── errors/               # cli_error.rs → CliError (exit codes 0 / 1 / 2 / 130)
+│
+└── constants/                # Presentation constants (routes, headers; flags, usage texts, exit codes)
+"""
+
+[file_naming_rules]
+one_concept_per_file = "Each file should contain exactly one primary type (aggregate, entity, command, etc.)"
+
+file_name_matches_type = """
+✅ loan.rs contains: pub struct Loan { ... }
+✅ create_loan_command.rs contains: pub struct CreateLoanCommand { ... }
+✅ loan_repository.rs contains: pub trait LoanRepository { ... }
+❌ loans.rs contains: Loan, LoanItem, LoanStatus (split into separate files)
+"""
+
+snake_case_required = """
+✅ loan_repository.rs
+✅ create_loan_handler.rs
+❌ LoanRepository.rs
+❌ createLoanHandler.rs
+"""
+
+mod_rs_usage = """
+L-148: a module file only names its children. Each category folder has a mod.rs that
+declares its child modules and re-exports their public types; each crate root is
+src/lib.rs, which does the same (the root package: src/main.rs + src/lib.rs; its
+bootstrap/ and server/ folders have mod.rs). A mod.rs or lib.rs holds no type, function,
+constant, static, macro or impl; MIGRATIONS lives in constants/migrations.rs. The one
+exception is a thin single-file serialization or framework facade crate
+(contracts/crates/shared/serialization/{presentation,infrastructure}/,
+crates/shared/web/presentation/, crates/shared/{capability}/infrastructure/ when it only
+re-exports the wrapped crate and tiny helpers; S-65). A test support/mod.rs only declares
+and re-exports, one file per fake or helper, so `use crate::support::<name>` keeps working.
+
+// crates/lending/domain/src/models/aggregates/mod.rs
+mod loan;
+mod hold;
+
+pub use loan::Loan;
+pub use hold::Hold;
+"""
+
+[path_resolution_rules]
+
+finding_a_type = """
+To find where a type is defined:
+
+1. Identify the layer crate:
+   - Domain model? → crates/{module}/domain/src/
+   - Command/Query? → crates/{module}/application/src/messages/
+   - Repository implementation? → crates/{module}/infrastructure/src/repositories/
+   - HTTP request DTO? → crates/{module}/presentation/src/requests/
+   - API response? → crates/{module}/presentation/src/responses/
+   - Command-line args, handler, printer, reader, CliError? → crates/{module}/presentation/src/commands/
+   - Wiring of a module (adapters, services, routers, command handlers)? → src/server/{module}_wiring.rs
+
+2. Identify shared vs module:
+   - Cross-module domain vocabulary (Timestamp, Money, UserId, Clock, IdFactory)? → ../contracts/crates/shared/kernel/domain/src/ (shared-kernel-domain, a path dependency from contracts/)
+   - Used by multiple modules? → crates/shared/{module}/{layer}/src/
+   - Specific to bounded context? → crates/{module}/{layer}/src/
+   - Wraps an external crate? → crates/shared/{capability}/infrastructure/src/ behind ports in crates/shared/{capability}/domain/src/ (or crates/shared/web/presentation/src/ for axum/tower/tower-http, or ../contracts/crates/shared/serialization/{presentation,infrastructure}/src/ for serde/serde_json; S-65)
+
+3. Identify category:
+   - Aggregate? → models/aggregates/
+   - Entity? → models/entities/
+   - Value object (and its pure computations)? → models/value_objects/ (value_objects.toml pure_computation)
+   - Identifier? → models/types/identifiers/
+   - Event? → events/
+   - Command? → messages/commands/
+
+4. File name = type name in snake_case
+   - Loan → loan.rs
+   - CreateLoanCommand → create_loan_command.rs
+"""
+
+example_paths = """
+# Module-specific code (bounded context "loan")
+Loan aggregate:
+→ crates/lending/domain/src/models/aggregates/loan.rs
+
+LoanId:
+→ crates/lending/domain/src/models/types/identifiers/loan_id.rs
+
+LoanCreatedEvent:
+→ crates/lending/domain/src/events/loan_created_event.rs
+
+LoanError / RepositoryError:
+→ crates/lending/domain/src/errors/loan_error.rs
+→ crates/lending/domain/src/errors/repository_error.rs
+
+CreateLoanCommand:
+→ crates/lending/application/src/messages/commands/create_loan_command.rs
+
+CreateLoanHandler:
+→ crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+
+ApplicationError / ValidationError:
+→ crates/lending/application/src/errors/application_error.rs
+→ crates/lending/application/src/errors/validation_error.rs
+
+LoanRepository trait:
+→ crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+
+LoanRepository implementation:
+→ crates/lending/infrastructure/src/repositories/loan_repository.rs
+
+CreateLoanRequest:
+→ crates/lending/presentation/src/requests/create_loan_request.rs
+
+LoanResponse DTO:
+→ crates/lending/presentation/src/responses/responses/loan_response.rs
+
+CancelLoansArgs / CancelLoansCliHandler / CancelledLoanPrinter / CliError (the cancel_loans command):
+→ crates/lending/presentation/src/commands/args/cancel_loans_args.rs
+→ crates/lending/presentation/src/commands/handlers/cancel_loans_cli_handler.rs
+→ crates/lending/presentation/src/commands/printers/cancelled_loan_printer.rs
+→ crates/lending/presentation/src/commands/errors/cli_error.rs
+
+The cancel_loans binary and the loan wiring (composition root):
+→ src/bin/cancel_loans.rs
+→ src/server/loan_wiring.rs
+
+# Shared code (cross-module - note: always strictly inside a module/capability layer folder, S-65)
+Timestamp / Money / Clock / IdFactory (shared kernel domain, a path dependency from contracts/):
+→ ../contracts/crates/shared/kernel/domain/src/models/types/primitives/timestamp.rs
+→ ../contracts/crates/shared/kernel/domain/src/models/value_objects/money.rs
+→ ../contracts/crates/shared/kernel/domain/src/interfaces/technical_contracts/clock.rs
+→ ../contracts/crates/shared/kernel/domain/src/interfaces/technical_factories/id_factory.rs
+
+UserId (shared kernel domain — an id used by several modules):
+→ ../contracts/crates/shared/kernel/domain/src/models/types/identifiers/user_id.rs
+
+Email (shared common module):
+→ crates/shared/common/domain/src/models/types/primitives/email.rs
+
+DatabaseConnection (shared common module, built on shared-persistence-infrastructure):
+→ crates/shared/common/infrastructure/src/adapters/database_connection.rs
+
+Shared constants (EMPTY_STRING, JSON_KEY_TITLE, ...):
+→ crates/shared/common/application/src/constants/shared_constants.rs
+
+serde/serde_json serialization (contracts/, consumed via [workspace.dependencies], never in domain/application):
+→ ../contracts/crates/shared/serialization/presentation/src/lib.rs
+→ ../contracts/crates/shared/serialization/infrastructure/src/lib.rs
+
+# WRONG - Never do this:
+❌ src/domain/models/aggregates/loan.rs                        # DDD layer at the root
+❌ crates/shared/domain/src/models/types/identifiers/user_id.rs  # No module in shared
+❌ crates/shared/id/src/lib.rs                                  # Flat non-layered crate under crates/
+❌ src/modules/loan/domain/models/aggregates/loan.rs          # single-crate layout
+
+# CORRECT - Always a module-layer crate:
+✅ crates/lending/domain/src/models/aggregates/loan.rs
+✅ crates/shared/common/domain/src/models/types/primitives/email.rs
+✅ ../contracts/crates/shared/kernel/domain/src/models/types/identifiers/user_id.rs
+"""
+
+[dependency_flow_by_folder]
+rule = "Folder (crate) structure enforces strict non-skipping layer dependency rules through each crate's Cargo.toml (S-65)"
+
+allowed_imports = """
+✅ {module}-domain → shared-kernel-domain + shared-api-domain + shared-{module}-domain + shared-{capability}-domain crates only (+ thiserror); no other crate, never serde
+✅ {module}-application → {module}-domain (+ shared-kernel-domain, shared-api-domain, shared-api-application, shared-{module}-{domain,application}, shared-{capability}-{domain,application}, thiserror); NEVER infrastructure, NEVER presentation, NEVER serde
+✅ {module}-infrastructure → {module}-domain + {module}-application (+ shared-kernel-domain, shared-api-domain, shared-api-application, shared-{module}-{domain,application,infrastructure}, shared-{capability}-{domain,application,infrastructure}, shared-serialization-infrastructure, thiserror; plus shared-api-infrastructure in crates/shared/llm/infrastructure only); NEVER any *-presentation crate (zero infrastructure → presentation exceptions, S-66)
+✅ {module}-presentation → {module}-application + shared-api-application + shared-api-presentation + shared-{module}-{application,presentation} + shared-{capability}-application + shared-web-presentation + shared-serialization-presentation (+ thiserror); NEVER any domain crate and NEVER any infrastructure crate (S-65)
+
+✅ crates/lending/application → crates/lending/domain           (use lending_domain::...)
+✅ crates/lending/application → crates/shared/common/domain   (use shared_common_domain::...)
+✅ crates/lending/domain → ../contracts/crates/shared/kernel/domain   (use shared_kernel_domain::...)
+✅ crates/lending/presentation → crates/lending/application    (use lending_application::...)
+❌ crates/lending/presentation → crates/lending/domain         (skipping application is forbidden)
+❌ crates/lending/domain → crates/shared/common/application
+❌ crates/lending/domain → crates/holds/domain
+❌ crates/lending/domain → any external crate other than thiserror
+"""
+
+[maintenance_rules]
+
+adding_new_type = """
+1. Determine module and layer → the crate crates/{module}/{layer}/ (or crates/shared/{module}/{layer}/)
+2. Determine shared vs module (shared-kernel-domain for cross-module domain vocabulary)
+3. Determine category within layer
+4. Create the file under src/<category path>/
+5. Update mod.rs to export (and lib.rs if the category is new)
+6. Follow design rules for that category
+"""
+
+adding_new_crate = """
+1. Create crates/{module}/{layer}/Cargo.toml with package "{module}-{layer}"
+   (lib name "{module}_{layer}" follows automatically) and src/lib.rs
+2. Add "crates/{module}/{layer}" to [workspace] members in the root Cargo.toml (the xtask member
+   stays "xtask"; it is a dev tool and a dependency of nothing)
+3. Declare only the path dependencies the layer may use (see layer-dependencies; never skip a middle layer)
+4. Never add an external crate except thiserror outside its DDD capability crate crates/shared/{capability}/{infrastructure|presentation}/
+"""
+
+moving_type = """
+When moving a type from one location to another:
+1. Move the file to new location
+2. Update mod.rs in old location (remove export)
+3. Update mod.rs in new location (add export)
+4. Update all imports across the workspace (use {module}_{layer}::... across crates, crate:: within one crate)
+5. Update Cargo.toml path dependencies if the type moved to another crate
+6. Run cargo check --workspace to verify
+"""
+
+folder_should_not_exist_if = """
+❌ Empty folders - delete them
+❌ Single file that could be in parent - flatten
+❌ Mixing concepts (aggregates + entities in same folder) - separate
+"""
+
+[special_folders]
+
+shared_special_cases = """
+../contracts/crates/shared/kernel/domain/src/
+  → Cross-module domain vocabulary and technical ports (Timestamp, Clock, IdFactory, Money)
+  → std/core + thiserror only; domain/application/infrastructure crates may depend on it (presentation reaches it via shared-api-application)
+  → A path dependency from contracts/, not a crate of this workspace (see [shared_kernel])
+
+crates/shared/{capability}/{domain,infrastructure}/
+  → Shared DDD capability modules: domain/ holds first-party ports, infrastructure/ is the ONLY crate that names its wrapped third-party crate(s)
+  → Optional crates/shared/{capability}/application/ only when presentation consumes that capability (never skip a middle layer)
+  → crates/shared/web/presentation/ gates axum, tower and tower-http strictly in presentation
+  → ../contracts/crates/shared/serialization/{presentation,infrastructure}/ gate serde and serde_json separately for presentation vs infrastructure (domain/application never touch serde; S-65)
+
+crates/shared/common/infrastructure/src/adapters/
+  → Generic adapters (DatabaseConnection, MessageQueue) built on shared capability infrastructure crates
+  → NOT module-specific implementations
+
+crates/shared/{module}/application/src/orchestration/services/
+  → Cross-module orchestration (sagas, process managers) as orchestration services
+  → NOT single-module workflows
+"""
+
+fakes_folder = """
+crates/{module}/infrastructure/src/fakes/   (and the shared form)
+  → Test doubles: one Fake{PortName} per domain technical contract, one file each
+  → Compiled ONLY behind #[cfg(feature = "fakes")] pub mod fakes; never in a release build
+  → In memory, deterministic, no owner facade, no third-party crate, no assertion
+  → The category rule is design-rules/infrastructure/fakes.toml; the folder shape is
+    folder-structures/infrastructure/fakes.toml
+"""
+
+agent_split_folders = """
+The agent split adds three crate families (L-158): the planning module, the route-library module and
+the shared tools subsystem. Their exact folders, package names and lib names are product data, in an
+override under `product/overrides/<target>/` (table `[module_shape]`); each family uses the categories of [layer_structure]. The shared tools family is a
+shared subsystem (a real module segment and no presentation crate, because it serves no client
+route). `memory` is deferred to a later product phase: no memory folder is created now, and a folder that
+appears before the product activates it is a violation.
+"""
+
+bin_folder = """
+The root package (package {project}-backend) is the COMPOSITION ROOT. It is
+organised by wiring role, NOT by DDD layer: it holds no domain, application,
+infrastructure or presentation folders and no business logic. Its sources
+live ONLY in these places:
+
+<workspace root>/src/
+├── main.rs                   # Entry point of the main binary: the default `serve` command, or
+│                             # the `migrate` subcommand that runs bootstrap/migrate.rs and exits.
+│                             # Plain serve never migrates unless the config says it does. Call
+│                             # the bootstrap phases in order, return bootstrap's error type - or
+│                             # return std::process::ExitCode, printing bootstrap's error with
+│                             # Display on stderr (never Debug, never a panic). Minimal logic.
+├── lib.rs                    # Composition-root library: `pub mod bootstrap; pub mod server;`
+│                             # so main.rs, every src/bin/ binary and the root tests/ reuse
+│                             # the SAME wiring instead of duplicating it.
+├── bootstrap/                # PROCESS START-UP phases, one concern per file, e.g.:
+│   ├── mod.rs                #   only declares the phase modules and re-exports BootstrapError (L-148)
+│   ├── bootstrap_error.rs    #   the bootstrap error type (one primary type per file, L-148)
+│   ├── config.rs             #   load configuration (env > local config file > default)
+│   ├── observability.rs      #   tracing / logging set-up through the observability owner
+│   │                         #   (binaries: to stderr, so stdout carries the command's output)
+│   ├── runtime.rs            #   OPTIONAL: build the async runtime for a sync fn main; an entry
+│   │                         #   point (main or a binary) may use #[shared_async_infrastructure::tokio::main(crate = "shared_async_infrastructure::tokio")]
+│   │                         #   instead, as file-naming.toml main_rs does, and then needs none
+│   ├── migrate.rs            #   the one migration step: sqlx::migrate::Migrator::new(path) from
+│   │                         #   the config's migrations_dir over a pool built from the migrate
+│   │                         #   role ({PROJECT}_DATABASE_MIGRATE_URL); run only by the `migrate`
+│   │                         #   subcommand or when the config sets migrate_on_serve
+│   ├── state.rs              #   build the application state from the server/ wiring
+│   ├── router.rs             #   merge each module's router at root (client routes carry full PATH_* constants; backend-only staff/hooks routers nest their own SCOPE_*)
+│   └── serve.rs              #   bind, serve, graceful shutdown on the Ctrl-C / SIGTERM signal;
+│                             #   serve the router with into_make_service_with_connect_info::
+│                             #   <SocketAddr>() (a binary uses the same watcher: it returns the
+│                             #   shutdown token the signal cancels, which the binary hands on)
+├── server/                   # PER-MODULE WIRING: construct adapters and inject them
+│   ├── mod.rs
+│   ├── appstate.rs           #   the composed application state (+ appstate_slices.rs when
+│   │                         #   module routers need narrowed slices of it)
+│   ├── {module}_wiring.rs    #   ONE file per module: builds that module's infrastructure
+│   │                         #   adapters, injects them into its application services and
+│   │                         #   hands out, ready-built, its {module}-presentation router and
+│   │                         #   command handlers. One {Module}Wiring struct per file: a binary
+│   │                         #   builds it with {Module}Wiring::for_command(..) and takes each
+│   │                         #   handler from {command_name}_cli_handler()
+│   └── {concern}_wiring.rs   #   cross-module wiring (e.g. events_wiring.rs: the event buses
+│                             #   and their subscriptions)
+└── bin/                      # ADDITIONAL binaries of the same package (workers, one-off
+    ├── {binary_name}.rs      #   tools, pipelines), each declared as a [[bin]] in the root
+    └── {binary_name}/        #   Cargo.toml. A binary is ONE thin file: parse, start, wire,
+        └── main.rs           #   run one presentation command, exit (see "Command-line
+                              #   binaries" below). The folder form holds main.rs only.
+
+Placement rules:
+- A file under src/ is allowed ONLY if it is src/main.rs, src/lib.rs, under src/bootstrap/,
+  under src/server/ or under src/bin/. src/server/ holds mod.rs, appstate.rs (+
+  appstate_slices.rs) and *_wiring.rs files only; per-module and cross-module wiring files
+  are named *_wiring.rs and live nowhere else.
+- bootstrap/ answers "in what order does the process start?"; server/ answers "how is
+  module X assembled?". A phase never builds a module's adapters itself; it calls that
+  module's *_wiring.rs.
+- Binaries under src/bin/ reuse bootstrap/ and server/ through lib.rs; they never construct
+  a module's adapters or application services on their own. Their command-line code
+  (argument parsing, usage text, the command handler, printers, readers, the exit-code
+  mapping) lives in the owning module's crates/{module}/presentation/src/commands/.
+- Rule of thumb: if code under src/ needs a business condition, a loop over domain data or
+  its own domain/application error type, it has leaked out of a crate. Move it into the
+  owning crates/{module}/{layer}/ (or crates/shared/{module}/{layer}/) and call it from here.
+- The root package names NO external crate directly (except thiserror): it reaches tokio,
+  axum, ... through their DDD capability crates (shared_async_infrastructure, shared_web_presentation, ...), like every
+  other crate. It may path-depend on every first-party crate.
+- backend/dependency-owners.toml at the workspace root registers every backend capability owner
+  crate and declares `external_owners = ["../contracts/crates/shared/serialization/presentation",
+  "../contracts/crates/shared/serialization/infrastructure"]`; `cargo xtask check` validates every
+  member Cargo.toml against this manifest.
+- mod.rs: bootstrap/ and server/ each have a mod.rs that only declares their child modules and
+  re-exports their public items (L-148); a folder binary under bin/ holds only
+  main.rs (there is nothing else for a thin binary to hold). The bootstrap error type lives in
+  bootstrap/bootstrap_error.rs, not in mod.rs.
+- lib.rs: the root package's lib.rs only declares bootstrap and server and re-exports what a
+  binary or test needs (L-148); it holds no code.
+- Comments: every root-package file follows comment-structures/composition_root/ (the //!
+  header by role - main, library, phase list, phase, server, app state, module wiring,
+  concern wiring, binary - and the /* */ and /// item templates).
+
+Command-line binaries (the command line is a presentation adapter, like HTTP):
+- A binary runs ONE command of ONE module's presentation crate, in five steps, and holds
+  nothing else:
+    1. parse  - {CommandName}Args::parse(std::env::args().skip(1)); Err(error) =>
+                return error.into_exit_code() (--help exits 0, a usage error 2)
+    2. start  - the bootstrap phases the command needs: logging to stderr (a quiet default
+                filter, so stdout carries only the command's output) and the Ctrl-C / SIGTERM
+                watcher of bootstrap/serve.rs, which returns the shutdown token the signal
+                cancels. The async runtime comes from
+                #[shared_async_infrastructure::tokio::main(crate = "shared_async_infrastructure::tokio")] on main, as in
+                file-naming.toml main_rs (or from the optional bootstrap/runtime.rs phase)
+    3. wire   - {Module}Wiring::for_command(..) in src/server/{module}_wiring.rs takes PLAIN
+                VALUES only: what the command line decides for the wiring (the configuration
+                path of --config, the binary's mode, the output format of port printers from
+                --jsonl; never the args type) and the shutdown token of step 2. It builds the
+                module's adapters (the cancellation contract over that token included), its
+                application services and its port printers (over std::io::stdout()); then
+                {command_name}_cli_handler() hands out the ready-built {CommandName}CliHandler.
+                A start-up failure becomes CliError::Startup (exit 1), or CliError::Config
+                (exit 2) when the configuration named by --config is unusable, directly or
+                through a From<{Module}WiringError> for CliError impl in the same wiring file
+    4. run    - handler.run(args, std::io::stdout()).await (the handler builds its result
+                printers over that stream)
+    5. exit   - Ok(()) => ExitCode::SUCCESS, Err(error) => error.into_exit_code()
+- A binary that offers several commands selects one with a sub-command name (a match on
+  the first argument against the presentation crates' command-name constants) and hands
+  the remaining arguments to that command's {CommandName}Args::parse; each command still
+  lives in its own module's presentation crate.
+- A command shared by several binaries (e.g. two pipeline binaries with the same flags)
+  is one args type + one handler in the presentation crate, not code duplicated per binary.
+  The mode is a constant of each binary (const MODE: {Mode} = ...), passed to
+  {CommandName}Args::parse(MODE, arguments), which fills the usage text with it and keeps
+  it as a field for the handler, and - when the wiring builds different services per mode -
+  to {Module}Wiring::for_command as a plain value.
+- No std::process::exit, no println!/eprintln! of results, no flags or usage text in a
+  binary: output comes from printers, the error line from CliError::into_exit_code.
+
+Responsibilities of the composition root as a whole:
+- Load configuration and set up observability
+- Set up infrastructure (DB pool, HTTP server, queues) through owner crates
+- Initialize dependency injection: construct adapters, inject them into handlers (server/)
+- Wire up routes from each {module}-presentation crate under the API prefix
+- Hand out each module's command handlers, ready-built, to the binaries under src/bin/
+- Start the application and shut it down gracefully
+
+Note: older examples elsewhere in this config say "wired in src/bootstrap/" — read that as
+"wired in the composition root": start-up phases in src/bootstrap/, per-module assembly in
+src/server/{module}_wiring.rs.
+
+WRONG:
+❌ src/domain/  src/application/  src/infrastructure/  src/presentation/   (DDD layers in the root)
+❌ src/services/loan_service.rs                                            (business logic in the root)
+❌ src/cli/  src/utils/  src/handlers/                                      (folders outside the five places)
+❌ src/bootstrap/loan.rs building LoanRepository + CreateLoanHandler      (module assembly belongs in server/)
+❌ src/bin/agent/cli_args.rs  src/bin/agent/plain_event_printer.rs          (terminal I/O belongs in crates/circulation/presentation/src/commands/)
+❌ src/server/pipeline_wiring.rs holding PipelineArgs::parse or a progress printer
+                                                                            (same: presentation commands/args, commands/printers)
+❌ src/server/loan_helpers.rs                                              (server/ holds mod.rs, appstate*.rs and *_wiring.rs only)
+
+CORRECT:
+✅ src/main.rs
+✅ src/lib.rs
+✅ src/bootstrap/config.rs
+✅ src/server/loan_wiring.rs
+✅ src/server/events_wiring.rs
+✅ src/bin/worker.rs
+✅ src/bin/agent.rs  (thin: parse → start → wire → run → exit)
+✅ crates/circulation/presentation/src/commands/args/agent_args.rs  (+ handlers/, printers/, readers/, errors/)
+"""
+
+prompt_files = """
+crates/{module}/application/prompts/ and crates/shared/{module}/application/prompts/
+  → The text an application crate sends to a model: .md templates and phrase tables, and the
+    output schemas under prompts/schemas/*.schema.json
+  → Beside src/, never inside it; loaded with include_str! into a named constant, so the text
+    is never an inline Rust literal (no-inline-literals.toml)
+  → Service behaviour: a test pins each file's hash, so an edit is always deliberate
+  → Only application crates hold prompts/ (the layer that calls a model through a port)
+"""
+
+[verification_checklist]
+folder_structure_health = """
+□ No empty folders
+□ Every category folder has mod.rs; every crate root has src/lib.rs (root package: src/main.rs + src/lib.rs)
+□ Root package sources only in src/main.rs, src/lib.rs, src/bootstrap/, src/server/ (mod.rs, appstate.rs, appstate_slices.rs, *_wiring.rs) and src/bin/
+□ Every binary under src/bin/ is one thin file (parse → start → wire → run → exit); its args, handler, printers, readers and CliError live in a presentation crate's commands/
+□ Every layer crate has Cargo.toml, package "{module}-{layer}", and is a workspace member
+□ File names match primary type names
+□ One primary type per file
+□ mod.rs/lib.rs only declare and re-export (L-148; an owner-crate lib.rs facade excepted)
+□ A test support/mod.rs only declares and re-exports, one file per fake or helper (L-148)
+□ Layer dependencies flow correctly (strict presentation -> application -> domain <- infrastructure, checked in each Cargo.toml; S-65)
+□ Every crate under crates/ sits strictly inside {domain, application, infrastructure, presentation} (no flat crates under crates/ or crates/shared/)
+□ crates/{module}/ contains bounded context code
+□ No circular dependencies between modules
+□ No duplicate code between shared and modules
+"""

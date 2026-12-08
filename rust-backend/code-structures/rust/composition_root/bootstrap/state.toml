@@ -1,0 +1,178 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "bootstrap"
+layer = "composition_root"
+description = "The state start-up phase: build the application state from the module wiring"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "AppState"
+mutability = "immutable"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+std = ["std::sync::Arc"]
+external = [
+    "shared_id_application::IdFactory",
+    "shared_web_presentation::axum::Router",
+    "user_presentation::middleware::RateLimiter",
+]
+
+[imports.rules]
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// src/bootstrap/state.rs
+use std::sync::Arc;
+
+use shared_id_application::IdFactory;
+use shared_web_presentation::axum::Router;
+use user_presentation::middleware::RateLimiter;
+
+use crate::bootstrap::BootstrapError;
+use crate::bootstrap::config::AppConfig;
+use crate::server::account_wiring::AccountWiring;
+use crate::server::user_wiring::UserWiring;
+
+/*
+Purpose: Builds the composed application state the router phase consumes. The module wiring in
+src/server/ constructs each module's adapters, services and router; this phase holds the merged
+router and the id factory the correlation middleware mints with, and hands both to
+bootstrap/router.rs. It builds no adapter itself and holds no business rule.
+
+Fields: `router` (the merged module routers ready for bootstrap/router.rs to wrap with global
+middleware; client routes carry full wire PATH_* constants and backend-only staff/hooks routers
+nest their own SCOPE_*); `ids` (the Arc<dyn IdFactory> correlation_id_middleware mints a missing
+X-Correlation-Id with).
+
+Generics: None
+Lifetimes: None
+
+Created_on: 26th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct AppState {
+    router: Router,
+    ids: Arc<dyn IdFactory>,
+}
+
+impl AppState {
+    /// Wraps the router the server wiring assembled and the correlation id factory.
+    pub fn new(router: Router, ids: Arc<dyn IdFactory>) -> Self {
+        Self { router, ids }
+    }
+
+    /// Returns a clone of the merged router for bootstrap/router.rs.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// The id factory correlation_id_middleware mints a missing X-Correlation-Id with.
+    pub fn ids(&self) -> Arc<dyn IdFactory> {
+        Arc::clone(&self.ids)
+    }
+}
+
+/*
+Description: Builds the application state from the server/ wiring: it invokes the wiring of every
+module the product enables with the loaded configuration and merges the routers they hand out. The
+wiring builds the infrastructure adapters and application services; this phase only collects their
+routers, so a failure from a module wiring becomes BootstrapError::State and start-up stops before
+the listener binds. A product that enables more modules adds one wiring call and one merge each.
+
+Parameters:
+`config` - the loaded configuration the module wirings receive
+
+Returns: Ok(AppState) with the merged router and the correlation id factory;
+Err(BootstrapError::State) when a wiring fails.
+
+Errors: BootstrapError::State when a module's infrastructure cannot be built.
+
+Side Effects: Opens the state's connections (the database pool) through the module wirings.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 26th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn build(config: &AppConfig) -> Result<AppState, BootstrapError> {
+    // One wiring per enabled module builds its adapters from the configuration and hands out its
+    // router; the phase adds no route of its own. The account wiring comes first: its session
+    // verifier is the bearer check of every authenticated module router.
+    let accounts = AccountWiring::for_server(config)
+        .await
+        .map_err(|error| BootstrapError::State(error.to_string()))?;
+    // One in-process rate-limit store for the process (presentation/middleware.toml
+    // rate_limiting): every module router's limiter charges the same per-user buckets
+    let limiter = Arc::new(RateLimiter::new());
+    let users = UserWiring::for_server(config, accounts.session_verifier(), limiter)
+        .await
+        .map_err(|error| BootstrapError::State(error.to_string()))?;
+    // The one IdFactory implementation (shared-id-infrastructure), for correlation ids
+    let ids: Arc<dyn IdFactory> = Arc::new(shared_id_infrastructure::UuidIdFactory);
+
+    Ok(AppState::new(
+        Router::new().merge(accounts.router()).merge(users.router()),
+        ids,
+    ))
+}
+"""

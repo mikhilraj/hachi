@@ -1,0 +1,105 @@
+# ============================================================
+# DESIGN RULE: Application Services
+# ============================================================
+# Path: crates/{module}/application/src/orchestration/services/
+# Shared path: crates/shared/{module}/application/src/orchestration/services/
+
+[metadata]
+rule_id = "application-services"
+layer = "application"
+category = "orchestration"
+subcategory = "services"
+severity = "error"
+
+[cross_cutting]
+inherit_from = ["../_application_layer_rules.toml"]
+
+[service_rules]
+use_case_per_method = "Each method = one use case"
+orchestrates_only = "Calls domain methods, doesn't implement business logic"
+port_step_split = "Holding a port is no reason to implement a computation's port-free business steps here: the service runs the port step and calls the domain computation for the rest, directly, or through the shared contract that the owning module implements when the computation is another module's (value_objects.toml port_steps, cross_module_use)"
+contract_delegates = "A service that implements a shared contract over its module's pure computation only calls the value object or specification that holds it: no rule, no table read, no port (value_objects.toml cross_module_use)"
+depends_on_interfaces = "Inject domain interfaces via generics"
+returns_domain_types = "A service that other application code calls returns domain types (Loan, not LoanDto). The use-case entry point that presentation calls (a module's {Module}UseCases service, or a handler a controller calls) returns application DTOs (dtos/): the answer shaped for its caller, assembled and redacted in the application; presentation maps them to responses"
+module_error = "Return the module-level ApplicationError; {Aggregate}Error and RepositoryError convert into it with #[from]"
+login_attempts = "The login service calls LoginAttemptPort::check_phone(phone_hash) before minting an OTP and maps PhoneAttempt::Limited { retry_after_s } to ApplicationError::RateLimited. The verify service first loads the challenge through its repository and refuses a missing or expired challenge with ApplicationError::Unauthenticated, so a forged id never creates attempt state; it then calls begin_attempt, refuses Spent with the same 401, compares the code once and calls settle(token, correct). A wrong code counts and answers 401; a correct code releases the reservation and is accepted; at most RATE_LIMIT_VERIFY_WRONG_CODES wrong codes are counted even under a burst. The port lives in application/ports/ and its adapter in infrastructure/adapters/ (application-ports)"
+wear_sign_in = "The account application services of S-54 are five use cases. CreateCompanionTokenService mints a 256-bit token through an injected shared_crypto_domain 256-bit CSPRNG port (implemented on getrandom in shared-crypto-infrastructure and wired by the composition root — never through shared_id_domain), stores only its SHA-256 with the principal's UserId and verified SessionId (Principal::session_id, the minting session the exchange re-checks) and a COMPANION_TOKEN_TTL_SECONDS expiry, and returns the plaintext once. ExchangeCompanionTokenService hashes the presented token, consumes it through CompanionTokenRepository::consume, and then runs the same new-device/new-session block as verify (Device::new, SessionCredential::mint from 32 OS-CSPRNG bytes and failing closed, hash stored). BeginDeviceAuthorizationService mints the 256-bit device code, the 256-bit watch secret and the USER_CODE_LENGTH-character user code from USER_CODE_ALPHABET, stores only their hashes (device_code_hash and watch_secret_hash as SHA-256, user_code_hash keyed), takes the verification URL from the injected configuration, and returns a DEVICE_AUTHORIZATION_TTL_SECONDS authorization with DEVICE_AUTHORIZATION_INTERVAL_SECONDS and the watch secret once. ApproveDeviceAuthorizationService validates the user code and the watch secret, calls DeviceApprovalPort::check_user and begin_approval before comparing, and approves through DeviceAuthorizationRepository::approve(user_code_hash, watch_secret_hash, principal.user_id(), principal.session_id()): one conditional UPDATE binds user_id, approved_session_id and approved_at only when both hashes match the same live, unapproved row (MF-01). Approved settles the reservation as correct (refunded only in the same window); AlreadyApproved, the same pair already bound to this user, is the 200 no-op of SF-04 and settles the same way; NotFound (an unknown or expired pair, a well-formed wrong secret, or a pair another user approved) answers 404 NOT_FOUND (L-138) without saying which, and its attempt stays charged. PollDeviceAuthorizationService answers Pending without a network call when the last poll is inside DEVICE_AUTHORIZATION_INTERVAL_SECONDS, otherwise consumes an authorized row once and returns the session, and answers Unauthenticated (401) for a wrong, spent or expired device code. No service logs or returns a token, device code or user code, and no service compares a raw credential with ==."
+
+[structure]
+constructor_injection = "Dependencies injected via constructor"
+interface_dependencies = "Use generics with trait bounds (R: LoanRepository)"
+
+[dependency_injection]
+style = "generics"
+note = "Use generics for compile-time monomorphization (RPITIT traits are not dyn-compatible)"
+
+[quick_check]
+check = """
+✅ Methods orchestrate, don't contain business rules?
+✅ Dependencies use generics with trait bounds?
+✅ Returns domain types, or DTOs from a use-case entry point?
+✅ Returns ApplicationError?
+✅ No database/HTTP code?
+"""
+
+[example]
+code = """
+// crates/lending/application/src/orchestration/services/loan_services.rs (excerpt: the full
+// LoanUseCases, with the create, get, list and bulk-cancel use cases, is code-structures
+// application/orchestration/services.toml loan_service_examples)
+use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::models::types::identifiers::LoanId;
+use shared_kernel_domain::{BoxFuture, Clock, IdFactory, UserId};
+
+use crate::dtos::LoanDto;
+use crate::errors::ApplicationError;
+use crate::messages::commands::CancelLoanCommand;
+use crate::transformation::mappers::LoanMapper;
+
+// Uses generics for zero-cost abstraction (compile-time monomorphization); the composition root
+// hands it to LoanApplicationService as the Arc<dyn LoanUseCase<..>> companion form
+pub struct LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    loans: R,
+    ids: I,
+    clock: C,
+    mapper: LoanMapper,
+}
+
+impl<R, I, C> LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    async fn cancel_one(
+        &self,
+        owner: UserId,
+        loan_id: LoanId,
+        reason: Option<String>,
+    ) -> Result<LoanDto, ApplicationError> {
+        let mut loan = self.loans.get_by_id(owner, loan_id).await?; // ✅ owner-scoped (L-138)
+        // ✅ Domain logic in the aggregate (LoanError via #[from]): one transition that records
+        // the reason and advances the version once, so the save updates the loaded row
+        loan.cancel(reason, self.clock.now())?;
+        self.loans.save(owner, &loan).await?; // ✅ save(owner, &Loan)
+        Ok(self.mapper.to_dto(&loan))
+    }
+}
+
+impl<R, I, C> LoanUseCase<CancelLoanCommand, LoanDto> for LoanUseCases<R, I, C>
+where
+    R: LoanRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    fn run(&self, command: CancelLoanCommand) -> BoxFuture<'_, Result<LoanDto, ApplicationError>> {
+        // The HTTP route records no reason; the bulk command passes its --reason
+        Box::pin(self.cancel_one(command.user_id, command.loan_id, None))
+    }
+}
+"""

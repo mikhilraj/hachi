@@ -1,0 +1,210 @@
+# ============================================================
+# CROSS-CUTTING RULE: STRUCTURED CONCURRENCY
+# ============================================================
+# Applies to: every task the SDK starts, every `async` member and every service that owns a lifetime.
+# swift-sdk.md section 3.2, section 5.4, section 10 decisions 11 and 12; on the Kotlin side the
+# same rule is kotlin-sdk's structured-concurrency rule, translated to Swift.
+
+[metadata]
+
+rule_id = "structured-concurrency"
+
+layer = "cross_cutting"
+
+category = "concurrency"
+
+severity = "error"
+
+applies_to = ["infrastructure", "api", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "One task tree, created in ScopePhase and cancelled by shutdown"
+
+description = '''
+Every task the SDK runs is a child of the facade's task tree: `ScopePhase` creates one
+`TaskGroup`-free root per process, the services start their loops as children of it, and
+`shutdown()` cancels the root and awaits the children. `Task.detached` is banned; `Task { }` is
+used only to start a child of that tree. `async let` and a `withTaskGroup` inside one call are
+allowed because they are structured by construction. The one exception is the Core Audio render
+callback, which runs on its own thread and writes into a lock-free ring buffer without allocating
+or awaiting.
+
+The root carries a diagnostic name and a failure path: a child that throws reports through
+`SdkLog` and ends itself, and no telemetry leaves the SDK (L-26). `shutdown()` is the one
+cancellation point; a service never cancels a sibling. A domain type never owns a task.
+'''
+
+[task_tree]
+
+root = "one `Task` per process, created by `ScopePhase` and stored in `SdkIsolation`; every service takes it by injection"
+
+children = "`CoreEventRelayService`, `CaptureService`, `NotificationService`, `ConnectivityRelayService` and the audio pump start as `withTaskGroup` children or as `Task` children of the root"
+
+shutdown = "`shutdown()` cancels the root, awaits every child, stops capture, removes the notification observers and closes the core; it is idempotent"
+
+name = "the root carries `{project}-sdk` as its diagnostic name, set once by `ScopePhase`"
+
+handler = "a child failure reaches `SdkLog`; a failed child does not cancel its siblings unless the failure is a core close"
+
+domain = "domain and application never create a `Task`; they take `SdkIsolation` or an `async` member by injection"
+
+failure = "a child that throws ends itself and reports through `SdkLog`; it never cancels its siblings unless the failure is a core close"
+
+never = "`Task.detached`, `Task { }` outside `ScopePhase`, an unstructured `Task` in a domain type, and a task that outlives `shutdown()`"
+
+[rules]
+
+children_only = "`Task { }`, `async let` and `withTaskGroup` run inside the root or a caller's task; an `async let` is always awaited in the same scope"
+
+no_detached = "no `Task.detached`, no ad-hoc `Task` outside `ScopePhase`, no `Task` held by a domain object"
+
+no_thread = "no `Thread`, no `pthread_create`, no `OperationQueue` for business flow: the facade's tasks are the mechanism"
+
+no_task_in_value = "a value type, a record or a domain type never holds a `Task` or a `TaskGroup`"
+
+no_detached_work = "a fire-and-forget task must be a child of the root and named in the wiring, never a local `Task`"
+
+cancellation = "cooperative: `Task.isCancelled` or `try Task.checkCancellation()` in every loop, and a bounded wait around a platform call that can hang"
+
+exception = "`CancellationError` is rethrown; a platform error is caught at the adapter and becomes a `PortError`; the handler logs the rest"
+
+timeout = "a platform call has a bounded wait under `callbackTimeoutMillis`; a timeout is a `PortError`, not a crash"
+
+[bootstrap_phases]
+
+synchronous = ["ConfigPhase", "ObservabilityPhase", "ScopePhase", "ComponentsPhase"]
+
+asynchronous = ["KeychainPhase", "NativeLibraryPhase", "CorePhase"]
+
+rule = "`initialize(config:)` is `async throws`, awaits all seven phases in order, and publishes transitions on `SdkStateStream<SdkState>`"
+
+never = "`initialize(config:)` never blocks the main actor on the Keychain read or the core's `create`"
+
+[the_one_bridge]
+
+site = "the device-control adapter, when a future capability needs a synchronous answer"
+
+why = "the core calls the callback from a blocking thread; the work must hop to the main actor and return inside `callbackTimeoutMillis`"
+
+shape = "a `DispatchSemaphore` wait of `callbackTimeoutMillis - callbackMarginMillis`, on the adapter's own executor"
+
+never = "any other blocking wait; `DispatchQueue.main.sync` is never the shape"
+
+test = "test code may wait on an expectation; that is not production code"
+
+[decision_flow]
+
+tree = "is the task a child of the `ScopePhase` root? if not, it is a defect"
+
+cancel = "who cancels it? only `shutdown()` cancels the root, and a caller's cancellation cancels only that call"
+
+await = "does `shutdown()` await it? every child is awaited; a child that outlives shutdown is a leak"
+
+record = "write the answer in the type's documentation and name the child in the wiring"
+
+[translation]
+
+not_carried = "the Kotlin reference's Gradle module path and Hilt injection have no Swift equivalent; SwiftPM targets and constructor injection replace them, and this rule does not carry them over"
+
+[quick_check]
+
+check = '''
+✅ Is every task a child of the `ScopePhase` root?
+✅ Is `Task.detached` absent, and `Task { }` used only inside the tree?
+✅ Does `shutdown()` cancel and await every child, idempotently?
+✅ Is the one Core Audio callback the only thread the SDK does not own?
+✅ Does a cancelled call leave the run alive (L-29)?
+✅ Is the root named, and does a child failure reach `SdkLog` without a telemetry export?
+✅ Is a domain or value type free of a `Task` or a `TaskGroup`?
+'''
+
+[examples.bad]
+code = '''
+❌ Task.detached { await relay.publish(event) }
+❌ // a service starting work in an initialiser, before ScopePhase
+❌ func refresh() { Task { await core.syncNow() } }   // outside the tree
+❌ let task = Task.detached { await core.syncNow() }   // outside the tree
+❌ final class LoanState { let task: Task<Void, Never> }   // a value holding a task
+'''
+[examples.good]
+code = '''
+✅ // ScopePhase retains the root that consumes this relay.
+✅ func observe(
+✅     relay: CoreEventRelayService, callbackQueue: DispatchQueue?,
+✅     receive: @escaping @Sendable (CoreEventDto) async -> Void
+✅ ) -> SdkIsolation {
+✅     SdkIsolation(root: Task {
+✅         for await event in await relay.stream() { await receive(event) }
+✅     }, callback: callbackQueue)
+✅ }
+✅
+✅ func stop(_ isolation: SdkIsolation, core: any AgentCoreContract) async -> Result<Void, CoreError> {
+✅     isolation.root.cancel()
+✅     await isolation.root.value
+✅     return await core.shutdown()
+✅ }
+'''
+
+[examples.lending]
+code = '''
+✅ // The root consumes lending events until shutdown cancels it.
+✅ func observeLoans(
+✅     _ loans: any Loans, receive: @escaping @Sendable (LoanEvent) async -> Void
+✅ ) -> SdkIsolation {
+✅     SdkIsolation(root: Task {
+✅         for await event in loans.events { await receive(event) }
+✅     })
+✅ }
+✅
+✅ // The request awaits the public call. The core owns the renewal once it starts.
+✅ func renew(_ id: LoanId, days: Int, loans: any Loans) async throws -> Renewal {
+✅     try await loans.renew(id, days: days)
+✅ }
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."
+
+[task_kinds]
+
+request = "one `async` member awaiting its one core call; cancellation-aware through `withTaskCancellationHandler`"
+stream = "a collector-scoped iteration of an `SdkEventStream`; each `makeAsyncIterator` subscribes to the relay and unsubscribes when the iterator is dropped"
+run_to_completion = "`approveStep`, `denyStep`, `wipe` and `shutdown` finish on the core side even when the Swift call is abandoned (L-29)"
+background = "the audio pump, the connectivity monitor and the notification router; all children of the root"

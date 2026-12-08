@@ -1,0 +1,141 @@
+# ============================================================
+# DESIGN RULE: Borrowed views, Rust-owned buffers and id text
+# ============================================================
+# Path: c/include/{project}_core.h (generated), the `buffers` declaration group
+# Source: c-abi-contract.toml [strings_and_buffers], [error_detail];
+#         c-lib §4.1 buffers, §7.2 abi/buffers, §9 (security)
+
+[metadata]
+rule_id = "abi-buffers"
+layer = "abi"
+category = "buffers"
+severity = "error"
+applies_to = "abi"
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["_abi_layer_rules.toml"]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    "../_cross_cutting/memory-ownership.toml",
+    "../_cross_cutting/validation/utf8-strings.toml",
+    "../_cross_cutting/patterns/out-parameter.toml",
+]
+
+[rule]
+name = "Views in, Rust-owned buffers out, one zeroing free function"
+description = "Inputs are borrowed {ptr, len} views: {c_prefix}_str_t for UTF-8 text and {c_prefix}_bytes_t for raw bytes. Outputs of exported functions are Rust-owned {c_prefix}_buf_t buffers, released only by the zeroing {c_prefix}_buf_free; there is no caller-buffer two-call protocol in the ABI. {c_prefix}_error_detail_t carries two such buffers (code and field) and is released field by field. {c_prefix}_id_to_string renders an id's hyphenated uuid text into such a buffer. Static const char * is the one exception, for status_message."
+
+# ============================================================
+# HEADER CONTRACT
+# ============================================================
+
+[header_contract]
+text = '''
+typedef struct {c_prefix}_str_t {
+    const uint8_t *ptr;
+    size_t len;
+} {c_prefix}_str_t;
+
+typedef struct {c_prefix}_bytes_t {
+    const uint8_t *ptr;
+    size_t len;
+} {c_prefix}_bytes_t;
+
+typedef struct {c_prefix}_buf_t {
+    uint8_t *ptr;
+    size_t len;
+} {c_prefix}_buf_t;
+
+typedef struct {c_prefix}_error_detail_t {
+    {c_prefix}_buf_t code;
+    {c_prefix}_buf_t field;
+} {c_prefix}_error_detail_t;
+
+{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_buf_free({c_prefix}_buf_t *buf);
+
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_id_to_string(const {c_prefix}_id_t *id, {c_prefix}_buf_t *out);
+'''
+text_notes = "All four structs are pointer-bearing, so their sizes are width-relative: sizeof(_str_t) == sizeof(_bytes_t) == sizeof(_buf_t) == 2 * sizeof(size_t) and sizeof(_error_detail_t) == 4 * sizeof(size_t), asserted by test_layout.c."
+free_null = "buf_free(NULL) is a no-op, and a buffer whose ptr is NULL releases nothing (the zeroing leaves it NULL after the first call). A second free of the same non-NULL buffer is undefined; the host never frees twice (memory-ownership.toml)."
+
+# ============================================================
+# BUFFER RULES
+# ============================================================
+
+[buffer_rules]
+str_view = "{c_prefix}_str_t is a borrowed UTF-8 view: the host owns the bytes and keeps them valid for the duration of the call only. Rust validates UTF-8 and answers {C_PREFIX}_STATUS_INVALID_UTF8 with the field in last_error_detail. No NUL termination is assumed and no host strlen is needed."
+bytes_view = "{c_prefix}_bytes_t is the same layout with no UTF-8 guarantee: the database key in {c_prefix}_core_config_t, audio frames for push_frames, pixel buffers and the read_screen tree. It is never UTF-8-checked."
+buf_out = "{c_prefix}_buf_t is a Rust-allocated output of an exported function and is released only by {c_prefix}_buf_free. It has no capacity field: the library sizes it, the host reads ptr/len and frees it once."
+exact_length = "Because the struct carries a pointer and a length and nothing else, the allocation behind it is exactly len bytes: the library never hands out a buffer with spare capacity, since {ptr, len} could not describe that allocation to the function that releases it. An empty output is ptr = NULL with len = 0 and owns no allocation."
+free_zeroes = "{c_prefix}_buf_free zeroes ptr and len before it releases the allocation, so a transcript, a contact name or a credential copied into an output buffer does not survive the free (security-privacy, RS-8)."
+error_detail = "{c_prefix}_error_detail_t holds two buffers, code and field. Each is released with its own {c_prefix}_buf_free call after last_error_detail fills it; an empty field is a zeroed struct. Never free the struct itself."
+id_to_string = "`{c_prefix}_id_to_string(const {c_prefix}_id_t *id, {c_prefix}_buf_t *out)` writes the id's hyphenated uuid text into a Rust-owned buffer. It is the only text form of an id in the ABI; there is no length constant and no id-to-text struct. A NULL id or out answers {C_PREFIX}_STATUS_NULL_POINTER and writes nothing."
+out_only_on_ok = "Every out-parameter is written only on {C_PREFIX}_STATUS_OK: a failed id_to_string leaves *out untouched, and a failed last_error_detail leaves the caller's struct untouched."
+no_two_call = "No ABI function uses the caller-buffer two-call sizing protocol (call with a NULL buffer to learn the length). That protocol belongs to the deferred native layer, never to the ABI: the library owns the output buffer."
+static_text = "The only `const char *` in the ABI is {c_prefix}_status_message's return: static, immutable, NUL-terminated library text that the host never frees. Every other string is a view or a buffer."
+no_callback_buf = "No callback takes or fills a {c_prefix}_buf_t. A request/response callback answers through a host-owned view (abi/callbacks)."
+privacy = "A buffer that may hold user content carries `@note Privacy:` on the function that fills it; the buffer is zeroised by _buf_free and is never logged or copied into a status message."
+
+# ============================================================
+# RUST-SIDE REFERENCE (informative; owner rust-sdk)
+# ============================================================
+
+[rust_side_reference]
+owner = "rust-sdk"
+rule_ids = ["c-abi-conventions", "cabi-functions", "ffi-panic-safety", "build-profiles-and-size", "feature-flags"]
+shape = "views are `#[repr(C)] { ptr: *const u8, len: usize }`; a _buf_t out transfers an exact-length boxed slice: the bytes are converted with `Vec::into_boxed_slice()` (which drops any spare capacity) and released to the host with `Box::into_raw` as ptr and len, and an empty slice crosses as { NULL, 0 }; buf_free reconstructs the `Box<[u8]>` from ptr and len (`ptr::slice_from_raw_parts_mut` + `Box::from_raw`), zeroises it and drops it; id_to_string formats the hyphenated uuid through the kernel's id type"
+no_vec_rebuild = "buf_free never rebuilds a Vec<u8> with `Vec::from_raw_parts(ptr, len, len)`: a Vec with spare capacity was allocated with a layout of `capacity` bytes, and deallocating it with a layout of `len` bytes is undefined behaviour. The boxed slice makes len the whole allocation, so pointer and length are enough"
+zeroizing = "the zeroize step goes through shared-secrets-application on the Rust side (S-65, RS-8, L-83); c-lib only requires the observable behaviour: ptr and len are zero after the call"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ _str_t and _bytes_t are borrowed {ptr, len}; valid for the call only; no NUL assumption?
+✅ Every exported-function output is a Rust-owned _buf_t, released only by _buf_free?
+✅ _buf_free zeroes before releasing and is NULL-safe?
+✅ A _buf_t allocation is exactly len bytes (a boxed slice, never a Vec with spare capacity), so ptr and len are enough to release it?
+✅ _error_detail_t released field by field (code, field); never the struct?
+✅ id_to_string writes hyphenated uuid text; NULL id/out -> NULL_POINTER; out only on OK?
+✅ No caller-buffer two-call protocol, no callback _buf_t, no freeable const char *?
+✅ test_layout.c asserts the width-relative sizes and offsets?
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ the host renders an id's text, then frees the buffer; the struct is zeroed in place */
+{c_prefix}_id_t approval_id = {0};
+{c_prefix}_buf_t text = {0};
+{c_prefix}_status_t status = {c_prefix}_id_to_string(&approval_id, &text);
+if (status == {C_PREFIX}_STATUS_OK) {
+    // text.ptr/text.len hold the hyphenated uuid; copy if you keep it
+    {c_prefix}_buf_free(&text);                 // zeroes ptr and len before releasing
+}
+
+/* ✅ the error detail is two buffers, released one by one */
+{c_prefix}_error_detail_t detail = {0};
+if ({c_prefix}_last_error_detail(&detail) == {C_PREFIX}_STATUS_OK) {
+    {c_prefix}_buf_free(&detail.code);
+    {c_prefix}_buf_free(&detail.field);
+}
+
+/* ✅ a borrowed view in: the caller keeps the bytes valid for the call only */
+static const uint8_t request_json[] = "{\"kind\":\"print_book\"}";
+{c_prefix}_str_t request = {request_json, sizeof(request_json) - 1U};
+
+/* ❌ patterns the rule forbids */
+uint8_t *ptr = buf.ptr; free(ptr);              /* the host frees Rust memory            */
+{c_prefix}_buf_t out = {0};
+{c_prefix}_id_t run_id = {0};
+{c_prefix}_core_run_status(NULL, &run_id, &out); /* reading out after a failed call      */
+const char *status_text = {c_prefix}_status_message(0);
+free((void *)status_text);                      /* freeable static text                  */
+'''

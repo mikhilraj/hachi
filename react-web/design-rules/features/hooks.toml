@@ -1,0 +1,120 @@
+# ============================================================
+# DESIGN RULE: Feature mutation hooks
+# ============================================================
+# Path: apps/{app}/src/features/{feature}/hooks/ (react-web.md section 4.1, 10.5). One hook per
+# mutation: one api-client call, a key minted once per operation, the exact invalidations and the
+# ApiError returned for the container to translate.
+
+[metadata]
+rule_id = "feature-hooks"
+layer = "features"
+category = "hooks"
+severity = "error"
+applies_to = ["features"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the sdk's Rust code is rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "One mutation, one client call, one key, the exact invalidations"
+description = """
+A feature hook wraps useMutation around one api-client method. The Idempotency-Key is minted where
+the user acts and stored in the mutation's variables, so every retry and every re-render reuses
+it; the correlation id is minted with it. The mutation function makes one call and lets the
+ApiError through. onSuccess invalidates the exact entity keys the mutation changed and nothing
+else. retry is false: api-client owns the retry. The hook never reads a query, renders nothing and
+writes no token or response cache to storage.
+"""
+
+[cross_cutting]
+inherit_from = ["_features_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/layer-dependencies.toml",
+  "../api-client/idempotency.toml",
+  "../api-client/retries.toml",
+  "../api-client/errors.toml",
+]
+
+[hook_rules]
+one_mutation = "One hook calls one api-client method; a second mutation is a second hook."
+mint_at_action = "The key is minted in the event handler or the mutation's variables when the user submits, not inside mutationFn and not in render."
+same_key = "Every retry of the operation reuses the variables' key; a new key per attempt is a blocking finding."
+correlation = "The same operation carries one correlation id, minted with the key."
+path = "A parameterised route is filled with the api-client buildPath helper; a `.replace(\"{loan_id}\", ...)` in a hook is a finding."
+mutation_fn = "One call through the client getApiClient() returns: apiClient.request<T>({ path, method, body, correlationId, idempotencyKey, signal }); no try/catch that swallows, no hand-rolled timeout."
+invalidate_exact = "onSuccess invalidates loanQueryKeys.detail(id) and the list keys the change affects; a setQueryData replacement is allowed when it writes the mutation's own response."
+error = "The hook returns the ApiError; the container maps it through errorMessageId. A 409 IDEMPOTENCY_CONFLICT is a bug report and is never retried."
+no_query = "No useQuery and no direct query-cache read in a mutation hook; if onSuccess writes the mutation's response via setQueryData, validate it through the entity's exported parser rather than caching a raw DTO, and keep route-param parsing at the route boundary."
+no_storage = "No localStorage, sessionStorage, cookie or IndexedDB write of a token or response cache; the Session owns the token. The one named sessionStorage exception belongs to the staff OIDC redirect module, not to a feature hook."
+client_injection = "The hook reads the one ApiClient with getApiClient(); an imported client instance, a second construction or an apiClient passed down through props is a finding."
+retry_false = "retry: false; api-client retries 429, 503 and network loss for an idempotency-keyed POST."
+optimistic = "An optimistic update restores its snapshot on error; an optimistic write to a key the mutation does not own is a finding."
+
+[enforcement]
+test = "each hook test asserts one success with its invalidation, one 429 retried with the same key, one 409 not retried and one 401 UNAUTHENTICATED or TOKEN_EXPIRED whose onUnauthorized runs signOutNow."
+eslint = "react-hooks checks the dependency list; boundaries forbids an api-client import outside this package and a query hook inside features/*/hooks."
+review = "a hand-written retry, a new key per attempt, a broad invalidation or a swallowed error is blocking."
+
+[quick_check]
+check = """
+- Does the hook call exactly one api-client method?
+- Is the Idempotency-Key in the variables and reused by every retry?
+- Does the hook read the client through getApiClient, never an imported instance?
+- Is the correlation id minted with it?
+- Are the invalidated keys the ones the mutation changed?
+- Is retry false and the ApiError returned?
+"""
+
+[example]
+code = '''
+// apps/staff-console/src/features/takeover/hooks/useTakeOverLoan.ts
+export function useTakeOverLoan() {
+  const apiClient = getApiClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (variables: TakeOverLoanVariables) =>
+      apiClient.request<LoanResponse>({
+        path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
+        method: "POST",
+        body: variables.reason === undefined ? {} : { reason: variables.reason },
+        correlationId: variables.correlationId,
+        idempotencyKey: variables.idempotencyKey,
+      }),
+    retry: false,
+    onSuccess: (_task, variables) => {
+      void queryClient.invalidateQueries({ queryKey: loanQueryKeys.detail(variables.loanId) });
+      void queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() });
+    },
+  });
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.5",
+  "_features_layer_rules.toml",
+  "../api-client/idempotency.toml",
+  "../api-client/retries.toml",
+]
+do = [
+  "mint the key at the user action",
+  "invalidate the exact keys",
+  "return the ApiError",
+]
+never = [
+  "mint a new key on retry",
+  "call useQuery in a mutation hook",
+  "swallow or retry a 409",
+]

@@ -1,0 +1,136 @@
+# ============================================================
+# DESIGN RULE: the capture flow
+# ============================================================
+# Applies to the selection capture, the PageSelection value and the capture.send path
+# (browser-extension.md section 1, section 3.5, section 4.4; P4, P10, D39). Capture only what the
+# user selected, redact it before it leaves the browser and reconcile by cursor.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_cross_target/design-rules/security/redaction.toml
+# [redaction_points]; .code-generation-config/stack/_cross_target/design-rules/contracts/
+# wire-contract.toml; .code-generation-config/stack/_blueprints/browser-extension.md section 1,
+# section 3.5, section 4.4.
+
+[metadata]
+rule_id = "capture"
+layer = "content"
+category = "capture"
+severity = "error"
+applies_to = ["content", "injected", "background"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "Capture only a deliberate selection, redact it, then send it once"
+description = """
+Capture starts from a deliberate action in the injected panel or the popup, reads only the
+selection or the element the panel is mounted beside, builds a PageSelection with a length cap and
+a plain-text projection, redacts the text in the offscreen or background host, and sends one
+capture.send. The raw DOM never crosses the router. A lost response costs a cursor reconcile, not a
+second capture.
+"""
+
+[flow]
+1 = "the member selects text, opens the popup on a loan and starts capture.start; the background injects the content bundle into the active tab and sends it capture.mount"
+2 = "the content script reads only the selection, checks its length and builds a PageSelection"
+3 = "the injected UI shows the text and asks for confirmation"
+4 = "the background redacts the text through the wasm host; a failure refuses the send"
+5 = "the background sends capture.send with a correlation id and an Idempotency-Key"
+6 = "the popup shows the result; a lost response is reconciled by cursor on the next alarm or wake"
+
+[selection]
+type = "PageSelection: validated plain text, the page origin and a length at or below MAX_SELECTION_CHARS"
+projection = "plain text only; markup, a DOM node and an attribute never cross"
+cap = "a longer selection is rejected with a message id, not truncated silently"
+origin = "the page origin is checked against the allowlist before the selection is read"
+user_action = "the selection is read after the member acts, never on page load"
+no_crawl = "no page-wide read, no MutationObserver and no automatic capture"
+
+[redaction]
+point = "redaction point 1: in the browser before text leaves it"
+host = "the offscreen document on Chromium; the background page's RedactorClient on Firefox and Safari; redactText selects the host before it redacts, and both hosts check wasm_api_version against EXPECTED_WASM_API_VERSION before the first text"
+secrets = "a secret class becomes <SECRET> before the send"
+identifiers = "a loan identifier becomes a numbered placeholder; the map stays in the host's memory"
+fail_closed = "a redactor failure refuses the send; the composer shows an error with the reference id"
+
+[reconcile]
+schedule = "capture-reconcile every minute while a capture is pending and every fifteen minutes otherwise"
+idempotency = "the capture's Idempotency-Key is minted once and reused across retries"
+lost = "a lost response is refetched by cursor; it is never re-captured from the page"
+no_queue = "no durable offline mutation queue (section 11)"
+
+[rules]
+deliberate = "An automatic or page-load capture is blocking."
+selection_only = "A page-wide read is blocking; only the selected text or the element beside the panel is read."
+redact_first = "Unredacted text must never leave the browser (never reaching the wire, storage, logs or store listings); content sends the validated plain-text PageSelection to background via capture.send and background redacts it through the WASM host before sending — a wire send before redaction is blocking."
+one_send = "One logical capture is one capture.send with one Idempotency-Key; a retry reuses it."
+no_raw_dom = "The raw DOM never crosses the router; the PageSelection is the value."
+cap = "The length cap is enforced before the selection is copied."
+failure = "A redactor or transport failure refuses the send and shows a message id plus the reference id."
+
+[enforcement]
+test = "a capture test asserts the selection cap, the redaction-before-send order, the fail-closed path and the reconcile path"
+review = "an automatic capture, a page-wide read, an unredacted send, a second send for one capture or a raw DOM value is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]
+
+[quick_check]
+check = """
+- Does capture start from a deliberate action and read only the selection?
+- Is the selection capped and projected to plain text?
+- Is the text redacted before it leaves the browser?
+- Is one capture one capture.send with one Idempotency-Key?
+- Does a lost response reconcile by cursor instead of re-capturing?
+"""
+
+[example]
+code = '''
+// src/background/router/routeCaptureSend.ts: redactText picks the Chromium offscreen host or the
+// Firefox/Safari background RedactorClient; both run the wasm_api_version handshake first.
+export async function routeCaptureSend(
+  payload: CaptureSendRequest["payload"],
+  _context: SenderContext,
+): Promise<CaptureSendResponse> {
+  const redacted = await redactText(payload.text, payload.loanId);
+  return captureSender.send({ ...payload, text: redacted });
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 1, section 3.5 and section 4.4",
+  "design-rules/content/page-bridge.toml",
+  "design-rules/background/offscreen.toml",
+]
+do = [
+  "read only the selection after a deliberate action",
+  "build a capped plain-text PageSelection",
+  "redact and then send one capture.send"
+]
+never = [
+  "crawl the page or auto-capture",
+  "send unredacted text",
+  "capture twice for one logical operation",
+]

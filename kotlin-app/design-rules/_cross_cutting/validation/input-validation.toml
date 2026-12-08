@@ -1,0 +1,192 @@
+# ============================================================
+# CROSS-CUTTING RULE: Input Validation
+# ============================================================
+# Applies to: the three features with typed input: :feature:fines (top-up amount),
+# :feature:enrolment (the sign-in phone number and the login OTP) and :feature:readinglog
+# (daily limits and focus schedules).
+# Source: kotlin-app.md §4.1 (validation), §7.2 (validation/input-validation); DECISIONS D39;
+# _cross_target contracts/shared-vocabularies.toml, contracts/error-code-registry.toml.
+
+[metadata]
+rule_id = "input-validation"
+layer = "cross_cutting"
+category = "validation"
+severity = "error"
+applies_to = ["feature_presentation"]
+version = "1.0.0"
+
+[rule]
+name = "A stateless validator with a pure validate, over limits the SDK supplies"
+description = """
+Input validation is the app's own rule; a business rule is not. A validator is an `object
+{Name}Validator` with one pure `validate` that takes the typed input and every limit as a
+parameter and returns a sealed `ValidationResult`. It reads no resource, no preference, no SDK
+and no clock; the ViewModel decides when to call it and turns a failure into a UiText. Every limit
+comes from an SDK model or a kernel constant, so the app never owns a number the backend can
+change.
+"""
+
+# ============================================================
+# THE SHAPE
+# ============================================================
+
+[shape]
+form = "object {Name}Validator { fun validate(...): ValidationResult }"
+purity = "pure: the same inputs give the same result; no resource, no Context, no preference, no SDK call, no clock, no logging."
+result = "sealed interface ValidationResult { data object Valid; data class Invalid(val message: UiText) } with one message for the first rule that failed, rendered under its field."
+field_errors = "a field error is a UiText.Resource(R.string.<feature>_<field>_error_<reason>) or a UiText.Plain; the Screen renders it inline under the field."
+no_exceptions = "[named_exceptions] none: limits arrive from the SDK or the kernel; there is no app-side exception to the rule."
+limits = "the validator's parameters are the typed input plus the limits; the ViewModel passes the SDK model's values, never a default."
+
+[validators]
+list = [":feature:fines TopUpAmountValidator", ":feature:enrolment PhoneNumberValidator", ":feature:enrolment OtpCodeValidator", ":feature:readinglog AppLimitValidator", ":feature:readinglog FocusScheduleValidator"]
+top_up = "the raw decimal major-unit input is parsed to integer minor units via BigDecimal (exact 2-decimal-place scale, no floating point); the limits are TopUpLimits(minMinorUnits, maxMinorUnits, currency) from the SDK plan model, never a constant in the app, and MoneyFormatter formats the min/max Money values for bound error messages."
+phone = """
+the digits are checked against :sdk:kernel KernelConstants.MIN_PHONE_NUMBER_DIGITS and
+MAX_PHONE_NUMBER_DIGITS, imported and never repeated; the ViewModel wraps the value as a kernel
+PhoneNumber (E.164) and calls Account.signIn(phone)
+"""
+otp = """
+The length is the SDK's OTP_CODE_LENGTH (kotlin-sdk's drift-checked CoreConstants.kt projection of
+the core constant). The expiry and resend delay come from
+OtpChallenge(phone, correlationId, expiresAt, resendAfter). The resend countdown starts when
+signIn returns and is measured on a monotonic clock; Resend calls signIn(challenge.phone) and
+replaces the challenge. Expiry compares expiresAt with the device clock, because the core gives an
+absolute time. The challenge reaches OtpEntry through the sign-in graph's route-scoped shared
+ViewModel, never through saved state, and the code is never saved. The ViewModel passes the
+challenge and the kernel OtpCode to Account.verifyOtp(challenge, code); the app has no OTP-length
+literal.
+"""
+app_limit = "a daily limit is at least one minute and at most 24 hours, passed as DurationMillis parameters from the screen's model; no literal minute count."
+focus = "a focus schedule has a start before its end, at least one selected day and at least one blocked app; the day set and the app list are parameters."
+
+# ============================================================
+# WHEN VALIDATION RUNS
+# ============================================================
+
+[timing]
+submit = "Validate on submit: the ViewModel calls the validator, and a failure keeps the screen in its form state with the field errors."
+change = "Validate while typing only through a debounce in the ViewModel (e.g. 300 ms after the last keystroke); the validator itself has no timer."
+why = "A per-keystroke validation is noisy and expensive; a debounce in the ViewModel keeps the validator pure and the test deterministic."
+disabled = "The submit control is disabled only for an empty required field or an in-flight call, not for a value the validator has not seen yet."
+focus = "A failed submit moves focus to the first invalid field and announces its error (accessibility.toml)."
+
+# ============================================================
+# SECRETS
+# ============================================================
+
+[secrets]
+otp = """
+The login OTP is the one OTP field the app renders (D39); it goes only to
+Account.verifyOtp(challenge, code), is never logged, never put in saved state, never in an intent
+extra and never shown again after submit. The challenge reaches OtpEntry through the sign-in
+graph's route-scoped shared ViewModel, never through saved state, and the code is never saved.
+"""
+why = "An OTP is a secret class (redaction.toml); the tracker's OTP (LD-03) is read from the SDK and stays on its screen."
+no_pin = "The app renders no PIN field for a payment and validates none: payments happen in the payment app (the product's hand-off override under product/overrides/<target>/ [handoff], see stack/STACK.md)."
+phone = "The phone number is personal data: it is not logged, not shown back in full after submit, and not put in saved state beyond the form's own field."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+konsist = "the PlacementTest checks the validator shape: an object, one validate, resource IDs and kernel constants only, no Context or SDK surface."
+unit = "unit-tests.toml: every validator has a pure JVM test with the boundary values and the SDK-supplied limits as parameters; the locale is fixed."
+scan = "grep -rn 'OTP_CODE_LENGTH\\|MIN_PHONE_NUMBER_DIGITS\\|MAX_PHONE_NUMBER_DIGITS' android/feature --include=*.kt: the imports are the SDK's; a numeric literal beside them is a violation."
+scan_literal = "grep -rnE '[0-9]{4,}' android/feature/*/presentation/validation --include=*.kt: a digit run is a limit the SDK should own, unless it is a test value in src/test."
+saved_state = "grep -rn 'savedStateHandle\\[.*otp' android/feature --include=*.kt: must be empty."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this validation the app's, pure, and parameterised?"
+check = """
+✅ An object {Name}Validator with one pure validate returning a sealed ValidationResult
+✅ Every limit is a parameter from an SDK model or a kernel constant (KernelConstants, OTP_CODE_LENGTH)
+✅ Phone-number digits come from MIN/MAX_PHONE_NUMBER_DIGITS; the OTP length from OTP_CODE_LENGTH
+✅ No resource, Context, preference, SDK call, clock or log inside the validator
+✅ Field errors are UiText values in the UiState, rendered inline under the field
+✅ Validate on submit and on a debounce in the ViewModel, never inside the validator
+✅ The login OTP goes only to Account.verifyOtp(challenge, code): not logged, not saved,
+  not in an extra
+✅ Top-up and readinglog limits come from the models; no literal minute, pound or 4-6 digit constant
+❌ Never: a business rule in the app, a PIN field, an OTP-length literal, a validator that reads a resource
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// The OTP validator: the length is the SDK's constant; expiresAt is the core's absolute time,
+// compared with the device clock.
+internal object OtpCodeValidator {
+    fun validate(
+        code: String,
+        expiresAt: Timestamp,
+        now: Timestamp,
+    ): ValidationResult = when {
+        code.isBlank() -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_otp_error_required),
+        )
+        code.any { it !in '0'..'9' } -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_otp_error_digits),
+        )
+        code.length != CoreConstants.OTP_CODE_LENGTH -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_otp_error_length),
+        )
+        // The core gives an absolute time, so expiry is a device-clock comparison.
+        now.unixMillis >= expiresAt.unixMillis -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_otp_error_expired),
+        )
+        else -> ValidationResult.Valid
+    }
+}
+
+// The phone validator reads the kernel limits; it never repeats them.
+internal object PhoneNumberValidator {
+    fun validate(digits: String): ValidationResult = when {
+        digits.isBlank() -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_phone_error_required),
+        )
+        digits.any { it !in '0'..'9' } -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_phone_error_digits),
+        )
+        digits.length < KernelConstants.MIN_PHONE_NUMBER_DIGITS -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_phone_error_short),
+        )
+        digits.length > KernelConstants.MAX_PHONE_NUMBER_DIGITS -> ValidationResult.Invalid(
+            UiText.Resource(R.string.enrolment_phone_error_long),
+        )
+        else -> ValidationResult.Valid
+    }
+}
+
+// The ViewModel validates on submit and on a debounce; it owns the timing and the UiText.
+private fun onPhoneChanged(value: String) {
+    phoneDebounce?.cancel()
+    phoneDebounce = viewModelScope.launch {
+        delay(VALIDATION_DEBOUNCE_MS)
+        val error = when (val result = PhoneNumberValidator.validate(value)) {
+            ValidationResult.Valid -> null
+            is ValidationResult.Invalid -> result.message
+        }
+        uiState.update { it.copy(phone = value, phoneError = error) }
+    }
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]

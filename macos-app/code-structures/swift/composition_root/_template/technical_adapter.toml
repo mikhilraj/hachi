@@ -1,0 +1,370 @@
+# ============================================================
+# CODE STRUCTURE: technical adapter
+# ============================================================
+# The Swift shape of one category (macos-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example.
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.6, section 4.3,
+# section 4.5, section 6.4, section 7.3, section 8; folder-structures/composition_root/
+# app_shell.toml; design-rules/common/logging.toml; D27.
+
+[metadata]
+category = "technical_adapter"
+layer = "composition_root"
+description = """
+The three Platform adapters. SystemClock is the kernel Clock over Date and ContinuousClock. OSLogLogger
+is the debug Logger over os.Logger, one category per app area and the only os.Logger call site.
+SDKForwardingLogger is the release Logger: it maps every AppLogField to its kernel LogField key and
+forwards each field's kernel key and text through the injected `Diagnostics`. Each adapter implements
+one port and holds no logic of its own.
+"""
+swift_type = "struct implementing a kernel or app port"
+file_pattern = "SystemClock.swift, OSLogLogger.swift, SDKForwardingLogger.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+The port conformance first, the stored framework handle second, then the one method. The logger's
+field switch is one case per AppLogField, in the enum's order. A private helper follows the method
+that uses it.
+"""
+
+[template]
+access = "internal"
+name_pattern = "SystemClock, OSLogLogger, SDKForwardingLogger"
+mutability = "immutable"
+body = """
+nonisolated struct SystemClock: Clock {
+    func now() -> Timestamp {
+        Timestamp(unixMillis: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    func sleep(for duration: Duration) async throws {
+        try await Task.sleep(for: duration)
+    }
+}
+
+nonisolated struct OSLogLogger: {Project}CoreCommon.Logger {
+    private static let category = "app"
+
+    private let logger: os.Logger
+    private let subsystem: String
+
+    init(subsystem: String) {
+        self.subsystem = subsystem
+        self.logger = os.Logger(subsystem: subsystem, category: Self.category)
+    }
+
+    func log(_ event: LogEvents, _ fields: [AppLogField]) {
+        let message = fields.map(Self.describe).joined(separator: " ")
+        logger.debug("\\(event.rawValue, privacy: .public) \\(message, privacy: .public)")
+    }
+
+    private static func describe(_ field: AppLogField) -> String {
+        switch field {
+        case .correlationId(let id): "correlationId=\\(id)"
+        case .errorCode(let code): "errorCode=\\(code)"
+        case .sdkApiVersion(let value): "sdkApiVersion=\\(value)"
+        case .appVersion(let value): "appVersion=\\(value)"
+        case .route(let route): "route=\\(route)"
+        case .preferenceKey(let key): "preferenceKey=\\(key)"
+        case .capability(let capability): "capability=\\(capability)"
+        case .loginItemStatus(let status): "loginItemStatus=\\(status)"
+        case .notificationRoute(let route): "notificationRoute=\\(route)"
+        }
+    }
+}
+
+nonisolated struct SDKForwardingLogger: {Project}CoreCommon.Logger {
+    private let diagnostics: Diagnostics
+
+    init(diagnostics: Diagnostics) {
+        self.diagnostics = diagnostics
+    }
+
+    func log(_ event: LogEvents, _ fields: [AppLogField]) {
+        var mapped: [LogField: String] = [:]
+        for field in fields {
+            mapped[field.kernelKey] = Self.describe(field)
+        }
+        diagnostics.log(
+            HostLogEntry(
+                level: .info,
+                event: event.rawValue,
+                fields: mapped,
+            )
+        )
+    }
+
+    private static func describe(_ field: AppLogField) -> String {
+        switch field {
+        case .correlationId(let id): "\\(id)"
+        case .errorCode(let code): "\\(code)"
+        case .sdkApiVersion(let value): value
+        case .appVersion(let value): value
+        case .route(let route): route
+        case .preferenceKey(let key): key
+        case .capability(let capability): "\\(capability)"
+        case .loginItemStatus(let status): status
+        case .notificationRoute(let route): route
+        }
+    }
+}
+"""
+notes = """
+One adapter per port, one file. Each adapter is explicitly `nonisolated` so it conforms cleanly to
+nonisolated ports inside `{Project}AppShell`'s `.defaultIsolation(MainActor.self)` target.
+`OSLogLogger` is the only `os.Logger` call site; it writes a public event name and the typed fields,
+never a free-text message. `SDKForwardingLogger` is the release path: it aggregates every field into
+one `[LogField: String]` dictionary and emits one `HostLogEntry` per call through the injected
+`Diagnostics`, preserving empty-field events and dropping no field. `SystemClock` implements the
+kernel `Clock` over the system clock; a test injects `FakeClock` instead.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable"]
+notes = """
+Each adapter is a `Sendable` struct with an immutable framework handle. No `@MainActor`: an adapter
+may be called from any actor. No `@Observable`: an adapter is not view state. No property wrapper.
+`OSLogLogger`'s `os.Logger` is thread-safe; `SDKForwardingLogger` forwards synchronously.
+"""
+
+[properties]
+visibility = "internal"
+port = "each adapter implements exactly one port: Clock or Logger"
+handle = "the one framework value it wraps: a clock, an os.Logger or the SDK's Diagnostics instance"
+logic = "none: the adapter maps a value and calls one framework API"
+notes = """
+The adapter stores only its framework handle. It never stores a buffer, a queue or a cached log
+line. `OSLogLogger` stores its subsystem; `SDKForwardingLogger` stores the injected `Diagnostics`
+value; `SystemClock` stores nothing.
+"""
+
+[methods]
+constructor = "OSLogLogger(subsystem:) and SDKForwardingLogger(diagnostics:); SystemClock has no stored dependency"
+
+[[methods.common]]
+name = "log"
+visibility = "internal"
+signature = "func log(_ event: LogEvents, _ fields: [AppLogField])"
+returns = "Void"
+notes = "The one logging call; the debug adapter writes OSLog, the release adapter forwards the field's kernel key and text."
+
+[[methods.common]]
+name = "now"
+visibility = "internal"
+signature = "func now() -> Timestamp"
+returns = "the current instant"
+notes = "SystemClock's one Clock member; a test uses FakeClock instead."
+
+[[methods.common]]
+name = "sleep"
+visibility = "internal"
+signature = "func sleep(for duration: Duration) async throws"
+returns = "Void"
+notes = "SystemClock's sleep; a test uses FakeClock's advance instead."
+
+[dependency_injection]
+style = "constructor parameter for the subsystem and for the release adapter's Diagnostics"
+implementations = [
+    "the live app: OSLogLogger in Debug and SDKForwardingLogger in Release",
+    "a test: RecordingLogger",
+    "a test clock: FakeClock",
+]
+wiring = "AppDependencies chooses the logger per configuration; the shell passes it to each feature"
+notes = """
+The shell chooses the adapter; a feature receives the port and never an adapter type. A test passes
+`RecordingLogger` and asserts the typed fields. The clock is the kernel's port; `SystemClock` is the
+live one and `FakeClock` the test one.
+"""
+
+[concurrency]
+isolation = "nonisolated: an adapter may be called from any actor"
+cancellation = "the clock's sleep is cancellable; a log is fire-and-forget"
+sendable = "every adapter is Sendable"
+notes = """
+An adapter has no actor of its own. `OSLogLogger` relies on `os.Logger`'s thread safety;
+`SDKForwardingLogger` forwards a value; `SystemClock` wraps `Date` and `ContinuousClock`. None
+holds a continuation, and none awaits inside `log`.
+"""
+
+[imports]
+ordering = "alphabetical; Foundation and OSLog, then the SDK, then the first-party module"
+notes = """
+The debug adapter imports OSLog, the only file that may. The release adapter imports the SDK for
+`Diagnostics`; the kernel `LogField` arrives through the app's own `kernelKey`. Neither imports
+SwiftUI or a feature. `print`, `debugPrint`, `NSLog` and an `os_log` format string are findings
+anywhere else.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "import {Project}Sdk for Diagnostics; never SdkKernel, a submodule or a generated binding"
+oslog = "import OSLog in OSLogLogger.swift only"
+foundation = "Foundation for Date and Duration in SystemClock"
+first_party = "{Project}CoreCommon for Logger, AppLogField and LogEvents"
+forbidden = "SwiftUI, a feature, a second os.Logger site and a free-text log line"
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["file", "struct", "method", "property"]
+role = "technical_adapter"
+sections = [
+    "Purpose (minimum 60 words)",
+    "Implements (the one port and its members)",
+    "Isolation (the actor or thread-safety story)",
+    "Field Mapping (the release adapter's one case per field)",
+]
+notes = """
+`Implements` names the one port. `Isolation` states the thread-safety story. `Field Mapping` is
+required on `SDKForwardingLogger`: one line per AppLogField and its kernel key. The debug adapter's
+section names the one OSLog category and the public/private split.
+"""
+
+[shape]
+responsibility = "one framework behind one port"
+collaborators = "the port and the framework handle"
+forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
+state = "the framework handle only"
+error_handling = "a log never throws; a clock's sleep may throw CancellationError"
+test_double = "RecordingLogger and FakeClock"
+
+[testing]
+unit = "RecordingLoggerTests asserts the fields; ClockTests asserts the clock's now and sleep"
+snapshot = "not applicable"
+architecture = "FirewallTests checks framework and module import ownership"
+review = "a second os.Logger site or a free-text log line is a finding"
+
+[verification]
+architecture_test = "FirewallTests in {Project}ArchitectureTests"
+script = "macos/macos-app/scripts/check-boundaries.sh for an import edge"
+review = "a log line with a user value is a blocking finding"
+
+[test_expectations]
+files = [
+    "the release adapter maps every AppLogField to a kernel key",
+    "the debug adapter writes one category per app area",
+    "the clock's now and sleep are the system's, and a test uses FakeClock",
+]
+
+[edge_cases]
+cases = [
+    "a log call from a background task does not hop to the main actor",
+    "a field the kernel does not know does not compile",
+    "the release adapter forwards the correlation id in the clear, because it is not PII",
+    "the clock's sleep is cancellable",
+    "a second logger adapter is a finding",
+    "a log line is never built by string concatenation in a feature",
+]
+notes = """
+The most common defect is a feature calling `print` or building an OSLog message, which bypasses the
+closed field set. The second is a second clock, which makes a test time-dependent. Both are review
+findings.
+"""
+
+[examples]
+output_example = """
+//
+// # SDK Forwarding Logger
+// The release logger: every AppLogField through the SDK's Diagnostics.
+//
+// ## Provides
+// - `SDKForwardingLogger`: the release Logger adapter
+// - `SDKForwardingLogger.describe(_:)`: the AppLogField to text mapping
+//
+// ## Related Files
+// - `OSLogLogger.swift`: the debug adapter
+// - `../../{Project}CoreCommon/Logging/AppLogField.swift`: the closed field set
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: app shell
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: macOS Platform Lead
+// Related_tickets: N/A
+//
+import {Project}CoreCommon
+import {Project}Sdk
+
+/// The release logger.
+///
+/// Purpose: Forwards each app log field through the SDK's injected `Diagnostics`, so the release
+/// build writes no OSLog line and the fields stay typed. It maps every `AppLogField` to its kernel
+/// `LogField` key; the mapping is the fourth sanctioned SDK use.
+///
+/// Implements: `Logger.log(_:_:)`.
+///
+/// Isolation: synchronous and thread-safe; the focused `Diagnostics` value owns its queue.
+///
+/// Field Mapping: one case per `AppLogField`, in the enum's order; every `AppLogField` maps to a
+/// non-optional kernel `LogField` key, and `log(_:_:)` aggregates all fields into a single
+/// `HostLogEntry` call so no event or field is dropped or fragmented.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+nonisolated struct SDKForwardingLogger: {Project}CoreCommon.Logger {
+    private let diagnostics: Diagnostics
+
+    init(diagnostics: Diagnostics) {
+        self.diagnostics = diagnostics
+    }
+
+    func log(_ event: LogEvents, _ fields: [AppLogField]) {
+        var mapped: [LogField: String] = [:]
+        for field in fields {
+            mapped[field.kernelKey] = Self.describe(field)
+        }
+        diagnostics.log(
+            HostLogEntry(
+                level: .info,
+                event: event.rawValue,
+                fields: mapped,
+            )
+        )
+    }
+
+    /// The text for one app field; the kernel key is the field's own.
+    private static func describe(_ field: AppLogField) -> String {
+        switch field {
+        case .correlationId(let id): "\\(id)"
+        case .errorCode(let code): "\\(code)"
+        case .sdkApiVersion(let value): value
+        case .appVersion(let value): value
+        case .route(let route): route
+        case .preferenceKey(let key): key
+        case .capability(let capability): "\\(capability)"
+        case .loginItemStatus(let status): status
+        case .notificationRoute(let route): route
+        }
+    }
+}
+"""

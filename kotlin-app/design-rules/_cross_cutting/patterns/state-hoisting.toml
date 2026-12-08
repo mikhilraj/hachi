@@ -1,0 +1,191 @@
+# ============================================================
+# CROSS-CUTTING RULE: State Hoisting
+# ============================================================
+# Applies to: every composable that owns a value across recompositions, and to the one media
+# object the app holds.
+# Source: kotlin-app.md §3.1, §4.1 (components, screens, state), §5.2 (media3), §7.2
+# (state-hoisting); DECISIONS D35.
+
+[metadata]
+rule_id = "state-hoisting"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core"]
+version = "1.0.0"
+
+[rule]
+name = "State lives in the lowest common ancestor; a component takes a value and reports a change"
+description = """
+A Screen and a component are stateless by default: they take the value they render and a callback
+for a change. The state they would otherwise own lives in the lowest common ancestor that needs
+it: the ViewModel for anything a decision depends on, a remember{Name}State holder for a UI
+mechanism that several composables share, and rememberSaveable for text the user typed. Scroll
+position, an animation and a transient expanded flag may stay inside the composable that reads
+them. The one looper-bound object, the receipt player, lives in a presentation state holder
+pinned to the main thread and is never hidden behind a port.
+"""
+
+# ============================================================
+# WHERE A VALUE LIVES
+# ============================================================
+
+[placement]
+viewmodel = "the screen's UiState: everything the Screen renders that a decision depends on, and everything that must survive navigation or a configuration change."
+holder = "a remember{Name}State holder: a UI mechanism several composables share (a bottom sheet's state, a form's focus and scroll coordination, a player's controller)."
+remember_saveable = "text the user typed, a selected tab, a scroll position that must survive process death: rememberSaveable with a key from the module's constants."
+remember = "a value that must survive recomposition but not process death: a derived object, a remembered lambda, a Brush."
+local = "scroll position, an animation value, an expanded flag no other composable reads: remember inside the composable, or rememberScrollState/rememberLazyListState."
+never = ["a mutable value in a companion object", "a static cache", "a ViewModel-scoped value no screen reads", "the same value in two places"]
+
+[holder_rules]
+naming = "remember{Name}State() returns {Name}State; the holder is a plain class, not a ViewModel."
+scope = "the holder is remembered at the lowest common ancestor of its readers and passed down as a value plus callbacks."
+test = "a holder's logic is testable without Compose when it matters; a UI-only holder needs no unit test."
+no_sdk = "a holder never holds an SDK surface or makes an SDK call: it holds UI mechanism only."
+preview = "a preview passes a holder's default state; it does not construct a ViewModel."
+
+[text_input]
+rule = "A text field's value is rememberSaveable (or the UiState when the ViewModel validates it); it is never a bare remember."
+why = "A configuration change or process death would lose what the user typed; the saved value is the field's text, not a secret (security-and-privacy.toml [saved_state])."
+secret = "The login OTP field is the exception: its text is never saved (input-validation.toml [secrets]); it is a remember that does not survive, and the screen says so."
+
+[media_object]
+rule = "The media3 ExoPlayer lives in RecordingPlayerState, a presentation state holder created on the main thread and remembered in the Route; it is never behind a port, a repository or a ViewModel singleton."
+why = "ExoPlayer is looper-bound: constructing it off the main thread, or holding it past the screen, leaks a thread and a surface. The SDK supplies the playable reference; the holder owns the player's lifecycle."
+lifecycle = "The holder releases the player in a DisposableEffect keyed to the screen; a recomposition does not recreate it."
+owner = "the holder is :feature:receipts' (the module that declares media3-exoplayer); no other module imports the player."
+threading = "every player call happens on the main thread; the holder states that in its Threading comment."
+no_port = "there is no PlaybackPort, no AudioPlayer interface and no fake player: the test renders the Screen with a UiState and never starts playback."
+
+# ============================================================
+# COMPONENT PARAMETERS
+# ============================================================
+
+[parameters]
+order = "required data, modifier: Modifier = Modifier, optional slots, then callbacks last (a trailing content slot is the exception)."
+modifier = "the modifier is the second parameter and defaults to Modifier; a component applies the caller's modifier to its root and never nests another Modifier default inside."
+callback = "a callback is (T) -> Unit and named on{Noun}{Verb}; the component calls it, it does not own the state behind it."
+slot = "a variation between two users is a slot ((@Composable () -> Unit)?) or a parameter, never a Boolean per feature and never a feature check inside a shared component."
+default = "a default value is a preview-friendly sample, never a production default that hides a missing argument."
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+
+[anti_patterns]
+state_in_component = "a component owning the value its caller also needs: hoist it to the caller and pass it down."
+hoist_too_far = "putting a screen-only value in the ViewModel because 'state belongs in the ViewModel': a scroll position is not a decision."
+two_sources = "the same value in the UiState and in a remember: one of them goes stale."
+remember_key = "remember without a key for a value that depends on a parameter: it keeps the first value forever."
+holder_as_viewmodel = "a state holder that calls a surface or launches a coroutine: that is a ViewModel's job."
+player_in_viewmodel = "ExoPlayer held by a ViewModel: it outlives the screen's surface and leaks."
+save_secret = "rememberSaveable on an OTP or a token: the saved state is not a secret store."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+konsist = "the PlacementTest checks that a Screen has no mutable state parameter and that a media3 import exists only in RecordingPlayerState and its preview."
+compose_lints = "flags a remember without a key in a parameterised composable, and a Modifier default that is not the second parameter."
+ui_tests = "a Screen test passes values and asserts the callbacks; a holder test exercises its own logic without Compose where it matters."
+scan = "grep -rn 'remember {' android/feature --include=*.kt: each hit is reviewed against [placement]; a value that depends on a parameter needs a key."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Who should own this value?"
+check = """
+✅ Screen and components are stateless: a value in, a callback out
+✅ A value a decision depends on -> the ViewModel's UiState
+✅ A UI mechanism several composables share -> a remember{Name}State holder
+✅ Text the user typed -> rememberSaveable (except the login OTP, which is never saved)
+✅ Scroll, animation and a transient expanded flag may stay local
+✅ Parameters: data, modifier, slots, callbacks last; a difference is a slot, not a flag
+✅ ExoPlayer lives in RecordingPlayerState on the main thread, released in a DisposableEffect, never behind a port
+❌ Never: a value in a companion, the same value in two places, a remember without a key on a parameter,
+   a state holder that calls the SDK, a player in a ViewModel
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// A stateless component: the value and the callback come from its caller.
+@Composable
+internal fun TopUpAmountField(
+    amount: String,
+    error: UiText?,
+    onAmountChanged: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = amount,
+            onValueChange = onAmountChanged,
+            label = { Text(stringResource(R.string.fines_top_up_amount_label)) },
+            isError = error != null,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (error != null) {
+            Text(
+                text = error.asString(),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+// A UI-only holder: the sheet's mechanism, shared by the sheet and its trigger.
+@Stable
+internal class TopUpSheetState internal constructor(initialOpen: Boolean) {
+    var isOpen by mutableStateOf(initialOpen)
+        private set
+    fun open() { isOpen = true }
+    fun close() { isOpen = false }
+}
+
+@Composable
+internal fun rememberTopUpSheetState(initialOpen: Boolean = false): TopUpSheetState =
+    remember(initialOpen) { TopUpSheetState(initialOpen) }
+
+// The Route remembers the holder at the ancestor of its readers and passes it down.
+@Composable
+internal fun LoansRoute(viewModel: LoansViewModel = hiltViewModel()) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val sheetState = rememberTopUpSheetState()
+    LoansScreen(state = state, sheetState = sheetState, onEvent = viewModel::onEvent)
+}
+
+// The player: a holder on the main thread, released with the screen, never behind a port.
+@Stable
+internal class RecordingPlayerState internal constructor(private val player: ExoPlayer) {
+    fun play(url: String) { player.setMediaItem(MediaItem.fromUri(url)); player.play() }
+    fun release() { player.release() }
+}
+
+@Composable
+internal fun rememberRecordingPlayerState(): RecordingPlayerState {
+    val context = LocalContext.current
+    val holder = remember { RecordingPlayerState(ExoPlayer.Builder(context).build()) }
+    DisposableEffect(holder) { onDispose { holder.release() } }
+    return holder
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]

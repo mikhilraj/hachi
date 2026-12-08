@@ -1,0 +1,261 @@
+# ============================================================
+# CROSS-CUTTING RULE: Bounds Checking
+# ============================================================
+# Applies to: native (c/src/, deferred behind the admission gate)
+# Source: c-lib §4.2 support, §7.2 bounds-checking, §7.8, §10 L-82; c-abi-contract's
+# hand-written-C section and the native layer's no-pointer-arithmetic rule.
+# Status: the config exists NOW (L-82 amended 5th-Nov-2026). Native CODE (c/src,
+# shared-native-infrastructure,
+#         the actual .clang-tidy, the actual cflags_fuzz.txt) is still deferred to the first
+#         hot-path admission.
+# Rule: every index and every length is proven in range before the first byte is read.
+
+[metadata]
+rule_id = "bounds-checking"
+category = "validation"
+severity = "error"
+applies_to = ["native"]
+version = "1.0.0"
+
+[rule]
+name = "Every index bounded by a validated length, every size through the checked helpers"
+description = """
+A native function proves every length and every index before it reads or writes. The entry
+block validates the lengths against their limits and against each other; a size computed from
+them goes through `{c_prefix}_native_checked_add_size` or
+`{c_prefix}_native_checked_mul_size`, which answer `{C_PREFIX}_NATIVE_STATUS_OVERFLOW`
+instead of wrapping. Every loop iterates an already-validated `len`, never a value read from
+the payload, and no pointer arithmetic walks past `ptr + len`. A span is constructed with a
+NULL pointer only when the length is zero. A refused length returns
+`{C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT` or `OVERFLOW` before any access; there is no
+partial read and no write on refusal. A `// Bounds:` line shows the arithmetic where it is not
+obvious from the entry checks.
+"""
+
+[cross_cutting]
+must_read = [
+    "../validation/argument-validation.toml",
+    "../type-system/fixed-width-types.toml",
+    "../error-handling/native-status.toml",
+    "../patterns/caller-allocated-state.toml",
+]
+
+[status]
+config = "exists NOW: L-82 was amended on 5th-Nov-2026, so this rule is part of the generated config"
+code = "still deferred to the first hot-path admission: c/src/, shared-native-infrastructure, the actual .clang-tidy and the actual cflags_fuzz.txt are created then (organization/hot-path-admission.toml)"
+
+# ============================================================
+# VALIDATED LENGTHS
+# ============================================================
+
+[validated_lengths]
+entry = "every length is validated once, at entry, before the first access: non-zero where the call requires data, at most its limit, and consistent with the other lengths of the call"
+limit = "the limit is a feature constant (c/src/{feature}/{c_prefix}_native_{feature}_constants.h), never a literal in the unit"
+index = "an index is checked against its validated len before use: `if (index >= len) return INVALID_ARGUMENT;`"
+no_negative = "a length is size_t, so it is never negative; a signed value from a parameter struct is cast to size_t only after a range check that proves it non-negative"
+element_size = "a byte length is elements * element size, computed with the checked helper; the element count is validated before the multiplication"
+cross_length = "two lengths that must agree are compared before the loop: a frame count and a sample count are consistent, or the call is refused"
+empty = "len == 0 is legal only where the contract says so; the function then reads nothing and returns OK or INVALID_ARGUMENT as its contract states"
+
+# ============================================================
+# CHECKED ARITHMETIC
+# ============================================================
+
+[checked_arithmetic]
+rule = "a size, an offset or a byte count is computed with a checked helper before it is used; plain + and * are reserved for values already proven inside a validated bound"
+overflow_result = "the helper returns {C_PREFIX}_NATIVE_STATUS_OVERFLOW and writes nothing to its out; the caller returns that status unchanged"
+add = "{C_PREFIX}_NATIVE_INLINE {C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_checked_add_size(size_t a, size_t b, size_t *out): b > SIZE_MAX - a is OVERFLOW, otherwise *out = a + b and OK; a NULL out is INVALID_ARGUMENT"
+mul = "{C_PREFIX}_NATIVE_INLINE {C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_checked_mul_size(size_t a, size_t b, size_t *out): a != 0U && b > SIZE_MAX / a is OVERFLOW, otherwise *out = a * b and OK; a NULL out is INVALID_ARGUMENT"
+casts = "{c_prefix}_native_sat_i16 and {c_prefix}_native_sat_i32 saturate an intermediate that is deliberately clamped, and are named sat_ so the clamp is visible; they never hide an unchecked size, and no size or index is held in a float or a double"
+no_wrap = "the helper checks before it multiplies or adds, so the unsigned wrap never happens and the sanitizer sees no overflow"
+support = "the helpers are the static inline functions of c/src/common/{c_prefix}_native_checked.h; they are the only arithmetic helpers of the layer"
+
+# ============================================================
+# POINTERS AND LOOPS
+# ============================================================
+
+[pointer_arithmetic]
+rule = "pointer arithmetic stays inside the span it walks: an offset is below the validated len, so `ptr + offset` is at most `ptr + len`, never past it"
+one_past_end = "the one-past-the-end pointer is formed only for comparison if at all; it is never dereferenced"
+no_integer = "no cast between a pointer and an integer, no uintptr_t arithmetic and no pointer comparison across objects"
+no_walk = "a pointer is never advanced without a matching bound; a loop advances an index, not the pointer, when the index is also needed for a bounds check"
+typed = "a typed span carries its element count because its element size is known: `_i16_span_t`, `_f32_span_t`; a byte span carries bytes"
+
+[loops]
+rule = "every loop iterates an already-validated len; the bound is a parameter or a constant proven at entry, never a value read from the payload inside the loop"
+induction = "the index starts at 0 and increments by one while `i < len`; no other increment without a `// Bounds:` line"
+no_mutation = "the loop does not change the bound it tests or the span it walks"
+nested = "a nested loop's product is checked with _checked_mul_size before the outer loop starts"
+
+# ============================================================
+# CASTS
+# ============================================================
+
+[casts]
+rule = "every conversion is explicit and in range; -Wconversion and -Wsign-conversion are errors"
+narrowing = "a size_t narrowed to uint16_t or uint32_t is checked against that type's maximum first"
+sign = "an int32_t used as a length is checked non-negative before the cast to size_t"
+float = "an int16_t sample cast to float, or a float cast back, is explicit; no double appears in a length computation"
+
+# ============================================================
+# SPAN CONSTRUCTORS
+# ============================================================
+
+[spans]
+constructor = "a span constructor validates ptr/len at the construction site: it is called only with the pair the entry block proved, NULL only when len == 0, and it is never replaced by assigning ptr and len at the call site"
+null_rule = "the construction site validates ptr/len: ptr == NULL is legal only when len == 0, and NULL with a positive len is INVALID_ARGUMENT before the constructor runs"
+validates = "the constructor copies the validated pair and checks nothing itself (span.h depends only on compiler.h along the intra-common DAG and carries no status type); the entry block owns the check, and the constructor's @pre states it"
+no_read = "constructing a span reads no byte of the buffer"
+
+# ============================================================
+# REFUSALS
+# ============================================================
+
+[refusals]
+invalid = "a length over its limit, an index at or past its bound, a length that contradicts another, or a NULL-with-len span is {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT"
+overflow = "a size computation that would wrap is {C_PREFIX}_NATIVE_STATUS_OVERFLOW, with no out written"
+before_access = "the refusal happens before the first read or write: a refused call never reads out of bounds, not even one byte"
+no_clamp = "a length that is too large is refused, never silently clamped: a clamp hides the caller's bug and changes the arithmetic the contract states"
+
+[comments]
+prefix = "// Bounds:"
+when = "where the arithmetic is not obvious from the entry checks: an inner index, a nested product, a pointer offset"
+shape = "`// Bounds: base <= total - frame_samples <= out_samples, so base + sample < total`"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is every index bounded and every size checked before the first access?"
+check = """
+✅ every length is validated at entry against its limit and against the other lengths of the call
+✅ every index is checked against its validated len before use
+✅ every size, offset and byte count goes through _checked_add_size or _checked_mul_size
+✅ a wrapped computation returns OVERFLOW and writes nothing
+✅ every loop iterates an already-validated len and does not change its bound
+✅ no pointer arithmetic past ptr + len; a span constructor accepts NULL only for len == 0
+✅ a refused length returns INVALID_ARGUMENT or OVERFLOW before any read or write
+✅ casts are explicit and range-checked; a // Bounds: line shows the arithmetic
+❌ an index read from the payload used as a loop bound
+❌ an unchecked a * b or a + b feeding a memcpy or a loop
+❌ a clamp that hides a too-large length
+"""
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ c/src/common/{c_prefix}_native_checked.h: overflow is a status, never a wrap. */
+/**
+ * @file {c_prefix}_native_checked.h
+ *
+ * @brief Checked size arithmetic helpers for the native layer.
+ *
+ * @note Layer: native
+ * @note Module: support
+ * @note Team: {team_name}
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+#include "common/{c_prefix}_native_compiler.h"
+#include "common/{c_prefix}_native_status.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+{C_PREFIX}_NATIVE_INLINE {C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t
+{c_prefix}_native_checked_mul_size(size_t a, size_t b, size_t *out) {
+    if (out == NULL) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (a != 0U && b > (SIZE_MAX / a)) {
+        return {C_PREFIX}_NATIVE_STATUS_OVERFLOW;
+    }
+    *out = a * b;
+    return {C_PREFIX}_NATIVE_STATUS_OK;
+}
+
+/* ✅ c/src/{feature}/{c_prefix}_native_{feature}_mix.c: validate, then loop a proven length. */
+#include "{feature}/{c_prefix}_native_{feature}.h"
+
+#include "{feature}/{c_prefix}_native_{feature}_constants.h"
+
+#include "common/{c_prefix}_native_checked.h"
+#include "common/{c_prefix}_native_status.h"
+
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_mix_frames(
+    const int16_t *frames, size_t frame_count, size_t frame_samples,
+    int16_t *out, size_t out_samples) {
+    size_t total = 0U;
+
+    if (frames == NULL || out == NULL) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (frame_samples == 0U ||
+        frame_samples > {C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if ({c_prefix}_native_checked_mul_size(frame_count, frame_samples, &total) !=
+        {C_PREFIX}_NATIVE_STATUS_OK) {
+        return {C_PREFIX}_NATIVE_STATUS_OVERFLOW;
+    }
+    if (total > out_samples) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;   // refused before any read
+    }
+
+    for (size_t frame = 0U; frame < frame_count; ++frame) {
+        size_t base = 0U;
+        if ({c_prefix}_native_checked_mul_size(frame, frame_samples, &base) !=
+            {C_PREFIX}_NATIVE_STATUS_OK) {
+            return {C_PREFIX}_NATIVE_STATUS_OVERFLOW;
+        }
+        for (size_t sample = 0U; sample < frame_samples; ++sample) {
+            // Bounds: base <= total - frame_samples, so base + sample < total <= out_samples.
+            out[base + sample] = frames[base + sample];
+        }
+    }
+    return {C_PREFIX}_NATIVE_STATUS_OK;
+}
+
+/* ✅ a refusal before the read: index is proven below len first. */
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_read_sample(
+    const int16_t *frames, size_t len, size_t index, int16_t *out) {
+    if (frames == NULL || out == NULL) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (index >= len) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    *out = frames[index];
+    return {C_PREFIX}_NATIVE_STATUS_OK;
+}
+
+/* ✅ a span is formed only after the NULL rule is proven; the constructor copies the pair. */
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_push(
+    const uint8_t *ptr, size_t len, void *state) {
+    if (state == NULL) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    if (ptr == NULL && len != 0U) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    {c_prefix}_native_span_t span = {c_prefix}_native_span_make(ptr, len);
+    return {c_prefix}_native_{feature}_consume(state, span);
+}
+
+/* ❌ an unchecked product, an unvalidated bound, an unchecked index and a clamp. */
+size_t bytes = frame_count * frame_samples;              /* may wrap */
+for (size_t i = 0U; i < payload_count; ++i) { ... }      /* payload_count unvalidated */
+int16_t sample = frames[index];                          /* index never checked */
+const int16_t *end = frames + frames_len + 1U;           /* past the span */
+frame_samples = {C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES;  /* hides a bad input */
+'''

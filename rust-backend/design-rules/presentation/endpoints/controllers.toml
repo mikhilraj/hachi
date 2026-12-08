@@ -1,0 +1,86 @@
+# ============================================================
+# DESIGN RULE: Controllers
+# ============================================================
+# Path: crates/{module}/presentation/src/endpoints/controllers/
+# Shared path: crates/shared/{module}/presentation/src/endpoints/controllers/
+
+[metadata]
+rule_id = "controllers"
+layer = "presentation"
+category = "endpoints"
+subcategory = "controllers"
+
+[cross_cutting]
+inherit_from = ["../_presentation_layer_rules.toml"]
+
+[controller_rules]
+thin_controllers = "Convert request → call service → convert response"
+no_business_logic = "All business logic in domain/application"
+inject_services = "Inject application services"
+handle_errors = "Return Result<_, ApiError> (crate::responses::errors::ApiError); ? converts Vec<ValidationError> / ValidationError and ApplicationError through ApiError's From impls, which own the status mapping"
+path_ids = "Parse path ids with shared_id_application::parse into {Name}Id::from_bytes ({Name}Id imported from {module}_application::dtos, never *_domain; S-65); a malformed id is ValidationError::new(FIELD_ID, MSG_INVALID_ID) (400)"
+requests_from_requests_folder = "Request DTOs come from crate::requests ({Name}Request); do not define them in controller files"
+framework_via_owner = "axum types come from shared_web_presentation::axum, never axum directly"
+client_wire_responses = "A client route returns Json<ApiResponse<W>> with W a wire response type of shared-api-presentation or the module's wrapper over one (crate::responses::responses), never an application DTO: LoanResponse for a single loan, LoanListResponse for one cursor page, ApprovalResponse, RecordingResponse, and so on (L-138's 404 boundary included)"
+authenticated_user = "Every client handler that reads or writes a user-owned row (a loan, an approval, a recording or any row a user owns) takes AuthenticatedUser and passes its UserId into the query; a row the caller does not own answers that resource's not-found code (404), never 403 (L-138). The handler is registered under the auth middleware, so a missing principal never reaches it"
+route_constants = "Client routes are registered from the wire crate's PATH_* constants (the loan-list, loan-detail and loan-return rows of product/contracts/wire-routes.toml [paths], ...); a literal such as /api/v1/users never appears in a controller, handler or router. The wire's real client paths are the contract, so an example route is one of them"
+
+[quick_check]
+check = """
+✅ Just conversion and delegation?
+✅ Calls application service?
+✅ Returns Result<_, ApiError> and converts with ? (no manual status codes)?
+✅ No business rules?
+✅ Request type imported from crate::requests?
+"""
+
+[example]
+code = """
+// crates/{module}/presentation/src/endpoints/controllers/loan_controller.rs
+// Routes: POST PATH_LOANS and GET PATH_LOAN (the wire crate's constants, never a literal).
+use std::sync::Arc;
+
+use lending_application::dtos::LoanId;
+use lending_application::errors::ValidationError;
+use lending_application::orchestration::services::LoanApplicationService;
+use shared_api_presentation::responses::ApiResponse;
+use shared_web_presentation::axum::Json;
+use shared_web_presentation::axum::extract::{Path, State, rejection::JsonRejection};
+use shared_web_presentation::axum::http::StatusCode;
+
+use crate::constants::{FIELD_LOAN_ID, MSG_INVALID_ID};
+use crate::extractors::AuthenticatedUser;
+use crate::requests::CreateLoanRequest;
+use crate::responses::errors::ApiError;
+use crate::responses::responses::LoanResponse;
+
+pub async fn create_loan(
+    State(service): State<Arc<LoanApplicationService>>,
+    user: AuthenticatedUser,
+    body: Result<Json<CreateLoanRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
+    let Json(request) = body?;
+    // ✅ Convert (Vec<ValidationError> → 400); the owner is the principal
+    let command = request.into_command(user.user_id())?;
+    // ✅ Delegate (ApplicationError → ApiError); the service returns the complete LoanDto
+    let loan = service.create_loan(command).await?;
+    // ✅ Project it into the wire LoanResponse inside the one envelope
+    Ok((
+        StatusCode::CREATED,
+        Json(ApiResponse::success(LoanResponse::from(loan))),
+    ))
+}
+
+pub async fn get_loan(
+    State(service): State<Arc<LoanApplicationService>>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<LoanResponse>>, ApiError> {
+    let loan_id = shared_id_application::parse(&id)
+        .map(LoanId::from_bytes)
+        .map_err(|_| ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID))?; // ✅ bad id → 400
+    // ✅ The repository filters by this UserId; a row the caller does not own is 404
+    let loan = service.get_loan(user.user_id(), loan_id).await?;
+    Ok(Json(ApiResponse::success(LoanResponse::from(loan))))
+}
+"""

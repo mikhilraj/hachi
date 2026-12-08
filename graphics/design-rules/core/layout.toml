@@ -1,0 +1,109 @@
+# ============================================================
+# DESIGN RULE: Pure layout and label anchors
+# ============================================================
+# Applies to: graphics-domain layout/ (graphics.md §4.1, §10.1). HeatmapLayout, UsageRingsLayout,
+# FineStripLayout and LabelAnchor: the visual's geometry, computed from plain numbers.
+# Source: graphics.md §10.1, §1 (text never drawn), D7.
+
+[metadata]
+rule_id = "layout"
+layer = "core"
+category = "layout"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+
+[rule]
+name = "Layout is a pure function from plain data to nodes and label anchors"
+description = """
+A layout takes plain data (a &[f32] series, row and column counts, a SurfaceSize) and writes nodes
+into a SceneBuilder; it returns LabelAnchor { id: u32, x, y, align } values for the host's text
+overlay. It draws no text, reads no clock, allocates no GPU resource and is deterministic for equal
+inputs. The three layouts of the feature vocabulary are HeatmapLayout (the borrow-and-return
+feature's 7x24 borrowing heatmap), UsageRingsLayout (one usage ring per series value) and
+FineStripLayout (a fine-amount comparison strip).
+"""
+
+[layouts]
+heatmap = "7 rows (days) x 24 columns (hours) of Rect cells with a gap and a corner radius; the colour of each cell comes from the host's resolved value series; returns one anchor per row label and one per column label"
+usage_rings = "One ring per series value, swept from the top clockwise by the value fraction; returns one anchor per ring for the percentage label and one for its name"
+fine_strip = "One bar or marker per fine on a shared axis; returns one anchor per fine for its amount and one for its status label"
+anchor = "LabelAnchor { id: u32, x: f32, y: f32, align: Align } in physical pixels; the id is the caller's series index, and the host maps it to text, semantics and the accessible table"
+
+[rules]
+pure = "A layout takes every input as an argument and holds no state; a second call with equal inputs writes equal nodes"
+surface = "SurfaceSize is physical pixels and the current rotation; a layout never reads a display density or a safe-area inset"
+caps = "A layout checks the builder's caps through the builder's own errors; it never allocates a second scene"
+no_text = "No string, font, glyph, locale or text run appears in a layout; the anchor is the only text-related output (L-154)"
+name = "A layout is named after the visual (HeatmapLayout), never after a feature screen; the feature cites the layout"
+new_layout = "A new visual adds a layout module, a comment-structure entry and the golden scene in one change; it never grows a flag inside an existing layout"
+
+[enforcement]
+tests = "a layout test asserts the node count, the anchor count and a snapshot of the resulting scene for a fixed input (§15.1)"
+goldens = "the borrowing heatmap and the usage rings are registered golden scenes; a layout change that moves a pixel fails the golden until blessed and reviewed (§15.2)"
+no_inline = "a spacing, gap or radius value IS a layout value: it comes from the host's arguments or a named constant in the layout module, never a literal at the call site"
+
+[quick_check]
+check = """
+- Is the layout a pure function of its arguments?
+- Does it return one anchor per label and draw no text?
+- Does it use physical pixels only, with no density or safe-area read?
+- Does a new layout come with its test and golden scene?
+- Is a spacing value an argument or a named constant, not a call-site literal?
+"""
+
+[example]
+code = '''
+/// The usage rings of the renewals screen: one ring per usage fraction, filled with the host's
+/// gradient stops and laid out on the surface.
+pub struct UsageRingsLayout<'a> {
+    values: &'a [f32],
+    stops: &'a [(f32, [f32; 4])],
+    surface: SurfaceSize,
+}
+
+impl UsageRingsLayout<'_> {
+    /// Adds one ring path per value to `builder` and returns their label anchors; every ring's
+    /// geometry and gradient is checked before the first one is added.
+    pub fn write(&self, builder: &mut SceneBuilder) -> Result<Vec<LabelAnchor>, CoreError> {
+        let count = self.values.len();
+        let (inner, outer) = ring_radii(count, self.surface);
+        let mut rings = Vec::with_capacity(count);
+        for (index, fraction) in self.values.iter().enumerate() {
+            let centre = ring_centre(index, count, self.surface);
+            // Real geometry from the inputs, and the host's premultiplied stops checked (two to
+            // MAX_GRADIENT_STOPS) along two distinct end points.
+            let path = PathData::ring(centre, inner, outer, *fraction)?;
+            let line = ([centre[0], centre[1] - outer], [centre[0], centre[1] + outer]);
+            let paint = Paint::linear(Gradient::new(self.stops.to_vec(), line.0, line.1)?);
+            let id = u32::try_from(index)
+                .map_err(|_| CoreError::LimitExceeded { cap: "MAX_NODES" })?;
+            let anchor = LabelAnchor { id, x: centre[0], y: centre[1], align: Align::Centre };
+            rings.push((path, paint, anchor));
+        }
+        let mut anchors = Vec::with_capacity(count);
+        for (path, paint, anchor) in rings {
+            builder.add(None, NodeKind::Path(path), paint, Transform2d::IDENTITY)?;
+            anchors.push(anchor);
+        }
+        Ok(anchors)
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §10.1 and §1",
+  "design-rules/core/scene.toml",
+  "design-rules/_cross_cutting/no-inline-literals.toml",
+]
+do = [
+  "take every input as an argument and return the anchors",
+  "name the layout after the visual",
+  "add its test and golden scene with it",
+]
+never = [
+  "draw text or ship a font",
+  "read a display density or a locale",
+  "add a flag that switches between two visuals in one layout",
+]

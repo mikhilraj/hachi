@@ -1,0 +1,656 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "handlers"
+layer = "application"
+description = "Command and query handlers: one {Message}Handler per command and query, with no exceptions; ExecuteStepHandler runs one observe-decide-act iteration and DecideApprovalHandler is the one approval path"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One handler per file: orchestration/handlers/{handler_name}_handler.rs ->
+# {Message}Handler, re-exported from orchestration/handlers/mod.rs. Every
+# command and query has exactly one handler; the rule has no exceptions.
+name_pattern = "{Message}Handler"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# A handler holds its dependencies and no state; Clone lets the wiring share
+# it. No serde: a handler never crosses the FFI.
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({dependencies}) -> Self"
+description = "Stores the dependencies the wiring chose; no I/O and no validation"
+
+[[methods.common]]
+name = "handle"
+visibility = "pub"
+signature = "pub async fn handle(&self, {message}: {MessageType}) -> Result<{ReturnType}, ApplicationError>"
+description = "Runs the one use case the handler owns; every error is the crate's ApplicationError"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+# Generics, not Arc<dyn Trait>: handlers are monomorphized at wiring time and
+# the compiler inlines the port calls. The dyn-compatible companion exists
+# only at the FFI seam, in the {Resource}Facade trait.
+pattern = "generics"
+note = "A handler is generic over the ports and contracts it needs (for example S: ScreenSource, A: ActionExecutor, P: PolicyService, C: Clock). The where clause repeats the struct's bounds on the impl."
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Errors: every handler returns the crate's module-level ApplicationError;
+# domain errors, RepositoryError, contract errors and ValidationError convert
+# into it with ? via #[from].
+[imports]
+std = []
+external = ["shared_kernel_domain::{Clock, IdFactory}", "shared_api_domain::ApprovalDecision", "{module}_domain::interfaces::repositories::{Aggregate}Repository"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use circulation_application::..., use circulation_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/application/orchestration/handlers/"
+use_comment_structure = true
+
+# ============================================================
+# ONLINE-ONLY RULE
+# ============================================================
+[online_only]
+handlers = ["DecideApprovalHandler", "CreateTaskHandler", "CancelTaskHandler", "DraftReplyHandler", "TopUpHandler", "RequestDataExportHandler", "RequestDataErasureHandler"]
+rule = "An online-only handler calls a gateway port, sends an IdempotencyKey, and returns ApplicationError::Unavailable when offline; it is never queued. DecideApprovalHandler is the one approval path: approve_step and deny_step both build DecideApprovalCommand, and no second handler decides an approval."
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/circulation/application/src/orchestration/handlers/execute_step_handler.rs
+//
+// One handler per file, re-exported from orchestration/handlers/mod.rs:
+//     pub mod decide_approval_handler;
+//     pub mod execute_step_handler;
+//     pub use decide_approval_handler::DecideApprovalHandler;
+//     pub use execute_step_handler::ExecuteStepHandler;
+//
+// A handler owns one use case. It reads and writes through ports, applies the
+// domain rules through the aggregate and returns a DTO or ApplicationError.
+
+use shared_kernel_domain::Clock;
+use circulation_domain::interfaces::technical_contracts::{ActionExecutor, ScreenSource};
+use shared_actions_domain::models::aggregates::ResolvedAction;
+use shared_step_domain::interfaces::services::PolicyService;
+use shared_step_domain::models::value_objects::StepContext;
+use shared_step_domain::models::types::enums::PolicyVerdict;
+
+use crate::dtos::StepReportDto;
+use crate::errors::ApplicationError;
+use crate::messages::commands::ExecuteStepCommand;
+
+/*
+Purpose: ExecuteStepHandler runs one observe-decide-act iteration of a device run: it observes the
+screen through ScreenSource, asks the run loop's policy stage to judge the decided action, executes
+an allowed action through ActionExecutor and returns the step
+report. It is the handler for ExecuteStepCommand, issued by RunCirculationApplicationService; the
+loop
+owns the iteration count and the budget, and this handler owns the one iteration's order and its
+error mapping.
+
+Workflow:
+1. Read the current screen through ScreenSource
+2. Resolve the command’s decided action against this screen
+3. Before executing it, ask the policy port for the verdict
+4. Report PolicyBlocked for a block or pending approval; the circulation loop owns parking
+5. On Allow, execute the action and report its outcome
+
+Dependencies:
+- `screen: S where S: ScreenSource`: the device read port
+- `executor: A where A: ActionExecutor`: the device write port
+- `clock: C where C: Clock`: the timestamp source for the step record
+
+Business Implications:
+- One iteration never executes an action policy refused
+- A device failure ends the iteration with a typed error, never a panic
+- The step report is the record the host and the queue see
+
+Usage Context:
+- RunCirculationApplicationService, once per loop iteration
+- The root tests, through FakeKioskController and a fake gateway
+
+Methods Overview:
+`handle()`: runs one iteration and returns StepReportDto or ApplicationError
+
+Generics: S: ScreenSource, A: ActionExecutor, P: PolicyService, C: Clock
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct ExecuteStepHandler<S, A, P, C>
+where
+    S: ScreenSource,
+    A: ActionExecutor,
+    P: PolicyService,
+    C: Clock,
+{
+    /// The device read port
+    screen: S,
+
+    /// The device write port
+    executor: A,
+
+    /// The policy gate for each action before the host sees it.
+    policy: P,
+
+    /// The time source for the step record
+    clock: C,
+}
+
+impl<S, A, P, C> ExecuteStepHandler<S, A, P, C>
+where
+    S: ScreenSource,
+    A: ActionExecutor,
+    P: PolicyService,
+    C: Clock,
+{
+    /// Stores the four dependencies; construction cannot fail.
+    pub fn new(screen: S, executor: A, policy: P, clock: C) -> Self {
+        Self {
+            screen,
+            executor,
+            policy,
+            clock,
+        }
+    }
+
+    /*
+    Purpose: Runs one iteration: observe, decide through the injected loop, judge through policy,
+    execute when allowed and record the step. The handler never chooses the action itself; the run
+    loop does, and this method enforces the order and maps every failure.
+
+    Parameters:
+    - `command: ExecuteStepCommand`: the run, the step index and the loop's decision
+
+    Returns:
+    Ok(StepReportDto) when the iteration finished, or Err(ApplicationError) for a device or
+    domain failure; a policy block is a report with the block outcome, not an error.
+
+    Error Handling: Device errors become ApplicationError::Device; a run that is no longer Running
+    becomes ApplicationError::Run; a budget exhaustion becomes BudgetExhausted.
+
+    Side Effects: One screen read, possibly one action and one run save.
+
+    Performance: Bounded by the tree caps, CALLBACK_TIMEOUT_MS and the decision timeout.
+
+    Thread Safety: Takes &self; S, A and C are Send + Sync.
+
+    Testing Support: A scripted ScreenSource and ActionExecutor drive the allow, block and
+    TargetMissing paths without a device.
+
+    Visibility: pub - RunCirculationApplicationService calls it.
+
+    Panics: None
+
+    Generics: Same as the struct.
+
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn handle(
+        &self,
+        command: ExecuteStepCommand,
+    ) -> Result<StepReportDto, ApplicationError> {
+        let snapshot = self.screen.read_screen()?;
+        let context = StepContext::new(command.run_id(), command.step_index(), snapshot);
+
+        match command.decision().action() {
+            None => Ok(StepReportDto::finished(
+                command.correlation_id(),
+                command.loan_id(),
+                command.run_id(),
+                command.step_index(),
+                self.clock.now(),
+            )),
+            Some(action) => {
+                let resolved = ResolvedAction::on_screen(action.clone(), context.screen())
+                    .ok_or(ApplicationError::Device)?;
+                let outcome = match self.policy.evaluate(&resolved, &context) {
+                    PolicyVerdict::Allow => self.executor.perform(&resolved)?.to_step_outcome(),
+                    PolicyVerdict::Block { .. } | PolicyVerdict::RequireApproval { .. } =>
+                        shared_api_domain::StepOutcome::PolicyBlocked,
+                };
+                Ok(StepReportDto::executed(
+                    command.correlation_id(),
+                    command.loan_id(),
+                    command.step_index(),
+                    outcome,
+                    self.clock.now(),
+                    command.run_id(),
+                ))
+            }
+        }
+    }
+}
+
+// crates/circulation/application/src/orchestration/handlers/decide_approval_handler.rs
+
+use shared_api_domain::ApprovalDecision;
+use shared_common_domain::RunStatus;
+use shared_kernel_domain::{Clock, IdFactory};
+use circulation_domain::interfaces::repositories::CirculationRunRepository;
+use circulation_domain::models::entities::ApprovalRequest;
+use shared_gateway_domain::interfaces::technical_contracts::LoanGateway;
+
+use crate::dtos::ApprovalDto;
+use crate::errors::ApplicationError;
+use crate::messages::commands::DecideApprovalCommand;
+
+/*
+Purpose: DecideApprovalHandler is the SDK's one approval path. approve_step and deny_step both
+build a DecideApprovalCommand with the [api] ApprovalDecision and pass the run's cached
+ApprovalRequest; the handler sends the decision through LoanGateway::decide_approval over
+PATH_APPROVALS with a fresh IdempotencyKey, waits for the backend's answer (with any checkout
+hand-off), completes the cached request into ApprovalDto and resumes the run that waits on that
+approval, if one does. It is online-only: offline it returns
+ApplicationError::Unavailable and the run stays AwaitingApproval, because an approval that might
+have reached the backend must never be replayed from a queue.
+
+Workflow:
+1. Build the IdempotencyKey through IdFactory, once for this command
+2. Send decide_approval with the approval id, the decision and the key
+3. Complete the cached ApprovalRequest with the answer's decision and hand-off into ApprovalDto
+4. Find the run waiting on the approval, resume it and save it
+
+Business Implications:
+- One handler decides every approval, so PATH_APPROVALS has one owner
+- An offline decision never leaves the device half-applied
+- The response's hand-off is the only payment path; the SDK types no instrument
+
+Usage Context:
+- CirculationApi::approve_step and CirculationApi::deny_step
+- The agent run loop, which waits on the approval and resumes after it
+
+Methods Overview:
+`handle()`: sends the decision and resumes the waiting run
+
+Generics: T: LoanGateway, R: CirculationRunRepository, I: IdFactory, C: Clock
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct DecideApprovalHandler<T, R, I, C>
+where
+    T: LoanGateway,
+    R: CirculationRunRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    /// The gateway port that owns PATH_APPROVALS
+    gateway: T,
+
+    /// The run store, to resume the waiting run
+    runs: R,
+
+    /// The id source for the idempotency key
+    ids: I,
+
+    /// The timestamp source for the resumed run
+    clock: C,
+}
+
+impl<T, R, I, C> DecideApprovalHandler<T, R, I, C>
+where
+    T: LoanGateway,
+    R: CirculationRunRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    /// Stores the four dependencies; construction cannot fail.
+    pub fn new(gateway: T, runs: R, ids: I, clock: C) -> Self {
+        Self {
+            gateway,
+            runs,
+            ids,
+            clock,
+        }
+    }
+
+    /*
+    Purpose: Sends the user's approval decision and resumes the run that waits on it. The command
+    carries the approval id and the [api] ApprovalDecision, and the caller passes the run's cached
+    ApprovalRequest so the decided DTO keeps the amount, summary and expiry the wire answer does
+    not carry. The handler mints one IdempotencyKey, sends it, completes the request into
+    ApprovalDto and then resumes the waiting run. Offline, it returns Unavailable before sending
+    anything.
+
+    Parameters:
+    - `command: DecideApprovalCommand`: the approval id and the decision
+    - `request: ApprovalRequest`: the run's cached approval request
+
+    Returns:
+    Ok(ApprovalDto) with the backend's decision and any hand-off, or Err(ApplicationError):
+    Unavailable offline, Rejected with the backend code, RunNotFound if the run is gone.
+
+    Error Handling: A 401 clears the token and becomes Unauthenticated; a 426 becomes
+    UpdateRequired; any other registry code is Rejected with the code kept.
+
+    Side Effects: One HTTP POST and one run save.
+
+    Performance: One request, bounded by HTTP_TIMEOUT_MS; never queued.
+
+    Thread Safety: Takes &self; T, R, I and C are Send + Sync.
+
+    Testing Support: A fake LoanGateway records the decision and the idempotency key; a fake
+    repository asserts the run transition.
+
+    Visibility: pub - CirculationApi::approve_step and deny_step call it.
+
+    Panics: None
+
+    Generics: Same as the struct.
+
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn handle(
+        &self,
+        command: DecideApprovalCommand,
+        request: ApprovalRequest,
+    ) -> Result<ApprovalDto, ApplicationError> {
+        if request.approval_id() != command.approval_id() {
+            return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                "approval_id", "must match the pending approval")]));
+        }
+        let key = shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id());
+        let response = self
+            .gateway
+            .decide_approval(command.approval_id(), command.decision(), &key)
+            .await?;
+
+        let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
+
+        if let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? {
+            match command.decision() {
+                ApprovalDecision::Approved => run.resume(self.clock.now())?,
+                ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
+            }
+            self.runs.save(&run).await?;
+        }
+
+        Ok(dto)
+    }
+}
+"""
+# ============================================================
+# EXAMPLES: THE START-RUN AND NOTIFICATION HANDLERS
+# ============================================================
+[examples.start_run_and_notification_handlers]
+example = """
+// crates/circulation/application/src/orchestration/handlers/start_run_handler.rs
+use shared_kernel_domain::{Clock, IdFactory};
+use shared_step_domain::interfaces::services::ConsentService;
+use circulation_domain::interfaces::repositories::CirculationRunRepository;
+use circulation_domain::models::aggregates::CirculationRun;
+use crate::dtos::RunStatusDto;
+use crate::errors::ApplicationError;
+use crate::messages::commands::StartRunCommand;
+
+/*
+Purpose: StartRunHandler is the one handler for StartRunCommand: it checks the consent gate,
+mints the run id through IdFactory, loads or creates the CirculationRun, starts the run and
+returns the run id DTO. It is the only handler that begins a run, so dispatch stays one-to-one by
+message type.
+
+Fields:
+- gateway: the task port that owns the task routes
+- runs: the circulation run repository
+- ids: the kernel id factory
+- clock: the kernel clock
+- consents: the consent stage contract
+
+Business Implications:
+- A run never starts without the task and consent gates
+- The run id is minted once, through the kernel
+
+Usage Context:
+- CirculationApi::start_run, through the facade
+- InstructionDispatchApplicationService, when a run request arrives
+
+Methods Overview:
+`handle()`: checks the gates, mints the id and saves the run
+
+Generics: T, R, I, C and G are the ports the handler holds.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct StartRunHandler<R, I, C, G> {
+    runs: R,
+    ids: I,
+    clock: C,
+    consents: G,
+    required_purpose: shared_api_domain::SharingPurpose,
+}
+
+impl<R, I, C, G> StartRunHandler<R, I, C, G>
+where
+    R: CirculationRunRepository,
+    I: IdFactory,
+    C: Clock,
+    G: ConsentService,
+{
+    pub fn new(runs: R, ids: I, clock: C, consents: G,
+        required_purpose: shared_api_domain::SharingPurpose) -> Self {
+        Self { runs, ids, clock, consents, required_purpose }
+    }
+
+    pub async fn handle(&self, command: StartRunCommand) -> Result<RunStatusDto, ApplicationError> {
+        crate::transformation::validators::GoalValidator::new().validate(&command)?;
+        if !self.consents.is_granted(self.required_purpose) {
+            return Err(ApplicationError::ConsentRequired { purpose: self.required_purpose });
+        }
+        let run_id = shared_common_domain::RunId::from_bytes(self.ids.new_id());
+        let run = CirculationRun::new(run_id, command.loan_id(), command.budget(),
+            shared_step_domain::models::value_objects::PlaceholderMap::new(), self.clock.now());
+        self.runs.save(&run).await?;
+        Ok(RunStatusDto::from_run(&run))
+    }
+}
+
+// crates/lending/application/src/orchestration/handlers/classify_notification_handler.rs
+use shared_common_domain::models::types::identifiers::LendingItemId;
+use shared_events_domain::events::{LendingDigestUpdatedEvent, NotificationObservedEvent};
+use shared_events_domain::interfaces::technical_contracts::EventBus;
+use shared_kernel_domain::{Clock, IdFactory};
+
+use lending_domain::interfaces::repositories::LendingItemRepository;
+use lending_domain::models::aggregates::LendingItem;
+
+use crate::errors::ApplicationError;
+
+/*
+Purpose: ClassifyNotificationHandler subscribes to NotificationObservedEvent: it classifies the
+notification into one stored item, saves the item and publishes the digest update. It is the one
+handler for the notification event and it never calls back into the run module.
+
+Fields:
+- items: the notification item repository
+- bus: the event bus
+- ids: the kernel id factory
+- clock: the kernel clock
+
+Business Implications:
+- One observed notification yields one stored item
+- The digest refresh is published, never performed inline
+
+Usage Context:
+- The notification module's event subscription
+- EventsWiring, which registers it
+
+Methods Overview:
+`handle()`: classifies, saves and publishes
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct ClassifyNotificationHandler<I, B, F, C> {
+    /// The notification item repository
+    items: I,
+
+    /// The event bus
+    bus: B,
+
+    /// The kernel id factory
+    ids: F,
+
+    /// The kernel clock
+    clock: C,
+}
+
+impl<I, B, F, C> ClassifyNotificationHandler<I, B, F, C>
+where
+    I: LendingItemRepository,
+    B: EventBus,
+    F: IdFactory,
+    C: Clock,
+{
+    pub fn new(items: I, bus: B, ids: F, clock: C) -> Self {
+        Self { items, bus, ids, clock }
+    }
+
+    /// Classifies one observed notification, saves it and publishes the digest update.
+    pub async fn handle(
+        &self,
+        event: NotificationObservedEvent,
+    ) -> Result<(), ApplicationError> {
+        let now = self.clock.now();
+        let item_id = LendingItemId::from_bytes(self.ids.new_id());
+        let text = shared_api_domain::UntrustedText::new(event.text().to_owned());
+        let item = LendingItem::classify(item_id, event.key().clone(), text, event.occurred_at)
+            .map_err(|_| {
+                ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                    "text", "notification text must not be empty")])
+            })?;
+        self.items.save(&item).await.map_err(|_| ApplicationError::Unavailable)?;
+        self.bus
+            .publish(LendingDigestUpdatedEvent::new(
+                item.id(),
+                event.correlation_id,
+                now,
+            ).into())
+            .await;
+        Ok(())
+    }
+}
+"""

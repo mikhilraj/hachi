@@ -1,0 +1,600 @@
+# Presentation Controller Method Comment Structure
+# Structure for HTTP endpoint handler method header comments
+
+[metadata]
+layer = "presentation"
+category = "controllers"
+element_type = "method"
+comment_format = "multi_line_block"  # /* */
+private_helper_format = "doc_comment"  # a method that is not plain pub (private, pub(crate), pub(super) or pub(in ...)), or a method of a trait impl (impl Trait for Type), may carry one /// line instead of this block; plain pub methods and methods declared in a trait keep it (comment-conventions/formatting.toml [private_helpers])
+description = "Methods are HTTP endpoint handlers that process requests, delegate to services, and construct responses"
+
+# Section 1: Purpose
+line_prefix = ""  # No asterisk on each line - clean format
+[[sections]]
+order = 1
+name = "Purpose"
+required = true
+type = "text"
+description = "Clear explanation of what HTTP operation this handler performs. Include: (1) what endpoint path and method this handles, (2) what business operation it enables (create/retrieve/update/delete), (3) what request format it accepts (JSON body, path params, query params), (4) what response it returns, (5) what service it delegates to. Minimum 40 words to ensure adequate detail."
+validation = "min_length:40"
+example = "Handles POST /api/v1/loans endpoint for creating new account loans. Accepts a CreateLoanRequest (presentation/src/requests/create_loan_request.rs) JSON body containing items array and loan_period (resource ownership is derived strictly from AuthenticatedUser, never from a client-supplied body field). Decodes it through Result<Json<CreateLoanRequest>, JsonRejection> (shared_web_presentation::axum; `let Json(request) = body?;`) and converts it with request.into_command(user.user_id())? (book_id UUID strings parsed with shared_id_application::parse, every rejected field collected into Vec<ValidationError>, 400), delegates loan creation to the application, transforms successful result to HTTP 201 Created response with Json<ApiResponse<LoanResponse>> containing loan details. Returns error responses with appropriate status codes and registry codes via From<ApplicationError> for ApiError: 400 VALIDATION_FAILED for ValidationError, 404 for RepositoryError::NotFound { resource: NotFoundResource::Loan }, 400 for LoanError business rule violations (409 for state conflicts), 409 for RepositoryError::Conflict, 503 BACKEND_UNAVAILABLE for RepositoryError::Unavailable. Requires authenticated user verified via auth middleware."
+
+# Section 2: HTTP Operation
+[[sections]]
+order = 2
+name = "HTTP Operation"
+required = true
+type = "text"
+description = "Complete HTTP operation specification. Explain HTTP method (GET/POST/PUT/PATCH/DELETE), full path pattern with path parameters, request body schema if applicable, and API version."
+example = "HTTP Method: POST, Path: /api/v1/loans, Request Body: CreateLoanRequest JSON schema { items: [{ book_id: UUID string, copies: u32, fine_amount_minor: i64 }], loan_period: enum('standard'|'extended') } (owner derived from AuthenticatedUser), API Version: v1, Content-Type: application/json required, Idempotency-Key header optional for duplicate prevention"
+
+# Section 3: Request Extraction
+[[sections]]
+order = 3
+name = "Request Extraction"
+required = true
+type = "list"
+item_prefix = "- "
+description = "All extractors used to get data from HTTP request. List each extractor (Json, Path, Query, Extension, Header) with what data it extracts and validation performed during extraction."
+allow_none = true
+none_meaning = "No request data extraction (endpoint takes no parameters)"
+example = """
+- `body: Result<Json<CreateLoanRequest>, JsonRejection>`: Extracts and decodes the JSON body into
+  CreateLoanRequest DTO (presentation/requests, shared_serialization_presentation::Decode),
+  unwrapped with `let Json(request) = body?;` so malformed JSON or payloads exceeding
+  DefaultBodyLimit leave via ApiError's From<JsonRejection> (400 VALIDATION_FAILED or 413
+  PAYLOAD_TOO_LARGE) in the JSON error envelope; into_command(user.user_id()) then parses ids with
+  shared_id_application::parse and returns Vec<ValidationError> (400) on bad input
+- `user: AuthenticatedUser`: Extracts authenticated user from request extensions populated by auth
+  middleware - returns 401 Unauthorized if missing (middleware ensures presence); `user.user_id()`
+  establishes resource ownership (L-138)
+- `Header<IdempotencyKey>`: Optionally extracts Idempotency-Key header for request deduplication -
+  validates header format if present
+"""
+
+# Section 4: Request Validation
+[[sections]]
+order = 4
+name = "Request Validation"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "N/A - no additional validation beyond extractor validation"
+description = "Additional validation performed after extraction and before service delegation. Explain business-level input validation, authorization checks, precondition validation. Distinguish from extractor validation (format) and service validation (business rules)."
+common_values = [
+    "Validates extracted data meets business preconditions before service call",
+    "Checks authorization rules ensuring user has permission for requested operation",
+    "Validates resource ownership (user can only access their own resources)",
+    "N/A - extractor validation sufficient, service handles business validation"
+]
+example = "Derives resource ownership strictly from AuthenticatedUser (`user.user_id()` — never from a client-supplied body field, L-138). Calls request.into_command(user.user_id())? to check field-level edge preconditions (items non-empty, each book_id is a valid UUID, copies > 0, loan_period is known), returning 400 VALIDATION_FAILED on failure. Validates tier/policy permissions such as loan_period eligibility for the authenticated user's tier (Priority users access all loan periods, Basic members limited to Standard only), returning 403 Forbidden with the registry error code when disallowed. Service layer handles deeper business validation (minimum loan items, book availability) - presentation only binds principal ownership and checks edge preconditions."
+
+# Section 5: Service Delegation
+[[sections]]
+order = 5
+name = "Service Delegation"
+required = true
+type = "text"
+description = "How this handler delegates to application service layer. Explain what service is called, what method is invoked, how request data is transformed into service parameters, and how service results are received."
+example = "Delegates to CreateLoanService::execute() application service method. Converts the CreateLoanRequest into CreateLoanCommand via request.into_command(user.user_id())? (owner_id bound from AuthenticatedUser, each book_id parsed with shared_id_application::parse into BookId, borrowed items and loan period mapped), taking idempotency_key from the header (parsed with shared_id_application::parse) or letting the application mint one through the IdFactory contract. Invokes service.execute(command, idempotency_key).await - the async call suspends the task (not the thread) until the service completes. Receives Result<LoanDto, ApplicationError> from service: Ok(dto) contains created loan data for success response, Err(error) contains application error with failure details for error response mapping. Handler does not implement business logic - pure delegation to service with data transformation and error mapping responsibility."
+
+# Section 6: Response Construction
+[[sections]]
+order = 6
+name = "Response Construction"
+required = true
+type = "text"
+description = "How HTTP response is constructed from service result. Explain success response format, status code selection, response headers, body serialization, and how different outcomes map to different responses."
+example = "Success response (service returns Ok): Constructs HTTP 201 Created with LoanResponse JSON body - transforms LoanDto from service into LoanResponse (maps loan_id, account_id, total_amount, status, items, created_at), sets Location header to '/api/v1/loans/{loan_id}' for created resource, sets Content-Type: application/json. Error responses (From<ApplicationError> for ApiError, rendered with the ErrorResponse body inside ApiResponse): ApplicationError::Validation(ValidationError) maps to ApiError::Validation → 400 Bad Request with details ['field: message']. ApplicationError::Repository(RepositoryError::NotFound { resource: NotFoundResource::Loan }) maps to ApiError::NotFound → 404 Not Found. ApplicationError::Loan(LoanError) maps to ApiError::BadRequest → 400 with the rule violated (ApiError::Conflict → 409 for state conflicts). ApplicationError::Repository(RepositoryError::Unavailable) maps to ApiError::ServiceUnavailable → 503; Repository(Conflict) maps to ApiError::Conflict → 409. All responses JSON serialized via shared_web_presentation::axum::Json."
+
+# Section 7: HTTP Status Codes
+[[sections]]
+order = 7
+name = "HTTP Status Codes"
+required = true
+type = "list"
+item_prefix = "- "
+description = "Complete list of all HTTP status codes this handler can return with conditions for each. Covers success cases and all error scenarios."
+example = """
+- `201 Created`: Loan created successfully, persisted, event published - includes Location header
+  and LoanResponse body
+- `400 Bad Request`: Invalid request data (JSON syntax error, validation failed, malformed ids,
+  missing required fields, business rule violation) - ApiError::Validation / BadRequest, body with
+  field-level details
+- `401 Unauthorized`: Missing or invalid authentication token - returned by auth middleware before
+  handler executes
+- `403 Forbidden`: Authenticated but not authorized (consent not granted, quota reached, or loan
+  period not allowed for tier) - ApiError::Forbidden with registry code
+- `404 Not Found`: Referenced account doesn't exist - ApiError::NotFound
+- `409 Conflict`: State conflict (invalid status transition) or RepositoryError::Conflict -
+  ApiError::Conflict
+- `500 Internal Server Error`: Unexpected failure - ApiError::InternalServerError with a generic
+  body protecting internal details
+- `503 Service Unavailable`: RepositoryError::Unavailable - ApiError::ServiceUnavailable (retryable)
+- `503 Service Unavailable`: Temporary infrastructure failure (database unavailable, message broker
+  down) - includes Retry-After header suggesting retry delay
+"""
+
+# Section 8: Error Handling
+[[sections]]
+order = 8
+name = "Error Handling"
+required = true
+type = "text"
+description = "How this handler translates application/infrastructure errors into appropriate HTTP responses. Explain error mapping strategy, status code selection logic, error response formatting, and information disclosure controls."
+example = "Maps ApplicationError variants from the application layer to HTTP responses with appropriate status codes and error details (one From<ApplicationError> for ApiError). Validation errors (ApplicationError::Validation(ValidationError)) return 400 Bad Request with the field and message in the response body enabling client-side form error display. Business errors (ApplicationError::Loan(LoanError)) return 400 Bad Request (409 Conflict for state conflicts) with the rule violated for user-friendly error messages. Persistence errors (ApplicationError::Repository) return 404 for NotFound, 409 for Conflict and 503 for Unavailable - RepositoryError is technical-free, so internal implementation details (database connection strings, internal table names) can never reach the response. Extractor errors (malformed path ids, out-of-range paging) are ApiError::Validation (400); JSON body decoding failures leave through Result<Json<...>, JsonRejection> (`let Json(request) = body?;`) via ApiError's From<JsonRejection> in the JSON error envelope. Handler uses ? operator for error propagation - errors bubble to error handler middleware that formats responses consistently. All errors logged with full context (request details, stack trace) while responses contain user-safe messages."
+
+# Section 9: Authentication Required
+[[sections]]
+order = 9
+name = "Authentication Required"
+required = true
+type = "text"
+description = "Authentication requirements for accessing this endpoint. Explain if authentication is required, what authentication schemes are supported (Bearer token, API key), and how authentication is enforced."
+common_values = [
+    "Required - opaque Bearer token verified by auth middleware through SessionVerifier",
+    "Optional - anonymous access allowed, authenticated users get enhanced features",
+    "Required - API key in X-API-Key header",
+    "Not required - public endpoint accessible without authentication"
+]
+example = "Required - endpoint protected by auth middleware requiring a valid opaque Bearer token in Authorization header. Middleware verifies the token through the SessionVerifier port (one lookup of its SHA-256) before allowing request to reach handler. The Principal's user id (`user.user_id()`) establishes resource ownership for every create, read, and write (L-138 — never accepted from a client-supplied body field). Revoked or expired tokens return 401 Unauthorized with TOKEN_EXPIRED before handler executes. Missing or unknown tokens return 401 with UNAUTHENTICATED and a WWW-Authenticate: Bearer header. Handler extracts AuthenticatedUser from the Principal in request extensions populated by middleware - presence guaranteed by middleware protection. Unauthenticated requests never reach handler."
+
+# Section 10: Authorization Rules
+[[sections]]
+order = 10
+name = "Authorization Rules"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "N/A - no authorization checks beyond authentication"
+description = "Authorization checks performed to determine if authenticated user can perform this operation. Explain permission requirements, role checks, resource ownership validation, and access control logic."
+common_values = [
+    "Owner is derived strictly from AuthenticatedUser (`user.user_id()`), never from a client-supplied body field (L-138)",
+    "Admin role required - checked via user.has_role('admin')",
+    "Resource ownership verified - user can only access their own resources",
+    "N/A - any authenticated user can access (no role/permission requirements)"
+]
+example = "Resource ownership is bound strictly from AuthenticatedUser (`user.user_id()` -> `request.into_command(user.user_id())?`) so users can only create and access their own loans (L-138; no client-supplied account_id is accepted, and reads/writes of another user's loan id return 404 rather than leaking existence). Loan-period restrictions based on member tier: authenticated user's tier determines allowed loan periods (Basic: Standard only, Priority: all periods), and required consent/quota gates return 403 Forbidden with the matching registry code (`CONSENT_REQUIRED`, `LOAN_LIMIT_REACHED`). Authorization logic runs before service delegation - service enforces owner scoping on every repository call."
+
+# Section 11: Side Effects
+[[sections]]
+order = 11
+name = "Side Effects"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "No side effects in handler - delegation only"
+description = "Observable effects in presentation layer. Focus on handler-level side effects (logging, metrics), not service-level effects (database writes). Explain HTTP-specific side effects like header setting, cookie creation, session updates."
+common_values = [
+    "Logs HTTP request details (status, duration_ms, correlation_id: the log-field allow-list) for observability",
+    "Records endpoint metrics (request count, latency distribution, error rates)",
+    "Sets response headers (Location, Cache-Control)",
+    "None - pure delegation to service, no presentation-layer side effects"
+]
+example = "Logs the request at DEBUG level with the allow-listed fields only (observability-correlation.toml [log_field_allowlist]): correlation_id, status, duration_ms - never the account id or a request body. Records endpoint metrics via Prometheus: http_requests_total counter incremented, http_request_duration_seconds histogram updated with handler latency, labeled by endpoint, method, status_code. Sets Location header in 201 response pointing to created resource URL. Sets Cache-Control: no-store header preventing loan caching (sensitive financial data). Logs the outcome at INFO level with status, duration_ms and error_code on failure. Does not modify session state (stateless handler). Service layer handles business side effects (database writes, event publishing) - handler only delegates and observes."
+
+# Section 12: Performance Characteristics
+[[sections]]
+order = 12
+name = "Performance Characteristics"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No performance considerations beyond standard HTTP request-response"
+description = "Performance profile of this handler including request processing time, async operations, blocking operations, typical latency, and optimization strategies. Distinguish handler overhead from service latency."
+common_values = [
+    "Handler overhead <5ms, total latency dominated by service execution (~100ms)",
+    "Async handler supports high concurrency without blocking threads",
+    "Request extraction and JSON serialization ~2ms, service delegation ~98ms",
+    "None - simple delegation with negligible handler overhead"
+]
+example = "Handler overhead ~5ms breakdown: request extraction (Json deserialize) ~2ms, authorization checks ~1ms, response construction (serialize LoanResponse to JSON) ~2ms. Total endpoint latency dominated by service execution ~65ms: handler ~5ms + service ~65ms = ~70ms total. Async handler (async fn) enables request processing without blocking OS threads - Tokio runtime multiplexes thousands of requests across thread pool. Service delegation awaited (.await) suspends handler task allowing thread to process other requests during I/O operations. Throughput limited by service layer database operations ~500 requests/second, not handler CPU (handler supports >10k requests/second CPU-only). Optimization: response body pre-serialization negligible benefit, service layer database operations dominate latency. Memory allocation per request ~3KB (CreateLoanRequest, LoanResponse, error handling)."
+
+# Section 13: Thread Safety
+[[sections]]
+order = 13
+name = "Thread Safety"
+required = true
+type = "text"
+description = "Concurrency guarantees for handler execution. Explain if handler can process multiple requests concurrently, what shared state exists, and how concurrency is managed by web framework."
+common_values = [
+    "Thread-safe - multiple concurrent requests handled independently by async runtime",
+    "Thread-safe via stateless handler design - no shared mutable state",
+    "Not thread-safe - protected by web framework request isolation",
+    "Thread-safe - shared service reference (Arc<Service>) immutable"
+]
+example = "Thread-safe - multiple concurrent requests invoke handler independently without coordination. Handler stateless with no mutable state shared between requests - each request has isolated stack variables (request, response). Shared CreateLoanService reference wrapped in Arc (Arc<CreateLoanService>) enables immutable sharing across handler threads - service itself thread-safe. Tokio async runtime manages concurrency: handlers execute as async tasks multiplexed across thread pool. Framework (Axum) guarantees request isolation - request data owned exclusively by handler task. Multiple concurrent POST /api/v1/loans requests execute in parallel without conflicts (database serialization handles concurrent loan creation). Safe to register handler with shared service in router: Router::new().route('/loans', post(create_loan)).with_state(Arc::new(service))."
+
+# Section 14: API Versioning
+[[sections]]
+order = 14
+name = "API Versioning"
+required = true
+type = "text"
+description = "API version this handler belongs to and versioning strategy. Explain version path prefix, backward compatibility considerations, and version lifecycle."
+common_values = [
+    "v1 - the fixed /api/v1 prefix; additive changes only within a PROTOCOL_VERSION",
+    "Breaking change - PROTOCOL_VERSION bumped, N and N-1 served for the support window",
+    "Deprecated route - Deprecation header for the whole support window",
+    "Version-agnostic internal endpoint (staff or hooks tree)"
+]
+example = "API Version: v1 indicated by the fixed /api/v1 prefix (_cross_target D31). Within a PROTOCOL_VERSION (X-Protocol-Version) the endpoint only grows: CreateLoanRequest may gain optional fields and its DTO enums new variants, never a rename or a removal. A breaking change (member branch required) bumps PROTOCOL_VERSION; the backend serves N and N-1 for the support window, marks the old behaviour with the Deprecation header, and answers 426 to a client below the handshake minimums. There is never a /api/v2/loans endpoint or a second request type, and the version lives in the header, not in the path or the Accept header."
+
+# Section 15: Rate Limiting
+[[sections]]
+order = 15
+name = "Rate Limiting"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "N/A - no rate limiting applied to this endpoint"
+description = "Rate limiting rules applied to this endpoint. Explain rate limit thresholds, time windows, identifier used for limiting (user, IP, API key), and how limits are enforced."
+common_values = [
+    "100 requests per account per hour enforced by rate limit middleware",
+    "1000 requests per IP per minute using sliding window algorithm",
+    "No rate limit - internal endpoint not exposed to external clients",
+    "N/A - no rate limiting configured for this endpoint"
+]
+example = "Rate limit: 100 requests per account per hour enforced by rate limiting middleware (governor crate). Limit identified by the authenticated user preventing single account from overwhelming system with loan creation requests. Uses sliding window algorithm: tracks request timestamps in Redis, rejects requests exceeding limit with 429 RATE_LIMITED. The response carries Retry-After, the one rate-limit header of the wire contract; rust-sdk retries the idempotency-keyed POST after it with the same Idempotency-Key. Rate limit prevents abuse scenarios: scripted loan spam, accidental infinite loops in client code. Limit chosen balancing legitimate use (accounts rarely create >100 loans/hour) with abuse prevention. Staff users exempt from rate limiting (checked via the Principal's Role::Staff)."
+
+# Section 16: Caching
+[[sections]]
+order = 16
+name = "Caching"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "N/A - no caching (dynamic endpoint with side effects)"
+description = "HTTP caching strategy for this endpoint. Explain the Cache-Control header sent, cache invalidation, and why caching is or isn't appropriate (the wire contract defines no ETag or conditional request)."
+common_values = [
+    "Cache-Control: no-store - prevents caching of sensitive financial data",
+    "N/A - POST endpoint with side effects, no caching applicable",
+    "N/A - the wire contract defines no caching headers; rust-sdk keeps its own cache"
+]
+example = "Cache-Control: no-store header set in all responses preventing any caching (browser cache, proxy cache, CDN). No caching appropriate because: (1) POST endpoint has side effects (creates loan) making caching semantically incorrect, (2) response contains sensitive financial data (loan total, loan period) requiring fresh data on every request, (3) loan state changes frequently (status updates) making cached data stale quickly. No ETag and no conditional requests anywhere on the wire: rust-sdk keeps its own encrypted cache and refreshes it through the cursor list routes."
+
+# Section 17: Request/Response Examples
+[[sections]]
+order = 17
+name = "Request/Response Examples"
+required = false
+type = "text"
+description = "Complete HTTP request and response examples showing realistic usage. Include headers, body formatting, and multiple scenarios (success, validation error, authorization error)."
+example = """
+Success Request (the worked example of _cross_target wire-contract.toml [example]):
+POST /api/v1/loans HTTP/1.1
+Host: api.example.com
+Authorization: Bearer <device_token>
+Content-Type: application/json
+Idempotency-Key: 0f8e2a64-1b7c-4d1e-9a55-000000000001
+X-Correlation-Id: 6c1d9e20-5a3b-4f7c-8e11-000000000002
+X-Protocol-Version: 2
+
+{"book_id": "3f6c2a9e-8b14-4d2f-9c3a-000000000004", "note": "Hold it at the front desk"}
+
+Success Response (the six keys of the wire LoanResponse):
+HTTP/1.1 201 Created
+Content-Type: application/json
+Cache-Control: no-store
+X-Correlation-Id: 6c1d9e20-5a3b-4f7c-8e11-000000000002
+
+{
+  "status": "success",
+  "data": {
+    "loan_id": "9b2f4c7e-3d81-4a60-b2c9-000000000003",
+    "kind": "print_book",
+    "status": "requested",
+    "title": "Print book",
+    "created_at_ms": 1792627200000,
+    "updated_at_ms": 1792627200000
+  }
+}
+
+Validation Error Response:
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+X-Correlation-Id: 6c1d9e20-5a3b-4f7c-8e11-000000000002
+
+{
+  "status": "error",
+  "error": {
+    "code": "VALIDATION_FAILED",
+    "message": "Validation failed",
+    "details": ["book_id: must be a valid id"]
+  }
+}
+"""
+
+# Section 18: Parameters
+[[sections]]
+order = 18
+name = "Parameters"
+required = true
+type = "list"
+item_prefix = "- "
+description = "All parameters including extractors from HTTP request. For each parameter, explain its source (body, path, query, header, extension), type, validation, and purpose."
+allow_none = true
+none_meaning = "This handler takes no parameters (no extractors)"
+example = """
+- `body: Result<Json<CreateLoanRequest>, JsonRejection>`: JSON request body extractor unwrapped with
+  `let Json(request) = body?;` - deserializes HTTP body into CreateLoanRequest DTO and maps JSON
+  syntax/limit rejections through ApiError's From<JsonRejection> into the JSON error envelope (400
+  VALIDATION_FAILED / 413 PAYLOAD_TOO_LARGE); contains items (array of LoanItemRequest) and
+  loan_period (enum), never a client-supplied account_id; defined in presentation/src/requests/
+- `user: AuthenticatedUser`: Authenticated principal extractor - retrieves the verified Principal
+  populated by auth middleware, guaranteed present after auth middleware; `user.user_id()` binds
+  resource ownership (L-138) and roles for authorization
+- `State<Arc<CreateLoanService>>`: Application state extractor - retrieves shared service instance
+  from router state, injected at router configuration, enables service delegation
+- `TypedHeader<IdempotencyKey>`: Optional header extractor - parses Idempotency-Key header if
+  present for request deduplication, validates header format (UUID), None if header absent
+"""
+
+# Section 19: Returns
+[[sections]]
+order = 19
+name = "Returns"
+required = true
+type = "text"
+description = "HTTP response type returned by handler. Explain response type structure, status code, headers, and body content for success and error cases."
+example = "Returns Result<Json<LoanResponse>, ApiError> via axum response types (shared_web_presentation::axum). Success case Ok(Json(loan_response)): HTTP 201 Created with LoanResponse JSON body containing loan_id, account_id, total_amount, status, items, created_at fields, Location header set to /api/v1/loans/{loan_id}, Content-Type: application/json. Error case Err(api_error): ApiError variants map to appropriate status codes - validation (ValidationError) → 400, not found (RepositoryError::NotFound { resource: NotFoundResource::Loan }) → 404, forbidden → 403, business rule (LoanError) → 400 (409 for state conflicts), conflict → 409, unavailable (RepositoryError::Unavailable) → 503, each with the ErrorResponse body { message, code, details } inside ApiResponse. The axum IntoResponse trait automatically converts Result to HTTP response with proper status code and headers."
+
+# Section 20: Panics
+[[sections]]
+order = 20
+name = "Panics"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "This handler never panics"
+description = "Conditions under which handler panics. Explain panic triggers, invariant violations, and caller responsibilities. Handlers should rarely panic - errors should be returned as HTTP responses."
+common_values = [
+    "Never panics - all errors returned as HTTP error responses",
+    "Panics only on framework misconfiguration (service not in state)",
+    "Panics on mutex poisoning (should never occur in stateless handler)",
+    "None - this handler never panics"
+]
+example = "None - handler never panics. All error conditions returned as HTTP error responses with appropriate status codes. Extractor failures (invalid JSON, missing auth) are converted through Result<Json<...>, JsonRejection> into ApiError (400/413) or rejected by auth middleware (401) in the JSON error envelope. Service errors propagated via ? operator and mapped to HTTP responses by error handler. Defensive programming: State extractor guaranteed to succeed (service registered in router), Extension<AuthenticatedUser> guaranteed present after auth middleware. No unwrap() or expect() calls that could panic. Framework (Axum) catches panics if they occur (panic=abort in production) preventing connection drops - panics logged and return 500 Internal Server Error."
+
+# Section 21: Generics
+[[sections]]
+order = 21
+name = "Generics"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "No generic type parameters used"
+description = "Generic type parameters for this handler method. Explain what types each parameter accepts, trait bounds, and why generics are used. Most handlers are concrete without generics."
+common_values = [
+    "None - concrete handler with specific request/response types",
+    "<T: for<'de> shared_serialization_presentation::Decode<'de>> for flexible request body handling",
+    "<S: ServiceTrait> for service abstraction in generic controllers"
+]
+example = "None"
+
+# Section 22: Lifetimes
+[[sections]]
+order = 22
+name = "Lifetimes"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "No lifetime parameters needed"
+description = "Lifetime parameters for this handler method. Explain borrowed data lifetimes, how they relate to request/response lifecycle, and borrowing constraints. Most handlers own data without explicit lifetimes."
+example = "None"
+
+# Section 23: Testing Support
+[[sections]]
+order = 23
+name = "Testing Support"
+required = true
+type = "text"
+description = "How this handler supports testing through design choices. Explain testing strategies (unit tests, integration tests), what can be mocked, and how to test authorization, validation, error handling without real HTTP server."
+example = "Supports testing via dependency injection and Axum test helpers. Unit tests mock service layer: create handler with MockCreateLoanService returning predefined results, invoke handler directly with test Request objects created via shared_web_presentation::axum::http::Request::builder(), verify HTTP status codes and response bodies via ResponseExt assertions. Test request extraction: create requests with various JSON bodies (valid, invalid, missing fields) verifying 400 responses with correct error messages. Test authorization: create requests with different AuthenticatedUser principals (missing consent/tier privileges → 403, cross-tenant resource id → 404 without leaking existence). Integration tests use shared_web_presentation::axum::test::TestServer starting full router with real service and test database, send actual HTTP requests through the router (shared_web_presentation::tower::ServiceExt::oneshot), verify end-to-end behavior including middleware. Example unit test: handler with MockService::returning_error(ValidationFailed) verifies handler returns 400 with error details. Handlers testable independent of HTTP server via direct invocation."
+
+# Section 24: Visibility
+[[sections]]
+order = 24
+name = "Visibility"
+required = true
+type = "text"
+description = "Method visibility level with justification. Explain why this visibility is appropriate for handler registration in router."
+common_values = [
+    "pub - public handler registered in router routes",
+    "pub(crate) - internal handler for module-specific routes",
+    "private - helper method, not a route handler"
+]
+example = "pub - public handler function registered in Axum router via Router::new().route('/loans', post(create_loan)). Must be public for router macro to access. Callers are web framework (Axum) not application code - handlers invoked by framework in response to HTTP requests. Other modules should not call handlers directly - handlers are HTTP boundary entry points. Public visibility scoped to presentation layer crate, not exposed in library public API."
+
+# Section 25: Preconditions
+[[sections]]
+order = 25
+name = "Preconditions"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "No preconditions - handler accepts all requests subject to extraction/validation"
+description = "Requirements that must be satisfied before handler executes successfully. Explain middleware dependencies, required request state, headers, and assumptions about request context."
+common_values = [
+    "Auth middleware must run before handler - populates Extension<AuthenticatedUser>",
+    "Request must have valid JSON Content-Type header",
+    "Service must be registered in router state",
+    "None - handler validates all preconditions internally"
+]
+example = "Precondition: auth middleware executed before handler ensuring Extension<AuthenticatedUser> populated in request. Handler extracts authenticated user via Extension - panics if middleware not configured (framework misconfiguration, not runtime error). Precondition: CreateLoanService registered in router state via .with_state(Arc::new(service)) at initialization. State extractor retrieves service - guaranteed to succeed if router configured correctly. Precondition: request Content-Type header is application/json for Json extractor to deserialize body - framework validates automatically returning 415 Unsupported Media Type if wrong. These are framework configuration requirements verified at startup, not runtime validations."
+
+# Section 26: Postconditions
+[[sections]]
+order = 26
+name = "Postconditions"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "No specific postconditions beyond successful HTTP response"
+description = "Guarantees provided by handler after successful execution. Explain response state, headers, side effects that are guaranteed, and any invariants maintained."
+common_values = [
+    "HTTP response always has correct status code and Content-Type header",
+    "Success response includes Location header pointing to created resource",
+    "Error responses include structured error details with field-level information",
+    "None - response returned, no additional guarantees"
+]
+example = "Postcondition: HTTP 201 response includes Location header with created loan URL (/api/v1/loans/{loan_id}) enabling client to fetch loan details. Postcondition: response Content-Type header always application/json matching response body format. Postcondition: HTTP status code accurately reflects outcome: 2xx for success, 4xx for client errors (validation, authorization), 5xx for server errors (infrastructure failures). Postcondition: error responses (ApiError) carry the structured ErrorResponse JSON body with message, code and details enabling client-side error handling. Postcondition: request logged with status code, latency, loan_id for observability. No guarantee about database state (service responsibility) - handler only guarantees HTTP response correctness."
+
+# Section 27: Idempotency
+[[sections]]
+order = 27
+name = "Idempotency"
+required = true
+type = "text"
+allow_none = true
+none_meaning = "N/A - endpoint not idempotent (POST with side effects)"
+description = "Whether this endpoint is idempotent and how idempotency is implemented. Explain idempotency guarantees, idempotency key handling, and duplicate request behavior."
+common_values = [
+    "Idempotent via Idempotency-Key header - duplicate requests return same loan",
+    "Not idempotent - each POST creates new loan (unless idempotency key provided)",
+    "Idempotent by HTTP semantics - GET/PUT/DELETE naturally idempotent",
+    "N/A - endpoint has side effects, idempotency not applicable"
+]
+example = "Conditionally idempotent via optional Idempotency-Key header. When client provides Idempotency-Key (UUID in header), service checks for existing loan with same key before creating new loan. Duplicate request (same key) returns existing loan with 200 OK instead of 201 Created - client receives same loan_id, total, items as original request (safe retry behavior). Without Idempotency-Key, each POST creates distinct loan even with identical request body (not idempotent). Idempotency implementation in service layer: key stored with loan on creation, lookup performed before loan creation returning existing loan if key found. Enables safe retries on network failures - client retries failed request with same key receiving original loan without creating duplicate. Idempotency key scoped per account (account A and B can use same key for different loans)."
+
+# Section 28: CORS Configuration
+[[sections]]
+order = 28
+name = "CORS Configuration"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "Default CORS policy applied - no endpoint-specific configuration"
+description = "Cross-Origin Resource Sharing configuration for this endpoint. Explain allowed origins, methods, headers, and credentials policy if endpoint has specific CORS requirements."
+common_values = [
+    "Allows requests from https://app.example.com with credentials",
+    "Public endpoint - allows all origins (*) for read-only operations",
+    "Same-origin only - no CORS headers (default browser policy)",
+    "None - default CORS policy applied by middleware"
+]
+example = "None - default CORS policy applied by CORS middleware configured at router level. Middleware allows requests from https://app.example.com and https://admin.example.com origins (Access-Control-Allow-Origin), permits POST method (Access-Control-Allow-Methods: POST), allows Authorization and Content-Type headers (Access-Control-Allow-Headers), supports credentials (Access-Control-Allow-Credentials: true) for cookie-based auth. Preflight requests (OPTIONS) handled by middleware before reaching handler. No endpoint-specific CORS overrides - consistent policy across all /api/v1 endpoints."
+
+# Section 29: OpenAPI/Swagger Documentation
+[[sections]]
+order = 29
+name = "OpenAPI/Swagger Documentation"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No specific OpenAPI annotations - derived from types"
+description = "OpenAPI specification metadata for this endpoint. Explain schema annotations, example values, description text, and how this handler contributes to API documentation."
+example = "Documented via utoipa crate annotations: #[utoipa::path(post, path = '/api/v1/loans', request_body = CreateLoanRequest, responses((status = 201, description = 'Loan created successfully', body = LoanResponse), (status = 400, description = 'Invalid request', body = ErrorResponse)), security(('bearer_auth' = [])))]. CreateLoanRequest schema derived from serde annotations with example values in field docs. OpenAPI spec generated at compile time from annotations - served at /api/docs/openapi.json. Swagger UI available at /api/docs/swagger for interactive testing. Documentation includes request/response examples, required authentication, possible status codes, and error response formats."
+
+# Section 30: Security Considerations
+[[sections]]
+order = 30
+name = "Security Considerations"
+required = true
+type = "text"
+description = "Security aspects of this endpoint including authentication, authorization, input validation, output sanitization, and vulnerability mitigations."
+example = "Security measures: (1) Authentication required via opaque Bearer token preventing anonymous loan creation - token verified through the SessionVerifier port by middleware before handler execution, (2) Ownership is derived strictly from AuthenticatedUser (`user.user_id()`), never from a client-supplied body field, preventing IDOR and cross-tenant loan creation (L-138), (3) Input validation via Json extractor prevents injection attacks - JSON deserialization fails on unexpected types/formats, (4) Rate limiting prevents abuse and DoS attacks - 100 requests/account/hour limit enforced, (5) Idempotency-Key prevents duplicate fine payments on retry - stored securely in database, (6) Error responses sanitized preventing information disclosure - internal error details logged but not returned to client, (7) HTTPS enforced for all requests protecting sensitive data (fine payment info) in transit, (8) No account PII in URLs (only in request body) preventing URL logging exposure, (9) Loan-period validation prevents invalid loan-period data reaching the loan processor. Vulnerabilities mitigated: SQL injection (ORM with parameterized queries), XSS (JSON responses not HTML), CSRF (stateless API with token auth), replay attacks (idempotency keys)."
+
+# Section 31: Deprecation Status
+[[sections]]
+order = 31
+name = "Deprecation Status"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "Not deprecated - current stable endpoint"
+description = "Whether this endpoint is deprecated, when it will be removed, and what replacement endpoint clients should use. Only include for deprecated endpoints."
+common_values = [
+    "Deprecated under PROTOCOL_VERSION N - Deprecation header sent for the N and N-1 support window",
+    "Not deprecated - current stable API",
+    "Scheduled for deprecation with the next PROTOCOL_VERSION - migration noted in the ledger"
+]
+example = "None - current stable endpoint in v1 API with no deprecation planned"
+
+# Stakeholder Metadata Sections
+
+[[sections]]
+order = 32
+name = "Created_on"
+required = true
+type = "stakeholder_metadata"
+source = "system_datetime"
+format = "DD-MMM-YYYY"
+description = "Date when this handler was first implemented"
+
+[[sections]]
+order = 33
+name = "Created_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/developer.toml:developer.name"
+mode_dependency = "development"
+description = "Developer who implemented this handler"
+
+[[sections]]
+order = 34
+name = "Updated_on"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: system_datetime"
+]
+mode_dependency = "development"
+description = "Date of most recent changes"
+
+[[sections]]
+order = 35
+name = "Updated_by"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: config:config/developer.toml:developer.name"
+]
+mode_dependency = "development"
+description = "Developer who made recent changes"
+
+[[sections]]
+order = 36
+name = "Reviewed_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/reviewer.toml:reviewer.name+reviewer.title"
+format = "{name} ({title})"
+mode_dependency = "review"
+description = "Reviewer who validated this implementation"
+
+[[sections]]
+order = 37
+name = "Review_date"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "not_reviewed: N/A",
+    "review_mode: system_datetime"
+]
+mode_dependency = "review"
+description = "When this handler was reviewed"
+
+[[sections]]
+order = 38
+name = "Domain_expert"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+default_placeholder = "Product Owner"
+description = "Business stakeholder who provided requirements"
+
+[[sections]]
+order = 39
+name = "Related_tickets"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+allow_na = true
+description = "Related issue/story numbers"
+format = "TICKET-123 or N/A"

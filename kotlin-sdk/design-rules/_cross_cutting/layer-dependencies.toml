@@ -1,0 +1,313 @@
+# ============================================================
+# CROSS-CUTTING RULE: Layer dependencies
+# ============================================================
+# Applies to: every layer and every Gradle project of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.1 (one table per row), §2.1, §5.1, §9 L-21/L-42;
+# the source's layer-dependencies.toml. Kotlin has no crate graph: a Gradle project per module
+# layer plus the `kotlin("jvm")` / `com.android.library` split is the edge enforcer, and
+# checkLayerEdges fails any edge outside this file.
+
+[metadata]
+rule_id = "layer-dependencies"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Dependencies point inward; the Gradle project graph is the firewall"
+description = """
+The allowed direction is api -> application -> domain <- infrastructure, with the composition
+root above everything. Every arrow between Gradle projects is `implementation(project(...))`,
+or `api(project(...))` only when a type of the dependency appears in the depending project's
+own public signatures. That `api(...)` set is the public edge: `:sdk:runtime` exposes
+`:sdk:kernel`, the `:sdk:{module}:api` project of every manifest row whose layers include `api` and `:sdk:shared:common:api`; a host adds
+one coordinate and, in test source sets, the two test-time projects. Every other `:sdk:*`
+project is forbidden to a host.
+"""
+
+# ============================================================
+# THE FLOW
+# ============================================================
+
+[dependency_flow]
+allowed = "api -> application -> domain <- infrastructure; composition_root -> every first-party project"
+forbidden = [
+  "domain -> application",
+  "domain -> infrastructure",
+  "domain -> api",
+  "application -> infrastructure",
+  "application -> api",
+  "{module} -> {other_module}",
+  "infrastructure -> api or :sdk:runtime",
+  "api -> domain (ZERO exceptions: neither {module}:domain nor :sdk:shared:core:domain; S-68)",
+  "api -> infrastructure, :sdk:shared:ffi:infrastructure or :sdk:runtime",
+  "flat :sdk:shared:{name} projects (every :sdk:shared:* project must end in :domain, :application, :infrastructure or :api; S-68)",
+  ":sdk:fixture -> anything but :sdk:runtime",
+  ":sdk:testing-android -> anything but kernel, shared:common:api and {module}:api",
+]
+host_edge = ":sdk:runtime (the one coordinate) + :sdk:kernel + :sdk:{module}:api + :sdk:shared:common:api, exposed with api(...); :sdk:testing and :sdk:testing-android in test source sets only"
+enforcer = "checkLayerEdges ({project}.sdk.firewall), run by just lint's android fan-out; `hachi boundaries` / `repo-scripts/check_boundaries.sh` enforces both the host side (monorepo-layout.toml [forbidden_edges]) and intra-SDK S-68 layer edges (S-67, S-68)"
+
+# ============================================================
+# THE PROJECT TABLE
+# ============================================================
+
+[projects]
+kernel = ":sdk:kernel"
+runtime = ":sdk:runtime"
+module_layers = "one project per layer in the manifest row's `layers` list: :sdk:{module}:{layer}"
+shared_modules = [
+  ":sdk:shared:core:domain", ":sdk:shared:core:application", ":sdk:shared:core:infrastructure",
+  ":sdk:shared:gate:domain",
+  ":sdk:shared:common:infrastructure", ":sdk:shared:common:api",
+]
+owners = [
+  ":sdk:shared:ffi:infrastructure",
+  ":sdk:shared:keystore:infrastructure",
+  ":sdk:shared:observability:domain",
+  ":sdk:shared:observability:application",
+  ":sdk:shared:observability:infrastructure",
+]
+test_time = [":sdk:testing", ":sdk:testing-android"]
+fixture = ":sdk:fixture"
+count = "one project per (module, layer) row of product/product.toml [[modules]] with target = \"kotlin-sdk\", plus the fixed projects; computed from the manifest"
+published = "every project but :sdk:fixture: the public projects (runtime, kernel, every module api whose layer list includes api, shared/common/api), the 2 test-time projects and the implementation projects (L-39)"
+modules = "the [[modules]] rows with target = \"kotlin-sdk\"; a row without an infrastructure layer (members) has no infrastructure project"
+
+# ============================================================
+# ONE TABLE PER ROW OF §3.1
+# ============================================================
+
+[domain]
+gradle_project = ":sdk:{module}:domain"
+project_kind = "kotlin(\"jvm\")"
+allowed_projects = [":sdk:kernel", ":sdk:shared:{module}:domain"]
+forbidden_projects = ["every application, infrastructure and api project", ":sdk:shared:observability:*", "every Android project"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core"]
+allowed_platform = "none"
+cannot = "domain does not log and does not touch the platform"
+
+[application]
+gradle_project = ":sdk:{module}:application"
+project_kind = "kotlin(\"jvm\")"
+allowed_projects = [
+  ":sdk:{module}:domain", ":sdk:kernel", ":sdk:shared:{module}:domain",
+  ":sdk:shared:core:application",
+  ":sdk:shared:observability:domain", ":sdk:shared:observability:application",
+]
+forbidden_projects = ["every infrastructure project (the Clock port is injected, never the adapter)", "every api project", "every Android project", ":sdk:shared:ffi:infrastructure", "another module"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core"]
+allowed_platform = "none"
+
+[infrastructure]
+gradle_project = ":sdk:{module}:infrastructure"
+project_kind = "com.android.library"
+allowed_projects = [
+  ":sdk:{module}:domain", ":sdk:{module}:application", ":sdk:shared:core:domain",
+  ":sdk:shared:gate:domain", ":sdk:kernel",
+  ":sdk:shared:observability:domain", ":sdk:shared:observability:application", ":sdk:shared:observability:infrastructure",
+]
+forbidden_projects = ["every api project", ":sdk:runtime", "another module's projects"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core", "kotlinx-coroutines-android", "androidx.annotation", "androidx.core"]
+allowed_platform = "android.*, androidx.annotation, androidx.core"
+extra = ":sdk:shared:core:infrastructure additionally reaches :sdk:shared:ffi:infrastructure and through it JNA"
+
+[api]
+gradle_project = ":sdk:{module}:api"
+project_kind = "com.android.library"
+allowed_projects = [
+  ":sdk:{module}:application",
+  ":sdk:kernel",
+  ":sdk:shared:common:api",
+  ":sdk:shared:core:application",
+  ":sdk:shared:observability:application",
+]
+forbidden_projects = [
+  "every *:domain project (ZERO exceptions: neither {module}:domain nor :sdk:shared:core:domain nor :sdk:shared:observability:domain; S-68)",
+  "every *:infrastructure project (including :sdk:shared:ffi:infrastructure, :sdk:shared:keystore:infrastructure, :sdk:shared:observability:infrastructure)",
+  ":sdk:runtime",
+  "another module",
+]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core", "kotlinx-coroutines-android", "androidx.annotation"]
+allowed_platform = "android.content.Intent and android.content.Context as parameters or return values, never stored; androidx.annotation"
+platform_note = "never a View, Service or Bitmap type in a signature"
+
+[composition_root]
+gradle_project = ":sdk:runtime"
+project_kind = "com.android.library"
+allowed_projects = ["every first-party project (including :sdk:shared:keystore:infrastructure and :sdk:shared:observability:infrastructure)"]
+forbidden_projects = ["none first-party; the root is the one project that sees all"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core", "kotlinx-coroutines-android", "androidx.annotation", "androidx.core"]
+allowed_platform = "android.*, androidx.annotation, androidx.core"
+extra = "no other library directly; native access goes through :sdk:shared:core:infrastructure"
+
+[kernel]
+gradle_project = ":sdk:kernel"
+project_kind = "kotlin(\"jvm\")"
+allowed_projects = []
+forbidden_projects = ["every first-party project"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core"]
+allowed_platform = "none"
+
+[shared_contracts]
+gradle_project = ":sdk:shared:core:domain, :sdk:shared:gate:domain, :sdk:shared:observability:domain"
+project_kind = "kotlin(\"jvm\")"
+allowed_projects = [":sdk:kernel"]
+forbidden_projects = ["everything else"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core"]
+allowed_platform = "none"
+
+[shared_application]
+gradle_project = ":sdk:shared:core:application, :sdk:shared:observability:application"
+project_kind = "kotlin(\"jvm\")"
+allowed_projects = [
+  ":sdk:kernel",
+  ":sdk:shared:core:domain (for :sdk:shared:core:application only: CoreError.toCoreFailure() -> CoreFailure)",
+  ":sdk:shared:observability:domain (for :sdk:shared:observability:application only: SdkLog bridging LogSinkContract/Redactor)",
+]
+forbidden_projects = ["every infrastructure project", "every api project", ":sdk:runtime", "any other module"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core"]
+allowed_platform = "none"
+
+[shared_common_infrastructure]
+gradle_project = ":sdk:shared:common:infrastructure"
+project_kind = "kotlin(\"jvm\")"
+allowed_projects = [":sdk:kernel"]
+forbidden_projects = ["everything else"]
+allowed_libraries = ["kotlin-stdlib"]
+allowed_platform = "JDK only (SystemClockAdapter)"
+
+[owners]
+gradle_project = ":sdk:shared:ffi:infrastructure, :sdk:shared:keystore:infrastructure, :sdk:shared:observability:{domain,application,infrastructure}"
+project_kind = "com.android.library for ffi:infrastructure and keystore:infrastructure; kotlin(\"jvm\") for observability:{domain,application,infrastructure}"
+allowed_projects = [
+  ":sdk:kernel (every capability layer project)",
+  ":sdk:shared:observability:domain (for :sdk:shared:observability:application and :infrastructure)",
+  ":sdk:shared:observability:application (for :sdk:shared:observability:infrastructure)",
+]
+forbidden_projects = ["every other project; flat :sdk:shared:{name} projects are forbidden (S-68); ffi:infrastructure imports no first-party code but kernel"]
+allowed_libraries = { ffi = ["kotlin-stdlib", "kotlinx-coroutines-core", "jna"], keystore = ["kotlin-stdlib", "androidx.annotation"], observability = ["kotlin-stdlib", "kotlinx-coroutines-core"] }
+allowed_platform = "ffi:infrastructure, keystore:infrastructure: android.* and java.security; observability:{domain,application,infrastructure}: none"
+
+[testing]
+gradle_project = ":sdk:testing"
+project_kind = "kotlin(\"jvm\")"
+allowed_projects = [":sdk:kernel", ":sdk:shared:core:domain", ":sdk:shared:gate:domain", "every {module}:domain (contracts only)"]
+forbidden_projects = [":sdk:shared:ffi:infrastructure", "every infrastructure project", "every api project", ":sdk:runtime"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core", "kotlinx-coroutines-test", "konsist"]
+allowed_platform = "none"
+test_time = "published at the SDK version; no ABI dump and no Since: (F204)"
+
+[testing_android]
+gradle_project = ":sdk:testing-android"
+project_kind = "com.android.library"
+allowed_projects = [":sdk:kernel", ":sdk:shared:common:api", "every {module}:api"]
+forbidden_projects = ["every domain, application and infrastructure project", ":sdk:shared:ffi:infrastructure", ":sdk:shared:observability:*", ":sdk:runtime"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-core", "kotlinx-coroutines-android", "kotlinx-coroutines-test"]
+allowed_platform = "android.content.Intent and android.content.Context (what FakeAccess.settingsIntent takes and returns), androidx.annotation"
+test_time = "published at the SDK version; no ABI dump and no Since: (F204)"
+
+[fixture]
+gradle_project = ":sdk:fixture"
+project_kind = "com.android.application ({project_package}.sdk.fixture)"
+allowed_projects = [":sdk:runtime (it hosts the SDK through the public edge, exactly as a partner app)"]
+forbidden_projects = ["every other :sdk:* project"]
+allowed_libraries = ["kotlin-stdlib", "kotlinx-coroutines-android", "the AndroidX test libraries in androidTest"]
+allowed_platform = "android.*, androidx.annotation, androidx.core"
+host = "a host, not a layer: it gets no exception from the host edge beyond being unpublished (F191)"
+
+# ============================================================
+# API VERSUS IMPLEMENTATION
+# ============================================================
+
+[api_visibility]
+rule = "api(project(...)) only when a type of the dependency appears in the depending project's public signatures"
+public_edge = [
+  ":sdk:runtime -> :sdk:kernel",
+  ":sdk:runtime -> :sdk:{module}:api (one per manifest row whose layers include api)",
+  ":sdk:runtime -> :sdk:shared:common:api",
+  ":sdk:{module}:api -> :sdk:kernel",
+  ":sdk:{module}:api -> :sdk:shared:common:api",
+]
+implementation = "every other project edge, including runtime -> infrastructure and runtime -> shared/core/infrastructure"
+leak = "an `api(...)` on an implementation project would expose a type hosts may not reference; checkLayerEdges fails it"
+
+[configuration]
+jvm_toolchain = "every convention plugin sets the same jvmToolchain and jvmTarget (17 today) and matching compileOptions"
+explicit_api = "on everywhere but :sdk:shared:ffi:infrastructure (generated code)"
+test_dependencies = "exempt from the owner rule, still from the catalog"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // domain reaches the platform
+import android.content.Context
+❌ // application reaches the adapter instead of the port
+import {project_package}.sdk.shared.common.infrastructure.adapters.SystemClockAdapter
+❌ // api reaches an infrastructure project
+implementation(project(":sdk:lending:infrastructure"))
+❌ // one module reaches another
+implementation(project(":sdk:members:application"))
+❌ // the fixture reaches past the host edge
+implementation(project(":sdk:lending:api"))
+"""
+
+good = """
+✅ // domain: kernel and its own shared contracts only
+implementation(project(":sdk:kernel"))
+implementation(project(":sdk:shared:core:domain"))
+✅ // runtime exposes the public edge with api(...)
+api(project(":sdk:kernel"))
+api(project(":sdk:lending:api"))
+api(project(":sdk:shared:common:api"))
+✅ // a host in test source sets
+testImplementation(project(":sdk:testing-android"))
+✅ // the fixture hosts the SDK exactly as a partner app does
+implementation(project(":sdk:runtime"))
+"""
+
+[examples.enforcer]
+code = """
+// checkLayerEdges walks the Gradle project graph and fails unconditionally (S-68) on: - ANY *:api
+// -> *:domain edge (neither {module}:domain nor :sdk:shared:core:domain nor
+// :sdk:shared:observability:domain);
+//   - ANY *:api -> *:infrastructure edge;
+// - ANY flat :sdk:shared:{name} project (every project under :sdk:shared: MUST end in :domain,
+// :application, :infrastructure or :api);
+//   - a {module} -> {other_module} edge;
+//   - anything but :sdk:fixture -> :sdk:runtime;
+//   - :sdk:fixture -> anything but :sdk:runtime;
+//   - anything but :sdk:shared:core:infrastructure -> :sdk:shared:ffi:infrastructure;
+//   - anything but :sdk:runtime -> :sdk:shared:keystore:infrastructure;
+//   - :sdk:testing-android -> anything but kernel, shared:common:api and a {module}:api.
+// Error mappers in :sdk:{module}:api read CoreFailure from :sdk:shared:core:application and
+// ApplicationError from :sdk:{module}:application; Konsist (ApiNoDomainImportTest) enforces zero
+// *:domain imports in every *:api project.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does every edge follow api -> application -> domain <- infrastructure?
+✅ Is every inter-project edge implementation(...) except the public api(...) edges of the manifest?
+✅ Does no module import another module?
+✅ Does no host reference a project outside the public edge (plus the two test-time ones)?
+✅ Does domain have no Android import and no logging facade?
+✅ Is the fixture a host (runtime only)?
+✅ Does `just lint` (checkLayerEdges, checkDependencyOwners, Konsist) pass?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/folder-structures/repo.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]

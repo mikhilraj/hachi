@@ -1,0 +1,702 @@
+[metadata]
+rule_id = "input-validation"
+category = "validation"
+description = "Input validation strategies for commands, queries, and DTOs"
+
+[core_principles]
+validate_at_boundaries = "Validate all inputs at system boundaries (API, CLI, etc.)"
+fail_fast = "Validate early before domain logic"
+collect_all_errors = "Return all field errors at once where a user sees them: presentation requests (crates/{module}/presentation/src/requests/{name}_request.rs) collect Vec<ValidationError>. Application validators fail fast with the first ValidationError."
+use_domain_validation = "After input validation, let domain enforce business rules"
+one_error_shape = "Every validation failure is the single ValidationError { field, message } from crates/{module}/application/src/errors/validation_error.rs, wrapped by ApplicationError::Validation(#[from] ValidationError)"
+named_fields_and_messages = "Every field name and message text passed to ValidationError::new is a named constant (FIELD_*, MSG_*) of a constants/ module, never an inline literal (no-inline-literals.toml); a format! template with variables is the one literal that stays in place ([validation_constants])"
+
+[validation_constants]
+
+field_and_message_constants = """
+The snippets in this file read the constants below. A field or message that the application
+validator and the presentation request both report is defined ONCE, in the module's application
+constants, and presentation imports it by lib name (constants-placement.toml: no duplicate
+values). A field or message only the HTTP edge reports is a presentation constant.
+
+// crates/lending/application/src/constants/validation_constants.rs
+// Field names (ValidationError.field)
+pub const FIELD_ITEMS: &str = "items";
+pub const FIELD_TOTAL: &str = "total";
+pub const FIELD_COPIES: &str = "copies";
+pub const FIELD_FINE_AMOUNT_MINOR: &str = "fine_amount_minor";
+pub const FIELD_CREDIT_BPS: &str = "credit_bps";
+// Limits and messages (ValidationError.message); the item cap is the domain's, re-exported
+pub use lending_domain::constants::MAX_LOAN_ITEMS;
+pub const MAX_COPIES: u32 = 1000;
+pub const MSG_ITEMS_REQUIRED: &str = "at least one item is required";
+pub const MSG_TOO_MANY_ITEMS: &str = "at most 100 items are allowed, the book included";
+pub const MSG_BOOK_IDS_NOT_UNIQUE: &str = "book ids must be unique";
+pub const MSG_COPIES_OUT_OF_RANGE: &str = "must be between 1 and 1000";
+pub const MSG_TOTAL_OUT_OF_RANGE: &str = "total exceeds supported range";
+pub const MSG_MUST_BE_POSITIVE: &str = "must be positive";
+pub const MSG_MUST_NOT_BE_NEGATIVE: &str = "must not be negative";
+
+// crates/lending/presentation/src/constants/validation_constants.rs
+// Field names (ValidationError.field)
+pub const FIELD_BOOK_ID: &str = "book_id";
+pub const FIELD_NOTE: &str = "note";
+pub const FIELD_MEMBER_BRANCH: &str = "member_branch";
+pub const FIELD_EMAIL: &str = "email";
+pub const FIELD_NAME: &str = "name";
+// Limits (the note counts characters, never bytes: chars().count())
+pub const MAX_NOTE_LENGTH: usize = 500;
+// Messages (ValidationError.message)
+pub const MSG_REQUIRED: &str = "is required";
+pub const MSG_INVALID_ID: &str = "must be a valid id";
+pub const MSG_NOTE_TOO_LONG: &str = "must be at most 500 characters";
+pub const MSG_EMAIL_TOO_LONG: &str = "must be at most 255 characters";
+pub const MSG_EMAIL_TOO_SHORT: &str = "must be at least 5 characters";
+pub const MSG_INVALID_EMAIL: &str = "must be a valid email address";
+"""
+
+[where_to_validate]
+
+presentation_layer = """
+Presentation layer validates:
+✅ HTTP request format (JSON structure, required fields) - deserialization via shared_serialization_presentation
+✅ Basic type constraints (string length, number ranges, id syntax)
+✅ Request-specific rules (pagination params, filters)
+✅ Collects EVERY field error into Vec<ValidationError> for one 400 response
+
+// crates/lending/presentation/src/requests/create_loan_request.rs
+// The wire body is the contracts crate's CreateLoanRequest ({"book_id", "note"}); the module wraps
+// it transparently and validates self.0 here (presentation/requests.toml [example]). Both values
+// are checked only at this edge, so their field names, the note limit and the messages are this
+// crate's constants. The command's items stay empty: the book named by book_id is the loan.
+use lending_application::dtos::BookId;
+use lending_application::errors::ValidationError;
+use lending_application::messages::commands::CreateLoanCommand;
+use shared_api_application::dtos::UserId;
+use shared_serialization_presentation::Decode;
+
+use crate::constants::{
+    FIELD_BOOK_ID, FIELD_NOTE, MAX_NOTE_LENGTH, MSG_INVALID_ID, MSG_NOTE_TOO_LONG,
+};
+
+#[derive(Debug, Decode)]
+#[serde(crate = "shared_serialization_presentation::__serde", transparent)]
+pub struct CreateLoanRequest(pub shared_api_presentation::requests::CreateLoanRequest);
+
+impl CreateLoanRequest {
+    /// Validates every field and builds the command, binding owner_id from AuthenticatedUser
+    /// (L-138).
+    pub fn into_command(self, owner_id: UserId) -> Result<CreateLoanCommand, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+        let wire = self.0;
+
+        // Id syntax is checked through shared_id_application
+        let book_id = match shared_id_application::parse(&wire.book_id) {
+            Ok(bytes) => Some(BookId::from_bytes(bytes)),
+            Err(_) => {
+                errors.push(ValidationError::new(FIELD_BOOK_ID, MSG_INVALID_ID));
+                None
+            }
+        };
+
+        // The limit counts characters, never bytes: 500 'é' (1000 bytes) pass
+        if wire
+            .note
+            .as_deref()
+            .is_some_and(|note| note.chars().count() > MAX_NOTE_LENGTH)
+        {
+            errors.push(ValidationError::new(FIELD_NOTE, MSG_NOTE_TOO_LONG));
+        }
+
+        match book_id {
+            Some(book_id) if errors.is_empty() => Ok(CreateLoanCommand {
+                owner_id,
+                book_id,
+                note: wire.note,
+                items: Vec::new(),
+            }),
+            _ => Err(errors),
+        }
+    }
+}
+
+// crates/lending/presentation/src/endpoints/controllers/loan_controller.rs
+pub async fn create_loan(
+    State(service): State<Arc<LoanApplicationService>>,
+    user: AuthenticatedUser,
+    body: Result<Json<CreateLoanRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
+    let Json(request) = body?;
+    let cmd = request.into_command(user.user_id())?; // Vec<ValidationError> -> ApiError (400)
+    let loan = service.create_loan(cmd).await?; // ApplicationError -> ApiError
+    // The complete LoanDto, projected into the wire LoanResponse
+    Ok((StatusCode::CREATED, Json(ApiResponse::success(LoanResponse::from(loan)))))
+}
+"""
+
+application_layer = """
+Application layer validates:
+✅ Command/Query structure
+✅ DTO completeness
+✅ Cross-field validation
+✅ Format validation (email, phone, etc.)
+✅ Fails fast: returns the first ValidationError (commands may come from HTTP, CLI, jobs or other modules)
+
+// crates/lending/application/src/transformation/validators/create_loan_validator.rs
+// The command's items are the extra borrowed items beside book_id: an HTTP create carries none,
+// so the validator checks their count and each item, never that the list is non-empty.
+use crate::constants::{
+    FIELD_ITEMS, MAX_COPIES, MAX_LOAN_ITEMS, MSG_COPIES_OUT_OF_RANGE, MSG_TOO_MANY_ITEMS,
+};
+use crate::errors::ValidationError;
+use crate::messages::commands::CreateLoanCommand;
+
+pub struct CreateLoanValidator;
+
+impl CreateLoanValidator {
+    pub fn validate(cmd: &CreateLoanCommand) -> Result<(), ValidationError> {
+        // The primary book becomes the loan's first item: it and the extra items together must
+        // fit the domain cap, checked before any item is built
+        if cmd.items.len().saturating_add(1) > MAX_LOAN_ITEMS {
+            return Err(ValidationError::new(FIELD_ITEMS, MSG_TOO_MANY_ITEMS));
+        }
+
+        for (i, item) in cmd.items.iter().enumerate() {
+            if !(1..=MAX_COPIES).contains(&item.copies) {
+                return Err(ValidationError::new(
+                    format!("items[{i}].copies"),
+                    MSG_COPIES_OUT_OF_RANGE,
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+"""
+
+domain_layer = """
+Domain layer validates:
+✅ Business rules (invariants)
+✅ Domain constraints
+✅ State transitions
+
+Domain validation is NOT input validation - it's business rule enforcement!
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+// The one constructor: the create use case maps the primary book and the extra items, passes the
+// validated note and reads the time from its Clock (the domain mints no id and reads no clock)
+impl Loan {
+    const MAX_TOTAL_MINOR: i64 = 100_000_000;
+
+    pub fn new(
+        id: LoanId,
+        user_id: UserId,
+        items: Vec<LoanItem>,
+        note: Option<String>,
+        now: Timestamp,
+    ) -> Result<Self, LoanError> {
+        // Business rule: Loan must have at least one item (the primary book comes first)
+        if items.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        // Business rule: At most MAX_LOAN_ITEMS items, the primary book included
+        if items.len() > MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
+        }
+
+        // Business rule: Total must not exceed maximum (integer minor units, one currency)
+        let total = Self::checked_total(&items)?;
+        if total.minor_units() > Self::MAX_TOTAL_MINOR {
+            return Err(LoanError::TotalExceedsLimit {
+                total_minor: total.minor_units(),
+                limit_minor: Self::MAX_TOTAL_MINOR,
+            });
+        }
+
+        // Business rule: Cannot have duplicate books
+        let mut book_ids = HashSet::new();
+        for item in &items {
+            if !book_ids.insert(item.book_id()) {
+                return Err(LoanError::DuplicateItem);
+            }
+        }
+
+        Ok(Self {
+            id,
+            user_id,
+            kind: LoanKind::PrintBook,
+            title: PRINT_BOOK_TITLE.to_string(),
+            items,
+            note,
+            status: LoanStatus::Requested,
+            cancellation_reason: None,
+            total,
+            version: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+}
+"""
+
+[validation_strategies]
+
+fail_fast_validation = """
+Fail on first error - the default for application validators:
+
+pub fn validate(cmd: &CreateLoanCommand) -> Result<(), ValidationError> {
+    // The extra items plus the primary book must fit the domain cap
+    if cmd.items.len().saturating_add(1) > MAX_LOAN_ITEMS {
+        return Err(ValidationError::new(FIELD_ITEMS, MSG_TOO_MANY_ITEMS));
+    }
+
+    if let Some((i, _)) = cmd.items.iter().enumerate().find(|(_, item)| item.copies == 0) {
+        return Err(ValidationError::new(format!("items[{i}].copies"), MSG_MUST_BE_POSITIVE));
+    }
+
+    Ok(())
+}
+
+// The note's length is an edge check (the request above): it counts characters with
+// note.chars().count() > MAX_NOTE_LENGTH, never bytes with len().
+
+✅ Simple implementation
+✅ Propagates with ? into ApplicationError::Validation
+❌ Caller only sees one error at a time (use collect-all at the HTTP boundary)
+"""
+
+collect_all_errors = """
+Collect all errors before failing - at the presentation boundary (better UX):
+
+// Private helper called inside CreateLoanRequest::into_command(); the request is the transparent
+// wrapper over the wire struct, so its fields are request.0's
+fn validation_errors(request: &CreateLoanRequest) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    let wire = &request.0;
+
+    if shared_id_application::parse(&wire.book_id).is_err() {
+        errors.push(ValidationError::new(FIELD_BOOK_ID, MSG_INVALID_ID));
+    }
+
+    if wire.note.as_deref().is_some_and(|note| note.chars().count() > MAX_NOTE_LENGTH) {
+        errors.push(ValidationError::new(FIELD_NOTE, MSG_NOTE_TOO_LONG));
+    }
+
+    errors
+}
+
+✅ User sees all errors at once
+✅ Better UX
+✅ Same ValidationError shape as the application layer
+❌ Slightly more complex
+"""
+
+[validation_patterns]
+
+validator_struct = """
+Split a complex validator into private checks, keeping the one static entry point:
+
+// crates/lending/application/src/transformation/validators/create_loan_validator.rs
+// The same CreateLoanValidator the create-loan use cases call as
+// CreateLoanValidator::validate(&command): one type, one static signature, its limits named
+// constants (the item cap is the domain's, re-exported)
+pub struct CreateLoanValidator;
+
+impl CreateLoanValidator {
+    pub fn validate(cmd: &CreateLoanCommand) -> Result<(), ValidationError> {
+        Self::validate_items(&cmd.items)?;
+        Self::validate_total(&cmd.items)?;
+        Ok(())
+    }
+
+    fn validate_items(items: &[LoanItemDto]) -> Result<(), ValidationError> {
+        // The primary book is the loan's first item, so the extra items leave room for it
+        if items.len().saturating_add(1) > MAX_LOAN_ITEMS {
+            return Err(ValidationError::new(FIELD_ITEMS, MSG_TOO_MANY_ITEMS));
+        }
+
+        for (i, item) in items.iter().enumerate() {
+            if !(1..=MAX_COPIES).contains(&item.copies) {
+                return Err(ValidationError::new(
+                    format!("items[{i}].copies"),
+                    MSG_COPIES_OUT_OF_RANGE,
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate_total(items: &[LoanItemDto]) -> Result<(), ValidationError> {
+        // The sum must fit integer minor units; the aggregate applies the loan total limit
+        items.iter().try_fold(0i64, |acc, item| {
+            item.fine_amount_minor
+                .checked_mul(i64::from(item.copies))
+                .and_then(|item_total| acc.checked_add(item_total))
+                .ok_or_else(|| ValidationError::new(FIELD_TOTAL, MSG_TOTAL_OUT_OF_RANGE))
+        })?;
+
+        Ok(())
+    }
+}
+
+✅ Organized validation logic
+✅ One type and one static signature, wherever a use case validates
+✅ Limits are named constants, never a second copy of the domain's cap
+"""
+
+trait_based_validation = """
+Use trait for types that can validate themselves:
+
+pub trait Validatable {
+    fn validate(&self) -> Result<(), ValidationError>;
+}
+
+impl Validatable for CreateLoanCommand {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if self.items.len().saturating_add(1) > MAX_LOAN_ITEMS {
+            return Err(ValidationError::new(FIELD_ITEMS, MSG_TOO_MANY_ITEMS));
+        }
+
+        Ok(())
+    }
+}
+
+// Usage in handler:
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    cmd.validate()?;  // ← ValidationError -> ApplicationError::Validation
+    // ...
+}
+
+✅ Self-validating types
+✅ Consistent interface
+"""
+
+[common_validations]
+
+required_fields = """
+Check required fields are present:
+
+if request.book_id.trim().is_empty() {
+    errors.push(ValidationError::new(FIELD_BOOK_ID, MSG_REQUIRED));
+}
+
+if request.member_branch.is_none() {
+    errors.push(ValidationError::new(FIELD_MEMBER_BRANCH, MSG_REQUIRED));
+}
+
+if request.note.as_deref().is_some_and(|note| note.trim().is_empty()) {
+    errors.push(ValidationError::new(FIELD_NOTE, MSG_REQUIRED));
+}
+"""
+
+string_validation = """
+Validate string constraints:
+
+// Length
+if email.len() > 255 {
+    errors.push(ValidationError::new(FIELD_EMAIL, MSG_EMAIL_TOO_LONG));
+}
+
+if email.len() < 5 {
+    errors.push(ValidationError::new(FIELD_EMAIL, MSG_EMAIL_TOO_SHORT));
+}
+
+// Format - a hand-written check is usually enough
+if !email.contains('@') {
+    errors.push(ValidationError::new(FIELD_EMAIL, MSG_INVALID_EMAIL));
+}
+
+// If a pattern really needs a regex, application validators inject a shared_regex_domain
+// PatternMatcher port (implemented by shared_regex_infrastructure and wired at the composition
+// root); presentation never imports shared_regex_infrastructure, and domain stays std-only.
+
+// Non-empty
+if name.trim().is_empty() {
+    errors.push(ValidationError::new(FIELD_NAME, MSG_REQUIRED));
+}
+"""
+
+numeric_validation = """
+Validate numeric constraints:
+
+// Range
+if !(1..=1000).contains(&copies) {
+    errors.push(ValidationError::new(FIELD_COPIES, MSG_COPIES_OUT_OF_RANGE));
+}
+
+// Positive
+if fine_amount_minor <= 0 {
+    errors.push(ValidationError::new(FIELD_FINE_AMOUNT_MINOR, MSG_MUST_BE_POSITIVE));
+}
+
+// Non-negative
+if credit_bps < 0 {
+    errors.push(ValidationError::new(FIELD_CREDIT_BPS, MSG_MUST_NOT_BE_NEGATIVE));
+}
+"""
+
+collection_validation = """
+Validate collections:
+
+// Not empty (where the use case needs at least one)
+if items.is_empty() {
+    errors.push(ValidationError::new(FIELD_ITEMS, MSG_ITEMS_REQUIRED));
+}
+
+// Size limits (the extra items leave room for the primary book)
+if items.len().saturating_add(1) > MAX_LOAN_ITEMS {
+    errors.push(ValidationError::new(FIELD_ITEMS, MSG_TOO_MANY_ITEMS));
+}
+
+// Unique values
+let ids: HashSet<&str> = items.iter().map(|item| item.book_id.as_str()).collect();
+if ids.len() != items.len() {
+    errors.push(ValidationError::new(FIELD_ITEMS, MSG_BOOK_IDS_NOT_UNIQUE));
+}
+
+// Validate each item
+for (i, item) in items.iter().enumerate() {
+    if item.copies == 0 {
+        errors.push(ValidationError::new(format!("items[{i}].copies"), MSG_MUST_BE_POSITIVE));
+    }
+}
+"""
+
+[validation_error_types]
+
+validation_error_struct = """
+ONE shape for every validation failure in the project:
+
+// crates/lending/application/src/errors/validation_error.rs
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{field}: {message}")]
+pub struct ValidationError {
+    /// Path of the rejected field, e.g. "items[2].copies"
+    pub field: String,
+    /// Human-readable reason, e.g. "must be between 1 and 1000"
+    pub message: String,
+}
+
+impl ValidationError {
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { field: field.into(), message: message.into() }
+    }
+}
+
+// Wrapped by the module's ApplicationError:
+//     #[error("invalid input")]
+//     Validation(#[from] ValidationError),
+
+✅ Includes field name
+✅ Descriptive messages
+✅ Several errors = Vec<ValidationError> (no Multiple variant, no second error type)
+❌ No enum of Required/InvalidFormat/OutOfRange/TooLong/... variants
+"""
+
+[using_serde_validation]
+
+serde_deserialize_validation = """
+Deserialization checks SHAPE only; validation is explicit code.
+
+✅ Deserialize into a plain {Name}Request through the owner crate, then validate:
+
+// crates/lending/presentation/src/requests/create_loan_request.rs
+use shared_serialization_presentation::Decode;
+
+// Transparent over the contracts crate's plain Decode type: serde checks the shape of
+// {"book_id", "note"} and nothing else
+#[derive(Debug, Decode)]
+#[serde(crate = "shared_serialization_presentation::__serde", transparent)]
+pub struct CreateLoanRequest(pub shared_api_presentation::requests::CreateLoanRequest);
+
+// ...then request.into_command(user.user_id()) as shown above (a collect-all helper such as
+// validation_errors() is a private helper called inside into_command, not a second API).
+
+❌ Custom #[serde(deserialize_with = "...")] validators:
+- they need serde's Deserializer/Error traits, which only shared_serialization_presentation may import
+- they stop at the first problem and produce serde messages instead of ValidationError
+"""
+
+[integration_with_handlers]
+
+validate_before_domain = """
+Validate in handler before calling domain:
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    // 1. Input validation (application layer) - ValidationError -> ApplicationError::Validation
+    CreateLoanValidator::validate(&cmd)?;
+
+    // 2. Domain logic (will do its own business rule validation) - LoanError ->
+    // ApplicationError::Loan
+    let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+    let id = LoanId::from_bytes(self.ids.new_id());
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+
+    // 3. Persist - RepositoryError -> ApplicationError::Repository (L-138 owner-scoped)
+    self.loans.save(cmd.owner_id, &loan).await?;
+
+    Ok(loan.id())
+}
+
+✅ Input validated first
+✅ Domain validates business rules
+✅ Clear separation of concerns
+"""
+
+[testing_validation]
+
+test_validation = """
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validation_rejects_an_item_without_copies() {
+        let cmd = CreateLoanCommand {
+            owner_id: UserId::from_bytes([2; 16]),
+            book_id: BookId::from_bytes([1; 16]),
+            note: Some("for the reading group".to_string()),
+            items: vec![LoanItemDto {
+                id: "item-1".to_string(),
+                book_id: "book-2".to_string(),
+                copies: 0,  // ← Invalid
+                fine_amount_minor: 0,
+            }],
+        };
+
+        let err = CreateLoanValidator::validate(&cmd).unwrap_err();
+
+        assert_eq!(err, ValidationError::new("items[0].copies", MSG_COPIES_OUT_OF_RANGE));
+    }
+
+    // The local request wraps the wire struct (shared_api_presentation's CreateLoanRequest)
+    use shared_api_presentation::requests::CreateLoanRequest as WireCreateLoanRequest;
+
+    #[test]
+    fn test_request_counts_note_characters() {
+        let owner_id = UserId::from_bytes([2; 16]);
+        let request = CreateLoanRequest(WireCreateLoanRequest {
+            book_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            note: Some("é".repeat(MAX_NOTE_LENGTH)), // 500 characters, 1000 bytes: accepted
+        });
+
+        let cmd = request.into_command(owner_id).unwrap();
+
+        assert!(cmd.items.is_empty());
+        assert_eq!(cmd.note.map(|note| note.chars().count()), Some(MAX_NOTE_LENGTH));
+    }
+
+    #[test]
+    fn test_request_collects_multiple_errors() {
+        let owner_id = UserId::from_bytes([2; 16]);
+        let request = CreateLoanRequest(WireCreateLoanRequest {
+            book_id: "not-a-uuid".to_string(),           // ← Error 1
+            note: Some("x".repeat(MAX_NOTE_LENGTH + 1)), // ← Error 2
+        });
+
+        let errors = request.into_command(owner_id).unwrap_err();
+
+        let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
+        assert_eq!(fields, ["book_id", "note"]);
+    }
+}
+"""
+
+[best_practices]
+
+validate_early = """
+✅ Validate at system boundaries (API, CLI)
+✅ Validate before expensive operations
+✅ Validate before domain logic
+
+❌ Don't skip validation assuming input is valid
+❌ Don't validate in domain for input format (that's application's/presentation's job)
+"""
+
+collect_errors = """
+✅ Collect all field errors at the HTTP boundary (presentation requests)
+✅ Return them together for better UX (one 400 listing every field)
+✅ Application validators may fail fast - they guard every caller, not just HTTP
+
+❌ Don't make an HTTP user retry once per invalid field
+"""
+
+descriptive_errors = """
+✅ Include field name in error (field)
+✅ Include expected format/range (message)
+✅ Include actual value if helpful and not sensitive
+
+Examples (Display of ValidationError = "{field}: {message}"):
+✅ "email: must be a valid email address"
+✅ "items[2].copies: must be between 1 and 1000"
+✅ "note: must be at most 500 characters"
+
+❌ "Invalid input"
+❌ "Validation failed"
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Validating in domain what should be validated in application/presentation
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+impl Loan {
+    pub fn new(account_id: &str, items: Vec<LoanItem>) -> Result<Self, LoanError> {
+        // ❌ Domain shouldn't parse raw strings (and domain never uses regex)
+        if !EMAIL_REGEX.is_match(account_id) {
+            return Err(LoanError::InvalidBranch);
+        }
+        // ...
+    }
+}
+
+✅ Domain receives typed values:
+impl Loan {
+    pub fn new(account_id: UserId, items: Vec<LoanItem>, created_at: Timestamp) -> Result<Self, LoanError> {
+        // UserId was parsed at the boundary (shared_id_application::parse in presentation)
+        // Domain only validates business rules
+        if items.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+        // ...
+    }
+}
+"""
+
+anti_pattern_2 = """
+❌ Silently ignoring validation errors
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    if CreateLoanValidator::validate(&cmd).is_err() {
+        // ❌ Silently use defaults or skip
+        return Ok(LoanId::from_bytes([0; 16]));
+    }
+    // ...
+}
+
+✅ Propagate validation errors:
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    CreateLoanValidator::validate(&cmd)?;  // ← Propagate error
+    // ...
+}
+"""
+
+[quick_checklist]
+checklist = """
+When implementing input validation:
+□ Validating at system boundary (API/CLI)?
+□ Validating before domain logic?
+□ Presentation requests collect all field errors (Vec<ValidationError>)?
+□ Application validators return Result<(), ValidationError> (fail fast)?
+□ Only the single ValidationError { field, message } shape (no enums, no String errors)?
+□ Descriptive messages with field names?
+□ Field names and messages are FIELD_* / MSG_* constants (no inline literal in ValidationError::new)?
+□ serde/regex/uuid gated inside their layer crates (shared_serialization_presentation in presentation; shared_regex_domain/shared_id_domain in application; shared_id_application in presentation; shared_*_infrastructure only in infrastructure)?
+□ Testing validation logic?
+□ NOT validating business rules in input validation?
+□ NOT silently ignoring validation errors?
+"""

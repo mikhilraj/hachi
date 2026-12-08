@@ -1,0 +1,945 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "technical_contracts"
+layer = "domain"
+description = "Technical service trait definitions for infrastructure concerns"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Service}Port"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "{operation}"
+visibility = "pub"
+signature = "fn {operation}(&self, {params}) -> impl std::future::Future<Output = Result<{ReturnType}, RepositoryError>> + Send"
+description = "Performs technical operation"
+
+[[methods.common]]
+name = "report"
+visibility = "pub"
+signature = "fn report(&self, update: {Update})"
+description = "Only on a report-only port (design rule technical_contracts report_only_ports): the use case reports progress or an event for display while it runs; sync, returns nothing, and the implementation (an infrastructure adapter, or a presentation port printer in commands/printers) handles its own failures"
+
+# ============================================================
+# PURPOSE-NAMED PORTS AND THEIR FAKES (the agent split)
+# ============================================================
+# A technical contract is named after the capability, never the provider: WebSearch, PageFetch,
+# PageRender, DocumentExtract, OptionCompare, Summarise, Draft, ToolCache and EgressGuard in
+# shared-tools-domain; Planner, StepDispatcher, ServerStepRunner and DeviceRegistry in
+# circulation-domain. One trait per file, one implementation per provider, one fake per port.
+[purpose_named]
+file = "{capability}_port.rs"
+trait_name = "{Capability}Port"
+no_provider = "No provider name, endpoint, credential or vendor type appears in the trait, its input or its output; a provider is a deployment value read by the adapter's models/config."
+input_output = "Each port has one input and one output value object in models/value_objects/, one per file, so a call site reads as a purpose (search(query) -> hits) and never as a transport."
+fake = "The fake is crates/{module}/infrastructure/src/fakes/fake_{capability}.rs behind the `fakes` feature (design-rules/infrastructure/fakes.toml), with the same trait and error type. A new method on the port adds it to the fake in the same change."
+tool_side_effects = "A tool port is read-only or drafting: no send, pay, book, post, publish, delete or write method (server-tools.toml). Sending is a device step with an approval."
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Technical contracts return the module's technical-free port error
+# RepositoryError { NotFound, Conflict, Unavailable } (domain/src/errors/
+# repository_error.rs); infrastructure maps redis/sqlx/http errors onto it
+# and logs the detail through shared_observability_infrastructure. The exception is a
+# report-only port (progress, events for display): sync methods that return
+# nothing, implemented in infrastructure and/or by a presentation port printer.
+# Clock and IdFactory are NOT declared per module: they are defined once in
+# shared_kernel_domain (use shared_kernel_domain::{Clock, IdFactory, Timestamp}).
+[imports]
+std = []
+external = []
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/interfaces/technical_contracts/"
+use_comment_structure = true
+
+# ============================================================
+# ASYNC PATTERN
+# ============================================================
+[async_pattern]
+# Use RPITIT (Return Position Impl Trait in Traits) - requires Rust 1.75+
+# The async-trait crate is not used - no heap allocation, no vtable lookup
+style = "rpitit"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/domain/src/interfaces/technical_contracts/cache_port.rs
+//
+// NOTE: the time and id capabilities are NOT redeclared here. They are the
+// cross-module technical contracts of shared_kernel_domain:
+//     use shared_kernel_domain::{Clock, IdFactory, Timestamp};
+//     pub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }
+//     pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }
+// Clock is implemented in shared_time_infrastructure, IdFactory only in shared_id_infrastructure;
+// the domain never names chrono or uuid.
+use crate::errors::RepositoryError;
+
+/*
+Description: Technical contract for caching text values by key. Implementations may use Redis
+(through shared_cache_infrastructure), Memcached or an in-memory cache; the domain sees only this
+trait. Its methods use RPITIT for zero-cost async (no async-trait crate), so callers take the cache
+as a generic parameter, not a trait object, for the best performance.
+
+Technical Requirements:
+- Values are text; the caller encodes and decodes anything richer before and after the cache
+- An entry with a time-to-live expires after that many seconds; one without stays until removed
+- The cache may evict any entry at any time, so a miss is always a normal answer
+- A backend failure is RepositoryError::Unavailable; shared_observability_infrastructure logs the
+  cause
+- The backend is reached through its dependency owner (shared_cache_infrastructure for Redis), never
+  directly
+
+Contract Guarantees:
+- get returns Ok(None) for a missing, expired or evicted key, never an error
+- delete of a missing key succeeds, so an invalidation can always be repeated
+- The returned futures are Send, so they can run on any executor thread
+- Failures are RepositoryError variants only, never technical strings
+
+Implementation Responsibilities:
+- Prefix every key with the namespace of the cache before it reaches the backend
+- Map backend errors to RepositoryError::Unavailable and log their technical cause
+- Set a value and its expiry in one backend command
+- Stay Send + Sync so one cache can serve concurrent requests
+
+Usage Context:
+- Application services that cache read models or computed values between requests
+- Rate limits and short-lived markers that expire on their own
+- Caches created per namespace by CacheFactoryPort, one for each feature or tenant
+
+Methods:
+- set: Stores a text value under a key, with an optional time-to-live in seconds
+- get: Returns the value stored under a key, or None on a miss
+- delete: Removes the value stored under a key, if there is one
+- exists: Tells whether a key holds a live value
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait CachePort: Send + Sync {
+    /*
+    Description: Store a text value under a key, replacing any value already stored there. With
+    ttl_seconds the entry expires after that many seconds; without it the entry stays until it is
+    deleted, replaced or evicted by the backend to free memory.
+
+    Algorithm: Namespace the key, then write the entry in one backend command
+    1. Prefix key with the namespace of the cache
+    2. Write the value, with its expiry when ttl_seconds is given, in one backend command
+    3. Map the answer of the backend to Ok(()) or RepositoryError::Unavailable
+
+    Technical Requirements:
+    - The write replaces an existing value atomically; a reader sees the old or the new value
+    - The expiry is set in the same command as the value, so no entry exists without its expiry
+    - The value is stored exactly as given
+
+    Validation Steps:
+    1. Check that the backend connection is open, else return RepositoryError::Unavailable
+    2. Send the value and its expiry as one command and wait for the answer of the backend
+    3. Check that the backend acknowledged the write, else return RepositoryError::Unavailable
+
+    Side Effects: Writes or replaces the entry for key in the backend, together with its expiry
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The backend could not be reached or did not acknowledge the
+      write; the cause is logged via shared_observability_infrastructure, never put in the variant
+
+    Pre-conditions:
+    - key is non-empty and names one value within the namespace of the cache
+    - ttl_seconds, when given, is greater than zero
+
+    Post-conditions:
+    - On Ok, get(key) returns the value until it expires or is replaced, deleted or evicted
+    - On Err, the entry may hold the old value or the new one
+
+    Performance: O(1) - one backend command, plus a network round trip for a remote cache
+
+    Thread Safety: Thread-safe (can be called concurrently); the last write to a key wins
+
+    Technical Impact: Decides what later reads of the key return; a missing expiry keeps outdated
+    data in front of the source of truth until it is deleted
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the cache implementation
+    - key: The cache key, prefixed with the namespace of the cache by the implementation
+    - value: The text value to store, unchanged
+    - ttl_seconds: The time-to-live of the entry in seconds, or None to keep it until removed
+
+    Returns: A Send future resolving to Ok(()) once the value is stored, or
+    Err(RepositoryError::Unavailable) if the backend failed or did not answer
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn set(
+        &self,
+        key: &str,
+        value: &str,
+        ttl_seconds: Option<u64>,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+
+    /*
+    Description: Retrieve the text value stored under a key. A key that was never set, has expired
+    or was evicted gives Ok(None), because a cache may lose any entry at any time and callers must
+    always be able to fall back to the source of truth.
+
+    Algorithm: Namespace the key, then read the entry in one backend command
+    1. Prefix key with the namespace of the cache
+    2. Read the entry with one backend command
+    3. Return Ok(Some(value)) for a hit and Ok(None) for a miss
+
+    Technical Requirements:
+    - A miss is Ok(None), never an error
+    - An expired entry is never returned, even when the backend has not removed it yet
+    - The read changes nothing in the cache; in particular it does not refresh the expiry
+
+    Validation Steps:
+    1. Check that the backend connection is open, else return RepositoryError::Unavailable
+    2. Treat a missing, expired or evicted entry as a miss and return Ok(None)
+    3. Return the stored text unchanged for a hit, without refreshing its expiry
+
+    Side Effects: None (read-only query); the expiry of the entry is not refreshed by the read
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The backend could not be reached or did not answer in time; the
+      cause is logged via shared_observability_infrastructure, never put in the variant
+
+    Pre-conditions:
+    - key is the key the value was stored under, without the namespace prefix
+    - The cache backend is configured for the module
+
+    Post-conditions:
+    - On Ok(Some), the value is the last one stored under key, and it has not expired
+    - The cache is unchanged by the read
+
+    Performance: O(1) - one backend lookup, plus a network round trip for a remote cache
+
+    Thread Safety: Thread-safe (read-only operation); a concurrent set may change the value right
+    after the read
+
+    Technical Impact: Serves reads in front of the source of truth; a hit saves a slower lookup, and
+    every miss must be handled by the caller
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the cache implementation
+    - key: The cache key to read, prefixed with the namespace of the cache by the implementation
+
+    Returns: A Send future resolving to Ok(Some(value)) on a hit, Ok(None) on a miss, or
+    Err(RepositoryError::Unavailable) if the backend failed or timed out
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn get(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<String>, RepositoryError>> + Send;
+
+    /*
+    Description: Delete the value stored under a key, so the next read misses and falls back to the
+    source of truth. Deleting a key that does not exist succeeds, so callers can invalidate a key
+    after every write without first checking whether it is cached.
+
+    Algorithm: Namespace the key, then delete the entry in one backend command
+    1. Prefix key with the namespace of the cache
+    2. Delete the entry with one backend command
+    3. Return Ok(()) whether or not the entry existed
+
+    Technical Requirements:
+    - Delete is idempotent: a missing key is not an error, and a repeated delete succeeds
+    - After Ok, no reader sees the deleted value
+    - The delete is one backend command, with no read before it
+
+    Validation Steps:
+    1. Check that the backend connection is open, else return RepositoryError::Unavailable
+    2. Send the delete and wait for the acknowledgement of the backend
+    3. Treat a key that was already missing as success, not as RepositoryError::NotFound { resource:
+      NotFoundResource::Loan }
+
+    Side Effects: Removes the entry for key from the cache backend, if it was present
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The backend could not be reached or did not acknowledge the
+      delete; the cause is logged via shared_observability_infrastructure, never put in the variant
+
+    Pre-conditions:
+    - key is the key the value was stored under, without the namespace prefix
+    - The cache backend is configured for the module
+
+    Post-conditions:
+    - On Ok, get(key) returns Ok(None) until the key is set again
+    - On Err, the entry may still be present and may still be read
+
+    Performance: O(1) - one backend command, plus a network round trip for a remote cache
+
+    Thread Safety: Thread-safe (can be called concurrently); a concurrent set may add the key back
+
+    Technical Impact: The invalidation step after a write to the source of truth; a failed delete
+    leaves stale data readable until the entry expires
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the cache implementation
+    - key: The cache key to delete, prefixed with the namespace of the cache by the implementation
+
+    Returns: A Send future resolving to Ok(()) once the key is gone, whether or not it existed, or
+    Err(RepositoryError::Unavailable) if the backend failed
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn delete(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+
+    /*
+    Description: Check whether a key currently holds a value, without reading the value. The answer
+    can change right after it is given, since entries expire and are evicted, so it suits cheap
+    checks such as rate limits rather than a check followed by a read.
+
+    Algorithm: Namespace the key, then ask the backend in one command
+    1. Prefix key with the namespace of the cache
+    2. Ask the backend with one command whether the entry exists
+    3. Return Ok(true) for a live entry and Ok(false) otherwise
+
+    Technical Requirements:
+    - An expired entry counts as absent, even when the backend has not removed it yet
+    - The check reads no value and changes nothing in the cache
+    - The answer is not a lock: a later get may still miss
+
+    Validation Steps:
+    1. Check that the backend connection is open, else return RepositoryError::Unavailable
+    2. Treat an expired or evicted entry as absent and return Ok(false)
+    3. Return Ok(true) only for an entry that is present and has not expired
+
+    Side Effects: None (read-only query); the expiry of the entry is not refreshed by the check
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The backend could not be reached or did not answer in time; the
+      cause is logged via shared_observability_infrastructure, never put in the variant
+
+    Pre-conditions:
+    - key is the key the value was stored under, without the namespace prefix
+    - The cache backend is configured for the module
+
+    Post-conditions:
+    - On Ok(true), the key held a live value at the moment the backend answered
+    - The cache is unchanged by the check, and no expiry is refreshed
+
+    Performance: O(1) - one backend lookup, plus a network round trip for a remote cache
+
+    Thread Safety: Thread-safe (read-only operation); the answer may be stale by the time it is used
+
+    Technical Impact: A cheap presence check (rate limits, seen markers) that avoids transferring
+    the value; a stale answer must never gate a correctness decision
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the cache implementation
+    - key: The cache key to check, prefixed with the namespace of the cache by the implementation
+
+    Returns: A Send future resolving to Ok(true) if the key holds a live value, Ok(false) if not, or
+    Err(RepositoryError::Unavailable) if the backend failed
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn exists(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<bool, RepositoryError>> + Send;
+}
+
+/*
+Description: Technical contract for publishing domain events to a message broker or event bus. The
+payload is encoded by an infrastructure event-publisher adapter or serializer (via
+shared_serialization_infrastructure), because neither domain events nor application code carry
+serde (S-65); the port only moves the encoded text, tagged with its event type, to the subscribers
+of that type. Its methods use RPITIT for zero-cost async.
+
+Technical Requirements:
+- event_type names the event (such as user.registered) and routes it to its subscribers
+- The payload is sent as given; the port never decodes or re-encodes it
+- A batch keeps its order and is published all or nothing where the broker supports it
+- A broker failure is RepositoryError::Unavailable; a duplicate message is RepositoryError::Conflict
+- The broker is reached through its dependency owner, never a broker client crate directly
+
+Contract Guarantees:
+- The events of one publish_batch call are published in the order given
+- publish_batch is atomic where the broker supports it: every event is published or none is
+- An event that was already published is reported as Conflict, never delivered twice by the port
+- The returned futures are Send, and failures are never technical strings
+
+Implementation Responsibilities:
+- Publish through the dependency owner of the broker, with the event type as the routing key
+- Give each event a message id so that duplicates can be detected
+- Map broker errors to RepositoryError::Unavailable and duplicates to Conflict
+- Log the technical cause of each failure through shared_observability_infrastructure
+
+Usage Context:
+- Application services publishing the events an aggregate raised, once its change is stored
+- Outbox relays that forward stored events to the broker after a restart or failure
+- Publishers created per topic by EventPublisherFactoryPort
+
+Methods:
+- publish: Publishes one encoded event under its event type and waits until the broker accepts it
+- publish_batch: Publishes several encoded events in order, as one unit where the broker allows it
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait EventPublisherPort: Send + Sync {
+    /*
+    Description: Publish one domain event, already encoded, to the broker under its event type. The
+    subscribers of that event type receive the payload, and the future completes once the broker has
+    accepted the event, so the caller knows the event left the process before it reports success.
+
+    Algorithm: Tag, send, then wait for the broker to accept the event
+    1. Give the event a message id for duplicate detection
+    2. Send payload to the broker with event_type as the routing key
+    3. Wait for the broker to accept the event and map its answer to a result
+
+    Technical Requirements:
+    - The payload is sent unchanged, exactly as the mapper encoded it
+    - The event is routed by event_type only, never by the content of the payload
+    - The broker must accept the event before the future resolves to Ok
+
+    Validation Steps:
+    1. Check that the broker connection is open, else return RepositoryError::Unavailable
+    2. Check that the message id was not published before, else return RepositoryError::Conflict
+    3. Check that the broker accepted the event, else return RepositoryError::Unavailable
+
+    Side Effects:
+    - The event is published to the broker
+    - The subscribers of event_type receive the payload
+    - A failed publish is logged through shared_observability_infrastructure
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The broker could not be reached, failed the publish or did not
+      confirm in time; the cause is logged via shared_observability_infrastructure
+    - RepositoryError::Conflict - The event was already published (a duplicate message id)
+
+    Pre-conditions:
+    - event_type is the registered name of a domain event of the module
+    - payload is the event encoded by its mapper, within the message size limit of the broker
+
+    Post-conditions:
+    - On Ok, the broker has accepted the event and will deliver it to the subscribers of event_type
+    - On Unavailable, the event may or may not have reached the broker
+
+    Performance: O(n) in the size of the payload, plus one broker round trip
+
+    Thread Safety: Thread-safe (can be called concurrently); events of concurrent calls have no
+    ordering between them
+
+    Technical Impact: The path by which the module's domain events reach other modules and services;
+    a failure here blocks every downstream reaction to the event
+
+    Technical Standards: At-least-once delivery with idempotent message ids
+
+    Parameters:
+    - self: Reference to the event publisher implementation
+    - event_type: The name of the domain event, used to route it to its subscribers
+    - payload: The event encoded by its mapper, sent unchanged
+
+    Returns: A Send future resolving to Ok(()) once the broker accepted the event, or a
+    RepositoryError (Unavailable, Conflict) when the publish fails
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn publish(
+        &self,
+        event_type: &str,
+        payload: &str,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+
+    /*
+    Description: Publish several encoded domain events in one call, in the order given. Where the
+    broker supports transactions the batch is all or nothing, so the events of one aggregate change
+    reach their subscribers together or not at all, and no subscriber sees half of a change.
+
+    Algorithm: Tag each event, then send them in order in one broker transaction
+    1. Give each event a message id for duplicate detection
+    2. Open a broker transaction when the broker supports one
+    3. Send the events in the order given, each routed by its own event type
+    4. Commit the transaction and map the answer of the broker to a result
+
+    Technical Requirements:
+    - Events are published in the order of events
+    - The batch is atomic where the broker supports transactions
+    - Each payload is sent unchanged, routed by its own event type
+    - An empty batch publishes nothing and succeeds
+
+    Validation Steps:
+    1. Return Ok(()) for an empty batch without contacting the broker
+    2. Check that the broker connection is open, else return RepositoryError::Unavailable
+    3. Check that no message id was published before, else return RepositoryError::Conflict
+    4. Check that the broker committed the batch, else return RepositoryError::Unavailable
+
+    Side Effects:
+    - Every event of the batch is published to the broker, in order
+    - Subscribers receive each payload under its event type
+    - A failed batch is logged through shared_observability_infrastructure
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The broker could not be reached or failed the batch; the cause
+      is logged via shared_observability_infrastructure, never put in the variant
+    - RepositoryError::Conflict - A batch event was already published (a duplicate message id)
+
+    Pre-conditions:
+    - Each pair is (event_type, payload): a registered event name and the mapper's encoding of it
+    - The batch fits the transaction size limit of the broker
+
+    Post-conditions:
+    - On Ok, the broker accepted every event, in the order given
+    - On Err with a transactional broker, none of the events is published
+
+    Performance: O(n) where n is the number of events, in one broker transaction
+
+    Thread Safety: Thread-safe (can be called concurrently); ordering holds within a batch only
+
+    Technical Impact: Keeps the events of one change together for their subscribers; without it a
+    partial publish could show other modules half of a change
+
+    Technical Standards: At-least-once delivery with idempotent message ids
+
+    Parameters:
+    - self: Reference to the event publisher implementation
+    - events: The (event_type, payload) pairs to publish, in order, each encoded by its mapper
+
+    Returns: A Send future resolving to Ok(()) once the broker accepted every event, or a
+    RepositoryError (Unavailable, Conflict) when the batch fails
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn publish_batch(
+        &self,
+        events: Vec<(&str, &str)>,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+/*
+Description: Technical contract for storing files as bytes under keys, together with their content
+type: object storage (S3 or a compatible service) or the local filesystem behind one trait. The
+domain names files by key only and never sees buckets, paths or credentials, which stay in the
+infrastructure adapter. Its methods use RPITIT for zero-cost async.
+
+Technical Requirements:
+- Files are stored as raw bytes, unchanged, with their content type as metadata
+- Storing under an existing key replaces the file
+- A missing key is Ok(None) on retrieve and success on delete, never an error
+- A storage failure is RepositoryError::Unavailable; shared_observability_infrastructure logs the
+  cause
+- The storage service is reached through its dependency owner, never a client crate directly
+
+Contract Guarantees:
+- store completes only after the file is durably written
+- retrieve returns exactly the bytes last stored under the key
+- The returned futures are Send, so they can run on any executor thread
+- Failures are RepositoryError variants only, never technical strings
+
+Implementation Responsibilities:
+- Map each key to a storage location (a bucket and object key, or a path under a root directory)
+- Never write outside the configured bucket or root directory, whatever the key holds
+- Keep the content type with the file as metadata
+- Map storage errors to RepositoryError::Unavailable and log their technical cause
+
+Usage Context:
+- Application services that keep uploaded files, rendered media or exported documents
+- Cleanup jobs that delete the files no record refers to any more
+- Tests, which use an in-memory implementation instead of real storage
+
+Methods:
+- store: Stores a file under a key and returns the key it is stored under
+- retrieve: Returns the bytes of a file, or None when there is no file
+- delete: Removes a file, if there is one
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait StoragePort: Send + Sync {
+    /*
+    Description: Store the bytes of a file under a key, with its content type, and return the
+    storage key the file can be retrieved by. Storing under an existing key replaces the file, so
+    the caller chooses unique keys when files must be kept side by side.
+
+    Algorithm: Locate, write, then confirm; the storage backend is the implementation's choice
+    1. Map key to its storage location
+    2. Write data with content_type as metadata, replacing any file already there
+    3. Return the storage key once the write is confirmed
+
+    Technical Requirements:
+    - The bytes are stored unchanged, whatever their content type
+    - The content type is kept with the file as metadata
+    - The write is durable before the future resolves to Ok, so a crash cannot lose it
+
+    Validation Steps:
+    1. Check that the storage service is reachable, else return RepositoryError::Unavailable
+    2. Write the bytes and the content type in one upload, never a partial file
+    3. Check that the storage service confirmed the write, else return RepositoryError::Unavailable
+
+    Side Effects: Writes the file to storage, replacing any file already stored under key
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The storage service could not be reached or did not confirm the
+      write; the cause is logged via shared_observability_infrastructure
+
+    Pre-conditions:
+    - key is a non-empty relative key chosen by the caller, such as avatars/42.png
+    - content_type is a valid media type, such as image/png
+
+    Post-conditions:
+    - On Ok, retrieve with the returned key gives back exactly the bytes of data
+    - On Err, the file may be missing or may hold the previous bytes
+
+    Performance: O(n) where n is the size of data, plus one storage round trip
+
+    Thread Safety: Thread-safe (can be called concurrently); concurrent stores to one key end with
+    one of the files
+
+    Technical Impact: Keeps the module's files outside the process; a failed store must stop the use
+    case, since a later retrieve would miss the file
+
+    Technical Standards: Content types are media types registered per RFC 6838
+
+    Parameters:
+    - self: Reference to the storage implementation
+    - key: The key to store the file under
+    - data: The bytes of the file, stored unchanged
+    - content_type: The media type of the file, kept as metadata
+
+    Returns: A Send future resolving to Ok(storage_key), the key the file is retrieved by, or
+    Err(RepositoryError::Unavailable) if the storage service failed or timed out
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn store(
+        &self,
+        key: &str,
+        data: &[u8],
+        content_type: &str,
+    ) -> impl std::future::Future<Output = Result<String, RepositoryError>> + Send;
+
+    /*
+    Description: Retrieve the bytes of the file stored under a key. A key with no file gives
+    Ok(None) rather than an error, so the caller decides whether a missing file is a problem or
+    simply means there is nothing to show yet.
+
+    Algorithm: Locate, then download the whole file
+    1. Map key to its storage location
+    2. Read the whole file with one download
+    3. Return Ok(Some(bytes)) when the file exists and Ok(None) when it does not
+
+    Technical Requirements:
+    - The bytes are returned exactly as stored
+    - A missing file is Ok(None), never an error
+    - The whole file is read into memory, so very large files need a streaming contract
+
+    Validation Steps:
+    1. Check that the storage service is reachable, else return RepositoryError::Unavailable
+    2. Treat a missing object or file as a normal answer and return Ok(None)
+    3. Check that the download completed in full, else return RepositoryError::Unavailable
+
+    Side Effects: None (read-only query); the stored file is not changed by the read
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The storage service could not be reached or the download did
+      not complete; the cause is logged via shared_observability_infrastructure
+
+    Pre-conditions:
+    - key is a key that store returned, or a key the caller expects a file under
+    - The file fits in memory
+
+    Post-conditions:
+    - On Ok(Some), the bytes are exactly the ones last stored under key
+    - Storage is unchanged by the read, and no other file is touched
+
+    Performance: O(n) where n is the size of the file, plus one storage round trip
+
+    Thread Safety: Thread-safe (read-only operation); a concurrent store may replace the file
+    between two reads
+
+    Technical Impact: Serves the module's stored files back to its use cases; a large file held in
+    memory raises the peak memory use of the process
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the storage implementation, which maps keys to storage locations
+    - key: The key the file was stored under, as store returned it
+
+    Returns: A Send future resolving to Ok(Some(bytes)) if the file exists, Ok(None) if not, or
+    Err(RepositoryError::Unavailable) if the storage service failed or timed out
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn retrieve(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, RepositoryError>> + Send;
+
+    /*
+    Description: Delete the file stored under a key. Deleting a key with no file succeeds, so a
+    cleanup job can run again after a partial failure without first checking which of the files it
+    removes are still there in the storage service.
+
+    Algorithm: Locate, then delete the file in one request
+    1. Map key to its storage location
+    2. Delete the object or file with one request
+    3. Return Ok(()) whether or not the file existed
+
+    Technical Requirements:
+    - Delete is idempotent: a missing file is not an error, and a repeated delete succeeds
+    - After Ok, retrieve returns Ok(None) for the key
+    - The delete is one request to the storage service
+
+    Validation Steps:
+    1. Check that the storage service is reachable, else return RepositoryError::Unavailable
+    2. Treat a file that was already missing as success, not as RepositoryError::NotFound {
+      resource: NotFoundResource::Loan }
+    3. Check that the storage service confirmed the delete, else return RepositoryError::Unavailable
+
+    Side Effects: Removes the file stored under key from storage, if it was present
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The storage service could not be reached or did not confirm the
+      delete; the cause is logged via shared_observability_infrastructure
+
+    Pre-conditions:
+    - key is a key that store returned, for a file the module no longer needs
+    - No record of the module still refers to the file
+
+    Post-conditions:
+    - On Ok, retrieve(key) returns Ok(None) until the key is stored again
+    - On Err, the file may still be present and may still be retrieved
+
+    Performance: O(1) - one request to the storage service
+
+    Thread Safety: Thread-safe (can be called concurrently); a concurrent store may add the key back
+
+    Technical Impact: Frees storage for files no longer needed; a failed delete leaves an orphaned
+    file that a later cleanup must find
+
+    Technical Standards: N/A
+
+    Parameters:
+    - self: Reference to the storage implementation, which maps keys to storage locations
+    - key: The key of the file to delete, as store returned it
+
+    Returns: A Send future resolving to Ok(()) once the file is gone, whether or not it existed, or
+    Err(RepositoryError::Unavailable) if the storage service failed or timed out
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn delete(
+        &self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""
+
+
+search_and_companion_port_examples = """
+// The search port the fake implements (design-rules/infrastructure/fakes.toml) and the
+// object-safe companion trait form (design-rules/_cross_cutting/patterns/async-patterns.toml
+// when_dyn_is_needed).
+pub trait WebSearch: Send + Sync {
+    fn search(
+        &self,
+        query: SearchQuery,
+    ) -> impl std::future::Future<Output = Result<Vec<SearchHit>, RepositoryError>> + Send;
+}
+
+pub trait DynPlugin: Send + Sync {
+    fn run<'a>(&'a self, input: &'a PluginInput) -> BoxFuture<'a, Result<(), PluginError>>;
+}
+"""

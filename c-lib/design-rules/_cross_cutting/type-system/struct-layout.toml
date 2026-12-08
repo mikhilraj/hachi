@@ -1,0 +1,166 @@
+# ============================================================
+# CROSS-CUTTING RULE: Struct Layout
+# ============================================================
+# Applies to: abi (the generated header's structs) and native (deferred)
+# Source: c-lib §4.1 vocabulary/buffers, §7.2 struct-layout, §10 D5; _cross_target
+# c-abi-contract [vocabulary_rendering], shared-vocabularies [values].
+
+[metadata]
+rule_id = "struct-layout"
+category = "type-system"
+severity = "error"
+applies_to = ["abi", "verification", "native"]
+version = "1.0.0"
+
+[rule]
+name = "repr(C), largest fields first, no interior padding, trailing padding asserted"
+description = """
+Every struct in the header is a `#[repr(C)]` type in `shared-cabi-presentation`, rendered as a C
+`typedef struct`. Fields are ordered largest first so the compiler inserts no interior padding;
+where a gap is unavoidable, an explicit `_reserved` member fills it and is documented. Trailing
+padding to alignment is permitted and asserted. A fixed code is a `char[4]`. Bitfields, unions
+and flexible array members are banned, and a union never stands in for a flat payload. The
+sizes and offsets are checked by `test_layout.c` on every supported target ABI. A fixed size is a
+claim about that ABI's alignment of 8-byte integers, so the supported ABIs are named and an
+unsupported one fails the assertion instead of misreading a struct.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]
+
+# ============================================================
+# THE RULES
+# ============================================================
+
+[layout]
+repr = "#[repr(C)] only: the layout is part of the ABI, so the Rust type is repr(C) and the C struct is its render"
+field_order = "fields largest-first (`uint8_t bytes[16]`, `int64_t`, pointer/`size_t`, `uint32_t`, `uint16_t`, `uint8_t`, `bool`), so no interior padding is inserted"
+interior_padding = "forbidden; where a gap is unavoidable, an explicit `_reserved` member of the right type fills it and carries an `// ABI:` line saying why"
+trailing_padding = "permitted to the struct's alignment and asserted in test_layout.c; it is not filled with a member"
+fixed_codes = "char currency[4]: three letters and a NUL; never char * and never a wider array"
+no_bitfields = "bitfields are banned: their order and width are implementation-defined"
+no_unions = "a union never appears, not even to union a payload's fields; a Rust enum with payload renders as a flat struct whose fields are read only for the kinds that carry them (an `// ABI:` line says which)"
+no_flexible_array = "no flexible array member; a variable-length payload is a {c_prefix}_bytes_t with a length"
+no_packed = "no packed or aligned attribute: the default alignment of repr(C) is the contract"
+pointer_fields = "a pointer field is a view's `ptr` plus a `size_t len`; it is never a bare owned pointer"
+tags = "the struct tag equals the typedef name; the tag is not a separate name"
+
+# ============================================================
+# SUPPORTED TARGET ABIS
+# ============================================================
+
+[supported_target_abis]
+rule = "A fixed size depends on the target ABI's alignment of 8-byte integers, not only on its pointer width: {c_prefix}_money_t { int64_t; char[4]; } is 16 bytes where _Alignof(int64_t) is 8 and 12 bytes where it is 4. The ABI is supported exactly on the data models below, all of which align int64_t to 8."
+lp64 = "64-bit pointers: x86_64 and aarch64 Linux, Android arm64-v8a and x86_64, macOS and iOS; sizeof(size_t) == 8"
+llp64 = "64-bit pointers: x86_64 Windows (MSVC); sizeof(size_t) == 8"
+ilp32 = "32-bit pointers with 8-byte int64_t alignment: Android armeabi-v7a (ARM EABI); sizeof(size_t) == 4, so a view is 8 bytes and the pointer-free structs keep their fixed sizes"
+unsupported = "i386 System V (32-bit x86 Linux and Android x86): _Alignof(int64_t) is 4 there and {c_prefix}_money_t is 12 bytes. No library is built for it and the Android ABI list holds no x86 entry; a host compiled for it stops at test_layout.c's alignment assertion."
+source = "the Android ABIs are _cross_target folder-structures/generated/artefacts.toml [android] abis; the C host triples are the ones just build-sdk-c builds"
+guard = "test_layout.c and test_header_cpp.cpp assert _Alignof(int64_t) == 8 before the money assertions, with a message that names the unsupported ABI; the size assertion alone would report a number, not the reason"
+new_abi = "adding a target ABI is a change to this table and to rust-sdk's build matrix in the same commit; an ABI that aligns int64_t to 4 needs an explicit `_reserved` or alignment decision first, never a silently different size"
+
+# ============================================================
+# SIZES AND OFFSETS (test_layout.c)
+# ============================================================
+
+[checks]
+pointer_free = "a pointer-free struct has one fixed size on every supported target ABI: sizeof({c_prefix}_id_t) == 16; sizeof({c_prefix}_money_t) == 16 with offsetof({c_prefix}_money_t, currency) == 8 and _Alignof({c_prefix}_money_t) == 8"
+abi_guard = "_Static_assert(_Alignof(int64_t) == 8, ...) comes first: it is the property the money size rests on, and it is what separates the supported ABIs from i386 System V"
+pointer_bearing = "a pointer-bearing struct is width-relative: sizeof({c_prefix}_str_t) == sizeof({c_prefix}_bytes_t) == sizeof({c_prefix}_buf_t) == 2 * sizeof(size_t); sizeof({c_prefix}_error_detail_t) == 4 * sizeof(size_t)"
+tag_and_typedef = "the tag equals the typedef name: the test uses _Static_assert on sizeof and offsetof, never a hand-computed offset"
+both_widths = "the assertions are compiled for every supported target ABI of [supported_target_abis], which covers both pointer widths (32 and 64 bit); a size that differs from the form is a failure"
+rust_parity = "the layout is one fact with two compilers: shared-cabi-presentation asserts the same sizes, alignments and offsets at compile time (const assertions over size_of, align_of and offset_of!, the four whole sizes of [expected_sizes] per pointer width included) for every target the library is built for, and test_layout.c asserts them for the C compiler of the same target, so a disagreement between rustc and the C compiler fails one of the two builds. The member counts ([checks] member_counts) need C++17 structured bindings and are asserted on the C++ side only; the header is generated from the Rust structs, so a field added there reaches them through the header"
+padding_assert = "a trailing pad is asserted by sizeof, not by a `_reserved` member; an interior pad is a `_reserved` member and is asserted by offsetof. Every fixed struct with trailing padding has its whole size asserted, one value per pointer width selected with sizeof(size_t) (the [expected_sizes] trailing-padding rows), so a field that grows it fails test_layout.c on both widths. A field small enough to fit the trailing padding (a uint8_t after step_index) leaves every size and offset unchanged, which is why [checks] member_counts exists"
+member_counts = "test_header_cpp.cpp binds every member of the four trailing-padded structs with a C++17 structured binding of exactly 31 ({c_prefix}_agent_event_t), 13 ({c_prefix}_log_record_t), 9 ({c_prefix}_action_t) and 7 ({c_prefix}_core_config_t) names. A structured binding must name every member, so a field added anywhere in one of them, even inside the trailing padding, fails that build on every target ABI. A published struct change updates the count in the same commit as the ABI version bump"
+static_assert_operands = "the literals in a _Static_assert (16, 8, 2, 4) are the assertion, not a second definition (no-inline-literals.toml [exceptions])"
+
+[expected_sizes]
+id = "16"
+money = "16 on every supported target ABI (12 on the unsupported i386 System V, where the alignment guard fails first)"
+money_alignment = "8, equal to _Alignof(int64_t)"
+money_currency_offset = "8"
+str = "2 * sizeof(size_t)"
+bytes = "2 * sizeof(size_t)"
+buf = "2 * sizeof(size_t)"
+error_detail = "4 * sizeof(size_t)"
+screenshot = "uint32_t width, height, stride; int32_t format (the pixel-format kind: Rgba8888 or Rgb565); {c_prefix}_bytes_t pixels: a width-relative size, asserted by the same form"
+config = "the CoreConfigRecord fields, largest-first; the size is width-relative because of its views: 104 on a 64-bit target and 52 on armeabi-v7a, 4 bytes of trailing padding on 64-bit"
+agent_event = "328 on a 64-bit target and 272 on armeabi-v7a: 6 bytes of trailing padding after step_index on both widths"
+log_record = "176 on a 64-bit target and 120 on armeabi-v7a: 2 bytes of trailing padding after step_index on both widths"
+action = "88 on a 64-bit target (6 bytes of trailing padding after target) and 52 on armeabi-v7a (2 bytes)"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this struct's layout the ABI's?"
+check = """
+✅ the type is #[repr(C)] and the C struct is its render, tag equal to typedef name
+✅ fields are largest-first; no interior padding
+✅ an unavoidable gap is an explicit _reserved member with an // ABI: line
+✅ trailing padding is permitted and asserted by sizeof: the whole size of every fixed struct with a trailing pad, per pointer width
+✅ test_header_cpp.cpp binds every member of those four structs (31, 13, 9 and 7 names), so a field that fits the trailing padding still fails
+✅ a fixed code is char[4], never char *
+✅ no bitfield, union, flexible array member or packed attribute
+✅ a payload enum is a flat struct with an // ABI: line per kind-specific field
+✅ test_layout.c asserts _Alignof(int64_t) == 8, then the fixed sizes and width-relative forms, on every supported target ABI
+✅ the Rust side asserts the same sizes, alignments and offsets for the same targets
+❌ a field added to an existing struct (it changes sizeof or the member count)
+❌ a bitfield, a union or a flexible array member
+❌ a hand-computed offset instead of offsetof
+❌ a fixed size claimed for "both pointer widths" without naming the ABIs it holds on
+❌ a char * where a fixed code or a view belongs
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ largest-first, fixed code, tag equals typedef name. */
+typedef struct {c_prefix}_money_t {
+    int64_t minor_units;      /* 8 bytes */
+    char currency[4];         /* 3 letters + NUL; offsetof == 8 */
+} {c_prefix}_money_t;
+
+/* ✅ a view is a pointer plus a size_t length. */
+typedef struct {c_prefix}_str_t {
+    const uint8_t *ptr;
+    size_t len;
+} {c_prefix}_str_t;
+
+/* ✅ pointer-bearing fields first, so the error detail has no interior padding. The same
+ * largest-first rule governs every struct in the header. */
+typedef struct {c_prefix}_error_detail_t {
+    {c_prefix}_buf_t code;                /* 2 words */
+    {c_prefix}_buf_t field;               /* 2 words */
+} {c_prefix}_error_detail_t;
+
+/* ✅ test_layout.c asserts the ABI property first, then the sizes and the one offset. */
+_Static_assert(_Alignof(int64_t) == 8, "unsupported target ABI: int64_t must be 8-aligned");
+_Static_assert(sizeof({c_prefix}_id_t) == 16, "id is 16 bytes");
+_Static_assert(sizeof({c_prefix}_money_t) == 16, "money is 16 bytes");
+_Static_assert(offsetof({c_prefix}_money_t, currency) == 8, "currency at 8");
+_Static_assert(sizeof({c_prefix}_str_t) == 2 * sizeof(size_t), "view is two words");
+
+/* ❌ a union, a bitfield and a flexible array member. */
+typedef union { int32_t kind; float score; } {c_prefix}_event_value_t;
+typedef struct { uint32_t a : 3; uint32_t b : 29; } {c_prefix}_flags_t;
+typedef struct { size_t len; uint8_t bytes[]; } {c_prefix}_blob_t;
+
+/* ❌ a field appended to an existing struct. */
+typedef struct {c_prefix}_screenshot_t {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    int32_t format;
+    {c_prefix}_bytes_t pixels;
+    uint32_t added_later;     /* changes sizeof for every host */
+} {c_prefix}_screenshot_t;
+'''

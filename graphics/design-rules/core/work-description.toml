@@ -1,0 +1,103 @@
+# ============================================================
+# DESIGN RULE: The GPU-free description of compute work
+# ============================================================
+# Applies to: graphics-domain work/ (graphics.md §4.1, §10.3; L-154, D17). ComputeKind, ComputeJob,
+# BufferDesc, BufferId, BufferUsage, WorkList, Readback and the workgroup constants.
+# Source: graphics.md §10.3, §12.3, §13.1; design-rules/core/cpu-reference.toml.
+
+[metadata]
+rule_id = "work-description"
+layer = "core"
+category = "work"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+
+[rule]
+name = "Compute work is plain data: buffers, jobs and readbacks; the core describes it and never runs it"
+description = """
+A frame's compute work is a WorkList of BufferDesc, uploads, ComputeJob and readbacks. A job names
+a ComputeKind, the buffers it reads and writes, its workgroup counts and a small UniformBlock of
+parameters. The core assigns BufferIds (an index, never a GPU handle), splits a job that exceeds
+RendererCaps and states only which job reads and writes which buffer; the backend runs the jobs in
+order and derives its barriers. Every kind declares its workgroup size (64, within every backend's
+minimum), its binding layout and its CPU reference.
+"""
+
+[types]
+compute_kind = "Bin2d, MinMaxDecimate, PrefixSum, ForceStep, RingTessellate; a closed set, one WGSL source and one CPU reference each"
+buffer_desc = "BufferDesc { id: BufferId, size: u64, usage: BufferUsage }; BufferUsage is a flags set of Storage, Uniform, Vertex, Index, Readback"
+compute_job = "ComputeJob { kind, reads: Vec<BufferId>, writes: Vec<BufferId>, clears: Vec<BufferId>, workgroups: [u32; 3], params: UniformBlock }; reads and writes are exactly the kind's buffer_counts(), and clears names the written outputs an accumulating operation zero-fills before its first dispatch"
+work_list = "WorkList { buffers, uploads: Vec<(BufferId, Range<u64>)>, jobs, readbacks: Vec<BufferId> }"
+readback = "WorkList::readbacks is a Vec<BufferId>: a readback names only its buffer, and no caller-supplied request id exists. Each submitted frame queues one readback per id it lists, and poll_readback(id) answers the oldest still-pending readback of that BufferId (a FIFO per BufferId): None while its copy or map is pending, its bytes once mapped, after which the next readback of the same id is the oldest; it never blocks and a readback is never on the frame path"
+vertex_source = "DrawCommand.source is VertexSource::DrawList(Range<u32>) or Buffer { id, count }: a draw may consume a compute output, and the backend orders that job's writes before the draw's vertex input"
+uniform_block = "UniformBlock is UNIFORM_BLOCK_WORDS plain u32 words, one uniform-ring slot, in the kind's WGSL uniform layout: a u32 field is the word itself (UniformBlock::bin_2d) and an f32 field its bit pattern"
+
+[workgroups]
+size = "64 per kind, declared once in workgroups.rs and repeated in the WGSL @workgroup_size attribute; cargo xtask check keeps them equal"
+dispatch = "the job's workgroups are ceil(element_count / size) per dimension, computed by the core's preparation; a backend never invents a count. Where a kind's parameter block fixes the shape (ComputeKind::dispatch), WorkList::check requires exactly it: a Bin2d split indexes its records by global_invocation_id.x alone, so it dispatches ceil(count / 64) by 1 by 1 (an empty split [0, 1, 1], which records only its zero-fills), never fewer along x and never a second row or layer"
+split = "a job over max_workgroup_invocations or max_workgroups_per_dimension is split by the core before it reaches a backend, with the same total work: each split carries its own base and record count in its parameter block, so no split repeats another's records or reads past the logical input"
+minimum = "64 is the smallest maximum workgroup invocations across the backends this target targets, so one size is portable (§10.3)"
+
+[buffers]
+identity = "BufferId is an index the core assigns; it is never a pointer, a GPU handle or a mapped address"
+usage = "A buffer's usage flags are checked against the job's reads and writes: both backends bind every read and write over its whole declared size as a storage buffer, so a job's read or write of a buffer without Storage, a binding count other than the kind's, a buffer the job writes bound at a second slot (a writable binding aliasing another), or a zero-fill of a buffer the job does not write fails before dispatch"
+extent = "A job's parameter block never reaches past a buffer it binds: ComputeKind::bound_bytes states each kind's reach (a Bin2d split reads (base + count) records of BIN_2D_RECORD_BYTES and adds into rows x columns u32 cells), and WorkList::check compares it, in checked arithmetic, with each bound buffer's declared size. A job that runs (ComputeJob::runs: no workgroup count is zero) also holds, in each binding, its slot's minimum binding size (ComputeKind::min_binding_bytes): one element of the binding's WGSL array, a Bin2d record of BIN_2D_RECORD_BYTES and a bin of WORD_BYTES, one word for the other kinds, since a zero-byte binding is no WebGPU binding and no Vulkan descriptor range; a job of no workgroups binds nothing, so an empty split's zero-byte input stays valid"
+words = "Every declared buffer holds whole u32 words: both backends write, zero-fill and copy words and WebGPU rejects a partial one, so a readback's copy is never a partial word"
+entry = "Every backend runs WorkList::check with its own RendererCaps at its encoding entry, the render and the headless compute path alike, before it writes a buffer or records a command"
+lifetime = "A buffer's lifetime is the frame or the explicit session; a readback buffer stays valid until its result is polled"
+upload = "MAX_FRAME_UPLOAD_BYTES bounds one frame's uploads; an over-limit list returns CoreError::LimitExceeded"
+
+[enforcement]
+tests = "WorkList tests cover the read/write sets, the split against RendererCaps limits and the workgroup counts (§15.1)"
+goldens = "each kind's output is compared with its CPU reference on each backend (§15.2)"
+review = "A new ComputeKind adds its variant, WGSL file, workgroup constant, CPU reference and golden in one change (§4.4)"
+
+[quick_check]
+check = """
+- Is every buffer a BufferId index and never a GPU handle?
+- Does a job declare its reads, writes, workgroups and parameter block?
+- Is the workgroup size 64 for every kind, and equal between workgroups.rs and the WGSL?
+- Does the core split an over-limit job before dispatch?
+- Is a readback never on the frame path?
+- Does WorkList::check reject a partial-word buffer, a written buffer bound twice, a job whose
+  parameter block reaches past a bound buffer, a running job's binding below its minimum binding
+  size and a Bin2d dispatch other than ceil(count / 64) by 1 by 1, before any backend writes or
+  records?
+- Does a new kind come with its source, reference and golden?
+"""
+
+[example]
+code = '''
+let job = ComputeJob {
+    kind: ComputeKind::Bin2d,
+    reads: vec![transactions],
+    writes: vec![bins],
+    clears: vec![bins],
+    workgroups: [transaction_count.div_ceil(ComputeKind::Bin2d.workgroup_size()), 1, 1],
+    params: UniformBlock::bin_2d(rows, columns, 0, transaction_count),
+};
+let work = WorkList {
+    buffers: vec![transactions_desc, bins_desc],
+    uploads: vec![(transactions, 0..bytes)],
+    jobs: vec![job],
+    readbacks: vec![bins]
+};
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §10.3, §12.3 and §13.1",
+  "design-rules/core/render-contract.toml",
+  "design-rules/core/cpu-reference.toml",
+]
+do = [
+  "describe the work as buffers, jobs and readbacks",
+  "declare the workgroup size once and repeat it in the WGSL",
+  "let the core split an over-limit job",
+]
+never = [
+  "name a GPU handle, a queue or a shader type in the core",
+  "run or synchronise work in the core",
+  "put a readback on the frame path",
+]

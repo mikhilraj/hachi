@@ -1,0 +1,813 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "repositories"
+layer = "domain"
+description = "Repository trait definitions for aggregate persistence"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Aggregate}Repository"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "find_by_id"
+visibility = "pub"
+signature = "fn find_by_id(&self, owner: UserId, id: {AggregateId}) -> impl std::future::Future<Output = Result<Option<{Aggregate}>, RepositoryError>> + Send"
+description = "Finds one owner's aggregate by its unique identifier (L-138 ownership scoping)"
+
+[[methods.common]]
+name = "save"
+visibility = "pub"
+signature = "fn save(&self, owner: UserId, aggregate: &{Aggregate}) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send"
+description = "Persists one owner's aggregate (L-138, insert or update, optimistic version check). The one write method: always save(owner, &{Aggregate}), never create/update pairs"
+
+[[methods.common]]
+name = "delete"
+visibility = "pub"
+signature = "fn delete(&self, owner: UserId, id: {AggregateId}) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send"
+description = "Deletes one owner's aggregate by its ID (L-138 ownership scoping)"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Repository traits return the module's domain-owned, technical-free port
+# error RepositoryError { NotFound, Conflict, Unavailable } from
+# domain/src/errors/repository_error.rs - never an {Aggregate}Error and never
+# a technical error type (sqlx::Error, redis::RedisError, ...).
+[imports]
+std = []
+external = ["shared_kernel_domain::UserId"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/domain/interfaces/repositories/"
+use_comment_structure = true
+
+# ============================================================
+# ASYNC PATTERN
+# ============================================================
+[async_pattern]
+# Use RPITIT (Return Position Impl Trait in Traits) - requires Rust 1.75+
+# The async-trait crate is not used anywhere. RPITIT is faster because:
+# - No heap allocation (Box<dyn Future>)
+# - No dynamic dispatch overhead
+# - Compiler can inline and optimize
+style = "rpitit"
+# Note: RPITIT traits are NOT object-safe (cannot use dyn Trait)
+# Use with generics pattern in handlers for maximum performance
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/domain/src/interfaces/repositories/user_repository.rs
+use shared_kernel_domain::UserId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::User;
+use crate::models::types::enums::UserStatus;
+use crate::models::value_objects::PhoneHash;
+
+/*
+Description: Repository contract for User aggregate persistence and retrieval. Defines the
+collection-like data access operations of the user module (find by id or phone hash, save, delete,
+list and count) and keeps every storage detail out of the domain layer. Implementations in the
+infrastructure crate handle database access, transactions, L-138 owner scoping and optimistic
+locking behind this trait.
+
+Persistence Rules:
+- One repository per aggregate root: a User is loaded and stored whole, never field by field
+- save(owner, &User) is the one write method (upsert by phone_hash for new accounts, or owner-scoped
+  optimistic update for existing accounts); there is no create/update pair
+- A save is refused with RepositoryError::Conflict when an existing user changed since the
+  aggregate was loaded (optimistic version check), so a concurrent update is never overwritten
+- Phone hashes are unique across live users; registration upserts on phone_hash: a save of a
+  new user whose phone_hash a live user already holds is refused with RepositoryError::Conflict,
+  and handle_create_user re-fetches that user scoped to the caller, so a concurrent sign-in of the
+  same owner converges and no client sees Conflict. A deleted user frees its phone hash, so the
+  same phone can register again
+- A deleted user is no longer returned by find_by_id, either phone-hash lookup or list, nor
+  counted
+
+Contract Guarantees:
+- Find operations return fully reconstructed User aggregates, never partial records
+- A successful save stores the whole aggregate atomically; a failed save stores nothing
+- list returns one owner's users in a stable keyset id order (never SQL OFFSET), so consecutive
+  pages do not overlap
+- Every failure is one of RepositoryError { NotFound, Conflict, Unavailable }, free of
+  technical text
+- Thread-safe concurrent access (the trait requires Send + Sync)
+
+Implementation Responsibilities:
+- Implement every method as an async fn in the impl block (RPITIT); the async-trait crate is
+  not used
+- Reach storage only through the owner facades (shared_persistence_infrastructure,
+  shared_cache_infrastructure)
+- Map between the User aggregate and its persistence model in both directions
+- Enforce L-138 owner_id filtering on every owner-scoped read/write/delete and optimistic version
+  checks on update
+- Map every storage error to RepositoryError { NotFound, Conflict, Unavailable }, logging only the
+  operation and the mapped kind via shared_observability_infrastructure (never the driver's error
+  text) and never putting technical strings in the variant
+
+Usage Context:
+- Application command handlers load, change and save users scoped to the principal, and look a
+  phone hash up only within that owner (find_by_phone_hash_for_owner); unauthenticated login looks
+  accounts up with find_by_phone_hash before issuing an OTP
+- Query handlers read single users and keyset pages of users scoped to owner
+- Handlers take the repository as a generic parameter (R: UserRepository) for compile-time
+  monomorphization: RPITIT traits are not object-safe, so dyn UserRepository is not used
+
+Methods:
+- find_by_id: Retrieves one owner's user by unique identifier (L-138)
+- find_by_phone_hash: Retrieves a user by keyed phone hash for unauthenticated login only
+- find_by_phone_hash_for_owner: Retrieves one owner's user by keyed phone hash (L-138), for the
+  authenticated create-user path
+- save(owner, &User): Persists a new user or updates an existing owner's user
+- delete: Soft-deletes one owner's user by unique identifier (L-138)
+- list: Retrieves one keyset cursor page of one owner's users ordered by id (never OFFSET),
+  optionally only those with one status
+- count: Counts one owner's stored users that are not deleted
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait UserRepository: Send + Sync {
+    /*
+    Description: Retrieve a user by their unique identifier. Loads the stored record and
+    reconstructs the complete User aggregate with its stored version, or reports that no live user
+    has this id. Absence is a normal outcome (Ok(None)), not an error, so each caller decides
+    whether a missing user is a failure.
+
+    Algorithm: Look up the live record by id, then reconstruct the aggregate
+    1. Look up the stored user record by its primary key, skipping deleted users
+    2. Return Ok(None) when no live record has this id
+    3. Reconstruct the User aggregate from the record through its persistence model
+
+    Persistence Rules:
+    - Only live users are returned; a deleted user reads as not found
+    - The aggregate carries its stored version, which guards its next save
+    - A record that cannot be reconstructed into a valid User is an error, never skipped
+
+    Validation Steps:
+    1. Check that a stored record with this id exists and is not deleted
+    2. Validate that the stored fields reconstruct a valid User aggregate
+    3. Report a record that fails reconstruction as RepositoryError::Unavailable
+
+    Side Effects: None (read-only query; nothing in storage or in any aggregate is changed)
+
+    Persistence Errors:
+    - RepositoryError::Unavailable - Storage could not be reached, the query failed or the
+      stored record could not be reconstructed; the infrastructure adapter logs the operation and
+      the mapped kind via shared_observability_infrastructure and never places a cause in the
+      variant
+
+    Pre-conditions:
+    - The id was minted through the IdFactory contract or read back from storage earlier
+    - The storage backend is configured, migrated and reachable through the owner facade
+
+    Post-conditions:
+    - Ok(Some(user)) holds a fully reconstructed aggregate with its stored version
+    - Ok(None) means that no live user has this id
+    - Storage is left unchanged
+
+    Performance: O(1) - one indexed lookup by primary key
+
+    Thread Safety: Thread-safe (read-only operation); any number of tasks may call it concurrently
+
+    Persistence Impact: Read-only query, no data modifications; the version it reads is what lets
+    the next save of this user detect a concurrent update
+
+    Persistence Standards: N/A
+
+    Parameters:
+    - self: Reference to the repository implementation (any storage backend behind this trait)
+    - owner: The authenticated principal's UserId (L-138 ownership filter)
+    - id: The unique identifier (UserId) of the user to load from storage
+
+    Returns: Result with Ok(Some(User)) if a live user has this id, Ok(None) if no live user has it,
+    or RepositoryError::Unavailable when storage could not be read
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: UserId,
+    ) -> impl std::future::Future<Output = Result<Option<User>, RepositoryError>> + Send;
+
+    /*
+    Description: Retrieve a user by the keyed hash of their phone number (phone-OTP identity;
+    login only, before a principal exists). Loads the stored record and reconstructs the complete
+    User aggregate, or reports Ok(None) when no live user has this phone hash.
+
+    Algorithm: Look up the live record by keyed phone hash, then reconstruct the aggregate
+    1. Look up the stored user record by phone_hash, skipping deleted users
+    2. Return Ok(None) when no live record has this phone hash
+    3. Reconstruct the User aggregate from the record through its persistence model
+
+    Persistence Rules:
+    - phone_hash is matched by its canonical hex text; at most one live user holds a given hash
+    - Only live users are returned; a deleted user reads as not found
+    - A record that cannot be reconstructed into a valid User is an error, never skipped
+
+    Validation Steps:
+    1. Check that a stored record with this exact phone_hash exists and is not deleted
+    2. Validate that the stored fields reconstruct a valid User aggregate
+    3. Report a record that fails reconstruction as RepositoryError::Unavailable
+
+    Side Effects: None (read-only query; nothing in storage or in any aggregate is changed)
+
+    Persistence Errors:
+    - RepositoryError::Unavailable - Storage could not be reached, the query failed or the
+      stored record could not be reconstructed; the infrastructure adapter logs the operation and
+      the mapped kind via shared_observability_infrastructure and never places a cause in the
+      variant
+
+    Pre-conditions:
+    - phone_hash is the SHA-256 hex digest of the normalized E.164 phone number
+    - The storage backend is configured, migrated and reachable through the owner facade
+
+    Post-conditions:
+    - Ok(Some(user)) holds the one live user with this phone hash, fully reconstructed
+    - Ok(None) means that no live user holds this phone hash
+    - Storage is left unchanged
+
+    Performance: O(1) - one indexed lookup by phone_hash
+
+    Thread Safety: Thread-safe (read-only operation); any number of tasks may call it concurrently
+
+    Persistence Impact: Read-only query, no data modifications; used by unauthenticated login before
+    a principal exists
+
+    Persistence Standards: N/A
+
+    Parameters:
+    - self: Reference to the repository implementation (any storage backend behind this trait)
+    - phone_hash: The decoded 32-byte PhoneHash to search for, matched by its canonical text
+
+    Returns: Result with Ok(Some(User)) if a live user has this phone hash, Ok(None) if no live
+    user has it, or RepositoryError::Unavailable when storage could not be read
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn find_by_phone_hash(
+        &self,
+        phone_hash: &PhoneHash,
+    ) -> impl std::future::Future<Output = Result<Option<User>, RepositoryError>> + Send;
+
+    /*
+    Description: Retrieve one owner's live user by the keyed hash of their phone number. It is the
+    phone-hash lookup of every authenticated path, the create-user handler included: the query
+    filters by the principal's UserId, so a phone hash that another owner's user holds reads as
+    Ok(None), exactly like a phone hash nobody holds (L-138). Only unauthenticated login, which has
+    no principal yet, uses the owner-free find_by_phone_hash.
+
+    Algorithm: Look up the live record by phone hash and owner, then reconstruct the aggregate
+    1. Look up the stored user record by phone_hash and owner_id, skipping deleted users
+    2. Return Ok(None) when no live record of this owner has this phone hash
+    3. Reconstruct the User aggregate from the record through its persistence model
+
+    Persistence Rules:
+    - phone_hash is matched by its canonical hex text, and only within the owner's rows
+    - Another owner's user is never returned and never hinted at: it reads as Ok(None)
+    - A record that cannot be reconstructed into a valid User is an error, never skipped
+
+    Validation Steps:
+    1. Check that a stored record with this phone_hash and owner exists and is not deleted
+    2. Validate that the stored fields reconstruct a valid User aggregate
+    3. Report a record that fails reconstruction as RepositoryError::Unavailable
+
+    Side Effects: None (read-only query; nothing in storage or in any aggregate is changed)
+
+    Persistence Errors:
+    - RepositoryError::Unavailable - Storage could not be reached, the query failed or the
+      stored record could not be reconstructed; the infrastructure adapter logs the operation and
+      the mapped kind and never places a technical cause in the variant
+
+    Pre-conditions:
+    - owner is the authenticated principal's UserId
+    - phone_hash is the decoded SHA-256 digest of the normalized E.164 phone number
+
+    Post-conditions:
+    - Ok(Some(user)) holds the owner's one live user with this phone hash, fully reconstructed
+    - Ok(None) means that the owner has no live user with this phone hash
+    - Storage is left unchanged
+
+    Performance: O(1) - one indexed lookup by phone_hash, then the owner check on that row
+
+    Thread Safety: Thread-safe (read-only operation); any number of tasks may call it concurrently
+
+    Persistence Impact: Read-only query, no data modifications
+
+    Persistence Standards: N/A
+
+    Parameters:
+    - self: Reference to the repository implementation (any storage backend behind this trait)
+    - owner: The authenticated principal's UserId (L-138 ownership filter)
+    - phone_hash: The decoded 32-byte PhoneHash to search for, matched by its canonical text
+
+    Returns: Result with Ok(Some(User)) if the owner has a live user with this phone hash, Ok(None)
+    otherwise, or RepositoryError::Unavailable when storage could not be read
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn find_by_phone_hash_for_owner(
+        &self,
+        owner: UserId,
+        phone_hash: &PhoneHash,
+    ) -> impl std::future::Future<Output = Result<Option<User>, RepositoryError>> + Send;
+
+    /*
+    Description: Persist the user aggregate via save(owner, &User), upserting a new phone-OTP user
+    by phone_hash or updating an existing owner-scoped user under an optimistic version check. This
+    is the one write method of the repository.
+
+    Algorithm: Map, then write under owner scoping and optimistic version check in one transaction
+    1. Map the User aggregate to its persistence model with owner
+    2. Upsert a new record by phone_hash, or update an existing owner-scoped record if its version
+      matches
+    3. Report RepositoryError::Conflict when the phone_hash of a new user is already stored or an
+       optimistic version check fails
+    4. Commit the write as one transaction
+
+    Persistence Rules:
+    - User ID must be unique: saving a stored id updates that user, never creates a second one
+    - The stored version must not have changed since the aggregate was loaded (optimistic
+      locking)
+    - Phone hashes are unique across live users; a deleted user's phone hash can register again
+    - All aggregate data is persisted atomically in one transaction
+
+    Validation Steps:
+    1. Check whether a user with this id is already stored (insert or update)
+    2. For an update, compare the stored version with the version the aggregate was loaded with
+    3. Check that no other live user holds the phone hash
+    4. Commit, or roll back and report the failed check
+
+    Side Effects:
+    - The user record is inserted or updated in storage
+    - The stored version and update time are replaced by the aggregate's values
+    - The database transaction is committed
+
+    Persistence Errors:
+    - RepositoryError::Conflict - The stored user changed since this aggregate was loaded (a
+      concurrent update won) or another live user already holds the phone hash
+    - RepositoryError::Unavailable - Storage could not be reached or the write could not
+      complete; the infrastructure adapter logs the operation and the mapped kind via
+      shared_observability_infrastructure and never places a cause in the variant
+
+    Pre-conditions:
+    - The User aggregate is valid and complete (its constructor and methods kept the invariants)
+    - An existing user was loaded through this repository before it was changed
+    - The storage backend is configured, migrated and reachable through the owner facade
+
+    Post-conditions:
+    - On Ok(()), the stored user equals the aggregate, version included
+    - The user is retrievable by find_by_id and by both phone-hash lookups
+    - On Err, the stored user is unchanged
+
+    Performance: O(1) - one upsert of a single record by primary key
+
+    Thread Safety: Thread-safe with proper transaction isolation; two concurrent saves based on the
+    same loaded version cannot both succeed: the second gets RepositoryError::Conflict
+
+    Persistence Impact: Creates or updates the user record; a refused save leaves storage untouched,
+    and the caller reloads the user before trying again
+
+    Persistence Standards: Follows ACID transaction principles (the write is atomic and durable once
+    Ok(()) is returned)
+
+    Parameters:
+    - self: Reference to the repository implementation (any storage backend behind this trait)
+    - owner: The authenticated principal's UserId (L-138 ownership filter)
+    - user: The user aggregate to persist, borrowed (save takes the aggregate by reference)
+
+    Returns: Result with Ok(()) on success, or RepositoryError on failure (Conflict for a phone
+    hash that is already stored or a stale version, Unavailable when storage failed)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn save(
+        &self,
+        owner: UserId,
+        user: &User,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+
+    /*
+    Description: Soft-delete an owner's user by their unique identifier (L-138). After a successful
+    delete the user is no longer returned by find_by_id, find_by_phone_hash or list and is no longer
+    counted. An implementation marks the row deleted (`status = 'deleted'`); deleting an already
+    deleted or non-owned row returns NotFound.
+
+    Algorithm: Find the live record, then remove it or mark it deleted in one write
+    1. Find the live stored record with this id
+    2. Remove it, or mark it deleted, in one write
+    3. Report RepositoryError::NotFound { resource: NotFoundResource::Loan } when no live record had
+      this id
+
+    Persistence Rules:
+    - Only a live user can be deleted; deleting it twice reports NotFound the second time
+    - The whole aggregate is removed together; no partial user data stays visible
+    - The write is atomic: the user is either still live or gone
+
+    Validation Steps:
+    1. Check that a live user with this id is stored
+    2. Remove the record, or mark it deleted, in a single atomic write
+    3. Confirm that exactly one record was affected, otherwise report RepositoryError::NotFound {
+      resource: NotFoundResource::Loan }
+
+    Side Effects:
+    - The user record is removed, or marked deleted, in storage
+    - Later finds, lists and counts no longer see the user
+    - The database transaction is committed
+
+    Persistence Errors:
+    - RepositoryError::NotFound { resource: NotFoundResource::Loan } - No live user has this id for
+      the owner (never stored, or already deleted)
+    - RepositoryError::Unavailable - Storage could not be reached or the write could not
+      complete; the infrastructure adapter logs the operation and the mapped kind via
+      shared_observability_infrastructure and never places a cause in the variant
+
+    Pre-conditions:
+    - The id was minted through the IdFactory contract or read back from storage earlier
+    - The caller has checked the business rules that allow the deletion
+    - The storage backend is configured, migrated and reachable through the owner facade
+
+    Post-conditions:
+    - On Ok(()), no live user has this id
+    - find_by_id returns Ok(None) for this id from now on
+    - On Err, storage is unchanged
+
+    Performance: O(1) - one write of a single record by primary key
+
+    Thread Safety: Thread-safe with proper transaction isolation; of two concurrent deletes of the
+    same user, one succeeds and the other gets RepositoryError::NotFound { resource:
+    NotFoundResource::Loan }
+
+    Persistence Impact: Removes the user from every read of this repository; whether the record is
+    erased or kept as deleted is the implementation's choice
+
+    Persistence Standards: Follows ACID transaction principles (the delete is atomic and durable
+    once Ok(()) is returned)
+
+    Parameters:
+    - self: Reference to the repository implementation (any storage backend behind this trait)
+    - owner: The authenticated principal's UserId (L-138 ownership filter)
+    - id: The unique identifier (UserId) of the user to delete
+
+    Returns: Result with Ok(()) when the user was deleted, RepositoryError::NotFound { resource:
+    NotFoundResource::Loan } when no live user has this id, or RepositoryError::Unavailable when
+    storage failed
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn delete(
+        &self,
+        owner: UserId,
+        id: UserId,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+
+    /*
+    Description: List one keyset-paged slice of an owner's live users ordered by id (never OFFSET).
+    When `after_id` is Some, starts strictly after that id and returns at most `page_size` users;
+    when `status` is Some, only users in that status are listed. Deleted users and rows owned by
+    other principals are left out (L-138).
+
+    Algorithm: Read one keyset page of live records ordered by id, then reconstruct each
+    1. Query the owner's live user records ordered by id where id > after_id (when present) and
+       status = status (when present)
+    2. Limit the filtered result to at most page_size records (never OFFSET); the status predicate
+       applies before the limit, so a page is never short because of other statuses
+    3. Reconstruct each record into a User aggregate through its persistence model
+
+    Persistence Rules:
+    - Users are ordered by id with a keyset cursor, so pages stay stable without OFFSET scans
+    - Deleted users and other owners' rows are never listed (L-138)
+    - One record that cannot be reconstructed fails the whole page; it is never skipped
+
+    Validation Steps:
+    1. Accept any optional keyset cursor `after_id` and bounded `page_size`; a cursor past the last
+       user yields an empty page
+    2. Check that each stored record belongs to `owner` and is live before it is listed
+    3. Validate that each record reconstructs a valid User, or fail the whole page
+
+    Side Effects: None (read-only query; nothing in storage or in any aggregate is changed)
+
+    Persistence Errors:
+    - RepositoryError::Unavailable - Storage could not be reached, the query failed or a record
+      could not be reconstructed; the infrastructure adapter logs the operation and the mapped
+      kind via shared_observability_infrastructure and never places a cause in the variant
+
+    Pre-conditions:
+    - `after_id` (if Some) was decoded from PageQueryDto.cursor and `page_size` is within
+      1..=MAX_PAGE_SIZE
+    - The storage backend is configured, migrated and reachable through the owner facade
+
+    Post-conditions:
+    - The returned vector holds at most `page_size` users owned by `owner`, ordered by id, each in
+      `status` when one was given
+    - Every returned user is live and fully reconstructed
+    - Storage is left unchanged
+
+    Performance: O(log n + page_size) - indexed keyset seek on `(owner_id, id)` with no OFFSET scan
+
+    Thread Safety: Thread-safe (read-only operation); any number of tasks may call it concurrently
+
+    Persistence Impact: Read-only query, no data modifications; keyset seeks keep deep pages as fast
+    as the first page
+
+    Persistence Standards: N/A
+
+    Parameters:
+    - self: Reference to the repository implementation (any storage backend behind this trait)
+    - owner: The authenticated principal's UserId (L-138 ownership filter)
+    - after_id: Keyset cursor decoded from PageQueryDto.cursor; None for the first page
+    - page_size: The maximum number of users to return
+    - status: Only users in this status when Some; every live status when None
+
+    Returns: Result with Ok(Vec<User>) holding at most page_size users ordered by id (empty past the
+    last page), or RepositoryError::Unavailable when storage could not be read
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn list(
+        &self,
+        owner: UserId,
+        after_id: Option<UserId>,
+        page_size: u32,
+        status: Option<UserStatus>,
+    ) -> impl std::future::Future<Output = Result<Vec<User>, RepositoryError>> + Send;
+
+    /*
+    Description: Count an owner's live users in storage (L-138), for a caller that needs the count
+    (an operations metric, a staff report); a cursor listing reports no total, so list flows do not
+    call it. Deleted users and other owners' rows are not counted.
+
+    Algorithm: One aggregate query over the live records
+    1. Count the stored user records that are not deleted, in one aggregate query
+    2. Convert the stored count to usize and return it
+
+    Persistence Rules:
+    - Only live users are counted; deleted users are left out
+    - The count is taken in one query, so it is consistent at the moment it is read
+    - Counting never loads or reconstructs the user aggregates themselves
+
+    Validation Steps:
+    1. Check that the storage backend answered the count query with a single number
+    2. Convert the stored count (a database integer) to usize
+    3. Report any failure as RepositoryError::Unavailable, with the operation and kind logged
+
+    Side Effects: None (read-only query; nothing in storage or in any aggregate is changed)
+
+    Persistence Errors:
+    - RepositoryError::Unavailable - Storage could not be reached or the count query failed;
+      the infrastructure adapter logs the operation and the mapped kind via
+      shared_observability_infrastructure and never places a cause in the variant
+
+    Pre-conditions:
+    - The storage backend is configured, migrated and reachable through the owner facade
+    - Deleted users are marked or removed consistently, so the count can leave them out
+
+    Post-conditions:
+    - Ok(count) is the number of live users when the query ran
+    - Storage is left unchanged
+    - No aggregate is loaded or reconstructed
+
+    Performance: O(n) where n is the number of stored users (the store counts matching records)
+
+    Thread Safety: Thread-safe (read-only operation); any number of tasks may call it concurrently
+
+    Persistence Impact: Read-only query, no data modifications; the count scans the matching
+    records, so its cost grows with the number of stored users on every call
+
+    Persistence Standards: N/A
+
+    Parameters:
+    - self: Reference to the repository implementation (any storage backend behind this trait)
+    - owner: The authenticated principal's UserId (L-138 ownership filter)
+
+    Returns: Result with Ok(count), the number of live users at the time of the query, or
+    RepositoryError::Unavailable when storage could not be read
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn count(
+        &self,
+        owner: UserId,
+    ) -> impl std::future::Future<Output = Result<usize, RepositoryError>> + Send;
+}
+"""
+
+
+loan_and_session_repository_examples = """
+// The loan repository port of the lending example, the one trait the loan use cases and
+// PostgresLoanRepository are written against
+// (design-rules/_cross_cutting/patterns/repository-pattern.toml domain_layer_trait).
+// crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+pub trait LoanRepository: Send + Sync {
+    /// Save a new loan or update an existing one owned by `owner` (L-138)
+    fn save(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Find one owner's loan by ID
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl std::future::Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+
+    /// Get one owner's loan by ID (NotFound if absent or not owned)
+    fn get_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl std::future::Future<Output = Result<Loan, RepositoryError>> + Send;
+
+    /// Find one owner's loans
+    fn find_by_account(
+        &self,
+        owner: UserId,
+    ) -> impl std::future::Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+    /// Find one owner's loans by status
+    fn find_by_status(
+        &self,
+        owner: UserId,
+        status: LoanStatus,
+    ) -> impl std::future::Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+    /// One keyset page of the owner's loans in id order, after the previous page's last id
+    fn list(
+        &self,
+        owner: UserId,
+        after: Option<LoanId>,
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+    /// Delete one owner's loan
+    fn delete(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Check whether one owner's loan exists
+    fn exists(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl std::future::Future<Output = Result<bool, RepositoryError>> + Send;
+}
+
+// The bot session port the actor example holds (design-rules/infrastructure/actors.toml).
+// crates/bot/domain/src/interfaces/repositories/bot_session_repository.rs
+pub trait BotSessionRepository: Send + Sync {}
+"""

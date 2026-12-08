@@ -1,0 +1,215 @@
+# ============================================================
+# size_gate Code Structure
+# ============================================================
+# size-gate: the stripped .so per ABI and the wasm gzip, against the [graphics] budgets.
+# Source: stack/_blueprints/graphics.md section 16.1 and section 17;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "xtask"
+layer = "xtask"
+description = """
+size-gate: the stripped .so per ABI and the wasm gzip, against the [graphics] budgets.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "function"
+file_pattern = "xtask/src/commands/{size_gate}.rs, xtask/src/size/{gate,elf,wasm}.rs"
+primary_export = "size_gate"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["module", "struct", "enum", "trait", "impl", "trait_impl", "method", "function", "inline-field", "inline-constant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §16.1 and §17"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/_cross_cutting/performance-budgets.toml",
+  ".code-generation-config/stack/graphics/folder-structures/generated.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/xtask/src/commands/size_gate.rs
+/// Gates every packaged .so and the wasm package against the [graphics] budgets.
+pub fn run() -> Result<(), XtaskError> {
+    let artefacts = Artefacts::read(Path::new(ARTEFACTS_TOML))?;
+    for (abi, budget) in &artefacts.graphics.so_size_budget_bytes {
+        let path = jni_path(abi);
+        let stripped = elf::stripped_len(&path)?;
+        if stripped > *budget {
+            return Err(XtaskError::Size { path, measured: stripped, budget: *budget });
+        }
+        elf::assert_page_alignment(&path, artefacts.android.page_alignment_bytes)?;
+        elf::assert_single_export(&path, "JNI_OnLoad")?;
+    }
+    let gzip = wasm::gzip_len(&wasm_pkg())?;
+    let budget = artefacts.graphics.wasm_gzip_budget_bytes;
+    if gzip > budget { return Err(XtaskError::Size { path: wasm_pkg(), measured: gzip, budget }); }
+    Ok(())
+}
+'''
+
+supporting_types_example = '''
+/*
+# Size-gate artefact budgets
+The read model of generated/artefacts.toml: Artefacts holds the graphics and android budget tables,
+GraphicsBudgets the per-ABI .so budgets and the wasm gzip budget, and AndroidBudgets the page
+alignment. Every number comes from that file; the gate restates none of them.
+
+Architecture Layer: xtask
+Bounded Context: size
+
+Properties:
+- `Artefacts`: the [graphics] and [android] tables read from generated/artefacts.toml
+- `GraphicsBudgets`: the per-ABI .so budget of every [graphics] abis entry and the wasm gzip budget
+- `AndroidBudgets`: the 16 KB page-alignment value [graphics] cites from [android]
+
+Invariants:
+A budget is read from the file and never written in the command; the file is parsed as TOML by the
+toml crate, never by line matching; an unreadable or invalid file, a missing table, a missing key,
+an ABI without a budget or a value that is not a non-negative integer is an error, never a zero
+budget; a breach names the path and the measured and budgeted bytes.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: the gate runs as one process.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The generated budget tables the size gate reads.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Artefacts {
+    /// The [graphics] budgets.
+    pub graphics: GraphicsBudgets,
+    /// The [android] packaging values [graphics] cites.
+    pub android: AndroidBudgets,
+}
+
+/// The graphics size budgets, one per ABI plus the wasm package.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GraphicsBudgets {
+    /// The stripped lib{project}_graphics.so budget of each [graphics] abis entry.
+    pub so_size_budget_bytes: BTreeMap<String, u64>,
+    /// The gzip budget of the wasm package plus its glue.
+    pub wasm_gzip_budget_bytes: u64,
+}
+
+/// The Android packaging values the gate repeats.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AndroidBudgets {
+    /// The LOAD-segment alignment every .so meets.
+    pub page_alignment_bytes: u64,
+}
+
+// toml's parsed-document types this file names; toml is a dependency of xtask only.
+type TomlTable = toml::Table;
+type TomlValue = toml::Value;
+
+impl Artefacts {
+    /// Parses the whole file as TOML (toml::Table), then reads [graphics] so_size_budget_bytes
+    /// (a table with an integer for each of its abis, an array of strings) and
+    /// wasm_gzip_budget_bytes, and [android] page_alignment_bytes, each a non-negative TOML
+    /// integer. An unreadable file is XtaskError::Io, a file that is not TOML (such as `_512000`)
+    /// is XtaskError::Toml, and a missing table or key or a value of another type is
+    /// XtaskError::Budget; a comment anywhere, a header's included, is plain TOML.
+    pub fn read(path: &Path) -> Result<Self, XtaskError> {
+        let text = std::fs::read_to_string(path)?;
+        let document = text.parse::<TomlTable>().map_err(|error| XtaskError::Toml {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+        let missing = |key: &str| XtaskError::Budget {
+            path: path.to_path_buf(),
+            key: key.to_owned(),
+        };
+        let table = |name: &str| document.get(name).and_then(TomlValue::as_table);
+        let graphics = table("graphics").ok_or_else(|| missing("[graphics]"))?;
+        let android = table("android").ok_or_else(|| missing("[android]"))?;
+        let so_key = "[graphics] so_size_budget_bytes";
+        let mut so_size_budget_bytes = BTreeMap::new();
+        let budgets = graphics.get("so_size_budget_bytes").and_then(TomlValue::as_table);
+        for (abi, budget) in budgets.ok_or_else(|| missing(so_key))? {
+            let budget = byte_count(budget).ok_or_else(|| missing(&format!("{so_key} {abi}")))?;
+            so_size_budget_bytes.insert(abi.clone(), budget);
+        }
+        let abis = graphics.get("abis").and_then(TomlValue::as_array);
+        for abi in abis.ok_or_else(|| missing("[graphics] abis"))? {
+            let abi = abi.as_str().ok_or_else(|| missing("[graphics] abis"))?;
+            if !so_size_budget_bytes.contains_key(abi) {
+                return Err(missing(&format!("{so_key} for {abi}")));
+            }
+        }
+        let wasm_gzip_budget_bytes = graphics
+            .get("wasm_gzip_budget_bytes")
+            .and_then(byte_count)
+            .ok_or_else(|| missing("[graphics] wasm_gzip_budget_bytes"))?;
+        let page_alignment_bytes = android
+            .get("page_alignment_bytes")
+            .and_then(byte_count)
+            .ok_or_else(|| missing("[android] page_alignment_bytes"))?;
+        Ok(Self {
+            graphics: GraphicsBudgets { so_size_budget_bytes, wasm_gzip_budget_bytes },
+            android: AndroidBudgets { page_alignment_bytes },
+        })
+    }
+}
+
+/// A byte count: a TOML integer that is not negative.
+fn byte_count(value: &TomlValue) -> Option<u64> {
+    value.as_integer().and_then(|integer| u64::try_from(integer).ok())
+}
+'''
+
+[quick_check]
+check = """
+Does the gate read [graphics] numbers and never a literal?
+Is the file parsed as TOML, so a comment is accepted and an invalid integer is an error?
+Is a missing table, key, ABI budget or file an error rather than a zero budget?
+Does it measure the stripped .so and the gzip wasm?
+Does a breach fail the command with the path and the budget?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §16.1 and §17",
+  "design-rules/_cross_cutting/performance-budgets.toml",
+  "comment-structures/composition_root/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

@@ -1,0 +1,328 @@
+# ============================================================
+# CROSS-CUTTING RULE: Build profiles and the per-ABI size budgets
+# ============================================================
+# Applies to: the sdk/ Cargo workspace: the root package {project}-core and every member crate.
+# Source: rust-sdk.md section 7.2 (build-profiles-and-size); section 10 decisions 9, 13, 14, 27.
+# The budgets are owned by _cross_target; this file names the profile and the recipe that measure them.
+
+[metadata]
+rule_id = "build-profiles-and-size"
+category = "build"
+severity = "error"
+applies_to = "sdk_workspace"
+version = "1.0.0"
+
+[rule]
+name = "Release builds are small, panic-safe and archivable"
+description = """
+The sdk/ workspace keeps exactly two profile tables that differ from Cargo's defaults: the release
+profile every shipped `.so` and `.a` is built with, and the dev profile the owners iterate on. The
+release profile chooses size over compile speed (`opt-level = "s"`, fat LTO, one codegen unit),
+keeps line-table debug info in the object while shipping no symbol table (`debug =
+"line-tables-only"`, `strip = "none"`), keeps overflow checks on, and keeps `panic = "unwind"` so a
+panic can never cross the FFI and take the host app down.
+
+The size gate measures the STRIPPED library against its own ABI's entry in the per-ABI table
+_cross_target records at `folder-structures/generated/artefacts.toml [android] so_size_budget_bytes`
+(L-14 amended on 28th-Oct-2026). This rule names the profile, the strip flow and the recipe; it
+introduces no second budget and no second number.
+"""
+
+# ============================================================
+# THE RELEASE PROFILE (literal Cargo keys)
+# ============================================================
+
+[profile_release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = "line-tables-only"
+strip = "none"
+overflow-checks = true
+
+[profile_release_rationale]
+opt_level = """
+`"s"` is size-first without disabling the optimiser. `"z"` is not used: it changes inlining
+decisions that the per-step CPU budget of performance-budgets depends on.
+"""
+lto = """
+Fat LTO lets the linker drop unreachable monomorphised code across the workspace crates. It is the
+release setting the size gate measures; a thinner LTO is a ledger change, not a local tweak.
+"""
+codegen_units = """
+One unit: LTO and a small library gain nothing from parallel codegen, and a single unit is also
+what the `cargo bloat` report makes readable. A developer who wants a faster local build uses the
+dev profile, not a third release-like profile.
+"""
+panic = """
+`"unwind"` in every profile (decision 13). Every C ABI body wraps itself in `catch_unwind` (a
+status-returning export answers PANIC, the four without a status contain it) and every exported
+UniFFI body converts a panic to `{Object}Error::Internal`; `"abort"` would kill the host process
+before either can run. No profile in the workspace may set `"abort"`.
+"""
+debug = """
+`"line-tables-only"` gives the crash report a file and line without the full type debug info that
+dominates an unstripped `.so`. `debug = true` in the release profile is forbidden: it multiplies
+the archived artefact for no on-device gain.
+"""
+strip = """
+`"none"` keeps the symbol table in the built object. Stripping is a packaging step, never a cargo
+profile step: the Android Gradle Plugin strips the packaged `.so` and collects
+`native-debug-symbols.zip`, and the C/iOS path strips in `cargo xtask size-gate`. A profile that
+sets `strip = "symbols"` destroys the archive copy before it is kept.
+"""
+overflow_checks = """
+`true` even in release: the device arithmetic that matters (step indices, counts, sizes, offsets
+into the screenshot buffer) is bounded anyway, and an overflow that wraps silently is a wrong
+answer on a phone, not a performance win.
+"""
+
+# ============================================================
+# WHERE THE DEBUG INFO GOES
+# ============================================================
+
+[debug_info_flow]
+android = """
+The Android Gradle Plugin strips the packaged `.so` and collects the removed debug info into
+`native-debug-symbols.zip`, which is uploaded with the release. rust-sdk does not strip before
+Gradle sees the file and does not produce a second symbol archive for the ABI.
+"""
+c_and_ios = """
+For the C/iOS path `cargo xtask size-gate` runs `llvm-objcopy --only-keep-debug` on the built
+library before it strips a copy for measurement, so the archive and the gate read the same build.
+"""
+archive = """
+The unstripped `.so` is archived per release, beside `native-debug-symbols.zip`; a symbolicated
+crash from a shipped ABI must resolve against exactly the build that produced it. The archive is a
+release artefact, not a committed file.
+"""
+why = """
+Keeping `strip = "none"` and stripping later is what makes both flows possible. A stripped cargo
+output cannot be un-stripped, and the size gate must measure what the phone actually loads, not
+what the object still carries.
+"""
+
+# ============================================================
+# THE DEV PROFILE OWNERS ITERATE ON
+# ============================================================
+
+[profile_dev]
+opt-level = 1
+
+[profile_dev_note]
+opt_level = """
+`1` for the owner crates: fast enough for the decision, screen and audio paths to be runnable, and
+far faster to compile than the release profile. Owners do not add a third profile; they use this
+one or the release one.
+"""
+inheritance = """
+Everything else stays Cargo's dev default: debug assertions and overflow checks on, incremental
+builds on, full debug info available to the debugger.
+"""
+release_only = """
+A budget measured on a dev build means nothing. Every number in performance-budgets is measured on
+the release profile, and `cargo xtask size-gate` builds release.
+"""
+
+# ============================================================
+# THE PER-ABI SIZE GATE
+# ============================================================
+
+[size_gate]
+sizes = { "arm64-v8a" = 16777216, "armeabi-v7a" = 12582912, "x86_64" = 16777216 }
+unit = "bytes"
+measured_on = """
+the STRIPPED output of each ABI, never the unstripped build and never the dev profile
+"""
+scope = "lib{project}_core.so, stripped, each ABI against its own entry (arm64-v8a, armeabi-v7a, x86_64)"
+source = """
+.code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml
+[android] so_size_budget_bytes
+"""
+source_note = """
+The artefacts table is the ONE home of the budgets (decision 27, L-14 amended on 28th-Oct-2026).
+The `sizes` key above mirrors it so the sdk rule is readable on its own; it is not a second budget,
+and changing it is a ledger change, never a local edit.
+"""
+per_abi_rationale = """
+One hard-gate entry per ABI (L-14 amended on 28th-Oct-2026): 16 MiB for arm64-v8a and x86_64 and
+12 MiB for armeabi-v7a. The agent split brought armeabi-v7a to 8,378,196 bytes and arm64-v8a to
+about 11.9 MB, and v1b features follow, so the previous 12/16/8 MiB split no longer holds. The
+32-bit budget stays the tightest because that is the older phone class.
+"""
+sqlcipher = """
+SQLCipher's vendored OpenSSL is ~2.5-3 MB of every budget (decision 9). It is not optional: the
+whole store is encrypted, including recordings, placeholder maps, the device token and the
+lending-desk data.
+"""
+set_from = """
+Set from the measured stripped builds (L-14 amended on 28th-Oct-2026), a hard gate from the start.
+A re-budget is a new ledger row, never a local edit; the confirm marker is gone.
+"""
+rebudget = """
+Re-budgeted only by a new ledger row. A model runtime or another feature that changes the linked
+footprint triggers a fresh measurement; it never inherits a number by habit.
+"""
+recipe = "cd sdk && cargo xtask size-gate"
+recipe_steps = [
+  "strip the release build for its ABI (after `llvm-objcopy --only-keep-debug` on the C/iOS path)",
+  "measure the stripped file against that ABI's `[android] so_size_budget_bytes` entry",
+  "emit the `cargo bloat` report for the same build, so an overrun names the crate that caused it",
+]
+runs_in = [
+  "the sdk CI job, after `just build-sdk-android` (repo.toml [ci.jobs.sdk])",
+  "`just build-sdk-android` itself, as its last step, so a local build fails the same gate",
+]
+
+[forbidden]
+release_debug_true = """
+`debug = true` in `[profile.release]`: use `line-tables-only`, never full debug info
+"""
+panic_abort = "`panic = \"abort\"` in any profile: the host process must survive a core panic"
+strip_symbols = "`strip = \"symbols\"` in any profile: stripping happens in packaging, not in cargo"
+second_budget = """
+a `[size_budget]` table or any budget copy anywhere under `sdk/`: the per-ABI table lives in
+artefacts.toml and is cited, never copied
+"""
+release_overflow_off = """
+`overflow-checks = false` in release: wrapping arithmetic on device data is a wrong answer
+"""
+custom_release_like = """
+a third release-like profile (a `[profile.bench]` with different size settings); the gate
+reads one release profile
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this change touch a profile table, a strip step or a per-ABI size number?"
+check = """
+□ Is `[profile.release]` still the seven keys above, with `panic = "unwind"` and `strip = "none"`?
+□ Is `[profile.dev]` still `opt-level = 1`, and is there no third profile that ships?
+□ Did the change add `debug = true`, `strip = "symbols"` or `panic = "abort"` anywhere?
+  -> revert it.
+□ Is each budget still read from `_cross_target`'s artefacts table, not copied into sdk/?
+□ Does `cargo xtask size-gate` still strip, measure each ABI against its own entry and print
+  `cargo bloat` in that sequence?
+□ Is the unstripped `.so` still archived per release, beside `native-debug-symbols.zip`?
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing_code = """
+Before editing `sdk/Cargo.toml` or the xtask:
+1. Read the existing `[profile.release]` and change only a value this rule names.
+2. Keep the seven keys in the sequence above; do not add a key cargo would ignore.
+3. If a size number is needed, read the per-ABI table in the artefacts file; never type 16777216
+   or 12582912 into a second file except as the marked mirror above.
+4. Run `cargo xtask size-gate` after a release build; the gate is the verdict, not an estimate.
+"""
+when_reviewing = """
+When reviewing a profile or size change:
+1. Diff `[profile.release]` key by key against this file; any extra key is a finding.
+2. Check that no profile sets `panic = "abort"`, `debug = true` or `strip = "symbols"`.
+3. Check the gate still measures the stripped file, not the object the linker produced.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+panic_abort_wrong = """
+❌ sdk/Cargo.toml: a release profile that lets a panic kill the host
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"          # wrong: no unwind, no catch_unwind, the app dies
+debug = "line-tables-only"
+strip = "none"
+"""
+panic_unwind_right = """
+✅ sdk/Cargo.toml: the one release profile
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"         # a panic is caught at the FFI seam and reported
+debug = "line-tables-only"
+strip = "none"           # Gradle strips the packaged .so; the archive keeps the symbols
+overflow-checks = true
+"""
+debug_true_wrong = """
+❌ sdk/Cargo.toml: full debug info in the shipped profile
+[profile.release]
+debug = true             # the archived .so multiplies in size for no device gain
+"""
+per_abi_budget_wrong = """
+❌ a second budget beside the per-ABI table _cross_target records
+[size_budget]
+arm64-v8a = 8388608
+armeabi-v7a = 6291456    # wrong: a local copy of numbers the artefacts table owns (L-14)
+"""
+size_gate_right = """
+✅ the one gate reads each ABI's entry
+cd sdk && cargo xtask size-gate
+# strips each release .so, measures it against its own
+# .code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml
+# [android] so_size_budget_bytes entry, then prints cargo bloat --release --crates
+"""
+
+# ============================================================
+# SCAN GREPS (new rule: the mechanical check behind the rule)
+# ============================================================
+
+[scan_greps]
+command = """grep -rn -E 'panic[[:space:]]*=[[:space:]]*\"abort\"|\
+debug[[:space:]]*=[[:space:]]*true|\
+strip[[:space:]]*=[[:space:]]*\"symbols\"' sdk/ --include=Cargo.toml"""
+must_match = [
+  "grep -n '^\\[profile\\.release\\]$' sdk/Cargo.toml",
+  "grep -n '^panic = \"unwind\"$' sdk/Cargo.toml",
+  "grep -n '^strip = \"none\"$' sdk/Cargo.toml",
+  "grep -n '^debug = \"line-tables-only\"$' sdk/Cargo.toml",
+  "grep -n '^overflow-checks = true$' sdk/Cargo.toml",
+  "grep -rn 'cargo xtask size-gate' Justfile",
+]
+must_not_match = [
+  "grep -rn 'panic = \"abort\"' sdk/ --include=Cargo.toml",
+  "grep -rn '^debug = true$' sdk/Cargo.toml",
+  "grep -rn 'strip = \"symbols\"' sdk/ --include=Cargo.toml",
+  "grep -rn -E '^[[:space:]]*\\[profile\\.[[:alnum:]_-]+\\][[:space:]]*(#.*)?$' sdk/Cargo.toml | grep -v -E 'profile\\.(release|dev)\\][[:space:]]*(#.*)?$'",
+]
+scope = """
+sdk/Cargo.toml and every `Cargo.toml` under sdk/; test fixtures and example prose are exempt
+"""
+exclusions = """
+`sdk/xtask/` may name a strip binary but never a profile key; `sdk/fuzz/` builds on the dev profile
+"""
+why = """
+The rule is only strict when scanned: cargo silently accepts `panic = \"abort\"`, and one such
+line in a member manifest removes the FFI panic boundary.
+"""
+
+# ============================================================
+# CROSS-CUTTING CITATIONS
+# ============================================================
+
+[local_notes]
+sibling = """
+The Android NDK line, the output folder and the xtask alias that this profile is built through are
+`build/platform-targets.toml`'s rule; it is not cited in `must_read`, which carries _cross_target
+paths only.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]

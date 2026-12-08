@@ -1,0 +1,766 @@
+[metadata]
+rule_id = "external-dependencies"
+category = "dependencies"
+description = "Rules for managing external crate dependencies by layer"
+
+[core_principles]
+minimize_dependencies = "Use external crates sparingly - every dependency is a liability"
+layer_appropriate = "Each layer has a strict non-skipping allowlist (S-65): domain -> domain only, application -> domain only, infrastructure -> domain/application, presentation -> application only"
+no_domain_dependencies = "Domain crates depend ONLY on std/core/alloc, thiserror, shared-kernel-domain, shared-api-domain, shared-{module}-domain and shared-{capability}-domain port crates"
+infrastructure_only = "Driven external integrations live strictly inside crates/shared/{capability}/infrastructure/ behind domain ports in crates/shared/{capability}/domain/; HTTP presentation frameworks live in crates/shared/web/presentation/; serde lives in contracts/crates/shared/serialization/{presentation,infrastructure}/ (S-65). thiserror is the one named exception."
+
+[dependencies_by_layer]
+
+domain_layer = """
+Domain layer - no external crates except thiserror (pure Rust)
+
+✅ Allowed (crates/{module}/domain/Cargo.toml):
+- std / core / alloc (Rust standard libraries)
+- thiserror (the one named firewall exception — see thiserror_usage)
+- shared-kernel-domain (Timestamp, Clock, IdFactory, Money, common value types)
+- shared-api-domain (read-only contract vocabulary)
+- shared-{module}-domain and shared-{capability}-domain port crates
+
+❌ Forbidden (every other crate, infrastructure/presentation crates included):
+- serde (serialization — domain and application NEVER touch serde; serialization lives in presentation/infrastructure)
+- tokio (async runtime)
+- sqlx (database)
+- reqwest (HTTP)
+- chrono (use shared_kernel_domain::Timestamp + the shared_kernel_domain::Clock contract)
+- uuid (IDs are [u8; 16] newtypes minted through shared_kernel_domain::IdFactory)
+- rust_decimal (money is integer minor units — shared_kernel_domain::Money)
+- regex / once_cell (hand-written checks; pattern matching uses shared_regex_domain ports)
+- derive_builder / derive_more / async-trait
+- anyhow (not used anywhere)
+
+// crates/lending/domain/src/errors/loan_error.rs
+#[derive(Debug, thiserror::Error)]  // ✅ thiserror is allowed in every layer
+pub enum LoanError {
+    #[error("item is not part of this loan")]
+    ItemNotFound,
+}
+
+❌ DON'T DO THIS:
+use sqlx::PgPool;  // ❌ Database in domain!
+use serde::{Serialize, Deserialize};  // ❌ Serialization in domain!
+use chrono::{DateTime, Utc};  // ❌ Use shared_kernel_domain::Timestamp
+
+Why no dependencies?
+- Domain is business logic only
+- Must be independent of technical details
+- Easy to test without mocking infrastructure
+- Can be reused across different technical stacks
+"""
+
+application_layer = """
+Application layer - orchestration through domain ports (no infrastructure, no presentation, no serde; S-65)
+
+✅ Allowed (crates/{module}/application/Cargo.toml):
+- thiserror (ApplicationError, ValidationError)
+- {module}-domain, shared-kernel-domain, shared-api-domain, shared-api-application
+- shared-{module}-{domain,application} and shared-{capability}-{domain,application} port crates (e.g. shared-observability-domain, shared-async-domain, shared-id-domain, shared-time-domain, shared-regex-domain, shared-crypto-domain)
+
+❌ Forbidden:
+- Naming ANY external crate directly (serde, tracing, tokio, uuid, chrono, ...)
+- Importing ANY infrastructure crate (shared-*-infrastructure) or presentation crate (shared-*-presentation)
+- Touching serde (shared-serialization-presentation or shared-serialization-infrastructure) — domain and application NEVER touch serde!
+- anyhow (not used anywhere)
+- async-trait (use RPITIT instead for zero-cost async)
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+// Uses RPITIT (Rust 1.75+) for zero-cost async - no external crate needed
+impl CommandHandler for CreateLoanHandler {
+    async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        // Call domain repository / clock / id_factory / logger ports injected via generics
+        // ...
+    }
+}
+
+❌ DON'T DO THIS:
+use sqlx::PgPool;  // ❌ Database in application!
+use reqwest::Client;  // ❌ HTTP client in application!
+use shared_serialization_presentation::{Encode, Decode};  // ❌ No serde in application!
+use tracing::info;  // ❌ External crate named directly — inject a domain port!
+use async_trait::async_trait;  // ❌ Use RPITIT instead!
+"""
+
+infrastructure_layer = """
+Infrastructure layer - ALL driven external integrations here, strictly inside crates/shared/{capability}/infrastructure/
+
+✅ Allowed (crates/{module}/infrastructure/Cargo.toml):
+- thiserror
+- {module}-domain, {module}-application, shared-kernel-domain, shared-api-domain, shared-api-application
+- shared-api-infrastructure (in crates/shared/llm/infrastructure only; NEVER any *-presentation crate, zero infrastructure -> presentation exceptions, S-66)
+- shared-{module}-{domain,application,infrastructure}
+- shared-{capability}-{domain,application,infrastructure} crates and shared-serialization-infrastructure:
+  shared-persistence-infrastructure (sqlx), shared-http-infrastructure (reqwest),
+  shared-async-infrastructure (tokio), shared-serialization-infrastructure (serde, serde_json),
+  shared-cache-infrastructure (redis), shared-id-infrastructure (uuid),
+  shared-time-infrastructure (chrono), shared-observability-infrastructure (tracing)
+- A new driven integration (message queue, cloud SDK): create its DDD shared capability module crates/shared/{capability}/{domain,infrastructure}/ first
+
+This is the ONLY layer that talks to driven external systems — and it does so through
+capability infrastructure crates, never by naming the external crate outside its capability gate.
+
+// crates/lending/infrastructure/src/repositories/loan_repository.rs
+// ✅ sqlx through its capability infrastructure crate
+use shared_persistence_infrastructure::sqlx::PgPool;
+use lending_domain::errors::RepositoryError;
+use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::models::aggregates::Loan;
+
+pub struct LoanRepositoryImpl {
+    pool: PgPool,
+}
+
+impl LoanRepository for LoanRepositoryImpl {
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+        // Convert domain → persistence
+        // Save to database; map the sqlx error to RepositoryError::{NotFound, Conflict,
+        // Unavailable}
+        // (log the technical detail via shared_observability_infrastructure — never put it in the
+        // variant)
+    }
+}
+
+✅ Infrastructure implements domain interfaces
+✅ External crates gated strictly inside crates/shared/{capability}/infrastructure/
+"""
+
+presentation_layer = """
+Presentation layer - strict presentation -> application (+ presentation) ONLY (S-65)
+
+✅ Allowed (crates/{module}/presentation/Cargo.toml):
+- thiserror
+- {module}-application, shared-api-application, shared-api-presentation
+- shared-{module}-{application,presentation} and shared-{capability}-application
+- shared-web-presentation (axum, tower, tower-http) and shared-serialization-presentation (serde for wire requests/responses)
+
+❌ Forbidden:
+- Naming axum / tower / serde directly — use shared_web_presentation / shared_serialization_presentation
+- Importing ANY *-domain crate (strict presentation -> application only; never skip application!)
+- Importing ANY *-infrastructure crate (including shared-serialization-infrastructure)
+
+// crates/lending/presentation/src/endpoints/handlers/loan_handlers.rs
+use std::sync::Arc;
+
+use lending_application::orchestration::services::LoanApplicationService;
+use shared_api_presentation::responses::ApiResponse;
+// ✅ axum through shared-web-presentation
+use shared_web_presentation::axum::{
+    extract::{rejection::JsonRejection, State}, http::StatusCode, Json,
+};
+use crate::extractors::AuthenticatedUser;
+use crate::requests::CreateLoanRequest;
+use crate::responses::responses::LoanResponse;
+
+pub async fn create_loan(
+    State(service): State<Arc<LoanApplicationService>>,
+    user: AuthenticatedUser,
+    body: Result<Json<CreateLoanRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
+    let Json(request) = body?;
+    let cmd = request.into_command(user.user_id())?;
+    // Delegate to application layer: the complete LoanDto, projected into the wire response
+    let loan = service.create_loan(cmd).await?;
+    Ok((StatusCode::CREATED, Json(ApiResponse::success(LoanResponse::from(loan)))))
+}
+
+// crates/lending/presentation/src/requests/create_loan_request.rs
+use shared_serialization_presentation::Decode;  // ✅ serde's Deserialize, gated in presentation
+
+// The wire body is the contracts crate's CreateLoanRequest ({"book_id", "note"}); the module wraps
+// it transparently and validates self.0 in into_command (presentation/requests.toml [example])
+#[derive(Decode)]
+#[serde(crate = "shared_serialization_presentation::__serde", transparent)]  // full seal
+pub struct CreateLoanRequest(pub shared_api_presentation::requests::CreateLoanRequest);
+
+✅ Presentation layer is thin - delegates strictly to application
+"""
+
+[specific_crate_guidelines]
+
+serde_usage = """
+Serde - For outer-adapter serialization ONLY (presentation OR infrastructure), NEVER domain or application (S-65)
+
+✅ Use shared_serialization_presentation::{Encode, Decode} for:
+- Presentation wire requests, responses, WebSocket frames and shared-api-presentation DTOs
+
+✅ Use shared_serialization_infrastructure::{Encode, Decode} for:
+- Infrastructure persistence JSONB payloads, config models and outbound HTTP/LLM JSON adapters
+
+❌ Do NOT use serde anywhere in:
+- Domain aggregates, entities, value objects or events
+- Application DTOs, commands, queries, handlers or services (domain and application NEVER touch serde!)
+
+// Presentation wire response - derives through shared_serialization_presentation: the module's
+// transparent wrapper over the contracts crate's LoanResponse (responses/responses.toml [example])
+use shared_serialization_presentation::{Decode, Encode};
+
+#[derive(Encode, Decode)]
+#[serde(crate = "shared_serialization_presentation::__serde", transparent)]
+pub struct LoanResponse(pub shared_api_presentation::responses::LoanResponse);
+
+// Application DTO - NO serde: the one LoanDto of application/dtos.toml [example], every field
+// produced by LoanMapper::to_dto
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoanDto {
+    pub id: String,
+    pub user_id: String,
+    pub kind: LoanKind,
+    pub title: String,
+    pub status: LoanStatus,
+    pub items: Vec<LoanItemDto>,
+    pub total_amount_minor: i64,
+    pub currency: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+// Domain aggregate - NO serde
+pub struct Loan {
+    id: LoanId,
+    total: Money,
+}
+
+// Application mapper converts Domain -> Application DTO (pure Rust, no serde):
+// LoanMapper::to_dto(&loan) (application/transformation/mappers.toml), never a second From
+
+✅ Serde stays strictly in presentation/infrastructure gates (contracts/crates/shared/serialization/{presentation,infrastructure})
+✅ Domain and application remain 100% pure
+"""
+
+rpitit_usage = """
+RPITIT (Return Position Impl Trait in Traits) - For async trait definitions
+
+Since Rust 1.75, use RPITIT instead of async-trait for:
+- Repository traits
+- Service traits
+- Handler traits
+
+// crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+// No external crate needed - uses std::future::Future
+
+pub trait LoanRepository: Send + Sync {
+    fn save(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl std::future::Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+}
+
+✅ Zero external dependencies (pure std)
+✅ Zero heap allocation (faster than async-trait)
+✅ No vtable lookup overhead
+✅ Better for DDD (domain stays pure)
+"""
+
+generics_vs_arc_dyn = """
+Generics vs Arc<dyn Trait> - Prefer generics for compile-time optimization
+
+Use generics instead of Arc<dyn Trait> for dependency injection:
+- Handlers
+- Services
+- Factories
+- Any component instantiated at startup
+
+Benefits of generics:
+✅ Compile-time monomorphization (inlining)
+✅ No vtable lookup overhead
+✅ No heap allocation for trait objects
+✅ Better optimization opportunities
+
+When to use Arc<dyn Trait>:
+- Runtime polymorphism is required (strategy pattern with runtime selection)
+- Object must be stored in heterogeneous collections
+- Code size is more important than performance
+
+// ✅ PREFERRED: Generics for compile-time optimization
+pub struct LoanHandler<R, E, I, C>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+    I: IdFactory,
+    C: Clock,
+{
+    repository: R,
+    event_bus: E,
+    ids: I,
+    clock: C,
+}
+
+impl<R, E, I, C> LoanHandler<R, E, I, C>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+    I: IdFactory,
+    C: Clock,
+{
+    pub fn new(repository: R, event_bus: E, ids: I, clock: C) -> Self {
+        Self { repository, event_bus, ids, clock }
+    }
+
+    pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+        // The primary item from book_id plus the extra items, ids from the IdFactory
+        let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+        let id = LoanId::from_bytes(self.ids.new_id());
+        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+        self.repository.save(cmd.owner_id, &loan).await?;
+        self.event_bus.publish(LoanCreated::from(&loan)).await?;
+        Ok(loan.id())
+    }
+}
+
+// ❌ AVOID: Dynamic dispatch (slower at runtime)
+pub struct LoanHandler {
+    repository: Arc<dyn LoanRepository>,
+    event_bus: Arc<dyn EventPublisherPort>,
+}
+"""
+
+thiserror_usage = """
+thiserror - For error type boilerplate, in EVERY layer (the one named firewall exception)
+
+✅ Use in domain / application / infrastructure / presentation error enums
+✅ Any crate may list thiserror directly in its Cargo.toml
+Why it is exempt from the dependency firewall: the derive's expansion names
+::thiserror:: paths itself (thiserror-impl 2.x, expand.rs) and offers no crate
+redirect, so it cannot be hidden behind an owner crate.
+❌ anyhow is not used anywhere; define_error! / hand-written Display are not the mechanism.
+
+// crates/lending/domain/src/errors/loan_error.rs  (domain — thiserror is allowed)
+#[derive(Debug, thiserror::Error)]
+pub enum LoanError {
+    #[error("item is not part of this loan")]
+    ItemNotFound,
+
+    #[error("loan total must be non-negative, got {0} (minor units)")]
+    NegativeTotal(i64),
+}
+
+// crates/lending/application/src/errors/application_error.rs  (the lending module's own
+// module-level enum; the template's worked sample is the user module's)
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error(transparent)]
+    Loan(#[from] LoanError),
+
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+
+    #[error(transparent)]
+    Validation(#[from] ValidationError),
+}
+
+✅ One mechanism for errors across all layers
+✅ Domain errors carry business variants only (no technical/String variants)
+"""
+
+chrono_vs_std_time = """
+chrono vs std::time - Domain uses shared_kernel_domain::Timestamp; chrono lives in shared-time-infrastructure
+
+❌ chrono is forbidden in domain (and named directly nowhere outside shared-time-infrastructure).
+✅ Domain models time with shared_kernel_domain::Timestamp (std-only, e.g. Unix epoch millis in an i64)
+   and reads "now" through the shared_kernel_domain::Clock contract.
+✅ chrono (timezones, date arithmetic, formatting) is gated strictly in shared_time_infrastructure
+   behind shared_time_domain ports (and bridged to presentation via shared_time_application).
+
+// crates/lending/domain/src/models/aggregates/loan.rs  (std + shared-kernel-domain only)
+use shared_kernel_domain::Timestamp;
+
+pub struct Loan {
+    created_at: Timestamp,  // ✅ No external dependency
+}
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+// "now" comes from the injected Clock contract
+let now = self.clock.now();
+
+// crates/shared/time/infrastructure/src/lib.rs implements Clock with chrono;
+// infrastructure converts at the persistence seam:
+let as_datetime = shared_time_infrastructure::to_datetime(timestamp.as_unix_millis());
+"""
+
+uuid_usage = """
+uuid crate - For ID generation, gated strictly inside shared-id-infrastructure
+
+✅ uuid is named only in crates/shared/id/infrastructure (shared-id-infrastructure), which implements the
+   generic shared_kernel_domain::IdFactory contract and shared-id-domain ports.
+❌ NOT in domain, and not named directly in any other crate. Domain ID newtypes
+   wrap [u8; 16]; generation is requested through the injected IdFactory, so the
+   domain never calls Uuid::new_v4().
+
+// crates/lending/domain/src/models/types/identifiers/loan_id.rs  (std only — no uuid)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoanId([u8; 16]);
+
+impl LoanId {
+    pub fn from_bytes(bytes: [u8; 16]) -> Self { Self(bytes) }
+    pub fn as_bytes(&self) -> &[u8; 16] { &self.0 }
+}
+
+// ../contracts/crates/shared/kernel/domain/src/interfaces/technical_factories/id_factory.rs
+// (ONE generic contract)
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+
+// crates/shared/id/infrastructure/src/lib.rs  (the uuid gate implements it)
+pub struct UuidIdFactory;
+impl shared_kernel_domain::IdFactory for UuidIdFactory {
+    fn new_id(&self) -> [u8; 16] { *uuid::Uuid::new_v4().as_bytes() }
+}
+
+// application: let loan_id = LoanId::from_bytes(self.id_factory.new_id());
+// infrastructure converts via shared_id_infrastructure; presentation via shared_id_application:
+//     shared_id_domain::to_hyphenated(loan_id.as_bytes())   shared_id_application::parse(text)
+
+✅ uuid confined to shared-id-infrastructure
+✅ Domain uses LoanId backed by [u8; 16], never Uuid
+"""
+
+logging_crates = """
+Logging - tracing, gated strictly inside shared-observability-infrastructure behind shared-observability-domain ports
+
+✅ Infrastructure logs through shared_observability_infrastructure::tracing
+✅ Application logs through injected shared_observability_domain ports
+✅ Presentation middleware logs through shared_observability_application
+❌ Domain layer (domain is pure logic, no logging)
+
+// crates/lending/infrastructure/src/repositories/loan_repository.rs
+use shared_observability_infrastructure::tracing::{error, info};
+
+use crate::constants::{LOG_LOAN_SAVED, LOG_LOAN_SAVE_FAILED};
+
+pub async fn record_save(&self, ok: bool) {
+    if ok {
+        info!("{}", LOG_LOAN_SAVED);
+    } else {
+        error!("{}", LOG_LOAN_SAVE_FAILED);
+    }
+}
+
+✅ Structured logging for observability without leaking tracing into domain or skipping layers
+"""
+
+[dependency_injection]
+
+di_crates = """
+Dependency Injection - Avoid heavy DI frameworks
+
+❌ Avoid:
+- Full DI frameworks (like Spring in Java)
+
+✅ Prefer:
+- Manual DI (passing dependencies in constructors)
+- Builder pattern for complex setup
+
+// Manual DI (preferred — generic bounds for non-dyn-compatible RPITIT traits)
+pub struct CreateLoanHandler<R, E>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+{
+    loan_repo: R,
+    event_bus: E,
+}
+
+impl<R, E> CreateLoanHandler<R, E>
+where
+    R: LoanRepository,
+    E: EventPublisherPort,
+{
+    pub fn new(loan_repo: R, event_bus: E) -> Self {
+        Self { loan_repo, event_bus }
+    }
+}
+
+// Setup in the composition root's per-module wiring (src/server/loan_wiring.rs)
+fn build_create_loan_handler(
+    pool: PgPool,
+) -> CreateLoanHandler<LoanRepositoryImpl, EventPublisherImpl> {
+    let loan_repo = LoanRepositoryImpl::new(pool);
+    let event_bus = EventPublisherImpl::new();
+    CreateLoanHandler::new(loan_repo, event_bus)
+}
+
+✅ Simple, explicit
+✅ No magic
+✅ Easy to understand
+"""
+
+[managing_cargo_toml]
+
+workspace_dependencies = """
+Use workspace dependencies for version consistency — and each external crate is
+referenced ONLY by its DDD capability layer crate (plus thiserror, which any crate may use; S-65):
+
+# Cargo.toml (workspace root)
+[workspace]
+resolver = "3"
+members = [
+    "crates/shared/async/domain",
+    "crates/shared/async/application",
+    "crates/shared/async/infrastructure",
+    "crates/shared/persistence/domain",
+    "crates/shared/persistence/infrastructure",
+    "crates/shared/web/presentation",
+    "crates/lending/domain",
+    "crates/lending/application",
+    "crates/lending/infrastructure",
+    "crates/lending/presentation",
+]
+
+[workspace.dependencies]
+# tokio's features are the shared_async_infrastructure list (external-dependency-wrapping.toml [owner_facades]); never "full", which adds process
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "fs", "io-util", "io-std", "net", "sync", "time", "signal", "macros", "test-util"] }
+# "uuid" decodes UUID columns into shared_id_infrastructure::Uuid, "chrono" TIMESTAMPTZ columns into
+# DateTime<Utc>, "migrate" is sqlx::migrate for bootstrap/migrate.rs
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "uuid", "chrono", "migrate"] }
+thiserror = "2"
+# The seven contracts crates: path dependencies from ../contracts/, never members here
+# (serde and serde_json are pinned in contracts/Cargo.toml and gated in serialization/{presentation,infrastructure})
+shared-kernel-domain                = { path = "../contracts/crates/shared/kernel/domain" }
+shared-serialization-presentation   = { path = "../contracts/crates/shared/serialization/presentation" }
+shared-serialization-infrastructure = { path = "../contracts/crates/shared/serialization/infrastructure" }
+shared-api-domain                   = { path = "../contracts/crates/shared/api/domain" }
+shared-api-application              = { path = "../contracts/crates/shared/api/application" }
+shared-api-infrastructure           = { path = "../contracts/crates/shared/api/infrastructure" }
+shared-api-presentation             = { path = "../contracts/crates/shared/api/presentation" }
+
+# crates/shared/persistence/infrastructure/Cargo.toml  (sqlx gate)
+[dependencies]
+sqlx.workspace = true
+shared-persistence-domain = { path = "../domain" }
+
+# crates/shared/async/infrastructure/Cargo.toml  (tokio gate)
+[dependencies]
+tokio.workspace = true
+shared-async-domain = { path = "../domain" }
+
+# crates/lending/infrastructure/Cargo.toml
+[dependencies]
+thiserror.workspace = true
+lending-domain = { path = "../domain" }
+lending-application = { path = "../application" }
+shared-persistence-infrastructure = { path = "../../shared/persistence/infrastructure" }
+shared-async-infrastructure = { path = "../../shared/async/infrastructure" }
+
+# crates/lending/application/Cargo.toml
+[dependencies]
+thiserror.workspace = true
+lending-domain = { path = "../domain" }
+shared-kernel-domain.workspace = true
+shared-api-domain.workspace = true
+
+✅ Version consistency across workspace
+✅ Easier to update dependencies
+✅ Every crate under crates/ lives strictly inside {domain, application, infrastructure, presentation}
+"""
+
+feature_flags = """
+Use feature flags to make dependencies optional (inside the capability infrastructure crate):
+
+# crates/shared/persistence/infrastructure/Cargo.toml  (only this crate may name sqlx)
+# (runtime-tokio: a pool needs one SQLx runtime, the same profile as version-management.toml)
+[dependencies.sqlx]
+version = "0.8"
+features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate"]
+optional = true
+
+[features]
+default = []
+postgres = ["sqlx"]
+
+✅ Users can opt-in to features
+✅ Reduces compilation time
+✅ Smaller binary size
+"""
+
+[version_management]
+
+semantic_versioning = """
+Follow semantic versioning:
+
+✅ Use ^ for minor updates (default):
+tokio = "1.35"  # Allows 1.36, 1.37, etc., but not 2.0
+
+✅ Use ~ for patch updates only:
+tokio = "~1.35"  # Allows 1.35.1, 1.35.2, but not 1.36
+
+✅ Use = for exact version (rare):
+critical-crate = "=1.2.3"  # Exactly 1.2.3
+
+❌ Avoid * (too permissive):
+tokio = "*"  # ❌ Allows any version!
+"""
+
+updating_dependencies = """
+Keep dependencies up to date:
+
+# Check for outdated dependencies
+cargo outdated
+
+# Update to latest compatible versions
+cargo update
+
+# Update to latest versions (may break)
+cargo upgrade
+
+✅ Update regularly (monthly)
+✅ Read changelogs before updating
+✅ Run tests after updating
+✅ Update one major dependency at a time
+"""
+
+[security]
+
+audit_dependencies = """
+Audit dependencies for security vulnerabilities:
+
+# Install cargo-audit
+cargo install cargo-audit
+
+# Check for vulnerabilities
+cargo audit
+
+# Fix vulnerabilities
+cargo audit fix
+
+✅ Run cargo audit in CI/CD
+✅ Fix vulnerabilities promptly
+✅ Subscribe to RustSec advisory database
+"""
+
+minimize_dependency_tree = """
+Minimize dependency tree to reduce attack surface:
+
+# Check dependency tree
+cargo tree
+
+# Find duplicate dependencies
+cargo tree --duplicates
+
+✅ Fewer dependencies = smaller attack surface
+✅ Avoid dependencies with large dep trees
+✅ Consider vendoring critical dependencies
+"""
+
+[testing_dependencies]
+
+dev_dependencies = """
+Test dependencies separate from main dependencies — the firewall applies to test code too:
+
+# crates/lending/application/Cargo.toml
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+shared-async-infrastructure = { path = "../../shared/async/infrastructure" }       # tokio test runtime via its infrastructure gate
+shared-testing-infrastructure = { path = "../../shared/testing/infrastructure" }   # test helpers gated in infrastructure
+
+✅ Test deps don't bloat production binary
+✅ Test-only crates still enter through a DDD capability infrastructure crate
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Using database crates in domain
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+use sqlx::FromRow;  // ❌ NO!
+
+#[derive(FromRow)]  // ❌ Domain tied to database!
+pub struct Loan {
+    id: Uuid,
+}
+
+✅ Keep domain pure:
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+pub struct Loan {
+    id: LoanId,  // ✅ Domain type ([u8; 16] newtype)
+}
+
+// crates/lending/infrastructure/src/models/persistence/loan_persistence_model.rs
+use shared_persistence_infrastructure::sqlx::{postgres::PgRow, FromRow, Row};  // ✅ sqlx through its infrastructure gate
+use shared_id_infrastructure::Uuid;                                            // ✅ uuid through its infrastructure gate (persistence seam)
+
+pub struct LoanPersistenceModel {
+    id: Uuid,
+}
+
+// Hand-written impl: the FromRow derive has no crate-path redirect, so it cannot
+// be used through the facade.
+impl<'r> FromRow<'r, PgRow> for LoanPersistenceModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, shared_persistence_infrastructure::sqlx::Error> {
+        Ok(Self { id: row.try_get("id")? })
+    }
+}
+"""
+
+anti_pattern_2 = """
+❌ Exposing external types in public API
+
+// crates/lending/infrastructure/src/services/clients/loan_client.rs
+use reqwest::Response;  // ❌ Leaking external type (and naming it outside its owner)
+
+pub async fn fetch_loan(&self) -> reqwest::Response {  // ❌ Exposing reqwest!
+    // ...
+}
+
+✅ Wrap or convert:
+
+pub async fn fetch_loan(&self) -> Result<Loan, RepositoryError> {
+    let response = self.http_client.get(url).send().await.map_err(|_| RepositoryError::Unavailable)?;
+    let loan = response.json::<LoanWireDto>().await.map_err(|_| RepositoryError::Unavailable)?;
+    Ok(loan.into())
+}
+
+✅ External dependency hidden (self.http_client comes from shared-http-infrastructure behind shared-http-domain)
+✅ API uses domain types
+"""
+
+anti_pattern_3 = """
+❌ Using too many dependencies
+
+# Cargo.toml with 50+ dependencies
+[dependencies]
+tokio = "1.35"
+sqlx = "0.7"
+serde = "1.0"
+... (47 more)
+
+Every dependency:
+- Increases compile time
+- Increases binary size
+- Increases attack surface
+- Creates maintenance burden
+
+✅ Minimize dependencies
+✅ Evaluate if you really need each one
+✅ Consider implementing simple functionality yourself
+"""
+
+[quick_checklist]
+checklist = """
+When adding dependencies:
+□ Is this dependency absolutely necessary?
+□ Is it in the correct layer?
+□ Domain crates depend only on std/core/alloc, thiserror, shared-kernel-domain, shared-api-domain and shared-*-domain crates?
+□ Is every external crate gated ONLY in crates/shared/{capability}/infrastructure/ (or crates/shared/web/presentation/ or contracts/crates/shared/serialization/{presentation,infrastructure}/)?
+□ Every other crate depends strictly on its allowed DDD layer crates (thiserror is the only direct exception; domain and application never touch serde; presentation never imports domain or infrastructure)?
+□ Infrastructure layer contains all external integrations?
+□ Using workspace dependencies for version consistency?
+□ Checked for security vulnerabilities (cargo audit)?
+□ Reviewed dependency tree (cargo tree)?
+□ Dependencies are actively maintained?
+□ License is compatible with project?
+□ Not exposing external types in public API?
+"""

@@ -1,0 +1,260 @@
+# ============================================================
+# DESIGN RULE: Application Services
+# ============================================================
+# Path: android/sdk/{module}/application/src/main/kotlin/{project_package_path}/sdk/{module}/application/orchestration/services/
+# Shared path: android/sdk/shared/{module}/application/src/main/kotlin/{project_package_path}/sdk/shared/{module}/application/orchestration/services/
+# File: {Name}Service.kt -> class {Name}Service, created once for the SDK scope
+
+[metadata]
+rule_id = "application-services"
+layer = "application"
+category = "orchestration"
+subcategory = "services"
+severity = "error"
+applies_to = [
+    "android/sdk/{module}/application/orchestration/services/",
+    "android/sdk/shared/{module}/application/orchestration/services/",
+]
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["../_application_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/concurrency/flows.toml",
+    "../../_cross_cutting/concurrency/structured-concurrency.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+]
+
+[rules]
+scope_lifetime = "A service lives for the SDK scope and is created once by its module's infrastructure factory, which the runtime's wiring calls. It takes the SDK CoroutineScope and the kernel SdkDispatchers by constructor and starts no scope of its own; the facade's shutdown() cancels it."
+one_use_case_per_method = "Each public method is one use case. A service that accumulates unrelated operations becomes two services; the module's set is the one the blueprint lists (KioskControllerService, CaptureService, NotificationRelayService, NotificationReplyService, CallScreeningRelayService, UsageRelayService, ConnectivityRelayService, OverlayService, DeviceComponentService, CoreEventRelayService, NotificationService, DiagnosticsService, AgentComponentService, PermissionWatchService, ConsentService, SessionService)."
+lossless_events = "CoreEventRelayService receives the core's callback on the core's runtime worker and enqueues it with a non-blocking trySend into an unlimited FIFO channel (Channel.UNLIMITED) shared with approval snapshots, so onEvent returns at once and never blocks that worker (_cross_target uniffi-contract.toml [callback_interfaces] report_only). A single coroutine on the SDK scope drains it sequentially into MutableSharedFlow(extraBufferCapacity = EVENT_BUFFER, onBufferOverflow = SUSPEND), so SUSPEND back-pressure falls on that consumer, never on the core. After shutdown cancels the inbox, trySend refuses the event instead of queueing it. The sender never re-enters a core export. The single consumer preserves event order and maintains the approval snapshot before broadcasting the event. The consumer drains only after startDelivery(), which EventsWiring calls from its collector's onSubscription: the inbox accepts every callback from the moment the core exists, so an event raised while the graph is built reaches the mandatory subscribers, and a host collector that subscribes later sees only later events (replay 0). DROP_OLDEST is only for a telemetry flow named in Threading:."
+gate_contracts = "A service may implement a shared/gate contract exactly as declared: PermissionWatchService implements PermissionGateContract, ConsentService implements ConsentGateContract, CaptureService implements CaptureControlContract. The implementation calls the contract's collaborators and holds no policy."
+cross_project = "A service the api project or :sdk:runtime calls is public with @{Project}InternalApi. It is not host API: no Since:, no ABI dump."
+no_api_types = "A service returns application DTOs and domain values. It never names a public model, SdkError, SdkResult or an api surface, and the root's wiring maps nothing at this layer."
+notification_poster = "NotificationService is the SDK's one local-notification poster: the run and approval notifications while a run is alive, and the desk alerts of product/contracts/kotlin-sdk-surfaces.toml [notification_channels] the core raises as events. It uses LocalNotificationContract, the SDK's channels and NotificationExtras; the host posts nothing and there is no push transport."
+call_screening_deadline = "CallScreeningRelayService answers every screened call and answers ALLOW whenever the core has not answered inside the platform's deadline, the SDK is not ready, or the call-screening purpose is not granted. A verdict the core returned in time is the only one that can silence or reject a call."
+no_scheduler = "No WorkManager, no AlarmManager and no Timer. A reading that is not event-driven happens when a component attaches or the host refreshes; the core owns every schedule and every budget."
+threading = "The KDoc Threading: section says which dispatcher the method runs on and where a callback hops. A service method is main-safe; the blocking or platform read happens in the adapter, off main where the platform allows."
+test = "A service test uses the fakes in :sdk:testing, a test dispatcher and Turbine for flows; a dropped or reordered approval is a failing case."
+pending_approvals = """
+CoreEventRelayService owns the one approval state without importing `:sdk:lending:api` (S-68):
+`pendingApprovals: StateFlow<List<PendingApprovalDto>?>` starts at `null` (not answered yet) and
+becomes non-null only when the core's first successful approval answer arrives, including an
+empty list. An `ApprovalRequested` event or a resolution drained before that answer publishes
+nothing: the state stays `null`, and only the reads in flight record the change.
+`DefaultCirculation` in `:sdk:lending:api` maps `null` to `Loadable.Loading` and a non-null list
+to `Loadable.Loaded(mapped)`, and `CirculationGate` delegates that flow as it is. No code path
+publishes `Loaded(emptyList())` or a partial list before that first real answer. The list is
+newest first: a request removes its earlier occurrence and is prepended.
+A list read is bracketed in the same inbox: `syncApprovals` enqueues a start marker, calls the
+core, then enqueues the answer, and the consumer applies again over that answer every approval
+request or resolution it drained between the two markers, so a late answer never resurrects a
+resolved approval or erases a newer one. A coroutine `Mutex` held across the start marker, the
+read and the end marker serialises the read windows, so an older read can never publish after a
+newer one; `onEvent` never takes it. `:sdk:lending:api` reads all of this through the
+application-owned `CirculationEventsContract`, never through the relay class (S-68).
+"""
+
+[quick_check]
+check = """
+✅ Created once for the SDK scope, scope and dispatchers injected, no own scope?
+✅ One use case per method and the blueprint's service set, no extra service?
+✅ Core events emitted on the SDK scope through a SUSPEND buffer, never from the callback thread?
+✅ Does onEvent only trySend into the unlimited inbox and return, never blocking the core's worker?
+✅ Gate contracts implemented as declared, no policy in the service?
+✅ No api type; notifications posted only through LocalNotificationContract?
+✅ Every screened call answered, ALLOW when the core is late or absent?
+✅ No scheduler, no Thread, no GlobalScope?
+✅ Does pendingApprovals stay Loading until the core's first approval answer, events included?
+✅ Is the approval list newest first, and do read windows run one at a time under a Mutex?
+"""
+
+[example]
+code = """
+// android/sdk/{module}/application/src/main/kotlin/{project_package_path}/sdk/lending/application/
+// orchestration/services/CoreEventRelayService.kt
+package {project_package}.sdk.lending.application.orchestration.services
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
+import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.lending.application.constants.CirculationApplicationConstants
+import {project_package}.sdk.lending.application.dtos.CirculationEventDto
+import {project_package}.sdk.lending.application.dtos.PendingApprovalDto
+import {project_package}.sdk.lending.application.transformation.mappers.CirculationEventMapper
+import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.AgentEventSinkContract
+import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
+
+/**
+ * The lossless core-event relay and the owner of the one pending-approval state.
+ *
+ * Purpose: Takes the core's callback on its runtime worker with a non-blocking `trySend` into an
+ * unlimited FIFO inbox from the moment the core exists, and drains that inbox on one SDK-scope
+ * coroutine once `EventsWiring` has subscribed (`startDelivery`), so an event raised during
+ * start-up still reaches the notification and overlay services; a host collector that subscribes
+ * later sees only later events (replay 0). An approval read runs between a start and an end
+ * marker in the same inbox, so the approval changes drained while the read was in flight are
+ * applied again over its answer and a late answer cannot resurrect or erase an approval. One
+ * coroutine `Mutex` serialises the read windows, so an older read can never publish after a
+ * newer one, while event delivery never waits for it. The state stays `null` until the first
+ * successful answer, and the list is newest first.
+ */
+@OptIn({Project}InternalApi::class)
+@{Project}InternalApi
+public class CoreEventRelayService(
+    private val scope: CoroutineScope,
+    private val clock: Clock,
+) : AgentEventSinkContract, CirculationEventsContract {
+    private sealed interface Input {
+        data class Event(val value: CoreEvent) : Input
+        class ReadStarted(val token: Any) : Input
+        class ReadFinished(val token: Any, val values: List<PendingApprovalDto>?) : Input
+        data class Resolved(val id: ApprovalId) : Input
+    }
+
+    private sealed interface Change {
+        data class Requested(val item: PendingApprovalDto) : Change
+        data class Resolved(val id: ApprovalId) : Change
+    }
+
+    private val inbox: Channel<Input> = Channel(Channel.UNLIMITED)
+
+    private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
+
+    /** The changes drained since each in-flight read started; touched by the drain only. */
+    private val openReads: MutableMap<Any, MutableList<Change>> = HashMap()
+
+    /** Serialises the read windows; `onEvent` and `onApprovalResolved` never take it. */
+    private val readWindow: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
+
+    private val _coreEvents: MutableSharedFlow<CoreEvent> = MutableSharedFlow(
+        replay = 0,
+        extraBufferCapacity = CirculationApplicationConstants.EVENT_BUFFER,
+        onBufferOverflow = BufferOverflow.SUSPEND,
+    )
+
+    private val _pendingApprovals: MutableStateFlow<List<PendingApprovalDto>?> =
+        MutableStateFlow(null)
+
+    /** The core events in core order, replay 0; `EventsWiring` subscribes, then delivers. */
+    public val coreEvents: SharedFlow<CoreEvent> = _coreEvents.asSharedFlow()
+
+    public override val events: Flow<CirculationEventDto> =
+        coreEvents.map(CirculationEventMapper::toDto)
+
+    /**
+     * `null` until the core's first successful approval answer, whatever the events before it;
+     * then the open approvals, newest first. `:sdk:lending:api` maps `null` to `Loadable.Loading`
+     * and non-null to `Loadable.Loaded` so `:application` never imports `:api` (S-68).
+     */
+    public override val pendingApprovals: StateFlow<List<PendingApprovalDto>?> =
+        _pendingApprovals.asStateFlow()
+
+    init {
+        scope.launch {
+            delivery.await()
+            for (input in inbox) {
+                when (input) {
+                    is Input.ReadStarted -> openReads[input.token] = mutableListOf()
+                    is Input.ReadFinished -> {
+                        val missed: List<Change> = openReads.remove(input.token).orEmpty()
+                        input.values?.let { answer: List<PendingApprovalDto> ->
+                            _pendingApprovals.value = missed.fold(answer, ::applyChange)
+                        }
+                    }
+                    is Input.Resolved -> record(Change.Resolved(input.id))
+                    is Input.Event -> {
+                        val event = input.value
+                        if (event is CoreEvent.ApprovalRequested) {
+                            val item = CirculationEventMapper.toPending(event, clock.now())
+                            record(Change.Requested(item))
+                        }
+                        _coreEvents.emit(event)
+                    }
+                }
+            }
+        }.invokeOnCompletion { inbox.cancel() }
+    }
+
+    /**
+     * Releases the drain once the mandatory subscriber is registered; idempotent.
+     *
+     * Purpose: `EventsWiring` calls it from its collector's `onSubscription`, so the events the
+     * core raised while the graph was being built wait in the inbox instead of reaching a
+     * replay-zero flow nobody collects yet.
+     */
+    public fun startDelivery() {
+        delivery.complete(Unit)
+    }
+
+    public override suspend fun <E> syncApprovals(
+        read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
+    ): Outcome<List<PendingApprovalDto>, E> = readWindow.withLock {
+        // Invariant: one read window at a time, so the end markers reach the drain in the order
+        // the reads started and an older answer never replaces a newer one.
+        val token = Any()
+        inbox.trySend(Input.ReadStarted(token))
+        var answer: List<PendingApprovalDto>? = null
+        try {
+            val result = read()
+            if (result is Outcome.Ok) answer = result.value.toList()
+            result
+        } finally {
+            // Closes the read on every path, cancellation included, so no change log outlives it.
+            inbox.trySend(Input.ReadFinished(token, answer))
+        }
+    }
+
+    public override fun onApprovalResolved(id: ApprovalId) {
+        // Refused after shutdown, when the drain has cancelled the inbox.
+        inbox.trySend(Input.Resolved(id))
+    }
+
+    public override fun onEvent(event: CoreEvent) {
+        // Never blocks the core's runtime worker: the unlimited inbox takes the event at once and
+        // SUSPEND back-pressure falls on the single SDK-scope consumer. Refused after shutdown.
+        inbox.trySend(Input.Event(event))
+    }
+
+    private fun record(change: Change) {
+        // Business rule: before the first answer nothing is published, a request included; the
+        // reads in flight keep the change and apply it over their answer.
+        _pendingApprovals.value?.let { current: List<PendingApprovalDto> ->
+            _pendingApprovals.value = applyChange(current, change)
+        }
+        openReads.values.forEach { changes: MutableList<Change> -> changes += change }
+    }
+
+    private fun applyChange(
+        items: List<PendingApprovalDto>,
+        change: Change,
+    ): List<PendingApprovalDto> = when (change) {
+        // Newest first: a request drops its earlier occurrence and goes to the front.
+        is Change.Requested ->
+            listOf(change.item) + items.filterNot { it.approvalId == change.item.approvalId }
+        is Change.Resolved -> items.filterNot { it.approvalId == change.id }
+    }
+}
+"""
+
+[agent_instructions]
+write = "Write the service, its KDoc Threading: line, the wiring in :sdk:runtime and the fake-based test."
+never = "Never add a second scope, a scheduler, a policy decision, a push transport or an api type to a service."
+cite = "Flow and buffer rules are concurrency/flows.toml's; the surfaces are product/contracts/kotlin-sdk-surfaces.toml's."

@@ -1,0 +1,1099 @@
+# ============================================================
+# CROSS-CUTTING RULE: Error propagation
+# ============================================================
+# Applies to: every crate of sdk/, and to the three seams the error crosses
+# (application -> UniFFI bindings, application -> the C ABI, infrastructure ->
+# application). It owns the conversion tables; domain-errors.toml owns the
+# enums and application-errors.toml owns the wrapping.
+
+[metadata]
+rule_id = "error-propagation"
+category = "error-handling"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Errors flow inward to outward, and every boundary has one table"
+description = """
+An error is created where it is understood and converted once at the boundary
+that must re-express it. The flow is domain -> application -> presentation; an
+error never flows backward, so a presentation {Object}Error never reaches an
+application crate and an application error never reaches the domain (the domain
+does not know it exists).
+
+Each boundary has exactly ONE conversion table, stated below: domain error to
+application error, application error to the UniFFI {Object}Error, {Object}Error
+to the C status plus the thread-local detail, and owner error to
+RepositoryError/GatewayError inside infrastructure. The gateway adapter is the
+only place a wire error body is read, and the C boundary is the only place a
+status code is chosen.
+"""
+
+[core_principles]
+one_direction = """
+domain -> application -> presentation -> host. Never the reverse; a lower layer never names a
+higher layer's error.
+"""
+one_table_per_boundary = """
+A boundary with two mappings has two answers, and the host sees the wrong one. Each table
+below is exhaustive: a new variant without a row is a failure.
+"""
+convert_where_understood = """
+An owner error (rusqlite, reqwest, tungstenite, CodecError) is mapped inside the adapter that
+called the owner, because only it knows what the operation was trying to do.
+"""
+log_once = """
+The layer that maps a technical error logs its redacted detail once, with the correlation id.
+Upper layers log the code, never the detail again.
+"""
+no_string_carrier = """
+No table carries a message: a row is (source variant -> target variant, registry code). A
+String never crosses a boundary as the error.
+"""
+codes_survive = """
+A registry code the backend sent is kept verbatim at every hop, so the host can map it to a
+string resource (D13).
+"""
+redacted_detail = """
+The detail that reaches a log or the C last_error_detail is redacted before it is written: no
+screen text, no goal, no notification text, no phone number, no token.
+"""
+
+# ============================================================
+# THE FLOW
+# ============================================================
+
+[error_flow]
+diagram = """
+  infrastructure adapter            domain crate                 application crate
+  ----------------------            ------------                 -----------------
+  rusqlite::Error  --map-->  RepositoryError  --#[from]-->  ApplicationError
+  reqwest::Error   --map-->  GatewayError     --From----->  ApplicationError
+  tungstenite err  --map-->  GatewayError     --From----->  ApplicationError
+  CodecError       --map-->  (audio domain variant) --#[from]--> ApplicationError
+  ImageError       --map-->  (vision variant)  --#[from]-->  ApplicationError
+  KioskControllerError --1:1--> ActionExecutorError --#[from]--> ApplicationError
+
+  application crate                    presentation crate               host
+  -----------------                    --------------               ----
+  ApplicationError  --From-->  {Object}Error { code, fields }  --UniFFI--> exception
+  ApplicationError  --From-->  {Object}Error  --status+detail-->  {c_prefix}_status_t
+"""
+rule = """
+The left column is infrastructure, the middle is domain and application, the
+right is the host. Each arrow is one row of a table in [boundaries]. There is no
+arrow from right to left and no arrow that skips a column.
+"""
+
+# ============================================================
+# LAYER BY LAYER
+# ============================================================
+
+[layer_by_layer]
+
+domain = """
+A domain crate returns {Aggregate}Error or the port error RepositoryError. It
+never sees an owner error, an HTTP status, a status code or the word
+"unavailable" as a technical statement. A domain method that cannot fail for a
+business reason does not return Result.
+"""
+
+application = """
+An application crate returns ApplicationError. It wraps the domain errors with
+#[from] and flattens GatewayError with one hand-written From
+(application-errors.toml). It logs the code and the correlation id; it never
+logs the source's to_string().
+"""
+
+infrastructure = """
+Infrastructure is where a technical failure becomes a domain-shaped one. The
+adapter matches the owner's error, logs the redacted detail once, and returns
+RepositoryError or GatewayError. It never returns an ApplicationError: it does
+not know which use case called it.
+"""
+
+presentation = """
+A presentation crate converts ApplicationError to its {Object}Error with one From
+impl, and shared-cabi-presentation converts the same ApplicationError to a
+{c_prefix}_status_t plus the thread-local detail. A presentation crate never returns
+an owner error, never logs (it has no correlation id of its own) and never builds
+a code string.
+"""
+
+composition_root = """
+Bootstrap maps its own failures to CoreError: a refused config to
+InvalidConfig, a second create to Conflict, SqliteError::NotADatabase to
+StoreLocked, a newer schema to StoreSchemaTooNew. It never reuses an
+application variant for a start-up failure.
+"""
+
+# ============================================================
+# BOUNDARY 1: DOMAIN -> APPLICATION
+# ============================================================
+
+[boundaries.domain_to_application]
+rule = """
+Domain wrappers use #[from]; validation errors collect in Vec<ValidationError>, and GatewayError
+has one hand-written flattening conversion. The table below is the
+reference for choosing a variant where a From cannot (a PolicyVerdict::Block, a budget check).
+"""
+shape = """
+impl From<{Aggregate}Error> for ApplicationError is generated by #[from]; no other code in the
+layer converts a domain error.
+"""
+
+[boundaries.domain_to_application.rows]
+[[boundaries.domain_to_application.row]]
+from = "RouteError::Empty, TooManySteps"
+to = "Route(RouteError) in application, Validation at the host"
+code = "VALIDATION_FAILED"
+[[boundaries.domain_to_application.row]]
+from = "RouteError::NonContiguousStepIndex"
+to = "Route(RouteError) in application, Validation at the host"
+code = "VALIDATION_FAILED"
+[[boundaries.domain_to_application.row]]
+from = "RouteError::WrongBinding"
+to = "Route(RouteError) in application, Validation at the host"
+code = "VALIDATION_FAILED"
+[[boundaries.domain_to_application.row]]
+from = "CirculationRunError::NotRunning, InvalidTransition"
+to = "Run(CirculationRunError) in application, Conflict { code } at the host"
+code = "INVALID_LOAN_TRANSITION"
+[[boundaries.domain_to_application.row]]
+from = "CirculationRunError::BudgetExhausted"
+to = "Run(CirculationRunError) in application, BudgetExhausted at the host"
+code = "BUDGET_EXHAUSTED"
+[[boundaries.domain_to_application.row]]
+from = "ValidationError (goal validation)"
+to = "Validation"
+code = "VALIDATION_FAILED"
+[[boundaries.domain_to_application.row]]
+from = "PolicyVerdict::Block { reason }"
+to = "Policy { reason } in application, PolicyBlocked { code, reason } at the host"
+code = "POLICY_BLOCKED"
+[[boundaries.domain_to_application.row]]
+from = "ConsentService::is_granted(purpose) returns false"
+to = "ConsentRequired { purpose }"
+code = "CONSENT_REQUIRED"
+[[boundaries.domain_to_application.row]]
+from = "RepositoryError::NotFound"
+to = "Repository(RepositoryError::NotFound) in application, NotFound { code } at the host"
+code = "RUN_NOT_FOUND (or the entity's)"
+[[boundaries.domain_to_application.row]]
+from = "RepositoryError::Conflict"
+to = "Repository(RepositoryError::Conflict) in application, Conflict { code } at the host"
+code = "INVALID_LOAN_TRANSITION"
+[[boundaries.domain_to_application.row]]
+from = "RepositoryError::Unavailable"
+to = "Repository(RepositoryError::Unavailable) in application, Unavailable { code } at the host"
+code = "DEVICE_UNAVAILABLE"
+exhaustive = """
+A new application variant arrives with its row here and in the presentation table; the compliance
+prompt checks the three tables against each other.
+"""
+
+# ============================================================
+# BOUNDARY 2: APPLICATION -> UNIFFI
+# ============================================================
+
+[boundaries.application_to_presentation]
+rule = """
+One impl From<ApplicationError> for {Object}Error per presentation crate, in
+errors/{object}_error.rs. Every {Object}Error variant has named fields and a
+code: String; the code is error_code().as_str() from the registry, never a
+literal in the enum.
+"""
+shape = """
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum CirculationError {
+    #[error("invalid input")]
+    Validation { code: String, field: String },
+    #[error("run not found")]
+    NotFound { code: String },
+    #[error("consent is required")]
+    ConsentRequired { code: String, purpose: String },
+    #[error("the app must be updated")]
+    UpdateRequired { code: String, min_app_version: String },
+    #[error("the request was rejected")]
+    Rejected { code: String },
+    // ... one variant per host-visible ApplicationError shape
+}
+
+impl From<ApplicationError> for CirculationError {
+    fn from(error: ApplicationError) -> Self {
+        match error {
+            ApplicationError::RunNotFound => Self::NotFound {
+                code: ERR_RUN_NOT_FOUND.as_str().into(),
+            },
+            // one arm per variant, no catch-all
+        }
+    }
+}
+
+✅ Every variant carries code, no #[uniffi(flat_error)] anywhere
+❌ A variant with a message String instead of a code
+"""
+
+[boundaries.application_to_presentation.rows]
+[[boundaries.application_to_presentation.row]]
+from = "RunNotFound"
+to = "NotFound { code }"
+code = "RUN_NOT_FOUND"
+[[boundaries.application_to_presentation.row]]
+from = "BudgetExhausted"
+to = "BudgetExhausted { code }"
+code = "BUDGET_EXHAUSTED"
+[[boundaries.application_to_presentation.row]]
+from = "ConsentRequired { purpose }"
+to = "ConsentRequired { code, purpose }"
+code = "CONSENT_REQUIRED"
+[[boundaries.application_to_presentation.row]]
+from = "Unauthenticated"
+to = "Unauthenticated { code }"
+code = "UNAUTHENTICATED"
+[[boundaries.application_to_presentation.row]]
+from = "CodeRefused"
+to = "CodeRefused { code }"
+code = "UNAUTHENTICATED"
+[[boundaries.application_to_presentation.row]]
+from = "Unavailable"
+to = "Unavailable { code }"
+code = "OFFLINE or BACKEND_UNAVAILABLE"
+[[boundaries.application_to_presentation.row]]
+from = "UpdateRequired { min_app_version }"
+to = "UpdateRequired { code, min_app_version }"
+code = "APP_UPDATE_REQUIRED"
+[[boundaries.application_to_presentation.row]]
+from = "ProtocolMismatch { min_app_version }"
+to = "ProtocolMismatch { code, min_app_version }"
+code = "PROTOCOL_UNSUPPORTED"
+[[boundaries.application_to_presentation.row]]
+from = "Rejected { code }"
+to = "Rejected { code }"
+code = "the code, verbatim"
+[[boundaries.application_to_presentation.row]]
+from = "ShutDown"
+to = "ShutDown { code }"
+code = "SHUT_DOWN"
+[[boundaries.application_to_presentation.row]]
+from = "Validation { field, message }"
+to = "Validation { code, field }"
+code = "VALIDATION_FAILED"
+[[boundaries.application_to_presentation.row]]
+from = "Repository::NotFound"
+to = "NotFound { code }"
+code = "the entity's code"
+[[boundaries.application_to_presentation.row]]
+from = "CoreError::StoreLocked"
+to = "CoreError::StoreLocked { code }"
+code = "STORE_LOCKED"
+[[boundaries.application_to_presentation.row]]
+from = "a caught panic"
+to = "Internal { code }"
+code = "INTERNAL_PANIC"
+no_flat_error = """
+The {Object}Error enums use named-field variants only: flat_error would strip the code, which
+is the one field the host needs.
+"""
+kotlin_side = """
+Kotlin receives {Object}Exception.Variant with code readable; the exception subclass is
+generated, never hand-written.
+"""
+
+# ============================================================
+# BOUNDARY 3: THE C ABI
+# ============================================================
+
+[boundaries.cabi]
+rule = """
+shared-cabi-presentation converts the same ApplicationError to a
+{c_prefix}_status_t and stores the registry code (and the field, for a
+validation failure) in the thread-local {c_prefix}_last_error_detail slot. The
+14 status codes are append-only and cited from c-abi-contract [status_table];
+no sdk crate numbers one.
+"""
+status_function = """
+{c_prefix}_status_t {c_prefix}_last_error_detail({c_prefix}_error_detail_t *out)
+fills a thread-local copy: the code string and, for a validation failure, the
+field. It behaves like errno: overwritten by the next failing call on that
+thread, valid until then, owned by the host and released with
+{c_prefix}_buf_free. There is no per-handle last error, because two threads
+would race for it.
+"""
+catch_unwind = """
+Every extern "C" body runs inside catch_unwind, so a panic never unwinds across
+the FFI. A status-returning export answers {C_PREFIX}_STATUS_PANIC with code
+INTERNAL_PANIC in the detail; {c_prefix}_core_free and {c_prefix}_buf_free (void),
+{c_prefix}_status_message (static text) and {c_prefix}_abi_version (uint32_t)
+contain the panic without a status.
+"""
+no_application_type = """
+ApplicationError never appears in a C signature and is not repr(C); the status and the detail
+are the only carriers.
+"""
+
+[boundaries.cabi.rows]
+[[boundaries.cabi.row]]
+from = "Validation { field }"
+to = "{C_PREFIX}_STATUS_INVALID_ARGUMENT"
+detail = "VALIDATION_FAILED + field"
+[[boundaries.cabi.row]]
+from = "NotFound"
+to = "{C_PREFIX}_STATUS_NOT_FOUND"
+detail = "the entity's code"
+[[boundaries.cabi.row]]
+from = "Conflict"
+to = "{C_PREFIX}_STATUS_CONFLICT"
+detail = "INVALID_LOAN_TRANSITION"
+[[boundaries.cabi.row]]
+from = "Unauthenticated"
+to = "{C_PREFIX}_STATUS_UNAUTHORIZED"
+detail = "UNAUTHENTICATED"
+[[boundaries.cabi.row]]
+from = "ConsentRequired"
+to = "{C_PREFIX}_STATUS_CONSENT_REQUIRED"
+detail = "CONSENT_REQUIRED"
+[[boundaries.cabi.row]]
+from = "PolicyBlocked"
+to = "{C_PREFIX}_STATUS_POLICY_BLOCKED"
+detail = "POLICY_BLOCKED"
+[[boundaries.cabi.row]]
+from = "BudgetExhausted"
+to = "{C_PREFIX}_STATUS_POLICY_BLOCKED"
+detail = "BUDGET_EXHAUSTED"
+[[boundaries.cabi.row]]
+from = "Unavailable"
+to = "{C_PREFIX}_STATUS_UNAVAILABLE"
+detail = "OFFLINE / BACKEND_UNAVAILABLE"
+[[boundaries.cabi.row]]
+from = "UpdateRequired"
+to = "{C_PREFIX}_STATUS_UNAVAILABLE"
+detail = "APP_UPDATE_REQUIRED"
+[[boundaries.cabi.row]]
+from = "ShutDown"
+to = "{C_PREFIX}_STATUS_SHUT_DOWN"
+detail = "SHUT_DOWN"
+[[boundaries.cabi.row]]
+from = "Rejected { code }"
+to = "the code's c_status column"
+detail = "the code, verbatim"
+[[boundaries.cabi.row]]
+from = "Internal"
+to = "{C_PREFIX}_STATUS_INTERNAL"
+detail = "INTERNAL"
+[[boundaries.cabi.row]]
+from = "a caught panic"
+to = "{C_PREFIX}_STATUS_PANIC"
+detail = "INTERNAL_PANIC"
+[[boundaries.cabi.row]]
+from = "a NULL pointer argument"
+to = "{C_PREFIX}_STATUS_NULL_POINTER"
+detail = "empty"
+[[boundaries.cabi.row]]
+from = "a non-UTF-8 view"
+to = "{C_PREFIX}_STATUS_INVALID_UTF8"
+detail = "VALIDATION_FAILED, with the parameter or config field name in field"
+rule_for_rejected = """
+Rejected { code } takes the status the registry's c_status column names for that
+code, not a status chosen here: the registry is the one place a code and its
+coarse status agree (error-code-registry [registry_rules] c_status).
+"""
+reentrant = """
+A re-entrant exported call from inside a callback answers
+{C_PREFIX}_STATUS_CONFLICT with REENTRANT_CALL in the detail; it is not a
+separate status (c-abi-contract [status_table]).
+"""
+
+# ============================================================
+# BOUNDARY 4: OWNER ERRORS -> DOMAIN ERRORS
+# ============================================================
+
+[infrastructure_error_mapping]
+rule = """
+Each adapter owns one mapping function, private to its module, and logs the
+redacted detail once inside it. The mapping functions are the only place an
+owner's error type is inspected.
+"""
+log_line = """
+tracing::warn!(code = %registry_code, operation = "route.save", correlation_id = %id,
+               error = %redacted, "storage call failed");
+The redacted field is the owner's error kind and its SQLite extended code, never
+the SQL text with bound parameters and never a row value.
+"""
+
+[infrastructure_error_mapping.rusqlite]
+source = "rusqlite::Error (through shared_sqlite_infrastructure::rusqlite)"
+maps_to = "RepositoryError"
+[[infrastructure_error_mapping.rusqlite.row]]
+from = "QueryReturnedNoRows (with OptionalExtension)"
+to = "RepositoryError::NotFound"
+[[infrastructure_error_mapping.rusqlite.row]]
+from = "DatabaseBusy, DatabaseLocked"
+to = "RepositoryError::Unavailable"
+[[infrastructure_error_mapping.rusqlite.row]]
+from = "EncryptedDatabaseAdapter::open classifies rusqlite::Error from open_encrypted (SQLITE_NOTADB, extended code 26) as shared_common_infrastructure::adapters::SqliteError::NotADatabase"
+to = "bootstrap: CoreError::StoreLocked"
+[[infrastructure_error_mapping.rusqlite.row]]
+from = "DiskFull, IoErr, ReadOnly"
+to = "RepositoryError::Unavailable"
+[[infrastructure_error_mapping.rusqlite.row]]
+from = "everything else"
+to = "RepositoryError::Unavailable"
+detail = """
+The log carries the SQLite error code and the extended code; the SQL and its bound values
+never appear, because a bound value can be a goal, a phone number or a token. A unique-key
+violation is not a mapping row: local writes are upserts, so a duplicated key updates the row
+instead of raising, and a version miss is detected from the affected-row count (zero rows) and
+returned as RepositoryError::Conflict, mapped to INVALID_LOAN_TRANSITION because it is a state
+conflict on a local row.
+"""
+
+[infrastructure_error_mapping.reqwest]
+source = "reqwest::Error (through shared_http_infrastructure::reqwest)"
+maps_to = "GatewayError"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "is_timeout()"
+to = "GatewayError::Unavailable"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "is_connect()"
+to = "GatewayError::Unavailable"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "status 401"
+to = "GatewayError::Unauthenticated (token cleared)"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "status 426"
+to = "GatewayError::UpdateRequired | ProtocolMismatch"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "any other status with an ErrorResponse body"
+to = "GatewayError::Rejected { code }"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "status 5xx with no body"
+to = "GatewayError::Unavailable"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "decode failure of a 2xx body"
+to = "GatewayError::MalformedResponse"
+detail = """
+The log carries the method, the path template (PATH_*, never an expanded URL with a query),
+the status and the registry code; never the request body and never the Authorization header.
+"""
+
+[infrastructure_error_mapping.tungstenite]
+source = "tungstenite::Error (through shared_websocket_infrastructure::WsError)"
+maps_to = "GatewayError, in the instruction-stream actor"
+[[infrastructure_error_mapping.tungstenite.row]]
+from = "ConnectionClosed, AlreadyClosed"
+to = "GatewayError::Unavailable, then reconnect with backoff"
+[[infrastructure_error_mapping.tungstenite.row]]
+from = "Io, Tls"
+to = "GatewayError::Unavailable"
+[[infrastructure_error_mapping.tungstenite.row]]
+from = "Protocol, Capacity"
+to = "GatewayError::MalformedResponse"
+[[infrastructure_error_mapping.tungstenite.row]]
+from = "a frame that is not valid UTF-8 or JSON"
+to = "GatewayError::MalformedResponse, frame dropped"
+[[infrastructure_error_mapping.tungstenite.row]]
+from = "an unknown frame type"
+to = "no error: log the type and drop the frame (D39)"
+detail = """
+A dropped frame logs its type only; the frame's payload can carry a message text or a goal.
+"""
+
+[infrastructure_error_mapping.codec]
+source = "CodecError (shared-codec-infrastructure), ImageError (shared-image-infrastructure), VocabularyError ([api])"
+maps_to = "the module's domain error, wrapped by ApplicationError"
+[[infrastructure_error_mapping.codec.row]]
+from = "CodecError::EncodeFailed"
+to = "UtteranceError::EncodingFailed"
+[[infrastructure_error_mapping.codec.row]]
+from = "CodecError::InvalidSampleRate"
+to = "UtteranceError::UnsupportedRate"
+[[infrastructure_error_mapping.codec.row]]
+from = "ImageError::Dimensions"
+to = "GridError::ImageTooLarge"
+[[infrastructure_error_mapping.codec.row]]
+from = "ImageError::Encode"
+to = "GridError::EncodeFailed"
+[[infrastructure_error_mapping.codec.row]]
+from = "VocabularyError::Invalid"
+to = "ValidationError { field, message }"
+detail = """
+A codec or image failure logs the operation and the byte counts, never the pixels or the PCM.
+"""
+
+[infrastructure_error_mapping.device_controller]
+source = "KioskControllerError (the host's five variants)"
+maps_to = "ActionExecutorError, variant for variant"
+[[infrastructure_error_mapping.kiosk_controller.row]]
+from = "Denied { reason }"
+to = "ActionExecutorError::Denied { reason } (reason redacted)"
+[[infrastructure_error_mapping.kiosk_controller.row]]
+from = "Unsupported"
+to = "ActionExecutorError::Unsupported"
+[[infrastructure_error_mapping.kiosk_controller.row]]
+from = "Interrupted"
+to = "ActionExecutorError::Interrupted"
+[[infrastructure_error_mapping.kiosk_controller.row]]
+from = "TimedOut"
+to = "ActionExecutorError::TimedOut (set by Rust past CALLBACK_TIMEOUT_MS)"
+[[infrastructure_error_mapping.kiosk_controller.row]]
+from = "Unexpected { detail }"
+to = "ActionExecutorError::Unexpected { detail } (detail redacted)"
+detail = """
+A vanished target is not an error: ActionOutcomeRecord::TargetMissing is returned and the step
+continues. Only the five above cross the callback boundary.
+"""
+
+# ============================================================
+# THE GATEWAY ADAPTER: THE ONE PLACE A WIRE BODY IS READ
+# ============================================================
+
+[gateway_wire_errors]
+rule = """
+Exactly one crate, shared-gateway-infrastructure, reads ErrorResponse from a
+failed request. No other crate has the wire type in scope, so no other crate can
+read a code, a message or a status.
+"""
+sequence = """
+status first, body second: a 401 is decided without decoding a body, and a 426 reads the
+ErrorResponse code only to choose UpdateRequired or ProtocolMismatch; a proxy or a captive portal
+that answers HTML on either status is Unavailable or ProtocolMismatch, never a panic.
+"""
+unauthorized = """
+401 -> HttpsBackendClient reuses forget_token to clear both its in-memory Secret<String> and the
+persisted row through DeviceTokenRepository, then returns GatewayError::Unauthenticated. A failing
+store clear is logged with allow-listed fields only and still returns Unauthenticated; it never
+hides the 401 behind Unavailable. The client is the one owner of that clear; no adapter repeats
+it. There is no refresh token (D26), so
+on every authenticated route a 401 has exactly one meaning: the host re-runs login. TOKEN_EXPIRED is
+the registry code recorded in the log and in the error detail when the body names it; the variant is
+still Unauthenticated. Exception: PATH_SESSION_VERIFY sends no token, so there is nothing to clear;
+a 401 there is GatewayError::CodeRefused (registry code UNAUTHENTICATED), and the host asks for the
+code again or starts a new login, never re-runs login on its own (L-137).
+"""
+update_required = """
+426 -> decode ErrorResponse.code:
+  APP_UPDATE_REQUIRED -> GatewayError::UpdateRequired { min_app_version }
+  anything else (PROTOCOL_UNSUPPORTED included) -> GatewayError::ProtocolMismatch
+    { min_app_version }
+The min_app_version is the value stored from the last HandshakeResponse (the wire keeps
+it in HandshakeResponse.min_app_version / min_protocol_version, wire-contract.toml
+[status_mapping] upgrade_required_body); ErrorResponse has code, message and details
+only, so it never carries the version. Never a constant compiled into the sdk.
+"""
+other_codes = """
+Any other status with a decodable ErrorResponse whose code the registry gives that HTTP status ->
+GatewayError::Rejected { code: the ErrorCode the body carries, retry_after_s: None }, kept
+verbatim. An unregistered body code, a device-only code or a code registered for another HTTP
+status is GatewayError::MalformedResponse (BACKEND_UNAVAILABLE at the application edge), except
+that a 429 with no or an unregistered code is RATE_LIMITED, always resolved from that 429's own
+body, with retry_after_s from Retry-After; a non-503 5xx is Unavailable. The adapter does not re-map a code to a closer variant, and neither
+does From<GatewayError> for ApplicationError: that mapping happens once, at the FFI edge, in
+presentation's From<ApplicationError> for {Object}Error, where CONSENT_REQUIRED -> ConsentRequired only
+when the calling handler's consent gate supplied the purpose (otherwise it stays Rejected), a
+*_NOT_FOUND code -> NotFound and INVALID_LOAN_TRANSITION -> Conflict. Every other code stays Rejected.
+"""
+undecodable = """
+A non-JSON error body -> GatewayError::Unavailable (a captive portal answered). A JSON
+ErrorResponse whose code is not registered -> GatewayError::MalformedResponse. Neither path
+logs the body.
+"""
+no_retry_here = """
+The adapter retries nothing itself: the gateway client retries every idempotency-keyed call on
+429, 503 and connection loss under MAX_ATTEMPTS and RETRY_BUDGET_MS, then returns its final
+failure. The offline queue schedules its own retry of a queued item across flushes, and a caller
+decides for an interactive call. DECISION_TIMEOUT_MS bounds the three decision calls, retries
+included, and turns an expiry into Unavailable.
+"""
+scan = """
+compliance grep: an ErrorResponse mention outside shared-gateway-infrastructure (and outside a
+comment) is a violation.
+"""
+
+[gateway_wire_errors.table]
+[[gateway_wire_errors.row]]
+wire = "no stored token"
+result = "Unauthenticated"
+token = "already absent"
+code = "UNAUTHENTICATED"
+[[gateway_wire_errors.row]]
+wire = "401 TOKEN_EXPIRED"
+result = "Unauthenticated"
+token = "cleared"
+code = "TOKEN_EXPIRED"
+[[gateway_wire_errors.row]]
+wire = "401 UNAUTHENTICATED"
+result = "Unauthenticated"
+token = "cleared"
+code = "UNAUTHENTICATED"
+[[gateway_wire_errors.row]]
+wire = "401 UNAUTHENTICATED on PATH_SESSION_VERIFY"
+result = "CodeRefused"
+token = "none: this route sends no token"
+code = "UNAUTHENTICATED"
+[[gateway_wire_errors.row]]
+wire = "426 APP_UPDATE_REQUIRED"
+result = "UpdateRequired"
+token = "kept"
+code = "APP_UPDATE_REQUIRED"
+[[gateway_wire_errors.row]]
+wire = "426 PROTOCOL_UNSUPPORTED"
+result = "ProtocolMismatch"
+token = "kept"
+code = "PROTOCOL_UNSUPPORTED"
+[[gateway_wire_errors.row]]
+wire = "403 CONSENT_REQUIRED"
+result = "Rejected { code } when the backend supplied only a registry code; a local gate supplies the purpose for ConsentRequired"
+token = "kept"
+code = "CONSENT_REQUIRED"
+[[gateway_wire_errors.row]]
+wire = "404 LOAN_RECORD_NOT_FOUND"
+result = "Rejected { code }, then NotFound"
+token = "kept"
+code = "LOAN_RECORD_NOT_FOUND"
+[[gateway_wire_errors.row]]
+wire = "409 INVALID_LOAN_TRANSITION"
+result = "Rejected { code }, then Conflict"
+token = "kept"
+code = "INVALID_LOAN_TRANSITION"
+[[gateway_wire_errors.row]]
+wire = "429 RATE_LIMITED"
+result = "Rejected { code }"
+token = "kept"
+code = "RATE_LIMITED"
+[[gateway_wire_errors.row]]
+wire = "5xx with no body"
+result = "Unavailable"
+token = "kept"
+code = "BACKEND_UNAVAILABLE"
+[[gateway_wire_errors.row]]
+wire = "a 2xx body that does not decode"
+result = "MalformedResponse"
+token = "kept"
+code = "BACKEND_UNAVAILABLE"
+
+# ============================================================
+# NEVER FLOW BACKWARD
+# ============================================================
+
+[never_flow_backward]
+rule = """
+A lower layer never names a higher layer's error type, and no layer names a
+type two layers up.
+"""
+checks = """
+❌ a domain crate importing ApplicationError
+❌ an application crate importing {Object}Error or {c_prefix}_status_t
+❌ an infrastructure adapter returning ApplicationError
+❌ a presentation crate matching on sqlx-style owner errors
+❌ CoreError appearing in an application signature
+"""
+why = """
+The direction is what keeps the dependency graph acyclic and the FFI types out of
+the core. An application crate that can name {Object}Error has to depend on a
+presentation crate, which inverts the layer sequence and pulls uniffi into the core.
+"""
+exception = "None. There is no sanctioned backward edge in the sdk."
+
+# ============================================================
+# CONTEXT PRESERVATION
+# ============================================================
+
+[context_preservation]
+rule = """
+Context travels in typed fields and in the source chain, not in a message
+string. The chain is read by presentation's From mapper at the FFI edge (to pick a closer variant)
+and by the log line (to name the operation), never by the host.
+"""
+chain = """
+ApplicationError::Repository(RepositoryError::Conflict) keeps
+RepositoryError as source(); presentation's From impl reads it to choose
+Conflict { code } instead of a generic Unavailable. A String-compressed error
+loses that choice.
+"""
+correlation = """
+Every error that crosses a seam carries the CorrelationId of the operation that
+raised it: minted by the handler through IdFactory, put on the span and on the
+log line, returned in the DTO where the DTO has one, and recorded in the C
+detail's log line. The id is never a secret and never a user identifier.
+"""
+no_double_log = """
+The adapter logs once (warn or error) with the redacted detail; presentation does
+not log; the composition root logs a start-up failure once. A doubled line is
+how a detail leaks through a second, less careful formatter.
+"""
+
+# ============================================================
+# RECOVERY
+# ============================================================
+
+[recovery_strategies]
+rule = "Decide recovery where the operation is known, not at the seam."
+transient = """
+Unavailable from the gateway: the gateway client already retried an idempotency-keyed call under
+MAX_ATTEMPTS and RETRY_BUDGET_MS; the caller then retries through the offline queue, or returns
+Unavailable to the host for an interactive call. The adapter adds no retry of its own and no
+sleep.
+"""
+auth = """
+Unauthenticated: the token is already cleared; the host re-runs login. The sdk does not retry a 401
+and never re-sends with a stale token. CodeRefused (a 401 on PATH_SESSION_VERIFY) has no token to
+clear: the host asks for the code again or starts a new login, not a silent re-run of login.
+"""
+update = """
+UpdateRequired / ProtocolMismatch: no retry. The event UpdateRequiredEvent is
+published and the host shows the update screen; the core keeps answering the
+local-only methods.
+"""
+budget = """
+BudgetExhausted: the run ends as RunStatus::Failed and publishes
+BudgetExhausted. It is not retried and not promoted into Unavailable.
+"""
+consent = """
+ConsentRequired: the host prompts and retries; a withdrawn consent cancels the
+active runs and drops the queued uploads of that purpose (consent-gating).
+"""
+shutdown = """
+ShutDown: nothing recovers. The runtime is gone, actors have been awaited and
+every later call answers ShutDown.
+"""
+
+# ============================================================
+# TESTING
+# ============================================================
+
+[testing_error_propagation]
+rule = """
+Test each boundary by asserting the target variant, and test the gateway adapter against
+fixture responses, including the ones it must not decode.
+"""
+boundaries = """
+// Exercise the repository mapper in its own module and the gateway decoders in the client.
+// Error fixtures are ApiResponse<()> envelopes with a complete nested ErrorResponse.
+
+#[test]
+fn a_busy_store_is_unavailable() {
+    use shared_sqlite_infrastructure::rusqlite::{Error, ffi};
+
+    let busy = Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), None);
+
+    assert_eq!(map_sqlite_error(SqliteError::Engine(busy)), RepositoryError::Unavailable);
+}
+
+#[shared_async_infrastructure::tokio::test(crate = "shared_async_infrastructure::tokio")]
+async fn a_401_clears_the_token_and_is_unauthenticated() {
+    let client = client_with(
+        br#"{"status":"error","error":{"code":"TOKEN_EXPIRED","message":"expired","details":[]}}"#,
+        401,
+    );
+
+    let error = client.get_task(task_id()).await.unwrap_err();
+
+    assert!(matches!(error, GatewayError::Unauthenticated));
+    assert!(client.token_repository().load().await.unwrap().is_none());
+}
+
+#[test]
+fn a_426_uses_the_stored_handshake_version() {
+    let body = br#"{"status":"error","error":{
+        "code":"APP_UPDATE_REQUIRED","message":"upgrade","details":[]}}"#;
+    assert!(matches!(
+        decode_upgrade_error(body, "9.9.9".to_owned()),
+        GatewayError::UpdateRequired { min_app_version } if min_app_version == "9.9.9"
+    ));
+}
+
+#[test]
+fn conflict_envelopes_keep_the_registered_code() {
+    for code in ["IDEMPOTENCY_CONFLICT", "LOAN_PLAN_STEP_SUPERSEDED"] {
+        let body = format!(
+            r#"{{"status":"error","error":{{"code":"{code}","message":"conflict","details":[]}}}}"#
+        );
+        assert!(matches!(
+            decode_rejection(409, body.as_bytes(), None),
+            GatewayError::Rejected { code: found, retry_after_s: None } if found.as_str() == code
+        ));
+    }
+}
+
+#[test]
+fn a_429_keeps_its_code_and_retry_after() {
+    let body = br#"{"status":"error","error":{
+        "code":"RATE_LIMITED","message":"wait","details":[]}}"#;
+    assert!(matches!(
+        decode_rejection(429, body, Some(17)),
+        GatewayError::Rejected { code, retry_after_s: Some(17) } if code == ERR_RATE_LIMITED
+    ));
+    // A parsed code registered for a different status must never take the fallback.
+    let wrong = br#"{"status":"error","error":{
+        "code":"IDEMPOTENCY_CONFLICT","message":"conflict","details":[]}}"#;
+    assert!(matches!(decode_rejection(429, wrong, None), GatewayError::MalformedResponse));
+}
+
+#[test]
+fn an_unregistered_conflict_code_is_a_malformed_response() {
+    let body = br#"{"status":"error","error":{
+        "code":"CODE_FROM_A_NEWER_RELEASE","message":"newer release","details":[]}}"#;
+    assert!(matches!(decode_rejection(409, body, None), GatewayError::MalformedResponse));
+}
+"""
+cabi_tests = """
+The cabi smoke tests assert the status and the detail for each row of
+[boundaries.cabi], including the seven statuses a CI host can only produce through
+a fake (UNAUTHORIZED, CONSENT_REQUIRED, POLICY_BLOCKED, UNAVAILABLE, INTERNAL,
+UNSUPPORTED, PANIC; CONSENT_REQUIRED and POLICY_BLOCKED as the status of a
+network-backed run's one completion event, testing-strategy.toml seven_statuses),
+and that the detail is overwritten by the next failing call on the same thread and
+unchanged by a call on another thread.
+"""
+no_message_tests = """
+A test never asserts a Display message; it asserts a variant, a field or a code.
+"""
+
+# ============================================================
+# BEST PRACTICES
+# ============================================================
+
+[best_practices]
+
+map_in_the_adapter = """
+✅
+// Repository adapters take the classified, owned adapter error from with_connection.
+fn map_sqlite_error(error: SqliteError) -> RepositoryError {
+    match error {
+        SqliteError::NotADatabase => {
+            tracing::warn!(error_code = "STORE_LOCKED", "route store key did not open the store");
+            RepositoryError::Unavailable
+        }
+        SqliteError::SchemaTooNew => {
+            tracing::warn!(error_code = "STORE_SCHEMA_TOO_NEW", "route store schema too new");
+            RepositoryError::Unavailable
+        }
+        SqliteError::Engine(_) => RepositoryError::Unavailable,
+    }
+}
+
+❌ RepositoryError::Unavailable at the call site with the detail lost
+"""
+
+keep_the_code = """
+✅ Rejected { code } -> same code in the {Object}Error and in the C detail
+❌ Rejected { message: "approval expired" } (the host cannot map it)
+"""
+
+log_once_with_the_id = """
+✅ one warn! per mapped technical failure, carrying the correlation id
+❌ a warn! in the adapter, an info! in the service and an error! in presentation
+"""
+
+status_is_a_mapping_not_a_choice = """
+✅ the status comes from the registry's c_status column
+❌ a presentation function picking INTERNAL because the match was incomplete
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+
+[anti_patterns]
+
+string_bridge = """
+❌
+fn handle(&self) -> Result<(), ApplicationError> {
+    self.repo.save(&route).map_err(|e| ApplicationError::Internal(e.to_string()))?;
+}
+
+✅
+fn handle(&self) -> Result<(), ApplicationError> {
+    self.repo.save(&route)?;      // RepositoryError -> ApplicationError::Repository
+}
+"""
+
+reading_the_body_twice = """
+❌ A second crate decodes ErrorResponse to get a friendlier message.
+
+✅ Only shared-gateway-infrastructure reads it; the code travels in the error and
+   the host owns the text.
+"""
+
+token_kept_on_401 = """
+❌ A 401 mapped to Unavailable with the token left in the store: every later call
+   401s again and the user sees "offline".
+
+✅ The client clears the token in the same call and the host re-runs login, except on
+   PATH_SESSION_VERIFY, where there is no token and CodeRefused asks for the code again.
+"""
+
+invented_status = """
+❌ A C function returning {C_PREFIX}_STATUS_POLICY_BLOCKED for a validation
+   failure because the enum was easier to match that way.
+
+✅ The registry's c_status column, or VALIDATION_FAILED ->
+   {C_PREFIX}_STATUS_INVALID_ARGUMENT.
+"""
+
+forwarding_a_panic = """
+❌ catch_unwind(..).unwrap() at the C boundary
+✅ catch_unwind(..) mapped to PANIC with INTERNAL_PANIC in the detail
+"""
+
+# ============================================================
+# QUICK CHECKLIST
+# ============================================================
+
+[quick_checklist]
+checklist = """
+At each boundary:
+□ Domain -> application: #[from] for the aggregate, RepositoryError and
+  ValidationError; one hand-written From for GatewayError?
+□ Application -> presentation: one From per {Object}Error, every variant with named
+  fields and a code from error_code()?
+□ Application -> C: a status from the registry's c_status column plus the
+  thread-local detail (VALIDATION_FAILED and the field after INVALID_UTF8), and
+  catch_unwind around every body?
+□ Infrastructure -> domain: one private mapper per owner, logging the redacted
+  detail once, with the correlation id?
+□ Is the gateway adapter the only place an ErrorResponse is read?
+□ Does 401 clear the token before the error returns?
+□ Does 426 distinguish APP_UPDATE_REQUIRED from PROTOCOL_UNSUPPORTED, with the
+  server's min_app_version?
+□ Is every other registered code, carried by the HTTP status the registry gives it, kept
+  verbatim as Rejected { code }, and an unregistered one MalformedResponse?
+□ Does no lower layer name a higher layer's error type?
+□ Is every new variant present in all three tables (domain, presentation, C)?
+□ Is the detail redacted (no screen text, goal, notification text, number, token)?
+"""
+
+[agent_instructions]
+before_writing = """
+Before writing a conversion:
+1. Which boundary is this? Pick its table; do not invent a fourth.
+2. Does a row already exist for the source variant? Use it; a missing row is a
+   table change in this file first.
+3. Is the source an owner error? It belongs in the adapter's private mapper, and
+   the log line is written there, once.
+4. Is the source a wire error? Only shared-gateway-infrastructure may read it;
+   401 clears the token, 426 reads the code, everything else is Rejected.
+5. Is the target the C seam? Choose the status from the registry's c_status
+   column and put the code in the detail; never number a status here.
+6. Add the row to all three tables in the same change as the variant.
+"""
+after_writing = """
+Run the boundary tests: the gateway fixture tests (401, 426, unregistered code, bad
+body), the cabi smoke tests under --features cabi, and cargo xtask check (which
+fails an ErrorResponse mention outside the gateway crate and a status number
+under sdk/).
+"""
+
+[examples]
+wrong = """
+❌ A 401 turned into "offline", the token kept, the code lost
+
+// sdk/crates/shared/gateway/infrastructure/src/adapters/task_gateway.rs
+match response.status() {
+    StatusCode::UNAUTHORIZED => Err(GatewayError::Unavailable),   // ❌ lies, and
+                                                                 // keeps the token
+    _ => Err(GatewayError::Rejected {
+        code: ErrorCode::new("VALIDATION_FAILED").unwrap(),       // ❌ a local code
+    }),
+}
+"""
+
+right = """
+✅ The client owns 401 and 426; the adapter only maps
+
+// sdk/crates/shared/gateway/infrastructure/src/services/clients/https_backend_client.rs
+401 => {
+    if path == PATH_SESSION_VERIFY {
+        // No token on this route: ask for the code again, never re-run login.
+        return Err(GatewayError::CodeRefused);
+    }
+    // ✅ forget_token clears both copies; a failed store clear is logged and still
+    //    answers Unauthenticated, never Unavailable.
+    return Err(self.on_unauthorized().await);
+}
+426 => {
+    return Err(self.upgrade_error(&bytes));
+}
+
+// upgrade_error passes the minimum app version stored from the handshake.
+fn decode_upgrade_error(bytes: &[u8], min_app_version: String) -> GatewayError {
+    if envelope_error_code(bytes).as_deref() == Some(ERR_APP_UPDATE_REQUIRED.as_str()) {
+        GatewayError::UpdateRequired { min_app_version }
+    } else {
+        GatewayError::ProtocolMismatch { min_app_version }
+    }
+}
+
+fn envelope_error_code(bytes: &[u8]) -> Option<String> {
+    let envelope = shared_serialization_infrastructure::from_json_slice::<ApiResponse<()>>(bytes)
+        .ok()?;
+    match (envelope.status, envelope.data, envelope.error) {
+        (ResponseStatus::Error, None, Some(error)) => Some(error.code),
+        _ => None,
+    }
+}
+
+// sdk/crates/shared/gateway/infrastructure/src/adapters/task_gateway.rs
+// The adapter never builds a request and never reads a status: the client returns the DTO or
+// the GatewayError it already mapped.
+let dto = self.client.get_task(id).await?;
+TaskWireMapper::to_view(dto)
+
+// and the C side: every ApplicationError variant, no catch-all.
+let code = error.error_code();
+let status = match &error {
+    ApplicationError::Validation { .. } => C_STATUS_INVALID_ARGUMENT,
+    ApplicationError::CodeRefused => C_STATUS_UNAUTHORIZED,        // detail code UNAUTHENTICATED
+    ApplicationError::ProtocolMismatch { .. } => C_STATUS_UNAVAILABLE, // PROTOCOL_UNSUPPORTED
+    ApplicationError::Rejected { code } => c_status_of(*code),
+    // ...
+};
+set_last_error_detail(code, field);                                 // thread-local
+"""
+
+[failure_modes]
+flat_error = """
+`#[uniffi(flat_error)]` on an {Object}Error -> remove it; the code field would disappear.
+"""
+string_detail = """
+`ApplicationError::Internal(e.to_string())` -> wrap the source or map in the adapter; the
+string loses the variant.
+"""
+token_race = """
+`last_error_detail` implemented per handle -> make it thread-local (the C contract says
+errno-like), or two threads overwrite each other.
+"""
+body_read_elsewhere = """
+`ErrorResponse` in a second crate -> read the code in shared-gateway-infrastructure and pass
+the ErrorCode on.
+"""
+missing_row = """
+A new variant with no C status -> add its row here and in c-abi-contract's c_status; a
+catch-all `_ => INTERNAL` fails review.
+"""
+
+[local_notes]
+where = """
+Four boundaries, where the backend has three: the sdk adds the C ABI as a second
+outbound seam beside UniFFI, and the UniFFI seam is the one that names a
+Kotlin/Swift exception instead of a problem document. The gateway adapter plays
+the role the backend's error middleware plays: it is the only reader of the wire
+error body. The C detail slot replaces the backend's per-request error body,
+because a C caller has no request object to hang it on; it is thread-local for
+the same reason errno is.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]

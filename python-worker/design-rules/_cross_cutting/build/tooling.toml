@@ -1,0 +1,240 @@
+# ============================================================
+# CROSS-CUTTING RULE: Build and tooling (pyproject, ruff, mypy, pytest, the fan-out)
+# ============================================================
+# Applies to: workers/{worker_package}/pyproject.toml and workers/{worker_package}/ruff.toml
+
+[metadata]
+rule_id = "python-tooling"
+category = "build"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "One pyproject, one ruff.toml, four gates in the workers fan-out"
+description = """
+The worker builds with Python tooling only: no Cargo manifest, no Gradle (monorepo-layout.toml:
+each workspace builds with its own toolchain). Two files describe it — workers/{worker_package}/pyproject.toml
+(metadata, dependencies, mypy, pytest) and workers/{worker_package}/ruff.toml (the lint and format rule set) —
+and four commands run over it: ruff check, ruff format --check, mypy strict, pytest.
+
+The `workers` fan-out of the repo's justfile runs those four gates, and the same four run in the
+`workers` CI job. Nothing is skipped locally and enforced in CI, or the other way round.
+"""
+
+# ============================================================
+# pyproject.toml
+# ============================================================
+
+[pyproject]
+location = "workers/{worker_package}/pyproject.toml. It is the only build manifest under workers/."
+metadata = "The PEP 503 normalised distribution name `{project}-worker` (the package stays `{worker_package}`), a version, a description, and `requires-python = \">=3.12\"  # [confirm] (L-125)`. No author email in the repository and no license text typed here beyond a name."
+layout = "A src layout: the package is workers/{worker_package}/src/{worker_package}/, built with `[build-system] requires = [\"hatchling==1.27.0\"]` and `build-backend = \"hatchling.build\"`, `[tool.hatch.build.targets.wheel] packages = [\"src/{worker_package}\"]`, and matching `[tool.uv] build-constraint-dependencies = [\"hatchling==1.27.0\"]`, so the package is importable only after install and uv source builds resolve the exact pinned backend."
+dependencies = "The allowlist of _cross_cutting/dependencies/external-dependencies.toml [allowed], each with a compatible range (a floor and an upper bound). The media-pipeline library is a declared runtime dependency, not a deployment extra, so mypy strict can import it. Every pin is `[confirm] (L-125)` until the scaffold-day check fixes it. No wildcard, no git URL, no local path dependency."
+dev_dependencies = "One PEP 735 [dependency-groups] dev group, matching folder-structures/tooling/pyproject.toml, holds the gates: ruff, mypy, pytest, pytest-asyncio, pytest-cov. A runtime dependency never appears only in the dev group."
+lock = "One committed uv lock covers the worker: workers/{worker_package}/uv.lock beside pyproject.toml, or, where the worker is a member of a uv workspace, that workspace's shared root uv.lock (the deployment's lock), which locks the worker as a member; external-dependencies.toml [versioning] lock names the same two places. CI installs from it, and a dependency change regenerates it in the same change."
+scripts = "The worker's one entry point is `uvicorn --factory {worker_package}.main:build_app --port \"${{PROJECT}_WORKER_BIND_PORT:-8090}\" --host \"${{PROJECT}_WORKER_BIND_HOST:-0.0.0.0}\" --no-access-log`: the `build_app` factory, the shell defaults 8090 and 0.0.0.0 when the bind variables are unset, and no access log. There is no `run()` or `app` module-level object and no shell script wrapper that duplicates the app factory."
+
+# ============================================================
+# ruff.toml
+# ============================================================
+
+[ruff]
+location = "workers/{worker_package}/ruff.toml holds the rule set. pyproject.toml carries no competing [tool.ruff] table: the standalone file is authoritative, so there is one place to read."
+target = "`target-version = \"py312\"`, `line-length = 100`."
+select = "Curated family list matching code-structures/.../tooling/ruff.toml: A, ANN, ARG, ASYNC, B, BLE, C4, C90 (max-complexity = 10), D (Google), DTZ, E, W, F, FBT, G, I, LOG, N, PERF, PIE, PLE, PLW, PLR2004, PT, PTH, RET, RUF, S, SIM, SLF, T20, TID (ban-relative-imports + banned-api), TRY, UP, YTT."
+ignore = "Only the conflicting pydocstyle/formatter pairs (D203, D213, D107, COM812, ISC001) are ignored globally, each with a comment naming why. Never ignore ANN401 or a whole rule family; a single justified line suppression uses `# noqa: CODE  # reason`."
+per_file = "Only `tests/**` carries per-file-ignores (`S101`, `D103`, `ANN201`, `ARG001`, `ARG002`, `PLR2004`, `SLF001`); nothing is relaxed in any production module under `src/`."
+format = "`ruff format` is the formatter: no second formatter, no hand-aligned code that a format run would change. The check and the format check both run in the fan-out."
+
+# ============================================================
+# mypy AND pytest
+# ============================================================
+
+[mypy]
+table = "`[tool.mypy]` in pyproject.toml: `strict = true`, `warn_unused_ignores = true`, `warn_unreachable = true`, `disallow_any_explicit = true`, `plugins = [\"pydantic.mypy\"]`, and `files = [\"src\", \"tests\"]` so the tests are typed too."
+rule = "The type rules themselves are _cross_cutting/type-system/type-hints.toml; this file only says where the configuration lives and that a clean run is a gate."
+
+[pytest]
+table = "`[tool.pytest.ini_options]`: `testpaths = [\"tests\"]`, `asyncio_mode = \"auto\"`, `asyncio_default_fixture_loop_scope = \"function\"` (pytest-asyncio warns at start-up while it is unset, and that warning aborts a `python -W error -m pytest` run before collection), `addopts = [\"-q\", \"--strict-markers\", \"--strict-config\", \"--no-header\", \"--cov\", \"--backend-constant=../../backend/crates/{worker_contract_module}/infrastructure/src/constants/worker_contract_constants.rs\", \"--product-observability=../../.code-generation-config/product/contracts/observability.toml\"]`, exactly the options code-structures/python/shared/_template/tooling/pyproject.toml generates: `--cov` so every pytest run collects coverage and fails under the floor, and each contract path as one `=` token so pytest discovers `tests/conftest.py` before parsing the custom option; `filterwarnings = [\"error\"]`, and a marker per slow or contract test so the default run stays fast."
+coverage = "`[tool.coverage.*]` measures `src/{worker_package}` with branch coverage, and the `fail_under` floor is declared and raised, never lowered; `--cov` in addopts keeps collection active on every run, so the floor is enforced by plain `pytest`. The application layer is the floor's main subject, since it is where the session logic lives."
+rule = "The suites themselves are _cross_cutting/testing/testing-strategy.toml."
+
+# ============================================================
+# THE FAN-OUT AND CI
+# ============================================================
+
+[fan_out]
+justfile = "repo.toml [justfile_recipes.fan_out.workers] carries the worker's three fan-out keys: `lint` (`ruff check . && ruff format --check . && mypy --strict src tests`), `test` (`pytest --backend-constant=../../backend/crates/{worker_contract_module}/infrastructure/src/constants/worker_contract_constants.rs`) and `fmt` (`ruff format .`). They run in workers/{worker_package}/ as part of the root `just lint`, `just test` and `just fmt` recipes."
+ci = "repo.toml [ci.jobs.workers] sets `fan_out = \"workers\"` and `runs = [\"lint\", \"test\"]`, running the same four gates (ruff check, ruff format --check, mypy strict, pytest) on the same interpreter version. A gate that exists in one and not the other is a finding."
+config_check = "`check_config.py` (without `--binds`) verifies this target's config files and fails on broken `inherit_from` or `must_read` citations, so a moved rule file is fixed at the source; `check_config.py --binds python-worker` lists which cross-target scopes bind or exclude `python-worker`."
+reproducibility = "The Python version is pinned for CI and recorded in pyproject; a local run on another minor version is allowed, a CI run on another is not."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Read workers/{worker_package}/pyproject.toml: requires-python present, src layout declared, every
+   dependency inside the allowlist with a bounded range, the four dev gates present, and the
+   worker's lock committed where [pyproject] lock puts it: beside it, or the shared root uv.lock
+   of the uv workspace that holds the worker as a member.
+2. Read workers/{worker_package}/ruff.toml: target-version py312, line-length 100, the select set above, and
+   no blanket ignore. Confirm pyproject.toml has no [tool.ruff] table.
+3. Read the mypy and pytest tables: strict true, files covering src and tests, asyncio_mode auto,
+   asyncio_default_fixture_loop_scope function.
+4. Check repo.toml [justfile_recipes.fan_out.workers] (`lint`, `test`, `fmt`) and [ci.jobs.workers] run the same four gates.
+5. Look in workers/{worker_package}/ for a second manifest (setup.py, setup.cfg,
+   requirements.txt, tox.ini) and for a gate configuration a tool reads before the generated
+   one: .ruff.toml (ruff reads it before ruff.toml), mypy.ini and .mypy.ini (mypy), pytest.ini
+   and .pytest.ini (pytest), and .coveragerc and .coveragerc.toml (coverage), each read before
+   pyproject.toml; then grep the rest of workers/ for any other second Python manifest (a
+   setup.py or setup.cfg, a requirements.txt that duplicates pyproject, a tox.ini holding a
+   competing rule set). Each one found is a finding.
+6. Report file:line for each finding.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is there one manifest and one rule set, and does every gate run in both places?"
+check = """
+✅ workers/{worker_package}/pyproject.toml with hatchling==1.27.0, matching [tool.uv] build-constraint-dependencies, [tool.hatch.build.targets.wheel] src layout, requires-python >=3.12, bounded dependency ranges
+✅ workers/{worker_package}/ruff.toml with the curated select set (including C90, PLE/PLW/PLR2004, TID banned-api), line-length 100 and no ANN401 ignore
+✅ [tool.mypy] strict = true, disallow_any_explicit = true, files = ["src", "tests"]
+✅ [tool.pytest.ini_options] asyncio_mode = "auto" and asyncio_default_fixture_loop_scope = "function"
+✅ repo.toml [justfile_recipes.fan_out.workers] (lint/test/fmt) and [ci.jobs.workers] running the same four gates
+✅ the worker's one committed uv lock (beside pyproject.toml, or the shared root uv.lock of the uv workspace holding the worker) regenerated with the dependency change
+❌ a second rule set in a [tool.ruff] table inside pyproject.toml
+❌ `ignore = ["S", "ANN"]` silencing whole families
+❌ a requirements.txt duplicating pyproject.toml, or a setup.py or setup.cfg beside it
+❌ a .ruff.toml, mypy.ini, .mypy.ini, pytest.ini, .pytest.ini, .coveragerc or .coveragerc.toml at the worker root, which its tool reads before ruff.toml or pyproject.toml
+❌ mypy over src only, leaving the tests untyped
+❌ an unpinned dependency, a wildcard version or a git URL
+❌ ruff run locally but not in CI (or the reverse)
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+# workers/{worker_package}/ruff.toml (excerpt)
+target-version = "py312"
+line-length = 100
+
+[lint]
+select = [
+  "A", "ANN", "ARG", "ASYNC", "B", "BLE", "C4", "C90", "D", "DTZ",
+  "E", "W", "F", "FBT", "G", "I", "LOG", "N", "PERF", "PIE",
+  "PLE", "PLW", "PLR2004", "PT", "PTH", "RET", "RUF", "S", "SIM",
+  "SLF", "T20", "TID", "TRY", "UP", "YTT",
+]
+ignore = ["D203", "D213", "D107", "COM812", "ISC001"]
+
+[lint.per-file-ignores]
+"tests/**" = ["S101", "D103", "ANN201", "ARG001", "ARG002", "PLR2004", "SLF001"]
+
+[lint.mccabe]
+max-complexity = 10
+
+[lint.flake8-tidy-imports]
+ban-relative-imports = "parents"
+
+[lint.flake8-tidy-imports.banned-api]
+"requests".msg = "httpx via infrastructure/http/http_client.py is the one HTTP client (L-92)"
+"aiohttp".msg = "httpx via infrastructure/http/http_client.py is the one HTTP client (L-92)"
+"sqlalchemy".msg = "the worker persists nothing; sessions live only in memory (L-111)"
+"redis".msg = "the worker has no cache or queue (L-111)"
+"kafka".msg = "the worker has no message broker; signed webhooks go to the backend (L-92)"
+"jwt".msg = "the worker authenticates no end user; control calls use L-121 HMAC"
+"pyjwt".msg = "the worker authenticates no end user; control calls use L-121 HMAC"
+
+# workers/{worker_package}/pyproject.toml (excerpt)
+[build-system]
+requires = ["hatchling==1.27.0"]  # [confirm] (L-125)
+build-backend = "hatchling.build"
+
+[project]
+name = "{project}-worker"
+version = "0.1.0"
+description = "The media relay for the voice pipeline."
+requires-python = ">=3.12"  # [confirm] (L-125)
+dependencies = [
+  "fastapi>=0.115,<1.0",          # [confirm] (L-125)
+  "httpx>=0.27,<1.0",             # [confirm] (L-125)
+  "idna>=3.7,<4.0",               # [confirm] (L-125), httpx's own; the render adapter's UTS 46
+  "pipecat-ai>=0.0.50,<1.0",      # [confirm] (L-125)
+  "pydantic>=2.9,<3.0",           # [confirm] (L-125)
+  "pydantic-settings>=2.6,<3.0",  # [confirm] (L-125)
+  "uvicorn[standard]>=0.32,<1.0", # [confirm] (L-125)
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/{worker_package}"]
+
+[tool.uv]
+build-constraint-dependencies = ["hatchling==1.27.0"]  # [confirm] (L-125)
+
+[tool.mypy]
+strict = true
+warn_unused_ignores = true
+warn_unreachable = true
+disallow_any_explicit = true
+disallow_any_unimported = true
+plugins = ["pydantic.mypy"]
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# --cov runs the coverage floor on every pytest call; a long path is one multi-line string whose
+# line-ending backslash TOML removes with the next line's indent.
+addopts = [
+    "-q",
+    "--strict-markers",
+    "--strict-config",
+    "--no-header",
+    "--cov",
+    """--backend-constant=../../backend/crates/{worker_contract_module}/infrastructure/src/\
+    constants/worker_contract_constants.rs""",
+    "--product-observability=../../.code-generation-config/product/contracts/observability.toml",
+]
+'''
+incorrect = '''
+❌ a competing rule set, and a family silenced for convenience
+# pyproject.toml
+[tool.ruff]
+select = ["E", "F"]
+ignore = ["S", "ANN", "B"]          # the security and annotation rules are the point
+
+❌ an unbounded dependency and a duplicate manifest
+dependencies = ["httpx", "fastapi>=0"]
+# requirements.txt with its own, different pins
+
+❌ mypy that never sees a test, and pytest without strict config
+[tool.mypy]
+files = ["src"]
+# no [tool.pytest.ini_options] at all
+
+❌ no fixture loop scope, so pytest-asyncio warns and `python -W error -m pytest` aborts
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# no asyncio_default_fixture_loop_scope
+'''
+
+[cross_cutting]
+inherit_from = [
+  "../type-system/type-hints.toml",
+  "../dependencies/external-dependencies.toml",
+  "../testing/testing-strategy.toml",
+]
+must_read = [
+  "../naming/naming.toml",
+  "../../../../_cross_target/design-rules/organization/monorepo-layout.toml",
+]

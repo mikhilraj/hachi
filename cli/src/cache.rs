@@ -1,0 +1,2233 @@
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::dir::{Dir, EntryKind};
+use crate::error::{HachiError, Result};
+use crate::pin::{
+    self, CONFIG_DIR_NAME, HachiPin, PinSource, ResolutionMode, ResolvedStack, absolutize_path,
+    parse_stack_version_from_md, read_regular_capped, redact_repo_url, replace_file,
+    validate_repo_url, validate_version_ref,
+};
+use crate::proc::{
+    DEFAULT_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS, MAX_OUTPUT_BYTES, clear_git_repo_env,
+    run_command_bounded, run_command_with_files, timeout_from_env,
+};
+
+/// Environment variable overriding the shared cache base directory.
+pub const ENV_CACHE_DIR: &str = "HACHI_CACHE_DIR";
+
+/// Environment variable enabling strict offline mode (fail closed on cache miss).
+pub const ENV_OFFLINE: &str = "HACHI_OFFLINE";
+
+/// Maximum bytes accepted from `git ls-tree -r -z <commit>` (~300k files).
+const MAX_LS_TREE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Safety cap when reading a `.meta/<entry_key>.json` file (a few hundred bytes when genuine).
+const MAX_META_BYTES: u64 = 64 * 1024;
+
+/// The format of the tree a cache entry holds, recorded as `export_format` in its metadata.
+///
+/// Format 1 is every committed blob written byte for byte, with no checkout and therefore no
+/// smudge filter, end-of-line conversion or `ident` expansion. Metadata without a format was
+/// written by an earlier release, possibly from a filtered checkout: such an entry is rebuilt
+/// online and refused offline, never served.
+pub const EXPORT_FORMAT: u32 = 1;
+
+/// How many times one `ensure_cached` call verifies an entry that another process keeps
+/// replacing between its exclusive and shared lock phases before giving up.
+const MAX_OPEN_ATTEMPTS: usize = 3;
+
+/// Metadata persisted beside each cached stack tree at `<cache>/.meta/<entry_key>.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheMeta {
+    pub repo: String,
+    pub version: String,
+    pub resolved_commit: String,
+    pub sha256: String,
+    pub fetched_at_unix: u64,
+    /// The entry's [`EXPORT_FORMAT`]; 0 in metadata written before the format was recorded.
+    #[serde(default)]
+    pub export_format: u32,
+}
+
+/// Handle to a verified, read-only cached stack version.
+#[derive(Debug, Clone)]
+pub struct CachedEntry {
+    pub version_dir: PathBuf,
+    pub stack_root: PathBuf,
+    pub meta: CacheMeta,
+    pub newly_fetched: bool,
+    /// Keeps the entry exactly as verified for as long as any clone of it is alive.
+    pub lease: CacheLease,
+}
+
+/// Holds a verified cache entry in place while it is used.
+///
+/// The entry's shared lock stays held, so no `hachi` process repairs or replaces the entry, and
+/// the verified `stack/` directory stays open, so reads through it reach the very tree whose
+/// digest was checked. Clones share one lease; the lock is released with the last of them.
+#[derive(Clone)]
+pub struct CacheLease(Arc<Lease>);
+
+struct Lease {
+    /// `None` only for an offline read of a cache on a read-only mount (see
+    /// [`acquire_shared_os_lock`]).
+    lock: Option<OsLockGuard>,
+    stack: Dir,
+}
+
+impl CacheLease {
+    /// The verified `stack/` directory.
+    pub(crate) fn stack_dir(&self) -> &Dir {
+        &self.0.stack
+    }
+}
+
+impl fmt::Debug for CacheLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CacheLease")
+            .field("stack", &self.0.stack.path())
+            .field("locked", &self.0.lock.is_some())
+            .finish()
+    }
+}
+
+/// Returns `true` when offline mode is requested via CLI flag or `HACHI_OFFLINE`.
+pub fn is_offline(flag: bool) -> bool {
+    if flag {
+        return true;
+    }
+    matches!(
+        env::var(ENV_OFFLINE)
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "y" | "on")
+    )
+}
+
+/// Resolve and absolutize the shared versioned cache root directory.
+///
+/// Order: `HACHI_CACHE_DIR` -> `$XDG_CACHE_HOME/hachi` -> `$HOME/.cache/hachi`.
+pub fn cache_root() -> Result<PathBuf> {
+    let raw = if let Ok(custom) = env::var(ENV_CACHE_DIR)
+        && !custom.trim().is_empty()
+    {
+        PathBuf::from(custom.trim())
+    } else if let Ok(xdg) = env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        PathBuf::from(xdg.trim()).join("hachi")
+    } else if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        PathBuf::from(home.trim()).join(".cache").join("hachi")
+    } else {
+        return Err(HachiError::NotFound(
+            "could not determine cache directory: set HACHI_CACHE_DIR, XDG_CACHE_HOME, or HOME"
+                .to_string(),
+        ));
+    };
+    absolutize_path(&raw)
+}
+
+/// Build a collision-free, case-safe cache directory key incorporating both `repo` and `version`.
+///
+/// Namespacing by `repo` prevents cross-repository cache poisoning when two repos pin the same
+/// tag name from different origins, and hashing case-sensitive strings avoids collisions on
+/// case-insensitive filesystems (macOS APFS / Windows NTFS).
+pub fn cache_entry_key(repo: &str, version: &str) -> Result<String> {
+    let repo_clean = validate_repo_url(repo)?;
+    let ver_clean = validate_version_ref(version)?;
+
+    let sanitized: String = ver_clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') {
+                c
+            } else if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let prefix: String = sanitized.trim_start_matches('.').chars().take(48).collect();
+    let safe_prefix = if prefix.is_empty() { "ref" } else { &prefix };
+
+    let mut hasher = Sha256::new();
+    hasher.update(repo_clean.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(ver_clean.as_bytes());
+    let digest = hex_encode(&hasher.finalize());
+    Ok(format!("{safe_prefix}-{}", &digest[..16]))
+}
+
+/// Compute a deterministic SHA-256 digest over all regular files of the working tree `root`.
+///
+/// Files are ordered lexicographically by POSIX relative path; symlinks and non-UTF-8 path
+/// components are rejected. Like the cache export, the digest leaves out `.git`, `__pycache__`
+/// and `.DS_Store` entries and `<root>/cli/target`, and it skips other non-regular entries.
+pub fn compute_tree_sha256(root: &Path) -> Result<String> {
+    tree_sha256_of(&Dir::open(root)?, TreeKind::Working)
+}
+
+/// The digest of a tree the cache published (see [`TreeKind::Published`]).
+fn published_tree_sha256(root: &Path) -> Result<String> {
+    tree_sha256_of(&Dir::open(root)?, TreeKind::Published)
+}
+
+/// What a tree digest walks over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeKind {
+    /// A checkout someone works in: whatever the export leaves out is skipped.
+    Working,
+    /// A tree the cache published. It holds exactly what the export wrote, so an excluded name,
+    /// a special file, a symlink or an empty directory means the entry changed after publication:
+    /// it is refused, never skipped, because a lookup could otherwise read bytes the digest never
+    /// covered (or find an empty directory that hides a file of the same name elsewhere).
+    Published,
+}
+
+/// Whether the export leaves `name` (inside the tree directory `parent_rel`) out: version-control
+/// metadata, interpreter caches, Finder litter and the CLI's build output.
+fn excluded_from_export(parent_rel: &str, name: &str) -> bool {
+    matches!(name, ".git" | "__pycache__" | ".DS_Store")
+        || (parent_rel == "cli" && name == "target")
+}
+
+/// The digest of the tree below the opened directory `root`.
+///
+/// Every directory is listed, and every file opened, through the descriptor of the directory
+/// holding it, so a directory renamed or swapped for a symlink during the walk cannot redirect
+/// the digest to another tree.
+fn tree_sha256_of(root: &Dir, kind: TreeKind) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    hash_dir(root, "", kind, &mut hasher, &mut buf)?;
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+/// Feed every regular file below `dir` (whose tree-relative path is `rel_dir`) into the digest.
+///
+/// Files are hashed in the lexicographic order of their full POSIX relative paths. Below a
+/// directory every path continues with `/`, so ordering a directory's entries by name, with `/`
+/// appended to the names of subdirectories, makes this depth-first walk visit the files in
+/// exactly that order while only the directories on the current path are held open.
+fn hash_dir(
+    dir: &Dir,
+    rel_dir: &str,
+    kind: TreeKind,
+    hasher: &mut Sha256,
+    buf: &mut [u8],
+) -> Result<()> {
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for raw in dir.entry_names()? {
+        let name = utf8_component(&raw, dir.path())?.to_string();
+        let rel = join_rel(rel_dir, &name);
+        let path = dir.path().join(&name);
+        if excluded_from_export(rel_dir, &name) {
+            if kind == TreeKind::Working {
+                continue;
+            }
+            return Err(HachiError::StackTree(format!(
+                "cached stack tree holds '{rel}' ({}), which the export never writes",
+                path.display()
+            )));
+        }
+        match dir.kind(&name)? {
+            Some(EntryKind::Dir) => entries.push((name, true)),
+            Some(EntryKind::File) => entries.push((name, false)),
+            Some(EntryKind::Symlink) => {
+                return Err(HachiError::PathEscape(format!(
+                    "symlink refused inside stack tree: {}",
+                    path.display()
+                )));
+            }
+            Some(EntryKind::Other) if kind == TreeKind::Working => {}
+            Some(EntryKind::Other) => return Err(not_regular(&rel, &path)),
+            None => {
+                return Err(HachiError::StackTree(format!(
+                    "'{}' changed while it was being hashed",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if kind == TreeKind::Published && entries.is_empty() {
+        return Err(HachiError::StackTree(format!(
+            "cached stack tree holds the empty directory {}, which the export never writes",
+            dir.path().display()
+        )));
+    }
+    entries.sort_by(digest_order);
+
+    for (name, is_dir) in entries {
+        let rel = join_rel(rel_dir, &name);
+        let path = dir.path().join(&name);
+        if is_dir {
+            let sub = dir.open_dir(&name)?.ok_or_else(|| {
+                HachiError::StackTree(format!(
+                    "'{}' changed while it was being hashed",
+                    path.display()
+                ))
+            })?;
+            hash_dir(&sub, &rel, kind, hasher, buf)?;
+        } else {
+            let (file, len) = dir
+                .open_file(&name)?
+                .ok_or_else(|| not_regular(&rel, &path))?;
+            hash_file(hasher, &rel, file, len, &path, buf)?;
+        }
+    }
+    Ok(())
+}
+
+/// The order of a directory's entries in the digest walk (see [`hash_dir`]).
+fn digest_order(a: &(String, bool), b: &(String, bool)) -> Ordering {
+    fn key((name, is_dir): &(String, bool)) -> impl Iterator<Item = u8> + '_ {
+        name.bytes().chain(is_dir.then_some(b'/'))
+    }
+    key(a).cmp(key(b))
+}
+
+fn join_rel(rel_dir: &str, name: &str) -> String {
+    if rel_dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel_dir}/{name}")
+    }
+}
+
+fn not_regular(rel: &str, path: &Path) -> HachiError {
+    HachiError::StackTree(format!(
+        "cached stack tree holds '{rel}' ({}), which is not a regular file",
+        path.display()
+    ))
+}
+
+/// Feed one opened regular file of `len` bytes into the tree digest as
+/// `F\0<rel>\0<length>\0<bytes>\n`.
+///
+/// Exactly the length the file had when it was opened is streamed through a fixed buffer, and a
+/// file that shrinks or grows meanwhile is refused instead of hashed as a mix. `path` only names
+/// the file in diagnostics.
+fn hash_file(
+    hasher: &mut Sha256,
+    rel: &str,
+    mut file: File,
+    len: u64,
+    path: &Path,
+    buf: &mut [u8],
+) -> Result<()> {
+    let changed = || {
+        HachiError::StackTree(format!(
+            "'{}' changed while it was being hashed",
+            path.display()
+        ))
+    };
+    hasher.update(b"F\0");
+    hasher.update(rel.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(len.to_string().as_bytes());
+    hasher.update(b"\0");
+    let mut remaining = len;
+    loop {
+        let want = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        // With nothing left to hash, one more byte means the file grew.
+        let probe = if want == 0 { 1 } else { want };
+        let n = match file.read(&mut buf[..probe]) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(HachiError::io(path, err)),
+        };
+        match (remaining, n) {
+            (0, 0) => break,
+            (0, _) | (_, 0) => return Err(changed()),
+            _ => {
+                hasher.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+        }
+    }
+    hasher.update(b"\n");
+    Ok(())
+}
+
+/// A stack path component as UTF-8.
+///
+/// The tree digest hashes path text, so a lossy conversion would let two distinct non-UTF-8
+/// names collapse into one digest entry; such a name is refused instead.
+fn utf8_component<'a>(component: &'a OsStr, within: &Path) -> Result<&'a str> {
+    component.to_str().ok_or_else(|| {
+        HachiError::PathEscape(format!(
+            "non-UTF-8 path component refused inside stack tree: {}",
+            within.display()
+        ))
+    })
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// The paths of one cache entry.
+struct EntryPaths {
+    version_dir: PathBuf,
+    stack_dir: PathBuf,
+    meta_dir: PathBuf,
+    meta_path: PathBuf,
+}
+
+impl EntryPaths {
+    fn new(base: &Path, key: &str) -> Self {
+        let version_dir = base.join(key);
+        let meta_dir = base.join(".meta");
+        Self {
+            stack_dir: version_dir.join("stack"),
+            meta_path: meta_dir.join(format!("{key}.json")),
+            version_dir,
+            meta_dir,
+        }
+    }
+}
+
+/// What [`load_existing`] found at an entry's paths.
+enum Lookup {
+    /// A verified entry: its opened `stack/` directory and its metadata.
+    Verified { stack: Dir, meta: CacheMeta },
+    /// Nothing that can be served (absent, or online: damaged), so the entry is (re)built.
+    Missing,
+    /// Online only: an entry an earlier release exported, with the digest it recorded.
+    Legacy { recorded_sha256: String },
+}
+
+/// Ensure the pinned version is present, verified, and read-only in the shared cache.
+///
+/// Every call re-hashes the cached tree under the entry's shared advisory lock and returns the
+/// entry holding that lock, and the verified `stack/` directory, in its [`CacheLease`]: until the
+/// returned entry (and every clone) is dropped, no `hachi` process repairs or replaces it, so a
+/// query or gate run uses exactly the tree that was verified. A long-running `hachi mcp` session
+/// never serves bytes that changed after an earlier call.
+pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> {
+    let repo = validate_repo_url(&pin.repo)?;
+    let version = validate_version_ref(&pin.version)?;
+    // Only an omitted digest is `None`: a supplied one, even a blank one, must be valid.
+    let sha256 = pin
+        .sha256
+        .as_deref()
+        .map(pin::normalize_sha256)
+        .transpose()?;
+    let clean_pin = HachiPin {
+        repo,
+        version,
+        sha256,
+    };
+
+    let base = cache_root()?;
+    let key = cache_entry_key(&clean_pin.repo, &clean_pin.version)?;
+    let entry = EntryPaths::new(&base, &key);
+    let offline = is_offline(offline_flag);
+
+    // A missing or damaged entry is (re)built under the exclusive lock, which is then released and
+    // the entry verified again under a shared lock: a lock cannot be downgraded atomically, so
+    // another process may replace the entry in between.
+    let mut legacy_digest: Option<String> = None;
+    let mut fetched = false;
+    for _ in 0..MAX_OPEN_ATTEMPTS {
+        if base.is_dir() {
+            let shared = acquire_shared_os_lock(&base, &key, offline)?;
+            match load_existing(&entry, &clean_pin, offline)? {
+                Lookup::Verified { stack, meta } => {
+                    return Ok(CachedEntry {
+                        version_dir: entry.version_dir.clone(),
+                        stack_root: entry.stack_dir.clone(),
+                        meta,
+                        newly_fetched: fetched,
+                        lease: CacheLease(Arc::new(Lease {
+                            lock: shared,
+                            stack,
+                        })),
+                    });
+                }
+                Lookup::Legacy { recorded_sha256 } => legacy_digest = Some(recorded_sha256),
+                Lookup::Missing => {}
+            }
+        }
+
+        if offline {
+            return Err(HachiError::OfflineCacheMiss {
+                version: clean_pin.version.clone(),
+                cache_dir: entry.version_dir.clone(),
+            });
+        }
+
+        fs::create_dir_all(&base).map_err(|e| HachiError::io(&base, e))?;
+        let _exclusive = acquire_os_lock(&base, &key)?;
+        // A concurrent process may have published the entry while this one waited for the lock.
+        match load_existing(&entry, &clean_pin, false)? {
+            Lookup::Verified { .. } => {}
+            Lookup::Legacy { recorded_sha256 } => {
+                legacy_digest = Some(recorded_sha256);
+                publish_entry(&base, &key, &entry, &clean_pin, legacy_digest.as_deref())?;
+                fetched = true;
+            }
+            Lookup::Missing => {
+                publish_entry(&base, &key, &entry, &clean_pin, legacy_digest.as_deref())?;
+                fetched = true;
+            }
+        }
+    }
+    Err(HachiError::StackTree(format!(
+        "the cache entry for '{}' at {} changed every time it was verified; stop the process that keeps rewriting it and retry",
+        clean_pin.version,
+        entry.version_dir.display()
+    )))
+}
+
+/// Fetch and export `pin` into a new staging directory, verify it, and publish it as the entry.
+///
+/// Runs under the entry's exclusive lock. `legacy_digest` is the digest an earlier release's entry
+/// recorded, which explains a mismatch with the pin's own digest (see [`HachiError::LegacyDigest`]).
+fn publish_entry(
+    base: &Path,
+    key: &str,
+    entry: &EntryPaths,
+    pin: &HachiPin,
+    legacy_digest: Option<&str>,
+) -> Result<()> {
+    let staging_root = base.join(".staging");
+    ensure_non_symlink_dir(&staging_root)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tag = format!("{key}-{}-{nonce}", std::process::id());
+    let stage_dir = staging_root.join(&tag);
+    let fetch_dir = stage_dir.join("fetch");
+    let stage_stack = stage_dir.join("stack");
+    fs::create_dir_all(&stage_stack).map_err(|e| HachiError::io(&stage_stack, e))?;
+
+    let result = (|| -> Result<CacheMeta> {
+        let resolved_commit =
+            git_export_version(&pin.repo, &pin.version, &fetch_dir, &stage_stack)?;
+        discard_fetch_dir(&stage_dir, &fetch_dir)?;
+
+        if !stage_stack.join("_cross_target").is_dir() {
+            return Err(HachiError::InvalidManifest(format!(
+                "fetched ref '{}' from '{}' does not contain _cross_target/",
+                pin.version, pin.repo
+            )));
+        }
+
+        let actual_sha = published_tree_sha256(&stage_stack)?;
+        if let Some(expected) = &pin.sha256
+            && expected != &actual_sha
+        {
+            if legacy_digest == Some(expected.as_str()) {
+                return Err(HachiError::LegacyDigest {
+                    version: pin.version.clone(),
+                    recorded: expected.clone(),
+                    actual: actual_sha,
+                });
+            }
+            return Err(HachiError::IntegrityMismatch {
+                version: pin.version.clone(),
+                expected: expected.clone(),
+                actual: actual_sha,
+            });
+        }
+
+        let meta = CacheMeta {
+            repo: pin.repo.clone(),
+            version: pin.version.clone(),
+            resolved_commit,
+            sha256: actual_sha,
+            fetched_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            export_format: EXPORT_FORMAT,
+        };
+
+        set_read_only_recursive(&stage_stack)?;
+        Ok(meta)
+    })();
+
+    let meta = match result {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = remove_read_only_tree(&stage_dir);
+            return Err(err);
+        }
+    };
+
+    // Replace any incomplete/corrupt previous entry atomically via staging rename.
+    let version_dir = &entry.version_dir;
+    if fs::symlink_metadata(version_dir).is_ok() {
+        let _ = add_owner_write_bit(version_dir);
+        let backup = staging_root.join(format!("old-{tag}"));
+        if fs::rename(version_dir, &backup).is_ok() {
+            let _ = remove_read_only_tree(&backup);
+        } else {
+            let _ = remove_read_only_tree(version_dir);
+        }
+    }
+    if let Err(err) = fs::rename(&stage_dir, version_dir) {
+        let _ = remove_read_only_tree(&stage_dir);
+        return Err(HachiError::io(version_dir, err));
+    }
+    // Lock version_dir read-only AFTER rename (macOS/BSD rename updates `..` inside a moved dir).
+    strip_write_bits(version_dir)?;
+
+    // Persist metadata outside `<version_dir>` so `<version_dir>` holds strictly `stack/`
+    // (keeping pre-0.9.0 `--config-root <version_dir>` walks clean of metadata files).
+    let meta_path = &entry.meta_path;
+    ensure_non_symlink_dir(&entry.meta_dir)?;
+    let meta_tmp = staging_root.join(format!("meta-{tag}.json"));
+    let meta_json = serde_json::to_string_pretty(&meta)
+        .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
+    fs::write(&meta_tmp, meta_json).map_err(|e| HachiError::io(&meta_tmp, e))?;
+
+    // Replace the metadata file without a missing-file window (see `replace_file`); only a
+    // corrupt directory in its place is removed first.
+    if let Ok(m) = fs::symlink_metadata(meta_path)
+        && m.is_dir()
+    {
+        let _ = remove_read_only_tree(meta_path);
+    }
+    // A rename replaces a read-only file only on Unix: elsewhere the previous metadata (this
+    // cache's own file, rewritten under the exclusive lock) is made writable first, and the new
+    // one is made read-only once in place.
+    #[cfg(unix)]
+    strip_write_bits(&meta_tmp)?;
+    #[cfg(not(unix))]
+    if let Ok(m) = fs::symlink_metadata(meta_path)
+        && m.is_file()
+    {
+        let _ = add_owner_write_bit(meta_path);
+    }
+    if let Err(err) = replace_file(&meta_tmp, meta_path) {
+        let _ = remove_read_only_tree(&meta_tmp);
+        return Err(HachiError::io(meta_path, err));
+    }
+    #[cfg(not(unix))]
+    strip_write_bits(meta_path)?;
+    Ok(())
+}
+
+/// Look up and verify the entry at `entry` for `pin`.
+///
+/// Offline, anything wrong with an existing entry is an error; online it makes the entry a miss,
+/// so it is rebuilt.
+fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lookup> {
+    let refuse = |err: HachiError| {
+        if offline {
+            Err(err)
+        } else {
+            Ok(Lookup::Missing)
+        }
+    };
+
+    // Never follow a symlinked `.meta` container directory (fail closed both online and offline).
+    if let Ok(m) = fs::symlink_metadata(&entry.meta_dir)
+        && m.file_type().is_symlink()
+    {
+        return Err(HachiError::PathEscape(format!(
+            "symlink refused in cache at '{}'",
+            entry.meta_dir.display()
+        )));
+    }
+    // Reject symlinks on cache entry paths (self-heal online, fail closed offline).
+    for check_path in [&entry.version_dir, &entry.stack_dir, &entry.meta_path] {
+        if let Ok(m) = fs::symlink_metadata(check_path)
+            && m.file_type().is_symlink()
+        {
+            return refuse(HachiError::PathEscape(format!(
+                "symlink refused in cache at '{}'",
+                check_path.display()
+            )));
+        }
+    }
+
+    if !entry.stack_dir.join("_cross_target").is_dir() || !entry.meta_path.is_file() {
+        return Ok(Lookup::Missing);
+    }
+    let meta_text = match read_regular_capped(&entry.meta_path, MAX_META_BYTES) {
+        Ok(t) => t,
+        Err(err) => return refuse(err),
+    };
+    let meta: CacheMeta = match serde_json::from_str(&meta_text) {
+        Ok(m) => m,
+        Err(err) => {
+            return refuse(HachiError::InvalidManifest(format!(
+                "corrupt cache metadata at {}: {err}",
+                entry.meta_path.display()
+            )));
+        }
+    };
+
+    if meta.repo != pin.repo || meta.version != pin.version {
+        return refuse(HachiError::InvalidManifest(format!(
+            "cache metadata mismatch at {} (cached {} @ {}, requested {} @ {})",
+            entry.meta_path.display(),
+            // Metadata written by an older release can still hold a credential-bearing URL.
+            redact_repo_url(&meta.repo),
+            meta.version,
+            pin.repo,
+            pin.version
+        )));
+    }
+
+    // An entry an earlier release wrote may hold a filtered checkout rather than the committed
+    // blobs, and its digest may not be reproducible: it is never served.
+    if meta.export_format != EXPORT_FORMAT {
+        if !offline {
+            return Ok(Lookup::Legacy {
+                recorded_sha256: meta.sha256,
+            });
+        }
+        let pinned_from_it = pin.sha256.as_deref() == Some(meta.sha256.as_str());
+        return Err(HachiError::StackTree(format!(
+            "cache entry {} was written by an earlier hachi release, possibly from a filtered git checkout, and is not served; run `hachi fetch` online to rebuild it{}",
+            entry.version_dir.display(),
+            if pinned_from_it {
+                " (the pin's sha256 was recorded from that entry, and the rebuilt tree can digest differently)"
+            } else {
+                ""
+            }
+        )));
+    }
+
+    // A full object-ID pin names one immutable commit: an entry recorded for any other commit
+    // (for example one fetched through a same-named remote ref) is never served.
+    if let Some(expected) = pinned_commit_id(&pin.version)
+        && !meta.resolved_commit.eq_ignore_ascii_case(&expected)
+    {
+        return refuse(HachiError::CommitMismatch {
+            expected,
+            actual: meta.resolved_commit,
+            location: format!("cache entry {}", entry.meta_path.display()),
+        });
+    }
+
+    // The entry holds exactly the `stack/` directory its publication renamed into place, and the
+    // published tree is re-hashed strictly through the opened directory: anything the export never
+    // writes (an excluded name, a special file, an empty directory) fails verification instead of
+    // being skipped and later served.
+    let stack = match open_published_stack(entry) {
+        Ok(stack) => stack,
+        Err(err) => return refuse(err),
+    };
+    let actual = match tree_sha256_of(&stack, TreeKind::Published) {
+        Ok(sha) => sha,
+        Err(err) => return refuse(err),
+    };
+    if actual != meta.sha256 {
+        return refuse(HachiError::IntegrityMismatch {
+            version: pin.version.clone(),
+            expected: meta.sha256,
+            actual,
+        });
+    }
+    if let Some(expected) = &pin.sha256
+        && &actual != expected
+    {
+        return Err(HachiError::IntegrityMismatch {
+            version: pin.version.clone(),
+            expected: expected.clone(),
+            actual,
+        });
+    }
+
+    Ok(Lookup::Verified { stack, meta })
+}
+
+/// Open the entry's `stack/` directory, which must be the only entry of `<version_dir>`.
+///
+/// The pre-0.9.0 `--config-root <version_dir>` gate fallback reads `<version_dir>` itself, so
+/// anything beside `stack/` there would be inspected without ever being hashed.
+fn open_published_stack(entry: &EntryPaths) -> Result<Dir> {
+    let version_dir = Dir::open(&entry.version_dir)?;
+    for name in version_dir.entry_names()? {
+        if name != "stack" {
+            return Err(HachiError::StackTree(format!(
+                "cache entry {} holds '{}' beside stack/, which the export never writes",
+                entry.version_dir.display(),
+                name.to_string_lossy()
+            )));
+        }
+    }
+    version_dir.open_dir("stack")?.ok_or_else(|| {
+        HachiError::StackTree(format!(
+            "cache entry {} has no stack/ directory",
+            entry.version_dir.display()
+        ))
+    })
+}
+
+/// Resolve a consumer repository's active stack tree (honoring `HACHI_LOCAL_PATH`,
+/// `.code-generation-config/hachi.toml`, and legacy `.code-generation-config/stack/`).
+pub fn resolve_stack(repo_root: &Path, offline_flag: bool) -> Result<ResolvedStack> {
+    let app_root = repo_root.join(CONFIG_DIR_NAME);
+    match pin::load_pin_source(repo_root)? {
+        PinSource::LocalOverride { path, manifest } => {
+            let md_ver = parse_stack_version_from_md(&path);
+            let version = manifest
+                .as_ref()
+                .map(|m| format!("{}+local", m.version))
+                .or_else(|| md_ver.map(|v| format!("v{v}+local")))
+                .unwrap_or_else(|| "local".to_string());
+            Ok(ResolvedStack {
+                repo_root: repo_root.to_path_buf(),
+                app_root,
+                stack_root: path,
+                mode: ResolutionMode::LocalOverride,
+                version,
+                repo_url: manifest.as_ref().map(|m| m.repo.clone()),
+                // Never propagate a stale manifest sha256 when overriding locally.
+                sha256: None,
+                cache_version_dir: None,
+                cache_lease: None,
+            })
+        }
+        PinSource::Manifest { pin, .. } => {
+            let cached = ensure_cached(&pin, offline_flag)?;
+            Ok(resolved_from_cached(repo_root, &pin, cached))
+        }
+        PinSource::LegacySubtree { stack_root } => {
+            let version = parse_stack_version_from_md(&stack_root)
+                .map(|v| format!("v{v} (legacy subtree)"))
+                .unwrap_or_else(|| "legacy-subtree".to_string());
+            Ok(ResolvedStack {
+                repo_root: repo_root.to_path_buf(),
+                app_root,
+                stack_root,
+                mode: ResolutionMode::LegacySubtree,
+                version,
+                repo_url: None,
+                sha256: None,
+                cache_version_dir: None,
+                cache_lease: None,
+            })
+        }
+    }
+}
+
+/// The resolved stack of the consumer repository `repo_root` pinned by `pin`, served from the
+/// verified cache entry `cached`, whose lease it keeps until its last use.
+pub(crate) fn resolved_from_cached(
+    repo_root: &Path,
+    pin: &HachiPin,
+    cached: CachedEntry,
+) -> ResolvedStack {
+    ResolvedStack {
+        repo_root: repo_root.to_path_buf(),
+        app_root: repo_root.join(CONFIG_DIR_NAME),
+        stack_root: cached.stack_root,
+        mode: ResolutionMode::CachedPin,
+        version: pin.version.clone(),
+        repo_url: Some(pin.repo.clone()),
+        sha256: Some(cached.meta.sha256),
+        cache_version_dir: Some(cached.version_dir),
+        cache_lease: Some(cached.lease),
+    }
+}
+
+fn git_base_command() -> Command {
+    let mut cmd = Command::new("git");
+    clear_git_repo_env(&mut cmd);
+    cmd.args([
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.http.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "protocol.git.allow=always",
+        "-c",
+        "protocol.file.allow=always",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.eol=lf",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "submodule.recurse=false",
+    ])
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("SSH_ASKPASS_REQUIRE", "never");
+
+    let has_ssh_cmd = env::var("GIT_SSH_COMMAND")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_ssh_cmd {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    cmd
+}
+
+/// The lowercase commit ID when `version` is a full git object ID (40 or 64 hex digits).
+///
+/// Such a pin names one immutable commit. It is fetched by object ID, never through a remote
+/// branch or tag that merely shares its spelling, and the resolved commit must equal it.
+pub(crate) fn pinned_commit_id(version: &str) -> Option<String> {
+    (matches!(version.len(), 40 | 64) && version.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| version.to_ascii_lowercase())
+}
+
+/// Fetch `version` from `repo` into `fetch_dir`, validate the commit's tree, and export its files
+/// into `export_dir`; return the resolved commit ID.
+///
+/// No checkout runs. Each file is written from its committed blob, so no smudge filter (Git LFS
+/// included), end-of-line conversion, `ident` expansion or hook configured on this machine can
+/// change the exported bytes: the same commit always exports the same tree and digest.
+fn git_export_version(
+    repo: &str,
+    version: &str,
+    fetch_dir: &Path,
+    export_dir: &Path,
+) -> Result<String> {
+    let repo = validate_repo_url(repo)?;
+    let version = validate_version_ref(version)?;
+    let timeout = timeout_from_env(ENV_GIT_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
+
+    let commit = match pinned_commit_id(&version) {
+        // `git clone --branch` would follow a remote ref spelled like the object ID.
+        Some(expected) => {
+            let rev = fetch_commit(&repo, &expected, fetch_dir, timeout)?;
+            let commit = rev_parse_commit(fetch_dir, &rev, timeout)?;
+            if commit != expected {
+                return Err(HachiError::CommitMismatch {
+                    expected,
+                    actual: commit,
+                    location: format!("repository '{repo}'"),
+                });
+            }
+            commit
+        }
+        None => {
+            clone_branch_or_tag(&repo, &version, fetch_dir, timeout)?;
+            rev_parse_commit(fetch_dir, "HEAD", timeout)?
+        }
+    };
+
+    let blobs = list_tree_blobs(fetch_dir, &commit, timeout)?;
+    export_blobs(fetch_dir, &blobs, export_dir, timeout)?;
+    Ok(commit)
+}
+
+/// Shallow-clone, without a working tree, the branch or tag named exactly `version`.
+///
+/// `git clone --branch` matches only `refs/heads/<version>` and `refs/tags/<version>`, so an
+/// abbreviated commit ID or any other revision expression is refused, never resolved.
+fn clone_branch_or_tag(
+    repo: &str,
+    version: &str,
+    fetch_dir: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let mut cmd = git_base_command();
+    cmd.args([
+        "clone",
+        "--quiet",
+        "--depth",
+        "1",
+        "--no-checkout",
+        "--branch",
+        version,
+        "--",
+        repo,
+    ])
+    .arg(fetch_dir);
+    let out = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
+        .map_err(|e| HachiError::Git(format!("failed to spawn git: {e}")))?;
+    if out.timed_out {
+        return Err(HachiError::Git(format!(
+            "git clone timed out after {}s",
+            timeout.as_secs()
+        )));
+    }
+    if !out.status.success() {
+        return Err(HachiError::Git(format!(
+            "could not fetch '{version}' from '{repo}' as a branch or tag (a version is a tag, a branch or a full 40- or 64-digit commit ID; abbreviated commit IDs are not accepted): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Fetch the commit `commit` (a full object ID) into a fresh repository at `fetch_dir` and return
+/// the revision expression that names it.
+///
+/// The repository is created with the object format the ID implies (40 hex digits: SHA-1, 64:
+/// SHA-256), never this machine's default (`GIT_DEFAULT_HASH`, `init.defaultObjectFormat`), which
+/// need not match the remote's.
+fn fetch_commit(repo: &str, commit: &str, fetch_dir: &Path, timeout: Duration) -> Result<String> {
+    fs::create_dir_all(fetch_dir).map_err(|e| HachiError::io(fetch_dir, e))?;
+    let object_format = if commit.len() == 64 {
+        "--object-format=sha256"
+    } else {
+        "--object-format=sha1"
+    };
+    run_git(fetch_dir, &["init", "--quiet", object_format], timeout)?;
+    run_git(fetch_dir, &["remote", "add", "--", "origin", repo], timeout)?;
+
+    // Try a direct shallow fetch of the commit first; fall back to fetching every branch and tag
+    // for servers (and local file:// repos) that refuse unadvertised object fetches.
+    let mut fetch_cmd = git_base_command();
+    fetch_cmd
+        .current_dir(fetch_dir)
+        .args(["fetch", "--quiet", "--depth", "1", "origin", "--", commit]);
+    let shallow = run_command_bounded(&mut fetch_cmd, timeout, MAX_OUTPUT_BYTES)
+        .map_err(|e| HachiError::Git(format!("failed to spawn git fetch: {e}")))?;
+    if shallow.timed_out {
+        return Err(HachiError::Git(format!(
+            "git fetch timed out after {}s",
+            timeout.as_secs()
+        )));
+    }
+    if shallow.status.success() {
+        return Ok("FETCH_HEAD".to_string());
+    }
+
+    run_git(
+        fetch_dir,
+        &["fetch", "--quiet", "--tags", "origin"],
+        timeout,
+    )?;
+    Ok(commit.to_string())
+}
+
+/// Resolve `rev` to the full ID of the commit it names (peeling annotated tags).
+fn rev_parse_commit(repo_dir: &Path, rev: &str, timeout: Duration) -> Result<String> {
+    let mut cmd = git_base_command();
+    cmd.current_dir(repo_dir)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("{rev}^{{commit}}"));
+    let out = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
+        .map_err(|e| HachiError::Git(format!("failed to run git rev-parse: {e}")))?;
+    if out.timed_out {
+        return Err(HachiError::Git(format!(
+            "git rev-parse timed out after {}s",
+            timeout.as_secs()
+        )));
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    match pinned_commit_id(&resolved) {
+        Some(commit) if out.status.success() => Ok(commit),
+        _ => Err(HachiError::Git(format!(
+            "revision '{rev}' does not resolve to a commit: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+    }
+}
+
+/// One file of the tree being exported.
+#[derive(Debug)]
+struct TreeBlob {
+    oid: String,
+    /// Mode 100755; only Unix records it (as the exported file's mode).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    executable: bool,
+    /// The tree path: `/`-separated components, each accepted by [`unportable_component`].
+    path: String,
+}
+
+/// List the files of `commit`'s tree to export.
+///
+/// Entries that must never reach the cache are refused before anything is written: git-committed
+/// symlinks (mode 120000), submodule gitlinks (mode 160000), any other entry that is not a file,
+/// paths that are not valid UTF-8, path components that are not one portable file name (see
+/// [`unportable_component`]), and two paths a case-insensitive file system would store as one
+/// (see [`check_case_collisions`]). Paths the export leaves out (see [`excluded_from_export`]) are
+/// dropped.
+fn list_tree_blobs(repo_dir: &Path, commit: &str, timeout: Duration) -> Result<Vec<TreeBlob>> {
+    let mut cmd = git_base_command();
+    cmd.current_dir(repo_dir)
+        .args(["ls-tree", "-r", "-z", "--full-tree", commit]);
+    let out = run_command_bounded(&mut cmd, timeout, MAX_LS_TREE_BYTES)
+        .map_err(|e| HachiError::Git(format!("failed to run git ls-tree: {e}")))?;
+    if out.timed_out {
+        return Err(HachiError::Git(format!(
+            "git ls-tree timed out after {}s",
+            timeout.as_secs()
+        )));
+    }
+    if !out.status.success() {
+        return Err(HachiError::Git(format!(
+            "git ls-tree {commit} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    if out.stdout_truncated {
+        return Err(HachiError::Git(
+            "git ls-tree output exceeded safety cap; refusing unverified tree".to_string(),
+        ));
+    }
+
+    let mut blobs = Vec::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        // `<mode> SP <type> SP <object> TAB <path>`
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            return Err(HachiError::Git(
+                "malformed `git ls-tree` entry; refusing unverified tree".to_string(),
+            ));
+        };
+        let (fields, path_bytes) = (&entry[..tab], &entry[tab + 1..]);
+        let shown = String::from_utf8_lossy(path_bytes);
+        if fields.starts_with(b"120000 ") {
+            return Err(HachiError::PathEscape(format!(
+                "refusing to cache git-committed symlink '{shown}'"
+            )));
+        }
+        if fields.starts_with(b"160000 ") {
+            return Err(HachiError::PathEscape(format!(
+                "refusing to cache git submodule/gitlink '{shown}'"
+            )));
+        }
+        let Ok(path) = std::str::from_utf8(path_bytes) else {
+            return Err(HachiError::PathEscape(format!(
+                "refusing to cache non-UTF-8 path '{shown}'"
+            )));
+        };
+        let mut parts = fields.split(|&b| b == b' ');
+        let (Some(mode), Some(kind), Some(oid), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(HachiError::Git(format!(
+                "malformed `git ls-tree` entry for '{path}'; refusing unverified tree"
+            )));
+        };
+        if kind != b"blob" || !mode.starts_with(b"100") {
+            return Err(HachiError::PathEscape(format!(
+                "refusing to cache '{path}': not a regular file in the tree"
+            )));
+        }
+        let oid = std::str::from_utf8(oid)
+            .ok()
+            .and_then(pinned_commit_id)
+            .ok_or_else(|| {
+                HachiError::Git(format!(
+                    "malformed object ID for '{path}' in `git ls-tree`; refusing unverified tree"
+                ))
+            })?;
+
+        let mut parent = String::new();
+        let mut excluded = false;
+        for component in path.split('/') {
+            if let Some(problem) = unportable_component(component) {
+                return Err(HachiError::PathEscape(format!(
+                    "refusing to cache unsafe tree path {path:?}: its component {component:?} is {problem}"
+                )));
+            }
+            excluded |= excluded_from_export(&parent, component);
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(component);
+        }
+        if excluded {
+            continue;
+        }
+        blobs.push(TreeBlob {
+            oid,
+            executable: mode == b"100755",
+            path: path.to_string(),
+        });
+    }
+    check_case_collisions(&blobs)?;
+    Ok(blobs)
+}
+
+/// Why `name` cannot be exported as one ordinary file name on every platform, if it cannot.
+///
+/// The export writes each tree path component as exactly one file name. A name that a platform
+/// would read as more than that (a Windows separator `\`, a drive or stream colon), would map to
+/// a device (`CON`, `nul.txt`, `COM1`), or would silently change (a trailing dot or space, which
+/// Windows drops) is refused on every platform, so a pinned version exports the same tree, or
+/// fails, wherever it is fetched.
+fn unportable_component(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Some("empty, '.' or '..'");
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Some(
+            "not a portable file name (it holds a control character or one of \\ / : * ? \" < > |)",
+        );
+    }
+    if name.ends_with(['.', ' ']) {
+        return Some("not a portable file name (Windows drops a trailing '.' or space)");
+    }
+    // Windows reserves a device name with any extension (`nul.tar.gz`), and with trailing spaces.
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if is_windows_device_name(stem) {
+        return Some("a reserved Windows device name");
+    }
+    // The checks above leave exactly one normal component on every platform.
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(only)), None) if only == OsStr::new(name) => None,
+        _ => Some("not a single file name on this platform"),
+    }
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9` and `LPT0`-`LPT9` (also with a
+/// superscript digit), in any letter case.
+fn is_windows_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        upper.strip_prefix(prefix).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some(c), None) if c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')
+            )
+        })
+    })
+}
+
+/// A key under which names that differ only in letter case, in any script, are equal.
+fn case_fold(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Refuse two tree paths that a case-insensitive file system would store as one.
+///
+/// Every directory and file path of the export is compared ignoring letter case, whatever this
+/// machine's file system does: APFS and NTFS would merge `Docs/A.md` and `docs/B.md` into one
+/// directory, or `README.md` and `readme.md` into one file, so such a tree is refused everywhere
+/// rather than exported differently, or with a different digest, on different machines.
+fn check_case_collisions(blobs: &[TreeBlob]) -> Result<()> {
+    // Case-folded path -> (its spelling, whether it is a directory).
+    let mut seen: HashMap<String, (String, bool)> = HashMap::new();
+    for blob in blobs {
+        let components: Vec<&str> = blob.path.split('/').collect();
+        let mut spelled = String::new();
+        let mut folded = String::new();
+        for (idx, component) in components.iter().enumerate() {
+            if idx > 0 {
+                spelled.push('/');
+                folded.push('/');
+            }
+            spelled.push_str(component);
+            folded.push_str(&case_fold(component));
+            let is_dir = idx + 1 < components.len();
+            match seen.get(&folded) {
+                None => {
+                    seen.insert(folded.clone(), (spelled.clone(), is_dir));
+                }
+                Some((other, other_is_dir)) if other == &spelled && *other_is_dir && is_dir => {}
+                Some((other, _)) if other == &spelled => {
+                    return Err(HachiError::StackTree(format!(
+                        "refusing to cache tree path {spelled:?}: the tree holds it twice, or both as a file and as a directory"
+                    )));
+                }
+                Some((other, _)) => {
+                    return Err(HachiError::StackTree(format!(
+                        "refusing to cache tree paths {other:?} and {spelled:?}: they differ only in letter case, so a case-insensitive file system (macOS, Windows) would store them as one"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Longest `git cat-file --batch` header line accepted (`<64-hex oid> blob <size>\n`).
+const MAX_BATCH_HEADER_BYTES: u64 = 256;
+
+/// Write each of `blobs` to its path under `export_dir`, byte for byte as committed.
+///
+/// One `git cat-file --batch` run streams every blob into a file inside `fetch_dir`, which is then
+/// copied out entry by entry, so memory stays bounded by a copy buffer whatever the tree's size.
+fn export_blobs(
+    fetch_dir: &Path,
+    blobs: &[TreeBlob],
+    export_dir: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let requests_path = fetch_dir.join("hachi-export-requests");
+    let contents_path = fetch_dir.join("hachi-export-contents");
+    let create = |path: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| HachiError::io(path, e))
+    };
+    {
+        use std::io::Write as _;
+        let mut requests = std::io::BufWriter::new(create(&requests_path)?);
+        blobs
+            .iter()
+            .try_for_each(|blob| writeln!(requests, "{}", blob.oid))
+            .and_then(|()| requests.flush())
+            .map_err(|e| HachiError::io(&requests_path, e))?;
+    }
+    let input = File::open(&requests_path).map_err(|e| HachiError::io(&requests_path, e))?;
+    let output = create(&contents_path)?;
+
+    let mut cmd = git_base_command();
+    cmd.current_dir(fetch_dir).args(["cat-file", "--batch"]);
+    let out = run_command_with_files(&mut cmd, input, output, timeout, MAX_OUTPUT_BYTES)
+        .map_err(|e| HachiError::Git(format!("failed to run git cat-file: {e}")))?;
+    if out.timed_out {
+        return Err(HachiError::Git(format!(
+            "git cat-file timed out after {}s",
+            timeout.as_secs()
+        )));
+    }
+    if !out.status.success() {
+        return Err(HachiError::Git(format!(
+            "git cat-file --batch failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+
+    let contents_file =
+        File::open(&contents_path).map_err(|e| HachiError::io(&contents_path, e))?;
+    let mut contents = BufReader::new(contents_file);
+    let malformed = |oid: &str| {
+        HachiError::Git(format!(
+            "unexpected `git cat-file --batch` output for object {oid}; refusing the export"
+        ))
+    };
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut header = Vec::new();
+    for blob in blobs {
+        header.clear();
+        (&mut contents)
+            .take(MAX_BATCH_HEADER_BYTES)
+            .read_until(b'\n', &mut header)
+            .map_err(|e| HachiError::io(&contents_path, e))?;
+        let size = std::str::from_utf8(&header)
+            .ok()
+            .and_then(|line| line.strip_suffix('\n'))
+            .and_then(|line| {
+                let mut fields = line.split(' ');
+                match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                    (Some(oid), Some("blob"), Some(size), None) if oid == blob.oid => {
+                        size.parse::<u64>().ok()
+                    }
+                    _ => None,
+                }
+            })
+            .ok_or_else(|| malformed(&blob.oid))?;
+
+        let dest = export_destination(export_dir, &blob.path, &mut created_dirs)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if blob.executable { 0o755 } else { 0o644 });
+        }
+        let mut file = options.open(&dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                collision(&blob.path)
+            } else {
+                HachiError::io(&dest, e)
+            }
+        })?;
+        let copied = std::io::copy(&mut (&mut contents).take(size), &mut file)
+            .map_err(|e| HachiError::io(&dest, e))?;
+        let mut separator = [0u8; 1];
+        if copied != size || contents.read_exact(&mut separator).is_err() || separator != *b"\n" {
+            return Err(malformed(&blob.oid));
+        }
+    }
+    let trailing = contents
+        .fill_buf()
+        .map_err(|e| HachiError::io(&contents_path, e))?;
+    if !trailing.is_empty() {
+        return Err(HachiError::Git(
+            "unexpected trailing `git cat-file --batch` output; refusing the export".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Create the directories of the tree path `rel` below `export_dir` and return its destination.
+///
+/// The destination is built one validated component at a time (each is exactly one file name,
+/// see [`unportable_component`]), never by interpreting `rel` as a native path. Each directory
+/// is created once per spelling; finding one this export did not create means the file system
+/// merged two spellings (for example by Unicode normalization), which is refused rather than
+/// written into.
+fn export_destination(
+    export_dir: &Path,
+    rel: &str,
+    created_dirs: &mut HashSet<PathBuf>,
+) -> Result<PathBuf> {
+    let mut dest = export_dir.to_path_buf();
+    let mut components = rel.split('/').peekable();
+    while let Some(component) = components.next() {
+        dest.push(component);
+        if components.peek().is_none() {
+            break;
+        }
+        if created_dirs.contains(&dest) {
+            continue;
+        }
+        match fs::create_dir(&dest) {
+            Ok(()) => {
+                created_dirs.insert(dest.clone());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(collision(rel));
+            }
+            Err(err) => return Err(HachiError::io(&dest, err)),
+        }
+    }
+    Ok(dest)
+}
+
+fn collision(rel: &str) -> HachiError {
+    HachiError::StackTree(format!(
+        "tree path '{rel}' collides with another path of the same tree on this file system"
+    ))
+}
+
+fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<()> {
+    let mut cmd = git_base_command();
+    cmd.current_dir(dir).args(args);
+    let out = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
+        .map_err(|e| HachiError::Git(format!("failed to spawn git {}: {e}", args.join(" "))))?;
+    if out.timed_out {
+        return Err(HachiError::Git(format!(
+            "git {} timed out after {}s",
+            args.join(" "),
+            timeout.as_secs()
+        )));
+    }
+    if !out.status.success() {
+        return Err(HachiError::Git(format!(
+            "git {} exited with {}: {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Remove the fetched repository from the stage and confirm the stage holds only the export.
+///
+/// Publication renames the whole stage to the cache entry, and the pre-0.9.0 `--config-root
+/// <version_dir>` fallback walks that entry, so a repository that could not be removed must stop
+/// the publication instead of riding along beside `stack/`.
+fn discard_fetch_dir(stage_dir: &Path, fetch_dir: &Path) -> Result<()> {
+    remove_read_only_tree(fetch_dir)?;
+    for entry in fs::read_dir(stage_dir).map_err(|e| HachiError::io(stage_dir, e))? {
+        let name = entry.map_err(|e| HachiError::io(stage_dir, e))?.file_name();
+        if name != "stack" {
+            return Err(HachiError::StackTree(format!(
+                "staging directory {} holds '{}' beside the export; refusing to publish it",
+                stage_dir.display(),
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Remove write permissions recursively (files first, directories bottom-up).
+pub fn set_read_only_recursive(root: &Path) -> Result<()> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    collect_paths_for_chmod(root, &mut dirs, &mut files)?;
+
+    for file in files {
+        strip_write_bits(&file)?;
+    }
+    // Deepest directories first so child updates complete before parents lock.
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in dirs {
+        strip_write_bits(&dir)?;
+    }
+    Ok(())
+}
+
+/// Restore owner write permissions and delete a (potentially read-only) tree without following symlinks.
+pub fn remove_read_only_tree(root: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(HachiError::io(root, err)),
+    };
+    if meta.file_type().is_symlink() {
+        return fs::remove_file(root).map_err(|e| HachiError::io(root, e));
+    }
+    if meta.is_dir() {
+        make_writable_recursive(root)?;
+        fs::remove_dir_all(root).map_err(|e| HachiError::io(root, e))
+    } else {
+        add_owner_write_bit(root)?;
+        fs::remove_file(root).map_err(|e| HachiError::io(root, e))
+    }
+}
+
+fn make_writable_recursive(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    add_owner_write_bit(path)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(|e| HachiError::io(path, e))? {
+            let entry = entry.map_err(|e| HachiError::io(path, e))?;
+            let child = entry.path();
+            let child_meta = fs::symlink_metadata(&child).map_err(|e| HachiError::io(&child, e))?;
+            if child_meta.file_type().is_symlink() {
+                continue;
+            }
+            if child_meta.is_dir() {
+                make_writable_recursive(&child)?;
+            } else {
+                add_owner_write_bit(&child)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_paths_for_chmod(
+    dir: &Path,
+    dirs: &mut Vec<PathBuf>,
+    files: &mut Vec<PathBuf>,
+) -> Result<()> {
+    dirs.push(dir.to_path_buf());
+    for entry in fs::read_dir(dir).map_err(|e| HachiError::io(dir, e))? {
+        let entry = entry.map_err(|e| HachiError::io(dir, e))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| HachiError::io(&path, e))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_paths_for_chmod(&path, dirs, files)?;
+        } else if meta.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn strip_write_bits(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mode = meta.permissions().mode() & !0o222;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| HachiError::io(path, e))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms).map_err(|e| HachiError::io(path, e))
+    }
+}
+
+fn add_owner_write_bit(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let add = if meta.is_dir() { 0o700 } else { 0o600 };
+        let mode = meta.permissions().mode() | add;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| HachiError::io(path, e))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // not Unix: no mode bits to widen
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms).map_err(|e| HachiError::io(path, e))
+    }
+}
+
+/// An advisory lock held on an open lock file until dropped (the kernel also releases it when the
+/// process ends).
+pub(crate) struct OsLockGuard {
+    file: File,
+}
+
+impl Drop for OsLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn ensure_non_symlink_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HachiError::PathEscape(format!(
+                    "symlink refused in cache at '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(HachiError::InvalidManifest(format!(
+                    "expected directory in cache at '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path).map_err(|e| HachiError::io(path, e))
+        }
+        Err(err) => Err(HachiError::io(path, err)),
+    }
+}
+
+/// Open the lock file at `path` for locking: read-write, creating it if needed, when `writable`,
+/// otherwise read-only (which still carries a shared lock).
+///
+/// A symlink is never followed. On Unix the file is opened without blocking
+/// (`O_NOFOLLOW | O_NONBLOCK`) and must then be a regular file on the opened descriptor, so a
+/// FIFO, device or socket at the lock path is refused before any lock call could block on it.
+pub(crate) fn open_lock_file(path: &Path, writable: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    if writable {
+        options.write(true).create(true).truncate(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a symlink itself, never its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Take an exclusive lock on the lock file at `path` (see [`open_lock_file`]), waiting for it.
+pub(crate) fn lock_file_exclusive(path: &Path) -> Result<OsLockGuard> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(HachiError::PathEscape(format!(
+            "symlink refused at lock '{}'",
+            path.display()
+        )));
+    }
+    let file = open_lock_file(path, true).map_err(|e| HachiError::io(path, e))?;
+    file.lock().map_err(|e| HachiError::io(path, e))?;
+    Ok(OsLockGuard { file })
+}
+
+/// Acquire an OS-level exclusive advisory lock (automatically released by the kernel on crash/exit).
+fn acquire_os_lock(base: &Path, key: &str) -> Result<OsLockGuard> {
+    let locks_dir = base.join(".locks");
+    ensure_non_symlink_dir(&locks_dir)?;
+    lock_file_exclusive(&locks_dir.join(format!("{key}.lock")))
+}
+
+/// Acquire a shared OS advisory lock for concurrent cache readers.
+///
+/// Refuses symlinks on `.locks` or the lock file itself, and a lock file that is not a regular
+/// file (see [`open_lock_file`]), and takes the shared lock on a read-only descriptor when the
+/// lock file cannot be opened for writing. Any other failure to lock is an error: verifying an
+/// entry without the lock would let a concurrent fetch replace it mid-read. The one exception, on
+/// Unix only, is an offline read of a cache on a read-only mount, an immutable snapshot (for
+/// example a CI cache mounted read-only) that no process can change underneath the reader.
+fn acquire_shared_os_lock(base: &Path, key: &str, offline: bool) -> Result<Option<OsLockGuard>> {
+    acquire_shared_lock_with(base, key, offline, &open_lock_file)
+}
+
+/// [`acquire_shared_os_lock`] with the lock file opened by `open` (injectable for tests).
+fn acquire_shared_lock_with(
+    base: &Path,
+    key: &str,
+    offline: bool,
+    open: &dyn Fn(&Path, bool) -> std::io::Result<File>,
+) -> Result<Option<OsLockGuard>> {
+    let unlocked = |err: HachiError| {
+        if offline && is_read_only_mount(base) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    };
+    let locks_dir = base.join(".locks");
+    match fs::symlink_metadata(&locks_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HachiError::PathEscape(format!(
+                    "symlink refused in cache at '{}'",
+                    locks_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(HachiError::InvalidManifest(format!(
+                    "expected directory in cache at '{}'",
+                    locks_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(create_err) = fs::create_dir_all(&locks_dir) {
+                return unlocked(HachiError::io(&locks_dir, create_err));
+            }
+        }
+        Err(err) => return unlocked(HachiError::io(&locks_dir, err)),
+    }
+    let lock_path = locks_dir.join(format!("{key}.lock"));
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(HachiError::PathEscape(format!(
+            "symlink refused in cache lock '{}'",
+            lock_path.display()
+        )));
+    }
+    let file = match open(&lock_path, true) {
+        Ok(f) => f,
+        // A lock file this reader may not write still carries a shared lock.
+        Err(err) => match open(&lock_path, false) {
+            Ok(f) => f,
+            // Report the more telling failure: a lock path that is no regular file at all.
+            Err(read_err) => {
+                let shown = if read_err.kind() == std::io::ErrorKind::InvalidInput {
+                    read_err
+                } else {
+                    err
+                };
+                return unlocked(HachiError::io(&lock_path, shown));
+            }
+        },
+    };
+    if let Err(err) = file.lock_shared() {
+        return unlocked(HachiError::io(&lock_path, err));
+    }
+    Ok(Some(OsLockGuard { file }))
+}
+
+/// Whether `path` lies on a file system mounted read-only.
+#[cfg(unix)]
+fn is_read_only_mount(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is NUL-terminated and `stat` is a valid out-pointer.
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        libc::statvfs(c_path.as_ptr(), &mut stat) == 0 && stat.f_flag & libc::ST_RDONLY != 0
+    }
+}
+
+/// Without a portable read-only-mount check, no cache counts as immutable off Unix.
+#[cfg(not(unix))]
+fn is_read_only_mount(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = env::temp_dir().join(format!(
+            "hachi-cache-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, content).expect("write");
+    }
+
+    /// The digest exactly as earlier releases computed it (whole files read into memory, sorted
+    /// by full path), so a streamed digest can be checked against the `sha256` already recorded
+    /// in pins.
+    fn digest_as_previously_computed(files: &[(&str, &str)]) -> String {
+        let mut sorted = files.to_vec();
+        sorted.sort();
+        let mut hasher = Sha256::new();
+        for (rel, content) in sorted {
+            hasher.update(b"F\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(content.len().to_string().as_bytes());
+            hasher.update(b"\0");
+            hasher.update(content.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex_encode(&hasher.finalize())
+    }
+
+    fn blob(path: &str) -> TreeBlob {
+        TreeBlob {
+            oid: "0".repeat(40),
+            executable: false,
+            path: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn streamed_digest_matches_the_recorded_digest_format() {
+        let root = scratch("digest");
+        let big = "x".repeat(200 * 1024 + 7);
+        // `a.txt`, `a-b` and `ab` sort around the directory `a/` differently by name than by full
+        // path; the walk must still hash in full-path order.
+        let files = [
+            ("STACK.md", "Stack version 0.10.0.\n"),
+            ("_cross_target/a.toml", "a = 1\n"),
+            ("a.txt", "dot\n"),
+            ("a-b", "dash\n"),
+            ("a/b/c.toml", "nested\n"),
+            ("ab", "letters\n"),
+            ("empty.txt", ""),
+            ("rust-backend/big.toml", big.as_str()),
+        ];
+        for (rel, content) in files {
+            write(&root.join(rel), content);
+        }
+        let expected = digest_as_previously_computed(&files);
+        assert_eq!(
+            compute_tree_sha256(&root).expect("working digest"),
+            expected
+        );
+        assert_eq!(
+            published_tree_sha256(&root).expect("published digest"),
+            expected
+        );
+        remove_read_only_tree(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_published_tree_refuses_what_the_export_never_writes() {
+        let root = scratch("published");
+        write(&root.join("_cross_target/a.toml"), "a = 1\n");
+        let clean = published_tree_sha256(&root).expect("clean digest");
+        for junk in [
+            "rust-backend/code-structures/__pycache__/evil.toml",
+            "rust-backend/.DS_Store",
+            "_cross_target/.git/config",
+            "cli/target/debug/hachi",
+        ] {
+            write(&root.join(junk), "unhashed");
+            let err = published_tree_sha256(&root).expect_err("published tree with junk");
+            assert!(err.to_string().contains("never writes"), "{junk}: {err}");
+            // A working checkout skips the same entry, as the export does.
+            assert_eq!(compute_tree_sha256(&root).expect("working digest"), clean);
+            remove_read_only_tree(&root.join(junk)).expect("remove junk");
+        }
+        remove_read_only_tree(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_published_tree_refuses_empty_directories_and_a_published_entry_siblings() {
+        let base = scratch("published-shape");
+        let stack = base.join("v0.10.0-0123456789abcdef/stack");
+        write(&stack.join("_cross_target/a.toml"), "a = 1\n");
+        let clean = published_tree_sha256(&stack).expect("clean digest");
+
+        // An empty directory (here one that could hide `comment-structures/x` behind
+        // `code-structures/x`) is never written by the export.
+        fs::create_dir_all(stack.join("rust-backend/code-structures/normal")).expect("mkdir");
+        let err = published_tree_sha256(&stack).expect_err("empty directory");
+        assert!(err.to_string().contains("empty directory"), "{err}");
+        assert_eq!(compute_tree_sha256(&stack).expect("working digest"), clean);
+        remove_read_only_tree(&stack.join("rust-backend")).expect("remove");
+
+        let entry = EntryPaths::new(&base, "v0.10.0-0123456789abcdef");
+        assert!(open_published_stack(&entry).is_ok());
+        write(&entry.version_dir.join("extra.toml"), "beside stack/");
+        let err = open_published_stack(&entry).expect_err("sibling of stack/");
+        assert!(err.to_string().contains("beside stack/"), "{err}");
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn tree_components_must_be_portable_single_file_names() {
+        for good in [
+            "STACK.md",
+            "rust-backend",
+            "a b.toml",
+            ".hidden",
+            "console.toml",
+            "com10",
+            "lpt",
+            "aux-notes.md",
+            "naïve.md",
+        ] {
+            assert_eq!(unportable_component(good), None, "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a\\b.toml",
+            "..\\..\\escape",
+            "C:",
+            "C:evil",
+            "file.toml:stream",
+            "a*b",
+            "what?",
+            "quote\"d",
+            "<tag>",
+            "pipe|d",
+            "tab\there",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con",
+            "nul.txt",
+            "NUL.tar.gz",
+            "aux",
+            "Prn.md",
+            "COM1",
+            "com9.toml",
+            "LPT1",
+            "lpt0",
+            "COM¹",
+            "CON .txt",
+            "conin$",
+        ] {
+            assert!(unportable_component(bad).is_some(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn tree_paths_differing_only_in_case_are_refused_before_export() {
+        let ok = [
+            blob("Docs/A.md"),
+            blob("Docs/B.md"),
+            blob("docs-extra/C.md"),
+        ];
+        check_case_collisions(&ok).expect("distinct paths");
+        for colliding in [
+            vec![blob("Docs/A.md"), blob("docs/B.md")],
+            vec![blob("README.md"), blob("readme.md")],
+            vec![blob("a"), blob("A/b")],
+            vec![blob("a"), blob("a/b")],
+            vec![blob("Straße/x"), blob("STRASSE/y")],
+            vec![blob("ΣΑΣ/x"), blob("σας/y")],
+        ] {
+            let err = check_case_collisions(&colliding).expect_err("collision");
+            assert!(err.to_string().contains("refusing to cache"), "{err}");
+        }
+    }
+
+    #[test]
+    fn export_destinations_are_built_from_components_and_never_merged() {
+        let root = scratch("export-dest");
+        let mut created = HashSet::new();
+        let dest = export_destination(&root, "a/b/c.toml", &mut created).expect("dest");
+        assert_eq!(dest, root.join("a").join("b").join("c.toml"));
+        assert!(root.join("a/b").is_dir());
+        // A second file in the same directories reuses them.
+        export_destination(&root, "a/b/d.toml", &mut created).expect("same dirs");
+        // A directory this export did not create (here made behind its back) is a collision.
+        fs::create_dir_all(root.join("x")).expect("mkdir");
+        let err = export_destination(&root, "x/y.toml", &mut created).expect_err("merged");
+        assert!(err.to_string().contains("collides"), "{err}");
+        remove_read_only_tree(&root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_a_tree_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = scratch("fifo");
+        write(&root.join("_cross_target/a.toml"), "a = 1\n");
+        let fifo = root.join("_cross_target/b.toml");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let published = root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(published_tree_sha256(&published).map_err(|e| e.to_string()));
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("hashing blocked on a FIFO")
+            .expect_err("a FIFO is not a regular file");
+        assert!(err.contains("not a regular file"), "{err}");
+        // A file the walk classified as regular and that was swapped for a FIFO before it is
+        // opened is refused by the open itself, which looks first, never blocks and checks the
+        // opened descriptor.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = root.join("_cross_target");
+        std::thread::spawn(move || {
+            let opened = Dir::open(&dir)
+                .and_then(|dir| dir.open_file("b.toml"))
+                .map(|found| found.is_some())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(opened);
+        });
+        let opened = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("opening a swapped-in FIFO blocked")
+            .expect("no error");
+        assert!(!opened, "a FIFO was opened as a file");
+        remove_read_only_tree(&root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_symlink_mid_hash_never_redirects_the_digest() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicBool;
+
+        let base = scratch("hash-swap");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        write(&root.join("_cross_target/a.toml"), "a = 1\n");
+        write(&root.join("sub/file.toml"), "inside");
+        write(&outside.join("file.toml"), "outside");
+        // The digest a walk that followed the swapped-in symlink would produce.
+        let escaped_tree = base.join("escaped");
+        write(&escaped_tree.join("_cross_target/a.toml"), "a = 1\n");
+        write(&escaped_tree.join("sub/file.toml"), "outside");
+        let escaped = published_tree_sha256(&escaped_tree).expect("escaped digest");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, root, outside) = (Arc::clone(&stop), root.clone(), outside.clone());
+            std::thread::spawn(move || {
+                // Parked outside the hashed tree, so the walk sees `sub` as a directory, a
+                // symlink, or missing.
+                let (sub, parked) = (root.join("sub"), root.with_file_name("sub-parked"));
+                while !stop.load(Ordering::Relaxed) {
+                    fs::rename(&sub, &parked).expect("park the directory");
+                    symlink(&outside, &sub).expect("swap in a symlink");
+                    std::thread::yield_now();
+                    fs::remove_file(&sub).expect("remove the symlink");
+                    fs::rename(&parked, &sub).expect("restore the directory");
+                }
+            })
+        };
+        let mut verified = 0;
+        for _ in 0..500 {
+            if let Ok(digest) = published_tree_sha256(&root) {
+                assert_ne!(digest, escaped, "a digest covered bytes outside the tree");
+                verified += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("swapper");
+        assert!(verified > 0, "the tree was never hashed");
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_cache_whose_lock_cannot_be_opened_is_an_error_even_offline() {
+        let base = scratch("lock");
+        let key = "v0.10.0-0123456789abcdef";
+        assert!(
+            !is_read_only_mount(&base),
+            "a scratch directory is writable"
+        );
+        // Opening the lock fails however it is attempted.
+        let refuse = |_: &Path, _: bool| -> std::io::Result<File> {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        };
+        for offline in [true, false] {
+            let err = acquire_shared_lock_with(&base, key, offline, &refuse)
+                .err()
+                .unwrap_or_else(|| panic!("offline={offline}: read without the lock"));
+            assert!(err.to_string().contains(".lock"), "{err}");
+        }
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_lock_path_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = scratch("lock-fifo");
+        let key = "v0.10.0-0123456789abcdef";
+        fs::create_dir_all(base.join(".locks")).expect("mkdir .locks");
+        let fifo = base.join(".locks").join(format!("{key}.lock"));
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        // Read-only, so a writable open fails and the read-only fallback is exercised too.
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o444) }, 0);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared_base = base.clone();
+        std::thread::spawn(move || {
+            let result = acquire_shared_os_lock(&shared_base, key, true).map(|_| ());
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("taking a lock blocked on a FIFO")
+            .expect_err("a FIFO is not a lock file");
+        assert!(err.contains("not a regular file"), "{err}");
+        let exclusive = lock_file_exclusive(&fifo)
+            .err()
+            .expect("exclusive on a FIFO");
+        assert!(
+            exclusive.to_string().contains("not a regular file")
+                || exclusive.to_string().contains("denied"),
+            "{exclusive}"
+        );
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn the_stage_is_published_only_without_the_fetched_repository() {
+        let stage = scratch("stage");
+        write(&stage.join("stack/_cross_target/a.toml"), "a = 1\n");
+        write(&stage.join("fetch/.git/HEAD"), "ref: refs/heads/main\n");
+        discard_fetch_dir(&stage, &stage.join("fetch")).expect("discard");
+        assert!(!stage.join("fetch").exists());
+
+        write(&stage.join("stray/file"), "x");
+        let err = discard_fetch_dir(&stage, &stage.join("fetch")).expect_err("stray entry");
+        assert!(err.to_string().contains("refusing to publish"), "{err}");
+        remove_read_only_tree(&stage).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fetched_repository_that_cannot_be_removed_stops_the_publication() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: reads the effective user ID only.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the directory permissions this relies on
+        }
+        let stage = scratch("stage-stuck");
+        write(&stage.join("stack/_cross_target/a.toml"), "a = 1\n");
+        write(&stage.join("fetch/.git/HEAD"), "ref: refs/heads/main\n");
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o555)).expect("chmod stage");
+        let result = discard_fetch_dir(&stage, &stage.join("fetch"));
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).expect("restore stage");
+        assert!(result.is_err(), "a failed cleanup must not be ignored");
+        remove_read_only_tree(&stage).expect("cleanup");
+    }
+
+    #[test]
+    fn only_a_full_object_id_is_a_commit_pin() {
+        assert_eq!(
+            pinned_commit_id("9E00638D04A867EA7A223D7266542EFF1E5E1D8B").as_deref(),
+            Some("9e00638d04a867ea7a223d7266542eff1e5e1d8b")
+        );
+        assert_eq!(pinned_commit_id(&"a".repeat(64)), Some("a".repeat(64)));
+        for not_an_id in [
+            "v0.10.0".to_string(),
+            "main".to_string(),
+            "9e00638".to_string(),
+            "a".repeat(39),
+            "a".repeat(41),
+            "a".repeat(63),
+            "g".repeat(40),
+        ] {
+            assert_eq!(pinned_commit_id(&not_an_id), None, "{not_an_id}");
+        }
+    }
+
+    #[test]
+    fn metadata_without_an_export_format_is_a_legacy_entry() {
+        let legacy: CacheMeta = serde_json::from_str(
+            r#"{"repo":"file:///r","version":"v0.10.0","resolved_commit":"c","sha256":"s","fetched_at_unix":1}"#,
+        )
+        .expect("legacy metadata parses");
+        assert_eq!(legacy.export_format, 0);
+        assert_ne!(legacy.export_format, EXPORT_FORMAT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_components_are_refused_not_lossily_converted() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let within = Path::new("stack");
+        assert_eq!(
+            utf8_component(OsStr::new("rules.toml"), within).expect("valid name"),
+            "rules.toml"
+        );
+        // A lossy conversion would turn both names into the same "bad-\u{fffd}.toml".
+        for raw in [&b"bad-\xff.toml"[..], &b"bad-\xfe.toml"[..]] {
+            let err = utf8_component(OsStr::from_bytes(raw), within).expect_err("refused");
+            assert!(err.to_string().contains("non-UTF-8"), "unexpected: {err}");
+        }
+    }
+}

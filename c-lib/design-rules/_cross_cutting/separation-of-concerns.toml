@@ -1,0 +1,204 @@
+# ============================================================
+# CROSS-CUTTING RULE: Separation of Concerns (which C goes where)
+# ============================================================
+# Applies to: ALL LAYERS (abi, native, verification, examples)
+# Source: c-lib §3 (layer model), §4 (category inventory), §4.7 (toolchain pseudo-layer),
+# §5 (dependency firewall), §7.2. The quick check is "where does this code go?".
+
+[metadata]
+rule_id = "separation-of-concerns"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Each layer has one job"
+description = """
+A C file belongs to exactly one layer, and that layer's job decides what the file may
+contain. The ABI layer is the contract only: one generated header plus the cbindgen
+configuration, with no logic, no I/O and no first-party include. The native layer is pure
+compute: allocation-free, caller-state, no I/O, no globals and no business rule. The
+verification layer contains checks only: tests, the harness, the export check and the
+deferred fuzz harnesses, never production code. The examples layer shows a host how to use
+the header, never a second implementation. A concern that belongs to the sdk, the contracts
+or the backend is not moved into c/ to make it convenient.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# LAYER RESPONSIBILITIES
+# ============================================================
+
+[layers.abi]
+folders = ["c/include/", "c/cbindgen.toml"]
+responsibility = "The observable C ABI: opaque handles, status returns, views, Rust-owned buffers, the five callback typedefs, the vocabulary structs and the ABI version."
+owner = "shared-cabi-presentation (Rust, sdk/) authors every declaration; cbindgen writes c/include/{project}_core.h; c-lib owns the cbindgen settings, the committed header and the test that compiles it."
+must_contain = [
+    "the include guard {C_PREFIX}_CORE_H, the extern \"C\" guard the cbindgen cpp_compat key emits, and the three system includes",
+    "the generated Doxygen content of every exported declaration, with @since on every one",
+    "the #define group of the status and vocabulary enumerations (Rust #[repr(transparent)] newtypes plus pub consts)",
+]
+must_not_contain = [
+    "a .c file, a #include of a first-party header, any logic or expression beyond a declaration",
+    "a hand-written line (the header is regenerated, never edited)",
+    "a C enum, a union, a bitfield, a flexible array member or a variadic function",
+    "a second public header or a per-module header",
+    "stakeholder lines (the header carries none)",
+]
+generated = true
+
+[layers.native]
+status = "code deferred until the first hot-path admission (organization/hot-path-admission.toml; L-82 as amended on 5th-Nov-2026: this layer rule is generated now)"
+folders = ["c/src/common/", "c/src/{feature}/"]
+responsibility = "A measured hot path implemented as pure compute: transforms caller-owned frames and state with no allocation, no I/O, no threads and no global mutable state."
+must_contain = [
+    "the {c_prefix}_native_{feature}*.{c,h} files of one admitted {feature}, plus the fixed common support headers",
+    "a narrow FFI header, static helpers, static const tables and the feature constants header",
+    "explicit ownership and bounds checking at every entry",
+]
+must_not_contain = [
+    "the public header (native code never includes it, c-abi-contract [hand_written_c])",
+    "another feature's header, a verification or example header",
+    "a business rule, a policy constant, a money rule or an audio policy that the sdk owns",
+    "allocation, I/O, stdio, errno, threads, atomics, signals, goto, recursion or inline assembly",
+]
+
+[layers.verification]
+folders = ["c/tests/", "c/fuzz/ (deferred)"]
+responsibility = "Prove the contract: the ABI tests, the header-only harness, the C++ compatibility test, the exported-symbol check and (deferred) the unit tests and fuzz harnesses."
+must_contain = [
+    "test_*.c files with one static test function per case and their own main, using {C_PREFIX}_RUN",
+    "the harness c/tests/support/{c_prefix}_test.h and the fixed singletons test_status.c, test_buffers.c, test_version.c, test_layout.c",
+    "test_header_cpp.cpp and check_exports.cmake",
+]
+must_not_contain = [
+    "production code, a re-implementation of an ABI function, or a header that belongs in c/include/",
+    "a test that reaches the sdk except through <{project}_core.h> and lib{project}_core",
+    "assert.h (the harness asserts) or dlfcn.h (CMake links the library, D22)",
+    "a recorded real-world vector; every vector is synthetic or comes from a documented script",
+]
+
+[layers.examples]
+folders = ["c/examples/{example}/"]
+responsibility = "Show a complete minimal host: check the ABI version, configure from {PROJECT}_* environment variables, create a handle, exercise one loan, free everything and exit 0/1."
+must_contain = [
+    "one main.c per example, using only <{project}_core.h>",
+    "a version check first and a status check after every call",
+    "a single forward goto cleanup, the one goto the whole C tree allows",
+]
+must_not_contain = [
+    "a second implementation of a verb, a test helper, or an include of c/src/ or c/tests/",
+    "a literal credential, path, phone number, member card number or other PII",
+    "persistence, a network call of its own, or printing user-content payloads beyond what the example demonstrates",
+]
+
+[toolchain]
+folders = ["c/CMakeLists.txt", "c/toolchain/", "c/.clang-format", "c/.gitignore", "c/.clang-tidy (deferred)"]
+responsibility = "Build, flags, formatter and ignore rules only. The files declare no C type or function and include nothing, so the dependency table has no row for them."
+must_not_contain = ["a C declaration", "a library of its own", "a hidden build (CMake never runs cargo)"]
+
+# ============================================================
+# WHAT NEVER BELONGS IN c/ AT ALL
+# ============================================================
+
+[never_in_c]
+business_rules = "No business rule, policy constant, money-safety decision, consent decision or task classification. Those live in the sdk (and contracts/); the ABI carries their outcome."
+orchestration = "No use-case flow, retry, scheduling or composition. shared-cabi-presentation converts and delegates; the sdk orchestrates."
+model_knowledge = "No prompt, provider, model, token, temperature or vendor knowledge. The deny-list is _cross_target model-opacity [grep_patterns]; c-lib adds only the C scan roots and keeps no word list."
+wire_knowledge = "No HTTP path, wire DTO, JSON envelope or backend name. A wire value reaches a host only as a vocabulary struct or an event defined in shared-cabi-presentation."
+persistence = "No database, file, cache or preference access. The sdk owns the encrypted store."
+network = "No socket, HTTP, WebSocket or gRPC client. rust-sdk is the one client of the backend (monorepo-layout [forbidden_edges] c_to_backend)."
+secrets = "No key, token, credential value or endpoint. security-privacy [secret_patterns] and [pii_patterns] scan the committed tree."
+third_party_c = "No vendored C, no third-party header, no linked library except the hosted libc for tests/examples and libm for native hot paths."
+
+# ============================================================
+# DIRECTION OF DEPENDENCIES (the short form; layer-dependencies.toml is the table)
+# ============================================================
+
+[layer_interactions]
+arrows = "examples → abi + lib{project}_core; verification/abi_tests → abi + lib{project}_core + tests/support; verification/unit_tests → native/{feature} + native/common + tests/support (deferred); verification/fuzz → native/{feature} + native/common + fuzz/support (deferred); native/{feature} → native/common (deferred); native/common → acyclic intra-common DAG + libc subset (deferred); abi → <stdint.h> <stddef.h> <stdbool.h> only."
+no_outward_edge = "No layer includes a header of a layer to its right, and no layer includes a sibling feature. A helper two features need moves to common only when the second feature needs it (organization/shared-vs-modules.toml)."
+
+# ============================================================
+# QUICK CHECK: WHERE DOES THIS CODE GO?
+# ============================================================
+
+[quick_check]
+question = "Where does this code go?"
+check = """
+1. Does it declare a type, a function, a callback or a constant that a host sees? -> abi, authored in
+   shared-cabi-presentation; never hand-write c/include/.
+2. Does it compute on caller-owned bytes or state with no I/O? -> native (deferred; it needs an
+   admission record first, organization/hot-path-admission.toml).
+3. Does it check something the contract promises? -> verification, using only the public header or a
+   feature's FFI header.
+4. Does it show a host how to call the ABI? -> examples, public header only.
+5. Does it build, format or configure the tree? -> the toolchain pseudo-layer.
+6. Does it decide a business rule, talk to the network, persist, log or name a model? -> NOT in c/.
+   It belongs to shared-cabi-presentation' Rust, the sdk, contracts/ or the backend.
+
+✅ abi: a typedef and a #define rendered by cbindgen from shared-cabi-presentation
+✅ native: a pure frame transform over caller-owned spans and state (after admission)
+✅ verification: a test that calls the header and asserts a status
+✅ examples: a host that checks the version, creates the core and frees it
+❌ abi: a helper .c, a first-party #include, a hand edit of the generated header
+❌ native: malloc, a global buffer, a file, a log, a policy constant
+❌ verification: a production function that a test happens to call
+❌ examples: a second implementation of a verb, or a test harness include
+❌ anywhere in c/: a provider name, a prompt, an order/customer example, a secret or real PII
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ abi: a declaration only, generated from shared-cabi-presentation; cbindgen writes the file. */
+typedef struct {c_prefix}_core_t {c_prefix}_core_t;
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_start_run(
+    {c_prefix}_core_t *core, {c_prefix}_str_t goal_json,
+    {c_prefix}_id_t *out_correlation_id);
+
+/* ✅ verification: the test includes the header under test and the harness, and checks a status. */
+#include <{project}_core.h>
+
+#include "{c_prefix}_test.h"
+
+static void test_start_run_null_pointer(void) {
+    {c_prefix}_str_t absent_goal = {0};
+    {c_prefix}_id_t absent_out = {0};
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER,
+                             {c_prefix}_core_start_run(NULL, absent_goal, &absent_out));
+}
+
+/* ✅ examples: a host uses the public header and frees every handle on every path. */
+int main(void) {
+    if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) {
+        return 1;
+    }
+    return 0;
+}
+
+/* ❌ abi: the generated header is never edited by hand and carries no logic. */
+static int cached_status = 0;          /* a mutable global; not a declaration of the contract */
+/* ❌ verification: a test must not define a production verb. */
+{c_prefix}_status_t {c_prefix}_core_start_run(
+    {c_prefix}_core_t *core, {c_prefix}_str_t goal_json,
+    {c_prefix}_id_t *out_correlation_id) { ... }
+
+/* ❌ examples: an example never reaches the native layer or the harness. */
+#include "common/{c_prefix}_native_span.h"
+#include "{c_prefix}_test.h"
+
+/* ❌ anywhere: a business rule does not live in C. */
+/* the daily transfer cap is 25000 minor units */
+'''

@@ -1,0 +1,441 @@
+# ============================================================
+# CODE STRUCTURE: relay/codec
+# ============================================================
+# The Swift shape of the relay's one encoder and decoder (watchos-app.md section 4.2, section 7.3):
+# metadata, formatting, template, attributes, properties, methods, concurrency, imports, the
+# comment reference, the limits and a complete commented output example.
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 2.4, section 4.2,
+# section 7.3, section 8; .code-generation-config/stack/watchos-app/folder-structures/relay/
+# codec.toml and design-rules/_cross_cutting/relay-contract.toml; D18, D19; performance [budgets].
+# Depth reference: stack/swift-app/code-structures/swift/core/_template/preferences/contracts.toml.
+
+# Design rule: .code-generation-config/stack/watchos-app/design-rules/relay/codec.toml
+[metadata]
+category = "codec"
+layer = "relay"
+description = """
+`RelayCodec` encodes and decodes `Data`, enforces the 16 KiB envelope cap before it decodes, turns
+an unknown enum raw value into `.unknown` and reports a malformed envelope as
+`RelayError.malformed(kind:)`. `RelayError` is the layer's one error type: malformed, tooLarge,
+versionMismatch, unsupportedKind and unreachable. The codec imports Foundation only, so the widget
+can link it without WatchConnectivity. It touches no file, no session and no clock: it is a pure
+function over `Data`.
+"""
+swift_type = "struct and an error enum"
+file_pattern = "RelayCodec.swift and RelayError.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+
+[template]
+access = "public"
+name_pattern = "RelayCodec, RelayError"
+mutability = "immutable"
+body = """
+public struct RelayCodec: Sendable {
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    private struct RelayVersionProbe: Decodable {
+        let contractVersion: UInt32
+        let kind: RelayKind
+
+        private enum CodingKeys: String, CodingKey {
+            case contractVersion = "contract_version"
+            case kind
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            contractVersion = try fields.decode(UInt32.self, forKey: .contractVersion)
+            kind = (try? fields.decode(RelayKind.self, forKey: .kind)) ?? .unknown
+        }
+    }
+
+    public init() {
+        decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+    }
+
+    public func decode(_ data: Data) throws -> RelayEnvelope {
+        guard data.count <= RelayContract.maxEnvelopeBytes else {
+            throw RelayError.tooLarge(actualBytes: data.count)
+        }
+        guard let probe = try? decoder.decode(RelayVersionProbe.self, from: data) else {
+            throw RelayError.malformed(kind: .unknown)
+        }
+        guard probe.contractVersion == RelayContract.contractVersion else {
+            throw RelayError.versionMismatch(found: probe.contractVersion)
+        }
+        do {
+            return try decoder.decode(RelayEnvelope.self, from: data)
+        } catch {
+            throw RelayError.malformed(kind: probe.kind)
+        }
+    }
+
+    public func encode(_ envelope: RelayEnvelope) throws -> Data {
+        let data = try encoder.encode(envelope)
+        guard data.count <= RelayContract.maxEnvelopeBytes else {
+            throw RelayError.tooLarge(actualBytes: data.count)
+        }
+        return data
+    }
+}
+
+public enum RelayError: Error, Sendable, Equatable {
+    case malformed(kind: RelayKind)
+    case tooLarge(actualBytes: Int)
+    case versionMismatch(found: UInt32)
+    case unsupportedKind(RelayKind)
+    case unreachable
+
+    public var code: String {
+        switch self {
+        case .malformed, .versionMismatch, .unsupportedKind: "PROTOCOL_UNSUPPORTED"
+        case .tooLarge: "PAYLOAD_TOO_LARGE"
+        case .unreachable: "OFFLINE"
+        }
+    }
+
+    public var isRetryable: Bool {
+        switch self {
+        case .unreachable: true
+        case .malformed, .tooLarge, .versionMismatch, .unsupportedKind: false
+        }
+    }
+}
+
+public extension Error {
+    var code: String { (self as? RelayError)?.code ?? "INTERNAL" }
+    var isRetryable: Bool { (self as? RelayError)?.isRetryable ?? false }
+}
+"""
+notes = """
+The codec is one struct with one decoder and one encoder, built in `init` with ISO 8601 dates and
+sorted keys. `decode` checks the byte count first, reads `contract_version` through the private
+`RelayVersionProbe`, refuses a version the watch does not know, and only then decodes the envelope:
+a too-large payload is refused before it is decoded, and an unknown version decodes no body.
+
+`RelayError` is the layer's one error type and carries the facts the shell needs: the declared kind,
+the actual size, the found version. It is `Equatable`, so a test compares a thrown case with
+`#expect(throws:)`, and it exposes the registry `code` and the one `isRetryable` read; the
+`Error` extension gives a non-relay failure the `INTERNAL` code and no retry. It is not a
+user-facing text and has no localised description; `ErrorMessageMapper` maps it in the UI.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable"]
+notes = """
+Foundation's JSONDecoder and JSONEncoder are Sendable. The codec keeps them private so callers
+cannot change its wire-format configuration. The error is `Sendable` and `Equatable` because the shell passes it
+across an isolation boundary and a test compares a thrown case.
+
+No `@MainActor`: the codec is called off the actor by the session client. No `@unchecked Sendable`:
+the decoder is confined to the value.
+"""
+
+[properties]
+visibility = "the decoder and the encoder are private let"
+dates = "ISO 8601 on both sides; the fixture uses the same spelling"
+keys = "stable field names on decode; sorted keys on encode, so two encodings compare byte for byte"
+state = "none: the codec is a value and holds no cache"
+notes = """
+The codec holds the two coders and nothing else. It never holds the last envelope, a correlation id
+or a pending action: those are WatchAppState's. The decoder is created once per codec, so a decode
+does not build a coder per delivery.
+"""
+
+[methods]
+constructor = "init() builds the one decoder and encoder with ISO 8601 and sorted keys"
+
+[[methods.common]]
+name = "decode"
+signature = "public func decode(_ data: Data) throws -> RelayEnvelope"
+returns = "RelayEnvelope"
+notes = """
+Checks the cap, reads and checks `contract_version` through `RelayVersionProbe`, then decodes the
+envelope once and returns it. A structural failure or an absent version is `malformed(kind:)`; an
+oversized payload is `tooLarge(actualBytes:)`; a version other than 1 is `versionMismatch(found:)`
+and no body is decoded. An unknown enum raw value never reaches this throw: the enum decodes it to
+`.unknown`.
+"""
+
+[[methods.common]]
+name = "encode"
+signature = "public func encode(_ envelope: RelayEnvelope) throws -> Data"
+returns = "Data"
+notes = "encodes once and refuses to produce a payload over the cap"
+
+[[methods.common]]
+name = "code"
+signature = "public var code: String"
+returns = "String"
+notes = "RelayError's registry code: PROTOCOL_UNSUPPORTED, PAYLOAD_TOO_LARGE or OFFLINE; the Error extension returns INTERNAL for any other error"
+
+[[methods.common]]
+name = "isRetryable"
+signature = "public var isRetryable: Bool"
+returns = "Bool"
+notes = "true only for an unreachable transport; a malformed, oversized or version-mismatched envelope is terminal"
+
+[limits]
+envelope = "16 KiB (RelayContract.maxEnvelopeBytes); refused before decode and before send"
+label = "64 characters (RelayContract.maxLabelCharacters); the phone enforces it, the watch displays at most"
+pending = "5 items (RelayContract.maxPendingApprovals); the list renders at most five"
+reply_timeout = "10 seconds (RelayContract.replyTimeout); a late reply is ignored and the action is not re-sent"
+no_second_cap = "the codec reads the caps from RelayContract; a literal is a finding"
+
+[unknown]
+enums = "every relay enum decodes an unrecognised raw value to .unknown; the codec never throws for it"
+kind = "an unknown kind is ignored after the version check; the shell logs the correlation id and no payload"
+malformed = "a structurally broken envelope is `malformed(kind: .unknown)` when it declared no kind"
+ui = "the UI renders an unknown case with the generic text, never a dropped value"
+
+[concurrency]
+isolation = "no actor: a pure function over Data"
+cancellation = "none: a decode is synchronous"
+sendable = "the codec and the error are Sendable"
+notes = """
+The session client calls `decode` on its delegate queue and hands the `Sendable` envelope to the
+main actor. The codec never starts a task and never awaits.
+"""
+
+[imports]
+ordering = "Foundation is the only import in both files."
+reasoning = """
+The codec is the reason the widget can link the relay without WatchConnectivity: the layer is pure
+Foundation. A logging import here would make the codec a second logger; a file import would make
+it a second store.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+foundation = "import Foundation only: Data, JSONDecoder, JSONEncoder and Date"
+forbidden = "no WatchConnectivity, no WidgetKit, no SwiftUI, no OSLog and no file access"
+
+[documentation]
+comment_structure_ref = "comment-structures/relay/"
+use_comment_structure = true
+elements = ["file", "struct", "enum", "method", "case", "extension", "property"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Conformances (Sendable and why the coders are private)",
+    "Isolation (the actor that calls it and the queue the value crosses)",
+    "Limits (one entry per cap the codec enforces)",
+    "Unknown Handling (the .unknown rule and the malformed case)",
+]
+notes = """
+The struct header carries `Conformances`, `Isolation`, `Limits` and `Unknown Handling`; the error
+enum carries `Cases` with one entry per case. `Limits` names the four caps and their contract
+constants, so a call-site literal is visible as a defect. The file header carries the stakeholder
+block.
+"""
+
+[shape]
+responsibility = "encode and decode one envelope within the contract's limits"
+collaborators = "RelayContract, RelayEnvelope and RelayError"
+forbidden = "a second decoder, a file, a session, a logger and a literal cap"
+state = "one decoder and one encoder, both private"
+error_handling = "malformed, tooLarge, versionMismatch, unsupportedKind and unreachable"
+test_double = "none: the codec is tested directly against the fixture"
+
+[testing]
+unit = "{Project}WatchRelayTests decodes every kind, round-trips every body and asserts the caps"
+snapshot = "none"
+architecture = "FirewallTests asserts Foundation is the only import"
+review = "a literal cap or a second decoder is a finding"
+
+[verification]
+architecture_test = "{Project}WatchArchitectureTests FirewallTests and RelayAccessTests"
+script = "check-boundaries.sh asserts the layer imports no session framework"
+review = "a codec that decodes twice or throws on an unknown enum value is a blocking finding"
+
+[test_expectations]
+files = ["RelayCodecTests covers every kind and every error", "RelayVersionTests asserts the refusal"]
+unit = "a 16 KiB + 1 payload throws tooLarge before decode; version 2 throws versionMismatch"
+review = "every error case has a test"
+
+[edge_cases]
+oversized = "a payload one byte over the cap is refused before decoding"
+version = "a version the watch does not know decodes nothing and shows the contractMismatch gate"
+unknown = "an unrecognised status, decision or outcome decodes to .unknown, never a throw"
+malformed = "a missing body key is malformed; the shell logs the correlation id if it decoded one"
+dates = "a non-ISO 8601 date is malformed, not a silently defaulted Date"
+empty = "an empty Data is malformed, not an empty envelope"
+
+[examples]
+excerpt_note = "Multi-declaration excerpts show collaborating types together. Apply the element comment template and stakeholder include to each emitted declaration."
+output_example = """
+//
+// # Relay Codec and Error
+// The relay's one encoder and decoder, and the layer's one error type.
+//
+// ## Provides
+// - `RelayCodec`: the 16 KiB-capped encode and decode over Data
+// - `RelayError`: malformed, tooLarge, versionMismatch, unsupportedKind and unreachable
+//
+// ## Related Files
+// - `RelayContract.swift`: the version and the caps
+// - `RelayEnvelope.swift`: the value the codec produces
+//
+// ## Architecture Layer: Relay
+// ## Bounded Context: relay
+// ## Swift Package: {Project}WatchRelay
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import Foundation
+
+/// The relay's one encoder and decoder.
+///
+/// Purpose: Turns `Data` into a validated `RelayEnvelope` and back. The cap is checked before a
+/// decode and before a send, the version is read through a private probe and refused before any
+/// body decodes, and an unknown enum raw value is already `.unknown` by the time the value is
+/// returned. The codec is pure: it reads no file, starts no task and logs nothing.
+///
+/// Conformances: `Sendable`; the two coders are private and never escape the value.
+///
+/// Isolation: none; the session client calls it off the actor and hands the value on.
+///
+/// Limits: 16 KiB envelope, 64-character label, five pending items and a ten-second reply timeout,
+/// all read from `RelayContract`.
+///
+/// Unknown Handling: an unrecognised kind, status, decision or outcome is `.unknown`.
+/// A structurally malformed envelope throws `malformed(kind:)`.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+public struct RelayCodec: Sendable {
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    private struct RelayVersionProbe: Decodable {
+        let contractVersion: UInt32
+        let kind: RelayKind
+
+        private enum CodingKeys: String, CodingKey {
+            case contractVersion = "contract_version"
+            case kind
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            contractVersion = try fields.decode(UInt32.self, forKey: .contractVersion)
+            kind = (try? fields.decode(RelayKind.self, forKey: .kind)) ?? .unknown
+        }
+    }
+
+    /// Builds the one ISO 8601 coder pair.
+    public init() {
+        decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+    }
+
+    /// Decodes one envelope, refusing an oversized payload and an unknown version before the body.
+    public func decode(_ data: Data) throws -> RelayEnvelope {
+        guard data.count <= RelayContract.maxEnvelopeBytes else {
+            throw RelayError.tooLarge(actualBytes: data.count)
+        }
+        guard let probe = try? decoder.decode(RelayVersionProbe.self, from: data) else {
+            throw RelayError.malformed(kind: .unknown)
+        }
+        guard probe.contractVersion == RelayContract.contractVersion else {
+            throw RelayError.versionMismatch(found: probe.contractVersion)
+        }
+        do {
+            return try decoder.decode(RelayEnvelope.self, from: data)
+        } catch {
+            throw RelayError.malformed(kind: probe.kind)
+        }
+    }
+
+    /// Encodes one envelope and refuses to produce a payload over the cap.
+    public func encode(_ envelope: RelayEnvelope) throws -> Data {
+        let data = try encoder.encode(envelope)
+        guard data.count <= RelayContract.maxEnvelopeBytes else {
+            throw RelayError.tooLarge(actualBytes: data.count)
+        }
+        return data
+    }
+}
+
+/// The relay layer's one error type.
+///
+/// Purpose: Carries the facts the shell needs to choose a gate or a message: the declared kind, the
+/// actual size, the found version or the kind the watch does not support. It is not a user-facing
+/// text; `ErrorMessageMapper` maps it in the UI.
+///
+/// Cases: `malformed(kind:)`, `tooLarge(actualBytes:)`, `versionMismatch(found:)`,
+/// `unsupportedKind(_:)` and `unreachable`.
+///
+/// Codes: the registry code and the one retryable read; a test compares a thrown case.
+///
+/// Stability: `Sendable` and `Equatable`; a new case is a shell switch change, not a new stringly
+/// code.
+public enum RelayError: Error, Sendable, Equatable {
+    case malformed(kind: RelayKind)
+    case tooLarge(actualBytes: Int)
+    case versionMismatch(found: UInt32)
+    case unsupportedKind(RelayKind)
+    case unreachable
+
+    /// The registry code this failure carries; the codec invents no code.
+    public var code: String {
+        switch self {
+        case .malformed, .versionMismatch, .unsupportedKind: "PROTOCOL_UNSUPPORTED"
+        case .tooLarge: "PAYLOAD_TOO_LARGE"
+        case .unreachable: "OFFLINE"
+        }
+    }
+
+    /// True only for a transport failure the caller may retry.
+    public var isRetryable: Bool {
+        switch self {
+        case .unreachable: true
+        case .malformed, .tooLarge, .versionMismatch, .unsupportedKind: false
+        }
+    }
+}
+
+/// The UI's one code and retry read for an error of any type.
+public extension Error {
+    var code: String { (self as? RelayError)?.code ?? "INTERNAL" }
+    var isRetryable: Bool { (self as? RelayError)?.isRetryable ?? false }
+}
+"""

@@ -1,0 +1,235 @@
+# ============================================================
+# CROSS-CUTTING RULE: Redaction handoff and the security boundary
+# ============================================================
+# Applies to: ALL LAYERS
+
+[metadata]
+rule_id = "redaction-handoff"
+category = "security"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "The worker is inside the redaction boundary: it holds call data for the live session only and hands it on signed"
+description = """
+The worker sits inside the backend's redaction boundary (L-111, redaction.toml point 2). It does
+not redact, because redaction is the backend's, and it must never be the place a transcript is
+stored, shown or logged. Its whole obligation is custody: hold the live session's audio and
+transcript in memory, hand the transcript segments to the backend over a signed webhook, and drop
+them when the session ends.
+
+Everything that makes that custody safe is in this rule: no persistence, no log, no second
+destination, one signed path out, secrets only from {PROJECT}_* keys, in-region endpoints only (D15).
+"""
+
+# ============================================================
+# CUSTODY — what may hold call data, and for how long
+# ============================================================
+
+[custody]
+in_memory_only = "Transcript segments travel only through MediaSessionService's per-session bounded in-memory asyncio.Queue (TRANSCRIPT_QUEUE_SIZE), and audio frames stay strictly in-flight inside infrastructure/telephony/ — never stored on the frozen MediaSession record. Nothing writes them to a file, a database, a cache, a temporary directory, a fixture or a test snapshot."
+lifetime = "They live only for the live media session and are dropped when it ends: on a stop the per-session transcript queue is drained up to RELAY_DRAIN_SECONDS and cleared, the relay task is cancelled, and any remaining segments are dropped — leaving only the payload-free terminal MediaSession (identifiers, state and timestamps) in SessionRegistry's bounded terminal memory (MAX_REMEMBERED_TERMINAL_SESSIONS). There is no resume-from-disk path."
+buffer_bounds = "Every buffer has a size bound from a code constant (a frame buffer, a segment queue), and the bound applies while the data is read, never after it was held whole. The transcript queue is application/sessions/transcript.py TRANSCRIPT_QUEUE_SIZE; a full queue applies backpressure to the speech reader rather than growing or dropping silently. The read that feeds it is bounded too: the HTTP owner streams each transcript batch within HTTP_MAX_RESPONSE_BYTES, and the speech adapter refuses a batch of more than SPEECH_BATCH_MAX_LINES lines whole, with SpeechRefusedError, before any line is decoded or queued. An unbounded buffer is a defect: it is both a memory risk and a longer custody window (L-127)."
+one_custodian = "The session service owns the buffers. No adapter keeps a copy after returning; the speech adapter returns a result and holds no field of audio or transcript."
+residency = "Audio leaves the worker only toward an in-region speech or telephony endpoint, and a transcript only toward the backend. A cross-border host is a start-up failure (the in-region validator raises ValueError, D15)."
+no_third_destination = "No analytics, crash-reporting, logging or telemetry destination may receive audio or a transcript — the worker has none of those SDKs anyway (external-dependencies.toml [banned])."
+
+# ============================================================
+# THE ONE PATH OUT — signed webhooks
+# ============================================================
+
+[signed_handoff]
+# L-121: THIS IS THE ONE PLACE THE SIGNING SCHEME IS STATED. Every other file cites this block
+# instead of restating the message, its order or its separator.
+transport = "L-92: HTTP control in from the backend, HMAC-signed webhooks out to the backend. Both directions use the one scheme below (L-120, L-121)."
+canonical_message = "METHOD + \"\\n\" + PATH + \"\\n\" + TIMESTAMP + \"\\n\" + DELIVERY_ID + \"\\n\" + BODY, concatenated in that order. PATH is the FULL request URI path, scope included and query excluded. For a worker webhook it is exactly WEBHOOK_PATH_* (the backend's SCOPE_HOOKS_MEDIA_WORKER + PATH_HOOK_*), because {PROJECT}_BACKEND_BASE_URL must have no path and Settings refuses one (L-126(6)); for a backend control call it is the concrete CONTROL_PATH_* with every template segment substituted (a stop signs /internal/worker/media-sessions/<the session_id start returned>, never the literal {session_id}). TIMESTAMP is unix seconds as sent in HEADER_SIGNATURE_TIMESTAMP. DELIVERY_ID is HEADER_DELIVERY_ID. BODY is the exact bytes sent, empty for a bodiless call. One function, in infrastructure/signing/, builds these bytes for the worker's webhook signer and its control-call verifier. The backend calls the same construction, never a relative PATH_HOOK_* or an unsubstituted template."
+canonical_payload = "The signed BODY is the exact request body the worker sends (a canonical JSON serialisation built once in infrastructure/signing/), never a re-serialisation on the other side. The backend re-signs the received bytes, not a parsed body."
+headers = "HEADER_SIGNATURE (hex HMAC-SHA256), HEADER_SIGNATURE_TIMESTAMP (unix seconds), HEADER_DELIVERY_ID and HEADER_CORRELATION_ID; all four from constants/worker_contract.py. A control call also carries HEADER_PROTOCOL_VERSION. The delivery id is inside the signed message, so a forged id is rejected."
+algorithm = "HMAC-SHA256, hex-encoded (HMAC_ALGORITHM = sha256). The receiver rebuilds the canonical message from the request it received and compares with hmac.compare_digest, never `==`."
+delivery_id = "One delivery id is minted per event or control call and reused on every retry of that same delivery; a retry never mints a new id. The backend de-duplicates a webhook retry on HEADER_DELIVERY_ID, so a retry is applied once, and it keeps each seen delivery id until its newest accepted timestamp plus SIGNATURE_TOLERANCE_SECONDS, so no attempt's signature can be replayed after the id expires (L-135). The worker keeps no replay cache for control calls (L-124): a retried start is idempotent by call_id and a retried stop by session_id. The worker webhook sender mints its id once per _post; the backend's control client mints one per start, stop or health call and reuses it across attempts."
+replay_window = "The timestamp is part of the signed message and SIGNATURE_TOLERANCE_SECONDS = 300 bounds its skew, with the same constant on both sides. A stale or future call is refused before any session work. A webhook retry re-signs with a fresh timestamp (L-135), so the signature never ages past the tolerance while the delivery id stays the same."
+secret_source = "The webhook signing secret comes from {PROJECT}_WORKER_WEBHOOK_SECRET through Settings.worker_webhook_secret (configuration/env.toml); it is a SecretStr, it is never logged, never written to a file, never echoed in an error, and never baked into an image. The control channel uses a separate {PROJECT}_WORKER_CONTROL_SECRET through Settings.worker_control_secret, so one direction never authenticates with the other's key."
+constant_time = "A comparison of a signature is `hmac.compare_digest` over the two encoded byte strings, never `==`; a non-ASCII or malformed value returns False instead of raising."
+failure = "A refused webhook is retried with the budget of [signed_handoff.retry_budget] (L-126(4)(5), L-135): a 5xx, a 429 and a transport error are retried, while any other 4xx is not. After the last attempt a lifecycle webhook is logged and dropped and never fails the start or the stop; a transcript webhook raises its typed PortError. A transcript is never buffered to disk while retries are pending."
+retry_budget = "A webhook gets up to 8 attempts. Its waits grow exponentially from 0.5 s (0.5, 1, 2, 4, 8, 8 and 8 s), each wait capped at 8 s, with jitter, so the budget is about 31 s in total (L-135). Each attempt re-signs the same body with a fresh HEADER_SIGNATURE_TIMESTAMP and the same HEADER_DELIVERY_ID, so the signature never ages past SIGNATURE_TOLERANCE_SECONDS and the backend de-duplicates the retry. The backend keeps each seen delivery id until its newest accepted timestamp plus SIGNATURE_TOLERANCE_SECONDS, so no attempt's signature can be replayed after the id expires."
+canonical_vector_test = "Both sides keep one test over [signed_handoff.canonical_vector], never a second vector: workers/{worker_package}/tests/contract/test_signing_vector.py::test_sign_request_matches_the_fixed_vector and the backend's media-worker signing-vector test. Each asserts the hex exactly, so a changed byte or field order fails it."
+
+[signed_handoff.canonical_vector]
+# L-121: THE ONE FIXED CROSS-LANGUAGE VECTOR. Both implementations sign exactly these values and
+# compare the hex; neither side invents a second vector or changes a field order.
+secret = "test-webhook-secret"
+method = "POST"
+path = "/hooks/media-worker/transcript-segment"
+timestamp = 1700000000
+delivery_id = "delivery-0001"
+body = '{"call_id":"call-0001","is_final":true,"session_id":"session-0001","step_index":0,"text":"invented text"}'
+signature_hex = "248efecd82c1d2d041347197d259b693c75dcb65227f67f93f1178e8679cbc39"
+
+[control_handoff]
+rule = "L-120: the backend signs every control call; the worker verifies before any session work and answers 401 WORKER_CONTROL_UNAUTHENTICATED on failure."
+signed_fields = "The control call uses the one canonical message of [signed_handoff] (L-121): METHOD, the full request PATH, TIMESTAMP, DELIVERY_ID and the exact BODY. The worker rebuilds it from the request it received with the same signing function and never re-serialises the body."
+headers = "HEADER_SIGNATURE, HEADER_SIGNATURE_TIMESTAMP, HEADER_DELIVERY_ID, HEADER_CORRELATION_ID and HEADER_PROTOCOL_VERSION from constants/worker_contract.py."
+skew = "SIGNATURE_TOLERANCE_SECONDS = 300 bounds the timestamp; a stale or future call is refused with the same 401 before the route body runs."
+protocol = "The control-call dependency verify_control_call checks HEADER_PROTOCOL_VERSION against WORKER_PROTOCOL_VERSION after the signature and answers 503 WORKER_PROTOCOL_MISMATCH before the route body runs. It then validates HEADER_CORRELATION_ID and answers 422 WORKER_REQUEST_INVALID for a malformed one (L-127(3)). The health route sits behind the same dependency, so a version mismatch is never answered with 200."
+secret_source = "The control secret is {PROJECT}_WORKER_CONTROL_SECRET through Settings.worker_control_secret, a SecretStr. It is a second key, never the webhook key, and it never reaches a log line, a file or an error message."
+constant_time = "The comparison is hmac.compare_digest, never `==`."
+
+# ============================================================
+# WHAT THE WORKER DOES NOT DO
+# ============================================================
+
+[not_the_workers_job]
+redaction = "It does not detect or mask personal data. Redaction point 2 runs in the backend on what the worker sends; a local half-implementation would give two sources of truth."
+decision = "It does not call a model, ask a model to summarise, or decide anything about the call (L-111). It relays audio and transcripts."
+identity = "It authenticates no end user and mints no token; the backend controls the call session. The worker verifies only that a control call arrives on its own authenticated channel."
+pii_storage = "It stores no phone number beyond the live session, and a phone number never reaches a log, a metric or an error message."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Grep workers/{worker_package}/src/ for file and persistence writes: open(...), Path.write_text,
+   write_bytes, pickle, sqlite3, a database driver, a cache client, shutil, tempfile, a logging
+   FileHandler. Each hit is a finding unless it is the settings/secret-free start-up read.
+2. Grep for a second outbound destination: any URL other than the backend webhook base and the
+   in-region speech and telephony hosts, and any telemetry or analytics call. One more upstream
+   is permitted and only this one: the render adapter's per-render egress proxy dials the
+   backend-checked IP and port of the render it serves (checked_address, or the URL's own IP
+   literal, with the checked port; organization/server-tools.toml [egress_proxy] upstream) on its
+   browser's behalf. It carries no call data and is not a destination of the worker's own, so
+   ordinary worker HTTP still reaches the three hosts above and nothing else.
+3. Grep for `os.environ`, `getenv` and a literal secret: the only reader of configuration is
+   Settings, the value is a SecretStr, and no secret appears in a log call, an error message or a
+   default. The one other read is child_environment() in infrastructure/config/settings.py,
+   which copies the fixed CHILD_ENV_NAMES allow-list only, so no secret reaches the render
+   helper, its driver, its browser or the OCR CLI.
+4. Grep for `==` on a signature and for a missing timestamp check in the signing module.
+5. Grep tests/ for a captured audio buffer, a transcript fixture or a recorded provider body
+   committed to the repository.
+6. Report file:line for each finding.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does call data leave this line of code, and only through the signed path?"
+check = """
+✅ the transcript segment is in a bounded in-memory queue owned by the session service (TRANSCRIPT_QUEUE_SIZE)
+✅ the segment leaves as a signed webhook body, retried with backoff, then dropped
+✅ the signing secret is Settings.worker_webhook_secret (a SecretStr) read from its {PROJECT}_* key
+✅ the message is METHOD\nPATH\nTIMESTAMP\nDELIVERY_ID\nBODY with the full request path
+✅ a malformed correlation id is refused with 422 before any session work (L-127(3))
+✅ the signature is hmac.compare_digest over the encoded bytes, a non-ASCII or malformed digest is False, and SIGNATURE_TOLERANCE_SECONDS = 300
+✅ tests/contract/test_signing_vector.py signs [signed_handoff.canonical_vector] and matches its fixed hex, the same values the backend signing-vector test uses
+✅ one delivery id is minted per event or control call and reused on every retry, which re-signs with a fresh timestamp (L-135)
+✅ the session's buffers are cleared and its task cancelled on stop
+✅ a provider base URL is validated as in-region at start-up
+❌ open("transcript.jsonl", "a").write(segment.text)
+❌ sqlite3 / a database driver / a cache client anywhere
+❌ logger.debug(segment.text) or extra={"transcript": segment.text}
+❌ a third endpoint receiving the audio (an analytics host, a debug collector)
+❌ HMAC_SECRET = "..." in constants or in a committed .env file
+❌ if received_signature == expected_signature:
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+"""The worker's one HMAC-SHA256 signing and verification surface (L-121)."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+
+from {worker_package}.constants.worker_contract import (
+    HMAC_ALGORITHM,
+    SIGNATURE_TOLERANCE_SECONDS,
+)
+
+
+def canonical_message(
+    *, method: str, path: str, timestamp: int, delivery_id: str, body: bytes
+) -> bytes:
+    r"""Return METHOD\nPATH\nTIMESTAMP\nDELIVERY_ID\nBODY (L-121)."""
+    return b"\n".join(
+        (
+            method.encode("utf-8"),
+            path.encode("utf-8"),
+            str(timestamp).encode("utf-8"),
+            delivery_id.encode("utf-8"),
+            body,
+        )
+    )
+
+
+def sign_request(
+    secret: str, *, method: str, path: str, timestamp: int, delivery_id: str, body: bytes
+) -> str:
+    """Return the hex HMAC over the one canonical message; both directions call this."""
+    message = canonical_message(
+        method=method, path=path, timestamp=timestamp, delivery_id=delivery_id, body=body
+    )
+    return hmac.new(secret.encode("utf-8"), message, getattr(hashlib, HMAC_ALGORITHM)).hexdigest()
+
+
+def verify_signature(
+    secret: str,
+    *,
+    received: str,
+    method: str,
+    path: str,
+    timestamp: int,
+    delivery_id: str,
+    body: bytes,
+    now: int,
+) -> bool:
+    """Rebuild the message from the request and compare in constant time."""
+    if abs(now - timestamp) > SIGNATURE_TOLERANCE_SECONDS:
+        return False
+    expected = sign_request(
+        secret, method=method, path=path, timestamp=timestamp, delivery_id=delivery_id, body=body
+    )
+    # Compare the encoded bytes: a non-ASCII or malformed header is False, never a TypeError.
+    return hmac.compare_digest(expected.encode("utf-8"), received.encode("utf-8"))
+'''
+
+incorrect = '''
+❌ custody broken: the transcript is persisted and logged
+with open("transcript.jsonl", "a") as sink:
+    sink.write(segment.text + "\\n")
+logger.info("segment", extra={"transcript": segment.text})
+
+❌ a secret in code, compared with ==
+HMAC_SECRET = "shared-with-backend"
+if received_signature == expected_signature:
+    accept()
+
+❌ a second destination for the audio, outside the region
+await client.post("https://debug-collector.example/audio", content=frame)
+
+❌ an unbounded buffer, kept after the session ends
+self._all_segments.append(segment)   # never cleared
+'''
+
+[cross_cutting]
+inherit_from = [
+  "../layer-dependencies.toml",
+  "../constants-placement.toml",
+  "../observability/logging.toml",
+  "../configuration/env.toml",
+]
+must_read = [
+  "../organization/worker-contract.toml",
+  "../error-handling/errors.toml",
+  "../../../../_cross_target/design-rules/security/redaction.toml",
+  "../../../../_cross_target/design-rules/security/security-privacy.toml",
+]

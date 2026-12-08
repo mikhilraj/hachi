@@ -1,0 +1,498 @@
+# ============================================================
+# PATTERNS: BUILDER
+# ============================================================
+# Hand-written builders for the device types that have 4+ fields, optional
+# fields and a rule to check before they exist.
+
+[metadata]
+rule_id = "builder-pattern"
+category = "patterns"
+severity = "warning"
+applies_to = "sdk/crates/**/domain/ (value objects and aggregates with complex construction)"
+version = "1.0.0"
+description = "When and how to use the Builder pattern in the sdk"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]
+
+[rule]
+name = "Builder Pattern"
+description = """
+Builders are hand-written and live beside the type they build. Use one when a type has four or
+more fields, when several fields are optional, or when construction has a rule to check. The
+builder's fields are private, every setter consumes self and returns Self, and build() returns
+Result<T, {Aggregate}Error> with all validation in build(). The derive_builder crate is not
+used: it cannot run domain validation, cannot express a required sequence and cannot hold a
+device rule.
+"""
+
+# ============================================================
+# WHEN
+# ============================================================
+[when_to_use]
+use_builder_when = """
+✅ The type has 4+ fields.
+✅ Many fields are optional (a grid may have no labels; a budget may have no per-step cap).
+✅ Construction requires validation (caps, ranges, the [api] MAX_* bounds).
+✅ Construction has multiple steps (a budget is composed per run, then per step).
+✅ Default values make sense for some fields (BackoffPolicy's jitter and cap).
+✅ The type is a public domain value that users construct in tests.
+"""
+
+do_not_use_when = """
+❌ Simple types with 1-3 required fields: use a constructor.
+❌ All fields are required and have no defaults: a constructor is clearer.
+❌ Construction is trivial with no validation: a struct literal inside the crate is enough.
+❌ The type is an aggregate whose constructor already takes its invariants: call the constructor.
+"""
+
+[implementation_patterns]
+step_budget = """
+// crates/circulation/domain/src/models/value_objects/step_limits.rs
+use shared_api_domain::constants::MAX_WAIT_MS;
+use shared_kernel_domain::Timestamp;
+use shared_screen_domain::constants::DEVICE_MAX_STEPS_PER_RUN;
+
+use crate::errors::StepLimitsError;
+
+/// How many steps one run may take, and how long it may take them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepLimits {
+    total_steps: u32,
+    remaining_steps: u32,
+    per_step_timeout_ms: u32,
+    run_deadline: Option<Timestamp>,
+}
+
+/// Builder for StepLimits: total_steps and per_step_timeout_ms are required.
+#[derive(Debug, Clone, Default)]
+pub struct StepLimitsBuilder {
+    total_steps: Option<u32>,
+    per_step_timeout_ms: Option<u32>,
+    run_deadline: Option<Timestamp>,
+}
+
+impl StepLimitsBuilder {
+    /// A builder with no cap set; build() rejects it.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the run's step cap (1..=DEVICE_MAX_STEPS_PER_RUN).
+    pub fn with_total_steps(mut self, total: u32) -> Self {
+        self.total_steps = Some(total);
+        self
+    }
+
+    /// Sets the per-step deadline in milliseconds (1..=MAX_WAIT_MS, imported).
+    pub fn with_per_step_timeout_ms(mut self, timeout_ms: u32) -> Self {
+        self.per_step_timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// Binds the run to a wall-clock deadline, if the task has one.
+    pub fn with_run_deadline(mut self, deadline: Timestamp) -> Self {
+        self.run_deadline = Some(deadline);
+        self
+    }
+
+    /// Validates every cap and returns the budget, or the aggregate's typed error.
+    pub fn build(self) -> Result<StepLimits, StepLimitsError> {
+        let total = self.total_steps.ok_or(StepLimitsError::BudgetMissingStepCap)?;
+        let timeout_ms = self
+            .per_step_timeout_ms
+            .ok_or(StepLimitsError::BudgetMissingStepTimeout)?;
+
+        if total == 0 || total > DEVICE_MAX_STEPS_PER_RUN {
+            return Err(StepLimitsError::BudgetStepCapOutOfRange {
+                requested: total,
+                max: DEVICE_MAX_STEPS_PER_RUN,
+            });
+        }
+        if timeout_ms == 0 || timeout_ms > MAX_WAIT_MS {
+            return Err(StepLimitsError::BudgetStepTimeoutOutOfRange {
+                requested: timeout_ms,
+                max: MAX_WAIT_MS,
+            });
+        }
+
+        Ok(StepLimits {
+            total_steps: total,
+            remaining_steps: total,
+            per_step_timeout_ms: timeout_ms,
+            run_deadline: self.run_deadline,
+        })
+    }
+}
+"""
+
+grid_spec = """
+// crates/shared/screen/domain/src/models/value_objects/grid_spec.rs
+use crate::errors::GridSpecError;
+
+/// The screenshot grid: 5x7 cells by default, labels optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridSpec {
+    columns: u8,
+    rows: u8,
+    cell_width_px: u16,
+    cell_height_px: u16,
+    labels: bool,
+}
+
+/// Builder for GridSpec; the only optional field is `labels`.
+#[derive(Debug, Clone)]
+pub struct GridSpecBuilder {
+    columns: u8,
+    rows: u8,
+    cell_width_px: u16,
+    cell_height_px: u16,
+    labels: bool,
+}
+
+impl GridSpecBuilder {
+    /// A 5x7 grid over the given cell size, labels off.
+    pub fn new(cell_width_px: u16, cell_height_px: u16) -> Self {
+        Self {
+            columns: 5,
+            rows: 7,
+            cell_width_px,
+            cell_height_px,
+            labels: false,
+        }
+    }
+
+    /// Sets the grid shape; both dimensions are checked in build().
+    pub fn with_shape(mut self, columns: u8, rows: u8) -> Self {
+        self.columns = columns;
+        self.rows = rows;
+        self
+    }
+
+    /// Draws the 5x7 glyph labels into each cell.
+    pub fn with_labels(mut self) -> Self {
+        self.labels = true;
+        self
+    }
+
+    /// Checks that the grid covers a positive area and is not degenerate.
+    pub fn build(self) -> Result<GridSpec, GridSpecError> {
+        if self.columns == 0 || self.rows == 0 {
+            return Err(GridSpecError::DegenerateGrid {
+                columns: self.columns,
+                rows: self.rows,
+            });
+        }
+        if self.cell_width_px == 0 || self.cell_height_px == 0 {
+            return Err(GridSpecError::ZeroCell {
+                width: self.cell_width_px,
+                height: self.cell_height_px,
+            });
+        }
+        let max_columns = 8;
+        let max_rows = 12;
+        if self.columns > max_columns || self.rows > max_rows {
+            return Err(GridSpecError::GridTooLarge {
+                columns: self.columns,
+                rows: self.rows,
+            });
+        }
+        Ok(GridSpec {
+            columns: self.columns,
+            rows: self.rows,
+            cell_width_px: self.cell_width_px,
+            cell_height_px: self.cell_height_px,
+            labels: self.labels,
+        })
+    }
+}
+"""
+
+backoff_policy = """
+// crates/replication/domain/src/models/value_objects/backoff_policy.rs
+use crate::errors::OfflineQueueError;
+
+/// Exponential backoff for the upload flush: base, cap and jitter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffPolicy {
+    base_ms: u32,
+    cap_ms: u32,
+    jitter_per_mille: u16,
+    max_attempts: u8,
+}
+
+impl BackoffPolicy {
+    /// Builds a policy from the two constants bootstrap validated; use the builder for any other
+    /// value, because it checks base <= cap and the jitter and attempt bounds.
+    pub fn new(base_ms: u32, cap_ms: u32) -> Self {
+        Self {
+            base_ms,
+            cap_ms,
+            jitter_per_mille: 250,
+            max_attempts: 8,
+        }
+    }
+
+    /// Returns the deterministic floor of the delay. The base doubles per attempt, up to
+    /// max_attempts, and is capped at cap_ms before applying the jitter reduction. Each
+    /// arithmetic step saturates or is checked, so a large attempt count cannot wrap.
+    pub fn delay_for(&self, attempt: u32) -> std::time::Duration {
+        let shift = attempt.min(u32::from(self.max_attempts));
+        let capped = 1_u32
+            .checked_shl(shift)
+            .map_or(u32::MAX, |factor| self.base_ms.saturating_mul(factor))
+            .min(self.cap_ms);
+        let kept_per_mille = 1_000_u64.saturating_sub(u64::from(self.jitter_per_mille));
+        let floor = u64::from(capped)
+            .saturating_mul(kept_per_mille)
+            .checked_div(1_000)
+            .unwrap_or(0);
+        std::time::Duration::from_millis(floor)
+    }
+}
+
+/// Builder for BackoffPolicy; base_ms is the one required field.
+#[derive(Debug, Clone)]
+pub struct BackoffPolicyBuilder {
+    base_ms: Option<u32>,
+    cap_ms: Option<u32>,
+    jitter_per_mille: Option<u16>,
+    max_attempts: Option<u8>,
+}
+
+impl Default for BackoffPolicyBuilder {
+    fn default() -> Self {
+        Self {
+            base_ms: None,
+            cap_ms: Some(crate::constants::BACKOFF_CAP_MS),
+            jitter_per_mille: Some(250),
+            max_attempts: Some(8),
+        }
+    }
+}
+
+impl BackoffPolicyBuilder {
+    /// A builder with the sdk defaults for cap, jitter and attempts.
+    pub fn new() -> Self { Self::default() }
+
+    /// Sets the first retry delay in milliseconds.
+    pub fn with_base_ms(mut self, base_ms: u32) -> Self {
+        self.base_ms = Some(base_ms);
+        self
+    }
+
+    /// Sets the ceiling every backoff delay is clamped to.
+    pub fn with_cap_ms(mut self, cap_ms: u32) -> Self {
+        self.cap_ms = Some(cap_ms);
+        self
+    }
+
+    /// Sets the jitter as per mille of the delay (0..=1000).
+    pub fn with_jitter_per_mille(mut self, jitter: u16) -> Self {
+        self.jitter_per_mille = Some(jitter);
+        self
+    }
+
+    /// Sets the number of attempts before the item is evicted or left failed.
+    pub fn with_max_attempts(mut self, attempts: u8) -> Self {
+        self.max_attempts = Some(attempts);
+        self
+    }
+
+    /// Checks base <= cap, jitter <= 1000 and a non-zero attempt count.
+    pub fn build(self) -> Result<BackoffPolicy, OfflineQueueError> {
+        let base_ms = self.base_ms.ok_or(OfflineQueueError::BackoffMissingBase)?;
+        let cap_ms = self.cap_ms.unwrap_or(crate::constants::BACKOFF_CAP_MS);
+        let jitter = self.jitter_per_mille.unwrap_or(250);
+        let attempts = self.max_attempts.unwrap_or(8);
+
+        if base_ms == 0 {
+            return Err(OfflineQueueError::BackoffZeroBase);
+        }
+        if cap_ms < base_ms {
+            return Err(OfflineQueueError::BackoffCapBelowBase { base_ms, cap_ms });
+        }
+        if jitter > 1_000 {
+            return Err(OfflineQueueError::BackoffJitterOutOfRange { jitter });
+        }
+        if attempts == 0 {
+            return Err(OfflineQueueError::BackoffNoAttempts);
+        }
+        Ok(BackoffPolicy { base_ms, cap_ms, jitter_per_mille: jitter, max_attempts: attempts })
+    }
+}
+"""
+
+# ============================================================
+# BEST PRACTICES
+# ============================================================
+[best_practices]
+builder_location = """
+✅ The builder lives in the SAME file as the type it builds.
+✅ The builder has the same visibility as the type.
+✅ The builder is public only when public construction is intended; otherwise it stays private
+   to the crate and its constructor is the only entry point.
+"""
+
+method_naming = """
+Builder setters use prefixes to distinguish them from getters:
+
+✅ with_X() for a single value: .with_total_steps(12), .with_labels()
+✅ add_X() for appending to a collection: .add_step(step)
+❌ X() for a simple field (it collides with getter naming)
+❌ set_X() (not idiomatic in Rust)
+"""
+
+consuming_self = """
+✅ Builder methods consume self:
+
+pub fn with_total_steps(mut self, total: u32) -> Self {
+    self.total_steps = Some(total);
+    self
+}
+
+Benefit: chaining, and a partially built value cannot be reused by mistake.
+"""
+
+private_fields = """
+✅ Every builder field is private. A public field would let a caller bypass build() and with
+it every check.
+"""
+
+validation_in_build = """
+✅ All validation happens in build(), not in the setters, so errors are reported at one point
+and a caller may set fields in any sequence.
+✅ build() returns Result<T, {Aggregate}Error>; it never returns T for a fallible type.
+✅ Required fields are Option<T> in the builder and become T only after the check.
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+[anti_patterns]
+mutable_reference = """
+❌ Builder methods taking &mut self break chaining and leave a partially built value alive:
+
+impl StepLimitsBuilder {
+    pub fn with_total_steps(&mut self, total: u32) { self.total_steps = Some(total); }
+}
+
+✅ Take self and return Self.
+"""
+
+no_validation = """
+❌ build() that cannot fail:
+
+pub fn build(self) -> StepLimits {
+    StepLimits { total_steps: self.total_steps.unwrap_or(0), /* ... */ }
+}
+
+✅ build() -> Result<StepLimits, StepLimitsError> and check the caps.
+"""
+
+builder_for_simple = """
+❌ A builder for a newtype:
+
+impl RouteIdBuilder { }   // overkill: RouteId::from_bytes(bytes) is the constructor
+
+✅ Constructor or from_bytes for 1-3 required fields.
+"""
+
+derive_builder = """
+❌ use derive_builder::Builder;
+❌ #[derive(Builder)]
+
+The derive cannot:
+- run the device cap checks in build();
+- enforce base <= cap for a backoff;
+- hold a domain rule in the domain crate.
+✅ Hand-write the builder beside the type.
+"""
+
+public_fields = """
+❌ pub struct StepLimits { pub total_steps: u32, /* ... */ }
+
+✅ Keep the fields private and expose read-only accessors:
+
+impl StepLimits {
+    pub fn total_steps(&self) -> u32 { self.total_steps }
+    pub fn remaining_steps(&self) -> u32 { self.remaining_steps }
+}
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ Does the type have 4+ fields, optional fields or a construction rule?
+✅ Is the builder hand-written, in the same file as the type?
+✅ Are the builder fields private?
+✅ Does every setter consume self and return Self?
+✅ Are the required fields Option<T> in the builder and checked in build()?
+✅ Does build() return Result<T, {Aggregate}Error> with every rule checked?
+✅ Is there no derive_builder and no derive macro for the builder?
+✅ Is the builder used only where a constructor would be less clear?
+"""
+
+[examples]
+correct = """
+✅ crates/circulation/domain/src/models/value_objects/step_limits.rs
+
+let budget = StepLimitsBuilder::new()
+    .with_total_steps(crate::constants::DEFAULT_STEP_BUDGET)
+    .with_per_step_timeout_ms(1_500)
+    .with_run_deadline(task.deadline())
+    .build()?;                       // StepLimitsError on a cap violation
+
+✅ crates/replication/domain/src/models/value_objects/backoff_policy.rs
+
+let policy = BackoffPolicyBuilder::new()
+    .with_base_ms(crate::constants::BACKOFF_BASE_MS)
+    .with_cap_ms(15 * 60 * 1_000)
+    .with_jitter_per_mille(250)
+    .build()?;                       // OfflineQueueError on cap < base
+
+✅ The wiring builds the policy once and injects it into the flush actor:
+
+let backoff = BackoffPolicyBuilder::new()
+    .with_base_ms(BACKOFF_BASE_MS)
+    .build()?;
+let actor = UploadFlushActor::new(queue, gateways, backoff, token);
+"""
+
+wrong = """
+❌ A public-field constructor that skips the checks:
+
+pub struct StepLimits {
+    pub total_steps: u32,      // ❌ anyone sets 0 or 10_000
+    pub per_step_timeout_ms: u32,
+}
+
+❌ A builder whose build() cannot fail:
+
+let budget = StepLimitsBuilder::new().build();   // ❌ no Result, no cap check
+
+❌ A derive:
+
+#[derive(Builder)]
+pub struct BackoffPolicy { /* ... */ }           // ❌ no rule, no typed error
+
+❌ Setters on &mut self:
+
+let mut b = StepLimitsBuilder::new();
+b.with_total_steps(12);                          // ❌ no chaining, partial state alive
+"""
+
+[local_notes]
+sdk_use = """
+The source model's builder rule is kept and illustrated with three value objects: StepLimits
+(the run's composed limits), GridSpec (vision) and BackoffPolicy (sync). Each build() returns the owning
+aggregate's typed error, except GridSpec, a value object with its own GridSpecError because it
+is built and used entirely inside one crate. derive_builder is banned as in the source model;
+the sdk adds that a builder must never read the clock or mint an id: those arrive as
+parameters, exactly as the newtype rule requires.
+"""

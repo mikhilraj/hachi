@@ -1,0 +1,92 @@
+# ============================================================
+# DESIGN RULE: Vulkan instance and device
+# ============================================================
+# Applies to: vulkan-infrastructure renderer/ and vk/instance.rs, vk/device.rs (graphics.md §4.2, §12.1).
+# The loader is loaded at run time, the API floor is 1.1, and one device and one queue serve
+# graphics, compute and present.
+# Source: graphics.md §12.1, §12.2; design-rules/vulkan/device-loss.toml.
+
+[metadata]
+rule_id = "instance-device"
+layer = "vulkan"
+category = "vulkan"
+severity = "error"
+applies_to = ["renderer"]
+version = "1.0.0"
+
+[rule]
+name = "Load the loader at run time, pick the first device at API 1.1 or later, and use one queue"
+description = """
+ash::Entry::load() loads the Vulkan loader at run time; no Vulkan symbol is linked or called before
+a surface exists, and a missing loader is UNSUPPORTED, not a crash. The instance is API 1.1 with
+VK_KHR_surface and VK_KHR_android_surface, plus VK_EXT_debug_utils in debug. The physical device is
+the first that reports API >= 1.1, VK_KHR_swapchain and a queue family with GRAPHICS and present
+support for the surface; an integrated GPU is preferred when several exist. One logical device and
+one queue serve graphics, compute and present. No optional feature is required; timestamps enable
+GPU timing when present.
+"""
+
+[loader]
+runtime = "ash::Entry::load(); the loaded feature, never a link against libvulkan.so"
+missing = "a missing loader is GraphicsStatus::UNSUPPORTED, and GraphicsAvailability reports Unsupported(MissingVulkan)"
+no_global = "The entry and instance are owned by the session and destroyed with it; no static, no lazy global and no call from a static initialiser"
+
+[instance]
+api = "VK_API_VERSION_1_1; the floor every 64-bit device launched on Android 10 or later supports (minimum API 30)"
+extensions = "VK_KHR_surface, VK_KHR_android_surface; VK_EXT_debug_utils only when the debug-validation feature is on"
+layers = "the validation layer only in a debug build with the feature enabled (§12.5); release passes no layer"
+application_info = "the application name is the {Project} token value the host passes, never a literal; the engine name is {project}_graphics"
+create = "vkCreateInstance is called once per session and its instance is an RAII owner (vk/teardown.rs)"
+
+[device]
+selection = "first physical device with API >= 1.1, VK_KHR_swapchain and a queue family supporting GRAPHICS and present for the surface"
+integrated_first = "when several devices qualify, prefer VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU"
+deny_list = "an empty hook in availability() for known-bad drivers at launch; a non-empty entry needs its own issue"
+queue = "one queue of a family with GRAPHICS, COMPUTE and present; a family without compute is never selected (Vulkan 1.1 guarantees one with graphics and compute when graphics is supported)"
+features = "no optional feature is required; timestampPeriod and timestampComputeAndGraphics enable GPU timing when present, and FrameStats reports None when they are absent"
+limits = "RendererCaps.max_storage_buffer_bytes, max_workgroup_invocations and max_workgroups_per_dimension come from the device limits; the core splits a job over them (§10.3)"
+destroy = "the device is destroyed after every child object and before the instance, in vk/teardown.rs"
+
+[enforcement]
+xtask = "cargo xtask check fails an ash name outside this crate and a link against libvulkan.so (no [link] attribute and no build script)"
+validation = "debug runs create the instance with VK_EXT_debug_utils and the validation layer; a message fails the androidTest suite (§12.5)"
+goldens = "the offscreen path exercises instance and device creation on the Linux host with no surface (§15.2)"
+
+[quick_check]
+check = """
+- Is the loader loaded at run time, with a missing one reported as Unsupported?
+- Is the instance API 1.1 with the two surface extensions, and debug utils only in debug?
+- Is the physical device the first with 1.1, swapchain and a graphics+present queue family?
+- Is there one device and one queue with graphics, compute and present?
+- Are timestamps optional, with FrameStats reporting None when absent?
+- Is the deny-list hook empty at launch?
+"""
+
+[example]
+code = '''
+// SAFETY: loads the platform Vulkan loader dynamically at run time without linking libvulkan.so.
+let entry = unsafe { ash::Entry::load() }.map_err(|_| VulkanError::Loader)?;
+// SAFETY: the entry outlives the instance, which is an RAII owner destroyed in teardown.rs.
+let instance = unsafe { entry.create_instance(&instance_info, None) }?;
+let (physical, queue_family) = pick_device(&instance, &surface, &config.deny_list)?;
+// SAFETY: physical belongs to instance, device_info names a valid queue family, and the returned
+// device is owned by teardown.rs.
+let device = unsafe { instance.create_device(physical, &device_info, None) }?;
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §12.1 and §12.2",
+  "design-rules/vulkan/swapchain.toml",
+  "design-rules/vulkan/device-loss.toml",
+]
+do = [
+  "load the loader at run time and report a missing one as Unsupported",
+  "select the first qualifying device and one queue for graphics, compute and present",
+  "take the caps from the device limits",
+]
+never = [
+  "link or call a Vulkan symbol before a session exists",
+  "select a queue family without compute",
+  "require an optional device feature at launch",
+]

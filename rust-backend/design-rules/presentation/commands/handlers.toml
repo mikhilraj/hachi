@@ -1,0 +1,111 @@
+# ============================================================
+# DESIGN RULE: Command-Line Handlers
+# ============================================================
+# Path: crates/{module}/presentation/src/commands/handlers/
+# Shared path: crates/shared/{module}/presentation/src/commands/handlers/
+# Files: {command_name}_cli_handler.rs -> {CommandName}CliHandler
+
+[metadata]
+rule_id = "cli-handlers"
+layer = "presentation"
+category = "commands"
+subcategory = "handlers"
+
+[cross_cutting]
+inherit_from = ["../_presentation_layer_rules.toml"]
+
+[handler_rules]
+thin_handlers = "Convert args -> delegate to the application -> print the result. The command-line twin of a controller: no business rules, no loop over domain data except to print it"
+one_per_command = "One {CommandName}CliHandler per command in commands/handlers/{command_name}_cli_handler.rs, re-exported from commands/handlers/mod.rs. {command_name} is the args' command name (list_loans -> ListLoansArgs, ListLoansCliHandler). The CliHandler suffix keeps it apart from the application's {HandlerName}Handler of the same use case (lending_application::...::CancelLoansHandler vs lending_presentation::commands::handlers::CancelLoansCliHandler), so the composition root can import both without aliases"
+inject_services = "Holds the application services / use-case contracts it calls (Arc<{ApplicationService}> or a generic bounded by the application's use-case trait), the port printers its use cases report through (commands/printers port_printers) and, for a long-running command, the cancellation contract. All of them are handed out READY-BUILT by the composition root: {Module}Wiring::{command_name}_cli_handler() in src/server/{module}_wiring.rs. A handler never constructs an application service, an adapter, a port printer or a runtime"
+run_signature = "One entry point: pub async fn run<W: Write>(&self, args: {CommandName}Args, out: W) -> Result<(), CliError> (a sync fn when nothing awaits). out is the result stream (the binary passes std::io::stdout(), tests a Vec<u8>); a handler that prints warnings also takes the error stream (err: E)"
+flow = "Read the terminal options (args.jsonl, args.yes) -> build the result printer(s) over out -> args.into_command()? / into_query()? -> call the application service(s) with ? -> hand each result to a printer -> Ok(()). ? converts Vec<ValidationError> / ValidationError / ApplicationError through CliError's From impls, which own the exit-code mapping"
+output_only_through_printers = "Results, progress and warnings are written by commands/printers; the error line is written by CliError::into_exit_code in the binary. No println!, eprintln! or print! in a handler"
+input_only_through_readers = "stdin (prompts, REPL lines, confirmations, piped input) is read through commands/readers; a REPL handler loops reader -> use case -> printer until the reader is exhausted or the run is cancelled"
+cancellation = "A command that can run long holds the cancellation contract from the wiring (the binary arms the shutdown token with the Ctrl-C / SIGTERM watcher of src/bootstrap/serve.rs and passes it to {Module}Wiring::for_command, which builds the contract over it). The handler passes it to the use case, and after the use case returns it asks the contract whether the run was cancelled. This check is the ONLY way to CliError::Interrupted (exit 130); ApplicationError has no cancellation variant and From<ApplicationError> never produces Interrupted. Ok(result): print the result first (what was done before the signal is never discarded), then return Err(CliError::Interrupted) if the signal tripped, else Ok(()). Err(error): Err(CliError::Interrupted) if the signal tripped (the failure is the cancellation's consequence), else Err(error.into())"
+no_process_control = "No std::process::exit, no runtime building, no signal handlers, no logging set-up and no environment variables: those belong to the binary and the composition root's bootstrap/ phases"
+choices_are_use_cases = "When choosing WHICH use case to call needs a condition on domain state (e.g. reuse the active session, else create one), that choice is an application use case: move it into the application layer and call it"
+several_use_cases = "A handler may call several use cases of its own module, and shared contracts; it never names another module's crates (modules meet through crates/shared/* contracts)"
+
+[quick_check]
+check = """
+✅ Just args -> application -> printer (convert, delegate, print)?
+✅ Services, port printers and cancellation contract injected ready-built by {Module}Wiring (src/server/{module}_wiring.rs)?
+✅ run(&self, args, out) -> Result<(), CliError>, converting with ? (no manual exit codes)?
+✅ Output only through printers, input only through readers, no println!/eprintln!?
+✅ No process::exit, runtime, signals, logging set-up or environment variables?
+✅ Interrupted only from the cancellation check after the use case, and only after printing what was done?
+"""
+
+[example]
+code = """
+// crates/lending/presentation/src/commands/handlers/list_loans_cli_handler.rs
+use std::io::Write;
+use std::sync::Arc;
+
+use lending_application::orchestration::services::LoanApplicationService;
+
+use crate::commands::args::ListLoansArgs;
+use crate::commands::errors::CliError;
+use crate::commands::printers::LoanPrinter;
+
+pub struct ListLoansCliHandler {
+    service: Arc<LoanApplicationService>,
+}
+
+impl ListLoansCliHandler {
+    pub fn new(service: Arc<LoanApplicationService>) -> Self {
+        Self { service }
+    }
+
+    pub async fn run<W: Write>(&self, args: ListLoansArgs, out: W) -> Result<(), CliError> {
+        let mut printer = if args.jsonl {
+            LoanPrinter::jsonl(out)
+        } else {
+            LoanPrinter::plain(out)
+        };
+        // ✅ Convert (Vec<ValidationError> -> exit 2)
+        let query = args.into_query()?;
+        // ✅ Delegate (ApplicationError -> CliError)
+        let page = self.service.list_loans(query).await?;
+        for loan in &page.loans {
+            printer.print(loan); // ✅ Print (plain text or JSON lines)
+        }
+        printer.finish(page.loans.len());
+        Ok(())
+    }
+}
+
+// src/bin/list_loans.rs - the binary stays thin: parse, start, wire, run, exit
+#[shared_async_infrastructure::tokio::main(crate = "shared_async_infrastructure::tokio")]
+async fn main() -> ExitCode {
+    // 1. parse (--help exits 0, a usage error 2)
+    let args = match ListLoansArgs::parse(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(error) => return error.into_exit_code(),
+    };
+    // 2. start: install logging over the log filter alone (no server configuration, so no
+    //    database is configured twice) and start the Ctrl-C / SIGTERM watcher, which returns the
+    //    token the signal cancels
+    if let Err(error) = bootstrap::observability::init_for_command() {
+        return CliError::Startup(error.to_string()).into_exit_code();
+    }
+    let shutdown = bootstrap::serve::cancel_on_signal();
+    // 3. wire: plain values from the command line (list_loans names no --config, so the wiring
+    //    reads and validates the database environment) + the shutdown token; a wiring failure
+    //    converts through From<LoanWiringError> for CliError (Config 2, Database 1)
+    let wiring = match LoanWiring::for_command(None, shutdown).await {
+        Ok(wiring) => wiring,
+        Err(error) => return CliError::from(error).into_exit_code(),
+    };
+    // 4. run, 5. exit
+    match wiring
+        .list_loans_cli_handler()
+        .run(args, std::io::stdout())
+        .await
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => error.into_exit_code(),
+    }
+}
+"""

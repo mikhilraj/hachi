@@ -1,0 +1,2143 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::path::{Component, Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::cache::resolve_stack;
+use crate::dir::{Dir, EntryKind};
+use crate::error::{HachiError, Result};
+use crate::gates::{GateOutput, run_named_gate};
+use crate::pin::{
+    ResolutionMode, ResolvedStack, discover_repo_root, read_text_capped, stack_version_in_md,
+};
+
+const ARBITER: &str = "_cross_target";
+
+/// Per-file safety cap (2 MiB) when reading TOML/markdown files in query tools.
+const MAX_QUERY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Combined cap (8 MiB) on the text one tool call gathers: every file content, name, summary,
+/// identifier and diagnostic read or built for its result, charged as it is gathered. Each file
+/// is already capped at `MAX_QUERY_FILE_BYTES`; this bounds what several files, listings and
+/// warnings add up to.
+pub const MAX_QUERY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Summary of one `[[modules]]` row from `product/product.toml`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModuleSummary {
+    pub name: String,
+    pub target: String,
+    pub phase: String,
+    pub layers: Vec<String>,
+    pub exports: Option<bool>,
+    pub features: Vec<String>,
+    /// Stack role names the row fills (`permission-module`, `device-module`, `surface-module`).
+    pub roles: Vec<String>,
+}
+
+/// Optional identity summary from `config/project.toml`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectIdentitySummary {
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+    pub env_prefix: Option<String>,
+    pub c_prefix: Option<String>,
+}
+
+/// Response payload for `hachi_project_context`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectContext {
+    pub repo_root: String,
+    pub resolution_mode: ResolutionMode,
+    pub pinned_version: String,
+    pub stack_version: Option<String>,
+    pub repo_url: Option<String>,
+    pub sha256: Option<String>,
+    pub stack_root: String,
+    pub active_targets: Vec<String>,
+    pub reading_order: Vec<String>,
+    pub modules: Vec<ModuleSummary>,
+    pub identity: Option<ProjectIdentitySummary>,
+    pub warnings: Vec<String>,
+}
+
+/// One rule entry returned by `hachi_list_rules`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleSummary {
+    pub target: String,
+    pub source: String,
+    pub rule_id: String,
+    pub category: String,
+    pub severity: String,
+    pub version: String,
+    pub name: String,
+    pub path: String,
+    pub binds_active_targets: Option<Vec<String>>,
+    pub has_product_override: bool,
+}
+
+/// Response payload for `hachi_list_rules`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleListResponse {
+    pub pinned_version: String,
+    pub active_targets: Vec<String>,
+    pub filter_target: Option<String>,
+    pub filter_category: Option<String>,
+    pub total: usize,
+    pub rules: Vec<RuleSummary>,
+}
+
+/// Cross-target precedence note attached to `hachi_get_rule`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossTargetPrecedenceNote {
+    pub rule_id: String,
+    pub path: String,
+    pub name: String,
+    pub category: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inner_scope_exclusions: Vec<String>,
+}
+
+/// Product override file content when present under `product/overrides/<target>/`.
+#[derive(Debug, Clone, Serialize)]
+pub struct OverrideDocument {
+    pub path: String,
+    pub content: String,
+}
+
+/// Response payload for `hachi_get_rule`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleDetailResponse {
+    pub pinned_version: String,
+    pub target: String,
+    pub source: String,
+    pub rule_id: String,
+    pub category: String,
+    pub severity: String,
+    pub path: String,
+    pub content: String,
+    pub precedence_note: String,
+    pub binding_cross_target_rules: Vec<CrossTargetPrecedenceNote>,
+    pub product_override: Option<OverrideDocument>,
+}
+
+/// One folder-structure document returned by `hachi_get_folder_structure`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderStructureDoc {
+    pub source: String,
+    pub path: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub content: String,
+    pub product_override: Option<OverrideDocument>,
+}
+
+/// Response payload for `hachi_get_folder_structure`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderStructureResponse {
+    pub pinned_version: String,
+    pub target: String,
+    pub category: Option<String>,
+    pub available_files: Vec<String>,
+    pub module_file_rules_l148: String,
+    pub documents: Vec<FolderStructureDoc>,
+}
+
+/// Response payload for `hachi_get_template`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateResponse {
+    pub pinned_version: String,
+    pub target: String,
+    pub source: Option<String>,
+    pub requested_path: String,
+    pub resolved_path: Option<String>,
+    pub content: Option<String>,
+    pub product_override: Option<OverrideDocument>,
+    pub available_templates: Option<Vec<String>>,
+}
+
+/// One compliance prompt or product compliance document.
+#[derive(Debug, Clone, Serialize)]
+pub struct ComplianceDoc {
+    pub source: String,
+    pub path: String,
+    pub content: String,
+}
+
+/// Response payload for `hachi_get_compliance_checklist`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ComplianceChecklistResponse {
+    pub pinned_version: String,
+    pub target: String,
+    pub documents: Vec<ComplianceDoc>,
+}
+
+/// The running size of what one tool call gathers, refused once it passes
+/// `MAX_QUERY_RESPONSE_BYTES`.
+struct ResponseBudget {
+    used: u64,
+}
+
+impl ResponseBudget {
+    fn new() -> Self {
+        Self { used: 0 }
+    }
+
+    /// Count `bytes` more toward the result.
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.used = self
+            .used
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        if self.used > MAX_QUERY_RESPONSE_BYTES {
+            return Err(HachiError::InvalidArgument(format!(
+                "the result would exceed the {MAX_QUERY_RESPONSE_BYTES}-byte limit for one tool call; narrow the request (for example with `category`, one `rule_id` or one template `path`)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_all<'a>(&mut self, texts: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        texts
+            .into_iter()
+            .try_for_each(|text| self.charge(text.len()))
+    }
+}
+
+/// A stack or consumer configuration root (`stack_root` / `app_root`) that query reads stay in.
+///
+/// The root directory is opened once, from its parent and without following a symlink, and held;
+/// for a cached pin it is the very `stack/` directory whose digest was verified (see
+/// [`crate::cache::CacheLease`]). Every read walks its relative path one component at a time from
+/// that handle, and every listing enumerates each directory through its own handle (see
+/// [`Dir`]), so a directory on the path that is replaced by a symlink, or renamed, after the root
+/// was opened can never redirect a read or a listing outside the root. Off Unix the same walks
+/// go by path name (see [`crate::dir`]).
+struct QueryRoot {
+    dir: Dir,
+}
+
+impl QueryRoot {
+    /// Open `root`, refusing a symlink at the root itself.
+    fn open(root: &Path) -> Result<Self> {
+        Ok(Self {
+            dir: Dir::open(root)?,
+        })
+    }
+
+    /// Like [`QueryRoot::open`], but `Ok(None)` when `root` does not exist (an `app_root` without
+    /// `.code-generation-config/`, as when `HACHI_LOCAL_PATH` serves a bare repository).
+    fn open_optional(root: &Path) -> Result<Option<Self>> {
+        match fs::symlink_metadata(root) {
+            Ok(_) => Self::open(root).map(Some),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(HachiError::io(root, err)),
+        }
+    }
+
+    /// The root's path, for diagnostics.
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The regular file at `rel` with its length; `Ok(None)` when nothing, or something other
+    /// than a regular file, is there. A symlink anywhere on the path is refused.
+    fn open_file(&self, rel: &str) -> Result<Option<(File, u64)>> {
+        let normalized = normalize_relative_input(rel)?;
+        let parts = path_components(&normalized);
+        let Some((file_name, dirs)) = parts.split_last() else {
+            return Ok(None);
+        };
+        match self.dir.walk(dirs)? {
+            Some(parent) => parent.open_file(file_name),
+            None => Ok(None),
+        }
+    }
+
+    /// The text of the regular file at `rel` (at most `MAX_QUERY_FILE_BYTES`), or `Ok(None)` when
+    /// no regular file is there.
+    fn read_optional(&self, rel: &str) -> Result<Option<String>> {
+        let Some((file, len)) = self.open_file(rel)? else {
+            return Ok(None);
+        };
+        read_text_capped(file, len, &self.path().join(rel), MAX_QUERY_FILE_BYTES).map(Some)
+    }
+
+    /// The text of the regular file at `rel`, which must exist.
+    fn read(&self, rel: &str) -> Result<String> {
+        self.read_optional(rel)?.ok_or_else(|| {
+            HachiError::NotFound(format!(
+                "no regular file at '{rel}' under {}",
+                self.path().display()
+            ))
+        })
+    }
+
+    /// Whether a regular file is at `rel`.
+    fn has_file(&self, rel: &str) -> Result<bool> {
+        Ok(self.open_file(rel)?.is_some())
+    }
+
+    /// Whether `rel` is a directory, with no symlink on its path.
+    fn is_dir(&self, rel: &str) -> Result<bool> {
+        let normalized = normalize_relative_input(rel)?;
+        Ok(self.dir.walk(&path_components(&normalized))?.is_some())
+    }
+
+    /// Root-relative paths of the regular files below the directory `rel_dir`, in name order at
+    /// every level; none when the directory is missing. Every name is charged to `budget` as it
+    /// is gathered.
+    fn list_files(&self, rel_dir: &str, budget: &mut ResponseBudget) -> Result<Vec<String>> {
+        let normalized = normalize_relative_input(rel_dir)?;
+        let parts = path_components(&normalized);
+        let Some(dir) = self.dir.walk(&parts)? else {
+            return Ok(Vec::new());
+        };
+        let mut files = Vec::new();
+        collect_files(&dir, &parts.join("/"), budget, &mut files)?;
+        Ok(files)
+    }
+}
+
+/// The components of a validated relative path, without empty and `.` components.
+fn path_components(normalized: &str) -> Vec<&str> {
+    normalized
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect()
+}
+
+/// [`QueryRoot::list_files`] for an optional root.
+fn list_files_in(
+    root: Option<&QueryRoot>,
+    rel_dir: &str,
+    budget: &mut ResponseBudget,
+) -> Result<Vec<String>> {
+    match root {
+        Some(root) => root.list_files(rel_dir, budget),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Collect the root-relative paths of the regular files below the opened directory `dir` (whose
+/// own root-relative path is `rel_dir`), charging each to `budget` as it is gathered.
+///
+/// Every directory is listed through its own handle, in name order. Symlinks, special files,
+/// `.DS_Store`, `__pycache__` and names that are not UTF-8 (which a query cannot name) are
+/// skipped.
+fn collect_files(
+    dir: &Dir,
+    rel_dir: &str,
+    budget: &mut ResponseBudget,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let mut names: Vec<String> = dir
+        .entry_names()?
+        .into_iter()
+        .filter_map(|name| name.into_string().ok())
+        .filter(|name| name != ".DS_Store" && name != "__pycache__")
+        .collect();
+    names.sort();
+    for name in names {
+        let rel = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        match dir.kind(&name)? {
+            Some(EntryKind::Dir) => {
+                if let Some(sub) = dir.open_dir(&name)? {
+                    collect_files(&sub, &rel, budget, out)?;
+                }
+            }
+            Some(EntryKind::File) => {
+                budget.charge(rel.len())?;
+                out.push(rel);
+            }
+            Some(EntryKind::Symlink | EntryKind::Other) | None => {}
+        }
+    }
+    Ok(())
+}
+
+/// `rel` below the directory `dir` (with `dir/` removed).
+fn rel_below<'a>(rel: &'a str, dir: &str) -> &'a str {
+    rel.strip_prefix(dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(rel)
+}
+
+fn is_toml(rel: &str) -> bool {
+    Path::new(rel).extension().and_then(|e| e.to_str()) == Some("toml")
+}
+
+/// Validate a caller-supplied relative path string before prefixing any subdirectory.
+///
+/// The path keeps its exact spelling, surrounding whitespace included: trimming would silently
+/// turn `normal ` into its sibling `normal`.
+fn normalize_relative_input(rel: &str) -> Result<String> {
+    if rel.contains('\0') {
+        return Err(HachiError::PathEscape("path contains NUL byte".to_string()));
+    }
+    let normalized = rel.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() || normalized.starts_with('/') {
+        return Err(HachiError::PathEscape(format!(
+            "absolute path is not allowed: '{rel}'"
+        )));
+    }
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HachiError::PathEscape(format!(
+                    "path traversal is not allowed: '{rel}'"
+                )));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// Validate that a relative path stays strictly inside `root` with zero traversal or symlink escapes.
+///
+/// Always pass `stack_root` or `app_root` as `root` (never a potentially-symlinked child folder).
+pub fn safe_join_under(root: &Path, rel: &str) -> Result<PathBuf> {
+    let normalized_rel = normalize_relative_input(rel)?;
+    let rel_path = Path::new(&normalized_rel);
+
+    let root_meta = fs::symlink_metadata(root).map_err(|e| HachiError::io(root, e))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(HachiError::PathEscape(format!(
+            "symlink refused at root '{}'",
+            root.display()
+        )));
+    }
+    let canonical_root = fs::canonicalize(root).map_err(|e| HachiError::io(root, e))?;
+    let mut current = canonical_root.clone();
+    let mut missing_hit = false;
+
+    let normal_segments: Vec<&std::ffi::OsStr> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect();
+
+    for (idx, segment) in normal_segments.iter().enumerate() {
+        current.push(segment);
+        if missing_hit {
+            continue;
+        }
+        let has_more = idx + 1 < normal_segments.len();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(HachiError::PathEscape(format!(
+                        "symlink refused in path '{rel}'"
+                    )));
+                }
+                if has_more && !meta.is_dir() {
+                    // Any further segment below a non-directory cannot exist.
+                    missing_hit = true;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing_hit = true;
+            }
+            Err(err) => return Err(HachiError::io(&current, err)),
+        }
+    }
+
+    if !missing_hit && fs::symlink_metadata(&current).is_ok() {
+        let canonical = fs::canonicalize(&current).map_err(|e| HachiError::io(&current, e))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(HachiError::PathEscape(format!(
+                "resolved path '{}' leaves root '{}'",
+                canonical.display(),
+                canonical_root.display()
+            )));
+        }
+        Ok(canonical)
+    } else {
+        Ok(current)
+    }
+}
+
+fn resolve_repo_and_stack(repo_path: &Path, offline: bool) -> Result<ResolvedStack> {
+    if !repo_path.exists() {
+        return Err(HachiError::NotFound(format!(
+            "repo_path '{}' does not exist",
+            repo_path.display()
+        )));
+    }
+    let repo_root = discover_repo_root(repo_path)?;
+    resolve_stack(&repo_root, offline)
+}
+
+/// The resolved stack of a query with its two roots opened.
+struct QueryContext {
+    resolved: ResolvedStack,
+    stack: QueryRoot,
+    app: Option<QueryRoot>,
+}
+
+fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
+    let resolved = resolve_repo_and_stack(repo_path, offline)?;
+    // A cached pin is read through the very `stack/` directory its digest was verified on, while
+    // the resolution keeps the entry's shared lock.
+    let stack = match &resolved.cache_lease {
+        Some(lease) => QueryRoot {
+            dir: lease.stack_dir().try_clone()?,
+        },
+        None => QueryRoot::open(&resolved.stack_root)?,
+    };
+    let app = QueryRoot::open_optional(&resolved.app_root)?;
+    Ok(QueryContext {
+        resolved,
+        stack,
+        app,
+    })
+}
+
+/// Load active registry target IDs from `_cross_target/folder-structures/repo.toml [targets]`.
+fn load_registry_targets(stack: &QueryRoot) -> BTreeSet<String> {
+    let mut registered = BTreeSet::new();
+    registered.insert(ARBITER.to_string());
+    let Ok(text) = stack.read(&format!("{ARBITER}/folder-structures/repo.toml")) else {
+        return registered;
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+        return registered;
+    };
+    if let Some(tbl) = parsed.get("targets").and_then(|v| v.as_table()) {
+        for (id, row) in tbl {
+            let status = row
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("active");
+            if status == "active" {
+                registered.insert(id.clone());
+            }
+        }
+    }
+    registered
+}
+
+/// What `product/product.toml` scopes a query to.
+struct ProductScope {
+    active_targets: Vec<String>,
+    /// Filled only when asked for (see [`load_product_scope`]).
+    modules: Vec<ModuleSummary>,
+    warnings: Vec<String>,
+}
+
+/// Diagnostics gathered for one result: each distinct one once, charged as it is added.
+struct Warnings {
+    seen: HashSet<String>,
+    list: Vec<String>,
+}
+
+impl Warnings {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            list: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, budget: &mut ResponseBudget, warning: String) -> Result<()> {
+        if self.seen.contains(&warning) {
+            return Ok(());
+        }
+        budget.charge(warning.len())?;
+        self.seen.insert(warning.clone());
+        self.list.push(warning);
+        Ok(())
+    }
+}
+
+/// The active targets of `product/product.toml [targets] active` (always led by `_cross_target`),
+/// its `[[modules]]` rows when `with_modules`, and the warnings met on the way, all charged to
+/// `budget` as they are gathered. A repeated warning is reported once.
+fn load_product_scope(
+    ctx: &QueryContext,
+    with_modules: bool,
+    budget: &mut ResponseBudget,
+) -> Result<ProductScope> {
+    let mut warnings = Warnings::new();
+    let registered = load_registry_targets(&ctx.stack);
+    let mut active_set: Vec<String> = vec![ARBITER.to_string()];
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    seen.insert(ARBITER.to_string());
+    budget.charge(ARBITER.len())?;
+    let mut modules = Vec::new();
+
+    let product_rel = "product/product.toml";
+    let shown = ctx.app.as_ref().map_or_else(
+        || ctx.resolved.app_root.join(product_rel),
+        |app| app.path().join(product_rel),
+    );
+    let unscoped = |warnings: Warnings, active_targets: Vec<String>| ProductScope {
+        active_targets,
+        modules: Vec::new(),
+        warnings: warnings.list,
+    };
+    let text = match ctx.app.as_ref().map(|app| app.read_optional(product_rel)) {
+        Some(Ok(Some(text))) => text,
+        None | Some(Ok(None)) => {
+            warnings.push(
+                budget,
+                format!(
+                    "{} not found; scoping to ['{ARBITER}'] only",
+                    shown.display()
+                ),
+            )?;
+            return Ok(unscoped(warnings, active_set));
+        }
+        Some(Err(err @ HachiError::PathEscape(_))) => {
+            warnings.push(
+                budget,
+                format!("refused {product_rel} ({err}); scoping to ['{ARBITER}'] only"),
+            )?;
+            return Ok(unscoped(warnings, active_set));
+        }
+        Some(Err(err)) => {
+            warnings.push(
+                budget,
+                format!(
+                    "failed to read {}: {err}; scoping to ['{ARBITER}'] only",
+                    shown.display()
+                ),
+            )?;
+            return Ok(unscoped(warnings, active_set));
+        }
+    };
+
+    let parsed: toml::Value = match toml::from_str(&text) {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(
+                budget,
+                format!(
+                    "failed to parse {}: {err}; scoping to ['{ARBITER}'] only",
+                    shown.display()
+                ),
+            )?;
+            return Ok(unscoped(warnings, active_set));
+        }
+    };
+    if let Some(arr) = parsed
+        .get("targets")
+        .and_then(|t| t.get("active"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(raw) = item.as_str() {
+                let s = raw.trim();
+                if s.is_empty() || s.to_ascii_lowercase().contains("[fill]") {
+                    warnings.push(
+                        budget,
+                        "product/product.toml [targets] active still contains a template placeholder"
+                            .to_string(),
+                    )?;
+                    continue;
+                }
+                if !registered.contains(s) {
+                    warnings.push(
+                        budget,
+                        format!(
+                            "ignoring unregistered target '{s}' in product/product.toml [targets] active"
+                        ),
+                    )?;
+                    continue;
+                }
+                if seen.insert(s.to_string()) {
+                    budget.charge(s.len())?;
+                    active_set.push(s.to_string());
+                }
+            }
+        }
+    } else {
+        warnings.push(
+            budget,
+            "product/product.toml is missing [targets] active array".to_string(),
+        )?;
+    }
+
+    if with_modules && let Some(mod_arr) = parsed.get("modules").and_then(|v| v.as_array()) {
+        for item in mod_arr {
+            let Some(tbl) = item.as_table() else {
+                continue;
+            };
+            let name = tbl
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let target = tbl
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let phase = match tbl.get("phase") {
+                Some(toml::Value::Integer(n)) => n.to_string(),
+                Some(toml::Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let string_array = |key: &str| -> Vec<String> {
+                tbl.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let module = ModuleSummary {
+                name,
+                target,
+                phase,
+                layers: string_array("layers"),
+                exports: tbl.get("exports").and_then(|v| v.as_bool()),
+                features: string_array("features"),
+                roles: string_array("roles"),
+            };
+            budget.charge_all([module.name.as_str(), &module.target, &module.phase])?;
+            budget.charge_all(
+                module
+                    .layers
+                    .iter()
+                    .chain(&module.features)
+                    .chain(&module.roles)
+                    .map(String::as_str),
+            )?;
+            modules.push(module);
+        }
+    }
+
+    Ok(ProductScope {
+        active_targets: active_set,
+        modules,
+        warnings: warnings.list,
+    })
+}
+
+fn load_project_identity(
+    app: Option<&QueryRoot>,
+    budget: &mut ResponseBudget,
+) -> Result<Option<ProjectIdentitySummary>> {
+    let Some(text) = app.and_then(|app| app.read_optional("config/project.toml").ok().flatten())
+    else {
+        return Ok(None);
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+        return Ok(None);
+    };
+    let Some(proj) = val.get("project").and_then(|p| p.as_table()) else {
+        return Ok(None);
+    };
+    let get = |k: &str| {
+        proj.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let identity = ProjectIdentitySummary {
+        name: get("name"),
+        display_name: get("display_name"),
+        env_prefix: get("env_prefix"),
+        c_prefix: get("c_prefix"),
+    };
+    budget.charge_all(
+        [
+            &identity.name,
+            &identity.display_name,
+            &identity.env_prefix,
+            &identity.c_prefix,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str),
+    )?;
+    Ok(Some(identity))
+}
+
+fn ensure_active_target(target: &str, active: &[String]) -> Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(HachiError::PathEscape(format!(
+            "invalid target identifier '{target}'"
+        )));
+    }
+    if active.iter().any(|t| t == trimmed) {
+        Ok(())
+    } else {
+        Err(HachiError::InactiveTarget {
+            target: trimmed.to_string(),
+            active: active.join(", "),
+        })
+    }
+}
+
+/// The product override document at `app_root/product/overrides/<target>/<rel_under_target>`.
+fn read_override(
+    app: Option<&QueryRoot>,
+    target: &str,
+    rel_under_target: &str,
+) -> Result<Option<OverrideDocument>> {
+    let Some(app) = app else {
+        return Ok(None);
+    };
+    let rel = format!("product/overrides/{target}/{rel_under_target}");
+    Ok(app
+        .read_optional(&rel)?
+        .map(|content| OverrideDocument { path: rel, content }))
+}
+
+/// Whether a product override file exists for `rel_under_target`.
+fn has_override(app: Option<&QueryRoot>, target: &str, rel_under_target: &str) -> Result<bool> {
+    match app {
+        Some(app) => app.has_file(&format!("product/overrides/{target}/{rel_under_target}")),
+        None => Ok(false),
+    }
+}
+
+fn file_stem_string(rel: &str) -> String {
+    Path::new(rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn effective_rule_id_from_toml(parsed: &toml::Value, stem: &str) -> (String, String) {
+    let meta_id = parsed
+        .get("metadata")
+        .and_then(|m| m.get("rule_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let effective = if !meta_id.is_empty() {
+        meta_id.clone()
+    } else {
+        stem.to_string()
+    };
+    (meta_id, effective)
+}
+
+/// Tool 1: `hachi_project_context(repo_path)`
+pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext> {
+    let ctx = open_query(repo_path, offline)?;
+    let mut budget = ResponseBudget::new();
+    let ProductScope {
+        active_targets,
+        modules,
+        warnings,
+    } = load_product_scope(&ctx, true, &mut budget)?;
+    let identity = load_project_identity(ctx.app.as_ref(), &mut budget)?;
+    let stack_version = ctx
+        .stack
+        .read_optional("STACK.md")
+        .ok()
+        .flatten()
+        .and_then(|text| stack_version_in_md(&text));
+    budget.charge_all(stack_version.as_deref())?;
+
+    let mut reading_order = vec![
+        ".code-generation-config/config/project.toml".to_string(),
+        ".code-generation-config/product/product.toml".to_string(),
+        format!("stack/{ARBITER}/ (arbiter — wins over every target it binds)"),
+    ];
+    for t in &active_targets {
+        if t != ARBITER {
+            reading_order.push(format!(
+                "stack/{t}/ (active target rules, folder-structures, templates)"
+            ));
+        }
+    }
+    reading_order.push(
+        ".code-generation-config/product/overrides/ (product-specific overrides)".to_string(),
+    );
+    budget.charge_all(reading_order.iter().map(String::as_str))?;
+
+    let resolved = ctx.resolved;
+    Ok(ProjectContext {
+        repo_root: resolved.repo_root.display().to_string(),
+        resolution_mode: resolved.mode,
+        pinned_version: resolved.version.clone(),
+        stack_version,
+        repo_url: resolved.repo_url,
+        sha256: resolved.sha256,
+        stack_root: resolved.stack_root.display().to_string(),
+        active_targets,
+        reading_order,
+        modules,
+        identity,
+        warnings,
+    })
+}
+
+/// Tool 2: `hachi_list_rules(repo_path, target?, category?)`
+pub fn list_rules(
+    repo_path: &Path,
+    target: Option<&str>,
+    category: Option<&str>,
+    offline: bool,
+) -> Result<RuleListResponse> {
+    let ctx = open_query(repo_path, offline)?;
+    let mut budget = ResponseBudget::new();
+    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
+
+    let target_trimmed = target.map(str::trim);
+    let targets_to_scan: Vec<String> = match target_trimmed {
+        Some(t) => {
+            ensure_active_target(t, &active_targets)?;
+            vec![t.to_string()]
+        }
+        None => active_targets.clone(),
+    };
+
+    let cat_filter = category
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty());
+    let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
+    let mut rules = Vec::new();
+    let app = ctx.app.as_ref();
+
+    for t in &targets_to_scan {
+        // Map stack relative path -> effective rule_id so same-path overrides with distinct
+        // Check-15 rule_ids remain queryable while identical rule_ids are deduplicated.
+        let mut stack_rule_ids_by_rel: BTreeMap<String, String> = BTreeMap::new();
+
+        for rel in ctx
+            .stack
+            .list_files(&format!("{t}/design-rules"), &mut budget)?
+        {
+            if !is_toml(&rel) {
+                continue;
+            }
+            let rel_under_target = rel_below(&rel, t).to_string();
+            let Ok(text) = ctx.stack.read(&rel) else {
+                continue;
+            };
+            let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+                continue;
+            };
+            let stem = file_stem_string(&rel);
+            let (_, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
+            stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
+
+            let overridden = has_override(app, t, &rel_under_target)?;
+            if let Some(summary) = build_rule_summary(
+                &parsed,
+                &stem,
+                t,
+                "stack",
+                &rel_under_target,
+                &format!("{t}/{rel_under_target}"),
+                &active_set,
+                cat_filter.as_deref(),
+                overridden,
+            ) {
+                charge_rule_summary(&mut budget, &summary)?;
+                rules.push(summary);
+            }
+        }
+
+        // First-class support for Check-15 product override rules under
+        // `.code-generation-config/product/overrides/<target>/design-rules/`.
+        let override_target_dir = format!("product/overrides/{t}");
+        for rel in list_files_in(
+            app,
+            &format!("{override_target_dir}/design-rules"),
+            &mut budget,
+        )? {
+            let Some(app) = app else { break };
+            if !is_toml(&rel) {
+                continue;
+            }
+            let rel_under_target = rel_below(&rel, &override_target_dir).to_string();
+            let Ok(text) = app.read(&rel) else {
+                continue;
+            };
+            let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+                continue;
+            };
+            let stem = file_stem_string(&rel);
+            let (_, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
+
+            // Deduplicate ONLY when the override shares the exact same rule_id as the shadowed
+            // stack rule at the same path. Check-15 overrides with distinct rule_ids remain
+            // first-class queryable entries!
+            if let Some(stack_id) = stack_rule_ids_by_rel.get(&rel_under_target)
+                && stack_id == &effective_id
+            {
+                continue;
+            }
+
+            if let Some(summary) = build_rule_summary(
+                &parsed,
+                &stem,
+                t,
+                "product-override",
+                &rel_under_target,
+                &rel,
+                &active_set,
+                cat_filter.as_deref(),
+                true,
+            ) {
+                charge_rule_summary(&mut budget, &summary)?;
+                rules.push(summary);
+            }
+        }
+    }
+
+    let total = rules.len();
+    Ok(RuleListResponse {
+        pinned_version: ctx.resolved.version,
+        active_targets,
+        filter_target: target_trimmed.map(ToString::to_string),
+        filter_category: category.map(|c| c.trim().to_string()),
+        total,
+        rules,
+    })
+}
+
+fn charge_rule_summary(budget: &mut ResponseBudget, summary: &RuleSummary) -> Result<()> {
+    budget.charge_all([
+        summary.target.as_str(),
+        &summary.rule_id,
+        &summary.category,
+        &summary.severity,
+        &summary.version,
+        &summary.name,
+        &summary.path,
+    ])?;
+    budget.charge_all(
+        summary
+            .binds_active_targets
+            .iter()
+            .flatten()
+            .map(String::as_str),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rule_summary(
+    parsed: &toml::Value,
+    stem: &str,
+    target: &str,
+    source: &str,
+    rel_under_target: &str,
+    display_path: &str,
+    active_set: &BTreeSet<&str>,
+    cat_filter: Option<&str>,
+    has_product_override: bool,
+) -> Option<RuleSummary> {
+    let meta = parsed.get("metadata").and_then(|v| v.as_table());
+    let (_, rule_id) = effective_rule_id_from_toml(parsed, stem);
+    let meta_category = meta
+        .and_then(|m| m.get("category"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let severity = meta
+        .and_then(|m| m.get("severity"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("error")
+        .to_string();
+    let version = meta
+        .and_then(|m| m.get("version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let name = parsed
+        .get("rule")
+        .and_then(|r| r.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            parsed
+                .get("metadata")
+                .and_then(|m| m.get("description"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or_default()
+        .to_string();
+
+    let binds_active_targets = if target == ARBITER {
+        if let Some(arr) = meta.and_then(|m| m.get("binds")).and_then(|v| v.as_array()) {
+            let active_binds: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter(|b| active_set.contains(b))
+                .map(ToString::to_string)
+                .collect();
+            // Skip `_cross_target` rules that bind zero targets active in this project.
+            if active_binds.is_empty() {
+                return None;
+            }
+            Some(active_binds)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(filter) = cat_filter {
+        let path_lower = rel_under_target.to_ascii_lowercase();
+        let cat_lower = meta_category.to_ascii_lowercase();
+        if !cat_lower.contains(filter) && !path_lower.contains(filter) {
+            return None;
+        }
+    }
+
+    Some(RuleSummary {
+        target: target.to_string(),
+        source: source.to_string(),
+        rule_id,
+        category: meta_category,
+        severity,
+        version,
+        name,
+        path: display_path.to_string(),
+        binds_active_targets,
+        has_product_override,
+    })
+}
+
+/// A rule file that `hachi_get_rule` may select; its content is read again only once chosen, so a
+/// target's rules are never all held in memory at once.
+struct RuleCandidate {
+    source: &'static str,
+    /// Path of the file under its query root (stack or app).
+    read_rel: String,
+    rel_under_target: String,
+    rel_under_rules: String,
+    display_path: String,
+    stem: String,
+    meta_id: String,
+}
+
+impl RuleCandidate {
+    /// Every string the candidate holds, charged to the response budget when it is gathered.
+    fn texts(&self) -> [&str; 6] {
+        [
+            &self.read_rel,
+            &self.rel_under_target,
+            &self.rel_under_rules,
+            &self.display_path,
+            &self.stem,
+            &self.meta_id,
+        ]
+    }
+
+    /// Whether `parsed` (the chosen file as read again) still has the `[metadata] rule_id` the
+    /// candidate was selected by. The stem comes from the path, so the effective ID is equal too.
+    fn reads_as(&self, parsed: &toml::Value) -> bool {
+        effective_rule_id_from_toml(parsed, &self.stem).0 == self.meta_id
+    }
+}
+
+/// How many times `hachi_get_rule` selects again when the chosen rule file changed between the
+/// read that selected it and the read that returns it.
+const RULE_READ_ATTEMPTS: usize = 3;
+
+/// Most candidates an ambiguous rule-stem error names.
+const MAX_LISTED_CANDIDATES: usize = 20;
+
+/// Tool 3: `hachi_get_rule(repo_path, target, rule_id)`
+pub fn get_rule(
+    repo_path: &Path,
+    target: &str,
+    rule_id: &str,
+    offline: bool,
+) -> Result<RuleDetailResponse> {
+    let ctx = open_query(repo_path, offline)?;
+    let active_targets =
+        load_product_scope(&ctx, false, &mut ResponseBudget::new())?.active_targets;
+    ensure_active_target(target, &active_targets)?;
+    let target = target.trim();
+
+    let query_id = rule_id.trim();
+    if query_id.is_empty() {
+        return Err(HachiError::InvalidArgument(
+            "rule_id must be non-empty".to_string(),
+        ));
+    }
+
+    let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
+    let app = ctx.app.as_ref();
+
+    // The rule is selected by what its file held when the candidates were gathered, and read
+    // again once chosen. A file edited in between could pair the selected ID with other content,
+    // so the second read must still carry the selected ID; otherwise the selection is repeated.
+    let mut attempts = 0;
+    let (chosen, content, parsed, mut budget) = loop {
+        attempts += 1;
+        let mut budget = ResponseBudget::new();
+        budget.charge_all(active_targets.iter().map(String::as_str))?;
+        let chosen = select_rule(&ctx, target, query_id, &mut budget)?;
+        let chosen_root = if chosen.source == "stack" {
+            &ctx.stack
+        } else {
+            app.ok_or_else(|| {
+                HachiError::NotFound(format!("rule '{query_id}' is no longer present"))
+            })?
+        };
+        if let Some(content) = chosen_root.read_optional(&chosen.read_rel)?
+            && let Ok(parsed) = toml::from_str::<toml::Value>(&content)
+            && chosen.reads_as(&parsed)
+        {
+            budget.charge(content.len())?;
+            break (chosen, content, parsed, budget);
+        }
+        if attempts >= RULE_READ_ATTEMPTS {
+            return Err(HachiError::InvalidManifest(format!(
+                "rule file '{}' kept changing while it was being read; retry the call",
+                chosen.display_path
+            )));
+        }
+    };
+
+    // Enforce active-binding scoping for `_cross_target` rules too (M4).
+    if target == ARBITER
+        && let Some(arr) = parsed
+            .get("metadata")
+            .and_then(|m| m.get("binds"))
+            .and_then(|v| v.as_array())
+    {
+        let has_active_bound = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|b| active_set.contains(b));
+        if !has_active_bound {
+            return Err(HachiError::InactiveTarget {
+                target: format!("{ARBITER}:{query_id} (binds no active target)"),
+                active: active_targets.join(", "),
+            });
+        }
+    }
+
+    let meta = parsed.get("metadata").and_then(|v| v.as_table());
+    let resolved_rule_id = if !chosen.meta_id.is_empty() {
+        chosen.meta_id.clone()
+    } else {
+        chosen.stem.clone()
+    };
+    let category = meta
+        .and_then(|m| m.get("category"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let severity = meta
+        .and_then(|m| m.get("severity"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("error")
+        .to_string();
+    budget.charge_all([category.as_str(), &severity])?;
+
+    let binding_cross_target_rules = if target == ARBITER {
+        Vec::new()
+    } else {
+        find_cross_target_bindings(&ctx, target, &mut budget)?
+    };
+
+    let precedence_note = if target == ARBITER {
+        "_cross_target is the stack arbiter: its rules win over every target listed in [metadata] binds (L-110)."
+            .to_string()
+    } else if chosen.source == "product-override" {
+        format!(
+            "Product-override rule under product/overrides/{target}/; _cross_target rules binding '{target}' still take precedence on any conflict (L-110). {} binding _cross_target rule(s) apply to '{target}'.",
+            binding_cross_target_rules.len()
+        )
+    } else {
+        format!(
+            "_cross_target rules binding '{target}' take precedence over target-local rules on any conflict (L-110). {} binding _cross_target rule(s) apply to '{target}'.",
+            binding_cross_target_rules.len()
+        )
+    };
+
+    let product_override = if chosen.source == "stack" {
+        read_override(app, target, &chosen.rel_under_target)?
+    } else {
+        None
+    };
+    if let Some(doc) = &product_override {
+        budget.charge(doc.content.len())?;
+    }
+
+    Ok(RuleDetailResponse {
+        pinned_version: ctx.resolved.version,
+        target: target.to_string(),
+        source: chosen.source.to_string(),
+        rule_id: resolved_rule_id,
+        category,
+        severity,
+        path: chosen.display_path,
+        content,
+        precedence_note,
+        binding_cross_target_rules,
+        product_override,
+    })
+}
+
+/// Gather the rule files of `target` (stack rules and Check-15 product overrides) and select the
+/// one `query_id` names, charging every candidate's strings to `budget` as it is gathered.
+///
+/// Strict 3-pass precedence: an exact `[metadata] rule_id`, then an exact relative path, then an
+/// unambiguous file stem (an ambiguous stem fails, naming at most `MAX_LISTED_CANDIDATES`).
+fn select_rule(
+    ctx: &QueryContext,
+    target: &str,
+    query_id: &str,
+    budget: &mut ResponseBudget,
+) -> Result<RuleCandidate> {
+    let app = ctx.app.as_ref();
+    let mut candidates = Vec::new();
+    let mut stack_rule_ids_by_rel: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Gather stack rules for this target.
+    let rules_dir = format!("{target}/design-rules");
+    for rel in ctx.stack.list_files(&rules_dir, budget)? {
+        if !is_toml(&rel) {
+            continue;
+        }
+        let Ok(content) = ctx.stack.read(&rel) else {
+            continue;
+        };
+        let Ok(parsed) = toml::from_str::<toml::Value>(&content) else {
+            continue;
+        };
+        let rel_under_target = rel_below(&rel, target).to_string();
+        let stem = file_stem_string(&rel);
+        let (meta_id, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
+        stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
+
+        let candidate = RuleCandidate {
+            source: "stack",
+            display_path: format!("{target}/{rel_under_target}"),
+            rel_under_rules: rel_below(&rel, &rules_dir).to_string(),
+            rel_under_target,
+            read_rel: rel,
+            stem,
+            meta_id,
+        };
+        budget.charge_all(candidate.texts())?;
+        candidates.push(candidate);
+    }
+
+    // 2. Gather Check-15 product override rules under `product/overrides/<target>/design-rules/`.
+    let override_target_dir = format!("product/overrides/{target}");
+    let override_rules_dir = format!("{override_target_dir}/design-rules");
+    for rel in list_files_in(app, &override_rules_dir, budget)? {
+        let Some(app) = app else { break };
+        if !is_toml(&rel) {
+            continue;
+        }
+        let Ok(content) = app.read(&rel) else {
+            continue;
+        };
+        let Ok(parsed) = toml::from_str::<toml::Value>(&content) else {
+            continue;
+        };
+        let rel_under_target = rel_below(&rel, &override_target_dir).to_string();
+        let stem = file_stem_string(&rel);
+        let (meta_id, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
+
+        // Deduplicate only when the override uses the same rule_id as the shadowed stack rule.
+        if let Some(stack_id) = stack_rule_ids_by_rel.get(&rel_under_target)
+            && stack_id == &effective_id
+        {
+            continue;
+        }
+
+        let candidate = RuleCandidate {
+            source: "product-override",
+            display_path: rel.clone(),
+            rel_under_rules: rel_below(&rel, &override_rules_dir).to_string(),
+            rel_under_target,
+            read_rel: rel,
+            stem,
+            meta_id,
+        };
+        budget.charge_all(candidate.texts())?;
+        candidates.push(candidate);
+    }
+
+    if let Some(idx) = candidates.iter().position(|c| c.meta_id == query_id) {
+        return Ok(candidates.swap_remove(idx));
+    }
+    if let Some(idx) = candidates.iter().position(|c| {
+        c.rel_under_rules == query_id
+            || c.rel_under_target == query_id
+            || c.display_path == query_id
+    }) {
+        return Ok(candidates.swap_remove(idx));
+    }
+    let stem_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.stem == query_id)
+        .map(|(i, _)| i)
+        .collect();
+    match stem_indices.len() {
+        0 => Err(HachiError::NotFound(format!(
+            "rule '{query_id}' not found under active target '{target}'; call hachi_list_rules to see available rule_ids"
+        ))),
+        1 => Ok(candidates.swap_remove(stem_indices[0])),
+        count => {
+            let mut options: Vec<String> = stem_indices
+                .iter()
+                .take(MAX_LISTED_CANDIDATES)
+                .map(|&i| {
+                    let c = &candidates[i];
+                    let label = if !c.meta_id.is_empty() {
+                        c.meta_id.as_str()
+                    } else {
+                        c.stem.as_str()
+                    };
+                    format!("{label} ({})", c.display_path)
+                })
+                .collect();
+            if count > MAX_LISTED_CANDIDATES {
+                options.push(format!("and {} more", count - MAX_LISTED_CANDIDATES));
+            }
+            Err(HachiError::InvalidArgument(format!(
+                "ambiguous rule stem '{query_id}' under target '{target}'; pass an exact rule_id or path: {}",
+                options.join(", ")
+            )))
+        }
+    }
+}
+
+fn find_cross_target_bindings(
+    ctx: &QueryContext,
+    target: &str,
+    budget: &mut ResponseBudget,
+) -> Result<Vec<CrossTargetPrecedenceNote>> {
+    let mut notes = Vec::new();
+
+    // 1. Stack `_cross_target/design-rules/`
+    for rel in ctx
+        .stack
+        .list_files(&format!("{ARBITER}/design-rules"), budget)?
+    {
+        let rel_under = rel_below(&rel, ARBITER).to_string();
+        if let Some(note) =
+            parse_arbiter_binding_note(&ctx.stack, &rel, &rel_under, ARBITER, target, budget)?
+        {
+            charge_binding_note(budget, &note)?;
+            notes.push(note);
+        }
+    }
+
+    // 2. Product override `product/overrides/_cross_target/design-rules/`
+    let override_prefix = format!("product/overrides/{ARBITER}");
+    if let Some(app) = ctx.app.as_ref() {
+        for rel in app.list_files(&format!("{override_prefix}/design-rules"), budget)? {
+            let rel_under = rel_below(&rel, &override_prefix).to_string();
+            if let Some(note) =
+                parse_arbiter_binding_note(app, &rel, &rel_under, &override_prefix, target, budget)?
+            {
+                charge_binding_note(budget, &note)?;
+                notes.push(note);
+            }
+        }
+    }
+
+    Ok(notes)
+}
+
+fn charge_binding_note(
+    budget: &mut ResponseBudget,
+    note: &CrossTargetPrecedenceNote,
+) -> Result<()> {
+    // The exclusions were charged as they were gathered.
+    budget.charge_all([
+        note.rule_id.as_str(),
+        &note.path,
+        &note.name,
+        &note.category,
+    ])
+}
+
+fn parse_arbiter_binding_note(
+    root: &QueryRoot,
+    rel: &str,
+    rel_under_base: &str,
+    display_prefix: &str,
+    target: &str,
+    budget: &mut ResponseBudget,
+) -> Result<Option<CrossTargetPrecedenceNote>> {
+    if !is_toml(rel) {
+        return Ok(None);
+    }
+    let Ok(text) = root.read(rel) else {
+        return Ok(None);
+    };
+    let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+        return Ok(None);
+    };
+    let Some(meta) = parsed.get("metadata").and_then(|v| v.as_table()) else {
+        return Ok(None);
+    };
+    let binds_target = meta
+        .get("binds")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().any(|x| x.as_str() == Some(target)))
+        .unwrap_or(false);
+    if !binds_target {
+        return Ok(None);
+    }
+    let stem = file_stem_string(rel);
+    let (_, rule_id) = effective_rule_id_from_toml(&parsed, &stem);
+    let category = meta
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let name = parsed
+        .get("rule")
+        .and_then(|r| r.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut inner_scope_exclusions = Vec::new();
+    collect_inner_exclusions(&parsed, "", target, &mut inner_scope_exclusions, budget)?;
+    Ok(Some(CrossTargetPrecedenceNote {
+        rule_id,
+        path: format!("{display_prefix}/{rel_under_base}"),
+        name,
+        category,
+        inner_scope_exclusions,
+    }))
+}
+
+/// Gather the `excludes.<target>` reasons of every nested table below `val`, each charged to
+/// `budget` before it is kept (nested key paths can make them much longer than the file).
+fn collect_inner_exclusions(
+    val: &toml::Value,
+    prefix: &str,
+    target: &str,
+    out: &mut Vec<String>,
+    budget: &mut ResponseBudget,
+) -> Result<()> {
+    let Some(tbl) = val.as_table() else {
+        return Ok(());
+    };
+    if !prefix.is_empty()
+        && prefix != "metadata"
+        && let Some(ex) = tbl.get("excludes").and_then(|v| v.as_table())
+        && let Some(reason) = ex.get(target).and_then(|v| v.as_str())
+    {
+        let exclusion = format!("{prefix}: excluded ({reason})");
+        budget.charge(exclusion.len())?;
+        out.push(exclusion);
+    }
+    for (k, v) in tbl {
+        if k == "metadata" || k == "excludes" {
+            continue;
+        }
+        let next = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            toml::Value::Table(_) => {
+                collect_inner_exclusions(v, &next, target, out, budget)?;
+            }
+            toml::Value::Array(arr) => {
+                for (idx, item) in arr.iter().enumerate() {
+                    if let Some(item_tbl) = item.as_table() {
+                        let label = item_tbl
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .or_else(|| item_tbl.get("name").and_then(|x| x.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| idx.to_string());
+                        let elem_prefix = format!("{next}[{label}]");
+                        collect_inner_exclusions(item, &elem_prefix, target, out, budget)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Tool 4: `hachi_get_folder_structure(repo_path, target, category?)`
+pub fn get_folder_structure(
+    repo_path: &Path,
+    target: &str,
+    category: Option<&str>,
+    offline: bool,
+) -> Result<FolderStructureResponse> {
+    let ctx = open_query(repo_path, offline)?;
+    let mut budget = ResponseBudget::new();
+    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
+    ensure_active_target(target, &active_targets)?;
+    let target = target.trim();
+    let app = ctx.app.as_ref();
+
+    let fs_dir = format!("{target}/folder-structures");
+    let stack_files = ctx.stack.list_files(&fs_dir, &mut budget)?;
+    let override_target_dir = format!("product/overrides/{target}");
+    let override_fs_dir = format!("{override_target_dir}/folder-structures");
+    let override_files = list_files_in(app, &override_fs_dir, &mut budget)?;
+
+    let mut available_set: BTreeSet<String> = BTreeSet::new();
+    for rel in stack_files.iter().filter(|rel| is_toml(rel)) {
+        available_set.insert(rel_below(rel, &fs_dir).to_string());
+    }
+    for rel in override_files.iter().filter(|rel| is_toml(rel)) {
+        available_set.insert(rel_below(rel, &override_fs_dir).to_string());
+    }
+    let available_files: Vec<String> = available_set.into_iter().collect();
+    budget.charge_all(available_files.iter().map(String::as_str))?;
+
+    let cat_filter = category
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty());
+
+    let mut documents = Vec::new();
+    let mut seen_rels: BTreeSet<String> = BTreeSet::new();
+
+    for rel in &stack_files {
+        if !is_toml(rel) {
+            continue;
+        }
+        let rel_under_fs = rel_below(rel, &fs_dir);
+        let rel_under_target = rel_below(rel, target).to_string();
+        seen_rels.insert(rel_under_target.clone());
+        if !matches_category_filter(rel, rel_under_fs, cat_filter.as_deref()) {
+            continue;
+        }
+        let content = ctx.stack.read(rel)?;
+        budget.charge(content.len())?;
+        let parsed: Option<toml::Value> = toml::from_str(&content).ok();
+        let (name, description) = extract_folder_structure_meta(parsed.as_ref());
+        budget.charge_all(name.iter().chain(description.iter()).map(String::as_str))?;
+        let product_override = read_override(app, target, &rel_under_target)?;
+        if let Some(doc) = &product_override {
+            budget.charge(doc.content.len())?;
+        }
+
+        documents.push(FolderStructureDoc {
+            source: "stack".to_string(),
+            path: rel.clone(),
+            name,
+            description,
+            content,
+            product_override,
+        });
+    }
+
+    for rel in &override_files {
+        let Some(app) = app else { break };
+        if !is_toml(rel) {
+            continue;
+        }
+        let rel_under_fs = rel_below(rel, &override_fs_dir);
+        let rel_under_target = rel_below(rel, &override_target_dir);
+        if seen_rels.contains(rel_under_target) {
+            continue;
+        }
+        if !matches_category_filter(rel, rel_under_fs, cat_filter.as_deref()) {
+            continue;
+        }
+        let content = app.read(rel)?;
+        budget.charge(content.len())?;
+        let parsed: Option<toml::Value> = toml::from_str(&content).ok();
+        let (name, description) = extract_folder_structure_meta(parsed.as_ref());
+        budget.charge_all(name.iter().chain(description.iter()).map(String::as_str))?;
+
+        documents.push(FolderStructureDoc {
+            source: "product-override".to_string(),
+            path: rel.clone(),
+            name,
+            description,
+            content,
+            product_override: None,
+        });
+    }
+
+    if let Some(ref cat) = cat_filter
+        && documents.is_empty()
+    {
+        return Err(HachiError::NotFound(format!(
+            "no folder-structure matching category '{cat}' under target '{target}'; available: {}",
+            available_files.join(", ")
+        )));
+    }
+
+    let module_file_rules_l148 = "L-148 module-file rule (enforced by `hachi module-files`): Rust mod.rs/lib.rs hold only mod declarations, use/pub use re-exports, attributes, comments, and blank lines (plus one uniffi::setup_scaffolding! in lib.rs; thin shared capability facade layer crates exempt); Python __init__.py holds only imports, __all__, docstring, and comments; Kotlin .kt holds at most one top-level non-private type declaration.".to_string();
+
+    Ok(FolderStructureResponse {
+        pinned_version: ctx.resolved.version,
+        target: target.to_string(),
+        category: category.map(|c| c.trim().to_string()),
+        available_files,
+        module_file_rules_l148,
+        documents,
+    })
+}
+
+fn extract_folder_structure_meta(parsed: Option<&toml::Value>) -> (Option<String>, Option<String>) {
+    let Some(v) = parsed else {
+        return (None, None);
+    };
+    let get_field = |key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .or_else(|| {
+                v.get("category")
+                    .and_then(|c| c.get(key))
+                    .and_then(|x| x.as_str())
+            })
+            .or_else(|| {
+                v.get("workspace")
+                    .and_then(|w| w.get(key))
+                    .and_then(|x| x.as_str())
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    (get_field("name"), get_field("description"))
+}
+
+fn matches_category_filter(rel: &str, rel_under_fs: &str, filter: Option<&str>) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    let stem = file_stem_string(rel).to_ascii_lowercase();
+    let path_lower = rel_under_fs.to_ascii_lowercase();
+    stem == filter || path_lower.contains(filter)
+}
+
+/// Tool 5: `hachi_get_template(repo_path, target, path)`
+pub fn get_template(
+    repo_path: &Path,
+    target: &str,
+    rel_path: &str,
+    offline: bool,
+) -> Result<TemplateResponse> {
+    let ctx = open_query(repo_path, offline)?;
+    let mut budget = ResponseBudget::new();
+    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
+    ensure_active_target(target, &active_targets)?;
+    let target = target.trim();
+    let app = ctx.app.as_ref();
+
+    // Validate caller path BEFORE prefixing any directory so absolute paths like "/etc/passwd"
+    // or backslash traversal always fail with PathEscape (Minor 1). The path keeps its exact
+    // spelling: `normal ` names a different file than `normal`.
+    let normalized = normalize_relative_input(rel_path)?;
+    let joined = path_components(&normalized).join("/");
+    let trimmed = joined.as_str();
+
+    // The listing request is an omitted or empty `path` (or one naming the template root itself,
+    // such as "."); it lists every code-structures and comment-structures template.
+    if rel_path.is_empty() || trimmed.is_empty() {
+        let available = list_target_templates(&ctx, target, &mut budget)?;
+        return Ok(TemplateResponse {
+            pinned_version: ctx.resolved.version,
+            target: target.to_string(),
+            source: None,
+            requested_path: rel_path.to_string(),
+            resolved_path: None,
+            content: None,
+            product_override: None,
+            available_templates: Some(available),
+        });
+    }
+
+    let candidate_paths: Vec<String> = if trimmed.starts_with("code-structures/")
+        || trimmed.starts_with("comment-structures/")
+        || trimmed == "code-structures"
+        || trimmed == "comment-structures"
+    {
+        vec![trimmed.to_string()]
+    } else {
+        vec![
+            format!("code-structures/{trimmed}"),
+            format!("comment-structures/{trimmed}"),
+        ]
+    };
+
+    let override_target_dir = format!("product/overrides/{target}");
+
+    for candidate_rel in &candidate_paths {
+        let stack_rel = format!("{target}/{candidate_rel}");
+        if let Some(content) = ctx.stack.read_optional(&stack_rel)? {
+            budget.charge(content.len())?;
+            let product_override = read_override(app, target, candidate_rel)?;
+            if let Some(doc) = &product_override {
+                budget.charge(doc.content.len())?;
+            }
+            return Ok(TemplateResponse {
+                pinned_version: ctx.resolved.version,
+                target: target.to_string(),
+                source: Some("stack".to_string()),
+                requested_path: rel_path.to_string(),
+                resolved_path: Some(stack_rel),
+                content: Some(content),
+                product_override,
+                available_templates: None,
+            });
+        }
+
+        let override_rel = format!("{override_target_dir}/{candidate_rel}");
+        let stack_is_dir = ctx.stack.is_dir(&stack_rel)?;
+        let override_is_dir = match app {
+            Some(app) => app.is_dir(&override_rel)?,
+            None => false,
+        };
+
+        if stack_is_dir || override_is_dir {
+            let mut merged: BTreeSet<String> = BTreeSet::new();
+            if stack_is_dir {
+                for rel in ctx.stack.list_files(&stack_rel, &mut budget)? {
+                    merged.insert(rel_below(&rel, target).to_string());
+                }
+            }
+            if override_is_dir {
+                for rel in list_files_in(app, &override_rel, &mut budget)? {
+                    merged.insert(rel_below(&rel, &override_target_dir).to_string());
+                }
+            }
+            // A directory without a template in it holds nothing to list, and must not hide a
+            // template of the same name in the next search location.
+            if merged.is_empty() {
+                continue;
+            }
+
+            let (source, resolved_path) = if stack_is_dir {
+                ("stack".to_string(), stack_rel)
+            } else {
+                ("product-override".to_string(), override_rel)
+            };
+
+            return Ok(TemplateResponse {
+                pinned_version: ctx.resolved.version,
+                target: target.to_string(),
+                source: Some(source),
+                requested_path: rel_path.to_string(),
+                resolved_path: Some(resolved_path),
+                content: None,
+                product_override: None,
+                available_templates: Some(merged.into_iter().collect()),
+            });
+        }
+
+        // Product-only override template file under `product/overrides/<target>/`.
+        if let Some(app) = app
+            && let Some(content) = app.read_optional(&override_rel)?
+        {
+            budget.charge(content.len())?;
+            return Ok(TemplateResponse {
+                pinned_version: ctx.resolved.version,
+                target: target.to_string(),
+                source: Some("product-override".to_string()),
+                requested_path: rel_path.to_string(),
+                resolved_path: Some(override_rel),
+                content: Some(content),
+                product_override: None,
+                available_templates: None,
+            });
+        }
+    }
+
+    let available = list_target_templates(&ctx, target, &mut ResponseBudget::new())?;
+    Err(HachiError::NotFound(format!(
+        "template '{rel_path}' not found under '{target}/code-structures/' or '{target}/comment-structures/' ({} template(s) available; pass path='' to list them)",
+        available.len()
+    )))
+}
+
+/// Every code-structures and comment-structures template of `target` (stack and product
+/// overrides merged), each name charged to `budget` as it is gathered.
+fn list_target_templates(
+    ctx: &QueryContext,
+    target: &str,
+    budget: &mut ResponseBudget,
+) -> Result<Vec<String>> {
+    let mut listing: BTreeSet<String> = BTreeSet::new();
+    let override_target_dir = format!("product/overrides/{target}");
+    for sub in ["code-structures", "comment-structures"] {
+        for rel in ctx.stack.list_files(&format!("{target}/{sub}"), budget)? {
+            listing.insert(rel_below(&rel, target).to_string());
+        }
+        for rel in list_files_in(
+            ctx.app.as_ref(),
+            &format!("{override_target_dir}/{sub}"),
+            budget,
+        )? {
+            listing.insert(rel_below(&rel, &override_target_dir).to_string());
+        }
+    }
+    Ok(listing.into_iter().collect())
+}
+
+/// Tool 6: `hachi_get_compliance_checklist(repo_path, target)`
+pub fn get_compliance_checklist(
+    repo_path: &Path,
+    target: &str,
+    offline: bool,
+) -> Result<ComplianceChecklistResponse> {
+    let ctx = open_query(repo_path, offline)?;
+    let mut budget = ResponseBudget::new();
+    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
+    ensure_active_target(target, &active_targets)?;
+    let target = target.trim();
+
+    let mut documents = Vec::new();
+    for rel in ctx.stack.list_files(
+        &format!("{target}/compliance-test-prompts-for-llm-agent"),
+        &mut budget,
+    )? {
+        let content = ctx.stack.read(&rel)?;
+        budget.charge(content.len())?;
+        documents.push(ComplianceDoc {
+            source: "stack".to_string(),
+            path: rel,
+            content,
+        });
+    }
+
+    // Read through the app root's descriptor, so a symlinked `product/` or `product/compliance/`
+    // cannot escape `app_root`.
+    let prod_comp_rel = format!("product/compliance/{target}.md");
+    if let Some(app) = ctx.app.as_ref()
+        && let Some(content) = app.read_optional(&prod_comp_rel)?
+    {
+        budget.charge(content.len())?;
+        documents.push(ComplianceDoc {
+            source: "product".to_string(),
+            path: prod_comp_rel,
+            content,
+        });
+    }
+
+    if documents.is_empty() {
+        return Err(HachiError::NotFound(format!(
+            "no compliance prompts found for target '{target}'"
+        )));
+    }
+
+    Ok(ComplianceChecklistResponse {
+        pinned_version: ctx.resolved.version,
+        target: target.to_string(),
+        documents,
+    })
+}
+
+/// Tool 7: `hachi_run_gates(repo_path, gate)`
+pub fn run_gates(repo_path: &Path, gate: &str, offline: bool) -> Result<GateOutput> {
+    let resolved = resolve_repo_and_stack(repo_path, offline)?;
+    run_named_gate(&resolved, gate.trim(), offline)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hachi-query-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, content).expect("write");
+    }
+
+    #[test]
+    fn reads_refuse_a_symlink_anywhere_on_the_path() {
+        let base = scratch("symlinks");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        write(&root.join("sub/file.toml"), "inside");
+        write(&outside.join("file.toml"), "outside");
+        symlink(&outside, root.join("linked-dir")).expect("dir symlink");
+        symlink(outside.join("file.toml"), root.join("sub/linked-file.toml")).expect("symlink");
+
+        let query = QueryRoot::open(&root).expect("open root");
+        assert_eq!(query.read("sub/file.toml").expect("read"), "inside");
+        for rel in ["linked-dir/file.toml", "sub/linked-file.toml"] {
+            let err = query
+                .read_optional(rel)
+                .expect_err("symlink must be refused");
+            assert!(err.to_string().contains("symlink"), "{rel}: {err}");
+        }
+        for absent in [
+            "sub/missing.toml",
+            "missing/file.toml",
+            "sub/file.toml/below",
+            "sub",
+        ] {
+            assert_eq!(
+                query.read_optional(absent).expect("no error"),
+                None,
+                "{absent}"
+            );
+        }
+        let escape = query
+            .read_optional("../outside/file.toml")
+            .expect_err("traversal");
+        assert!(escape.to_string().contains("traversal"), "{escape}");
+        let err = QueryRoot::open(&root.join("linked-dir"))
+            .err()
+            .expect("symlinked root");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_symlink_mid_query_never_redirects_a_read() {
+        let base = scratch("swap");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        write(&root.join("sub/file.toml"), "inside");
+        write(&outside.join("file.toml"), "outside");
+        let query = QueryRoot::open(&root).expect("open root");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, root, outside) = (Arc::clone(&stop), root.clone(), outside.clone());
+            std::thread::spawn(move || {
+                let (sub, parked) = (root.join("sub"), root.join("sub-real"));
+                while !stop.load(Ordering::Relaxed) {
+                    fs::rename(&sub, &parked).expect("park the directory");
+                    symlink(&outside, &sub).expect("swap in a symlink");
+                    std::thread::yield_now();
+                    fs::remove_file(&sub).expect("remove the symlink");
+                    fs::rename(&parked, &sub).expect("restore the directory");
+                }
+            })
+        };
+        let mut served = 0;
+        for _ in 0..3000 {
+            match query.read_optional("sub/file.toml") {
+                Ok(Some(text)) => {
+                    assert_eq!(text, "inside", "a read was redirected outside the root");
+                    served += 1;
+                }
+                Ok(None) => {}
+                // Refused as a symlink, or given up on while it kept being swapped.
+                Err(err) => assert!(
+                    err.to_string().contains("symlink") || err.to_string().contains("changed"),
+                    "{err}"
+                ),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("swapper");
+        assert!(served > 0, "the real file was never read");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn response_budget_refuses_past_the_limit() {
+        let mut budget = ResponseBudget::new();
+        let limit = usize::try_from(MAX_QUERY_RESPONSE_BYTES).expect("fits");
+        budget.charge(limit).expect("exactly the limit");
+        let err = budget.charge(1).expect_err("one byte over");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+    }
+
+    #[test]
+    fn listings_are_charged_as_they_are_gathered() {
+        let base = scratch("budget");
+        for i in 0..50 {
+            write(&base.join(format!("dir/f{i:02}.toml")), "x");
+        }
+        let root = QueryRoot::open(&base).expect("open root");
+        let mut ample = ResponseBudget::new();
+        assert_eq!(root.list_files("dir", &mut ample).expect("list").len(), 50);
+        let mut nearly_spent = ResponseBudget::new();
+        let limit = usize::try_from(MAX_QUERY_RESPONSE_BYTES).expect("fits");
+        nearly_spent.charge(limit - 20).expect("charge");
+        let err = root
+            .list_files("dir", &mut nearly_spent)
+            .expect_err("the listing passes the limit");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn listings_and_reads_stay_in_the_opened_root_after_its_path_is_replaced() {
+        let base = scratch("listing-anchor");
+        let root_path = base.join("root");
+        write(&root_path.join("sub/inside.toml"), "inside");
+        let root = QueryRoot::open(&root_path).expect("open root");
+        fs::rename(&root_path, base.join("moved")).expect("move the root away");
+        write(&root_path.join("sub/impostor.toml"), "impostor");
+        let mut budget = ResponseBudget::new();
+        assert_eq!(
+            root.list_files("sub", &mut budget).expect("list"),
+            ["sub/inside.toml"]
+        );
+        assert_eq!(root.read("sub/inside.toml").expect("read"), "inside");
+        assert!(root.is_dir("sub").expect("is_dir"));
+        assert_eq!(root.read_optional("sub/impostor.toml").expect("read"), None);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_rule_read_again_must_still_carry_the_selected_id() {
+        let candidate = RuleCandidate {
+            source: "stack",
+            read_rel: "t/design-rules/a.toml".to_string(),
+            rel_under_target: "design-rules/a.toml".to_string(),
+            rel_under_rules: "a.toml".to_string(),
+            display_path: "t/design-rules/a.toml".to_string(),
+            stem: "a".to_string(),
+            meta_id: "rule-a".to_string(),
+        };
+        let parse = |text: &str| toml::from_str::<toml::Value>(text).expect("toml");
+        assert!(candidate.reads_as(&parse("[metadata]\nrule_id = \"rule-a\"\n")));
+        assert!(!candidate.reads_as(&parse("[metadata]\nrule_id = \"rule-b\"\n")));
+        assert!(!candidate.reads_as(&parse("[rule]\nname = \"no id\"\n")));
+    }
+
+    #[test]
+    fn a_template_path_keeps_its_surrounding_whitespace() {
+        assert_eq!(
+            normalize_relative_input("code-structures/normal ").expect("valid"),
+            "code-structures/normal "
+        );
+        assert_eq!(normalize_relative_input(" a/b").expect("valid"), " a/b");
+        assert!(normalize_relative_input("../x").is_err());
+    }
+}

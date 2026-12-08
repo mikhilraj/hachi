@@ -1,0 +1,117 @@
+# ============================================================
+# CROSS-CUTTING RULE: Background Work
+# ============================================================
+# Applies to the ongoing service, the one ongoing notification, the one WorkManager use and every
+# declaration that could wake the watch. The watch owns only the work it starts (D34 amended by
+# S-21); a phone-started run keeps the phone's notification and is bridged.
+# Source: wear-app.md §1, §2.5, §3.3, §3.5, §4.6, §7.2, §9.4, D7, D15; S-21.
+
+[metadata]
+rule_id = "background-work"
+layer = "cross_cutting"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["composition_root", "tile"]
+version = "1.0.0"
+
+[rule]
+name = "The watch owns only the work it starts: one foreground service, one notification, one flushNow"
+description = """
+A run the user starts on the watch may use one foreground service and one ongoing notification and
+may keep the SDK alive while it runs. A run started on the phone keeps the phone's notification and
+is bridged by the system; the watch never posts a second one and never starts a service for it. The
+only other background work is a one-time WorkManager flushNow when charging and on Wi-Fi; there is
+no periodic work, no alarm and no second service.
+"""
+
+[started_here]
+record = ":wear:core:data's StartedHereStore holds the RunId set the watch started; it is in memory and clears on process death; the service retires one ended run with remove(runId), and clear() is reserved for sign-out, the whole-session reset"
+decision = "A run that arrives from the SDK's event flow without a record is phone-started; it gets no ongoing notification and no foreground service"
+lifecycle = "The service starts only from an explicit user action in a feature for a watch-started run; it observes that run through Circulation.status until a terminal RunState (DONE, FAILED or CANCELLED) or a non-retryable error, then removes the notification and stops; a confirmed stop action ends it the same way, and on target 37 onTimeout(startId, fgsType) stops the dataSync service at once, inside the platform's grace period"
+no_retro = "An in-flight run from before process death is not adopted as watch-started; the record is gone and the run is treated as phone-started"
+
+[foreground_service]
+count = 1
+file = "android/wear/app/.../ongoing/WearOngoingService.kt"
+type = "dataSync"
+notification = "the one ongoing notification, carrying ids only and cancelled with the service"
+never = ["a second foreground service", "a service for a phone-started run", "a service that starts the SDK", "a sticky restart that survives the run"]
+
+[notification]
+count = 1
+channel = "the one channel {Project}WearApplication creates"
+ids_only = "the notification carries ids (a RunId, a LoanId) and no text, name, amount or transcript"
+remote_input = "RemoteInput is used for a reply where the SDK's notification does, and the reply goes through the SDK"
+ongoing_activity = "OngoingActivity (wear-ongoing 1.1.0) on Wear 7; the activity reflects the same run"
+bridged = "A bridged phone notification is left to the system; the watch never re-posts or duplicates it"
+
+[work_manager]
+use = "one-time flushNow when the watch is charging and on Wi-Fi, with a unique-work name and a backoff policy"
+worker = "WearSnapshotFlushWorker.kt"
+file = "android/wear/app/.../snapshot/WearSnapshotWriter.kt and its worker, WearSnapshotFlushWorker.kt"
+never = ["a periodic request", "an exact alarm", "a second worker", "a wake lock", "a job that starts a feature"]
+
+[banned]
+alarms = "AlarmManager, setExact*, setRepeating* and every exact-alarm API"
+schedulers = "JobScheduler, a BroadcastReceiver used as a scheduler, a periodic Data Layer ping"
+services = "a second foreground service, a background service that outlives its run"
+power = "a wake lock, a keep-screen-on flag outside an active run"
+network = "no background network: the watch has no client (single client path, L-07)"
+
+[background]
+owner = "the watch owns only the work it starts (D34 amended by S-21)"
+started_here = "StartedHereStore records the RunIds the watch started; a run without a record is phone-started"
+service = "one foreground service, dataSync, started by a feature action and stopped with the run"
+notification = "one ongoing notification, ids only, cancelled with the run; a bridged phone notification is left to the system"
+deferrable = "one-time flushNow when charging and on Wi-Fi, with a unique-work name and a backoff policy"
+never = ["a periodic request", "an exact alarm", "a second foreground service", "a wake lock", "a BroadcastReceiver as a scheduler"]
+
+[quick_check]
+question = "Is this work the watch's to start?"
+check = """
+✅ The service starts only for a RunId StartedHereStore records
+✅ One foreground service, one ongoing notification, ids only, cancelled with the run
+✅ A phone-started run gets no second notification and no service
+✅ The only WorkManager request is a one-time flushNow when charging on Wi-Fi
+✅ No alarm, no periodic work, no wake lock, no second service
+✅ The service never starts the SDK and never starts a feature
+❌ Never: a notification for a bridged run, an exact alarm, a periodic worker, a second foreground service
+"""
+
+[example]
+code = '''
+// The one decision the ongoing path makes: is this run the watch's?
+// It lives in WearOngoingService.onStartCommand; StartedHereStore is the only input.
+// Callers check StartedHereStore before startForegroundService() so phone-started runs
+// never trigger ForegroundServiceDidNotStartInTimeException on API 31+.
+if (runStore.contains(runId)) {
+    startForeground(
+        NOTIFICATION_ID,
+        notification.build(runId).build(),
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+    )
+} else {
+    stopSelf(startId)             // phone-started: the system bridges it
+}
+
+// The only deferrable work: a one-time flush when charging and on Wi-Fi.
+val flush = OneTimeWorkRequestBuilder<WearSnapshotFlushWorker>()
+    .setConstraints(
+        Constraints.Builder()
+            .setRequiresCharging(true)
+            .setRequiredNetworkType(NetworkType.UNMETERED)
+            .build(),
+    )
+    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.MINUTES)
+    .build()
+'''
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  "../_cross_cutting/wear-surfaces.toml",
+  "../_cross_cutting/performance.toml",
+  "../composition_root/_composition_root_rules.toml",
+  "../data/snapshot.toml",
+]

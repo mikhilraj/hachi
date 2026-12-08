@@ -1,0 +1,340 @@
+# ============================================================
+# CROSS-CUTTING RULE: CAPABILITIES AND PERMISSIONS
+# ============================================================
+# Applies to: `CapabilityProbe`, `Capability`, `PermissionProbeContract`, `ConsentGateContract`, the access probes and every surface member whose effect needs a capability or a consent.
+# swift-sdk.md section 1, section 3.4, section 4.1, section 4.3, section 10 decision 8; S-5 for the refusal code; L-110 for the platform scope.
+# Authority: stack/_blueprints/swift-sdk.md section 3.4 and section 4.1; _cross_target contracts/error-code-registry.toml (the refusal code, S-5) and L-110 (the platform scope).
+# An absent capability is an answer, never a silent success.
+# ============================================================
+
+[metadata]
+
+rule_id = "capabilities-and-permissions"
+
+layer = "cross_cutting"
+
+category = "platform"
+
+severity = "error"
+
+applies_to = ["domain", "infrastructure", "api", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+
+]
+
+[rule]
+
+name = "Ask the probe first; answer Unsupported; never pretend a capability exists"
+
+description = '''
+iOS cannot read another app's screen, tap or type into it, read notifications, screen calls, read usage stats or draw over another app. `Capability` names all of them; `CapabilityProbe` answers a supported `Set<Capability>` at launch, before any effect adapter is called; the Api layer builds the host-readable `CapabilitySnapshot` exposed by `{swift_module_prefix}.capabilities`. `PermissionProbeContract` answers a `PermissionSnapshot`: microphone, notification authorization, local notifications, and `.restricted` for a platform-absent kind. `SettingsURIBuilderContract` builds the app's own settings `URL`; the host explicitly invokes `SettingsOpener.openSettings()` after a user action.
+Every member of `KioskControllerContract` whose capability is absent answers `.unsupported` to the core, `Access.permissions` reports `.restricted` for a platform-absent permission, and every surface member whose effect needs an absent capability throws `SdkError.capabilityUnsupported` (S-5) instead of doing nothing. The probe records a short reason per absent capability. It never learns by trying: it does not open the microphone, post a notification or open a settings page to see whether the call would succeed.
+A permission granted after launch is read again on the next call; hardware capability remains independent of authorization, and a refusal is never cached for the process. A restricted profile is not a denial, and a host conflict is not a denial: each keeps its own state and remedy. The microphone and notification adapters are the only code that calls a request API, after the host supplies its purpose strings; the SDK asks for no camera, photo, contact, location or tracking access.
+'''
+
+[capability_set]
+
+present = "microphone capture, local notifications, Keychain, the core's networking, the passthrough surfaces; each is reported present when the hardware or service exists and the build allows it, independently of user authorization. macOS accessibility, screenRecording and automation capabilities still require their separate TCC permission grants (S-19)"
+
+absent = "screen reading, app control, screenshots, notification reading, call screening, usage stats, overlay windows; each is absent on every iOS build, whatever the hardware. The macOS build exposes accessibility, screenRecording and automation; iOS keeps .unsupported for all three"
+
+report = "`{swift_module_prefix}.capabilities` and `CapabilitySnapshot` with the reason each absent capability is absent; the permission side is reported by `PermissionSnapshot`, not by this set"
+
+refusal = "`SdkError.capabilityUnsupported(Capability)` is the decision (S-5); the fallback is `unavailable(code: DEVICE_UNAVAILABLE)` with a `capability` field, used only if the scaffold proves the registry code impossible or where a throw is impossible"
+
+[permissions]
+
+microphone = "`AVAudioApplication.requestRecordPermission` on iOS 17, after the host's `NSMicrophoneUsageDescription`; one prompt, then `.granted`, `.denied` or `.restricted`"
+
+accessibility_macos = "macOS: `AXIsProcessTrusted()`; no prompt from the SDK, the host opens System Settings > Privacy & Security > Accessibility"
+
+screen_recording_macos = "macOS: `CGPreflightScreenCaptureAccess()` to read and `CGRequestScreenCaptureAccess()` to ask once, behind `NS*UsageDescription`-free Screen Recording TCC"
+
+automation_macos = "macOS: the Apple Events TCC prompt, after the host's `NSAppleEventsUsageDescription`; the SDK itself sends no Apple Event"
+
+notifications = "`UNUserNotificationCenter.requestAuthorization(options:)`; `.restricted` for a kind iOS does not expose, and the probe never calls the request API"
+
+absent_kinds = "the iOS-absent permission kinds stay in the vocabulary for parity and report `.restricted`; they are never granted, never requested and never mapped to a settings URL"
+
+host = "the host owns the Info.plist purpose strings and the notification delegate; the SDK never edits the host's plist and never ships a purpose string"
+
+[permission_kinds]
+
+list = ["microphone", "notificationAuthorization", "localNotifications", "accessibility", "screenRecording", "automation", "notificationAccess", "overlayFallback", "callScreeningRole", "usageAccess"]
+
+declared_note = "`NSMicrophoneUsageDescription`, `NSAppleEventsUsageDescription` on macOS and the notification prompt are the only declarations; the seven iOS-absent kinds have no iOS API, no plist key and no prompt"
+
+[permission_states]
+
+shape = "enum PermissionState: Sendable, Hashable { case granted; case denied; case restricted; case conflictingHost(bundleIdentifier: String); case unknown(String) }"
+
+snapshot = "package struct PermissionSnapshot: Sendable, Hashable holds a Timestamp and one PermissionState per PermissionKind, including any conflicting host state"
+
+restricted = "a supervised device or a profile blocks the kind: no prompt can grant it, and the host explains the restriction"
+
+conflicting_host = "another app or profile holds the microphone or notification authorization; `HostConflictProbeAdapter` answers nil on iOS today and the state stays in the vocabulary for parity"
+
+[probes]
+
+home = "`{swift_module_prefix}AccessInfrastructure`, `Adapters/`; one file per probe, named in `contract`"
+
+contract = "`PermissionProbeContract`; the access adapters are `MicrophonePermissionProbeAdapter`, `NotificationPermissionProbeAdapter`, `HostConflictProbeAdapter` and, on macOS, `AccessibilityPermissionProbeAdapter`, `ScreenRecordingPermissionProbeAdapter` and `AutomationPermissionProbeAdapter` (S-19); `CapabilityProbe` and `CapabilityProbeAdapter` are the device target's hardware table"
+
+rule = "a probe reads the platform's authorization state and returns a `PermissionState`; it never calls a request API, opens a settings page or changes a setting"
+
+refresh = "a probe is re-run when the scene becomes active and on the host's request, with `probeDebounceMilliseconds`; a granted-later kind is read again, never cached for the process"
+
+[settings]
+
+contract = "`SettingsURIBuilderContract` returns a `URL`; `AppSettingsURIBuilder` is the pure builder and `SettingsOpener` is the one `UIKit` opener"
+
+domain_type = "`SettingsDestination`: the app's own settings `URL` or none, decided per `PermissionKind`; no platform type crosses the boundary"
+
+adapter = "`SettingsOpener` is the one `UIKit` type: `UIApplication.openSettingsURLString` becomes a `URL` opened only by an explicit host call to `openSettings()`"
+
+surface = "`Access.settingsDestination(kind)` returns `URL?`; the api layer hands the host a value and constructs no `UIApplication`, and the builder stores no context and no URL"
+
+never = ["`requestRecordPermission` outside `AvAudioCaptureAdapter`", "`requestAuthorization` outside `UnUserNotificationAdapter`", "opening settings automatically during a probe or after denial", "a per-permission pane iOS does not expose", "a plist write"]
+
+[access_table]
+
+microphone = "the system microphone prompt through `AVAudioApplication.requestRecordPermission`; after a denial, the app's own settings page through `SettingsOpener`"
+
+accessibility = "macOS only: `AXIsProcessTrusted()` reports the grant, and the settings destination is System Settings > Privacy & Security > Accessibility"
+
+screen_recording = "macOS only: `CGPreflightScreenCaptureAccess()` reports the grant and `CGRequestScreenCaptureAccess()` asks once; the settings destination is System Settings > Privacy & Security > Screen Recording"
+
+automation = "macOS only: the Apple Events TCC grant, requested by the host with `NSAppleEventsUsageDescription`; the settings destination is System Settings > Privacy & Security > Automation"
+
+notification_authorization = "the system notification prompt through `UNUserNotificationCenter.requestAuthorization(options:)`; after a denial, the app's own settings page; local notifications need no separate access"
+
+absent_kinds = "no system screen exists on iOS; the kind reports `.restricted` and no settings URL is built. On macOS, accessibility, screenRecording and automation each have their System Settings > Privacy & Security pane (S-19)"
+
+restricted_settings = "the host explains the profile restriction first; the user changes it outside the app, and the next probe reads the new state"
+
+[consent]
+
+purposes = "`SharingPurpose` is the kernel projection of the shared consent vocabulary; Swift declares no second purpose enum"
+
+record = "`PurposeConsent(noticeVersion: NoticeVersion, grantedAt: Timestamp)`, one per purpose, carried by `ConsentState`"
+
+state = "`ConsentState(purposes: [SharingPurpose: PurposeConsent], language: LanguageTag)`; no ledger and no local database"
+
+grant = "`Access.grantConsent(ConsentGrant(purpose: purpose, noticeVersion: noticeVersion))`: one passthrough call per purpose, because the core's grant command carries one purpose and one notice version"
+
+withdraw = "`Access.withdrawConsent(purpose)`: stops the purpose immediately and triggers deletion within `erasureSlaDays`, the product data value Swift reads and never re-declares"
+
+notice = "the notice version comes from the handshake record the core exposes; Swift compiles in no version"
+
+ledger = "the backend's account module is the record; Swift keeps no consent ledger, no `UserDefaults` flag and no local database"
+
+feature_map_note = "the purpose-to-feature map is product data; one purpose per row in the product permissions table, never a Swift switch"
+
+unknown = "an unknown purpose is parsed as `unknown(String)` and never granted, sent or stored; a passive signal still reaches the core only while its purpose is granted"
+
+[gates]
+
+purpose_map = "the access-to-purpose map is product data; `RunGateService` reads it at run time"
+
+run = "`RunMayStartSpec`: every required permission granted, no conflicting host, consent for the run's purposes"
+
+passive = "`ConsentGateContract.maySend(purpose)` answers before a passive signal is pushed; a false drops it without a retry and logs the purpose, never the content"
+
+withdrawal = "a withdrawal stops the relay at its next check; a run in flight is cancelled by the core"
+
+wipe = "withdrawal of the store's purposes calls the core's `wipe()` once all of them are gone; Swift performs no deletion itself"
+
+[rules]
+
+no_silent = "a silent no-op is banned; an absent capability is a refusal the host can render, and a refused passive signal is logged, never pushed"
+
+before_action = "the probe answers before the adapter is called, never after a failure; a denial is read from the platform state, not inferred from an error"
+
+parity = "the surface set and the operations do not shrink; only the capability answers change, so an absent capability removes an effect and never a method"
+
+snapshot = "`CapabilitySnapshot` and `PermissionSnapshot` are immutable once built; the host reads them and never mutates them"
+
+adapter_input = "every adapter receives the probe result, never the global process state; a probe result is a value, so two calls cannot disagree within one operation"
+
+errors = "one refusal shape: `.unsupported` for a port and `capabilityUnsupported` for a surface member; a denied or restricted permission is reported in `PermissionSnapshot` and becomes `GateReason.missingPermission` / `SdkError.policyBlocked(code: ErrorCodes.permissionRequired, reason:)`, never `capabilityUnsupported`, never as a silent success"
+
+availability = "`#available` guards an API call, never the capability answer; a version check that hides a missing capability is a defect"
+
+[decision_flow]
+
+launch = "`CapabilityProbe` runs at launch, before any adapter is constructed, so the graph is built from a value and not from a platform call"
+
+probe = "the probe asks each system API for its answer; it never tries an operation to find out, so a denial cannot be manufactured by the probe itself"
+
+snapshot = "the probe returns domain values using Kernel Capability cases; Application/Api mapping builds CapabilitySnapshot with reasons. PermissionProbeContract returns its domain PermissionSnapshot, separately projected to the Api model"
+
+publish = "`{swift_module_prefix}.capabilities` exposes the snapshot to the host; `Access.permissions` exposes the permission states"
+
+surface = "a surface member checks the snapshot before it calls an adapter; the check is one guard, not a retry loop"
+
+present = "the capability is present: the member calls the adapter and returns its result; a permission still has to be granted"
+
+absent_port = "a port member answers `.unsupported` to the core and calls no adapter; the core keeps its documented fallback"
+
+absent_surface = "a surface member throws `SdkError.capabilityUnsupported(Capability)` (S-5), names the capability and the operation, and returns no fake value"
+
+restricted = "`Access.permissions` reports `.restricted` for a kind iOS does not expose; a conflicting host and a granted-later kind keep their own states and remedies"
+
+[constants]
+
+capability = "`Capability` is a kernel enum; its cases are the vocabulary, not a local string list, and a new case is added to the enum and the probe table together"
+
+snapshot = "CommonApi owns the host CapabilitySnapshot with set and reasons; probes and domain specifications never import it. Domain PermissionSnapshot and the separate Api projection carry the checked states"
+
+refusal = "`SdkError.capabilityUnsupported(Capability)` is the decision (S-5); the fallback code is `DEVICE_UNAVAILABLE`, used only if the scaffold proves the registry code impossible or where a throw is impossible"
+
+purpose_strings = "the purpose strings live in the host's Info.plist; the package ships none and a test fails one"
+
+permission_kinds = "the permission kinds live in the kernel's `Access.permissions` vocabulary, a closed set that an unknown kind fails to decode"
+
+probe_reasons = "the reason strings live in `CapabilityProbe`; no surface invents a reason and no reason is built from a localized string"
+
+[enforcement]
+
+scan = "a grep for `AVAudioApplication`, `UNUserNotificationCenter`, `UIApplication.openSettingsURLString` and `#available` outside the probe, its adapters and `SettingsOpener`"
+
+roots = "the package's `Sources/` tree; the host's Info.plist is outside the scan; iOS has no manifest merger and no role manager, so the Android manifest scans have no twin and the purpose-string scan replaces the media and SMS ones"
+
+tests = "a test builds a snapshot with a capability absent and asserts `.unsupported` from the port and the typed error from the surface; a second test builds a permission snapshot and asserts `.restricted` and the consent refusal"
+
+review = "a member that returns a success for an absent capability is a design error, and so is a consent or permission check that lives in a view"
+
+[[scan_greps]]
+id = "request-api-only-in-adapters"
+pattern = 'requestRecordPermission|requestAuthorization'
+scope = "ios/swift-sdk/Sources/**"
+command = 'grep -rnE "requestRecordPermission|requestAuthorization" ios/swift-sdk/Sources --include="*.swift"'
+expectation = "only `AvAudioCaptureAdapter` and `UnUserNotificationAdapter` call a request API; a probe only reads the state"
+
+[[scan_greps]]
+id = "consent-passthrough"
+pattern = 'grantConsent|withdrawConsent|listConsents'
+scope = "ios/swift-sdk/Sources/**"
+command = 'grep -rnE "grantConsent|withdrawConsent|listConsents" ios/swift-sdk/Sources --include="*.swift"'
+expectation = "every hit reaches the core's AccountApi; no local consent store and no UserDefaults flag"
+
+[quick_check]
+
+check = '''
+✅ Does every absent-capability path answer `.unsupported` or throw `capabilityUnsupported`?
+✅ Does `CapabilityProbe` answer before any adapter call?
+✅ Does `Access.permissions` report `.restricted` for a platform-absent kind?
+✅ Does `{swift_module_prefix}.capabilities` report the set and the reason?
+✅ Is there no silent no-op anywhere, and is the snapshot immutable after launch?
+✅ Does `#available` guard only the API, never the capability answer?
+✅ Is no purpose string shipped in the package?
+✅ Is the request API called only in its one adapter?
+✅ Is consent per purpose, with the notice version from the handshake?
+✅ Is there no Swift consent ledger, `UserDefaults` flag or local database?
+✅ Does a conflicting host or a restricted profile keep its own state?
+'''
+
+[examples.bad]
+code = '''
+❌ func readScreen() async -> Result<ScreenTree, PortError> { .success(.empty) }
+❌ func takeShot() async -> UIImage? { UIImage() }   // the probe never ran; a check after the adapter threw is too late
+❌ let granted = UserDefaults.standard.bool(forKey: "microphone")   // a cached refusal
+❌ var hasConsent = false                                // a consent ledger in the SDK
+❌ try? await requestRecordPermission()                  // a request outside the one adapter
+'''
+[examples.good]
+code = '''
+✅ package func recordDamageNote() async throws -> DamageNote {
+✅     guard capabilities.supports(.microphone) else {
+✅         throw SdkError.capabilityUnsupported(.microphone)
+✅     }
+✅     guard await permissions.microphone() == .granted else {
+✅         throw SdkError.policyBlocked(code: ErrorCodes.permissionRequired, reason: String(
+✅             describing: PermissionKind.microphone))
+✅     }
+✅     return try await capture.record(maxSeconds: 30)
+✅ }
+✅ // an absent capability: no adapter runs
+✅ package func readScreen() async -> Result<ScreenTree, PortError> { .failure(.unsupported) }
+'''
+
+[examples.snapshot]
+code = '''
+// The domain gate reads this immutable snapshot. The Api layer projects states for the host.
+package struct PermissionSnapshot: Sendable, Hashable {
+    package let checkedAt: Timestamp
+    package let states: [PermissionKind: PermissionState]
+
+    package func isGranted(_ kind: PermissionKind) -> Bool {
+        states[kind] == .granted
+    }
+}
+'''
+
+[examples.worked]
+title = "S-1 library lending: a damage note on loan LN-1042"
+
+code = '''
+✅ // S-1: a librarian records a damage note for loan LN-1042 on 31st-Oct-2026.
+✅ package func recordDamageNote() async throws -> DamageNote {
+✅     guard capabilities.supports(.microphone) else {
+✅         throw SdkError.capabilityUnsupported(.microphone)
+✅     }
+✅     guard await permissions.microphone() == .granted else {
+✅         throw SdkError.policyBlocked(code: ErrorCodes.permissionRequired, reason: String(
+✅             describing: PermissionKind.microphone))
+✅     }
+✅     return try await capture.record(maxSeconds: 30)
+✅ }
+✅ // absent capability: .unsupported; a permission refusal separately uses the PERMISSION_REQUIRED
+✅ // registry code
+✅ package func readScreen() async -> Result<ScreenTree, PortError> { .failure(.unsupported) }
+'''
+
+[not_carried]
+
+note = "The Kotlin reference's Gradle project, Hilt module, companion object and sealed class have no Swift twin; the SwiftPM target, constructor injection, static members and enums with associated values replace them, and those Kotlin forms are not carried over."
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

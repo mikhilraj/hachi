@@ -1,0 +1,532 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "args"
+layer = "presentation"
+description = "Command-line argument types ({CommandName}Args, one per command), parsed from the arguments after the program name (syntax only) and converted into application commands/queries (values), mirroring requests"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One args type per file: commands/args/{command_name}_args.rs ->
+# {CommandName}Args, re-exported from commands/args/mod.rs. {command_name}
+# is the command as the user types it (the binary without the workspace
+# prefix, or the sub-command); its handler is {CommandName}CliHandler. Args
+# types never live in handlers, in src/bin/ or in src/server/.
+name_pattern = "{CommandName}Args"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# Default lets parse() start from "nothing given"; PartialEq/Eq let the
+# parser's unit tests compare whole values. Args are never serialized, so
+# they derive no shared_serialization_presentation trait.
+standard = ["Debug", "Clone", "Default", "PartialEq", "Eq"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+# Raw values as typed: Option<String> for a flag with a value (parsed into
+# domain types by the conversion), bool for a switch, Vec<String> for a
+# repeated flag or positional values.
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "parse"
+visibility = "pub"
+signature = "pub fn parse<I: IntoIterator<Item = String>>(arguments: I) -> Result<Self, CliError>"
+description = "The one parser (inherent, no parser trait): walks the arguments after the program name, accepting --flag value and --flag=value. Checks SYNTAX only - known flags, a value for flags that take one, none for switches, no excluded combinations. -h/--help returns Err(CliError::Help(usage)); any syntax failure Err(CliError::Usage(message)). Pure: prints nothing, reads no stdin, files or environment. A command shared by several binaries takes the binary's mode first - pub fn parse<I: IntoIterator<Item = String>>(mode: {Mode}, arguments: I) -> Result<Self, CliError> - fills the usage text from USAGE_TEMPLATE with it and keeps it as a field for the handler"
+
+[[methods.common]]
+name = "into_command"
+visibility = "pub"
+signature = "pub fn into_command(self) -> Result<{Action}Command, Vec<ValidationError>>"
+description = "The one conversion (queries: into_query(self) -> Result<{Name}Query, Vec<ValidationError>>): checks VALUES and builds the application message. Ids are parsed with shared_id_application::parse and wrapped with {Name}Id::from_bytes, numbers with str::parse; every rejected value is collected as ValidationError::new(flag, message), the flag being its FLAG_* constant and the message a MSG_* constant. Terminal-only options (--jsonl, --yes) are read by the handler before this call, process options (--config) by the binary, which passes them to the wiring; neither is part of the message. The handler propagates with ? (CliError: From<Vec<ValidationError>>, exit 2)"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: argument parsing is hand-written on std; no
+# argument-parser crate (clap, argh, pico-args, lexopt) is used, and none has
+# an owner. uuid only through shared_id_application. ValidationError is the application
+# crate's single shape (use {module}_application::errors::ValidationError).
+# The command's own flags, the usage text and defaults come from
+# crate::constants::{command_name}_command_constants; the flags every command
+# shares (--help, -h, --jsonl, --yes, --config) and the parser's messages from
+# crate::constants::cli_constants, never inline and never redefined.
+[imports]
+std = []
+external = ["{module}_application::errors::ValidationError"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::..., use shared_api_application::...), shared_api_presentation,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/presentation/commands/args/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/lending/presentation/src/commands/args/cancel_loans_args.rs
+use lending_application::dtos::{AccountId, LoanId};
+use lending_application::errors::ValidationError;
+use lending_application::messages::commands::CancelLoansCommand;
+
+use crate::commands::errors::CliError;
+use crate::constants::cancel_loans_command_constants::{
+    FLAG_ACCOUNT, FLAG_LOAN, FLAG_REASON, MAX_REASON_LENGTH, MSG_ACCOUNT_REQUIRED,
+    MSG_REASON_TOO_LONG, USAGE,
+};
+use crate::constants::cli_constants::{
+    FLAG_CONFIG, FLAG_HELP, FLAG_HELP_SHORT, FLAG_JSONL, FLAG_YES, INLINE_VALUE_SEPARATOR,
+    MSG_EXPECTS_A_VALUE, MSG_INVALID_ID, MSG_TAKES_NO_VALUE, MSG_UNKNOWN_ARGUMENT,
+};
+
+/*
+Purpose: Command line of cancel_loans, which cancels every open loan of an account (--account ID),
+or one loan of it (--loan ID), recording an optional --reason on each. The account is the owner
+every read and save is scoped to (L-138), so parse requires it; into_command checks the ids and the
+reason length and builds a CancelLoansCommand. --yes (skip the confirmation) and --jsonl (JSON lines
+output) steer the terminal and are read by CancelLoansCliHandler before the conversion; --config is
+read by the binary.
+Command: bin cancel_loans (src/bin/cancel_loans.rs), e.g.
+cancel_loans --account 7c9e6679-7425-40de-944b-e07fc1f90ae7
+--loan 550e8400-e29b-41d4-a716-446655440000 --reason 'account request'
+cancel_loans --account 7c9e6679-7425-40de-944b-e07fc1f90ae7 --yes --jsonl
+
+Target Message: CancelLoansCommand, built by CancelLoansCommand::new(loan_id, account_id,
+reason) from --loan (Option<LoanId>), --account (Option<AccountId>) and --reason
+(Option<String>)
+
+Flags:
+- `--loan ID`: loan - value, optional (one loan of the account)
+- `--account ID`: account - value, required
+- `--reason TEXT`: reason - value, optional (at most MAX_REASON_LENGTH characters)
+- `--yes`: yes - switch, required when stdin is not a terminal
+- `--jsonl`: jsonl - switch, optional
+- `--config PATH`: config - value, optional
+- `-h`, `--help`: prints the usage text and exits 0
+
+Positional Arguments: None - flags only
+
+Excluded Combinations: none; --account is required (MSG_ACCOUNT_REQUIRED, a CliError::Usage) and
+--loan narrows the run to one loan of that account
+
+Terminal Options: --yes (skip the confirmation question) and --jsonl (one LoanResponse JSON
+object per line); both are read by the handler before into_command consumes the args. --config
+is a process option: the binary reads it and passes it to the wiring.
+
+Usage Text: USAGE in constants/cancel_loans_command_constants.rs
+
+Fields Overview: Option<String> per value flag (loan, account, reason, config) holding the text
+as typed; bool per switch (yes, jsonl). No domain types: ids are parsed by into_command so every
+rejected value is reported together.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CancelLoansArgs {
+    /// `--loan ID`: narrows the run to this one loan of the account (raw text, parsed by
+    /// into_command)
+    pub loan: Option<String>,
+
+    /// `--account ID`: required; the account every read and save is scoped to, whose open loans
+    /// are cancelled when no --loan narrows the run
+    pub account: Option<String>,
+
+    /// `--reason TEXT`: recorded on each cancelled loan
+    pub reason: Option<String>,
+
+    /// `--yes`: do not ask for confirmation (required when stdin is not a terminal)
+    pub yes: bool,
+
+    /// `--jsonl`: one JSON line per cancelled loan instead of plain text
+    pub jsonl: bool,
+
+    /// `--config PATH`: the configuration to run against (read by the binary, passed to the wiring)
+    pub config: Option<String>,
+}
+
+/*
+Purpose: Parsing and conversion for CancelLoansArgs. parse walks the arguments after the program
+name and checks only their syntax, returning CliError::Help or CliError::Usage; into_command
+checks the values (ids through shared_id_application, the reason length) and builds
+CancelLoansCommand,
+collecting every rejected value as a ValidationError named by its flag.
+
+Implementation Type: Inherent impl: parse(arguments) and into_command(self)
+
+Parse Method: parse(arguments): (1) split each argument at INLINE_VALUE_SEPARATOR into flag and
+inline value, (2) read a value flag from the inline value or the next argument (missing: Usage
+with MSG_EXPECTS_A_VALUE), (3) reject a value on a switch (Usage with MSG_TAKES_NO_VALUE), (4)
+return Help(USAGE) on a bare -h/--help, which is a switch too, so --help=x is that same Usage,
+(5) reject any other argument (Usage with MSG_UNKNOWN_ARGUMENT), (6) after the loop require
+--account (Usage with MSG_ACCOUNT_REQUIRED).
+
+Conversion Method: into_command(self): (1) parse --loan and --account with parse_id into
+LoanId / AccountId::from_bytes, a malformed id becoming ValidationError::new(flag,
+MSG_INVALID_ID), (2) reject a reason over MAX_REASON_LENGTH characters (MSG_REASON_TOO_LONG), (3)
+return every error together, else CancelLoansCommand::new(loan_id, account_id, reason).
+
+Error Handling: parse returns CliError directly (Help exit 0, Usage exit 2). The conversion
+returns Vec<ValidationError>; CancelLoansCliHandler propagates it with ? through CliError:
+From<Vec<ValidationError>> (exit 2, one 'error: <flag>: <message>' line per rejected flag).
+
+Helper Methods: parse_id(flag, raw, errors) -> Option<[u8; 16]>, a private free function of this
+file wrapping shared_id_application::parse and recording a ValidationError named by the flag
+
+Testing Support: Unit tests in the same file: parse of --loan without --account is Usage
+(MSG_ACCOUNT_REQUIRED); parse of --account <id> --loan=<id> --yes sets account, loan and yes;
+into_command on a malformed id returns one ValidationError for --loan.
+
+Generics: None
+
+Trait Bounds: parse<I: IntoIterator<Item = String>> - any iterator of owned arguments
+(std::env::args().skip(1) in the binary, a Vec<String> in tests)
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl CancelLoansArgs {
+    /*
+    Purpose: Parses the arguments after the program name into CancelLoansArgs, checking only
+    their syntax. Called by src/bin/cancel_loans.rs before anything else runs, so a usage error
+    or --help ends the process before logging, the signal watcher or the wiring start.
+
+    Method Kind: Parser - parse(arguments) -> Result<Self, CliError>
+
+    Algorithm:
+    1. Start from Self::default()
+    2. For each argument, split flag and inline value at INLINE_VALUE_SEPARATOR
+    3. Match the flag: read its value, set its switch, or return Help / Usage (unknown flag)
+    4. Require --account (the owner the run is scoped to)
+    5. Return the parsed args
+
+    Accepted Input: --flag value and --flag=value for value flags; bare switches; a bare -h or
+    --help anywhere
+
+    Rejected Input:
+    - Unknown argument -> CliError::Usage(MSG_UNKNOWN_ARGUMENT and the argument)
+    - Value flag last -> CliError::Usage(the flag and MSG_EXPECTS_A_VALUE)
+    - Value on a switch, -h and --help included -> CliError::Usage(the flag and MSG_TAKES_NO_VALUE)
+    - No --account -> CliError::Usage(MSG_ACCOUNT_REQUIRED)
+
+    Parameters:
+    - `arguments`: the arguments after the program name (std::env::args().skip(1) in the binary)
+
+    Returns: The parsed args, or CliError::Help (exit 0) / CliError::Usage (exit 2).
+
+    Side Effects: None - pure function (no I/O, no printing, no environment)
+
+    Panics: None - never panics
+
+    Generics: I: IntoIterator<Item = String> - the argument source
+    Lifetimes: None
+
+    Testing Support: Table of argument lists and expected results (value or CliError variant) in
+    the file's tests module.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: API Architect
+    Related_tickets: N/A
+    */
+    pub fn parse<I: IntoIterator<Item = String>>(arguments: I) -> Result<Self, CliError> {
+        let mut parsed = Self::default();
+        let mut arguments = arguments.into_iter();
+        while let Some(argument) = arguments.next() {
+            let (flag, inline) = match argument.split_once(INLINE_VALUE_SEPARATOR) {
+                Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+                None => (argument, None),
+            };
+            let mut value = |name: &str| {
+                inline
+                    .clone()
+                    .or_else(|| arguments.next())
+                    .ok_or_else(|| CliError::Usage(format!("{name}{MSG_EXPECTS_A_VALUE}")))
+            };
+            let switch = |name: &str| match &inline {
+                Some(_) => Err(CliError::Usage(format!("{name}{MSG_TAKES_NO_VALUE}"))),
+                None => Ok(true),
+            };
+            match flag.as_str() {
+                FLAG_LOAN => parsed.loan = Some(value(FLAG_LOAN)?),
+                FLAG_ACCOUNT => parsed.account = Some(value(FLAG_ACCOUNT)?),
+                FLAG_REASON => parsed.reason = Some(value(FLAG_REASON)?),
+                FLAG_YES => parsed.yes = switch(FLAG_YES)?,
+                FLAG_JSONL => parsed.jsonl = switch(FLAG_JSONL)?,
+                FLAG_CONFIG => parsed.config = Some(value(FLAG_CONFIG)?),
+                FLAG_HELP | FLAG_HELP_SHORT => {
+                    // A switch like any other: --help=x is a usage error, never Help
+                    switch(&flag)?;
+                    return Err(CliError::Help(USAGE.to_owned()));
+                }
+                _ => return Err(CliError::Usage(format!("{MSG_UNKNOWN_ARGUMENT}{flag}"))),
+            }
+        }
+        // The account scopes the run (L-138): syntax, so a usage error, not a value error
+        if parsed.account.is_none() {
+            return Err(CliError::Usage(MSG_ACCOUNT_REQUIRED.to_owned()));
+        }
+        Ok(parsed)
+    }
+
+    /*
+    Purpose: Checks the values of the parsed flags and converts them into CancelLoansCommand.
+    Called by CancelLoansCliHandler::run after it has read --yes and --jsonl; every rejected
+    value is collected, named by its flag, so one run reports them all.
+
+    Method Kind: Conversion - into_command(self) -> Result<CancelLoansCommand,
+    Vec<ValidationError>>
+
+    Algorithm:
+    1. Parse --loan and --account with parse_id into LoanId / AccountId::from_bytes
+    2. Reject a reason longer than MAX_REASON_LENGTH characters
+    3. Return every error together, else CancelLoansCommand::new(loan_id, account_id, reason)
+
+    Accepted Input: Well-formed ids for --loan / --account and a reason of at most
+    MAX_REASON_LENGTH characters; yes, jsonl and config are not read (terminal and process
+    options)
+
+    Rejected Input:
+    - Malformed --loan or --account id -> ValidationError::new(flag, MSG_INVALID_ID)
+    - Reason longer than MAX_REASON_LENGTH -> ValidationError::new(FLAG_REASON, MSG_REASON_TOO_LONG)
+
+    Parameters: None (self only)
+
+    Returns: CancelLoansCommand, or every rejected value as Vec<ValidationError> (exit 2
+    through CliError: From<Vec<ValidationError>>).
+
+    Side Effects: None - pure function (no I/O, no printing, no environment)
+
+    Panics: None - never panics
+
+    Generics: None
+    Lifetimes: None
+
+    Testing Support: into_command on a malformed --loan id returns one ValidationError for
+    --loan; a valid id and a short reason build the command.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: API Architect
+    Related_tickets: N/A
+    */
+    pub fn into_command(self) -> Result<CancelLoansCommand, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+
+        let loan_id =
+            parse_id(FLAG_LOAN, self.loan.as_deref(), &mut errors).map(LoanId::from_bytes);
+        let account_id =
+            parse_id(FLAG_ACCOUNT, self.account.as_deref(), &mut errors).map(AccountId::from_bytes);
+
+        if self
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.chars().count() > MAX_REASON_LENGTH)
+        {
+            errors.push(ValidationError::new(FLAG_REASON, MSG_REASON_TOO_LONG));
+        }
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(CancelLoansCommand::new(loan_id, account_id, self.reason))
+    }
+}
+
+/// Parses an optional id flag through shared_id_application; a malformed id is recorded
+/// as the single ValidationError shape named by the flag.
+fn parse_id(flag: &str, raw: Option<&str>, errors: &mut Vec<ValidationError>) -> Option<[u8; 16]> {
+    match raw.map(shared_id_application::parse) {
+        Some(Ok(bytes)) => Some(bytes),
+        Some(Err(_)) => {
+            errors.push(ValidationError::new(flag, MSG_INVALID_ID));
+            None
+        }
+        None => None,
+    }
+}
+
+// A command shared by several binaries takes the binary's mode first: src/bin/import_loans_csv.rs
+// and src/bin/import_loans_json.rs both run import_loans, each with its own const MODE:
+// pub fn parse<I: IntoIterator<Item = String>>(format: ImportFormat, arguments: I) -> Result<Self,
+// CliError> The usage text is USAGE_TEMPLATE filled with the format's program name, and `format` is
+// kept as a field of ImportLoansArgs so ImportLoansCliHandler reads it from the args.
+
+// crates/lending/presentation/src/commands/args/mod.rs
+//     pub mod cancel_loans_args;
+//     pub mod list_loans_args;
+//
+//     pub use cancel_loans_args::CancelLoansArgs;
+//     pub use list_loans_args::ListLoansArgs;
+"""
+
+
+list_loans_args_example = """
+// The list-loans command-line args (design-rules/presentation/commands/args.toml [example]).
+// crates/lending/presentation/src/commands/args/list_loans_args.rs
+use lending_application::dtos::AccountId;
+use lending_application::errors::ValidationError;
+use lending_application::messages::queries::ListLoansQuery;
+
+use crate::commands::errors::CliError;
+use crate::constants::cli_constants::{
+    FLAG_HELP, FLAG_HELP_SHORT, FLAG_JSONL, INLINE_VALUE_SEPARATOR, MSG_EXPECTS_A_VALUE,
+    MSG_INVALID_ID, MSG_UNKNOWN_ARGUMENT,
+};
+use crate::constants::list_loans_command_constants::{
+    DEFAULT_LIMIT, FLAG_ACCOUNT, FLAG_LIMIT, MAX_LIMIT, MSG_ACCOUNT_REQUIRED, MSG_INVALID_LIMIT,
+    USAGE,
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListLoansArgs {
+    pub account: Option<String>,
+    pub limit: Option<String>,
+    pub jsonl: bool,
+}
+
+impl ListLoansArgs {
+    pub fn parse<I: IntoIterator<Item = String>>(arguments: I) -> Result<Self, CliError> {
+        let mut parsed = Self::default();
+        let mut arguments = arguments.into_iter();
+        while let Some(argument) = arguments.next() {
+            // Syntax only: --flag value and --flag=value
+            let (flag, inline) = match argument.split_once(INLINE_VALUE_SEPARATOR) {
+                Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+                None => (argument, None),
+            };
+            let mut value = |name: &str| {
+                inline
+                    .clone()
+                    .or_else(|| arguments.next())
+                    .ok_or_else(|| CliError::Usage(format!("{name}{MSG_EXPECTS_A_VALUE}")))
+            };
+            match flag.as_str() {
+                FLAG_ACCOUNT => parsed.account = Some(value(FLAG_ACCOUNT)?),
+                FLAG_LIMIT => parsed.limit = Some(value(FLAG_LIMIT)?),
+                FLAG_JSONL if inline.is_none() => parsed.jsonl = true,
+                // Help is a switch too: --help=x falls through to the usage error
+                FLAG_HELP | FLAG_HELP_SHORT if inline.is_none() => {
+                    return Err(CliError::Help(USAGE.to_owned()));
+                }
+                _ => return Err(CliError::Usage(format!("{MSG_UNKNOWN_ARGUMENT}{flag}"))),
+            }
+        }
+        // The account scopes the listing (L-138): syntax, so a usage error (exit 2) before any
+        // database wiring, as cancel_loans does
+        if parsed.account.is_none() {
+            return Err(CliError::Usage(MSG_ACCOUNT_REQUIRED.to_owned()));
+        }
+        Ok(parsed)
+    }
+
+    pub fn into_query(self) -> Result<ListLoansQuery, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+
+        // Values: ids through shared_id_application, field = the flag spelling
+        let account_id = match self.account.as_deref().map(shared_id_application::parse) {
+            Some(Ok(bytes)) => Some(AccountId::from_bytes(bytes)),
+            Some(Err(_)) => {
+                errors.push(ValidationError::new(FLAG_ACCOUNT, MSG_INVALID_ID));
+                None
+            }
+            None => None,
+        };
+
+        let limit = match self.limit.as_deref().map(str::parse::<usize>) {
+            None => DEFAULT_LIMIT,
+            Some(Ok(limit)) if (1..=MAX_LIMIT).contains(&limit) => limit,
+            Some(_) => {
+                errors.push(ValidationError::new(FLAG_LIMIT, MSG_INVALID_LIMIT));
+                DEFAULT_LIMIT
+            }
+        };
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(ListLoansQuery::new(account_id, limit))
+    }
+}
+"""

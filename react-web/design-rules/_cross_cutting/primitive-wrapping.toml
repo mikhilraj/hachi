@@ -1,0 +1,175 @@
+# ============================================================
+# CROSS-CUTTING RULE: Primitive wrapping
+# ============================================================
+# Applies to: every id, money value, timestamp, enum and state in web/ (react-web.md section 4.4,
+# 9.1 P4, P10; _cross_target shared-vocabularies.toml). A branded id is minted at the parser; money
+# stays minor units; an enum keeps its unknown member.
+# Source: react-web.md section 4.4, section 10.2; _cross_target shared-vocabularies.toml [values].
+
+[metadata]
+rule_id = "primitive-wrapping"
+layer = "cross_cutting"
+category = "type-system"
+severity = "error"
+applies_to = ["app", "routes", "features", "entities", "shared", "packages"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; the cross-target vocabulary rule is cited by path"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the sdk's Rust types are rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "A shared value has one TypeScript spelling, and only the edge mints it"
+description = """
+The generated types are the wire shape; the app narrows them at the edge. Each branded identifier
+in `shared-vocabularies.toml [values.ids]` (such as `LoanId`) is minted only by its entity parser
+after a uuid-syntax check; no other file casts a string to it. Money is { minor_units: number,
+currency: <market.currency_iso_code> } as generated (the ISO-4217 code of
+product/contracts/market.toml [market]); it is rendered only through formatMoney and never divided
+inline. A timestamp is unix milliseconds checked with Number.isSafeInteger. Every generated enum
+includes 'unknown', and a consumer renders a neutral state for it. A boolean pair that means three
+states is a discriminated union.
+"""
+
+# ============================================================
+# THE WRAPPED VALUES
+# ============================================================
+
+[ids]
+brands = "The product's branded identifier roster in _cross_target/design-rules/contracts/shared-vocabularies.toml [values.ids] (expanded from product/contracts/vocabularies.toml; never restated as a hard-coded product list here)."
+home = "packages/generated-types/src/contracts/brands.ts: one `string & { readonly __brand: '<IdName>' }` per kernel id from shared-vocabularies.toml [values.ids], written by the generator"
+mint = "only the entity parser: for example parseLoanResponse calls parseLoanId after a uuid-syntax test; no other cast exists"
+navigation_edge = "A route param and a search param are strings at the router boundary; the route re-wraps them with the entity parser before the view model sees them."
+never = ["a bare string for a branded id in a hook, a component prop or a query key", "a cast `as <IdName>` outside the parser", "a second brand declaration"]
+
+[money]
+shape = "{ minor_units: number, currency: <market.currency_iso_code> } as generated; minor units are integers"
+render = "formatMoney(money, locale) from @{project}/i18n; a currency symbol, a division by 100 and a toFixed outside that function are findings"
+arithmetic = "The client does not add, subtract or split money; the backend is the ledger."
+input = "An amount the user types is parsed to integer minor units once, with Number.isSafeInteger and a currency check, before the request."
+
+[time]
+shape = "unix milliseconds; a field is named *_at_ms and typed number"
+check = "Number.isSafeInteger at the parser; a float, a string or a second-based value is a parse error"
+format = "formatTimestamp and formatRelativeTime from @{project}/i18n; no Date arithmetic in a component"
+now = "A clock is passed in or read once in a hook; a component never calls Date.now() in render"
+
+[enums]
+source = "generated string-literal unions, not TypeScript enums"
+unknown = "every generated union includes 'unknown'; a switch has an explicit unknown branch and renders a neutral label"
+exhaustive = "a switch over a union has no default that hides a new member; a new member fails typecheck at every switch"
+state = "a UiState is a discriminated union, not two booleans and not a nullable field that means a second state"
+
+[errors]
+union = "ApiError is the one error type: an Error subclass with kind 'api' | 'network' | 'aborted' | 'parse' and the static factories api/network/aborted/parse"
+no_string_error = "A thrown string, a bare Error in a component and a nullable error string are findings; a hook returns the union."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+parser = "the only module allowed to mint a brand is entities/{entity}/parsers; an `as LoanId` anywhere else fails review"
+formatter = "a division by 100, a currency symbol or a toFixed in a component is a finding; only formatMoney divides"
+safe_integer = "every timestamp and money field passes Number.isSafeInteger at the parser"
+typecheck = "the branded type makes a raw string a type error at the hook and the component boundary"
+test = "the parser test covers a malformed uuid, an unsafe integer, a float and an unknown enum"
+review = "a primitive where a wrapped value belongs, a second brand or a hidden default in a union switch is blocking."
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[quick_check]
+check = """
+- Is a branded id minted only by its parser?
+- Is money rendered only through formatMoney?
+- Is every timestamp checked as a safe integer?
+- Does every union switch handle unknown explicitly?
+- Is a three-state UI a union rather than two booleans?
+"""
+
+[example]
+code = '''
+// apps/staff-console/src/entities/loan/parsers/parseLoanId.ts
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function parseLoanId(value: string): LoanId | undefined {
+  if (!UUID_PATTERN.test(value)) {
+    return undefined;
+  }
+  return value as LoanId; // the one sanctioned cast
+}
+
+// apps/staff-console/src/entities/loan/parsers/parseLoanResponse.ts
+export function parseLoanResponse(response: unknown): OverdueLoan | ParseFailure {
+  if (typeof response !== "object" || response === null || Array.isArray(response)) {
+    return { kind: "parse", messageId: "common.error.parse" };
+  }
+  const row = response as Readonly<Partial<Record<keyof LoanResponse, unknown>>>;
+  const id = typeof row.id === "string" ? parseLoanId(row.id) : undefined;
+  if (
+    id === undefined ||
+    typeof row.age_ms !== "number" ||
+    !Number.isSafeInteger(row.age_ms) ||
+    row.age_ms < 0 ||
+    typeof row.status !== "string" ||
+    typeof row.kind !== "string"
+  ) {
+    return { kind: "parse", messageId: "common.error.parse" };
+  }
+  return {
+    id,
+    status: KNOWN_LOAN_STATUSES.get(row.status) ?? "unknown",
+    ageMs: row.age_ms,
+    kind: KNOWN_LOAN_KINDS.get(row.kind) ?? "unknown",
+  };
+}
+
+// A union switch handles every variant, including unknown, explicitly.
+switch (loan.status) {
+  case "requested":
+    return <Badge tone="neutral"><FormattedMessage id="loan.status.requested" /></Badge>;
+  case "active":
+    return <Badge tone="neutral"><FormattedMessage id="loan.status.active" /></Badge>;
+  case "overdue":
+    return <Badge tone="warning"><FormattedMessage id="loan.status.overdue" /></Badge>;
+  case "returned":
+    return <Badge tone="success"><FormattedMessage id="loan.status.returned" /></Badge>;
+  case "closed":
+    return <Badge tone="neutral"><FormattedMessage id="loan.status.closed" /></Badge>;
+  case "cancelled":
+    return <Badge tone="danger"><FormattedMessage id="loan.status.cancelled" /></Badge>;
+  case "unknown":
+    return <Badge tone="neutral"><FormattedMessage id="loan.status.unknown" /></Badge>;
+  default:
+    return assertNever(loan.status);
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 4.4 and section 10.2",
+  "_cross_target design-rules/contracts/shared-vocabularies.toml",
+  "design-rules/entities/parsers.toml",
+]
+do = [
+  "mint a brand at the parser",
+  "render money through formatMoney",
+  "handle the unknown enum member",
+]
+never = [
+  "cast a string to a branded id outside the parser",
+  "divide minor units in a component",
+  "use two booleans for three states",
+]

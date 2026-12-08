@@ -1,0 +1,220 @@
+# ============================================================
+# CROSS-CUTTING RULE: LIFECYCLE AND BACKGROUND
+# ============================================================
+# Applies to: `{swift_module_prefix}`'s `initialize`/`shutdown`, the phase list and every background behaviour.
+# swift-sdk.md section 3.2, section 10 decision 12, section 4.5 `Lifecycle`; the built code's
+# bootstrap shape.
+# Authority: stack/_blueprints/swift-sdk.md section 3.2, section 4.5 and section 10 decision 12;
+# _cross_target contracts/uniffi-contract.toml (the core is created once) and
+# organization/monorepo-layout.toml (the target graph). The package starts the core in order and
+# owns no background mode.
+# ============================================================
+
+[metadata]
+
+rule_id = "lifecycle-and-background"
+
+layer = "cross_cutting"
+
+category = "platform"
+
+severity = "error"
+
+applies_to = ["composition_root", "infrastructure", "api"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "initialize is async throws, shutdown is idempotent, the SDK owns no background mode"
+
+description = '''
+`initialize(config:)` is `async throws` and awaits `ConfigPhase`, `ObservabilityPhase`,
+`ScopePhase`, `ComponentsPhase`, `KeychainPhase`, `NativeLibraryPhase` and `CorePhase` in order.
+The phase list is closed: a new phase is a design change, not a local edit. A second call while the
+SDK is running, starting, failed or shutting down throws
+`SdkError.conflict(code: ErrorCodes.coreAlreadyCreated)` and does not re-run a phase. A failed phase
+throws its mapped `SdkError`, leaves `state` at `.failed(error)` and is not retried in place; the
+host decides whether to render a retry, and it calls `shutdown()` before it retries.
+`shutdown()` cancels the task tree, stops capture, removes observers and closes the core, and a
+second `shutdown()` is a no-op. While a start runs it cancels the start's own task and returns
+only after the start has stopped what it built. After `shutdown()`, `initialize` starts a new
+generation with a fresh task tree, so a host recovers from a sign-out or a wipe without a new
+process; nothing of the previous generation runs in the new one. The package declares no
+background mode of its own: background audio is the host's `UIBackgroundModes` entry and the SDK
+only keeps its capture actor alive.
+'''
+
+[phases]
+
+config = "`SdkConfig` to `CoreConfigInput`; the data directory under Application Support, excluded from backup; a path the host cannot write is a config error"
+
+observability = "`SdkLog` sinks: the `os.Logger` sink and the redacted ring buffer; no crash hook and no third-party sink"
+
+scope = "the task tree and the one `SdkIsolation` value; every later phase runs inside the tree"
+
+components = "surface gates and the notification router, before `initialize` returns; a missing surface is a components error"
+
+keychain = "`databaseKey()`; `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (S-5); the key is never logged"
+
+native = "`NativeCore.load()`; `sdkApiVersion()` against `expectedSdkApiVersion`; a mismatch fails the phase"
+
+core = "`UniffiCoreFactory.create(config:key:device:events:logs:)`; the key is zeroised once `create` returns; `state` becomes `.ready`"
+
+[decision_flow]
+
+launch = "the host calls `initialize(config:)` once, from the first scene task, never from a global initialiser"
+
+config_phase = "`SdkConfig` becomes `CoreConfigInput`; the data directory is created and excluded from backup"
+
+log_phase = "the `os.Logger` sink and the redacted ring buffer are installed; no crash reporter is added"
+
+scope_phase = "the task tree and the `SdkIsolation` value are created; every later phase runs inside the tree"
+
+surface_phase = "surface gates and the notification router are built; a surface whose capability is absent stays gated"
+
+key_phase = "`databaseKey()` reads the Keychain item; the key stays in memory only"
+
+native_phase = "`NativeCore.load()` runs; `sdkApiVersion()` must equal `expectedSdkApiVersion`"
+
+ready = "`UniffiCoreFactory.create(config:key:device:events:logs:)` returns, the key is zeroised and `state` becomes `.ready`"
+
+failure = "the failed phase throws its `SdkError`, `state` becomes `.failed(error)` and no later phase runs"
+
+stop = "`shutdown()` cancels the tree, stops capture, removes observers and closes the core; a second call returns"
+
+[rules]
+
+idempotent = "`shutdown()` is idempotent; `initialize` after `shutdown` starts a new generation with a fresh task tree; a second `initialize` while the SDK is running, starting, failed or shutting down is the `second_call` conflict; after a failed start the host calls `shutdown()` before it retries; neither call logs the key or a member value"
+
+no_background_mode = "no `UIBackgroundModes` entry in the package; the host declares background audio if it wants it; the SDK never calls `beginBackgroundTask`"
+
+observers = "the host forwards the notification response and the scene phase; the SDK never observes `UIApplication` itself"
+
+no_viewcontroller = "no `UIViewController` and no SwiftUI `View` in the package; the host owns every screen"
+
+second_call = "a second `initialize` while the SDK is running, starting, failed or shutting down throws `coreAlreadyCreated` and changes no state; it never returns the first call's value"
+
+after_shutdown = "`shutdown()` before `initialize` is a no-op; `shutdown()` while a phase runs cancels the phase, tears down completed phases in reverse, transitions `state` to `.shutDown`, and lets `CancellationError` propagate untouched to the cancelled caller (never wrapping `CancellationError` in `SdkError` or `.failed`)"
+
+scene_phase = "a move to `.background` does not stop the capture actor; a move to `.inactive` keeps the core open; only `shutdown()` closes it"
+
+interruption = "an audio interruption is reported to the capture actor; the SDK does not restart capture on its own"
+
+host_termination = "the host's termination path calls `shutdown()` once; the package registers no termination handler of its own"
+
+[constants]
+
+api_version = "`expectedSdkApiVersion` lives next to `sdkApiVersion()` in `{swift_module_prefix}SharedFFIInfrastructure/NativeCore.swift`; both are compile-time"
+
+data_directory = "`Application Support/{project}/` under the host's container; the config phase creates it"
+
+keychain_accessibility = "`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (S-5); one constant, never a literal per call site"
+
+log_subsystem = "the subsystem string lives in `{Module}InfrastructureConstants`, next to the category prefix"
+
+state_values = "`.idle`, `.starting`, `.ready`, `.failed(SdkError)` and `.shutDown` are the five states of `SdkState` (`{swift_module_prefix}CommonApi`)"
+
+timeout = "the phase deadline lives in `SdkTimeouts`; no phase reads an inline duration"
+
+[enforcement]
+
+scan = "a grep for `UIApplication`, `beginBackgroundTask` and `UIBackgroundModes` across the package sources; the host app is out of scope"
+
+roots = "the package's `Sources/` and `Tests/` trees; the host's Info.plist and scene delegate are outside the scan"
+
+tests = "a test starts the SDK twice, asserts `coreAlreadyCreated`, then calls `shutdown()` twice and asserts one close"
+
+review = "a new phase, a background task or a UI type in the package is a design error, not a local addition"
+
+[quick_check]
+
+check = '''
+✅ Is `initialize` async and awaited, with the seven phases in order?
+✅ Does a second call while the SDK is running, starting, failed or shutting down throw
+  `coreAlreadyCreated`?
+✅ Is `shutdown()` idempotent and does it cancel the tree?
+✅ Does the package declare no background mode of its own?
+✅ Are the observers the host's, with the SDK only receiving?
+✅ Does a failed phase leave `.failed(error)` without an in-place retry, until `shutdown()` releases
+  it?
+✅ Does `initialize` after `shutdown` start a new generation with a fresh task tree?
+✅ Is no `UIViewController` or SwiftUI `View` in the package?
+'''
+
+[examples.bad]
+code = '''
+❌ UIApplication.shared.beginBackgroundTask { }   // the SDK taking a background task
+❌ try await {swift_module_prefix}.shared.initialize(config: config)   // a second call
+❌ NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, ...)
+'''
+[examples.good]
+code = '''
+✅ try await {swift_module_prefix}.shared.initialize(config: config)
+✅ defer { Task { await {swift_module_prefix}.shared.shutdown() } }
+✅ // the host forwards the scene phase; the SDK never observes it
+✅ await {swift_module_prefix}.shared.shutdown()   // a second call is a no-op
+✅ await {swift_module_prefix}.shared.shutdown()
+✅ try await {swift_module_prefix}.shared.initialize(config: config)   // a new generation, fresh tree
+'''
+
+[examples.worked]
+title = "S-1 library lending: one start, one stop, no background mode"
+
+code = '''
+✅ // The host app starts the SDK from its first scene task; the SDK never observes the scene.
+✅ do {
+✅     try await {swift_module_prefix}.shared.initialize(
+✅         config: SdkConfig(
+✅             environment: .production,
+✅             hostAppVersion: "1.0.0",
+✅             languageTag: try LanguageTag(validating: "en-GB"),
+✅             deskId: "desk-1",
+✅             receiptFooter: "With compliments",
+✅         )
+✅     )
+✅ } catch {
+✅     // .failed(error); the host renders the retry surface.
+✅ }
+✅
+✅ // On the way out the host stops capture and closes the core once.
+✅ await {swift_module_prefix}.shared.shutdown()
+✅ await {swift_module_prefix}.shared.shutdown()   // no-op
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

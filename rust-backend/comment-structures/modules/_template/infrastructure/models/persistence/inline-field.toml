@@ -1,0 +1,231 @@
+# Infrastructure Persistence Inline Field Comment Structure
+# Structure for database model struct field inline documentation
+
+[metadata]
+layer = "infrastructure"
+category = "persistence"
+element_type = "inline-field"
+comment_format = "doc_comment"  # ///
+description = "Inline documentation for persistence model struct fields (database columns mapped to struct fields including IDs, foreign keys, status enums, timestamps, version numbers for ORM models and database schema representation)"
+
+# Section 1: Field Purpose
+line_prefix = ""  # No asterisk on each line - clean format
+placement = "above_declaration"  # Where to place the comment relative to code element
+[[sections]]
+order = 1
+name = "Field Purpose"
+required = true
+type = "text"
+description = "What this database column represents. Explain the business/technical data it stores and its role in the persistence model."
+validation = "min_length:20"
+example = "Loan identifier serving as primary key for loans table. Uniquely identifies each loan in the database enabling efficient lookups, foreign key relationships from loan_items table, and distributed tracing across microservices via correlation IDs."
+
+# Section 2: Field Type
+[[sections]]
+order = 2
+name = "Field Type"
+required = true
+type = "text"
+description = "Rust type of this field and corresponding SQL type. Explain type mapping, serialization, nullable handling, and type constraints."
+common_values = [
+    "shared_id_infrastructure::Uuid - maps to PostgreSQL UUID type (uuid reached only through the shared_id_infrastructure owner facade), stored as 16-byte binary for efficient indexing",
+    "String - maps to VARCHAR(255) or TEXT, stores variable-length text data",
+    "i32 - maps to INTEGER (INT4), 4-byte signed integer for counts, IDs",
+    "i64 - maps to BIGINT (INT8), 8-byte signed integer for large numbers, timestamps",
+    "shared_time_infrastructure::DateTime<shared_time_infrastructure::Utc> - maps to TIMESTAMPTZ (chrono only through the shared_time_infrastructure owner facade), converted to/from the shared_kernel_domain Timestamp",
+    "i64 amount_minor - maps to BIGINT, integer minor units for currency amounts (shared_kernel_domain Money)",
+    "Option<T> - represents nullable column, None maps to SQL NULL",
+    "shared_serialization_infrastructure::JsonValue - maps to JSONB, stores JSON documents for flexible schema (serde_json only through the shared_serialization_infrastructure owner facade)"
+]
+example = "shared_id_infrastructure::Uuid - represents loan_id primary key, maps to PostgreSQL UUID type (16 bytes, 128-bit identifier); the mapper converts it to/from the domain LoanId with LoanId::from_bytes / as_bytes. Type chosen for: (1) Global uniqueness without coordination (minted by the shared_kernel_domain IdFactory contract, implemented in shared-id-infrastructure), (2) Non-sequential nature prevents ID guessing (security), (3) Database-independent (portable across PostgreSQL, MySQL with UUID support), (4) Efficient indexing (fixed-size, B-tree friendly). Serialization: the hand-written impl FromRow<'_, PgRow> (against shared_persistence_infrastructure::sqlx; the FromRow derive is not used because it expands to ::sqlx:: paths) reads the database UUID as shared_id_infrastructure::Uuid with row.try_get(\"id\"); string format (\"550e8400-e29b-41d4-a716-446655440000\") for JSON APIs is produced with shared_id_domain::to_hyphenated (or shared_id_application::to_hyphenated in presentation). Alternative: i64 for sequential integer IDs, but requires database sequence coordination limiting horizontal scaling."
+
+# Section 3: Database Mapping
+[[sections]]
+order = 3
+name = "Database Mapping"
+required = true
+type = "text"
+description = "How this field maps to database schema. Explain table name, column name, SQL type, constraints, indexes, and migration details."
+example = "Maps to loans.id column in PostgreSQL: CREATE TABLE loans (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), ...). Column attributes: (1) Type: UUID (16 bytes), (2) Constraint: PRIMARY KEY (uniqueness + not null + clustered index on B-tree), (3) Default: gen_random_uuid() generates UUID server-side if not provided (fallback, application typically provides UUID), (4) Index: Implicit primary key index (B-tree) for O(log n) lookups, (5) Foreign keys: Referenced by loan_items.loan_id, loan_events.loan_id with ON DELETE CASCADE ensuring referential integrity. Row mapping (sqlx via the shared_persistence_infrastructure owner facade): a hand-written impl<'r> FromRow<'r, PgRow> for LoanModel reads each column by name (row.try_get(\"id\")?), so field and column names are mapped explicitly in one place; #[derive(FromRow)] and #[sqlx(rename)] are not used because the derive expands to ::sqlx:: paths that the dependency firewall forbids. Migration: created in V001__create_loans_table.sql, altered in V005__add_loan_id_index.sql (added secondary index on account_id + id for member loan queries). Schema evolution: column added as NOT NULL (required), for nullable evolution would add as Option<shared_id_infrastructure::Uuid> allowing NULL during gradual backfill."
+
+# Section 4: Data Constraints
+[[sections]]
+order = 4
+name = "Data Constraints"
+required = true
+type = "text"
+description = "Constraints enforced on this field. Explain NOT NULL, UNIQUE, CHECK constraints, foreign keys, default values, and validation rules."
+common_values = [
+    "NOT NULL - column required, database rejects NULL values",
+    "UNIQUE - column values unique across table, database enforces via unique index",
+    "PRIMARY KEY - combines NOT NULL + UNIQUE + creates clustered index",
+    "FOREIGN KEY - references another table's primary key, enforces referential integrity",
+    "CHECK (value > 0) - validates value meets condition before insert/update",
+    "DEFAULT value - provides default if not specified in INSERT"
+]
+example = "Constraints enforced at database level for data integrity: (1) PRIMARY KEY - combines NOT NULL (id cannot be NULL, INSERT without id fails) + UNIQUE (duplicate id values rejected with UniqueViolation error) + B-tree index for fast lookups, (2) Type constraint - UUID type enforces 16-byte format, invalid UUID strings (non-hex characters, wrong length) rejected at parse time, (3) Immutable - primary key never updated (UPDATE loans SET id = ... anti-pattern), enforced by application convention (no update_id method) and database triggers (reject id updates). Application-level validation: repository relies on ids minted by the shared_kernel_domain IdFactory contract (shared-id-infrastructure implementation), so nil or malformed ids never reach the insert. Constraint violations: UniqueViolation if duplicate ID inserted (idempotency check) and NotNullViolation if ID omitted - the repository maps both to RepositoryError::Conflict and logs the database detail via shared_observability_infrastructure. Database enforces constraints synchronously during write - failure rolls back transaction ensuring consistency."
+
+# Section 5: Indexing Strategy
+[[sections]]
+order = 5
+name = "Indexing Strategy"
+required = true
+type = "text"
+description = "Indexes on this field or involving this field. Explain index types, query patterns, performance characteristics, and index maintenance."
+example = "Primary key index (B-tree) created automatically: CREATE INDEX loans_pkey ON loans USING btree (id). Index characteristics: (1) Type: B-tree (balanced tree, O(log n) lookups, supports equality and range queries), (2) Clustered: PostgreSQL stores table data ordered by primary key (heap table, not true clustering but locality benefits), (3) Unique: Index enforces uniqueness constraint rejecting duplicate keys, (4) Coverage: Index includes all columns (PostgreSQL includes entire row in primary key lookup). Query patterns: (1) Point lookups: SELECT * FROM loans WHERE id = $1 uses index for O(log n) lookup (~0.1ms for 1M rows), (2) Foreign key joins: SELECT * FROM loan_items oi JOIN loans o ON oi.loan_id = o.id uses index for join (nested loop with index lookups), (3) Batch lookups: SELECT * FROM loans WHERE id IN ($1, $2, $3) uses index scan for multiple IDs (3x cost of single lookup). Index maintenance: B-tree automatically rebalanced on INSERT/UPDATE/DELETE (~1-2μs overhead per write), UUID randomness causes index fragmentation over time (mitigated by UUID v7 time-ordering, 30% write performance improvement vs UUID v4), VACUUM ANALYZE loans updates index statistics for query planner. Composite indexes: (account_id, id) index supports member loan queries: SELECT * FROM loans WHERE account_id = $1 ORDER BY id LIMIT 10 (index-only scan, no table access)."
+
+# Section 6: Field Serialization
+[[sections]]
+order = 6
+name = "Field Serialization"
+required = true
+type = "text"
+description = "How this field is serialized between database and application. Explain the hand-written FromRow impl (sqlx via shared_persistence_infrastructure), JSON through shared_serialization_infrastructure, binary encoding, and type conversions to/from domain types."
+example = "Serialization via the shared_persistence_infrastructure and shared_serialization_infrastructure owner facades: (1) Database deserialization: the hand-written impl FromRow<'_, PgRow> for LoanModel (sqlx re-exported by shared_persistence_infrastructure) reads the PostgreSQL UUID (16 bytes) as shared_id_infrastructure::Uuid during SELECT result mapping: sqlx::query_as::<_, LoanModel>(\"SELECT id, account_id, status FROM loans WHERE id = $1\").bind(id).fetch_one(&pool), with sqlx imported as use shared_persistence_infrastructure::sqlx, (2) Domain mapping: the infrastructure mapper converts shared_id_infrastructure::Uuid to the domain LoanId via shared_id_infrastructure::from_uuid + LoanId::from_bytes, and back via as_bytes + shared_id_infrastructure::to_uuid, (3) Query parameter binding: sqlx encodes shared_id_infrastructure::Uuid to PostgreSQL UUID binary for query parameters, (4) Type safety: row.try_get::<shared_id_infrastructure::Uuid, _>(\"id\") checks the column type at runtime and a mismatch surfaces as a sqlx error that the repository maps to RepositoryError::Unavailable (the query!/query_as! macros are not used - their expansion names ::sqlx:: paths). JSON renderings (8-4-4-4-12 hyphenated hex) use shared_id_domain::to_hyphenated (or shared_id_application::to_hyphenated in presentation); serde is only reached through shared_serialization_infrastructure. Serialization performance: UUID binary encoding/decoding ~50ns per field (negligible compared to network/query time), JSON serialization ~200ns per field (string formatting overhead)."
+
+# Section 7: Nullable Handling
+[[sections]]
+order = 7
+name = "Nullable Handling"
+required = true
+type = "text"
+description = "How this field handles NULL values. Explain Option<T> mapping, NULL semantics, default values, and nullable vs non-nullable design choices."
+common_values = [
+    "NOT NULL - Rust type T (not Option<T>), NULL values rejected at database level",
+    "NULLABLE - Rust type Option<T>, None maps to NULL, Some(value) maps to value",
+    "DEFAULT value - column has default, Rust Option<T> with None uses database default"
+]
+example = "Non-nullable field: id column defined NOT NULL, Rust type shared_id_infrastructure::Uuid (not Option<shared_id_infrastructure::Uuid>). Rationale: (1) Primary key must always have value (entity identity), NULL primary key logically invalid, (2) Simplifies application logic: no null checking (always safe to dereference), no Option unwrapping (fewer error cases), (3) Database enforces constraint: INSERT without id rejected with NotNullViolation error before touching application. NULL semantics: attempting to insert NULL (via SQL injection or raw query) causes transaction rollback with error. Default value: CREATE TABLE loans (id UUID PRIMARY KEY DEFAULT gen_random_uuid()) provides fallback if id omitted in INSERT (application always provides id, database default is safety net). Design choice: required fields use T (enforced via database + type system), optional fields use Option<T> (e.g., Option<String> for nullable notes column allowing NULL), prefer non-nullable with meaningful defaults (empty string, zero) over nullable when possible (simpler querying: notes != 'x' vs (notes != 'x' OR notes IS NULL)). Migration: changing nullable to non-nullable requires two-phase migration: (1) add column as nullable, backfill non-NULL values, (2) ALTER COLUMN SET NOT NULL after data cleaned."
+
+# Section 8: Version Control
+[[sections]]
+order = 8
+name = "Version Control"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No version control - field doesn't participate in optimistic locking"
+description = "If this field is used for optimistic locking. Explain version column, concurrency control, and conflict resolution."
+example = "Field not used for version control (primary key, not version column). Optimistic locking handled by separate version field: loans.version INTEGER NOT NULL DEFAULT 0. Version mechanism (a mismatch surfaces as RepositoryError::Conflict): (1) Repository loads entity: SELECT id, version, ... FROM loans WHERE id = $1 retrieving current version (e.g., 5), (2) Application modifies entity in memory, (3) Repository saves with version check: UPDATE loans SET status = $1, version = version + 1 WHERE id = $2 AND version = $3 (parameters: new_status, loan_id, 5), (4) If concurrent update occurred (version now 6), WHERE clause matches 0 rows, repository returns RepositoryError::Conflict, (5) Application retries with fresh load or propagates error to client. Primary key id used in WHERE clause for targeting specific row, but version field provides concurrency control. Alternative: TIMESTAMP-based optimistic locking using updated_at field (less reliable due to clock skew). Primary key advantages over version field: stable (never changes), unique (identifies entity), indexed (fast lookups) - version field provides concurrency safety but doesn't replace primary key's identification role."
+
+# Section 9: Data Migration
+[[sections]]
+order = 9
+name = "Data Migration"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No special migration concerns - standard column evolution"
+description = "How this field is handled during schema migrations. Explain backward compatibility, data backfill, rollback strategies, and migration safety."
+example = "Primary key migration considerations: (1) Initial creation: V001__create_loans_table.sql creates id column as UUID PRIMARY KEY, migration irreversible (cannot drop primary key without dropping dependent foreign keys), (2) Type change: Migrating from INTEGER id to UUID id requires multi-step migration: (a) add new_id UUID column (nullable), (b) backfill new_id with generated UUIDs maintaining application mapping, (c) update application to use new_id, (d) update foreign keys to reference new_id, (e) drop old id column and rename new_id to id, (f) recreate primary key constraint - complex migration requiring downtime or blue-green deployment, (3) Partitioning: Converting to partitioned table by account_id requires primary key include partition key: PRIMARY KEY (account_id, id) - breaks existing foreign keys requiring cascade update, (4) Replication: Primary key changes replicated via logical replication (pglogical, Debezium) to downstream systems - coordination needed during migration. Migration safety: (1) Use transactions: BEGIN; ALTER TABLE ...; COMMIT; with rollback on error, (2) Test migrations on staging with production-scale data, (3) Measure migration duration: EXPLAIN ANALYZE to estimate production downtime, (4) Zero-downtime pattern: add new column (application-compatible), deploy code reading both columns, migrate data, drop old column - multiple releases but no downtime. Rollback strategy: if migration fails mid-flight, manual data cleanup required (new UUIDs generated, cannot revert to auto-increment integers) - prefer additive migrations (add columns) over destructive (drop columns) for easier rollback."
+
+# Section 10: Query Optimization
+[[sections]]
+order = 10
+name = "Query Optimization"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No specific query optimization - standard indexed primary key access"
+description = "How this field is optimized for query performance. Explain index selection, query planning, JOIN strategies, and performance tuning."
+example = "Primary key optimized for point lookups and joins: (1) Index selection: PostgreSQL query planner always uses primary key B-tree index for WHERE id = $1 (O(log n) lookup, ~0.1ms for 1M rows), EXPLAIN shows 'Index Scan using loans_pkey' with cost=0.42..8.44, (2) JOIN optimization: Foreign key joins leverage primary key index: SELECT * FROM loan_items oi JOIN loans o ON oi.loan_id = o.id uses nested loop join (index lookup per loan_item), alternative: hash join for large batch joins (builds hash table on id for O(1) probes), (3) Batch queries: WHERE id IN ($1, $2, ..., $N) uses index scan (single index traversal finding all matching IDs), avoid IN with >1000 values (switches to sequential scan, index selectivity lost), use temporary table for large batches: INSERT INTO temp_ids (id) VALUES (...); SELECT * FROM loans o JOIN temp_ids t ON o.id = t.id, (4) Partition pruning: For partitioned tables by account_id, query with id only scans all partitions (no pruning), include account_id in WHERE clause: WHERE account_id = $1 AND id = $2 enabling partition elimination (scans single partition reducing I/O by partition_count). Performance tuning: (1) UUID v7 over v4: time-ordered UUIDs improve index locality reducing page splits (30% write performance improvement, 20% read improvement for range scans), (2) Covering indexes: CREATE INDEX ON loans (account_id, id) INCLUDE (status, created_at) enables index-only scans without table access, (3) Parallel query: SET max_parallel_workers_per_gather = 4 enables parallel sequential scans for large batch queries (not used for single id lookups). Monitoring: pg_stat_user_indexes shows index usage (idx_scan count), pg_stat_user_tables shows sequential vs index scans, alert if seq_scan / idx_scan ratio > 0.1 indicating missing indexes."
+
+# Section 11: Testing Support
+[[sections]]
+order = 11
+name = "Testing Support"
+required = true
+type = "text"
+description = "How this field is handled in tests. Explain test fixtures, factories, deterministic values, and database test setup."
+example = "Test handling for primary key field: (1) Test fixtures: LoanModelFixture::default() creates model with predetermined UUID: shared_id_infrastructure::to_uuid(shared_id_domain::parse(\"550e8400-e29b-41d4-a716-446655440000\")?) enabling deterministic assertions (assert_eq!(loan.id, expected_id)), (2) Factory pattern: LoanModelFactory::build() mints unique ids per test entity via the shared-id-infrastructure IdFactory implementation (id_factory.new_id()) ensuring no collision in test database, builder customization: factory.with_id(custom_uuid).build() for specific test scenarios, (3) Database reset: tests use transactions rolled back after each test (TestDatabase::with_transaction(|txn| { /* test code */ })) ensuring clean state, primary key sequences reset preventing cross-test interference, (4) Foreign key handling: tests create referenced entities first: let loan = create_loan_in_db(&txn, loan_id), then create referencing entities: create_loan_item_in_db(&txn, loan_id, item_id) respecting foreign key constraints. Test patterns: (1) Unit tests: mock repository returns LoanModel with known IDs, no database: MockRepository::with_loans(vec![LoanModel { id: test_uuid, ... }]), (2) Integration tests: real database with testcontainers-rs PostgreSQL container, migrations applied before tests ensuring schema matches production, (3) Property tests: generate random [u8; 16] ids via a proptest strategy verifying repository handles any valid id. Performance: SQLite in-memory database for fast tests (~10ms per test vs ~50ms for PostgreSQL), PostgreSQL for integration tests validating SQL-specific features (UUID type, constraints). Test helpers: assert_loan_persisted(txn, loan_id) verifies entity exists in database with expected ID, factory methods cleanup test data preventing pollution."
+
+# Section 12: Audit and Compliance
+[[sections]]
+order = 12
+name = "Audit and Compliance"
+required = false
+type = "text"
+allow_none = true
+none_meaning = "No specific audit requirements - standard primary key without compliance needs"
+description = "How this field supports audit and compliance requirements. Explain audit logging, data retention, anonymization, and regulatory compliance (GDPR, HIPAA)."
+example = "Primary key used in audit trails for entity tracking: (1) Audit logging: loan.id logged in audit_events table for all state changes: INSERT INTO audit_events (entity_type, entity_id, action, user_id, timestamp) VALUES ('Loan', loan_id, 'created', user_id, NOW()) enabling reconstruction of entity lifecycle, (2) Distributed tracing: loan_id included in log correlation fields (JSON structured logging) and OpenTelemetry span attributes (span.set_attribute(\"loan.id\", loan_id)) for tracing requests across microservices, (3) GDPR compliance: loan_id used in data subject access requests (DSAR): SELECT * FROM loans WHERE account_id = $1 retrieving all loans for data export, loan_id referenced in deletion logs for right-to-erasure auditing, (4) Data retention: loan_id in archived_loans table for long-term retention after soft delete: INSERT INTO archived_loans SELECT * FROM loans WHERE id = $1, original table row deleted but archive maintains id for compliance reporting, (5) Anonymization: GDPR anonymization replaces PII but preserves loan_id for analytics: UPDATE loans SET account_id = '00000000-0000-0000-0000-000000000000' WHERE id IN (...) anonymizing user linkage while maintaining loan entity integrity. Immutability: primary key never changed ensuring audit trail consistency (id in old logs always references same entity). Compliance queries: regulatory reports use id for counting transactions (SELECT COUNT(DISTINCT id) FROM loans WHERE created_at BETWEEN ...) without exposing PII. Security: loan_id logged in security events for fraud detection: suspicious_loan_event(loan_id, reason) enabling investigation via immutable identifier."
+
+# Stakeholder Metadata Sections
+
+[[sections]]
+order = 13
+name = "Created_on"
+required = true
+type = "stakeholder_metadata"
+source = "system_datetime"
+format = "DD-MMM-YYYY"
+
+[[sections]]
+order = 14
+name = "Created_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/developer.toml:developer.name"
+mode_dependency = "development"
+
+[[sections]]
+order = 15
+name = "Updated_on"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: system_datetime"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 16
+name = "Updated_by"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "new_code: N/A",
+    "modifying_existing: config:config/developer.toml:developer.name"
+]
+mode_dependency = "development"
+
+[[sections]]
+order = 17
+name = "Reviewed_by"
+required = true
+type = "stakeholder_metadata"
+source = "config:config/reviewer.toml:reviewer.name+reviewer.title"
+format = "{name} ({title})"
+mode_dependency = "review"
+
+[[sections]]
+order = 18
+name = "Review_date"
+required = true
+type = "stakeholder_metadata"
+source = "conditional"
+rules = [
+    "not_reviewed: N/A",
+    "review_mode: system_datetime"
+]
+mode_dependency = "review"
+
+[[sections]]
+order = 19
+name = "Domain_expert"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+default_placeholder = "Database Architect"
+
+[[sections]]
+order = 20
+name = "Related_tickets"
+required = true
+type = "stakeholder_metadata"
+source = "user_input"
+allow_na = true
+format = "TICKET-123 or N/A"

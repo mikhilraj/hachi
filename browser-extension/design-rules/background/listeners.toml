@@ -1,0 +1,134 @@
+# ============================================================
+# DESIGN RULE: background listener registration
+# ============================================================
+# Applies to src/background/index.ts and every file under src/background/listeners/
+# (browser-extension.md section 3.4, section 3.5; P9). Listeners register synchronously at top
+# level and every handler is a thin adapter to the router.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_blueprints/browser-extension.md section 3.4, section 3.5,
+# section 4.1, section 6.4; .code-generation-config/stack/_cross_target/design-rules/principles/
+# principle-matrix.toml P9.
+
+[metadata]
+rule_id = "listeners"
+layer = "background"
+category = "lifecycle"
+severity = "error"
+applies_to = ["background_entry", "listeners"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "Register every listener synchronously at top level; the handler is a thin adapter"
+description = """
+background/index.ts calls registerRuntimeListeners(), registerAlarmListeners(),
+registerNotificationListeners() and registerActionListener() before any await. Each register
+function adds its listeners once and returns; a handler parses its event, delegates to the router
+and returns the typed result. No listener is registered in a promise callback, because the worker
+may be terminated before it resolves.
+"""
+
+[registration]
+entry = "src/background/index.ts"
+calls = ["registerRuntimeListeners()", "registerAlarmListeners()", "registerNotificationListeners()", "registerActionListener()"]
+order = "all four calls run synchronously, before the first await and before any network call"
+once = "each register function guards with a module-level `let registered = false; if (registered) return; registered = true;` flag across registerRuntimeListeners and peer register*Listeners modules so a double call adds no second listener"
+files = "register{Name}Listeners.ts under src/background/listeners/"
+no_logic = "a listener parses the event and delegates; a decision lives in the router or a session/alarm module"
+
+[listeners]
+runtime = "runtime.onInstalled, onStartup and onMessage; onMessage returns the router's response"
+alarms = "alarms.onAlarm; one handler per named alarm, delegating to its alarm module"
+notifications = "notifications.onClicked; one handler that opens the relevant extension surface, never an unchecked URL"
+action = "the toolbar action opens the manifest's action.default_popup (the owner's rule, 9th-Nov-2026). action.onClicked is registered as section 3.4 requires but does not fire while the popup is set, so no flow depends on it and no second toolbar behaviour exists"
+
+[rules]
+top_level = "A registration inside a promise callback, a setTimeout or an event handler is a finding."
+thin = "A handler holds no business logic; it validates the event and calls the router or the owning module."
+async_care = "onMessage returns a Promise or true only when the response is asynchronous; a forgotten return drops the response."
+error = "An unhandled rejection is caught and returned as an ExtensionError; it is never swallowed."
+idempotent = "A duplicate event produces the same result and never a second write."
+no_listener_leak = "A listener added per request is a finding; registration happens once at top level."
+typed = "An event payload is typed from the browser facade; a raw any is a finding."
+
+[enforcement]
+test = "a listener test fires each event twice and asserts registration once, the router call and the typed error path"
+eslint = "a custom rule rejects a listener registration outside background/index.ts and the listeners/ files"
+review = "a promise-callback registration, a handler with business logic, a leaked listener or a swallowed rejection is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+]
+
+[quick_check]
+check = """
+- Do all four register functions run before the first await?
+- Is every registration idempotent and done once?
+- Does a handler only parse and delegate?
+- Is an unhandled rejection returned as an ExtensionError?
+- Is a listener added outside the four files? (it must not be)
+"""
+
+[example]
+code = '''
+// src/background/listeners/registerRuntimeListeners.ts; peer registrars use the same guard.
+let registered = false;
+
+export function registerRuntimeListeners(): void {
+  if (registered) return;
+  registered = true;
+
+  {Project}ExtensionApi.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    messageRouter(request, sender)
+      .then(sendResponse)
+      .catch((error: unknown) =>
+        sendResponse(failure(requestIdOf(request), toExtensionError(error))),
+      );
+    return true;
+  });
+}
+
+// src/background/index.ts
+registerRuntimeListeners();
+registerAlarmListeners();
+registerNotificationListeners();
+registerActionListener();
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 3.4 and section 3.5",
+  "design-rules/background/router.toml",
+  "design-rules/_cross_cutting/background-lifecycle.toml",
+]
+do = [
+  "register at top level before any await",
+  "keep the handler to parse, delegate and return",
+  "return true only when the response is asynchronous",
+]
+never = [
+  "register a listener in a promise callback",
+  "put business logic in a listener",
+  "add a listener per request",
+]

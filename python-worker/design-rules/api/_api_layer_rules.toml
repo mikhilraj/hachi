@@ -1,0 +1,197 @@
+# ============================================================
+# API LAYER RULES
+# ============================================================
+# Path: workers/{worker_package}/src/{worker_package}/api/ (plus src/{worker_package}/main.py at the package root)
+# Modules/folders: routes/, schemas/, dependencies.py; src/{worker_package}/main.py (app factory)
+
+[metadata]
+rule_id = "api-layer"
+layer = "api"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "The api layer decodes, delegates and encodes — nothing else"
+description = """
+The api layer is the worker's only inbound surface: the media control routes the backend calls
+(health, start, stop), the three server-tool control routes (render, extract, OCR), the pydantic
+schemas they carry, the dependency providers that resolve a request to an application service, and
+main.py, the app factory. A route reads its request model, calls one
+application service, and returns a response model; a failure is mapped exactly once by an exception
+handler. There is no session logic here, no provider client, no audio, and no transcript.
+"""
+
+[cross_cutting]
+must_read = [
+  "../_cross_cutting/layer-dependencies.toml",
+  "../_cross_cutting/organization/worker-contract.toml",
+  "../_cross_cutting/error-handling/errors.toml",
+  "../_cross_cutting/observability/logging.toml",
+  "../_cross_cutting/constants-placement.toml",
+]
+
+[api_rules]
+thin = "A route does three things: the request model is already decoded by the framework, it calls one service method, and it returns a response model. A route longer than a dozen lines is a finding."
+one_service_call = "A route delegates to an application service. It never starts a media leg, signs a webhook, reads a setting or opens an HTTP client."
+no_business_logic = "No condition on session state, no retry, no timeout and no buffer handling here; those live in the service and the adapters."
+routes_from_constants = "Every route is registered with a CONTROL_PATH_* constant of src/{worker_package}/constants/worker_contract.py. A path string typed in a decorator is a finding (L-92)."
+three_routes = "The media surface is exactly three routes: health, start and stop. The server-tool surface is exactly three routes: render, extract and OCR (organization/server-tools.toml [surfaces]); a fourth action on either surface is a contract change, not a feature (organization/worker-contract.toml [inbound_control]). The app registers those six signed routes and nothing else: main.py builds FastAPI with openapi_url=None, docs_url=None, redoc_url=None and redirect_slashes=False, so no unsigned /openapi.json, /docs, /docs/oauth2-redirect or /redoc route exists and a contract path with a slash added or removed answers 404, never an unsigned 307 redirect."
+health_answers_version = "The health route answers the worker's WORKER_PROTOCOL_VERSION and a status, and nothing about a live session's content. It sits behind verify_control_call, so a presented HEADER_PROTOCOL_VERSION that differs is 503 WORKER_PROTOCOL_MISMATCH rather than a 200."
+no_call_data = "No answer carries audio, a transcript segment, a phone number or a provider payload. A start answers identifiers and a status; a stop answers a status."
+schemas_own_the_wire_shape = "Request and response bodies are pydantic models in api/schemas/ with `extra=\"forbid\"` and frozen on the way out; a raw dict is never a parameter or a return value."
+dependencies_are_providers = "api/dependencies.py holds the FastAPI providers that resolve application services and ControlCallVerifierPort from application state, plus verify_control_call delegating to ControlCallVerifierPort via Depends. It imports no infrastructure module and holds no session or signing logic."
+app_factory = "src/{worker_package}/main.py (at the package root) builds Settings, the http owner, the telephony/speech/signing/verifier and server-tool adapters (PlaywrightRenderer, DoclingExtractor, TesseractOcr), MediaSessionService and ToolService, then mounts health_routes, media_session_routes and tool_routes and registers the exception handlers. It is the only module that names every adapter."
+framework_owner = "The control-API framework is named in main.py, api/routes/ and api/dependencies.py only (the owner modules of the allowlist); api/schemas/ imports only pydantic. Nothing else imports it."
+async_only = "Every route is an async def. A blocking call (a file read, a blocking sleep, a synchronous client) inside a route is a finding."
+
+[error_mapping]
+rule = "One exception handler per family, registered once in main.py, translating the application's typed error into a status and a code. No route builds a status."
+handlers = [
+  "RequestValidationError (the framework's own body failure) → 422 WORKER_REQUEST_INVALID with a constant opaque message, never echoing a field value",
+  "SessionNotFoundError → 404 WORKER_SESSION_NOT_FOUND",
+  "SessionLimitReachedError → 429 WORKER_SESSION_LIMIT_REACHED",
+  "PortTimeoutError → 504 WORKER_PORT_TIMEOUT; PortUnavailableError/PortRejectedError → 502 WORKER_PORT_UNAVAILABLE/WORKER_PORT_REJECTED",
+  "PortError (fallback) → 502 with the exception's own CODE (covers MediaLegFailedError → WORKER_MEDIA_LEG_FAILED and SpeechUnavailableError → WORKER_SPEECH_UNAVAILABLE)",
+  "SpeechRefusedError → 502 WORKER_SPEECH_REFUSED; CorrelationIdInvalidError → 422 WORKER_REQUEST_INVALID before any session work (L-127(3))",
+  "ToolInputRejectedError → 422 WORKER_TOOL_INPUT_REJECTED; ToolTooLargeError → 413 WORKER_TOOL_TOO_LARGE",
+  "ControlBodyTooLargeError → 413 WORKER_REQUEST_TOO_LARGE, raised by the routers' ControlRoute while a body past MAX_CONTROL_BODY_BYTES still arrives, before it is parsed or verified",
+  "ToolUnavailableError → 502 WORKER_TOOL_UNAVAILABLE; ToolTimeoutError → 504 WORKER_TOOL_TIMEOUT; ToolRefusedError → 502 WORKER_TOOL_REFUSED",
+  "SigningError → 503 WORKER_SIGNING_UNAVAILABLE; ConfigurationError → 503 WORKER_CONFIGURATION_INVALID",
+  "ProtocolMismatchError → 503 WORKER_PROTOCOL_MISMATCH",
+  "ControlAuthenticationError → 401 WORKER_CONTROL_UNAUTHENTICATED (L-120: before any session work)",
+  "any other WorkerError → 500 WORKER_INTERNAL, logged with status and error_code, plus correlation_id only when HEADER_CORRELATION_ID passes the token check",
+  "dedicated MediaLegFailedError and SpeechUnavailableError handlers are omitted because the PortError fallback handler above translates every PortError subclass with its own CODE (never falling through to 500)",
+]
+body = "The error body is a small object of `error_code` and a constant message. It never carries a traceback, a provider answer, a transcript or the value that failed validation."
+
+[allowed]
+third_party = "the control-API framework (FastAPI, Starlette) in api/routes/ and api/dependencies.py (plus the ASGI server in main.py), and the validation library (pydantic) in api/schemas/ (and alongside pydantic-settings in infrastructure/config/settings.py)"
+first_party = "application (services, ports, models, errors) and, in src/{worker_package}/main.py only, infrastructure (settings, adapters, the http owner)"
+stdlib = "stdlib, the observability module, and the contract constants module"
+
+[forbidden]
+imports = "a provider client, the media-pipeline library, a speech or telephony adapter (outside main.py), the application's internals beyond its public service API"
+practices = "a route holding state, a module-level mutable cache, a global client, a background task started in a route, a try/except that swallows a WorkerError and answers 200"
+
+[quick_check]
+question = "Does this route decode, delegate and encode — and nothing else?"
+check = """
+✅ the media surface is three routes (health, start, stop) and the tool surface is three (render, extract, OCR), each from a CONTROL_PATH_* constant
+✅ a route decodes its pydantic schema, calls one service method, returns a response schema
+✅ the health route answers WORKER_PROTOCOL_VERSION
+✅ one exception handler per error family, registered in main.py, with the status and code of [error_mapping]
+✅ ControlAuthenticationError -> 401, CorrelationIdInvalidError -> 422 and ProtocolMismatchError -> 503 are registered in main.py, not in a separate api/handlers module
+✅ the dependency validates HEADER_CORRELATION_ID against the schemas' one pattern before any session work (L-127(3))
+✅ schemas are frozen, reject unknown fields, and carry no call data
+✅ api/dependencies.py resolves services and ControlCallVerifierPort from application state with no infrastructure import and no embedded signing/session logic
+✅ main.py is the only module naming every adapter; the framework is named only in its owners
+✅ every route is async and never blocks
+❌ a route that starts a media leg, signs a webhook or reads the environment
+❌ a route returning a raw dict, an audio stream or a transcript segment
+❌ a path literal in a decorator instead of a CONTROL_PATH_* constant
+❌ a WebSocket route (L-92 carries no stream)
+❌ a status_code literal in a route instead of the exception handler
+❌ an adapter constructed inside a route
+"""
+
+[examples]
+correct = '''
+# src/{worker_package}/api/routes/media_session_routes.py
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request, status
+
+from {worker_package}.api.dependencies import (
+    ControlRoute,
+    provide_session_service,
+    verify_control_call,
+)
+from {worker_package}.api.schemas.media_session_schemas import (
+    StartMediaSessionRequest,
+    StartMediaSessionResponse,
+)
+from {worker_package}.application.services.media_session_service import MediaSessionService
+from {worker_package}.application.sessions.media_session import CallSessionId, CorrelationId
+from {worker_package}.constants.worker_contract import (
+    CONTROL_PATH_START,
+    HEADER_CORRELATION_ID,
+)
+
+router = APIRouter(
+    tags=["media-sessions"],
+    dependencies=[Depends(verify_control_call)],
+    route_class=ControlRoute,
+)
+
+SessionService = Annotated[MediaSessionService, Depends(provide_session_service)]
+
+
+@router.post(
+    CONTROL_PATH_START,
+    response_model=StartMediaSessionResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def start_media_session(
+    request: StartMediaSessionRequest,
+    http_request: Request,
+    service: SessionService,
+) -> StartMediaSessionResponse:
+    """Start one media session for one call session, and answer its identifiers."""
+    correlation_id = CorrelationId(http_request.headers[HEADER_CORRELATION_ID])
+    session = await service.start_session(
+        call_id=CallSessionId(request.call_id),
+        correlation_id=correlation_id,
+        language=request.language,
+        stream_url=request.stream_url,
+    )
+    return StartMediaSessionResponse.from_session(session)
+
+# src/{worker_package}/api/schemas/media_session_schemas.py
+from pydantic import BaseModel, ConfigDict
+
+class StartMediaSessionRequest(BaseModel):
+    """A start of a media session; an unknown field is refused rather than ignored."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    call_id: str
+    language: str
+    stream_url: str
+
+# src/{worker_package}/main.py — the one translation point
+# fragment: the app factory and every handler are one template, not a snippet. Read
+# code-structures/python/modules/_template/api/main.toml: it defines create_app and build_app
+# (the uvicorn --factory entry point), wires MediaSessionService and ToolService
+# (PlaywrightRenderer, DoclingExtractor, TesseractOcr), registers ControlAuthenticationError (401),
+# ProtocolMismatchError (503), the five Tool*Error handlers (422/413/502/504/502) and one
+# handler per other family, mounts health_routes,
+# media_session_routes and tool_routes, and closes the HTTP owner on shutdown. There is no
+# api/handlers package.
+'''
+incorrect = '''
+❌ the route runs the session, signs the webhook and reads the environment
+@router.post("/start")
+async def start(request: dict) -> dict:
+    client = httpx.AsyncClient()                      # adapter built in a route
+    await client.post(os.environ["{PROJECT}_SPEECH_ENDPOINT"], json=request)
+    sign_body(os.environ["{PROJECT}_WORKER_WEBHOOK_SECRET"], b"", "/x", 0)
+    if len(active) > 100:                              # business rule in the api layer
+        return {"error": "busy"}
+    active.append(request)
+    return {"ok": True}
+
+❌ a WebSocket the transport forbids, and a status literal in a route
+@router.websocket("/media/{session_id}")
+async def media(websocket: WebSocket) -> None: ...
+return JSONResponse(status_code=502, content={"detail": error})
+'''
+
+[anti_patterns]
+patterns = [
+  "A route that catches WorkerError and answers 200 with a failure body — the backend cannot then tell a failure from success.",
+  "A schema that carries the audio or the transcript back to the backend on a control answer.",
+  "A dependency provider that builds an adapter per request instead of resolving the wired one.",
+  "A health route that answers 200 while the protocol version differs — the mismatch must be visible.",
+]

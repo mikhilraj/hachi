@@ -1,0 +1,193 @@
+# ============================================================
+# CROSS-CUTTING RULE: External-dependency wrapping ("dependency firewall")
+# ============================================================
+# Applies to: every layer and every Gradle project of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.1, §5.1-§5.2; the source's
+# external-dependency-wrapping.toml. Rust-backend has an owner crate for every third-party
+# crate; the SDK has one third-party runtime library, JNA, and two platform capabilities that
+# are owned the same way. The owner kind is declared once in android/sdk/dependency-owners.toml.
+
+[metadata]
+rule_id = "external-dependency-wrapping"
+category = "dependencies"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api", "kernel", "composition_root", "testing"]
+version = "1.0.0"
+
+[rule]
+name = "Dependency firewall: JNA has one owner, the platform is std, coroutines is the exception"
+description = """
+No Gradle project declares `net.java.dev.jna:jna` outside `:sdk:shared:ffi:infrastructure`, and
+`com.sun.jna` imports appear only in `:sdk:shared:ffi:infrastructure` (generated bindings) and
+`:sdk:shared:core:infrastructure` (anti-corruption adapters). The Android platform
+(`android.*`, `androidx.annotation`, `androidx.core`) is `std`: it is not owned and it is
+reachable only from `com.android.library` projects, because a `kotlin("jvm")` project has no
+`android.jar` on its classpath. `kotlinx-coroutines` is the one named exception.
+`kotlinx-coroutines-android` is the platform dispatcher, not a second library to wrap. A
+project that needs a new library first needs an owner project and a row in
+`android/sdk/dependency-owners.toml`.
+"""
+
+# ============================================================
+# OWNER KINDS (the source's three tiers, redefined for Kotlin)
+# ============================================================
+
+[owner_kinds]
+library = "the infrastructure project that wraps a third-party coordinate and is the only place it is named: :sdk:shared:ffi:infrastructure owns net.java.dev.jna:jna"
+capability = "the infrastructure project that wraps a platform capability behind a domain contract: :sdk:shared:keystore:infrastructure owns android.security.keystore and java.security"
+facade = "the strict DDD capability module that owns a first-party concern with no external library: :sdk:shared:observability:{domain,application,infrastructure} owns LogSinkContract/LogEntry/Redactor/CorrelationScope (:domain), SdkLog/LogEvent (:application) and RingBuffer/UncaughtExceptionReporter (:infrastructure)"
+rule = "every project under android/sdk/shared/ is a strict DDD layer project android/sdk/shared/{capability}/{layer}/ (flat non-layered :sdk:shared:{name} projects are forbidden by checkLayerEdges; S-68)"
+new_owner = "a new library capability is created the day a second third-party library is needed, never before"
+
+[owners.ffi]
+project = ":sdk:shared:ffi:infrastructure"
+kind = "library"
+wraps = ["net.java.dev.jna:jna"]
+facade = "the committed generated bindings plus NativeCore.load(): Outcome<Unit, ErrorCode>"
+only_importer = ":sdk:shared:core:infrastructure imports the bindings package; every other project depends on the facade, never on JNA"
+build_file = "implementation(libs.jna) { artifact { type = \"aar\" } } is declared here and nowhere else"
+version_check = "NativeCore compares sdkApiVersion() with EXPECTED_SDK_API_VERSION and maps a mismatch or UniFFI's checksum failure to ErrorCodes.SDK_API_MISMATCH"
+
+[owners.keystore]
+project = ":sdk:shared:keystore:infrastructure"
+kind = "capability"
+wraps = ["android.security.keystore", "java.security (SecureRandom, KeyStore)"]
+facade = "AndroidKeystoreKeyProvider : KeyProvider (databaseKey() only)"
+no_signing = "there is no key pair, no publicKey(), no sign() and no handshake signature (D26)"
+
+[owners.observability]
+project = ":sdk:shared:observability:{domain,application,infrastructure}"
+kind = "facade"
+wraps = []
+facade = "domain: LogSinkContract, LogEntry, Redactor, CorrelationScope; application: SdkLog, LogEvent; infrastructure: RingBuffer, UncaughtExceptionReporter"
+why = "one DDD-layered home for logging and redaction, matching shared-observability-{domain,application,infrastructure} in rust-backend and rust-sdk (S-65, S-68); api consumes only :application, application consumes :application (or :domain), domain never logs"
+
+[owners.registry]
+path = "android/sdk/dependency-owners.toml"
+shape = "[[owner]] project, wraps, platform, tier; [exceptions] libraries"
+checked_by = "checkDependencyOwners, run by just lint's android fan-out"
+test_time = "the two test-time projects count as test configurations: their libraries, Konsist included, must come from the catalog and need no owner (F192)"
+
+# ============================================================
+# THE PLATFORM IS STD
+# ============================================================
+
+[platform]
+rule = "android.*, androidx.annotation and androidx.core are the platform, not a dependency: not owned, not wrapped, not allowed in a kotlin(\"jvm\") project"
+why = "the compile-time firewall: domain, application, kernel, shared contracts, shared/core/application, shared/common/infrastructure, observability and testing are jvm projects, so an android import cannot compile there"
+allowed_in = ["infrastructure", "api", "composition_root", "fixture", "testing_android", ":sdk:shared:ffi:infrastructure", ":sdk:shared:keystore:infrastructure"]
+androidx = "androidx.annotation and androidx.core are the only AndroidX artifacts allowed; a new AndroidX library needs an owner row and the layer table first"
+no_android_util_log = "android.util.Log is named only in the root's bootstrap/LogcatSink.kt; SdkLog is the one logger"
+
+[named_exceptions]
+coroutines = "kotlinx-coroutines-core is allowed in every Kotlin layer; kotlinx-coroutines-android only in Android projects, for Dispatchers.Main"
+exported = "a published project whose public signatures name a coroutines type (Flow, StateFlow, SharedFlow, CoroutineDispatcher) declares api(libs.kotlinx.coroutines.core) so its consumers, a host included, compile against those signatures without their own dependency: the kernel (SdkDispatchers), every :sdk:{module}:api, :sdk:runtime ({Project}Sdk.state), an application project whose public service exposes a flow, and the two test-time projects; kotlinx-coroutines-android stays implementation(...), because the Main dispatcher is never in a signature"
+reason = "suspend and Flow are the public API's vocabulary and cannot sit behind a facade, exactly as thiserror cannot in rust-backend"
+not_a_precedent = "no other library gets this exception; a derived API (a JSON codec, a date library, an HTTP client) enters through an owner"
+
+# ============================================================
+# HOW A LIBRARY ENTERS
+# ============================================================
+
+[onboarding]
+steps = [
+  "1. Read layer-dependencies.toml: is the coordinate allowed in the layer that needs it? If not, stop.",
+  "2. Find the owner project in android/sdk/dependency-owners.toml; if none exists, create the owner and its row first.",
+  "3. Add the exact version to gradle/libs.versions.toml by PR (the file is _cross_target's).",
+  "4. Name the coordinate only in the owner's build file; every other project depends on the owner.",
+  "5. Declare the owner's kind (library, capability or facade) and its facade once.",
+  "6. Run `just lint`: checkDependencyOwners, checkLayerEdges and the Konsist suite are the verdict.",
+]
+
+[forbidden]
+direct_coordinate = "a coordinate string in any build file but the owner's"
+direct_import = "com.sun.jna outside :sdk:shared:ffi:infrastructure and :sdk:shared:core:infrastructure; the generated bindings package outside shared/core/infrastructure"
+platform_in_jvm = "an android import in a kotlin(\"jvm\") project"
+second_owner = "two projects naming the same coordinate, or two owners for one functionality"
+hidden_library = "a library reached through another library's transitive dependency: declare it in the catalog and an owner, or do not use it"
+test_owner = "a test library routed through an owner: test configurations are exempt, catalog-pinned and never published"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // android/sdk/kiosk/infrastructure/build.gradle.kts names JNA's coordinate
+implementation("net.java.dev.jna:jna:5.19.1@aar")
+❌ // a domain class imports the platform
+import android.content.Context
+❌ // a project reaches the generated bindings without the owner
+import {project_package}.sdk.shared.ffi.{project}_core
+"""
+
+good = """
+✅ // android/sdk/shared/ffi/infrastructure/build.gradle.kts - the one library owner
+dependencies {
+    implementation(libs.jna) { artifact { type = "aar" } }
+}
+✅ // android/sdk/shared/core/infrastructure - the one importer of the bindings
+import {project_package}.sdk.shared.ffi.{project}_core
+import {project_package}.sdk.shared.ffi.sdkApiVersion
+✅ // :sdk:shared:core:infrastructure depends on the FFI infrastructure project
+implementation(project(":sdk:shared:ffi:infrastructure"))
+"""
+
+[examples.dependency_owners]
+code = """
+# android/sdk/dependency-owners.toml (excerpt, S-68)
+[[owner]]
+project = ":sdk:shared:ffi:infrastructure"
+wraps = ["net.java.dev.jna:jna"]
+tier = "library"
+
+[[owner]]
+project = ":sdk:shared:keystore:infrastructure"
+wraps = []
+platform = ["android.security.keystore", "java.security"]
+tier = "capability"
+
+[[owner]]
+project = ":sdk:shared:observability:domain"
+wraps = []
+tier = "facade"
+
+[[owner]]
+project = ":sdk:shared:observability:application"
+wraps = []
+tier = "facade"
+
+[[owner]]
+project = ":sdk:shared:observability:infrastructure"
+wraps = []
+tier = "facade"
+
+[exceptions]
+libraries = [
+  "org.jetbrains.kotlinx:kotlinx-coroutines-core",
+  "org.jetbrains.kotlinx:kotlinx-coroutines-android",
+]
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is the coordinate named only in its owner's build file?
+✅ Is the owner's kind declared once in android/sdk/dependency-owners.toml?
+✅ Is JNA declared only by :sdk:shared:ffi:infrastructure and imported only by :sdk:shared:ffi:infrastructure and :sdk:shared:core:infrastructure?
+✅ Is an android import absent from every kotlin("jvm") project?
+✅ Is kotlinx-coroutines the only library without an owner, and -android only in Android projects?
+✅ Does a new library have an owner project before its first import?
+✅ Does `just lint` (checkDependencyOwners, checkLayerEdges, Konsist) pass?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]

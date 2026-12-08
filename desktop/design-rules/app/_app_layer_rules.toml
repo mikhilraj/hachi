@@ -1,0 +1,148 @@
+# ============================================================
+# LAYER RULE: app
+# ============================================================
+# Applies to: src-tauri/src/app/. Source: desktop.md section 3, section 4 rows 1-2, section 7.2.
+
+[metadata]
+rule_id = "app-layer-rules"
+layer = "app"
+category = "layer-rules"
+severity = "error"
+applies_to = ["app"]
+version = "1.0.0"
+
+[rule]
+name = "The app layer is the composition root and the Tauri host"
+description = """
+app builds the process once: the core, the keyring, the notifier, the startup entry, the single
+instance, the paths, the log, the managed AppState and the handler list. It owns the window, the
+tray, the lifecycle and the shutdown order. It calls no command body, names no {c_prefix}_* symbol
+and decides no business rule. It is the only layer that may build the Tauri app.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  "../_cross_cutting/layer-dependencies.toml",
+  "../_cross_cutting/separation-of-concerns.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+]
+
+[allowed_imports]
+layers = ["shell-domain", "shell-application", "shell-infrastructure", "shell-presentation"]
+owners = ["shared_tauri_presentation", "shared_tauri_infrastructure", "shared_logging_domain", "shared_platform_domain"]
+modules = ["app::composition_root", "app::window", "app::tray"]
+
+[forbidden_imports]
+abi = "a {c_prefix}_* symbol or an extern block; app holds Arc<dyn CorePort> and CoreHandle"
+os_crate = "windows, zbus, keyring, zeroize, getrandom or std::fs; the platform traits own them"
+tauri_direct = "the bare tauri crate; app uses shared_tauri_presentation::tauri only"
+command_body = "a request validation, a CorePort call or an ipc conversion; commands/ owns the body"
+business = "a policy, a price, a permission or a status decision"
+inward = "no layer imports app/; the dependency points inward"
+second_builder = "a second Tauri Builder, a second AppState or a second runtime"
+
+[allowed_crates]
+items = ["shared_tauri_presentation", "shared_tauri_presentation::tauri", "shared_tauri_infrastructure", "shared_logging_domain", "shared_platform_domain"]
+rule = "an app file imports the capability facade or shell layer crate, never a wrapped third-party crate directly (src-tauri/Cargo.toml carries the one named macro-resolution dependency `tauri = { workspace = true }` strictly for generate_handler![] with zero `use tauri::` in Rust source)"
+
+[layer_edge]
+out = "app -> shell-domain, shell-application, shell-infrastructure, shell-presentation, shared-tauri-presentation, shared-tauri-infrastructure, shared-logging-domain, shared-platform-domain"
+in = "none; no layer imports app/"
+enforcer = "cargo xtask check resolves every use path; the architecture test in tests/main.rs asserts the same table"
+
+[dependency_firewall]
+owners_only = "every external crate is reached through its owner"
+tauri = "tauri is named by shared-tauri-presentation; app uses the re-export"
+no_http = "no HTTP, WebSocket, gRPC or TLS crate anywhere in app/"
+no_second_runtime = "the Tauri async runtime is the only one; no tokio Runtime is built"
+
+[responsibilities]
+run = "the one public entry; it builds the app and enters the event loop"
+state = "shell_application::AppState::new(...) holds the pure domain ports behind private fields (core, tray, key_store, notifier, startup, paths, log); composition-root ProcessGuards holds Arc<CoreHandle> and SingleInstanceGuard"
+handlers = "the one generate_handler! list names every command; a command missing or listed twice fails xtask check"
+window = "the one main window, the menu, TauriTrayAdapter and the tray; hide-on-close and focus-on-second-launch"
+lifecycle = "RunEvent::ExitRequested { code: None, .. } hides while explicit app.exit(0) (code: Some(_)) proceeds; RunEvent::Exit runs shutdown once and then detaches the UiChannel, clearing the shared AppHandle slot and stopping the notice worker"
+shutdown = "state.shutdown_core() -> state.log().flush() when the pump drained (a drain deadline expiry is reported on stderr, never through the stalled log writer) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop"
+startup = "run() resolves paths, acquires single-instance and returns at once in a secondary process (forwarding its launch, never opening the log), and only then, in the first instance, opens logging (init_log), reads the key, installs Tauri's Tokio handle, builds the core and installs callbacks; setup() only configures Tauri.toml's tray/window, attaches AppHandle to UiChannel, listens for the UI's LISTENER_READY_NAME report, emits hello and starts the notice worker and both listeners"
+
+[quick_check]
+check = """
+- Does app build the core, the six facades and AppState exactly once?
+- Does app name no {c_prefix}_* symbol and no bare tauri crate?
+- Is the handler list complete and free of duplicates?
+- Is the shutdown order state.shutdown_core() -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop?
+- Does run() settle single-instance ownership, and return in a secondary process, before init_log opens the one rolling log?
+- Does no layer import app/?
+"""
+
+[import_table]
+allowed = [
+  "shell_presentation::commands::{session,loans,holds,fines,account,settings,diagnostics} — the handler list",
+  "shell_domain::port::{CoreEvent, CoreNoticeKind, CorePort, EventSink, LogSink, TrayError, TrayLabels, TrayPort}",
+  "shell_application::AppState",
+  "shell_infrastructure::core::adapter::{CabiConfig, CabiCore, EXPECTED_ABI_VERSION}",
+  "shell_infrastructure::core::callbacks::CallbackSink",
+  "shell_infrastructure::core::events::EventPump",
+  "shell_infrastructure::core::handle::CoreHandle",
+  "shell_infrastructure::platform::{keyring,notifications,startup,single_instance,paths,logging}",
+  "shell_presentation::ipc::{events,version}",
+  "shared_tauri_presentation::{App, AppHandle, Builder, Emitter, Manager, Menu, MenuEvent, MenuItem, RunEvent, TrayIcon, TrayIconBuilder, WebviewWindow, WebviewWindowBuilder, WindowEvent}",
+  "shared_tauri_infrastructure::async_runtime",
+  "shared_logging_domain::{LogLevel, ShellLog, ShellLogLine}",
+  "shared_platform_domain::{ForwardedLaunch, PlatformError}",
+]
+forbidden = [
+  "tauri::* directly",
+  "a {c_prefix}_* symbol",
+  "windows, zbus, keyring, zeroize, getrandom",
+  "std::fs, std::net, std::process::Command",
+  "a command body or a policy",
+]
+
+[allowed_examples]
+code = '''
+// ✅ app -> core and platform; the composition root wires the traits.
+use shared_platform_domain::KeyStore;
+use shared_tauri_presentation::tauri;
+use shell_domain::port::CorePort;
+
+let core: Arc<dyn CorePort> = Arc::new(CabiCore::new(config)?);
+let key_store: Arc<dyn KeyStore> = shell_infrastructure::platform::keyring::select()?;
+'''
+
+[forbidden_examples]
+code = '''
+// ❌ app names the ABI symbol directly.
+unsafe { {c_prefix}_core_shutdown(handle.as_ptr()) };
+
+// ❌ app builds an OS adapter itself.
+let store = shared_platform_infrastructure::WindowsKeyStore::open()?;
+
+// ❌ app implements a business rule.
+if loan.is_overdue() {
+    deny_renewal(loan)?;
+}
+'''
+
+[review]
+new_builder = "a second Builder, AppState or runtime is the finding"
+handler = "a command added without the handler list entry is the finding"
+shutdown = "a second _free or a shutdown outside the one function is the finding"
+business = "a policy in the setup hook or the lifecycle is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 and section 4 rows 1-2",
+  "folder-structures/app/composition_root.toml and window_and_tray.toml",
+]
+do = [
+  "build each facade once and manage AppState",
+  "register every command in the one handler list",
+  "keep the shutdown order in one function",
+]
+never = [
+  "import the bare tauri crate",
+  "name a {c_prefix}_* symbol",
+  "import an OS crate or a command body",
+]

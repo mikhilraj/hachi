@@ -1,0 +1,552 @@
+# ============================================================
+# stroke_polyline Code Structure
+# ============================================================
+# Tessellation, stroking, bounds and hit testing: the one place a path becomes triangles.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6 and section 10.1;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "scene"
+layer = "core"
+description = """
+Tessellation, stroking, bounds and hit testing: the one place a path becomes triangles.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "function"
+file_pattern = "crates/graphics/domain/src/geometry/{mod,tessellate,stroke,bounds,hit_test}.rs"
+primary_export = "stroke_polyline"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/scene/"
+use_comment_structure = true
+elements = ["module", "struct", "enum", "impl", "function", "inline-field", "inline-variant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6 and §10.1"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/geometry.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/scene.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/domain/src/geometry/tessellate.rs
+/// Fills a path. A contour with positive signed area is an outline and one with negative area a
+/// hole of the smallest outline around it (one winding per path); each outline is bridged to its
+/// holes into one polygon and ear-clipped, so a concave outline or a hole is never overfilled. The
+/// vertex cap is checked before a polygon is written, and a collinear or repeated corner adds no
+/// triangle.
+pub fn tessellate_path(path: &PathData) -> Result<Mesh, CoreError> {
+    let mut outlines: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut holes: Vec<Vec<[f32; 2]>> = Vec::new();
+    for contour in path.contours() {
+        let points = simplify(contour)?;
+        if signed_area(&points) > 0.0 {
+            outlines.push(points);
+        } else {
+            holes.push(points);
+        }
+    }
+    let mut owned: Vec<Vec<Vec<[f32; 2]>>> = vec![Vec::new(); outlines.len()];
+    for hole in holes {
+        let owner = innermost_outline(&outlines, hole[0]).ok_or(degenerate("tessellate_path"))?;
+        owned[owner].push(hole);
+    }
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    for (outline, holes) in outlines.into_iter().zip(owned) {
+        let polygon = bridge_holes(outline, holes)?;
+        let triangles = ear_clip(&polygon)?;
+        if vertices.len().saturating_add(polygon.len()) > MAX_VERTICES_PER_FRAME {
+            return Err(CoreError::LimitExceeded { cap: "MAX_VERTICES_PER_FRAME" });
+        }
+        let base = vertices.len();
+        vertices.extend(polygon.iter().map(|point| Vertex::from_point(*point)));
+        for corner in triangles.into_iter().flatten() {
+            let index = u32::try_from(base + corner)
+                .map_err(|_| CoreError::LimitExceeded { cap: "MAX_VERTICES_PER_FRAME" })?;
+            indices.push(index);
+        }
+    }
+    Mesh::indexed(vertices, indices).check(MAX_VERTICES_PER_FRAME)
+}
+
+/// The contour's points with non-finite input rejected and repeated or collinear corners dropped;
+/// fewer than three corners left is a degenerate contour.
+fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
+    if !contour.len().is_multiple_of(2) {
+        let kind = GeometryError::PointCount;
+        return Err(CoreError::Geometry { at: "tessellate_path", kind });
+    }
+    if !contour.iter().all(|value| value.is_finite()) {
+        let kind = GeometryError::NonFinite;
+        return Err(CoreError::Geometry { at: "tessellate_path", kind });
+    }
+    let mut points: Vec<[f32; 2]> =
+        contour.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect();
+    let mut changed = true;
+    while changed && points.len() >= 3 {
+        changed = false;
+        let count = points.len();
+        for index in 0..count {
+            let previous = points[(index + count - 1) % count];
+            let next = points[(index + 1) % count];
+            if cross(previous, points[index], next) == 0.0 {
+                points.remove(index);
+                changed = true;
+                break;
+            }
+        }
+    }
+    if points.len() < 3 {
+        return Err(degenerate("tessellate_path"));
+    }
+    Ok(points)
+}
+
+/// Twice the signed area of a closed polygon, summed in f64 relative to its first corner, so moving
+/// the polygon never changes the sign: positive for an outline, negative for a hole.
+fn signed_area(points: &[[f32; 2]]) -> f64 {
+    let Some(&origin) = points.first() else { return 0.0 };
+    let count = points.len();
+    (0..count).map(|index| cross(origin, points[index], points[(index + 1) % count])).sum()
+}
+
+/// The z component of (b - a) x (c - a) in f64, the one orientation predicate every test here
+/// shares: positive when a, b, c turn the outline's way.
+fn cross(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
+    let ([ax, ay], [bx, by], [cx, cy]) = (a.map(f64::from), b.map(f64::from), c.map(f64::from));
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+/// Whether `point` lies inside or on triangle a, b, c of either orientation.
+fn in_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let (ab, bc, ca) = (cross(a, b, point), cross(b, c, point), cross(c, a, point));
+    (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0)
+}
+
+/// Whether `point` lies inside the closed polygon (even-odd rule, crossings in f64).
+fn in_polygon(point: [f32; 2], polygon: &[[f32; 2]]) -> bool {
+    let count = polygon.len();
+    let [px, py] = point.map(f64::from);
+    let mut inside = false;
+    for index in 0..count {
+        let [ax, ay] = polygon[index].map(f64::from);
+        let [bx, by] = polygon[(index + 1) % count].map(f64::from);
+        if (ay > py) != (by > py) && px < ax + (py - ay) * (bx - ax) / (by - ay) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// The outline with the smallest area that contains `point`.
+fn innermost_outline(outlines: &[Vec<[f32; 2]>], point: [f32; 2]) -> Option<usize> {
+    outlines
+        .iter()
+        .enumerate()
+        .filter(|(_, outline)| in_polygon(point, outline))
+        .min_by(|(_, a), (_, b)| signed_area(a).total_cmp(&signed_area(b)))
+        .map(|(index, _)| index)
+}
+
+/// Splices each hole into the outline through a clean bridge from its rightmost vertex, rightmost
+/// hole first, giving one polygon with the outline's winding; a hole no clean bridge reaches is
+/// degenerate.
+fn bridge_holes(
+    outline: Vec<[f32; 2]>,
+    mut holes: Vec<Vec<[f32; 2]>>,
+) -> Result<Vec<[f32; 2]>, CoreError> {
+    let rightmost = |points: &[[f32; 2]]| -> usize {
+        (0..points.len()).max_by(|&a, &b| points[a][0].total_cmp(&points[b][0])).unwrap_or(0)
+    };
+    holes.sort_by(|a, b| b[rightmost(b)][0].total_cmp(&a[rightmost(a)][0]));
+    let mut polygon = outline;
+    for (next, hole) in holes.iter().enumerate() {
+        let from = rightmost(hole);
+        // This hole and every hole still to be merged are obstacles its bridge must keep clear of.
+        let to = bridge_target(&polygon, hole[from], &holes[next..])
+            .ok_or(degenerate("bridge_holes"))?;
+        let mut merged = Vec::with_capacity(polygon.len() + hole.len() + 2);
+        merged.extend_from_slice(&polygon[..=to]);
+        merged.extend(hole[from..].iter().chain(&hole[..=from]).copied());
+        merged.extend_from_slice(&polygon[to..]);
+        polygon = merged;
+    }
+    Ok(polygon)
+}
+
+/// The polygon vertex a bridge from `point` reaches without crossing an edge: the nearer end of the
+/// first edge a ray toward +x meets, or the reflex vertex inside that view with the smallest angle.
+fn visible_vertex(polygon: &[[f32; 2]], point: [f32; 2]) -> Option<usize> {
+    let count = polygon.len();
+    let [px, py] = point.map(f64::from);
+    let mut hit: Option<(f64, usize)> = None;
+    for index in 0..count {
+        let (a, b) = (polygon[index], polygon[(index + 1) % count]);
+        let ([ax, ay], [bx, by]) = (a.map(f64::from), b.map(f64::from));
+        if (ay > py) == (by > py) {
+            continue;
+        }
+        let x = ax + (py - ay) * (bx - ax) / (by - ay);
+        if x >= px && hit.is_none_or(|(nearest, _)| x < nearest) {
+            hit = Some((x, if ax >= bx { index } else { (index + 1) % count }));
+        }
+    }
+    let (x, candidate) = hit?;
+    // The crossing is a triangle corner only: rounding it to f32 moves no vertex test past it.
+    #[allow(clippy::cast_possible_truncation)]
+    let crossing = [x as f32, point[1]];
+    let mut best = (candidate, f64::INFINITY, f64::INFINITY);
+    for index in 0..count {
+        let vertex = polygon[index];
+        let (before, after) = (polygon[(index + count - 1) % count], polygon[(index + 1) % count]);
+        let reflex = cross(before, vertex, after);
+        if index == candidate || reflex >= 0.0 || vertex[0] < point[0] {
+            continue;
+        }
+        if !in_triangle(vertex, point, crossing, polygon[candidate]) {
+            continue;
+        }
+        let [vx, vy] = vertex.map(f64::from);
+        let run = vx - px;
+        let slope = if run > 0.0 { (vy - py).abs() / run } else { f64::INFINITY };
+        let distance = run * run + (vy - py).powi(2);
+        if slope < best.1 || (slope == best.1 && distance < best.2) {
+            best = (index, slope, distance);
+        }
+    }
+    Some(best.0)
+}
+
+/// The polygon index the bridge from `point`, a hole's rightmost vertex, leaves from: the vertex
+/// the +x ray sees (visible_vertex) first, then every other vertex at or right of `point`, nearest
+/// first, each at the first occurrence whose bridge is clean (bridge_end). A ray that runs exactly
+/// through vertices can pick a vertex behind them; the next candidate replaces it, and no hole
+/// still to be merged lies right of `point` (they are sorted by their rightmost x).
+fn bridge_target(
+    polygon: &[[f32; 2]],
+    point: [f32; 2],
+    holes: &[Vec<[f32; 2]>],
+) -> Option<usize> {
+    let distance = |index: usize| {
+        let ([px, py], [vx, vy]) = (point.map(f64::from), polygon[index].map(f64::from));
+        (vx - px).powi(2) + (vy - py).powi(2)
+    };
+    let mut nearest: Vec<usize> =
+        (0..polygon.len()).filter(|&index| polygon[index][0] >= point[0]).collect();
+    nearest.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+    visible_vertex(polygon, point)
+        .into_iter()
+        .chain(nearest)
+        .find_map(|seen| bridge_end(polygon, seen, point, holes))
+}
+
+/// The occurrence of the chosen vertex a new bridge leaves from. Every earlier bridge duplicated
+/// its two ends, so one point can sit at several polygon indices: the bridge must leave from the
+/// one whose interior corner holds the direction to `point`, and run clean (clean_bridge), or it
+/// would cut the polygon and leave the ear clipper no ear.
+fn bridge_end(
+    polygon: &[[f32; 2]],
+    seen: usize,
+    point: [f32; 2],
+    holes: &[Vec<[f32; 2]>],
+) -> Option<usize> {
+    let target = polygon[seen];
+    (0..polygon.len()).filter(|&index| polygon[index] == target).find(|&index| {
+        locally_inside(polygon, index, point) && clean_bridge(polygon, index, point, holes)
+    })
+}
+
+/// Whether the direction from corner `index` toward `point` lies inside the polygon's interior
+/// angle there: left of both edges at a convex corner, left of either at a reflex one.
+fn locally_inside(polygon: &[[f32; 2]], index: usize, point: [f32; 2]) -> bool {
+    let count = polygon.len();
+    let (before, corner) = (polygon[(index + count - 1) % count], polygon[index]);
+    let after = polygon[(index + 1) % count];
+    let (incoming, outgoing) = (cross(before, corner, point), cross(corner, after, point));
+    if cross(before, corner, after) >= 0.0 {
+        incoming >= 0.0 && outgoing >= 0.0
+    } else {
+        incoming >= 0.0 || outgoing >= 0.0
+    }
+}
+
+/// Whether the segment from corner `index` to `point` is a clean bridge through the polygon and
+/// the holes still to be merged (the bridged one included): it properly crosses no edge that
+/// touches neither of its ends, and no vertex but its two ends lies on it, so it never runs
+/// through a corner or along an edge.
+fn clean_bridge(
+    polygon: &[[f32; 2]],
+    index: usize,
+    point: [f32; 2],
+    holes: &[Vec<[f32; 2]>],
+) -> bool {
+    let start = polygon[index];
+    std::iter::once(polygon).chain(holes.iter().map(Vec::as_slice)).all(|ring| {
+        let count = ring.len();
+        (0..count).all(|edge| {
+            let (a, b) = (ring[edge], ring[(edge + 1) % count]);
+            let touches = [a, b].iter().any(|end| *end == start || *end == point);
+            let crosses = !touches
+                && cross(start, point, a) * cross(start, point, b) < 0.0
+                && cross(a, b, start) * cross(a, b, point) < 0.0;
+            !crosses && !strictly_between(a, start, point)
+        })
+    })
+}
+
+/// Whether `vertex` lies on the segment from `start` to `end`, strictly between its two ends.
+fn strictly_between(vertex: [f32; 2], start: [f32; 2], end: [f32; 2]) -> bool {
+    if vertex == start || vertex == end || cross(start, end, vertex) != 0.0 {
+        return false;
+    }
+    let ([sx, sy], [ex, ey]) = (start.map(f64::from), end.map(f64::from));
+    let [vx, vy] = vertex.map(f64::from);
+    (vx - sx) * (ex - sx) + (vy - sy) * (ey - sy) > 0.0
+        && (vx - ex) * (sx - ex) + (vy - ey) * (sy - ey) > 0.0
+}
+
+/// Ear-clips a simple polygon with the outline's winding into triangles of corner indices; a
+/// collinear or repeated corner is dropped without a triangle once no other corner still in the
+/// ring sits at its point, and a polygon with no ear left is degenerate. A bridge duplicates its
+/// two ends, so dropping one copy of a shared point while its twin is in the ring would unpair the
+/// bridge's edges and fold the ring onto itself; that corner waits until its twin is clipped.
+fn ear_clip(polygon: &[[f32; 2]]) -> Result<Vec<[usize; 3]>, CoreError> {
+    let mut ring: Vec<usize> = (0..polygon.len()).collect();
+    let mut triangles = Vec::with_capacity(polygon.len().saturating_sub(2));
+    let mut cursor = 0;
+    let mut misses = 0;
+    while ring.len() > 3 {
+        let count = ring.len();
+        cursor %= count;
+        let (a, b, c) =
+            (ring[(cursor + count - 1) % count], ring[cursor], ring[(cursor + 1) % count]);
+        let (pa, pb, pc) = (polygon[a], polygon[b], polygon[c]);
+        let turn = cross(pa, pb, pc);
+        let blocked = || {
+            ring.iter().any(|&other| {
+                let at = polygon[other];
+                other != a && other != b && other != c && at != pa && at != pb && at != pc
+                    && in_triangle(at, pa, pb, pc)
+            })
+        };
+        let shared = || ring.iter().any(|&other| other != b && polygon[other] == pb);
+        if (turn == 0.0 && !shared()) || (turn > 0.0 && !blocked()) {
+            if turn > 0.0 {
+                triangles.push([a, b, c]);
+            }
+            ring.remove(cursor);
+            misses = 0;
+            continue;
+        }
+        cursor += 1;
+        misses += 1;
+        if misses > count {
+            return Err(degenerate("ear_clip"));
+        }
+    }
+    if let [a, b, c] = ring[..] && cross(polygon[a], polygon[b], polygon[c]) > 0.0 {
+        triangles.push([a, b, c]);
+    }
+    Ok(triangles)
+}
+
+fn degenerate(at: &'static str) -> CoreError {
+    CoreError::Geometry { at, kind: GeometryError::Degenerate }
+}
+
+// graphics/crates/graphics/domain/src/geometry/stroke.rs
+/// Strokes an interleaved x, y polyline into a checked triangle strip of the host's width.
+pub fn stroke_polyline(points: &[f32], width: f32, join: Join) -> Result<Mesh, CoreError> {
+    let strip = offset_strip(points, width, join)?;
+    Mesh::strip(strip).check(MAX_VERTICES_PER_FRAME)
+}
+
+// graphics/crates/graphics/domain/src/constants/geometry.rs
+/// The largest gap in physical pixels between an arc and its chords.
+pub const ARC_TOLERANCE: f32 = 0.25;
+/// The fewest segments a full turn is flattened into.
+pub const MIN_ARC_STEPS: u32 = 8;
+/// The most segments a full turn is flattened into; a radius whose tolerance needs more is an
+/// error.
+pub const MAX_ARC_STEPS: u32 = 256;
+/// The most stops a gradient holds: the eight the Gradient kind's uniform block carries
+/// (shaders/render/gradient.wgsl).
+pub const MAX_GRADIENT_STOPS: usize = 8;
+/// Where a ring's sweep starts: the top of the circle, in radians (y down).
+pub const RING_START: f32 = -std::f32::consts::FRAC_PI_2;
+/// The share of a full turn one rounded corner sweeps.
+pub const QUARTER_TURN: f32 = 0.25;
+/// The vertices of a rect's quad.
+pub const RECT_VERTICES: usize = 4;
+'''
+
+supporting_types_example = '''
+/*
+# Geometry support types
+The two names tessellation and stroking return and take beside the free functions: Mesh, the
+tessellated vertices and indices a stroke or a fill produces, checked against the vertex cap and
+for degenerate triangles before it leaves the module; and Join, the caller's choice of corner for a
+stroked polyline. Both are plain data and carry no GPU handle.
+
+Architecture Layer: domain
+Bounded Context: scene
+
+Properties:
+- `Mesh`: the vertices, the indices that triangulate them and whether they form one triangle strip
+- `Join`: the mitre or round corner a stroke draws between two segments
+
+Invariants:
+A checked Mesh has at most the capped vertex count, a finite position, colour and uv on every
+vertex, and only triangles with three distinct in-range indices and a non-zero area; a failed
+check returns an error and no partial mesh.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: the core tessellates on the frame's one render
+thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// Tessellated output: the vertices and either the indices that triangulate them or one strip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mesh {
+    /// The vertices.
+    pub vertices: Vec<Vertex>,
+    /// Triangle-list indices into `vertices`; empty for a strip.
+    pub indices: Vec<u32>,
+    /// Whether `vertices` form one triangle strip.
+    pub strip: bool,
+}
+
+impl Mesh {
+    /// An indexed triangle list.
+    pub fn indexed(vertices: Vec<Vertex>, indices: Vec<u32>) -> Self {
+        Self { vertices, indices, strip: false }
+    }
+
+    /// One triangle strip.
+    pub fn strip(vertices: Vec<Vertex>) -> Self {
+        Self { vertices, indices: Vec::new(), strip: true }
+    }
+
+    /// Returns the mesh when it holds at most `max_vertices` vertices, each with a finite position,
+    /// colour and uv (every attribute the GPU reads), and every triangle has three distinct
+    /// indices inside the vertex buffer and a non-zero area.
+    pub fn check(self, max_vertices: usize) -> Result<Self, CoreError> {
+        if self.vertices.len() > max_vertices {
+            return Err(CoreError::LimitExceeded { cap: "MAX_VERTICES_PER_FRAME" });
+        }
+        let at = "Mesh::check";
+        let finite = self.vertices.iter().all(|vertex| {
+            let mut attributes = vertex.position.iter().chain(&vertex.colour).chain(&vertex.uv);
+            attributes.all(|value| value.is_finite())
+        });
+        if !finite {
+            return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
+        }
+        let degenerate = CoreError::Geometry { at, kind: GeometryError::Degenerate };
+        let positions: Vec<[f32; 2]> = self.vertices.iter().map(|vertex| vertex.position).collect();
+        if self.strip {
+            if !self.indices.is_empty() || positions.len() == 1 || positions.len() == 2 {
+                return Err(degenerate);
+            }
+            let flat = |corners: &[[f32; 2]]| twice_area(corners[0], corners[1], corners[2]) == 0.0;
+            if positions.windows(3).any(flat) {
+                return Err(degenerate);
+            }
+            return Ok(self);
+        }
+        if !self.indices.len().is_multiple_of(3) {
+            return Err(degenerate);
+        }
+        for triangle in self.indices.chunks_exact(3) {
+            let corners: Option<Vec<[f32; 2]>> = triangle
+                .iter()
+                .map(|&index| {
+                    usize::try_from(index).ok().and_then(|index| positions.get(index)).copied()
+                })
+                .collect();
+            let Some(corners) = corners else {
+                // An index outside the vertex buffer would draw an undefined triangle.
+                return Err(degenerate);
+            };
+            let repeated = triangle[0] == triangle[1]
+                || triangle[1] == triangle[2]
+                || triangle[0] == triangle[2];
+            if repeated || twice_area(corners[0], corners[1], corners[2]) == 0.0 {
+                return Err(degenerate);
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// Twice the signed area of triangle a, b, c in f64; zero for a collinear or repeated corner.
+fn twice_area(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
+    let ([ax, ay], [bx, by], [cx, cy]) = (a.map(f64::from), b.map(f64::from), c.map(f64::from));
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+/// The corner a stroked polyline draws between two segments; the caller chooses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Join {
+    /// A sharp mitred corner.
+    Mitre,
+    /// A rounded corner.
+    Round,
+}
+'''
+
+[quick_check]
+check = """
+Is tessellation deterministic with a fixed step count?
+Does a concave outline or a hole fill exactly its area, with no overlapping triangle?
+Does an over-limit result return LimitExceeded before a partial write?
+Is every index inside its vertex buffer, with no repeated index and no zero-area triangle?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6 and §10.1",
+  "design-rules/core/geometry.toml",
+  "comment-structures/core/_template/scene/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

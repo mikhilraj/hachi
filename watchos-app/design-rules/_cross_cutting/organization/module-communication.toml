@@ -1,0 +1,160 @@
+# ============================================================
+# DESIGN RULE: Module communication: one state owner, one route, no bus and no singleton
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 2.3, section 3.3,
+# section 7.2, section 8; D4, D6, D7.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "module-communication"
+layer = "cross_cutting"
+category = "organization"
+severity = "error"
+applies_to = ["presentation", "shell", "complications"]
+version = "1.0.0"
+
+[rule]
+name = "Module communication: one state owner, one route, no bus and no singleton"
+description = """
+The screens never import or call each other. Shared state lives in WatchAppState (the snapshot,
+the pending action, the route) and in the store; a cross-surface move is a WatchRoute push wired
+in RootView. There is no NotificationCenter bus, no singleton, no global and no second
+navigation stack. The one dependency value is injected; the one transport is the relay port.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]
+
+[communication]
+screens = "never: a screen raises an event, its model changes state, and the Route calls the navigation callback"
+state = "WatchAppState owns the path, the snapshot, the pending action and the last reply; a screen reads a value passed in"
+store = "the relay's SnapshotStore is the one persisted shared value; a screen never reads it"
+route = "WatchRoute is the one cross-surface value; RootView's navigationDestination maps it and no screen pushes another"
+dependencies = "WatchDependencies is built once and injected; a view model takes WatchRelaying, AppClock and Logger in init"
+reply = "the shell's last reply is forwarded by the active Route's onReply(_:); a model never polls for it"
+
+[forbidden]
+entries = ["NotificationCenter.default.post or .publisher", "a static shared instance of a model, a session or a store", "a global var", "@EnvironmentObject", "a second NavigationStack", "a screen importing another screen", "a delegate between two screens", "an ObservableObject registry"]
+why = "each is a second path between surfaces; the route and the one state value are the whole graph"
+
+[one_owner]
+snapshot = "WatchAppState, applied from the store or a delivery; a screen receives the value"
+pending_action = "WatchAppState, set by the active view model through the relay port and cleared by the reply"
+route = "WatchAppState.path, pushed by WatchRoute and read by RootView"
+reachability = "WatchAppState, updated by the session client"
+last_reply = "WatchAppState, forwarded to the active model once"
+logger = "injected; no static logger and no print"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = "RenewalDetailRoute calls onNavigate, which pushes WatchRoute.about onto WatchAppState.path."
+forbidden = "RenewalsScreen imports RenewalDetailScreen and constructs it."
+bus = "NotificationCenter.default.post(name: .snapshotApplied, object: nil) is a finding."
+
+[enforcement]
+compliance_scan = "Read the UI and shell targets for a cross-screen import, a NotificationCenter use, a static shared instance, a global, an @EnvironmentObject and a second NavigationStack. Flag each and report file:line and the route or the one state owner that should carry the value."
+
+[quick_check]
+check = """
+✅ Do screens avoid importing each other?
+✅ Is shared state only WatchAppState and the store?
+✅ Is a cross-surface move a WatchRoute push wired in RootView?
+✅ Is there no NotificationCenter bus, singleton or global?
+✅ Is there exactly one NavigationStack?
+"""
+
+[verification]
+architecture_test = "{Project}WatchArchitectureTests LayerDependenciesTests and PlacementTests"
+script = "ios/watchos-app/scripts/check-boundaries.sh catches a target-level edge, not a screen-to-screen import"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// ✅ the Route raises a navigation intent; RootView owns the stack
+public struct RenewalDetailRoute: View {
+    @State private var model: RenewalDetailViewModel
+    let onNavigate: (WatchRoute) -> Void
+
+    public var body: some View {
+        RenewalDetailScreen(
+            state: model.state,
+            onEvent: { event in Task { await model.onEvent(event) } },
+            onNavigate: onNavigate,
+        )
+            .task { await model.load() }
+    }
+}
+
+// ✅ one stack in the shell
+NavigationStack(path: $state.path) {
+    SnapshotRoute(
+        argument: (),
+        relay: state.dependencies.relay,
+        clock: state.dependencies.clock,
+        logger: state.dependencies.logger,
+        lastReply: state.lastReply,
+        onNavigate: state.open,
+        onBack: state.pop,
+    )
+    .navigationDestination(for: WatchRoute.self) { route in
+        switch route {
+        case .snapshot:
+            SnapshotRoute(
+                argument: (),
+                relay: state.dependencies.relay,
+                clock: state.dependencies.clock,
+                logger: state.dependencies.logger,
+                lastReply: state.lastReply,
+                onNavigate: state.open,
+                onBack: state.pop,
+            )
+        case .renewals:
+            RenewalsRoute(
+                argument: (),
+                relay: state.dependencies.relay,
+                clock: state.dependencies.clock,
+                logger: state.dependencies.logger,
+                lastReply: state.lastReply,
+                onNavigate: state.open,
+                onBack: state.pop,
+            )
+        case .renewalDetail(let id):
+            RenewalDetailRoute(
+                argument: id,
+                relay: state.dependencies.relay,
+                clock: state.dependencies.clock,
+                logger: state.dependencies.logger,
+                lastReply: state.lastReply,
+                onNavigate: state.open,
+                onBack: state.pop,
+            )
+        case .about:
+            AboutRoute(
+                argument: (),
+                relay: state.dependencies.relay,
+                clock: state.dependencies.clock,
+                logger: state.dependencies.logger,
+                lastReply: state.lastReply,
+                onNavigate: state.open,
+                onBack: state.pop,
+            )
+        }
+    }
+}
+
+'''
+
+[forbidden_examples]
+code = '''
+// ❌ a screen calling another and a global bus
+RenewalsScreen(model: RenewalDetailViewModel(...))
+NotificationCenter.default.post(name: .snapshotApplied, object: nil)
+'''

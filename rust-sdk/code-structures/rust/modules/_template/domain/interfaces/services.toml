@@ -1,0 +1,607 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "services"
+layer = "domain"
+description = "Stage contracts of shared-step-domain: the synchronous, infallible stages (PolicyService, RedactionService, ConsentService, ScannerService) and the RPITIT async stages (RouteService, DecisionService, ReplyTargetService) the agent loop consumes"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# A stage contract is named {ServiceName}Service (no Port, no Gateway):
+# PolicyService, RedactionService, ConsentService, ScannerService,
+# RouteService, DecisionService, ReplyTargetService. One file per contract:
+# interfaces/services/{service_name}_service.rs, re-exported from
+# interfaces/services/mod.rs.
+name_pattern = "{ServiceName}Service"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+# A stage contract whose implementation performs no I/O is sync, and
+# infallible when it is deterministic over domain values.
+[[methods.common]]
+name = "evaluate"
+visibility = "pub"
+signature = "fn evaluate(&self, action: &ResolvedAction, context: &StepContext) -> PolicyVerdict"
+description = "PolicyService: returns the deterministic verdict for one resolved action; sync and infallible because it reads no repository, no network and no device"
+
+# A stage that reaches a repository, the backend or the device is RPITIT async.
+[[methods.common]]
+name = "decide"
+visibility = "pub"
+signature = "fn decide(&self, request: &DecisionRequest) -> impl Future<Output = Result<Decision, DecisionError>> + Send"
+description = "DecisionService: asks the decision cascade for one Decision; async because the backend tier calls a gateway port"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Stage contracts live in shared-step-domain and name only kernel, [api] and
+# lower shared types (common, screen, actions). They never name a business
+# module or an owner crate: the implementations live in another module's
+# application layer and are wired in src/wiring/.
+[imports]
+std = []
+external = ["shared_api_domain::SharingPurpose", "shared_kernel_domain::LoanId"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use shared_step_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/domain/interfaces/services/"
+use_comment_structure = true
+
+# ============================================================
+# STAGE CONTRACT RULE
+# ============================================================
+[pure_stage_contracts]
+rule = "A stage contract whose implementation performs no I/O may be sync, and is infallible when it is deterministic over domain values. Everything that reaches a repository, the backend or the device is RPITIT async. PolicyService, RedactionService and ConsentService are sync and infallible; ScannerService is sync and fallible (CPU only, run under spawn_blocking by its caller); RouteService, DecisionService and ReplyTargetService are async."
+object_safe = false
+note = "The dyn-compatible companion form is the application {Resource}Facade, not these contracts."
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/step/domain/src/interfaces/services/policy_service.rs
+//
+// One file per stage contract, re-exported from interfaces/services/mod.rs:
+//     pub mod decision_service;
+//     pub mod policy_service;
+//     pub use decision_service::DecisionService;
+//     pub use policy_service::PolicyService;
+//
+// Stage contracts let the agent consume policy, routes, decisions, vision and
+// consent without depending on the modules that implement them; src/wiring/
+// passes the implementations in. No contract names a business module.
+
+use shared_actions_domain::models::aggregates::ResolvedAction;
+
+use crate::models::types::enums::PolicyVerdict;
+use crate::models::value_objects::StepContext;
+
+/*
+Purpose: PolicyService is the agent loop's deterministic policy stage: given one resolved action
+and the step's context, it returns Allow, RequireApproval { kind } or Block { reason }. It is the
+device's last line before an action reaches the host, and it is sync and infallible because it
+reads nothing but its two arguments. The implementation (EvaluateActionApplicationService in the
+policy module) applies the two [api] specifications, ActionPermittedSpecification and
+ApprovalRequiredSpecification, plus the device-only NoCaptureOnSecretScreenSpecification; the agent
+never
+bypasses the stage, and no other module implements it.
+
+Stage Contract:
+- Input: a ResolvedAction (an Action bound to a UiNode or a NotificationKey) and the StepContext
+- Output: a PolicyVerdict, never a Result: policy never fails, it decides
+- Purity: no I/O, no state, no clock; the same two inputs always yield the same verdict
+
+Business Implications:
+- No money, purchase, call or outbound message executes without the verdict that requires or
+  refuses it
+- A secret field or a payment confirmation blocks a screenshot before the screen leaves the device
+- A reply notification is refused until the task's outbound-message approval is granted
+
+Implementation Notes:
+- EvaluateActionApplicationService implements it and is registered in
+  src/wiring/circulation_wiring.rs
+- The verdict's reason codes (PolicyReason) are shared-step-domain types, so a consumer never
+  reconstructs them
+- The method is deliberately not async: an async policy stage would invite a network call into
+  the one place that must never make one
+
+Usage Context:
+- RunCirculationApplicationService, before it executes each action
+- Unit tests that assert Allow, RequireApproval and Block for the golden policy fixtures
+
+Methods Overview:
+`evaluate()`: returns the verdict for one resolved action and its step context, sync and infallible
+
+Generics: None
+Lifetimes: The method borrows its arguments for the call only.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait PolicyService: Send + Sync {
+    /*
+    Purpose: Returns the deterministic verdict for one action on one screen. The action is already
+    resolved - its target node or notification key is known and its placeholders are de-tokenised
+    - so the method can decide without touching the store. It is called once per iteration, after
+    the route and decision stages produced an action and before the executor runs it.
+
+    Parameters:
+    - `action: &ResolvedAction`: the action to judge, bound to its target
+    - `context: &StepContext`: the current step's run id, step index and the task's
+      PlaceholderMap; policy needs the map to recognise a value it must not type
+
+    Returns:
+    PolicyVerdict::Allow when the action may run now, PolicyVerdict::RequireApproval { kind }
+    when the host must ask the user first, or PolicyVerdict::Block { reason } when it must not
+    run at all.
+
+    Error Handling: Infallible - a policy that cannot decide is a bug, not an error; the
+    deterministic rules always produce a verdict.
+
+    Side Effects: None - pure over its two arguments
+
+    Pre/Post Conditions:
+    Pre: the action's target was resolved on the current screen
+    Post: the verdict names the same action; no state changed
+
+    Performance: O(1) over the action and its bounds; no allocation beyond the verdict's reason
+
+    Thread Safety: Takes &self and shared references; implementations are Send + Sync
+
+    Testing Support: Golden fixtures per language tag drive the field classifier and the
+    specifications; a test asserts Allow, RequireApproval and Block for the same action kind
+
+    Visibility: pub - the agent loop calls it through this trait.
+
+    Panics: None - the implementation must not panic on any action or context
+
+    Generics: None
+    Lifetimes: The borrow lives for the call.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn evaluate(&self, action: &ResolvedAction, context: &StepContext) -> PolicyVerdict;
+}
+
+// crates/shared/step/domain/src/interfaces/services/decision_service.rs
+
+use std::future::Future;
+
+use crate::errors::DecisionError;
+use crate::models::value_objects::{Decision, DecisionRequest};
+
+/*
+Purpose: DecisionService is the agent loop's decision stage: given a DecisionRequest (the outline,
+the recent actions and the remaining budget), it returns exactly one Decision, or a DecisionError
+when no tier could produce one. It is async because the backend tier calls DecisionGateway, and it
+is the only contract the agent uses for the cascade: the cache, rule, route and backend tiers are
+the implementation's concern. The implementation (DecideStepApplicationService in the decide
+module) runs cache -> backend, feeds the classifier's and matcher's answers back into the earlier
+tiers, and passes the optional grid image only to the backend call. The agent treats NoDecision
+and LowConfidence as a fall-through and Unavailable as retryable.
+
+Stage Contract:
+- Input: a DecisionRequest the agent already redacted
+- Output: one Decision, or DecisionError; never a partial or a list
+- Async: RPITIT, no async-trait, no boxed future
+
+Business Implications:
+- Every executed action is the decision the cascade accepted, not a guess
+- A low-confidence answer is never forced through; the run ends as DECISION_UNAVAILABLE
+- The optional grid image is attached only when the vision stage produced one
+
+Implementation Notes:
+- DecideStepApplicationService implements it; the agent depends on the trait
+- The method takes &self and a shared request, so concurrent runs do not share state
+- A backend failure is DecisionError::Unavailable, which the agent retries until the budget ends
+
+Usage Context:
+- RunCirculationApplicationService's decision stage
+- Golden route-replay and cache-hit tests that assert the source of the decision
+
+Methods Overview:
+`decide()`: returns one Decision or a DecisionError; async and fallible only on the backend tier
+
+Generics: None
+Lifetimes: The returned future borrows self and request for the call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait DecisionService: Send + Sync {
+    /*
+    Purpose: Returns one decision for the current screen, or the cascade's terminal error. The
+    request already carries the outline, the recent actions and the remaining budget, so the
+    implementation needs no other input; the optional grid image is part of the request and is
+    sent only on the backend tier.
+
+    Parameters:
+    - `request: &DecisionRequest`: the redacted decision input, including budget_remaining and
+      the optional grid image
+
+    Returns:
+    Ok(Decision) with its source (Rule, Route, Cache or Backend) and confidence, or
+    Err(DecisionError) when the cascade produced no acceptable answer.
+
+    Error Handling: NoDecision and LowConfidence mean fall through or end the run;
+    Unavailable means retry with backoff. The implementation never panics and never maps a
+    backend body into a Decision.
+
+    Side Effects: May call the backend (one HTTP request with the operation's correlation id)
+    and may write the decision cache; it never executes the decision.
+
+    Pre/Post Conditions:
+    Pre: the request's outline is within the device caps and the action history is redacted
+    Post: at most one cache entry was written; the screen was not changed
+
+    Performance: A cache or route hit is O(1); a backend decision is bounded by
+    DECISION_TIMEOUT_MS; the grid image is at most MAX_GRID_IMAGE_BYTES (512 KiB, L-20)
+
+    Thread Safety: Takes &self and a shared request; implementations are Send + Sync
+
+    Testing Support: A fake DecisionService returns a fixed Decision to test the agent loop; the
+    cascade's own tests drive each tier with fixtures
+
+    Visibility: pub - the agent loop calls it through this trait.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The returned future borrows self and request.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn decide(
+        &self,
+        request: &DecisionRequest,
+    ) -> impl Future<Output = Result<Decision, DecisionError>> + Send;
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE ROUTE STAGE CONTRACT
+# ============================================================
+[examples.route_stage_contract]
+example = """
+// crates/shared/step/domain/src/interfaces/services/route_service.rs
+use std::future::Future;
+
+use shared_api_domain::ScreenFingerprint;
+
+use crate::errors::RepositoryError;
+use shared_api_domain::RouteStep;
+use crate::models::value_objects::RouteScope;
+
+/*
+Purpose: RouteService is the step cascade's route tier: it answers the next verified route step for
+one offered RouteScope and the screen the loop just observed. It is RPITIT async because the routes
+module reads its store, and it returns the module's technical-free RepositoryError. The free
+(package, version, fingerprint) recall and the local recording path are removed; the scope binds
+the answer to this task and this step.
+
+Methods:
+- `next_step`: the only method, taking the scope, zero-based signed route position and observed
+  fingerprint
+
+Business Implications:
+- A route is replayed only for the step it was received for
+- A store failure never masquerades as a verified route
+
+Usage Context:
+- RunCirculationApplicationService's route tier
+- ReceivedRouteRepository::find_for_step
+- Implemented by the routes module's application service
+
+Methods Overview:
+`next_step()`: returns the next verified RouteStep, or None
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait RouteService: Send + Sync {
+    /// Returns the next verified route step for the offered scope and screen.
+    fn next_step(
+        &self,
+        scope: &RouteScope,
+        position: u32,
+        observed: &ScreenFingerprint,
+    ) -> impl Future<Output = Result<Option<RouteStep>, RepositoryError>> + Send;
+}
+
+// crates/shared/step/domain/src/interfaces/services/plan_progress_service.rs
+use shared_kernel_domain::LoanId;
+
+use std::future::Future;
+use crate::errors::RepositoryError;
+use crate::models::entities::PlanProgress;
+
+/*
+Purpose: PlanProgressService is the step cascade's plan-progress read and refresh contract:
+`read` returns the cached PlanProgress from the local encrypted store (RPITIT async because a
+SQLite read cannot promise the 50 ms sync budget), and `refresh` fetches the latest plan over
+PlanGateway::get_plan, updates the cache and returns it.
+
+Methods:
+- `read`: reads one cached plan progress for a loan
+- `refresh`: refreshes the plan from the backend gateway and updates the cache
+
+Business Implications:
+- CirculationApi::task_plan reads only the local cache; CirculationApi::refresh_plan hits the
+  gateway
+- A cache miss while offline returns RepositoryError::NotFound, never an invented progress
+
+Usage Context:
+- CirculationApi::task_plan and CirculationApi::refresh_plan
+- Implemented by PlanApplicationService in lending-application
+
+Methods Overview:
+`read()`: returns cached PlanProgress or RepositoryError
+`refresh()`: fetches and caches PlanProgress or returns RepositoryError
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait PlanProgressService: Send + Sync {
+    /// Reads the cached plan progress for one loan from the local store.
+    fn read(
+        &self,
+        loan_id: LoanId,
+    ) -> impl Future<Output = Result<PlanProgress, RepositoryError>> + Send;
+
+    /// Fetches the latest plan progress over PlanGateway and refreshes the cache.
+    fn refresh(
+        &self,
+        loan_id: LoanId,
+    ) -> impl Future<Output = Result<PlanProgress, RepositoryError>> + Send;
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE REDACTION, CONSENT AND SCANNER STAGE CONTRACTS
+# ============================================================
+[examples.redaction_consent_and_scanner_services]
+example = """
+// crates/shared/step/domain/src/interfaces/services/redaction_service.rs
+use shared_api_domain::{PiiClass, UntrustedText};
+
+use crate::models::value_objects::{PlaceholderMap, Redaction};
+
+/*
+Purpose: RedactionService is the step cascade's redaction tier: it replaces the task's secret
+values with their placeholders before any outbound payload (recording new task-identifier tokens
+in the caller's PlaceholderMap) and restores them after an inbound decision. It is sync and
+infallible because it is a pure computation over the task's PlaceholderMap, so policy needs no
+port and no store.
+
+Methods:
+- `redact`: replaces every secret and tokenisable value with its placeholder
+- `detokenise`: restores the stored values on the way back
+
+Business Implications:
+- No screen text leaves the device before it is redacted
+- A pure stage contract cannot fail, so a caller never handles a redaction error
+
+Usage Context:
+- StepReportMapper and DecisionRequestMapper
+- The policy tier, which reads the redacted value
+
+Methods Overview:
+`redact()`: replaces values with placeholders, mutating the caller's PlaceholderMap
+`detokenise()`: restores placeholders to values
+
+Generics: None
+Lifetimes: The returned values own their text.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait RedactionService: Send + Sync {
+    /// Replaces every stored secret value with its placeholder, updating the task's map.
+    fn redact(
+        &self,
+        value: &UntrustedText,
+        class: PiiClass,
+        placeholders: &mut PlaceholderMap,
+    ) -> Redaction;
+
+    /// Restores the stored values behind the placeholders.
+    fn detokenise(
+        &self,
+        value: &str,
+        placeholders: &PlaceholderMap,
+    ) -> String;
+}
+
+// crates/shared/step/domain/src/interfaces/services/consent_service.rs
+use shared_api_domain::SharingPurpose;
+
+/*
+Purpose: ConsentService is the step cascade's consent tier: one sync, infallible read over the
+in-memory consent snapshot that answers whether a purpose is granted. Every gated handler calls
+it once, before its first side effect.
+
+Methods:
+- `is_granted`: answers whether one purpose is granted
+
+Business Implications:
+- A missing grant refuses the work before it stores anything
+- The snapshot is refreshed after every grant or withdrawal
+
+Usage Context:
+- Every consent-gated handler and the telemetry path
+- The wiring, which builds the snapshot from the consent repository
+
+Methods Overview:
+`is_granted()`: answers one purpose
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait ConsentService: Send + Sync {
+    /// Answers whether the purpose is currently granted.
+    fn is_granted(&self, purpose: SharingPurpose) -> bool;
+}
+
+// crates/shared/step/domain/src/interfaces/services/scanner_service.rs
+use shared_screen_domain::errors::ScannerError;
+use shared_screen_domain::models::aggregates::ScreenSnapshot;
+use shared_screen_domain::models::value_objects::GridImage;
+
+/*
+Purpose: ScannerService is the step cascade's vision tier: it renders the gridded JPEG from the
+current screen snapshot. It is sync and fallible and runs on the CPU only, so the caller runs it
+under spawn_blocking and never on a runtime worker.
+
+Methods:
+- `render_grid`: renders one bounded grid image from the snapshot
+
+Business Implications:
+- The grid is rendered only when the screen needs it
+- The CPU-only work never blocks the async worker
+
+Usage Context:
+- The decision cascade's vision step
+- DecisionRequestMapper, which attaches the grid image
+
+Methods Overview:
+`render_grid()`: renders one grid image
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait ScannerService: Send + Sync {
+    /// Renders one bounded grid image from the snapshot.
+    fn render_grid(&self, snapshot: &ScreenSnapshot) -> Result<GridImage, ScannerError>;
+}
+"""

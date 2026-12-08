@@ -1,0 +1,1182 @@
+# ============================================================
+# CROSS-CUTTING RULE: Constants Placement
+# ============================================================
+# Applies to: ALL LAYERS
+# Priority: HIGH - Determines WHERE to define string constants
+# Companion to: no-inline-literals.toml (which covers WHAT to extract)
+
+[metadata]
+rule_id = "constants-placement"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation"]
+version = "1.0.0"
+priority = "high"
+related_rules = ["no-inline-literals", "shared-vs-modules"]
+
+[rule]
+name = "Constants Placement: Shared vs Module-Specific"
+description = """
+This rule determines WHERE to place constants based on their usage scope.
+The no-inline-literals rule says "extract all strings to constants."
+This rule says "put them in the RIGHT place."
+
+Key Principle: Constants should be defined at the NARROWEST scope where they are used.
+- Used across 2+ modules → the lowest shared crate every user may import (layer-dependencies.toml):
+  a domain value (vocabulary, word lists, business limits and tables) in the domain crate of the
+  shared subsystem that owns it (crates/shared/{module}/domain/src/constants/); a technical value
+  (EMPTY_STRING, JSON keys, shared error texts) in crates/shared/common/application/src/constants/
+  when application or presentation code uses it, in crates/shared/common/infrastructure/src/constants/
+  when only infrastructure does (config keys, table names); a client API path in shared-api-application,
+  ../contracts/crates/shared/api/application/src/constants/ (re-exported by shared-api-presentation
+  and shared-api-infrastructure without duplication; [api_paths]; a path dependency from contracts/).
+  Domain code needs no technical value: it tests emptiness with str::is_empty() and serializes nothing
+- Used only in ONE module → that module's crates/{module}/domain/src/constants/
+- Backend-only route paths (the staff tree /api/v1/staff/**, the hooks tree /hooks/**) → that
+  module's crates/{module}/presentation/src/constants/; a client route never gets a module constant
+"""
+
+[data]
+# The product's backend-only routes: the staff and hooks trees, which no client of the wire
+# contract calls. The examples below use the lending sample domain; the real names and values
+# live in the product file.
+backend_routes = ".code-generation-config/product/contracts/rust-backend-routes.toml"
+
+# ============================================================
+# SPECIAL STRING LITERALS
+# ============================================================
+
+[special_literals]
+description = "Common string literals that MUST use shared constants"
+
+empty_string = """
+ALWAYS use EMPTY_STRING constant instead of "" literal.
+
+Location: crates/shared/common/application/src/constants/shared_constants.rs
+Constant: pub const EMPTY_STRING: &str = "";
+
+❌ FORBIDDEN:
+if value == "" { ... }
+let default = "".to_string();
+return "".into();
+let empty: String = String::new();  // When comparing or returning, outside domain code
+
+✅ REQUIRED:
+use shared_common_application::constants::EMPTY_STRING;
+
+if value == EMPTY_STRING { ... }
+let default = EMPTY_STRING.to_string();
+return EMPTY_STRING.into();
+
+Rationale:
+1. Consistency across codebase
+2. Easy search for empty string usages
+3. No magic literals in business logic
+4. Clear intent when reading code
+
+Exception: String::new() is acceptable when creating a new mutable String
+that will be modified (e.g., building up a string with push_str), and as an
+empty default in domain code (no-inline-literals.toml).
+"""
+
+[special_literals.examples]
+correct_usage = """
+// Checking for empty string (application crate — domain crates cannot depend on
+// shared-common-application and use str::is_empty() instead)
+use shared_common_application::constants::EMPTY_STRING;
+
+if user_input == EMPTY_STRING {
+    return Err(ValidationError {
+        field: FIELD_INPUT.to_string(),
+        message: MSG_INPUT_REQUIRED.to_string(),
+    }.into());
+}
+
+// Default value
+fn get_description(&self) -> &str {
+    self.description.as_deref().unwrap_or(EMPTY_STRING)
+}
+
+// Returning empty string
+fn extract_text(&self) -> String {
+    match self.content {
+        Some(ref c) => c.clone(),
+        None => EMPTY_STRING.to_string(),
+    }
+}
+"""
+
+exception_usage = """
+// ACCEPTABLE: Creating mutable string to build up
+let mut result = String::new();
+result.push_str("Hello");
+result.push_str(", ");
+result.push_str("World");
+
+// ACCEPTABLE: String::with_capacity when building
+let mut buffer = String::with_capacity(100);
+"""
+
+# ============================================================
+# DECISION FLOWCHART
+# ============================================================
+
+[decision_flowchart]
+description = "Follow these questions to determine constant placement"
+
+question_1 = "Is this constant used by 2+ modules?"
+answer_yes_1 = "A domain value: the owning shared subsystem's crates/shared/{module}/domain/src/constants/. A technical value: crates/shared/common/application/src/constants/shared_constants.rs if application or presentation code uses it, else crates/shared/common/infrastructure/src/constants/shared_constants.rs"
+answer_no_1 = "Place in module's constants folder"
+
+question_2 = "Is this a key of JSON the backend builds outside the client wire (a push payload, a vendor request, a jsonb column) that two or more modules use? (A key of a client wire body is never a constant: it is a field name of a wire DTO.)"
+answer_yes_2 = "Place in crates/shared/common/application/src/constants/ (e.g., JSON_KEY_TITLE, JSON_KEY_BODY)"
+answer_no_2 = "Place in module's domain or presentation constants"
+
+question_3 = "Is this an API path or route scope?"
+answer_yes_3 = "A client route (under /api/v1 outside the staff tree): one full PATH_* in shared-api-application's ../contracts/crates/shared/api/application/src/constants/ (re-exported by shared-api-presentation and shared-api-infrastructure), added there first; a staff or hooks route: the module's presentation/constants/"
+answer_no_3 = "Follow layer placement rules below"
+
+question_4 = "Is this business-related (domain concept, validation)?"
+answer_yes_4 = "Place in module's domain/constants/"
+answer_no_4 = "Place in appropriate layer constants (application/infrastructure/presentation)"
+
+# ============================================================
+# JSON KEYS PLACEMENT
+# ============================================================
+
+[json_keys]
+description = "Rules for placing JSON key constants"
+
+shared_json_keys = """
+Place in crates/shared/common/application/src/constants/shared_constants.rs:
+- Keys of JSON the backend builds or reads outside the client wire (push payloads, vendor
+  requests, webhook payloads, jsonb columns) that two or more modules use
+- Never a key of a client wire body: the envelope (ApiResponse, ErrorResponse, ResponseMetadata) and
+  every wire DTO are typed in the wire crate shared-api-presentation, whose field names are the keys
+  (_cross_target §9.2.1), so no JSON_KEY_ERROR, JSON_KEY_DATA or JSON_KEY_MESSAGE exists here
+
+Examples that BELONG in shared:
+  JSON_KEY_TYPE       - Discriminator of vendor payloads read by several modules
+  JSON_KEY_TITLE      - Notification title (multiple modules)
+  JSON_KEY_BODY       - Notification body (multiple modules)
+  JSON_KEY_TEXT       - Generic text field of a vendor payload
+"""
+
+module_specific_json_keys = """
+Place in module's crates/{module}/domain/src/constants/{module}_constants.rs:
+- Keys unique to that module's domain concepts
+- Keys representing module-specific value objects
+- Keys that would have no meaning outside the module
+
+Examples that BELONG in module:
+  wellness/  JSON_KEY_ML, JSON_KEY_STEPS, JSON_KEY_QUALITY
+  memory/    JSON_KEY_METADATA, JSON_KEY_KEYWORDS
+  triggers/  JSON_KEY_CRON, JSON_KEY_DURATION_HOURS
+  voice/     JSON_KEY_RECORDED_AT, JSON_KEY_ENTRY_COUNT
+"""
+
+[json_keys.examples]
+shared_constants_example = """
+// crates/shared/common/application/src/constants/shared_constants.rs
+
+// =============================================================================
+// COMMON JSON KEYS - Used across multiple modules
+// =============================================================================
+
+// No envelope keys here: a client wire body is a typed DTO of the wire crate.
+
+/// JSON key: type (discriminator of vendor payloads)
+pub const JSON_KEY_TYPE: &str = "type";
+
+/// JSON key: title (notifications, headers)
+pub const JSON_KEY_TITLE: &str = "title";
+
+/// JSON key: body (notifications, content)
+pub const JSON_KEY_BODY: &str = "body";
+
+/// JSON key: text (generic text content)
+pub const JSON_KEY_TEXT: &str = "text";
+"""
+
+module_domain_constants_example = """
+// crates/wellness/domain/src/constants/wellness_constants.rs
+
+// =============================================================================
+// WELLNESS-SPECIFIC JSON KEYS - Only used in wellness module
+// =============================================================================
+
+/// JSON key: ml (milliliters for hydration)
+pub const JSON_KEY_ML: &str = "ml";
+
+/// JSON key: hours (sleep duration)
+pub const JSON_KEY_HOURS: &str = "hours";
+
+/// JSON key: quality (sleep quality rating)
+pub const JSON_KEY_QUALITY: &str = "quality";
+
+/// JSON key: steps (movement tracking)
+pub const JSON_KEY_STEPS: &str = "steps";
+
+/// JSON key: active_minutes (movement tracking)
+pub const JSON_KEY_ACTIVE_MINUTES: &str = "active_minutes";
+
+
+// crates/triggers/domain/src/constants/triggers_constants.rs
+
+// =============================================================================
+// TRIGGERS-SPECIFIC JSON KEYS - Only used in triggers module
+// =============================================================================
+
+/// JSON key: cron (cron expression for time-based triggers)
+pub const JSON_KEY_CRON: &str = "cron";
+
+/// JSON key: duration_hours (inactivity duration)
+pub const JSON_KEY_DURATION_HOURS: &str = "duration_hours";
+
+/// JSON key: schedule (check-in schedule type)
+pub const JSON_KEY_SCHEDULE: &str = "schedule";
+
+/// JSON key: time (time of day)
+pub const JSON_KEY_TIME: &str = "time";
+
+
+// crates/{worker_contract_module}/domain/src/constants/{worker_contract_module}_constants.rs
+// — the worker header names and the skew:
+// defined in domain (for infrastructure) and re-exported through
+// {worker_contract_module}_application::constants for presentation webhook middleware
+// (constants-placement [api_paths], presentation/middleware.toml)
+// =============================================================================
+// MEDIA-WORKER HEADERS - shared by the webhook middleware and the control client
+// =============================================================================
+
+/// The hex HMAC over METHOD\nPATH\nTIMESTAMP\nDELIVERY_ID\nBODY (L-121)
+pub const HEADER_WORKER_SIGNATURE: &str = "X-Worker-Signature";
+
+/// The signed unix-seconds timestamp
+pub const HEADER_WORKER_SIGNATURE_TIMESTAMP: &str = "X-Worker-Signature-Timestamp";
+
+/// The signed delivery id the repository de-duplicates on
+pub const HEADER_WORKER_DELIVERY_ID: &str = "X-Worker-Delivery-Id";
+
+/// The worker protocol version on every control call only; worker webhooks never send it
+pub const HEADER_WORKER_PROTOCOL_VERSION: &str = "X-Worker-Protocol-Version";
+
+/// The correlation header on every worker call: the same X-Correlation-Id the wire crate defines,
+/// kept in the domain so the infrastructure client imports it without importing presentation
+pub const HEADER_WORKER_CORRELATION_ID: &str = "X-Correlation-Id";
+
+/// The bounded clock skew both sides apply, in seconds (L-121)
+pub const SIGNATURE_TOLERANCE_SECONDS: u64 = 300;
+"""
+
+usage_example = """
+// The shared API error response builds no JSON by hand
+// (crates/shared/identity/presentation/src/responses/errors/api_error.rs): the body is the wire
+// crate's ErrorResponse { code, message, details } inside ApiResponse, whose field names are the
+// keys, so no json! body and no JSON_KEY_* constant of shared-common-application or
+// shared-common-infrastructure is involved
+use shared_api_presentation::responses::{ApiResponse, ErrorResponse, ResponseStatus};
+use shared_web_presentation::axum::response::{IntoResponse, Response};
+use shared_web_presentation::axum::Json;
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let details = match &self {
+            ApiError::Validation(errors) => errors.iter().map(ToString::to_string).collect(),
+            _ => Vec::new(),
+        };
+        let body = ApiResponse::<()> {
+            status: ResponseStatus::Error,
+            data: None,
+            error: Some(ErrorResponse {
+                code: self.code().as_str().to_string(),
+                message: self.to_string(),
+                details,
+            }),
+            metadata: None,
+        };
+        (self.status_code(), Json(body)).into_response()
+    }
+}
+
+// Using module constants where the backend builds JSON outside the client wire: an
+// infrastructure model written to a jsonb column
+// (crates/wellness/infrastructure/src/models/persistence/wellness_entry_model.rs). A client
+// response is a
+// typed wire DTO, never hand-built JSON. Domain value objects never build JSON themselves: no
+// serde/serde_json in domain.
+use shared_serialization_infrastructure::{json, JsonValue};
+use wellness_domain::constants::{JSON_KEY_HOURS, JSON_KEY_ML, JSON_KEY_QUALITY};
+use wellness_domain::models::value_objects::{HydrationAmount, SleepDuration};
+
+pub fn hydration_to_json(amount: &HydrationAmount) -> JsonValue {
+    json!({
+        JSON_KEY_ML: amount.ml()
+    })
+}
+
+pub fn sleep_to_json(sleep: &SleepDuration) -> JsonValue {
+    json!({
+        JSON_KEY_HOURS: sleep.hours(),
+        JSON_KEY_QUALITY: sleep.quality()
+    })
+}
+"""
+
+# ============================================================
+# API PATHS PLACEMENT
+# ============================================================
+
+[api_paths]
+description = "Rules for placing API path and route constants"
+
+shared_api_paths = """
+Place in shared-api-application at
+../contracts/crates/shared/api/application/src/constants/ (a path dependency from contracts/,
+consumed through [workspace.dependencies]; single source of truth re-exported by
+shared-api-presentation and shared-api-infrastructure without duplication; presentation crates
+import them from shared_api_application::constants): API_VERSION, API_PREFIX, PATH_*, HEADER_*,
+PROTOCOL_VERSION, transport limits.
+- The API version and prefix (API_VERSION, API_PREFIX and API_V1_PREFIX, kept equal by a unit test)
+- One full PATH_* per client route (every route under /api/v1 outside the staff tree), with {name}
+  path segments, and the one client WebSocket path (a `WS_PATH_*` constant)
+- Health check and handshake endpoints (PATH_HEALTH beside PATH_HANDSHAKE)
+A client route has this one home: no backend crate defines, redefines or shadows it (_cross_target
+§4.3, §9.2.1; the complete list is the [paths] table of product/contracts/wire-routes.toml [paths]).
+
+Examples that BELONG in shared-api-application:
+  API_VERSION         - the version segment of every client route
+  API_PREFIX          - the common prefix
+  PATH_HEALTH         - Health check endpoint, a full path under API_V1_PREFIX
+"""
+
+module_specific_api_paths = """
+Place in the module's crates/{module}/presentation/src/constants/ only its backend-only route
+constants, the routes no client of the wire contract calls:
+- Its part of the staff tree /api/v1/staff/** (SCOPE_STAFF_{MODULE} and its PATH_STAFF_*): the staff
+  console's routes, whose DTOs never enter contracts/
+- Its hooks tree /hooks/** (one SCOPE_HOOKS_{PURPOSE} per provider and its PATH_HOOK_*), in
+  constants/hooks_route_constants.rs: inbound provider webhooks, outside the client wire contract
+No client PATH_*, no SCOPE_{MODULE} and no wire WebSocket path: those have one home, the wire crate
+(a per-module SCOPE_* or PATH_* under /api/v1 would give a client route two homes).
+A header name that both a presentation middleware and an infrastructure client send cannot live in
+either outer layer: layer-dependencies forbids infrastructure importing presentation and forbids
+presentation skipping directly to domain (S-65). The five HEADER_WORKER_* names (signature,
+timestamp, delivery id, protocol version, correlation id) and SIGNATURE_TOLERANCE_SECONDS therefore
+live in the module's domain constants,
+backend/crates/{worker_contract_module}/domain/src/constants/{worker_contract_module}_constants.rs,
+which the infrastructure client imports directly and which {worker_contract_module}_application::constants
+re-exports for the presentation webhook middleware (matching presentation/middleware.toml). The
+correlation constant carries the shared API contract's X-Correlation-Id value, so the
+infrastructure client needs no import of presentation.
+This is the one non-route value the [api_paths] section places outside presentation.
+
+The product's backend-only routes, their constants and their values are the [staff] and [hooks]
+tables of product/contracts/rust-backend-routes.toml; the list below is the lending sample domain.
+
+Examples that BELONG in module:
+  notices/       SCOPE_STAFF_NOTICES, STAFF_MEMBER_PATH_NOTICES, STAFF_LOAN_PATH_NOTICES
+  lending/       SCOPE_STAFF_LOANS, STAFF_OVERDUE_ROUTE, STAFF_LOAN_TAKEOVER_ROUTE
+  shared/identity/ SCOPE_STAFF_AUTH, STAFF_LOGIN_ROUTE (B4; the OpenID Connect sign-in route)
+  shared/realtime/ SCOPE_STAFF_REALTIME, STAFF_STREAM_ROUTE (B2; the staff SSE route)
+  scanning/      SCOPE_HOOKS_SCANNING, HOOK_SCAN_STATUS_ROUTE, HOOK_KEYPAD_ROUTE
+  scanning/      SCOPE_HOOKS_MEDIA_WORKER, PATH_HOOK_TRANSCRIPT_SEGMENT, PATH_HOOK_SESSION_LIFECYCLE
+  call/          CONTROL_PATH_HEALTH, CONTROL_PATH_START, CONTROL_PATH_STOP (the worker client's full
+                 /internal/worker/... paths), WORKER_PROTOCOL_VERSION,
+                 CONTROL_CALL_TIMEOUT_SECONDS ([confirm] L-134)
+  call/          HEADER_WORKER_SIGNATURE, HEADER_WORKER_SIGNATURE_TIMESTAMP,
+                 HEADER_WORKER_DELIVERY_ID, HEADER_WORKER_PROTOCOL_VERSION,
+                 HEADER_WORKER_CORRELATION_ID, SIGNATURE_TOLERANCE_SECONDS
+                 (defined in domain constants for infrastructure, re-exported via {worker_contract_module}_application::constants for presentation middleware)
+  messaging/     SCOPE_HOOKS_MESSAGING, HOOK_PATH_NOTICES
+  fines/         SCOPE_HOOKS_PAYMENTS, HOOK_FINE_EVENTS_ROUTE
+"""
+
+[api_paths.naming_conventions]
+scopes = """
+SCOPE_STAFF_{MODULE} or SCOPE_HOOKS_{PURPOSE}
+- A scope exists only for a module's backend-only tree, used with Router::nest() (shared_web_presentation::axum)
+- SCOPE_STAFF_{MODULE}: the module's part of the staff tree, starting /api/v1/staff
+- SCOPE_HOOKS_{PURPOSE}: one provider's hooks sub-router, starting /hooks; that provider's webhook
+  auth middleware wraps the nested router (presentation/middleware.toml webhook_auth)
+- No SCOPE_{MODULE} for client routes: a client route is one full PATH_* of the wire crate,
+  registered with .route() as it is
+
+Examples:
+  pub const SCOPE_STAFF_NOTICES: &str = "/api/v1/staff/notices";
+  pub const SCOPE_STAFF_LOANS: &str = "/api/v1/staff/loans";
+  pub const SCOPE_HOOKS_SCANNING: &str = "/hooks/scanning";
+"""
+
+paths = """
+PATH_{RESOURCE} or PATH_{ACTION}
+- A client route: the shared API contract's full PATH_* (shared_api_application::constants), the whole
+  path under API_V1_PREFIX, registered with .route() as it is; a module never redefines it
+- A backend-only route: a module constant relative to its SCOPE_STAFF_* or SCOPE_HOOKS_* scope
+  (PATH_STAFF_* for the staff tree, PATH_HOOK_* for the hooks tree), used with .route() on the
+  router nested under that scope
+- Every value starts with / (axum panics at router build on a path without one); path parameters
+  use the axum 0.8 form {name}, never :name
+
+Examples:
+  PATH_LOANS, PATH_LOAN_RETURN (wire crate: full paths with {loan_id}); PATH_STEPS_DECIDE ({task_id})
+  pub const STAFF_LOAN_PATH_NOTICES: &str = "/loans/{loan_id}/messages";   (notices, staff)
+  pub const STAFF_LOAN_TAKEOVER_ROUTE: &str = "/{loan_id}/takeover";        (lending, staff)
+  pub const STAFF_LOGIN_ROUTE: &str = "/sign-in";             (shared/identity, staff auth; B4)
+  pub const STAFF_STREAM_ROUTE: &str = "/events";             (shared/realtime, staff SSE; B2)
+  pub const HOOK_SCAN_STATUS_ROUTE: &str = "/scan-status";                  (scanning, hooks)
+"""
+
+websocket = """
+WS_PATH_{PURPOSE}
+- The one client WebSocket is the wire crate's `WS_PATH_*` constant (the product's stream route,
+  the `WS_PATH_*` row of `product/contracts/wire-routes.toml [paths]`), served by
+  crates/shared/realtime/presentation (websocket/task_stream_ws.rs)
+- A module defines no WebSocket path and opens no second client stream; the staff console streams
+  over SSE from an endpoints/handlers route of the staff tree, not over a WebSocket
+- The user SSE route (/api/v1/events, a `PATH_*` constant of `product/contracts/wire-routes.toml
+  [paths]`) is a client route and lives in shared-api-application (re-exported by
+  shared-api-presentation), never in a module constant (L-153, B5); the device keeps the stream route
+
+Examples:
+  `WS_PATH_*`  (wire crate; every value is in `product/contracts/wire-routes.toml [paths]`)
+"""
+
+[api_paths.examples]
+shared_constants_example = """
+// ../contracts/crates/shared/api/application/src/constants/path_constants.rs
+// (shared-api-application, re-exported by shared-api-presentation and shared-api-infrastructure;
+// an excerpt: the complete PATH_* list is the [paths] table of product/contracts/wire-routes.toml
+// [paths], never respelled in a backend crate)
+
+// =============================================================================
+// API PREFIX
+// =============================================================================
+
+/// API base prefix
+pub const API_PREFIX: &str = "/api";
+
+/// API version string
+pub const API_VERSION: &str = "v1";
+
+/// Full API prefix with version (a literal, because concat! takes literals only; a unit test
+/// keeps it equal to API_PREFIX + "/" + API_VERSION)
+pub const API_V1_PREFIX: &str = "/api/v1";
+
+// =============================================================================
+// CLIENT ROUTES - full paths with {name} segments (axum 0.8 route syntax)
+// =============================================================================
+
+/// Handshake: protocol and app-version gate
+pub const PATH_HANDSHAKE: &str = "/api/v1/handshake";
+
+/// Health check path
+pub const PATH_HEALTH: &str = "/api/v1/health";
+
+/// Create and list loans
+pub const PATH_LOANS: &str = "/api/v1/loans";
+
+/// Return one loan
+pub const PATH_LOAN_RETURN: &str = "/api/v1/loans/{loan_id}/return";
+
+/// The task stream WebSocket
+pub const WS_PATH_TASK_STREAM: &str = "/api/v1/stream";
+"""
+
+module_presentation_constants_example = """
+// crates/notices/presentation/src/constants/staff_route_constants.rs
+
+// =============================================================================
+// CONVERSATION STAFF ROUTES - backend-only (/api/v1/staff/**); the client route
+// the notices route is the wire crate's and has no module constant
+// =============================================================================
+
+/// The notices module's part of the staff tree
+pub const SCOPE_STAFF_NOTICES: &str = "/api/v1/staff/notices";
+
+/// One user's conversation, for the staff console
+pub const STAFF_MEMBER_PATH_NOTICES: &str = "/users/{user_id}/messages";
+
+/// A staff message posted into a loan's conversation (author role Staff)
+pub const STAFF_LOAN_PATH_NOTICES: &str = "/loans/{loan_id}/messages";
+
+
+// crates/lending/presentation/src/constants/staff_route_constants.rs
+
+// =============================================================================
+// LENDING STAFF ROUTES - backend-only (/api/v1/staff/**): escalation and takeover
+// =============================================================================
+
+/// The lending module's part of the staff tree
+pub const SCOPE_STAFF_LOANS: &str = "/api/v1/staff/loans";
+
+/// Overdue loans waiting for a staff member
+pub const STAFF_OVERDUE_ROUTE: &str = "/overdue";
+
+/// Staff takeover of one loan
+pub const STAFF_LOAN_TAKEOVER_ROUTE: &str = "/{loan_id}/takeover";
+
+
+// backend/crates/{worker_contract_module}/presentation/src/constants/hooks_route_constants.rs
+
+// =============================================================================
+// WORKER HOOKS ROUTES - backend-only (/hooks/**): inbound telephony webhooks, outside the
+// client wire contract
+// =============================================================================
+
+/// The telephony provider's hooks tree
+pub const SCOPE_HOOKS_SCANNING: &str = "/hooks/scanning";
+
+/// Scan-status callback
+pub const HOOK_SCAN_STATUS_ROUTE: &str = "/scan-status";
+
+/// Keypad callback
+pub const HOOK_KEYPAD_ROUTE: &str = "/keypad";
+
+/// Receipt-ready callback
+pub const HOOK_RECEIPT_READY_ROUTE: &str = "/receipt-ready";
+
+// backend/crates/{worker_contract_module}/presentation/src/constants/hooks_route_constants.rs (the
+// worker half)
+
+// =============================================================================
+// MEDIA-WORKER HOOKS ROUTES - backend-only (/hooks/**): the Python media worker's
+// HMAC-signed webhooks (L-92, L-120), outside the client wire contract
+// =============================================================================
+
+/// The media worker's hooks tree
+pub const SCOPE_HOOKS_MEDIA_WORKER: &str = "/hooks/media-worker";
+
+/// One transcribed segment, ordered by step_index
+pub const PATH_HOOK_TRANSCRIPT_SEGMENT: &str = "/transcript-segment";
+
+/// One session lifecycle event (opened, closed, failed)
+pub const PATH_HOOK_SESSION_LIFECYCLE: &str = "/session-lifecycle";
+
+// The five HEADER_WORKER_* names are defined in the worker-contract module's domain constants
+// (for the infrastructure control client) and re-exported through
+// {worker_contract_module}_application::constants
+// for presentation webhook middleware (constants-placement [api_paths],
+// presentation/middleware.toml);
+// this file holds no second correlation header.
+
+// Request shapes, in backend/crates/{worker_contract_module}/presentation/src/requests/:
+//   TranscriptSegmentWebhookRequest { call_id, session_id, step_index, text, is_final }
+//   SessionLifecycleWebhookRequest { call_id, session_id, event, state, at_ms }
+// event is opened, closed or failed; state is starting, live, stopping, closed or failed (opened
+// carries live, closed carries closed, failed carries failed). session_id is the worker-minted
+// media
+// session id and call_id is the backend's call session id, so an event or segment that arrives
+// before the start answer is kept under call_id and linked when the answer supplies session_id
+// (L-130(3), L-131(1)). The backend keeps the start response's session_id and sends it on the stop
+// call; a start answer whose state is closed or failed is a failed start and sends no stop
+// (L-130(1)).
+
+// backend/crates/{worker_contract_module}/infrastructure/src/constants/worker_contract_constants.rs
+// — the worker client's
+// constants: WORKER_PROTOCOL_VERSION is backend-owned and stays out of contracts/ (Q0).
+
+/// The worker contract version; the backend checks it on the health call at wiring time
+pub const WORKER_PROTOCOL_VERSION: &str = "1";
+
+/// The control-call timeout; [confirm] (L-134) it is longer than the worker's
+/// LIFECYCLE_ANSWER_WAIT_SECONDS for both the start and the stop answer
+pub const CONTROL_CALL_TIMEOUT_SECONDS: u64 = 15;
+
+/// The full control path the backend signs and calls (never a relative PATH_HOOK_*)
+pub const CONTROL_PATH_HEALTH: &str = "/internal/worker/health";
+
+/// Start one media session; the response returns the worker-minted session_id
+pub const CONTROL_PATH_START: &str = "/internal/worker/media-sessions";
+
+/// Stop the session by the session_id the start response returned
+pub const CONTROL_PATH_STOP: &str = "/internal/worker/media-sessions/{session_id}";
+
+/// Render one checked page URL in the worker's headless browser (server tools)
+pub const CONTROL_PATH_TOOL_RENDER: &str = "/internal/worker/tools/render";
+
+/// Extract text and tables from one document in the worker (server tools)
+pub const CONTROL_PATH_TOOL_EXTRACT: &str = "/internal/worker/tools/extract";
+
+/// Recognize text from one image in the worker (server tools)
+pub const CONTROL_PATH_TOOL_OCR: &str = "/internal/worker/tools/ocr";
+"""
+
+controller_usage_example = """
+// crates/notices/presentation/src/endpoints/handlers/notice_routes.rs
+// (client paths come from the wire crate; the module's own constants are its staff tree only;
+// axum through shared_web_presentation)
+use shared_api_application::constants::PATH_NOTICES;
+use shared_web_presentation::axum::routing::{get, post};
+use shared_web_presentation::axum::Router;
+
+use crate::constants::{SCOPE_STAFF_NOTICES, STAFF_LOAN_PATH_NOTICES, STAFF_MEMBER_PATH_NOTICES};
+
+pub fn notice_routes() -> Router<AppState> {
+    Router::new()
+        // client route: the wire crate's full path, registered as it is
+        .route(PATH_NOTICES, post(send_notice_handler).get(list_notices_handler))
+        // backend-only staff tree, nested under the module's staff scope
+        .nest(
+            SCOPE_STAFF_NOTICES,
+            Router::new()
+                .route(STAFF_MEMBER_PATH_NOTICES, get(staff_list_notices_handler))
+                .route(STAFF_LOAN_PATH_NOTICES, post(staff_post_notice_handler)),
+        )
+}
+
+// crates/{worker_contract_module}/presentation/src/endpoints/handlers/worker_hooks_routes.rs
+use shared_web_presentation::axum::middleware::from_fn_with_state;
+use shared_web_presentation::axum::routing::post;
+use shared_web_presentation::axum::Router;
+
+use crate::constants::{
+    HOOK_KEYPAD_ROUTE, HOOK_RECEIPT_READY_ROUTE, HOOK_SCAN_STATUS_ROUTE,
+    PATH_HOOK_SESSION_LIFECYCLE, PATH_HOOK_TRANSCRIPT_SEGMENT, SCOPE_HOOKS_MEDIA_WORKER,
+    SCOPE_HOOKS_SCANNING,
+};
+use crate::middleware::media_worker_webhook_auth_middleware::media_worker_webhook_auth_middleware;
+
+pub fn worker_hooks_routes() -> Router<AppState> {
+    // The telephony provider's webhook auth middleware wraps this nested router
+    // (from_fn_with_state, presentation/middleware.toml webhook_auth)
+    Router::new().nest(
+        SCOPE_HOOKS_SCANNING,
+        Router::new()
+            .route(HOOK_SCAN_STATUS_ROUTE, post(scan_status_webhook_handler))
+            .route(HOOK_KEYPAD_ROUTE, post(keypad_webhook_handler))
+            .route(HOOK_RECEIPT_READY_ROUTE, post(receipt_ready_webhook_handler)),
+    )
+}
+
+// The media worker's two hooks sit on the nested router, behind
+// media_worker_webhook_auth_middleware.rs. The verifier reads axum's OriginalUri, not the
+// nest-stripped request.uri(), so it signs the full SCOPE_HOOKS_MEDIA_WORKER + PATH_HOOK_* path.
+pub fn media_worker_hooks_routes(state: AppState) -> Router<AppState> {
+    Router::new().nest(
+        SCOPE_HOOKS_MEDIA_WORKER,
+        Router::new()
+            .route(PATH_HOOK_TRANSCRIPT_SEGMENT, post(transcript_segment_webhook_handler))
+            .route(PATH_HOOK_SESSION_LIFECYCLE, post(session_lifecycle_webhook_handler))
+            .layer(from_fn_with_state(state, media_worker_webhook_auth_middleware)),
+    )
+}
+
+// crates/shared/realtime/presentation/src/websocket/task_stream_ws.rs
+use shared_api_application::constants::WS_PATH_TASK_STREAM;
+use shared_web_presentation::axum::routing::get;
+use shared_web_presentation::axum::Router;
+
+pub fn configure_ws() -> Router<AppState> {
+    Router::new().route(WS_PATH_TASK_STREAM, get(task_stream_ws_handler))
+}
+"""
+
+# ============================================================
+# ENVIRONMENT KEYS
+# ============================================================
+
+[environment_keys]
+description = "Rules for placing environment-variable keys and their defaults"
+
+rule = """
+Configuration is read from the environment. Every environment-variable key is a &str constant
+whose value carries the project prefix {PROJECT}_ (env_prefix in config/project.toml), named
+ENV_{NAME} after the variable without its prefix:
+  pub const ENV_DATABASE_URL: &str = "{PROJECT}_DATABASE_URL";
+
+Placement:
+- A key that one module or shared subsystem reads → the constants/ of its infrastructure crate
+  (crates/{module}/infrastructure/src/constants/ or
+  crates/shared/{module}/infrastructure/src/constants/)
+- A process-wide key (database URLs, migrations directory, the migrate-on-serve flag, bind address,
+  log level, trusted proxy hops, the CORS allowed origins) → crates/shared/common/infrastructure/src/constants/
+- A tool provider's endpoint, credential and limit → crates/shared/tools/infrastructure/src/constants/
+  (`ENV_TOOL_*` keys; the provider set is product data, `product/contracts/providers.toml`). The
+  render, extraction and OCR tools run inside the backend-owned Python worker, so the endpoint stays a
+  deployment value and the worker secret is shared with the media control direction (L-120)
+- The route signing key → crates/{module}/infrastructure/src/constants/ (the one module the
+  manifest gives the route-signing job; ENV_ROUTE_SIGNING_KEY, a SecretStr, never logged, L-159)
+- The device-link page the phone app opens → account's infrastructure constants
+  (ENV_DEVICE_LINK_URL, with DEFAULT_DEVICE_LINK_URL = "{base_url_production}/link" beside it;
+  the default carries [confirm] (S-54))
+
+A default for an optional key is a named constant beside its key (DEFAULT_{NAME}), never an inline
+fallback. models/config/ reads every key through its constant, and a configuration error names
+the variable through the same constant. No unprefixed key (DATABASE_HOST, SMTP_HOST, BASE_URL).
+"""
+
+example = """
+// crates/shared/common/infrastructure/src/constants/environment_keys.rs
+
+/// Runtime database URL variable ("{PROJECT}_DATABASE_URL")
+pub const ENV_DATABASE_URL: &str = "{PROJECT}_DATABASE_URL";
+
+/// Migrate-role database URL variable ("{PROJECT}_DATABASE_MIGRATE_URL")
+pub const ENV_DATABASE_MIGRATE_URL: &str = "{PROJECT}_DATABASE_MIGRATE_URL";
+
+/// Migrations directory variable ("{PROJECT}_MIGRATIONS_DIR")
+pub const ENV_MIGRATIONS_DIR: &str = "{PROJECT}_MIGRATIONS_DIR";
+
+/// Migrations directory when {PROJECT}_MIGRATIONS_DIR is unset ("migrations")
+pub const DEFAULT_MIGRATIONS_DIR: &str = "migrations";
+
+/// Run pending migrations before serve variable ("{PROJECT}_MIGRATE_ON_SERVE")
+pub const ENV_MIGRATE_ON_SERVE: &str = "{PROJECT}_MIGRATE_ON_SERVE";
+
+/// Serve never migrates when {PROJECT}_MIGRATE_ON_SERVE is unset (false)
+pub const DEFAULT_MIGRATE_ON_SERVE: bool = false;
+
+/// Server bind address variable ("{PROJECT}_BIND_ADDR")
+pub const ENV_BIND_ADDR: &str = "{PROJECT}_BIND_ADDR";
+
+/// Bind address when {PROJECT}_BIND_ADDR is unset ("0.0.0.0:8080")
+pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
+
+/// Log filter variable ("{PROJECT}_LOG")
+pub const ENV_LOG: &str = "{PROJECT}_LOG";
+
+/// Log filter used when {PROJECT}_LOG is unset ("info")
+pub const DEFAULT_LOG: &str = "info";
+
+/// Trusted proxy hops variable ("{PROJECT}_TRUSTED_PROXY_HOPS"): unset means the socket peer
+/// address is the client IP; set to N, the rate limiter takes the Nth address from the right of
+/// X-Forwarded-For. A malformed value fails start-up.
+pub const ENV_TRUSTED_PROXY_HOPS: &str = "{PROJECT}_TRUSTED_PROXY_HOPS";
+
+/// Allowed CORS origins, comma-separated ("{PROJECT}_CORS_ALLOWED_ORIGINS"); only the development
+/// origin is a constant (CORS_DEVELOPMENT_ORIGIN), never a wildcard (B3, L-149). The list carries
+/// the two web apps' origins and the browser-extension origins: `chrome-extension://<id>` and
+/// `safari-web-extension://<id>` are composed from the extension id, while `moz-extension://<uuid>`
+/// is per-profile and cannot be composed from the gecko id, so the Firefox mechanism is matched at
+/// run time against the registered extension [confirm] (S-24).
+pub const ENV_CORS_ALLOWED_ORIGINS: &str = "{PROJECT}_CORS_ALLOWED_ORIGINS";
+
+// crates/shared/identity/infrastructure/src/constants/environment_keys.rs
+// The staff OpenID Connect verifier's keys. Provider details and the session lifetime carry
+// [confirm] (S-34) until the ledger records them; the keys never carry a value in the repo.
+
+/// The company identity provider's issuer URL ("{PROJECT}_STAFF_OIDC_ISSUER_URL") [confirm] (S-34)
+pub const ENV_STAFF_OIDC_ISSUER_URL: &str = "{PROJECT}_STAFF_OIDC_ISSUER_URL";
+
+/// The staff console's OIDC client id ("{PROJECT}_STAFF_OIDC_CLIENT_ID") [confirm] (S-34)
+pub const ENV_STAFF_OIDC_CLIENT_ID: &str = "{PROJECT}_STAFF_OIDC_CLIENT_ID";
+
+/// The provider's JWKS URL ("{PROJECT}_STAFF_OIDC_JWKS_URL") [confirm] (S-34)
+pub const ENV_STAFF_OIDC_JWKS_URL: &str = "{PROJECT}_STAFF_OIDC_JWKS_URL";
+
+/// The backend's staff session lifetime in seconds ("{PROJECT}_STAFF_SESSION_TTL_SECONDS")
+/// [confirm] (S-34)
+pub const ENV_STAFF_SESSION_TTL_SECONDS: &str = "{PROJECT}_STAFF_SESSION_TTL_SECONDS";
+
+// crates/{module}/infrastructure/src/constants/environment_keys.rs (the account module)
+// The "Link a watch" page the phone app opens (S-54). The value is product data; the repo names
+// only the key and the default. The default carries [confirm] (S-54) until the owner sets it.
+
+/// Device-link page URL ("{PROJECT}_DEVICE_LINK_URL")
+pub const ENV_DEVICE_LINK_URL: &str = "{PROJECT}_DEVICE_LINK_URL";
+
+/// Device-link URL when {PROJECT}_DEVICE_LINK_URL is unset ("{base_url_production}/link")
+pub const DEFAULT_DEVICE_LINK_URL: &str = "{base_url_production}/link";  // [confirm] (S-54)
+
+// backend/crates/{worker_contract_module}/infrastructure/src/constants/environment_keys.rs
+// The media worker is the call module's external system, so its keys sit in that module's
+// infrastructure constants, beside the control client that reads them and the wiring that builds
+// the webhook verifier state. Presentation imports none of the three.
+
+/// The media worker's base URL, with no path ("{PROJECT}_WORKER_BASE_URL")
+pub const ENV_WORKER_BASE_URL: &str = "{PROJECT}_WORKER_BASE_URL";
+
+/// The media worker's webhook signing key ("{PROJECT}_WORKER_WEBHOOK_SECRET")
+pub const ENV_WORKER_WEBHOOK_SECRET: &str = "{PROJECT}_WORKER_WEBHOOK_SECRET";
+
+/// The media worker's control-call signing key ("{PROJECT}_WORKER_CONTROL_SECRET")
+pub const ENV_WORKER_CONTROL_SECRET: &str = "{PROJECT}_WORKER_CONTROL_SECRET";
+
+// crates/shared/tools/infrastructure/src/constants/environment_keys.rs
+// The provider set is product data (`product/contracts/providers.toml`): the tool service, its
+// fallback, the renderer and the extraction and OCR runtimes. The endpoint stays a deployment value
+// and each credential is a SecretStr. A provider SDK, when one is added, enters as an owner crate
+// first; these keys stay in the tool subsystem's constants either way.
+
+/// The tool service's base URL ("{PROJECT}_TOOL_SEARCH_BASE_URL")
+pub const ENV_TOOL_SEARCH_BASE_URL: &str = "{PROJECT}_TOOL_SEARCH_BASE_URL";
+
+/// The tool service's fallback credential ("{PROJECT}_TOOL_FALLBACK_API_KEY"), a SecretStr
+pub const ENV_TOOL_FALLBACK_API_KEY: &str = "{PROJECT}_TOOL_FALLBACK_API_KEY";
+
+/// The backend-owned worker's tool origin, no path ("{PROJECT}_TOOL_WORKER_BASE_URL")
+pub const ENV_TOOL_WORKER_BASE_URL: &str = "{PROJECT}_TOOL_WORKER_BASE_URL";
+
+/// The worker control secret ("{PROJECT}_WORKER_CONTROL_SECRET"), the same L-120 key the media
+/// control calls use
+pub const ENV_TOOL_WORKER_CONTROL_SECRET: &str = "{PROJECT}_WORKER_CONTROL_SECRET";
+
+// crates/{module}/infrastructure/src/constants/environment_keys.rs
+// The route signing key (L-159): an online Ed25519 key certified by the offline root, held as a
+// SecretStr. It is never logged, never returned and never carried in a response body; the key id
+// travels, the key does not.
+
+/// Route signing key ("{PROJECT}_ROUTE_SIGNING_KEY"), a SecretStr
+pub const ENV_ROUTE_SIGNING_KEY: &str = "{PROJECT}_ROUTE_SIGNING_KEY";
+
+❌ FORBIDDEN:
+std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string())
+
+✅ REQUIRED:
+use crate::constants::{DEFAULT_LOG, ENV_LOG};
+std::env::var(ENV_LOG).unwrap_or_else(|_| DEFAULT_LOG.to_string())
+"""
+
+# ============================================================
+# ERROR MESSAGES PLACEMENT
+# ============================================================
+
+[error_messages]
+description = "Rules for placing error message constants"
+naming = "A message text takes MSG_*. ERR_ names only the registry's ErrorCode constants (ERR_{CODE}, defined in shared-api-domain and re-exported through shared-api-application for presentation, never defined in this workspace) and a domain error's ERR_CODE_* log names (domain/errors), so an ERR_ name is never a message"
+
+shared_error_messages = """
+Place in crates/shared/common/application/src/constants/shared_constants.rs:
+- Generic infrastructure errors (database, network)
+- Cross-cutting validation errors
+
+Examples:
+  MSG_DATABASE_CONNECTION_FAILED
+  MSG_UNAUTHORIZED
+  MSG_FORBIDDEN
+  MSG_NOT_FOUND (generic)
+"""
+
+module_specific_error_messages = """
+Place in module's domain or application constants:
+
+Domain constants (business rule violations):
+  MSG_MEMORY_CONTENT_EMPTY
+  MSG_HYDRATION_AMOUNT_INVALID
+  MSG_TRIGGER_CONDITION_MISSING
+
+Application constants (use case errors):
+  MSG_LOAN_NOT_FOUND
+  MSG_SESSION_EXPIRED
+  MSG_RATE_LIMIT_EXCEEDED
+  (Note: MSG_USER_NOT_FOUND is shared across modules and lives in crates/shared/common/application/src/constants/.)
+"""
+
+# ============================================================
+# COMPLETE DECISION MATRIX
+# ============================================================
+
+[decision_matrix]
+description = "Quick reference for constant placement decisions"
+
+table = """
+| Constant Type          | Used by 2+ Modules? | Placement Location                                  |
+|------------------------|--------------------|-----------------------------------------------------|
+| EMPTY_STRING ("")      | Yes (always)       | crates/shared/common/application/src/constants/     |
+| Wire key, path, header or limit | Yes (wire contract) | ../contracts/crates/shared/api/application/src/constants/ (re-exported by shared-api-presentation / shared-api-infrastructure; never a backend constant) |
+| JSON key (title, body) | Yes                | crates/shared/common/application/src/constants/     |
+| JSON key (ml, cron)    | No                 | crates/{module}/domain/src/constants/               |
+| Client API path        | Yes (wire contract) | ../contracts/crates/shared/api/application/src/constants/ |
+| Staff/hooks route      | N/A (always 1)     | crates/{module}/presentation/src/constants/         |
+| WebSocket path         | Yes (wire contract) | ../contracts/crates/shared/api/application/src/constants/ |
+| Error message (domain) | No                 | crates/{module}/domain/src/constants/               |
+| Error message (app)    | No                 | crates/{module}/application/src/constants/          |
+| Error message (shared) | Yes                | crates/shared/common/application/src/constants/     |
+| Log message            | No                 | constants/ of the crate that logs it (application or infrastructure) |
+| Config key             | Usually            | crates/shared/common/infrastructure/src/constants/  |
+| DB table name          | No                 | crates/{module}/infrastructure/src/constants/       |
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_creating_constant = """
+BEFORE creating a new constant, answer these questions:
+
+1. What module am I working in?
+2. Will this constant be used by OTHER modules?
+   - YES → a domain value: the owning shared subsystem's crates/shared/{module}/domain/src/constants/;
+     a technical value: crates/shared/common/application/src/constants/shared_constants.rs if application
+     or presentation code uses it, else crates/shared/common/infrastructure/src/constants/shared_constants.rs
+   - NO → Continue to question 3
+
+3. What LAYER does this constant belong to?
+   - Business rule/validation → domain/constants/
+   - Use case/service config → application/constants/
+   - Technical/external → infrastructure/constants/; a log message → the constants of the crate that logs it
+   - API routes/JSON response → presentation/constants/
+
+4. Does a similar constant ALREADY EXIST?
+   - Check shared constants first
+   - Check module constants second
+   - REUSE existing constants when possible
+"""
+
+when_adding_json_keys = """
+Adding a new JSON key constant:
+
+0. Is it a key of a client wire body (a request, a response, the envelope)?
+   → No constant: the wire DTO's field name is the key (shared-api-presentation)
+
+1. Is it a GENERIC key of non-wire JSON (type, title, body, text)?
+   → Use existing constant from crates/shared/common/application/src/constants/
+
+2. Is it MODULE-SPECIFIC (ml, cron, quality)?
+   → Add to module's domain/constants/
+
+3. Import pattern:
+   - For shared: use shared_common_application::constants::JSON_KEY_*;
+   - Same crate (same module + layer): use crate::constants::JSON_KEY_*;
+   - Application or infrastructure of the same module: use {module}_domain::constants::JSON_KEY_*; (presentation NEVER imports {module}_domain directly; re-export via {module}_application::constants if presentation ever needs a module constant)
+"""
+
+when_adding_api_paths = """
+Adding a new API endpoint:
+
+1. A client route (under /api/v1, outside the staff tree) is added to shared-api-application first
+   (_cross_target §9.2.1, the [paths] table of its contracts/wire-contract.toml): one full PATH_*
+   in ../contracts/crates/shared/api/application/src/constants/path_constants.rs (re-exported by
+   shared-api-presentation and shared-api-infrastructure), with {name} parameters. The module adds
+   no constant, no SCOPE_{MODULE} and no WebSocket path for it.
+
+2. Only a staff route (/api/v1/staff/**) or a hooks route (/hooks/**) gets a module constant:
+   the module's SCOPE_STAFF_{MODULE} or SCOPE_HOOKS_{PURPOSE} scope (if new) and one PATH_*
+   relative to it (leading /, parameters as {name})
+
+3. Place those backend-only constants in the module's presentation/constants/
+   (staff_route_constants.rs, hooks_route_constants.rs)
+
+4. Use them in the module's route builder (endpoints/handlers/, axum through shared_web_presentation):
+   Router::new()
+       .route(PATH_{RESOURCE}, get(handler))   // client route: the wire crate's full path
+       .nest(SCOPE_STAFF_{MODULE}, Router::new().route(PATH_STAFF_{RESOURCE}, get(staff_handler)))
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+
+[anti_patterns]
+description = "Common mistakes to avoid"
+
+pattern_1 = """
+❌ ANTI-PATTERN: Putting ALL constants in shared
+
+// DON'T do this - module-specific keys don't belong in shared
+// crates/shared/common/application/src/constants/shared_constants.rs
+pub const JSON_KEY_ML: &str = "ml";  // Only used by wellness!
+pub const JSON_KEY_CRON: &str = "cron";  // Only used by triggers!
+
+✅ CORRECT: Put module-specific keys in module constants
+// crates/wellness/domain/src/constants/wellness_constants.rs
+pub const JSON_KEY_ML: &str = "ml";
+
+// crates/triggers/domain/src/constants/triggers_constants.rs
+pub const JSON_KEY_CRON: &str = "cron";
+"""
+
+pattern_2 = """
+❌ ANTI-PATTERN: Duplicating common constants in each module
+
+// DON'T do this - duplicates the same constant
+// crates/wellness/domain/src/constants/
+pub const JSON_KEY_TITLE: &str = "title";
+
+// crates/memory/domain/src/constants/
+pub const JSON_KEY_TITLE: &str = "title";
+
+// crates/companion/domain/src/constants/
+pub const JSON_KEY_TITLE: &str = "title";
+
+✅ CORRECT: Put common constants in shared once
+// crates/shared/common/application/src/constants/shared_constants.rs
+pub const JSON_KEY_TITLE: &str = "title";
+
+// All modules import from shared (by lib name)
+use shared_common_application::constants::JSON_KEY_TITLE;
+"""
+
+pattern_3 = """
+❌ ANTI-PATTERN: Putting API paths in domain constants
+
+// DON'T do this - API paths are presentation concern
+// crates/wellness/domain/src/constants/
+pub const WELLNESS_API_PATH: &str = "/api/v1/wellness";
+
+✅ CORRECT: A client path is shared-api-application's PATH_* (shared_api_application::constants);
+a backend-only route goes in the module's presentation constants
+// backend/crates/{worker_contract_module}/presentation/src/constants/hooks_route_constants.rs
+pub const SCOPE_HOOKS_SCANNING: &str = "/hooks/scanning";
+pub const SCOPE_HOOKS_MEDIA_WORKER: &str = "/hooks/media-worker";
+"""
+
+# ============================================================
+# DUPLICATION AVOIDANCE (CRITICAL)
+# ============================================================
+
+[duplication_avoidance]
+description = """
+CRITICAL RULE: Before creating ANY new constant, you MUST check if an
+equivalent constant already exists in shared or the current module.
+
+Duplication of constants is a code smell that leads to:
+1. Inconsistency when one copy is updated but not others
+2. Increased maintenance burden
+3. Confusion about which constant to use
+4. Unnecessary code bloat
+"""
+
+mandatory_check_before_creating = """
+BEFORE adding a new constant, run these checks:
+
+1. Check shared constants for exact match:
+   grep -r "YOUR_CONSTANT_VALUE" crates/shared/common/application/src/constants/
+
+2. Check all module constants for exact match:
+   grep -r "YOUR_CONSTANT_VALUE" $(ls -d crates/*/*/src/constants/ | grep -v '^crates/shared/')
+
+3. Check for semantic duplicates (same meaning, different name):
+   grep -ri "error\\|success\\|message\\|data\\|type" crates/shared/common/application/src/constants/
+   grep -ri "user.*id.*required\\|not.*found" crates/shared/common/application/src/constants/
+
+If a matching constant exists → USE IT, don't create a new one.
+If it exists in a module but you need it too → MOVE it to shared.
+"""
+
+constants_that_must_be_in_shared = """
+The following constants MUST be defined ONLY in crates/shared/common/application/src/constants/:
+
+JSON keys of non-wire JSON (push payloads, vendor requests; a wire key is a DTO field name):
+  - JSON_KEY_TYPE        - "type"
+  - JSON_KEY_TITLE       - "title"
+  - JSON_KEY_BODY        - "body"
+  - JSON_KEY_ID          - "id"
+
+Common Error Messages:
+  - MSG_USER_NOT_FOUND         - "User not found"
+  - MSG_UNAUTHORIZED           - "Unauthorized"
+  - MSG_FORBIDDEN              - "Forbidden"
+  - MSG_INTERNAL_ERROR         - "Internal server error"
+
+Common Validation Messages:
+  - VALIDATION_USER_ID_REQUIRED  - "User ID is required"
+
+Special Values:
+  - EMPTY_STRING               - ""
+
+DO NOT define these in module constants. ALWAYS import from shared.
+"""
+
+import_pattern_for_shared = """
+When using shared constants in any module:
+
+✅ CORRECT:
+use shared_common_application::constants::{
+    JSON_KEY_BODY, JSON_KEY_TITLE, MSG_USER_NOT_FOUND, VALIDATION_USER_ID_REQUIRED,
+};
+
+❌ WRONG (creating local copy):
+// crates/wellness/presentation/src/constants/wellness_constants.rs
+pub const JSON_KEY_TITLE: &str = "title";  // DUPLICATE!
+"""
+
+when_to_move_to_shared = """
+Move a constant from module to shared when:
+
+1. A second module needs the same constant
+2. The constant represents a cross-cutting concept (auth, validation, JSON structure)
+3. The constant value is generic, not module-specific
+
+Steps to move:
+1. Add constant to crates/shared/common/application/src/constants/shared_constants.rs
+2. Remove from module constants file
+3. Update imports in the original module
+4. cargo build to verify no breakage
+"""
+
+[duplication_avoidance.examples]
+detecting_duplicates = """
+# Find potential duplicates by value (module constants; crates/shared/ excluded):
+grep -rh "pub const.*= " $(ls -d crates/*/*/src/constants/ | grep -v '^crates/shared/') | \
+  sed 's/pub const //' | sort | uniq -d
+
+# Find JSON_KEY duplicates across codebase:
+grep -rh "JSON_KEY_" crates/ --include="*.rs" | \
+  grep "pub const" | \
+  awk -F'=' '{print $2}' | \
+  tr -d ' ";' | sort | uniq -c | sort -rn
+
+# Values appearing 2+ times are potential duplicates to consolidate
+"""
+
+consolidation_workflow = """
+When you find duplicates:
+
+1. Identify the canonical location (usually shared/)
+2. Ensure the constant exists in shared with the correct value
+3. Remove duplicates from module constants
+4. Update all imports in affected files:
+   - use shared_common_application::constants::CONSTANT_NAME;
+   - add shared-common-application as a path dependency where it is new
+5. Run cargo build --workspace to catch any missing imports
+6. Commit with message: "refactor: consolidate duplicate constants to shared"
+"""
+
+# ============================================================
+# VERIFICATION COMMANDS
+# ============================================================
+
+[verification]
+check_no_duplicates = """
+# Ensure no JSON key is duplicated across shared and modules
+grep -rh "JSON_KEY_" crates/shared/common/application/src/constants/ | cut -d'=' -f1 | sort > /tmp/shared_keys.txt
+grep -rh "JSON_KEY_" crates/*/domain/src/constants/ | cut -d'=' -f1 | sort > /tmp/module_keys.txt
+comm -12 /tmp/shared_keys.txt /tmp/module_keys.txt
+# Should be empty (no duplicates)
+"""
+
+check_shared_usage = """
+# Verify shared constants are used by 2+ modules
+for const in $(grep "pub const" crates/shared/common/application/src/constants/shared_constants.rs | awk '{print $3}' | tr -d ':'); do
+    count=$(grep -r "$const" crates/ --include="*.rs" --exclude-dir=shared | wc -l)
+    echo "$const: used in $count places"
+done
+# Each should show 2+ usages to justify being in shared
+"""
+
+check_module_constants_not_used_elsewhere = """
+# Verify module constants are NOT imported by other modules
+# wellness constants should only be imported by wellness crates
+grep -rE "wellness_(domain|application|infrastructure|presentation)::constants" crates/ --include="*.rs" | grep -v "^crates/wellness/"
+# Should be empty
+"""
+
+check_for_duplicate_values = """
+# Find constants with identical values across all constant files
+grep -rh "pub const.*: &str = " crates/ --include="*_constants.rs" | \
+  awk -F'= ' '{print $2}' | tr -d '";' | sort | uniq -c | \
+  awk '$1 > 1 {print "DUPLICATE VALUE: " $2 " appears " $1 " times"}'
+# Any output indicates potential duplication to investigate
+"""
+
+check_forbidden_duplicates = """
+# These constants MUST NOT appear in module constants (only in shared):
+FORBIDDEN_DUPLICATES="JSON_KEY_TYPE JSON_KEY_TITLE JSON_KEY_BODY JSON_KEY_ID MSG_USER_NOT_FOUND VALIDATION_USER_ID_REQUIRED EMPTY_STRING"
+# Wire names are never backend constants at all (envelope keys, PATH_*, HEADER_*, wire limits):
+grep -rnE "pub const (JSON_KEY_(ERROR|DATA|MESSAGE|SUCCESS|STATUS|TOTAL)|PATH_|HEADER_(CORRELATION_ID|PROTOCOL_VERSION|IDEMPOTENCY_KEY|DEVICE_ID|APP_VERSION|DEPRECATION)|(MAX|DEFAULT)_PAGE_SIZE|MAX_JSON_BODY_BYTES)" crates/ \
+  | grep -v -e '/presentation/src/constants/staff_route_constants.rs' -e '/presentation/src/constants/hooks_route_constants.rs' \
+  && echo "VIOLATION: a wire name is defined in the backend; read it from shared_api_application::constants"
+# Message texts take MSG_*; an ERR_ constant defined here is a violation (the registry is shared-api-domain's)
+grep -rnE "pub const ERR_[A-Z0-9_]+: &(.static )?str" crates/ | grep -v "pub const ERR_CODE_" && echo "VIOLATION: ERR_ message constant"
+
+for const in $FORBIDDEN_DUPLICATES; do
+  matches=$(grep -rw "pub const $const" $(ls -d crates/*/*/src/constants/ 2>/dev/null | grep -v '^crates/shared/') 2>/dev/null)
+  if [ -n "$matches" ]; then
+    echo "VIOLATION: $const found in module constants (should only be in shared):"
+    echo "$matches"
+  fi
+done
+"""

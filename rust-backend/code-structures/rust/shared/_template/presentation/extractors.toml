@@ -1,0 +1,751 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "extractors"
+layer = "presentation"
+description = "Custom Axum extractors for request data parsing and validation"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{ExtractorName}"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Debug", "Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: axum only through shared_web_presentation, serde only through
+# shared_serialization_presentation, uuid only through shared_id_application (ids parsed with
+# shared_id_application::parse; a malformed id is ValidationError -> ApiError::Validation,
+# 400). No async-trait: extractor impls use native async fn (RPITIT)
+# against the FromRequestParts/FromRequest traits. Rejection = ApiError.
+# Extractors do not convert bodies into commands: controllers decode
+# Json<{Name}Request> and call into_command(..)? (no ValidatedJson
+# extractor and no Validate/ToCommand conversion trait).
+[imports]
+std = []
+external = ["shared_web_presentation::axum::{extract::FromRequestParts, http::request::Parts}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::..., use shared_api_application::...), shared_api_presentation,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/presentation/extractors/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/presentation/src/extractors/authenticated_user.rs
+use shared_api_application::constants::{DEFAULT_PAGE_SIZE, ERR_UNAUTHENTICATED, MAX_PAGE_SIZE};
+use shared_api_application::dtos::{CorrelationId, UserId};
+use shared_api_presentation::dtos::PageQueryDto;
+use shared_identity_application::dtos::Principal;
+use shared_identity_application::dtos::Role;
+use shared_identity_application::dtos::SessionId;
+use shared_web_presentation::axum;
+use shared_web_presentation::axum::{
+    extract::{FromRequestParts, Query},
+    http::request::Parts,
+};
+use user_application::errors::ValidationError;
+
+use crate::constants::{
+    FIELD_ID, FIELD_PAGE_SIZE, MSG_INVALID_ID, MSG_PAGE_SIZE_OUT_OF_RANGE, MSG_REQUIRED,
+};
+use crate::responses::errors::ApiError;
+
+/*
+Purpose: Extractor for the signed-in user of a request (extractors/authenticated_user.rs; in this
+backend the principal_extractor.rs of crates/shared/identity/presentation follows the same pattern):
+a handler that lists AuthenticatedUser among its parameters only runs for a request that
+auth_middleware authenticated, and receives the user's id, role and verified session. It reads the
+Principal that the middleware verified through the SessionVerifier port and inserted into the
+request extensions, the way the Correlation extractor reads the CorrelationId of
+correlation_id_middleware; it never parses a header or a token. A request without that Principal is
+rejected with ApiError::Unauthorized (401) before the handler runs, so handlers never check tokens
+themselves.
+
+Extractor Type: Request extension extractor (FromRequestParts) - the authenticated Principal.
+
+Data Source: The request extensions (parts.extensions.get::<Principal>()), written by
+auth_middleware after SessionVerifier::verify succeeded; the Authorization header and the body are
+never read here.
+
+Validation: Presence only: the Principal must exist. The token itself was verified by the
+middleware (one lookup of its SHA-256), never by the extractor.
+
+Type Conversion: The Principal's user id (a UserId), role (a Role) and session (a SessionId) are
+copied into the extractor's fields.
+
+Default Values: None
+
+Error Handling: A missing Principal is ApiError::Unauthorized { code: ERR_UNAUTHENTICATED },
+rendered as 401 with the UNAUTHENTICATED code; nothing of the token is echoed.
+
+Field Mappings: user_id from Principal::user_id(), role from Principal::role(), session_id from
+Principal::session_id().
+
+Size Limits: None
+
+Content Type Support: Independent of the Content-Type: only the request extensions are read, so it
+works for GET requests and JSON bodies alike.
+
+Thread Safety: The extractor holds only owned data (UserId, Role, SessionId) and extraction keeps
+no shared state, so it runs concurrently for any number of requests.
+
+Testing Support: Tests insert a Principal into the extensions of request Parts (or leave it out),
+call AuthenticatedUser::from_request_parts(&mut parts, &()).await and assert the user or
+ApiError::Unauthorized; handler tests construct AuthenticatedUser { user_id, role, session_id }
+directly.
+
+Usage in Handlers: `async fn me(user: AuthenticatedUser) -> Result<Json<ApiResponse<UserResponse>>,
+ApiError>`; as a FromRequestParts extractor it may appear anywhere before a trailing Json body
+extractor.
+
+Related Extractors: PathUserId (a user named in the path, to compare with the signed-in one) and
+Correlation (the correlation id for logs, read from its extension the same way); a staff extractor
+reads the same Principal and accepts Role::Staff only, answering Unauthorized { code:
+ERR_UNAUTHENTICATED } otherwise.
+
+Fields Overview: user_id: UserId, the signed-in user's id; role: Role, the principal's role (User or
+Staff); session_id: SessionId, the verified session, which a companion-token mint and a device
+approval record (two sessions of one user on one device stay apart).
+
+Generics: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct AuthenticatedUser {
+    /// ID of the authenticated user
+    pub user_id: UserId,
+
+    /// Role of the authenticated principal
+    pub role: Role,
+
+    /// The verified session the bearer resolved to (recorded by a mint or an approval)
+    pub session_id: SessionId,
+}
+
+impl AuthenticatedUser {
+    /// Returns the authenticated principal's user id.
+    pub fn user_id(&self) -> UserId {
+        self.user_id
+    }
+
+    /// Returns the authenticated principal's role.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Returns the verified session the request was authenticated with.
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+}
+
+/*
+Purpose: Trait impl of FromRequestParts that makes AuthenticatedUser an axum extractor: axum calls
+from_request_parts before the handler, and the handler only runs when it returns Ok. The impl looks
+up the Principal that auth_middleware inserted into the request extensions and copies its user id,
+role and session into the extractor; when the Principal is missing, the result is
+ApiError::Unauthorized { code: ERR_UNAUTHENTICATED }, which axum renders as 401 through ApiError's
+IntoResponse.
+
+Implementation Type: Trait impl: FromRequestParts - implements the axum extractor trait re-exported
+by shared_web_presentation; the trait declares from_request_parts as returning impl Future + Send
+(RPITIT), so the impl writes a native async fn, without async-trait.
+
+Extraction Method: (1) parts.extensions.get::<Principal>(), or Unauthorized { code:
+ERR_UNAUTHENTICATED }; (2) Ok(Self { user_id, role, session_id }) from the Principal's getters.
+
+Validation Logic: None beyond presence: the middleware already verified the token through the
+SessionVerifier port, so the extractor never sees the token.
+
+Error Handling: Returns ApiError::Unauthorized { code } directly rather than a ValidationError,
+because a missing identity is an authentication failure, not a field error; axum renders it as 401
+without calling the handler.
+
+Helper Methods: None
+
+Type Conversions: The Principal's UserId, Role and SessionId are copied into the fields.
+
+Associated Types: type Rejection = ApiError, so a failed extraction is rendered like every other API
+error.
+
+Testing Support: Call from_request_parts on Parts with a Principal in the extensions and without
+one, and assert Ok and Unauthorized { code: ERR_UNAUTHENTICATED }.
+
+Thread Safety: The future borrows the request parts only for the duration of the call and touches no
+shared state.
+
+Generics: S: the router state type; the extractor does not read it, so it works with any state.
+
+Trait Bounds: S: Send + Sync, which FromRequestParts<S> requires so that the returned future is
+Send.
+
+Usage Example: `async fn update_me(user: AuthenticatedUser, body: Result<Json<UpdateUserRequest>,
+JsonRejection>) -> Result<Json<ApiResponse<UserResponse>>, ApiError>` only runs for an authenticated
+request and receives user.user_id().
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl<S> FromRequestParts<S> for AuthenticatedUser
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        // Read the Principal that auth_middleware verified and inserted; the
+        // extractor never parses a header or a token
+        let principal = parts
+            .extensions
+            .get::<Principal>()
+            .ok_or(ApiError::Unauthorized {
+                code: ERR_UNAUTHENTICATED,
+            })?;
+
+        Ok(Self {
+            user_id: principal.user_id(),
+            role: principal.role(),
+            session_id: principal.session_id(),
+        })
+    }
+}
+
+/*
+Purpose: Extractor for a user id in the URL path, declared next to AuthenticatedUser: it takes the
+single path parameter, such as the {id} of /users/{id}, and parses it into a UserId through
+shared_id_application::parse, never uuid directly. A handler that takes PathUserId therefore
+receives a typed id, and a missing or malformed id is rejected before the handler runs with the
+single ValidationError shape (field "id"), which ApiError renders as 400 VALIDATION_FAILED - the
+same response the controller's parse_user_id gives.
+
+Extractor Type: Path parameter extractor (FromRequestParts).
+
+Data Source: The route's path parameter, read with axum's own Path<String> extractor from the
+request parts.
+
+Validation: The parameter must be present ("is required") and must parse as an id ("must be a valid
+id").
+
+Type Conversion: The text is parsed by shared_id_application::parse into raw id bytes and wrapped
+with UserId::from_bytes.
+
+Default Values: None
+
+Error Handling: Both failures are a ValidationError for field "id", converted into
+ApiError::Validation through ? and rendered as 400 with one details entry.
+
+Field Mappings: Tuple field 0 is the parsed path parameter; the route decides its name ({id}).
+
+Size Limits: None
+
+Content Type Support: Independent of the body and its Content-Type: only the path is read.
+
+Thread Safety: Holds only a UserId; extraction shares no state.
+
+Testing Support: Send requests through a test router with a /users/{id} route whose handler takes
+PathUserId: a valid id reaches the handler, a malformed id is answered 400 VALIDATION_FAILED.
+
+Usage in Handlers: `async fn get_user(user: AuthenticatedUser, PathUserId(user_id): PathUserId) ->
+Result<Json<ApiResponse<UserResponse>>, ApiError>`.
+
+Related Extractors: AuthenticatedUser (the signed-in user, to compare with the path id); the
+controller's parse_user_id does the same parse when a handler takes Path<String>.
+
+Fields Overview: 0: UserId, the parsed path id.
+
+Generics: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct PathUserId(pub UserId);
+
+/*
+Purpose: Trait impl of FromRequestParts that makes PathUserId an axum extractor: it runs axum's own
+Path<String> extractor on the request parts to get the path parameter, then parses the text through
+shared_id_application::parse into a UserId. A missing parameter or a malformed id is reported as the
+single ValidationError shape, which ? converts into ApiError::Validation (400), so path ids fail the
+same way everywhere in the API.
+
+Implementation Type: Trait impl: FromRequestParts - implements the axum extractor trait re-exported
+by shared_web_presentation; the trait declares from_request_parts as returning impl Future + Send
+(RPITIT), so the impl writes a native async fn, without async-trait.
+
+Extraction Method: (1) Path::<String>::from_request_parts(parts, state).await, mapping a rejection
+to ValidationError::new(FIELD_ID, MSG_REQUIRED); (2) shared_id_application::parse(&id_str), mapping
+a failure to ValidationError::new(FIELD_ID, MSG_INVALID_ID); (3)
+Ok(Self(UserId::from_bytes(bytes))). The field name and both messages are constants of the crate's
+constants/, never inline literals.
+
+Validation Logic: Presence of the path parameter and a parseable id; whether the user exists is
+checked by the application layer, not here.
+
+Error Handling: Each failure is a ValidationError that ? converts into ApiError::Validation through
+From<ValidationError>; axum renders it as 400.
+
+Helper Methods: None
+
+Type Conversions: Path text to raw id bytes with shared_id_application::parse, then
+UserId::from_bytes.
+
+Associated Types: type Rejection = ApiError.
+
+Testing Support: Route requests through a test router with a /users/{id} route whose handler takes
+PathUserId, and assert 400 VALIDATION_FAILED for "not-an-id" and the handler's response for a valid
+id.
+
+Thread Safety: The future borrows the parts only during the call; no shared state.
+
+Generics: S: the router state type, passed on to Path::from_request_parts.
+
+Trait Bounds: S: Send + Sync, which FromRequestParts<S> requires so that the returned future is
+Send.
+
+Usage Example: `async fn delete_user(user: AuthenticatedUser, PathUserId(user_id): PathUserId) ->
+Result<StatusCode, ApiError>` receives the authenticated principal (L-138) and parsed UserId, and a
+request to /users/abc is answered 400 before the handler runs.
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl<S> FromRequestParts<S> for PathUserId
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // Extract path parameter using Axum's Path extractor
+        let axum::extract::Path(id_str): axum::extract::Path<String> =
+            axum::extract::Path::from_request_parts(parts, state)
+                .await
+                .map_err(|_| ValidationError::new(FIELD_ID, MSG_REQUIRED))?;
+
+        // Parse the id text into raw bytes
+        let bytes = shared_id_application::parse(&id_str)
+            .map_err(|_| ValidationError::new(FIELD_ID, MSG_INVALID_ID))?;
+
+        Ok(Self(UserId::from_bytes(bytes)))
+    }
+}
+
+/*
+Purpose: Extractor for the cursor page of a list endpoint (PATH_LOANS GET, PATH_NOTICES GET,
+PATH_RECEIPTS): it decodes the wire crate's PageQueryDto from the query string, applies
+DEFAULT_PAGE_SIZE when page_size is absent and refuses a page_size of 0 or above MAX_PAGE_SIZE, so
+a handler that takes Pagination always receives a valid page request. The cursor passes through
+unchanged: it is the opaque next_cursor of the previous page, which only the application that
+minted it reads. A query that does not decode or a page_size out of range is rejected before the
+handler runs as a ValidationError on page_size, which ApiError renders as 400 VALIDATION_FAILED
+(_cross_target wire-contract.toml [pagination]).
+
+Extractor Type: Query string extractor (FromRequestParts).
+
+Data Source: The URL query string of the request head, decoded through
+shared_web_presentation::axum::extract::Query<PageQueryDto>; the body is never read.
+
+Validation: page_size, when present, must lie between 1 and MAX_PAGE_SIZE; the cursor is not
+inspected.
+
+Type Conversion: None beyond decoding: page_size is the u32 of PageQueryDto and the cursor an
+Option<String>; other query parameters are ignored, so the extractor combines with an endpoint's
+filters.
+
+Default Values: page_size DEFAULT_PAGE_SIZE when absent; no cursor asks for the first page.
+
+Error Handling: One ValidationError on page_size (FIELD_PAGE_SIZE, MSG_PAGE_SIZE_OUT_OF_RANGE),
+converted into ApiError::Validation (400 VALIDATION_FAILED).
+
+Field Mappings: PageQueryDto.cursor to cursor; PageQueryDto.page_size, or DEFAULT_PAGE_SIZE, to
+page_size. The parameter names are the field names of PageQueryDto, so this crate never spells
+them.
+
+Size Limits: page_size is capped at MAX_PAGE_SIZE by rejection, not by clamping; both limits are
+read from shared_api_application::constants and never redefined.
+
+Content Type Support: Independent of the Content-Type: only the query string is read.
+
+Thread Safety: An Option<String> and a u32; extraction shares no state.
+
+Testing Support: Call from_request_parts on Parts built from URIs such as
+/loans?cursor=c2&page_size=50, /loans (the defaults), ?page_size=0 and ?page_size=51, and assert the
+values or the ValidationError on page_size.
+
+Usage in Handlers: `async fn list_loans(user: AuthenticatedUser, pagination: Pagination) ->
+Result<Json<ApiResponse<LoanListResponse>>, ApiError>`; the handler passes user.user_id() (L-138),
+the cursor and page_size to the list query and puts the next cursor in ResponseMetadata.
+
+Related Extractors: Result<Query<ListUsersRequest>, QueryRejection> carries an endpoint's filters
+beside it (unwrapped with `?` into ApiError); the page values are read only here.
+
+Fields Overview: cursor: Option<String>, the opaque position to continue from; page_size: u32, the
+items per page (1 to MAX_PAGE_SIZE).
+
+Generics: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct Pagination {
+    /// Opaque position to continue from; None asks for the first page
+    pub cursor: Option<String>,
+
+    /// Number of items per page, 1 to MAX_PAGE_SIZE
+    pub page_size: u32,
+}
+
+/*
+Purpose: Trait impl of Default for Pagination that names the default page request: the first page
+with DEFAULT_PAGE_SIZE items. Callers use Pagination::default() when a list is requested without
+query values, and the values match what from_request_parts produces for an empty query string, so a
+request without page values and an explicit default page return the same result. The impl performs
+no extraction and no validation of its own.
+
+Implementation Type: Trait impl: Default - the default page request.
+
+Extraction Method: No extraction: default() only returns Self { cursor: None, page_size:
+DEFAULT_PAGE_SIZE }.
+
+Validation Logic: None needed: DEFAULT_PAGE_SIZE lies within 1 to MAX_PAGE_SIZE.
+
+Error Handling: Cannot fail.
+
+Helper Methods: None
+
+Type Conversions: None
+
+Associated Types: None
+
+Testing Support: Assert that Pagination::default() has no cursor and DEFAULT_PAGE_SIZE, and that
+extracting from a URI without query values gives the same values.
+
+Thread Safety: A pure constructor; callable from any thread.
+
+Generics: None
+
+Trait Bounds: None
+
+Usage Example: `let pagination = Pagination::default();` when a caller lists without query values,
+for example in a test of the list endpoint.
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl Default for Pagination {
+    fn default() -> Self {
+        Self {
+            cursor: None,
+            page_size: DEFAULT_PAGE_SIZE,
+        }
+    }
+}
+
+/*
+Purpose: Trait impl of FromRequestParts that makes Pagination an axum extractor: it decodes the
+wire crate's PageQueryDto from the query string through Query, applies DEFAULT_PAGE_SIZE to an
+absent page_size and refuses a page_size of 0 or above MAX_PAGE_SIZE. Every failure is one
+ValidationError on page_size, converted into ApiError::Validation (400 VALIDATION_FAILED); other
+query parameters are ignored, so the extractor combines with endpoint-specific filters.
+
+Implementation Type: Trait impl: FromRequestParts - implements the axum extractor trait re-exported
+by shared_web_presentation; the trait declares from_request_parts as returning impl Future + Send
+(RPITIT), so the impl writes a native async fn, without async-trait.
+
+Extraction Method: (1) Query::<PageQueryDto>::from_request_parts decodes the query string; (2)
+page_size defaults to DEFAULT_PAGE_SIZE; (3) a page_size of 0 or above MAX_PAGE_SIZE is refused;
+(4) Ok(Self { cursor, page_size }).
+
+Validation Logic: Hand-written edge checks returning ValidationError: page_size between 1 and
+MAX_PAGE_SIZE; the cursor is opaque and never inspected.
+
+Error Handling: A Query rejection and a range failure both become the ValidationError on page_size
+(through ? and .into()), so the client always receives the error envelope, never the framework's
+own rejection body.
+
+Helper Methods: None
+
+Type Conversions: Query text to PageQueryDto through the Decode derive of the wire crate.
+
+Associated Types: type Rejection = ApiError.
+
+Testing Support: Parts from URIs covering the defaults, a cursor, a page_size of 0, of
+MAX_PAGE_SIZE and of MAX_PAGE_SIZE + 1, and a non-numeric page_size, asserting the values or the
+ValidationError on page_size.
+
+Thread Safety: Reads only the borrowed request parts; no shared state.
+
+Generics: S: the router state type; the extractor passes it to Query and reads nothing from it.
+
+Trait Bounds: S: Send + Sync, which FromRequestParts<S> requires so that the returned future is
+Send.
+
+Usage Example: `async fn list_loans(user: AuthenticatedUser, Pagination { cursor, page_size }:
+Pagination) -> Result<Json<ApiResponse<LoanListResponse>>, ApiError>`; GET
+/api/v1/loans?page_size=500 is answered 400 VALIDATION_FAILED before the handler runs.
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl<S> FromRequestParts<S> for Pagination
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // Decode the wire crate's query type: its field names are the parameter names
+        let Query(query) = Query::<PageQueryDto>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ValidationError::new(FIELD_PAGE_SIZE, MSG_PAGE_SIZE_OUT_OF_RANGE))?;
+
+        let page_size = query.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+        if page_size == 0 || page_size > MAX_PAGE_SIZE {
+            return Err(ValidationError::new(FIELD_PAGE_SIZE, MSG_PAGE_SIZE_OUT_OF_RANGE).into());
+        }
+
+        Ok(Self {
+            cursor: query.cursor,
+            page_size,
+        })
+    }
+}
+
+/*
+Purpose: Extractor for the correlation id of the current request: it reads the kernel's
+CorrelationId that correlation_id_middleware stored in the request extensions (the id rust-sdk sent
+in HEADER_CORRELATION_ID, or the one the middleware minted through IdFactory when none arrived) and
+hands it to the handler, so the handler can tag its logs or pass the id to downstream calls. It
+never mints an id itself: a request that did not pass through the correlation middleware is a
+wiring fault, reported as ApiError::InternalServerError (500).
+
+Extractor Type: Request extension extractor (FromRequestParts).
+
+Data Source: The request extensions (parts.extensions.get::<CorrelationId>()), written by
+correlation_id_middleware; no client input is parsed here.
+
+Validation: Presence only: the extension must exist; the middleware already accepted only uuid
+text.
+
+Type Conversion: None: the CorrelationId ([u8; 16]) is cloned out of the extensions.
+
+Default Values: None
+
+Error Handling: A missing extension is ApiError::InternalServerError (500): it means the middleware
+stack is wired wrong, not that the client erred.
+
+Field Mappings: Tuple field 0 is the extension's CorrelationId.
+
+Size Limits: None
+
+Content Type Support: Independent of the Content-Type: only the extensions are read.
+
+Thread Safety: Holds one 16-byte id; extraction only reads the extensions.
+
+Testing Support: Insert CorrelationId::from_bytes([7; 16]) into the Parts extensions, call
+from_request_parts and assert the same id; without the extension, assert
+ApiError::InternalServerError.
+
+Usage in Handlers: `async fn create_loan(user: AuthenticatedUser, Correlation(correlation_id):
+Correlation, body: Result<Json<CreateLoanRequest>, JsonRejection>)` (unwrapping `let Json(request)
+= body?;`) when the handler logs with the correlation id.
+
+Related Extractors: AuthenticatedUser reads the Principal extension of auth_middleware the same way,
+and PathUserId reads the path.
+
+Fields Overview: 0: CorrelationId, the operation's correlation id.
+
+Generics: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct Correlation(pub CorrelationId);
+
+/*
+Purpose: Trait impl of FromRequestParts that makes Correlation an axum extractor: it looks up the
+CorrelationId that correlation_id_middleware inserted into the request and returns it wrapped in
+this extractor type. Because the middleware always runs first, the lookup only fails when the
+router was assembled without that middleware; that case is reported as
+ApiError::InternalServerError (500), a server fault rather than a client error.
+
+Implementation Type: Trait impl: FromRequestParts - implements the axum extractor trait re-exported
+by shared_web_presentation; the trait declares from_request_parts as returning impl Future + Send
+(RPITIT), so the impl writes a native async fn, without async-trait.
+
+Extraction Method: (1) parts.extensions.get::<CorrelationId>(); (2) clone the id out; (3)
+Ok(Self(correlation_id)), or Err(ApiError::InternalServerError) when the extension is missing.
+
+Validation Logic: None beyond presence; the middleware already chose or minted the id.
+
+Error Handling: A missing extension becomes ApiError::InternalServerError through ok_or; there is no
+field error, because the client supplied nothing here.
+
+Helper Methods: None
+
+Type Conversions: None: the kernel type is used as it is.
+
+Associated Types: type Rejection = ApiError.
+
+Testing Support: Parts with and without the extension; assert the id or
+ApiError::InternalServerError.
+
+Thread Safety: Reads the borrowed extensions only; no shared state.
+
+Generics: S: the router state type; the extractor does not read it.
+
+Trait Bounds: S: Send + Sync, which FromRequestParts<S> requires so that the returned future is
+Send.
+
+Usage Example: `async fn get_loan(user: AuthenticatedUser, Correlation(correlation_id):
+Correlation, PathLoanId(loan_id): PathLoanId) -> Result<Json<ApiResponse<LoanResponse>>, ApiError>`
+scopes the lookup to user.user_id() (L-138) and can log the correlation id with every line it
+writes.
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl<S> FromRequestParts<S> for Correlation
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        // The middleware stored the kernel's CorrelationId; nothing is parsed here
+        let correlation_id = parts
+            .extensions
+            .get::<CorrelationId>()
+            .cloned()
+            .ok_or(ApiError::InternalServerError)?;
+
+        Ok(Self(correlation_id))
+    }
+}
+"""

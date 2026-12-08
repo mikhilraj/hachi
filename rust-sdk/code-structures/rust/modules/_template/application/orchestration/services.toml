@@ -1,0 +1,1290 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "services"
+layer = "application"
+description = "Application services coordinating use cases (ExecuteDeviceStepApplicationService's device-step executor, RunCirculationApplicationService's inner observe-decide-act loop, the decision cascade, the flush loop, the handshake) and the dyn-compatible {Resource}Facade companion the presentation crate holds"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# Two file patterns per crate, both re-exported from orchestration/services/mod.rs:
+#   orchestration/services/{service_name}_service.rs ->
+#       {UseCase}ApplicationService (the generic service)
+#   orchestration/services/{resource}_facade.rs ->
+#       trait {Resource}Facade + impl {Resource}Facade for {UseCase}ApplicationService
+# The facade is the dyn-compatible companion of the FFI seam; everywhere else
+# the service is used through generics.
+name_pattern = "{UseCase}ApplicationService"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({dependencies}) -> Self"
+description = "Stores the dependencies the composition root chose; it performs no I/O and cannot fail"
+
+[[methods.common]]
+name = "run"
+visibility = "pub"
+signature = "pub async fn run<B>(&self, run: &mut CirculationRun, scope: &RouteScope, build_request: &B) -> Result<RunStatusDto, ApplicationError> where B: Fn(&StepContext, &CirculationRun) -> Result<DecisionRequest, ApplicationError> + Sync"
+description = "The inner observe-decide-act loop: observes, asks policy then the verified route then decision, executes an allowed action, records the step and ends on a terminal status"
+
+[[methods.common]]
+name = "execute"
+visibility = "pub"
+signature = "pub async fn execute(&self, command: ExecuteDeviceStepCommand) -> Result<DeviceStepResultDto, ApplicationError>"
+description = "ExecuteDeviceStepApplicationService: admission, at-most-once, route verification, replay/divergence, decide fallback, slot extraction and the one redacted result"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "generics"
+note = """
+Generics instead of Arc<dyn Trait> inside the application layer: every port
+and stage contract is a type parameter, so the compiler monomorphizes and
+inlines the calls. The one dyn-compatible seam is the {Resource}Facade trait,
+because a #[derive(uniffi::Object)] type cannot be generic and a presentation crate
+may not name the infrastructure types that instantiate a service.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Errors: services return the crate's ApplicationError; domain errors,
+# RepositoryError, contract errors and ValidationError convert with ?.
+# The loop reads the ONE BoxFuture alias from shared_kernel_domain in the facade file;
+# the sdk declares no alias of its own.
+[imports]
+std = ["std::sync::Arc"]
+external = ["shared_kernel_domain::{BoxFuture, Clock, LoanId}", "shared_api_domain::StepOutcome", "shared_common_domain::{RunId, RunStatus}", "shared_step_domain::{PlaceholderMap, PolicyService, PolicyVerdict, RouteService, DecisionService, StepBudget, StepContext}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use circulation_application::..., use circulation_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/application/orchestration/services/"
+use_comment_structure = true
+
+# ============================================================
+# FACADE (the dyn-compatible companion)
+# ============================================================
+[facade]
+trait = "{Resource}Facade"
+file_pattern = "{resource}_facade.rs"
+visibility = "pub"
+bounds = "Send + Sync"
+methods = [
+    "start_run(&self, command: StartRunCommand)",
+    "approve_step(&self, command: DecideApprovalCommand)",
+    "deny_step(&self, command: DecideApprovalCommand)",
+    "answer_user(&self, command: AnswerUserCommand)",
+    "cancel_run(&self, command: CancelRunCommand)",
+    "push_notification(&self, command: PushNotificationCommand)",
+    "run_status(&self, query: GetRunStatusQuery)",
+    "task_plan(&self, loan_id: LoanId)",
+    "refresh_plan(&self, loan_id: LoanId)",
+    "execute_device_step(&self, command: ExecuteDeviceStepCommand)",
+    "cancel_device_step(&self, command: CancelDeviceStepCommand)",
+]
+returns = "every method returns shared_kernel_domain::BoxFuture<'_, Result<T, ApplicationError>>: the read and mutation methods answer their DTO (DeviceStepResultDto for execute_device_step), and cancel_run, cancel_device_step and push_notification answer (), because even the local cache read cannot answer synchronously inside the sync budget"
+blanket_impl = "impl<T> {Resource}Facade for T where T: {Resource}UseCases + Send + Sync; each method forwards with Box::pin(<T as {Resource}UseCases>::method(self, ..))"
+why = "A #[derive(uniffi::Object)] type cannot be generic, RPITIT traits are not dyn-compatible, and a presentation crate may not name the infrastructure types that instantiate a generic service. The facade is the one sanctioned dyn seam (async-patterns.toml [when_dyn_is_needed])."
+note = "The trait uses the kernel's BoxFuture alias; no SDK-local alias is declared. The blanket impl means a service implements {Resource}UseCases once and every presentation object can hold Arc<dyn {Resource}Facade>."
+
+# ============================================================
+# DEPTH: DECISION ORDER AND BUDGET
+# ============================================================
+[service_rules]
+decision_order = "PolicyService -> RouteService -> DecisionService. A policy Block ends the step as PolicyBlocked; a RequireApproval parks the run in AwaitingApproval; a route match replays without the backend; only the decision tier may call PATH_STEPS_DECIDE, with the optional grid image."
+budget = "StepBudget is consumed once per finished step; the loop stops before an iteration when the budget is exhausted and ends the run as BudgetExhausted, so a looping screen cannot run the battery down."
+vision = "The vision step runs under spawn_blocking before the backend tier, and only when the screen needs the grid; the resulting GridImageDto is attached to DecisionRequestDto.grid_image."
+retries = "A retryable backend failure (DecisionError::Unavailable, GatewayError::Unavailable) is retried with the same correlation id; a terminal one ends the run."
+
+# ============================================================
+# DEVICE-STEP EXECUTOR
+# ============================================================
+[device_step]
+admission = "Before the first screen read: ConsentService (MemberCardScan and LoanHistory), DeviceStepPermittedSpecification, the budget and the deadline. An unknown kind or an unadmitted kind returns DeviceStepOutcome::Abandoned without an action"
+at_most_once = "Record (step_id, attempt) in CirculationRunRepository before the first action. The same attempt delivered again re-posts the stored result and performs nothing; a new attempt is a new record"
+verification = "RouteVerifier::verify runs before the route is stored; on RouteRejection the executor continues on the decide path with RouteVerdict::Rejected. The stored ReceivedRoute is deleted at step end, task end, expiry and wipe"
+replay = "RouteService::next_step(scope, position, observed) answers only the verified route's next step. Before its action, RouteEntryMatchesScreenSpecification compares the step's expect with the observed fingerprint; the first mismatch becomes RouteVerdict::Diverged { at } and the same screen goes to the decide path"
+fallback = "No route, a rejected route or a diverged route uses the unchanged decide path: cache, classifier, optional grid, DecisionGateway::decide_step. StepObjective is redacted and passed only as DecideStepRequest.objective"
+offline = "A held, verified route may finish offline while every action stays on it and policy answers Allow. A RequireApproval parks the step; the decide path needs the backend; the result is queued as UploadKind::DeviceStepResult"
+stop = "Stop at the success hint, Done, min(budget.max_actions, run budget), the deadline, DeviceStepCancelled, RouteRevoked, PolicyBlocked or a denied approval. No new plan is ever made on the device"
+slots = "For ExtractFromApp, SlotExtractionService runs PriceSlotReader, EtaSlotReader and LabelSlotReader over the final redacted outline; each answers Option<ExtractedValue>, a secret-class field is skipped, and the list is bounded by MAX_EXTRACTED_VALUES"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/circulation/application/src/orchestration/services/run_circulation_application_service.rs
+//
+// The service is generic over its ports and stage contracts. The facade file
+// beside it (circulation_facade.rs) is the one dyn-compatible form the presentation
+// crate holds.
+
+use shared_common_domain::RunStatus;
+use shared_kernel_domain::Clock;
+use shared_step_domain::{
+    DecisionService, PolicyService, PolicyVerdict, RouteService, StepContext,
+};
+use circulation_domain::interfaces::technical_contracts::{ActionExecutor, ScreenSource};
+use circulation_domain::models::aggregates::CirculationRun;
+use shared_step_domain::interfaces::technical_contracts::RunObserver;
+
+use crate::dtos::RunStatusDto;
+use crate::errors::ApplicationError;
+
+/*
+Purpose: RunCirculationApplicationService is the circulation module's use-case orchestrator: it runs
+one
+device run's observe-decide-act loop, in the order PolicyService -> RouteService -> DecisionService,
+consumes the run's StepBudget once per finished step, executes an allowed action through
+ActionExecutor, reports each step through RunObserver and ends the run on a terminal status. It
+owns the only loop and the only cascade order in the SDK; no handler re-implements either. It is
+generic over its ports so the wiring monomorphizes every call, and the CirculationFacade blanket
+impl
+gives the presentation crate one dyn-compatible handle over it.
+
+Use Case Responsibilities:
+- Observe the screen through ScreenSource after the settle delay
+- Ask policy for a verdict; a Block ends the step, an approval parks the run
+- Replay a matching route through RouteService, or ask DecisionService for a decision
+- Execute an allowed action and record the step on CirculationRun
+- Report each step and the run's end through RunObserver
+- Stop at the budget and end the run as BudgetExhausted
+
+Domain Coordination: Works on CirculationRun only, through its methods. The loop never sets an
+aggregate field; record_step consumes the budget and transition enforces the lifecycle. A run
+that reaches Done, Failed or Cancelled publishes RunFinishedEvent and returns.
+
+Infrastructure Dependencies:
+- `screen: S where S: ScreenSource`: the device read port
+- `executor: A where A: ActionExecutor`: the device write port
+- `policy: P where P: PolicyService`: the deterministic policy stage
+- `routes: R where R: RouteService`: the route replay stage
+- `decisions: D where D: DecisionService`: the decision cascade
+- `observer: O where O: RunObserver`: the report-only run observer
+- `clock: C where C: Clock`: the timestamp source
+
+Workflow Description: (1) Check the budget; when exhausted, end the run. (2) Read the screen.
+(3) Evaluate the candidate action through policy. (4) On Block, report PolicyBlocked and finish
+the step. (5) On RequireApproval, transition to AwaitingApproval and stop. (6) On Allow, ask the
+route stage; a hit replays, a miss asks the decision stage. (7) Execute the action, record the
+step, report it and loop. Every failure returns early through ?.
+
+Transaction Management: N/A - no transaction here: each repository call is its own unit of work,
+and the run's save happens after the step is recorded.
+
+Error Handling: Every method returns Result<_, ApplicationError>. A device failure maps to Device,
+a policy block is a report not an error, a budget end is BudgetExhausted and a decision failure
+maps through DecisionError. Nothing is logged with user content: only the allow-listed fields.
+
+Input Validation: N/A - the commands and queries were validated at the presentation edge; the
+service
+checks the budget and the run status, which are its own state.
+
+Output Transformation: Returns RunStatusDto for the run's state and reports StepOutcome for each
+step; no aggregate leaves the crate.
+
+Thread Safety: Holds no mutable state; every method takes &self and a &mut CirculationRun it is
+given.
+It is Send + Sync when its type parameters are, so the wiring can share one instance behind an Arc.
+
+Testing Support: Every dependency is a type parameter, so tests build the service with scripted
+doubles: a screen source returning fixture trees, an executor recording actions, a fixed policy
+and a fake decision service. Tests assert the decision order, the budget end and the approval park.
+
+Usage Context:
+- src/wiring/circulation_wiring.rs builds one instance and erases it to Arc<dyn CirculationFacade>
+- CirculationFacade's methods delegate every command to this service
+
+Generics: S: ScreenSource, A: ActionExecutor, P: PolicyService, R: RouteService,
+D: DecisionService, O: RunObserver, C: Clock
+
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct RunCirculationApplicationService<S, A, P, R, D, O, C>
+where
+    S: ScreenSource,
+    A: ActionExecutor,
+    P: PolicyService,
+    R: RouteService,
+    D: DecisionService,
+    O: RunObserver,
+    C: Clock,
+{
+    /// The device read port
+    screen: S,
+
+    /// The device write port
+    executor: A,
+
+    /// The deterministic policy stage
+    policy: P,
+
+    /// The route replay stage
+    routes: R,
+
+    /// The decision cascade
+    decisions: D,
+
+    /// The report-only run observer
+    observer: O,
+
+    /// The timestamp source
+    clock: C,
+}
+
+/*
+Purpose: Inherent impl of RunCirculationApplicationService holding its constructor and the run loop.
+The loop is the one place the decision order and the budget are enforced; the facade forwards
+start_run, approve_step, deny_step, answer_user, cancel_run, push_notification and run_status to
+the use-case methods below.
+
+Use Case Orchestration:
+- Start: build or load the CirculationRun, then run the loop
+- Loop: observe -> policy -> route -> decision -> execute -> record -> report
+- Approval: park on RequireApproval and resume after DecideApprovalHandler
+- End: transition to the terminal status and report RunFinished
+
+Implementation Details: Every dependency is a field with a generic type, so calls are statically
+dispatched and tests can substitute doubles. The where clause repeats the struct's bounds. The
+loop checks the budget before each iteration, so an exhausted run never reads the screen.
+
+Error Handling: Methods return Result<_, ApplicationError>; a device failure is Device, a policy
+block is a report, and a decision failure maps through DecisionError.
+
+Methods Overview:
+`new()`: stores the seven dependencies
+`run()`: runs the loop until a terminal status or an error
+`resume()`: continues a AwaitingApproval run after the decision arrives
+
+Generics: Same parameters and bounds as the struct.
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl<S, A, P, R, D, O, C> RunCirculationApplicationService<S, A, P, R, D, O, C>
+where
+    S: ScreenSource,
+    A: ActionExecutor,
+    P: PolicyService,
+    R: RouteService,
+    D: DecisionService,
+    O: RunObserver,
+    C: Clock,
+{
+    /*
+    Purpose: Stores the seven dependencies the composition root chose. It performs no I/O and no
+    validation; the wiring has already built every concrete port and stage.
+
+    Parameters:
+    - `screen, executor, policy, routes, decisions, observer, clock`: the seven dependencies
+
+    Returns: Self
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(
+        screen: S,
+        executor: A,
+        policy: P,
+        routes: R,
+        decisions: D,
+        observer: O,
+        clock: C,
+    ) -> Self {
+        Self {
+            screen,
+            executor,
+            policy,
+            routes,
+            decisions,
+            observer,
+            clock,
+        }
+    }
+
+    /*
+    Purpose: Runs the observe-decide-act loop for one run. It checks the budget before each
+    iteration, observes the screen, asks policy for a verdict, then route and decision, executes
+    an allowed action, records the step and reports it. A terminal status ends the loop; an
+    approval parks the run; an exhausted budget ends it as BudgetExhausted.
+
+    Parameters:
+    - `run: &mut CirculationRun`: the run to advance
+    - `scope`: the task and plan step that own the route
+    - `build_request`: builds the decision input for the observed screen
+
+    Returns:
+    Ok(RunStatusDto) with the run's final status, or Err(ApplicationError) for a device, domain
+    or decision failure. A policy block is reported as a step outcome, not an error.
+
+    Error Handling: A device error maps to Device; a decision failure maps through DecisionError;
+    an exhausted budget returns BudgetExhausted after the run is transitioned.
+
+    Side Effects: Reads the screen, may execute one action per iteration, saves the run and
+    reports each step.
+
+    Performance: Bounded by the budget, the tree caps and DECISION_TIMEOUT_MS; the vision step
+    runs under spawn_blocking.
+
+    Thread Safety: Takes &self and &mut CirculationRun; the run is not shared while the loop holds
+    it.
+
+    Testing Support: Scripted doubles assert the order, the budget end and the approval park.
+
+    Visibility: pub - the facade and the run handlers call it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn run<B>(
+        &self,
+        run: &mut CirculationRun,
+        scope: &shared_step_domain::models::value_objects::RouteScope,
+        build_request: &B,
+    ) -> Result<RunStatusDto, ApplicationError>
+    where B: Fn(&StepContext, &CirculationRun)
+        -> Result<shared_step_domain::models::value_objects::DecisionRequest, ApplicationError>
+        + Sync,
+    {
+        loop {
+            if run.status() != RunStatus::Running {
+                return Ok(RunStatusDto::from_run(run));
+            }
+            if run.budget().exhausted() {
+                run.transition(RunStatus::Failed, self.clock.now())?;
+                return Err(ApplicationError::BudgetExhausted);
+            }
+
+            let snapshot = self.screen.read_screen()?;
+            let step_index = run
+                .current_step()
+                .map(|index| index.next())
+                .unwrap_or_default();
+            let context = StepContext::new(run.run_id(), step_index, snapshot);
+            let route = self
+                .routes
+                .next_step(scope, step_index.as_u32(), &context.screen().fingerprint())
+                .await
+                .map_err(|_| ApplicationError::Unavailable)?;
+            let action = if let Some(step) = route {
+                Some(step.action().clone())
+            } else {
+                let request = build_request(&context, run)?;
+                self.decisions.decide(&request).await?.action().cloned()
+            };
+            let Some(action) = action else {
+                run.transition(RunStatus::Done, self.clock.now())?;
+                return Ok(RunStatusDto::from_run(run));
+            };
+            let candidate = shared_actions_domain::models::aggregates::ResolvedAction::on_screen(
+                action, context.screen()).ok_or(ApplicationError::Device)?;
+
+            match self.policy.evaluate(&candidate, &context) {
+                PolicyVerdict::Block { .. } => {
+                    let outcome = shared_api_domain::StepOutcome::PolicyBlocked;
+                    run.record_step(context.step_index(), outcome, self.clock.now())?;
+                    self.observer.on_step_finished(run.run_id(), context.step_index(), outcome);
+                }
+                PolicyVerdict::RequireApproval { .. } => {
+                    run.transition(RunStatus::AwaitingApproval, self.clock.now())?;
+                    return Ok(RunStatusDto::from_run(run));
+                }
+                PolicyVerdict::Allow => {
+                    let outcome = self.executor.perform(&candidate)?;
+                    run.record_step(
+                        context.step_index(),
+                        outcome.to_step_outcome(),
+                        self.clock.now(),
+                    )?;
+                    self.observer.on_step_finished(
+                        run.run_id(),
+                        context.step_index(),
+                        outcome.to_step_outcome(),
+                    );
+                }
+            }
+        }
+    }
+
+    /*
+    Purpose: Continues a run parked in AwaitingApproval after DecideApprovalHandler sent the
+    decision and transitioned the run back to Running. It re-enters the same loop; the approved
+    action is the next decision's, not a stored one.
+
+    Parameters:
+    - `run: &mut CirculationRun`: the resumed run
+    - `scope` and `build_request`: the same route scope and request builder as run()
+
+    Returns: As run().
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn resume<B>(
+        &self,
+        run: &mut CirculationRun,
+        scope: &shared_step_domain::models::value_objects::RouteScope,
+        build_request: &B,
+    ) -> Result<RunStatusDto, ApplicationError>
+    where B: Fn(&StepContext, &CirculationRun)
+        -> Result<shared_step_domain::models::value_objects::DecisionRequest, ApplicationError>
+        + Sync,
+    {
+        self.run(run, scope, build_request).await
+    }
+}
+
+// crates/circulation/application/src/orchestration/services/circulation_facade.rs
+
+use std::future::Future;
+use std::sync::Arc;
+
+use shared_kernel_domain::{BoxFuture, LoanId};
+
+use crate::dtos::{ApprovalDto, DeviceStepResultDto, PlanProgressDto, RunStatusDto};
+use crate::errors::ApplicationError;
+use crate::messages::commands::{
+    AnswerUserCommand, CancelDeviceStepCommand, CancelRunCommand, DecideApprovalCommand,
+    ExecuteDeviceStepCommand, PushNotificationCommand, StartRunCommand,
+};
+use crate::messages::queries::GetRunStatusQuery;
+
+/*
+Purpose: CirculationFacade is the dyn-compatible companion of the agent application service: the
+presentation crate's CirculationApi holds Arc<dyn CirculationFacade> and calls one method per
+CirculationApi export,
+while the generic RunCirculationApplicationService stays monomorphized inside the crate. Every
+method
+returns the kernel's BoxFuture alias, so the trait is object-safe; the sdk declares no alias of
+its own. A blanket impl over CirculationUseCases means a service implements the RPITIT trait once
+and
+becomes a facade automatically.
+
+Why dyn here:
+- A #[derive(uniffi::Object)] type cannot be generic
+- An RPITIT trait is not dyn-compatible
+- A presentation crate may not name the infrastructure types that instantiate the service
+
+Methods Overview:
+`start_run()`: begins a run for a task
+`approve_step()` / `deny_step()`: send the one approval decision
+`answer_user()`: answers a device run's question
+`cancel_run()`: cancels one run
+`push_notification()`: observes one host notification
+`run_status()`: reads one run's state
+`task_plan()` / `refresh_plan()`: reads or refreshes one loan's plan progress
+`execute_device_step()` / `cancel_device_step()`: runs or cancels one device step
+
+Generics: None on the trait; the blanket impl is generic over T: CirculationUseCases
+Lifetimes: Every method borrows self for the returned BoxFuture.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait CirculationFacade: Send + Sync {
+    /// Starts a run for a task and returns its initial status.
+    fn start_run<'a>(
+        &'a self,
+        command: StartRunCommand,
+    ) -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>;
+
+    /// Sends an approval decision and returns the decided approval.
+    fn approve_step<'a>(
+        &'a self,
+        command: DecideApprovalCommand,
+    ) -> BoxFuture<'a, Result<ApprovalDto, ApplicationError>>;
+
+    /// Sends a denial and returns the decided approval.
+    fn deny_step<'a>(
+        &'a self,
+        command: DecideApprovalCommand,
+    ) -> BoxFuture<'a, Result<ApprovalDto, ApplicationError>>;
+
+    /// Answers a device run's question.
+    fn answer_user<'a>(
+        &'a self,
+        command: AnswerUserCommand,
+    ) -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>;
+
+    /// Cancels one run; the run-finished event carries the new status.
+    fn cancel_run<'a>(
+        &'a self,
+        command: CancelRunCommand,
+    ) -> BoxFuture<'a, Result<(), ApplicationError>>;
+
+    /// Observes one pushed notification.
+    fn push_notification<'a>(
+        &'a self,
+        command: PushNotificationCommand,
+    ) -> BoxFuture<'a, Result<(), ApplicationError>>;
+
+    /// Reads one run's status.
+    fn run_status<'a>(
+        &'a self,
+        query: GetRunStatusQuery,
+    ) -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>;
+
+    /// Reads the cached plan progress for one loan; no gateway call.
+    fn task_plan<'a>(
+        &'a self,
+        loan_id: LoanId,
+    ) -> BoxFuture<'a, Result<PlanProgressDto, ApplicationError>>;
+
+    /// Refreshes the plan progress for one loan over PATH_TASK_PLAN.
+    fn refresh_plan<'a>(
+        &'a self,
+        loan_id: LoanId,
+    ) -> BoxFuture<'a, Result<PlanProgressDto, ApplicationError>>;
+
+    /// Runs one device step; the result is the redacted step outcome.
+    fn execute_device_step<'a>(
+        &'a self,
+        command: ExecuteDeviceStepCommand,
+    ) -> BoxFuture<'a, Result<DeviceStepResultDto, ApplicationError>>;
+
+    /// Cancels one device step; the step result event carries the outcome.
+    fn cancel_device_step<'a>(
+        &'a self,
+        command: CancelDeviceStepCommand,
+    ) -> BoxFuture<'a, Result<(), ApplicationError>>;
+}
+
+/// The RPITIT use-case trait a service implements once; the blanket impl below makes it a facade.
+/// The wiring may implement it on the no-logic CirculationFacadeService that holds
+/// RunCirculationApplicationService, ExecuteDeviceStepApplicationService and
+/// PlanApplicationService.
+pub trait CirculationUseCases: Send + Sync {
+    /// Begins a run.
+    fn start_run(
+        &self,
+        command: StartRunCommand,
+    ) -> impl Future<Output = Result<RunStatusDto, ApplicationError>> + Send;
+
+    /// Sends an approval decision.
+    fn approve_step(
+        &self,
+        command: DecideApprovalCommand,
+    ) -> impl Future<Output = Result<ApprovalDto, ApplicationError>> + Send;
+
+    /// Sends a denial.
+    fn deny_step(
+        &self,
+        command: DecideApprovalCommand,
+    ) -> impl Future<Output = Result<ApprovalDto, ApplicationError>> + Send;
+
+    /// Answers a device run's question.
+    fn answer_user(
+        &self,
+        command: AnswerUserCommand,
+    ) -> impl Future<Output = Result<RunStatusDto, ApplicationError>> + Send;
+
+    /// Cancels one run; the run-finished event carries the new status.
+    fn cancel_run(
+        &self,
+        command: CancelRunCommand,
+    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+
+    /// Observes one pushed notification.
+    fn push_notification(
+        &self,
+        command: PushNotificationCommand,
+    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+
+    /// Reads a run's status.
+    fn run_status(
+        &self,
+        query: GetRunStatusQuery,
+    ) -> impl Future<Output = Result<RunStatusDto, ApplicationError>> + Send;
+
+    /// Reads the cached plan progress for one loan.
+    fn task_plan(
+        &self,
+        loan_id: LoanId,
+    ) -> impl Future<Output = Result<PlanProgressDto, ApplicationError>> + Send;
+
+    /// Refreshes the plan progress for one loan.
+    fn refresh_plan(
+        &self,
+        loan_id: LoanId,
+    ) -> impl Future<Output = Result<PlanProgressDto, ApplicationError>> + Send;
+
+    /// Runs one device step.
+    fn execute_device_step(
+        &self,
+        command: ExecuteDeviceStepCommand,
+    ) -> impl Future<Output = Result<DeviceStepResultDto, ApplicationError>> + Send;
+
+    /// Cancels one device step.
+    fn cancel_device_step(
+        &self,
+        command: CancelDeviceStepCommand,
+    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+}
+
+impl<T> CirculationFacade for T
+where
+    T: CirculationUseCases + Send + Sync,
+{
+    /// Forwards to the use-case trait; the fully qualified call avoids recursing into the facade.
+    fn start_run<'a>(
+        &'a self,
+        command: StartRunCommand,
+    ) -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::start_run(self, command))
+    }
+
+    /// Forwards to the use-case trait.
+    fn run_status<'a>(
+        &'a self,
+        query: GetRunStatusQuery,
+    ) -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::run_status(self, query))
+    }
+
+    /// Forwards to the use-case trait.
+    fn task_plan<'a>(
+        &'a self,
+        loan_id: LoanId,
+    ) -> BoxFuture<'a, Result<PlanProgressDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::task_plan(self, loan_id))
+    }
+
+    /// Forwards to the use-case trait.
+    fn refresh_plan<'a>(
+        &'a self,
+        loan_id: LoanId,
+    ) -> BoxFuture<'a, Result<PlanProgressDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::refresh_plan(self, loan_id))
+    }
+
+    /// Forwards to the use-case trait.
+    fn execute_device_step<'a>(
+        &'a self,
+        command: ExecuteDeviceStepCommand,
+    ) -> BoxFuture<'a, Result<DeviceStepResultDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::execute_device_step(self, command))
+    }
+
+    /// Forwards to the use-case trait.
+    fn cancel_device_step<'a>(
+        &'a self,
+        command: CancelDeviceStepCommand,
+    ) -> BoxFuture<'a, Result<(), ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::cancel_device_step(self, command))
+    }
+
+    /// Forwards to the use-case trait.
+    fn approve_step<'a>(
+        &'a self,
+        command: DecideApprovalCommand,
+    ) -> BoxFuture<'a, Result<ApprovalDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::approve_step(self, command))
+    }
+
+    /// Forwards to the use-case trait.
+    fn deny_step<'a>(
+        &'a self,
+        command: DecideApprovalCommand,
+    ) -> BoxFuture<'a, Result<ApprovalDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::deny_step(self, command))
+    }
+
+    /// Forwards to the use-case trait.
+    fn answer_user<'a>(
+        &'a self,
+        command: AnswerUserCommand,
+    ) -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::answer_user(self, command))
+    }
+
+    /// Forwards to the use-case trait.
+    fn cancel_run<'a>(
+        &'a self,
+        command: CancelRunCommand,
+    ) -> BoxFuture<'a, Result<(), ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::cancel_run(self, command))
+    }
+
+    /// Forwards to the use-case trait.
+    fn push_notification<'a>(
+        &'a self,
+        command: PushNotificationCommand,
+    ) -> BoxFuture<'a, Result<(), ApplicationError>> {
+        Box::pin(<T as CirculationUseCases>::push_notification(self, command))
+    }
+}
+
+/// The wiring erases the concrete service to the one dyn handle the presentation object holds.
+pub fn erase_circulation_facade<T>(service: T) -> Arc<dyn CirculationFacade>
+where
+    T: CirculationUseCases + Send + Sync + 'static,
+{
+    Arc::new(service)
+}
+"""
+# ============================================================
+# EXAMPLES: THE REPLAY, FLUSH AND RUN-FACTORY SERVICES
+# ============================================================
+[examples.replay_and_flush_services]
+example = """
+// crates/catalogue/application/src/orchestration/services/replay_route_application_service.rs
+
+/// The catalogue route service used by the replay stage.
+pub type ReplayRouteApplicationService<R> =
+    super::received_route_application_service::ReceivedRouteApplicationService<R>;
+
+// crates/replication/application/src/orchestration/services/flush_queue_application_service.rs
+use shared_kernel_domain::Clock;
+use shared_gateway_domain::interfaces::technical_contracts::ReportGateway;
+use replication_domain::interfaces::repositories::UploadQueueRepository;
+use crate::errors::ApplicationError;
+
+/*
+Purpose: FlushQueueApplicationService is the flush use case the upload actor drives: it drains
+the offline queue by priority once, sends each row through its one gateway port and answers the
+highest stored attempt count after the flush. The actor owns only the timing; the use case owns
+the upload logic.
+
+Methods:
+- `flush_once`: flushes one eligible row and returns the delivered row's attempt count
+
+Business Implications:
+- One flush sends one row per attempt, with the stored idempotency key
+- A critical row is never skipped for a normal one
+
+Usage Context:
+- UploadFlushActor, which calls it once per eligible wake
+- The replication wiring, which builds the concrete service
+
+Methods Overview:
+`flush_once()`: drains one eligible row
+
+Generics: None
+Lifetimes: The returned future borrows self.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// Concrete application service draining one eligible offline-queue row per call.
+pub struct FlushQueueApplicationService<Q, G, C> {
+    /// The offline upload queue repository
+    queue: Q,
+
+    /// The gateway port used to deliver queued uploads
+    gateway: G,
+
+    /// The kernel clock
+    clock: C,
+}
+
+impl<Q, G, C> FlushQueueApplicationService<Q, G, C>
+where
+    Q: UploadQueueRepository,
+    G: ReportGateway,
+    C: Clock,
+{
+    /// Creates the service from its injected ports.
+    pub fn new(queue: Q, gateway: G, clock: C) -> Self {
+        Self {
+            queue,
+            gateway,
+            clock,
+        }
+    }
+
+    /// Flushes one eligible row and returns the delivered row's attempt count, or None when empty.
+    pub async fn flush_once(&self) -> Result<Option<u32>, ApplicationError> {
+        let Some(row) = self.queue.next_due(self.clock.now()).await
+            .map_err(|_| ApplicationError::Unavailable)? else {
+            return Ok(None);
+        };
+        self.gateway.deliver(&row).await?;
+        self.queue.mark_sent(row.id(), self.clock.now()).await
+            .map_err(|_| ApplicationError::Unavailable)?;
+        Ok(Some(row.attempts()))
+    }
+}
+
+
+"""
+
+# ============================================================
+# EXAMPLES: PURE POLICY STAGE APPLICATION SERVICE
+# ============================================================
+[examples.evaluate_action_application_service]
+example = """
+// crates/rules/application/src/orchestration/services/evaluate_action_application_service.rs
+//
+// The application service applies the two [api] specifications and the
+// device-only spec. It never redefines them and never calls a model.
+
+use shared_api_domain::{
+    ActionPermittedSpecification, ApprovalRequiredSpecification,
+};
+
+use rules_domain::specifications::no_capture_on_secret_screen_specification::{
+    NoCaptureOnSecretScreenSpecification,
+};
+use shared_actions_domain::models::aggregates::ResolvedAction;
+use shared_step_domain::{PolicyReason, PolicyVerdict, StepContext};
+
+/*
+Purpose: EvaluateActionApplicationService is the one implementation of the PolicyService stage.
+It applies the imported [api] ActionPermittedSpecification (never type into a secret field
+class; never tap the final-confirmation class without an approval) and
+ApprovalRequiredSpecification (a money-moving, outbound-message or call-placing kind ->
+RequireApproval), and
+the device-only NoCaptureOnSecretScreenSpecification for a capture. The service is pure: it reads
+the
+resolved action, the current screen and the step context, and returns a verdict. It owns no
+repository, no gateway and no owner crate, because a money-safety rule may never depend on one.
+
+Evaluation Order:
+1. The [api] ActionPermittedSpecification: a refused action is a Block with its reason
+2. NoCaptureOnSecretScreenSpecification: a capture on a secret or payment screen is a Block
+3. ApprovalRequiredSpecification: a money, purchase, message or call action is RequireApproval
+4. Otherwise Allow
+
+Business Implications:
+- The order puts the hard refusal before the approval prompt: a refused field is never asked about
+- The same [api] specifications run on the backend before emission, so the device and the server
+  agree
+- A reply notification is refused until its task holds a granted outbound-message approval
+
+Usage Context:
+- PolicyService::evaluate
+- RunCirculationApplicationService, before every perform
+
+Methods Overview:
+`evaluate()`: returns the verdict for one action and its step context
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvaluateActionApplicationService;
+
+impl EvaluateActionApplicationService {
+    /// Creates the stateless policy stage.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Evaluates one action, applying the [api] specifications and the device-only capture rule.
+    pub fn evaluate(
+        &self,
+        action: &ResolvedAction,
+        context: &StepContext,
+    ) -> PolicyVerdict {
+        let field_class = match action.target() {
+            shared_actions_domain::models::aggregates::ActionTarget::UiNode(node) =>
+                context.screen().field_class(node.id()),
+            _ => context.screen().field_class(context.screen().root()),
+        };
+        if !ActionPermittedSpecification::new().is_satisfied_by(action.action(), field_class) {
+            let reason = if matches!(action.action(), shared_api_domain::Action::SendDueNotice) {
+                // The two-argument check has no grant for a send-notice action.
+                PolicyReason::MissingSendMessageApproval
+            } else if field_class.is_secret() {
+                PolicyReason::SecretFieldOnScreen
+            } else if field_class.is_final_confirmation() {
+                PolicyReason::PaymentConfirmationOnScreen
+            } else {
+                PolicyReason::MissingSendMessageApproval
+            };
+            return PolicyVerdict::Block { reason };
+        }
+
+        let no_capture = NoCaptureOnSecretScreenSpecification::new();
+        if action.is_capture() && !no_capture.is_satisfied_by(context.screen()) {
+            return PolicyVerdict::Block {
+                reason: no_capture
+                    .why_not_satisfied(context.screen())
+                    .unwrap_or(PolicyReason::SecretFieldOnScreen),
+            };
+        }
+
+        let approval = ApprovalRequiredSpecification::new();
+        if let Some(kind) = approval.required_kind(action.action()) {
+            return PolicyVerdict::RequireApproval { kind };
+        }
+
+        PolicyVerdict::Allow
+    }
+}
+
+impl shared_step_domain::interfaces::services::PolicyService for EvaluateActionApplicationService {
+    fn evaluate(&self, action: &ResolvedAction, context: &StepContext) -> PolicyVerdict {
+        EvaluateActionApplicationService::evaluate(self, action, context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_api_domain::{Action, Bounds, ElementId, ElementRole, FieldClass};
+    use shared_api_domain::{ScreenFingerprint, StepIndex};
+    use shared_common_domain::{models::types::identifiers::RunId, UiNodeFlags};
+    use shared_screen_domain::models::{
+        aggregates::ScreenSnapshot, entities::UiNode, types::collections::UiNodeTree,
+    };
+
+    fn context(
+        id: ElementId,
+        class: FieldClass,
+    ) -> Result<StepContext, shared_screen_domain::errors::ScreenSnapshotError> {
+        let mut tree = UiNodeTree::new();
+        tree.add_root(UiNode::new(
+            id, ElementRole::Button, None, Bounds { left: 0, top: 0, right: 1, bottom: 1 },
+            UiNodeFlags::from_bits_truncate(0), Vec::new(),
+        ))?;
+        let screen = ScreenSnapshot::new(
+            tree, id, ScreenFingerprint::from_bytes([0; 32]), [(id, class)].into(), [].into(),
+        );
+        Ok(StepContext::new(RunId::from_bytes([0; 16]), StepIndex::new(0), screen))
+    }
+
+    #[test]
+    fn sending_a_notice_without_a_grant_is_blocked() -> Result<(), Box<dyn std::error::Error>> {
+        let context = context(ElementId::new(7), FieldClass::Unknown)?;
+        let action = ResolvedAction::on_screen(Action::SendDueNotice, context.screen())
+            .ok_or("could not resolve the send notice action")?;
+        assert_eq!(
+            EvaluateActionApplicationService::new().evaluate(&action, &context),
+            PolicyVerdict::Block { reason: PolicyReason::MissingSendMessageApproval },
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn paying_a_fine_on_a_secret_pin_is_blocked() -> Result<(), Box<dyn std::error::Error>> {
+        let target = ElementId::new(7);
+        let context = context(target, FieldClass::SecretPin)?;
+        let action = ResolvedAction::on_screen(Action::PayFine { target }, context.screen())
+            .ok_or("could not resolve the pay fine action")?;
+        assert_eq!(
+            EvaluateActionApplicationService::new().evaluate(&action, &context),
+            PolicyVerdict::Block { reason: PolicyReason::SecretFieldOnScreen },
+        );
+        Ok(())
+    }
+}
+"""
+
+[examples.received_route_service]
+example = """
+// crates/catalogue/application/src/orchestration/services/received_route_application_service.rs
+use shared_api_domain::{RouteStep, ScreenFingerprint};
+use shared_step_domain::interfaces::services::RouteService;
+use shared_step_domain::models::value_objects::RouteScope;
+use catalogue_domain::interfaces::repositories::ReceivedRouteRepository;
+use shared_step_domain::errors::RepositoryError;
+
+/*
+Purpose: ReceivedRouteApplicationService implements the route stage contract over the
+received route repository. It answers the next verified route step for one scope and
+screen. The wiring builds it over the SQLite repository; the loop holds it behind
+RouteService.
+
+Fields:
+- routes: the received route repository
+
+Business Implications:
+- The route tier is the only reader of the received route store
+- The service persists a changed route verdict before returning
+- A store failure is the port's RepositoryError
+
+Usage Context:
+- RunCirculationApplicationService's route tier
+- The circulation wiring, which builds it over the SQLite repository
+
+Methods Overview:
+`new()`: stores the repository
+`next_step()`: answers the next verified route step
+
+Generics: R is the repository the service holds.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct ReceivedRouteApplicationService<R> {
+    /// The received route repository.
+    routes: R,
+}
+
+impl<R> ReceivedRouteApplicationService<R> {
+    /// Stores the repository.
+    pub fn new(routes: R) -> Self {
+        Self { routes }
+    }
+}
+
+impl<R: ReceivedRouteRepository> RouteService for ReceivedRouteApplicationService<R> {
+    async fn next_step(&self, scope: &RouteScope, position: u32, observed: &ScreenFingerprint)
+        -> Result<Option<RouteStep>, RepositoryError> {
+        let found = self.routes.find_for_step(scope).await.map_err(repository_error)?;
+        let Some(mut route) = found else {
+            return Ok(None);
+        };
+        let previous = route.verdict().clone();
+        let step = route.next_matching_step(position, observed);
+        if route.verdict() != &previous {
+            self.routes.save(&route).await.map_err(repository_error)?;
+        }
+        Ok(step)
+    }
+}
+
+fn repository_error(error: catalogue_domain::errors::RepositoryError) -> RepositoryError {
+    match error {
+        catalogue_domain::errors::RepositoryError::NotFound => RepositoryError::NotFound,
+        catalogue_domain::errors::RepositoryError::Conflict => RepositoryError::Conflict,
+        catalogue_domain::errors::RepositoryError::Unavailable => RepositoryError::Unavailable,
+    }
+}
+"""
+
+[examples.redact_outbound_service]
+example = """
+// crates/rules/application/src/orchestration/services/redact_outbound_application_service.rs
+pub use rules_domain::models::value_objects::{ClassifiedSpan, classify_outbound};
+use rules_domain::models::value_objects::Redactor;
+use shared_api_domain::{PiiClass, UntrustedText};
+use shared_step_domain::interfaces::services::RedactionService;
+use shared_step_domain::models::value_objects::{PlaceholderMap, Redaction};
+use std::collections::BTreeMap;
+
+use crate::constants::{MAX_ACTIVE_REDACTION_SCOPES, MAX_REDACTION_SCOPE_BYTES};
+
+pub struct RedactOutboundApplicationService {
+    redactor: Redactor,
+    classify: fn(&str) -> Option<Vec<ClassifiedSpan>>,
+    loans: BTreeMap<String, PlaceholderMap>,
+}
+
+impl Default for RedactOutboundApplicationService {
+    fn default() -> Self { Self::new() }
+}
+
+impl RedactOutboundApplicationService {
+    /// Without a product binding, unclassified input is withheld in full.
+    pub fn new() -> Self { Self::with_classifier(|_| None) }
+
+    /// Native and WASM entry points inject the same reviewed product binding.
+    pub fn with_classifier(classify: fn(&str) -> Option<Vec<ClassifiedSpan>>) -> Self {
+        Self { redactor: Redactor::new(), classify, loans: BTreeMap::new() }
+    }
+
+    pub fn redact(&mut self, text: &str, loan_id: Option<&str>) -> String {
+        let Some(spans) = (self.classify)(text) else {
+            return self.redactor.redact_unclassified(text);
+        };
+        // Require an ordered, complete UTF-8 partition before retaining a single byte.
+        let mut end = 0;
+        for span in &spans {
+            if span.range.start != end
+                || span.range.is_empty()
+                || !text.is_char_boundary(span.range.end)
+            {
+                return self.redactor.redact_unclassified(text);
+            }
+            end = span.range.end;
+        }
+        if end != text.len() { return self.redactor.redact_unclassified(text); }
+
+        let mut output = String::new();
+        for span in spans {
+            let Some(raw) = text.get(span.range) else {
+                return self.redactor.redact_unclassified(text);
+            };
+            match span.class {
+                None => output.push_str(raw),
+                Some(class) if class.is_secret() => output.push_str("<SECRET>"),
+                Some(class) if class.is_task_identifier() => {
+                    let token = self.scope_for_binding(loan_id)
+                        .and_then(|map| map.intern(class, &UntrustedText::new(raw.to_owned())));
+                    if let Some(token) = token { output.push_str(&token.to_string()); }
+                    else { output.push_str("<SECRET>"); }
+                }
+                Some(_) => output.push_str("<SECRET>"),
+            }
+        }
+        output
+    }
+
+    fn scope_for_binding(&mut self, id: Option<&str>) -> Option<&mut PlaceholderMap> {
+        let id = id.filter(|id| !id.is_empty() && id.len() <= MAX_REDACTION_SCOPE_BYTES)?;
+        if self.loans.len() >= MAX_ACTIVE_REDACTION_SCOPES && !self.loans.contains_key(id) {
+            return None;
+        }
+        Some(self.loans.entry(id.to_owned()).or_default())
+    }
+
+    pub fn detokenise(&self, text: &str, loan_id: Option<&str>) -> String {
+        match loan_id.and_then(|id| self.loans.get(id)) {
+            Some(map) => self.redactor.detokenise(text, map),
+            None => text.to_owned(),
+        }
+    }
+
+    pub fn clear(&mut self, loan_id: &str) { self.loans.remove(loan_id); }
+}
+
+impl RedactionService for RedactOutboundApplicationService {
+    fn redact(&self, value: &UntrustedText, class: PiiClass,
+        placeholders: &mut PlaceholderMap) -> Redaction {
+        self.redactor.redact(value, class, placeholders)
+    }
+    fn detokenise(&self, value: &str, placeholders: &PlaceholderMap) -> String {
+        self.redactor.detokenise(value, placeholders)
+    }
+}
+"""

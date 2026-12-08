@@ -1,0 +1,400 @@
+# ============================================================
+# JNI_OnLoad Code Structure
+# ============================================================
+# JNI_OnLoad: the one exported symbol, the RegisterNatives table and the recorded API version.
+# Source: stack/_blueprints/graphics.md section 11.1;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "android"
+layer = "binding"
+description = """
+JNI_OnLoad: the one exported symbol, the RegisterNatives table and the recorded API version.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "function"
+file_pattern = "android-cdylib/src/{lib,jni_onload,factory}.rs and crates/android/presentation/src/exports/{mod,jni_onload,api_version,create,...}.rs"
+primary_export = "JNI_OnLoad"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/binding/_template/android/"
+use_comment_structure = true
+elements = ["module", "struct", "enum", "impl", "function"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §11.1"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/android/jni-boundary.toml",
+  ".code-generation-config/stack/graphics/design-rules/android/session-table.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/android-cdylib/src/lib.rs: crate root declares child modules only (L-148).
+//! The Android composition root: wires vulkan-infrastructure into android-presentation and
+//! exports JNI_OnLoad, the library's one symbol.
+mod factory;
+/// The JNI_OnLoad export.
+pub mod jni_onload;
+
+// graphics/android-cdylib/src/jni_onload.rs: the one exported symbol in lib{project}_graphics.so.
+// android-presentation stays a pure rlib (sole owner of jni); android-cdylib uses pure std C-ABI
+// types at the extern "system" boundary, wires vulkan-infrastructure in src/factory.rs, and
+// delegates JNI registration to android-presentation.
+/// JNI entry point invoked by ART when `lib{project}_graphics.so` is loaded.
+///
+/// # Safety
+/// `vm` must be a valid non-null `JavaVM*` provided by ART for the duration of `JNI_OnLoad`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn JNI_OnLoad(
+    vm: *mut std::ffi::c_void,
+    _reserved: *mut std::ffi::c_void,
+) -> i32 {
+    // SAFETY: ART invokes JNI_OnLoad with a valid non-null JavaVM* for the duration of this call.
+    unsafe {
+        android_presentation::exports::jni_onload::on_load(vm, crate::factory::vulkan_factory)
+    }
+}
+
+// graphics/crates/android/presentation/src/exports/jni_onload.rs: pure rlib registration hook.
+const CLASS: &str = "{project_package_path}/graphics/internal/NativeGraphics";
+
+/// Registers the ten Android natives and installs the session factory.
+///
+/// # Safety
+/// `vm` must be a valid non-null `JavaVM*` provided by ART for the duration of `JNI_OnLoad`.
+pub unsafe fn on_load(vm: *mut std::ffi::c_void, factory: SessionFactory) -> i32 {
+    // JNI_OnLoad is the load hook, not a registered native: the same std::panic::catch_unwind
+    // containment that panic::contain wraps keeps a panic from unwinding across the JNI boundary.
+    let loaded: Result<Result<i32, ()>, Box<dyn std::any::Any + Send>> =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: caller upholds that `vm` is a valid non-null JavaVM* from ART for this call.
+            let vm = unsafe { jni::JavaVM::from_raw(vm.cast::<jni::sys::JavaVM>()) }
+                .map_err(|_| ())?;
+            install_factory(factory);
+            let mut env = vm.get_env().map_err(|_| ())?;
+            // A name or signature NativeGraphics does not declare fails the registration and
+            // leaves its NoSuchMethodError pending: JNI_ERR returns with it, System.loadLibrary
+            // throws it (or, on a VM that does not rethrow, an UnsatisfiedLinkError), and
+            // NativeGraphics.load() maps either LinkageError to Unsupported(MissingLibrary).
+            register_natives(&mut env, CLASS).map_err(|_| ())?;
+            API_VERSION.store(GRAPHICS_API_VERSION, Ordering::Relaxed);
+            Ok(JNI_VERSION_1_6)
+        }));
+    match loaded {
+        Ok(Ok(version)) => version,
+        Ok(Err(())) | Err(_) => JNI_ERR,
+    }
+}
+
+pub(crate) fn register_natives(
+    env: &mut JNIEnv,
+    class: &str,
+) -> Result<(), jni::errors::Error> {
+    let natives = [
+        jni::NativeMethod {
+            name: "nativeApiVersion".into(),
+            sig: "()I".into(),
+            fn_ptr: native_api_version as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeCreate".into(),
+            sig: "(Ljava/lang/String;Z)J".into(),
+            fn_ptr: native_create as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeSurfaceCreated".into(),
+            sig: "(JLandroid/view/Surface;)I".into(),
+            fn_ptr: native_surface_created as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeSurfaceChanged".into(),
+            sig: "(JII)I".into(),
+            fn_ptr: native_surface_changed as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeSurfaceDestroyed".into(),
+            sig: "(J)I".into(),
+            fn_ptr: native_surface_destroyed as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeApplyScene".into(),
+            sig: "(JLjava/nio/ByteBuffer;I)I".into(),
+            fn_ptr: native_apply_scene as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeFrame".into(),
+            sig: "(JJ)I".into(),
+            fn_ptr: native_frame as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeFrameStats".into(),
+            sig: "(J[J)I".into(),
+            fn_ptr: native_frame_stats as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeTrimMemory".into(),
+            sig: "(JI)I".into(),
+            fn_ptr: native_trim_memory as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeDestroy".into(),
+            sig: "(J)V".into(),
+            fn_ptr: native_destroy as *mut c_void,
+        },
+    ];
+    // jni 0.21 names the JNI RegisterNatives call `register_native_methods`.
+    env.register_native_methods(class, &natives)
+}
+
+'''
+
+supporting_types_example = '''
+/*
+# Session table and status codes
+The handle table the registered natives call: GraphicsStatus, the status code each native returns;
+SessionTable, the process-wide slots; Slot, one slot's generation, session and poison state; and
+Session, the opaque session a handle names. A handle is an index plus a generation, never a pointer.
+
+Architecture Layer: presentation
+Bounded Context: android
+
+Properties:
+- `GraphicsStatus`: OK, SURFACE_LOST, DEVICE_LOST, UNSUPPORTED, INVALID_HANDLE, CODEC_MISMATCH,
+  LIMIT_EXCEEDED and PANIC, mapped strictly from `GraphicsApplicationError` and repeated in
+  `GraphicsAbi.kt`
+- `AcquiredWindow`: non-forgeable RAII `ANativeWindow` guard constructible only in `src/window/`
+  from a live `android.view.Surface`
+- `AndroidSessionPort`: Android extension of `SessionPort` accepting `AcquiredWindow` so
+  `graphics-application` never sees raw pointers
+- `SessionFactory`: constructor hook registered by `android-cdylib` returning `Box<dyn
+  AndroidSessionPort>`
+- `SessionHandle`: packed index + generation handle value
+- `SessionTable`: the fixed slots and the checked lookup
+- `Slot`: one slot's generation, optional session and poison flag
+- `Session`: the opaque session the table owns behind `Box<dyn AndroidSessionPort>`
+
+Invariants:
+A lookup checks the index, the generation and the slot state; destroy increments the generation; a
+panic poisons the slot and the next call returns INVALID_HANDLE; `android-presentation` never
+imports
+`CoreError` from `graphics-domain` or `VulkanRenderer` / `VulkanError` from `vulkan-infrastructure`.
+
+Thread Safety:
+The table's one lock guards slot state only; no GPU call is made while it is held.
+`AndroidSessionPort`
+requires `Send` so `SessionTable` (holding `Arc<Mutex<Session>>`) implements `Send` and can live in
+a process-wide `static OnceLock<Mutex<SessionTable>>`.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The status code the seven session natives return (nativeApiVersion returns the version,
+/// nativeCreate a handle and nativeDestroy nothing).
+// reason: variant names mirror the generated GraphicsAbi.kt SCREAMING_SNAKE_CASE ABI constants.
+#[allow(non_camel_case_types)]
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsStatus {
+    /// The call succeeded.
+    OK = 0,
+    /// The surface is lost; the session rebuilds it.
+    SURFACE_LOST = 1,
+    /// The device is lost; the session recreates it once.
+    DEVICE_LOST = 2,
+    /// The device cannot run the stack.
+    UNSUPPORTED = 3,
+    /// A stale, forged, destroyed or poisoned handle.
+    INVALID_HANDLE = 4,
+    /// A malformed scene update.
+    CODEC_MISMATCH = 5,
+    /// A cap would be passed.
+    LIMIT_EXCEEDED = 6,
+    /// A contained panic; the session is poisoned.
+    PANIC = 7,
+}
+
+/// Non-forgeable RAII owner of an acquired `ANativeWindow*`, constructible only inside
+/// `android-presentation/src/window/` from a live `android.view.Surface` via
+/// `ndk::native_window::NativeWindow::from_surface`. Kept alive by `android-cdylib/src/factory.rs`
+/// alongside `VulkanRenderer` for the entire lifetime of `VkSurfaceKHR`.
+pub struct AcquiredWindow {
+    inner: ndk::native_window::NativeWindow,
+}
+
+impl AcquiredWindow {
+    /// Returns the raw `ANativeWindow*` guaranteed valid while this `AcquiredWindow` is alive.
+    pub fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.inner.ptr().as_ptr().cast()
+    }
+}
+
+/// Android-specific extension of `SessionPort` implemented by `android-cdylib/src/factory.rs`:
+/// attaches and detaches a non-forgeable `AcquiredWindow` without passing raw pointers through
+/// `#![forbid(unsafe_code)]` `graphics-application`, and adds `+ Send` so `SessionTable` can live
+/// in a process-wide `static OnceLock<Mutex<SessionTable>>` while platform-neutral `SessionPort`
+/// stays compatible with single-threaded WASM `WebGpuSession`.
+pub trait AndroidSessionPort: SessionPort + Send {
+    /// Builds the surface and swapchain on an acquired window, which the port keeps alive.
+    fn attach_surface(&mut self, window: AcquiredWindow) -> Result<(), GraphicsApplicationError>;
+    /// Destroys the swapchain and surface after vkDeviceWaitIdle and releases the window.
+    fn detach_surface(&mut self) -> Result<(), GraphicsApplicationError>;
+}
+
+/// Factory hook wired by graphics/android-cdylib/ to construct an Android session backed by
+/// VulkanRenderer without android-presentation depending on vulkan-infrastructure (S-65).
+pub type SessionFactory =
+    fn(&str, bool) -> Result<Box<dyn AndroidSessionPort>, GraphicsApplicationError>;
+
+/// Packed index + generation session identifier (never a raw pointer; generation starts at 1 so no
+/// valid handle encodes to 0).
+pub struct SessionHandle(pub u64);
+
+const INDEX_MASK: u64 = 0xffff_ffff;
+const GENERATION_SHIFT: u32 = 32;
+const INITIAL_GENERATION: u32 = 1;
+
+fn next_generation(current: u32) -> u32 {
+    let next = current.wrapping_add(1);
+    if next == 0 { INITIAL_GENERATION } else { next }
+}
+
+fn split_handle(handle: jlong) -> Option<(usize, u32)> {
+    let raw = u64::from_ne_bytes(handle.to_ne_bytes());
+    let index_u32 = u32::try_from(raw & INDEX_MASK).ok()?;
+    let index = usize::try_from(index_u32).ok()?;
+    let generation = u32::try_from(raw >> GENERATION_SHIFT).ok()?;
+    if generation == 0 {
+        return None;
+    }
+    Some((index, generation))
+}
+
+/// The process-wide handle table: one slot per live session. The table lock guards slot metadata
+/// only and is released before locking the per-session Mutex for GPU calls.
+pub struct SessionTable {
+    /// The slots a handle's index names.
+    pub slots: Vec<Slot>,
+}
+
+/// One table slot: non-zero generation (starts at 1, wraps u32::MAX -> 1), shared per-session
+/// mutex handle, and poison state.
+pub struct Slot {
+    /// The generation a live handle must carry.
+    pub generation: u32,
+    /// The live session, if any.
+    pub session: Option<std::sync::Arc<std::sync::Mutex<Session>>>,
+    /// Set by a contained panic; the next call is INVALID_HANDLE.
+    pub poisoned: bool,
+}
+
+/// The opaque session the table owns behind a handle, delegating strictly through
+/// `AndroidSessionPort` (which extends `graphics-application`'s `SessionPort`).
+pub struct Session {
+    /// The handle the session was issued under.
+    pub handle: SessionHandle,
+    /// The composition root's port.
+    pub port: Box<dyn AndroidSessionPort>,
+}
+
+impl GraphicsStatus {
+    /// The jint a native returns.
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+impl SessionTable {
+    /// The live, unpoisoned session a handle names, or INVALID_HANDLE.
+    pub fn checkout(
+        &self,
+        handle: jlong,
+    ) -> Result<std::sync::Arc<std::sync::Mutex<Session>>, GraphicsStatus> {
+        let (index, generation) = split_handle(handle).ok_or(GraphicsStatus::INVALID_HANDLE)?;
+        let slot = self.slots.get(index).ok_or(GraphicsStatus::INVALID_HANDLE)?;
+        if slot.generation != generation || slot.poisoned {
+            return Err(GraphicsStatus::INVALID_HANDLE);
+        }
+        slot.session.as_ref().map(std::sync::Arc::clone).ok_or(GraphicsStatus::INVALID_HANDLE)
+    }
+
+    /// Takes the session a handle names and bumps the slot's generation, invalidating the handle.
+    pub fn remove(&mut self, handle: jlong) -> Option<std::sync::Arc<std::sync::Mutex<Session>>> {
+        let (index, generation) = split_handle(handle)?;
+        let slot = self.slots.get_mut(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.generation = next_generation(slot.generation);
+        slot.poisoned = false;
+        slot.session.take()
+    }
+}
+
+/// Runs `f` on the session a handle names; the table lock is released before the session lock.
+pub fn with_session_mut<R>(
+    table: &std::sync::Mutex<SessionTable>,
+    handle: jlong,
+    f: impl FnOnce(&mut Session) -> R,
+) -> Result<R, GraphicsStatus> {
+    let entry = {
+        let guard = table.lock().map_err(|_| GraphicsStatus::PANIC)?;
+        guard.checkout(handle)?
+    };
+    // Table lock is released before acquiring the per-session lock for GPU calls.
+    let mut session = entry.lock().map_err(|_| GraphicsStatus::PANIC)?;
+    Ok(f(&mut session))
+}
+
+'''
+
+[quick_check]
+check = """
+Is JNI_OnLoad the only exported symbol?
+Does register_natives build ten jni::NativeMethod entries with exact descriptors?
+Does a load failure return JNI_ERR before the first call?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §11.1",
+  "design-rules/android/jni-boundary.toml",
+  "comment-structures/binding/_template/android/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

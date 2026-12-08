@@ -1,0 +1,121 @@
+# ============================================================
+# DESIGN RULE: Golden images per backend
+# ============================================================
+# Applies to: shared-testing-infrastructure's compare and golden modules, the per-backend golden tests and the
+# committed PNGs (graphics.md §15.2; L-156, confirmed under S-35). A pixel tolerance, a scene tolerance, a
+# cross-backend comparison and a reviewed blessing.
+# Source: graphics.md §15.2, §17; design-rules/testing/compute-reference.toml.
+
+[metadata]
+rule_id = "golden-images"
+layer = "testing"
+category = "goldens"
+severity = "error"
+applies_to = ["testing", "renderer", "core"]
+version = "1.0.0"
+
+[rule]
+name = "A readback is compared with a blessed PNG under two tolerances; a blessing is an image diff in the PR"
+description = """
+shared-testing-infrastructure holds the test scenes and compares an RGBA readback with a blessed
+PNG: a pixel passes when every channel differs by at most 2, and a scene passes when at most 0.5 %
+of pixels fail. Vulkan renders into an image with no swapchain through the offscreen target on the
+Linux CI host (a pinned software Vulkan driver); WebGPU runs wasm-bindgen-test in headless Chromium
+on its software adapter and reads back through copyTextureToBuffer. The two backends' goldens of one
+scene are compared with a looser tolerance (channel <= 4, <= 1 % pixels), which checks naga's two
+translations of the one source against each other.
+"""
+
+[pixel]
+channel = "every channel of a pixel differs by at most 2"
+scene = "a scene passes when at most 0.5 % of its pixels fail the channel rule"
+cross_backend = "the Vulkan and WebGPU goldens of one scene compare with channel <= 4 and <= 1 % pixels"
+premultiplied = "the comparison is on premultiplied linear RGBA after the backend's sRGB encode, in the same space as the blessed PNG"
+size = "the readback and the golden have the same width and height; a size mismatch is a failure, not a resize"
+
+[backends]
+vulkan = "vulkan-infrastructure's offscreen/ target renders into an image with no swapchain and reads it back; the Linux CI host uses the pinned software Vulkan driver (lavapipe)"
+webgpu = "wasm-bindgen-test in headless Chromium with WebGPU on its software adapter, rendering to an OffscreenCanvas and reading back through copyTextureToBuffer"
+compute = "a render golden that draws from a compute output covers the barrier path end to end (§15.2)"
+android = "a real-device golden is not committed: the emulator check is the androidTest suite and the real-device run is a manual release gate (§15.3)"
+
+[blessing]
+command = "cargo xtask bless {backend} {scene} rewrites one golden; there is no other way to change one"
+review = "a blessed change is reviewed as an image diff in the PR; a hand-copied PNG is a violation"
+synthetic = "every scene and every image is synthetic; no real name, phone number, payment handle or address appears (§4, GENERATION.md)"
+registered = "a scene is registered in the harness, in shared-testing-infrastructure and in both backends' golden lists in one change"
+
+[enforcement]
+test = "the golden harness prints a per-pixel diff report and fails the test on a tolerance breach"
+ci = "the graphics job runs cargo xtask golden vulkan and golden webgpu; the nightly emulator job covers Android"
+review = "a golden that changes without a blessed command and a reviewed image diff is a violation"
+
+[quick_check]
+check = """
+- Do the pixel, scene and cross-backend tolerances live once and match their confirmed S-35 values?
+- Does the Vulkan golden run headless on the pinned software driver?
+- Does the WebGPU golden run in headless Chromium on its software adapter?
+- Is a golden changed only by cargo xtask bless and reviewed as an image diff?
+- Is every scene synthetic and registered in both backends?
+"""
+
+[example]
+code = '''
+// graphics/crates/shared/testing/infrastructure/src/compare/image.rs
+/// Compares a readback with the blessed PNG the harness loaded from `golden_path`; a failure's
+/// report names that path and the failing-pixel count.
+pub fn assert_scene(
+    actual: &RgbaImage,
+    golden: &RgbaImage,
+    golden_path: &Path,
+) -> Result<(), DiffReport> {
+    let actual_pixels = actual.pixel_count();
+    let golden_pixels = golden.pixel_count();
+    let actual_bytes = u64::try_from(actual.data.len()).ok();
+    let golden_bytes = u64::try_from(golden.data.len()).ok();
+    if actual.width != golden.width
+        || actual.height != golden.height
+        || actual_pixels.checked_mul(4) != actual_bytes
+        || golden_pixels.checked_mul(4) != golden_bytes
+    {
+        return Err(DiffReport::new(golden_path, actual_pixels.max(golden_pixels)));
+    }
+    let failing = u64::try_from(
+        actual
+            .pixels()
+            .zip(golden.pixels())
+            .filter(|(a, g)| {
+                a.channels().iter().copied().zip(g.channels().iter().copied()).any(|(a, g)| {
+                    (i16::from(a) - i16::from(g)).abs()
+                        > crate::compare::tolerance::MAX_CHANNEL_DELTA
+                })
+            })
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
+    let total = actual_pixels;
+    if u128::from(failing) * u128::from(crate::compare::tolerance::PER_MILLE_SCALE)
+        > u128::from(total) * u128::from(crate::compare::tolerance::MAX_FAILING_PIXEL_PER_MILLE)
+    {
+        return Err(DiffReport::new(golden_path, failing));
+    }
+    Ok(())
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §15.2 and §17",
+  "folder-structures/crate_testing.toml",
+  "design-rules/testing/compute-reference.toml",
+]
+do = [
+  "compare against the blessed PNG with the one tolerance",
+  "run both backends on their committed CI path",
+  "bless a change and review the image diff",
+]
+never = [
+  "hand-copy a golden or widen a tolerance locally",
+  "commit a real-device golden",
+  "use real personal data in a scene",
+]

@@ -1,0 +1,104 @@
+# ============================================================
+# DESIGN RULE: ViewModel and UI Tests
+# ============================================================
+# Path: feature src/test: viewmodels/{Screen}ViewModelTest.kt, screens/{Screen}ScreenTest.kt;
+#       :wear:app src/test: navigation/NavigationSmokeTest.kt and TestSdkModule.kt.
+# Source: wear-app.md §4.5, §7.2, D18; kotlin-app testing/viewmodel_tests.toml and ui_tests.toml.
+
+[metadata]
+rule_id = "viewmodel-tests"
+layer = "testing"
+category = "testing"
+severity = "error"
+applies_to = ["testing", "feature_presentation"]
+version = "1.0.0"
+
+[rule]
+name = "ViewModel and UI tests"
+description = """
+The ViewModel test constructs the ViewModel with fakes, a TestDispatcher and FakeClock, drives
+onEvent, and asserts the uiState transitions and the effects with Turbine. The Screen test renders
+the stateless Screen with a fixture UiState under Robolectric and asserts semantics, targets, the
+round and square safe area and the sign-off gate. The navigation smoke test runs the shell's graph
+with TestSdkModule in place of the real SDK module.
+"""
+
+[cross_cutting]
+inherit_from = ["_testing_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  "../_cross_cutting/patterns/unidirectional-data-flow.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  "../_cross_cutting/accessibility.toml",
+  "../_cross_cutting/security-and-privacy.toml",
+  "../_cross_cutting/wear-surfaces.toml",
+]
+
+[viewmodel_rules]
+given_when_then = "Each test names its given/when/then in the function name and body; one behaviour per test"
+fakes = "The ViewModel is built with the :sdk:testing-android surface fakes and the watch's doubles from :wear:core:testing; no mock and no real SDK"
+dispatchers = "MainDispatcherRule installs the TestDispatcher; the ViewModel's injected dispatchers are the rule's values, so no test waits on a real executor"
+turbine = "A Flow assertion uses Turbine's test { } so an emission is awaited, not slept for"
+state = "Assert the whole UiState value where it is small, or its distinguishing fields; never assert a Kotlin object's toString"
+effects = "Assert each UiEffect once and in order; a Channel's buffered effect is collected before the assertion"
+errors = "Cover an Outcome.Err for a retryable and a non-retryable SdkError and assert the rendered UiText plus the Retry flag"
+saved_state = "A SavedStateHandle test restores an id and asserts the ViewModel re-reads the model from the fake surface, not that it restored the old copy"
+
+[ui_rules]
+stateless_render = "Render the Screen, not the Route: no ViewModel, no Hilt and no SecureScreen wrapper; the test supplies the UiState and asserts the callback raised"
+semantics = "Query by semantics (onNodeWithText or a test tag from the constants category), never by pixel coordinates"
+touch_targets = "Assert every actionable node's touch bounds are at least 48x48 dp"
+round_square = "Run the test at a round and a square configuration; assert the content stays inside the safe area at both"
+sign_off_gate = "Assert an approval sign-off is not enabled before the review step and is enabled after it; the S-54 device-code screen is display-only (QR + 8-char user code) and asserts refresh is enabled on expiry"
+font_scale = "Assert the content is not clipped at font scale 1.3 and 2.0"
+navigation_smoke = "NavigationSmokeTest runs the graph with TestSdkModule installed; it asserts each top-level destination resolves and an unknown intent lands on LOANS"
+test_sdk_module = "@TestInstallIn replaces SdkModule with the :sdk:testing-android surface fakes and a StateFlow<SdkState> the test sets; no real SDK starts"
+
+[quick_check]
+check = """
+✅ ViewModel built with fakes, TestDispatcher and FakeClock; one behaviour per test?
+✅ UiState and effects asserted (Turbine), including both error paths?
+✅ The Screen rendered statelessly, queried by semantics or a test tag?
+✅ 48 dp targets, round and square safe area and font scale 2.0 asserted?
+✅ The sign-off gate and the S-54 display-only device-code screen covered?
+✅ The nav smoke test installs TestSdkModule; no real SDK starts?
+❌ Never: a mocked ViewModel, a pixel query, a test that starts the real SDK, a hand-built UiState copy
+"""
+
+[example]
+code = '''
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+
+@Test
+fun `sign off emits NavigateBack when the SDK accepts`() = runTest {
+    val agent = FakeCirculation()
+    agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+    val viewModel = RenewalDetailViewModel(agent, mapper, errorMessages, logger, savedStateHandle)
+
+    viewModel.effects.test {
+        viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        assertEquals(RenewalDetailUiEffect.NavigateBack, awaitItem())
+    }
+    assertEquals(1, agent.approveCalls.size)
+}
+
+@OptIn({Project}InternalApi::class)
+@Test
+fun `sign off shows a retryable error when the SDK is unavailable`() = runTest {
+    val agent = FakeCirculation()
+    agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+    agent.failNextWith(SdkError.Unavailable(ErrorCodes.OFFLINE))
+    val viewModel = RenewalDetailViewModel(agent, mapper, errorMessages, logger, savedStateHandle)
+
+    viewModel.uiState.test {
+        var state = awaitItem()
+        while (state is RenewalDetailUiState.Loading) state = awaitItem()
+        assertTrue(state is RenewalDetailUiState.Content)
+        viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+        var failed = awaitItem()
+        while (failed is RenewalDetailUiState.Content) failed = awaitItem()
+        assertTrue((failed as RenewalDetailUiState.Failed).retryable)
+        cancelAndIgnoreRemainingEvents()
+    }
+}
+'''

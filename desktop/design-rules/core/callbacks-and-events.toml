@@ -1,0 +1,145 @@
+# ============================================================
+# DESIGN RULE: Callbacks and events
+# ============================================================
+# Applies to: crates/shell/infrastructure/src/core/{callbacks,events}.rs.
+# Source: desktop.md section 3 rule 10, section 4 rows 8-9, section 7.2;
+# c-abi-contract.toml [callbacks] and [records_and_results].
+
+[metadata]
+rule_id = "callbacks-and-events"
+layer = "core"
+category = "callbacks"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "Five callbacks, two shapes, one pump and one completion"
+description = """
+The C ABI hands the shell five callbacks: on_event and on_log are report-only; read_screen,
+take_screenshot and perform are request/response and answer UNSUPPORTED because a Windows or Linux
+shell cannot read another application's screen or act in it. Every trampoline receives user_data
+pointing at the one CallbackSink, copies what it keeps at once, returns within CALLBACK_TIMEOUT_MS
+and never calls back into the ABI. The report-only callbacks enqueue owned records or lines on
+the delivering thread. PumpTask::run drains them on Tauri's Tokio blocking pool, decodes records,
+resolves pending completions and calls EventSink::emit and LogSink::log. The composition root maps
+CoreEvent -> ipc::events::Event on ipc::events::EVENT_NAME (zero core -> ipc imports; S-66).
+"""
+
+[cross_cutting]
+inherit_from = ["_core_layer_rules.toml"]
+must_read = [
+  "../_cross_cutting/observability/logging-and-correlation.toml",
+  "../_cross_cutting/testing/testing-strategy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+[callbacks]
+table = "{c_prefix}_core_callbacks_t: user_data first, then the five Option<unsafe extern \"C\" fn> members"
+exactly_five = "on_event, on_log, read_screen, take_screenshot, perform; a sixth is a contract change"
+report_only = "on_event copies fields and calls EventPump::submit; on_log copies allow-listed fields and calls EventPump::submit_log; both return without blocking I/O or a verb call"
+request_response = "read_screen, take_screenshot and perform return {C_PREFIX}_STATUS_UNSUPPORTED through the one catch_unwind-guarded unsupported() helper and write nothing"
+sink = "CallbackSink { pump: EventPump, log: Arc<dyn LogSink> } in a Mutex<Option<Arc<CallbackSink>>> owned by CabiCore, detached via _core_set_callbacks(NULL) before drop"
+user_data = "the Arc<CallbackSink> as a raw pointer; a NULL user_data is never dereferenced"
+copy = "every borrowed view is copied field by field before the callback returns; no borrowed slice is stored, sent or logged"
+timeout = "every callback returns well within CALLBACK_TIMEOUT_MS (5 000 ms, shared-api-domain); the three request/response members answer at once"
+panic = "catch_unwind around every body, the three constant UNSUPPORTED answers included (they share unsupported(), whose fallback is the same status); a caught report-only panic is swallowed after a best-effort diagnostic enqueue via EventPump::submit_log"
+no_abi_call = "a callback never calls a {c_prefix}_* verb; the core refuses a re-entrant call (CONFLICT)"
+thread = "callbacks arrive on the core's delivering thread; no trampoline spawns a thread or holds a lock across an await"
+
+[events]
+pump = "exactly one pump task per core consuming three FIFO queues: the priority queue (OPERATION_COMPLETED, terminal failures and UPDATE_REQUIRED), the bounded UI queue and the bounded log queue; each queue keeps the core's arrival order, and a priority record overtakes UI events already queued; every event then leaves in the order the pump took it (completions go through PendingMap::complete and every other mapped event, failures, UPDATE_REQUIRED, progress and notices included, through PendingMap::emit_in_order), so no event overtakes an earlier one, a completion buffered for its waiter included"
+parse = "on the Tokio blocking pool, PumpTask::run uses core/json.rs to decode AgentEventRecord JSON; the pump logs a malformed record through LogSink and keeps running"
+map = "the record maps to shell_domain::port::CoreEvent (composition_root maps CoreEvent -> ipc::events::Event); an unknown kind emits one allow-listed ShellLogLine through LogSink and never becomes a variant"
+notice = "the published C ABI v2 events that carry a notice map to CoreEvent::Notice { kind, text }, the core supplying every word: {C_PREFIX}_AGENT_EVENT_KIND_APPROVAL_REQUESTED (2) -> CoreNoticeKind::HoldAvailable with the SDK's redacted summary, {C_PREFIX}_AGENT_EVENT_KIND_QUESTION_ASKED (3) -> CoreNoticeKind::DueSoon with the SDK's redacted question (each copied byte for byte and accepted only as UTF-8 that is not blank), and {C_PREFIX}_AGENT_EVENT_KIND_FINE_ALERT_RAISED (14) -> CoreNoticeKind::FineRecorded with the alert_kind ordinal's FineAlertKindRecord wire name (0 duplicate_fine, 1 fine_due, 2 refund_failed) followed, when the amount's currency is three upper-case letters and a NUL, by \" <CURRENCY> <minor_units>\" (\"fine_due EUR 1250\"); an absent amount is four zero currency bytes. An unknown ordinal, blank or non-UTF-8 text or a malformed currency is one allow-listed warn ShellLogLine through LogSink, never a notice, so every notice passes Notice::validate"
+bound = "EVENT_QUEUE_CAPACITY bounds the UI notice/progress queue; when full, submit rejects incoming notices and progress with EventPumpError::Dropped while OPERATION_COMPLETED, terminal failure and UPDATE_REQUIRED records route onto the priority queue and are never dropped"
+update_required = "UPDATE_REQUIRED copies min_app_version (the C view read for that kind only) into CoreEvent::UpdateRequired; composition_root maps it to Event::UpdateRequired on EVENT_NAME and the UI opens the update-required view"
+completion = "OPERATION_COMPLETED is decoded once into the verb's declared return record (CompletionKind); the same result completes the oneshot and then becomes the UI event, so a malformed record is one INTERNAL failure for both; a completion that arrives during an FFI dispatch before its waiter is buffered unemitted in its place, holding every event behind it, queued progress and notices included; registration on the blocking dispatch worker resolves it and releases the held events in dequeue order, and it is dropped, releasing them, if no waiter registers before the last dispatch ends. A result is copied byte for byte and must be UTF-8 JSON with an object at every record position and each unit enum (an approval decision, an exported log level) as its exact lowercase string, or it is INTERNAL"
+registration = "DispatchGuard::register returns an owning Registration the verb's future holds; dropping it (completion, timeout or a dropped future) removes the waiter. At shutdown PendingMap::close_admission runs before the callbacks detach: every later begin_dispatch answers SHUT_DOWN with no correlation id and the verb never reaches the C ABI, and it waits at most PUMP_DRAIN_TIMEOUT for each admitted dispatch to register; PendingMap::close then resolves every outstanding waiter with SHUT_DOWN (keeping its correlation id) and refuses later registrations"
+log = "on_log copies the allow-listed fields and queues them with a bounded non-blocking send (LOG_QUEUE_CAPACITY); the pump task hands each line to LogSink, so file I/O and rotation never run on the core's thread"
+drain = "close() waits at most PUMP_DRAIN_TIMEOUT for the pump to hand on every accepted record and line and flush LogSink behind the last one, and returns the DrainOutcome instead of discarding it; DeadlineExpired is reported by the composition root on stderr, a path that never takes the stalled writer's lock, and the pump keeps its flush behind the last line, so a stalled sink is surfaced, never silent, and never holds shutdown"
+no_duplicate = "a second completion for the same id finds no entry (or matches completed_set) and emits one debug ShellLogLine through LogSink, never emitted twice"
+unknown_event = "the UI ignores an event name it does not know; the shell never emits an untyped event"
+emit = "EventSink::emit is synchronous and non-blocking; the app's implementation calls AppHandle::emit and hands a notice's native copy to one ordered notice worker, so a slow OS notifier never holds the pump"
+correlation = "every event carries the correlation id of the operation that produced it"
+
+[tests]
+unit = "a recording sink asserts two copies, three UNSUPPORTED answers and one swallowed panic"
+order = "three records arrive in order and one completion resolves; a duplicate is not emitted"
+bound = "a full queue drops a log event and still resolves a completion"
+unknown = "an unknown kind and malformed record leave the pump running and emit one allow-listed ShellLogLine through LogSink each"
+contract = "tests/main.rs runs a network-backed verb and asserts one completion, one UI event and an empty pending map"
+early = "an early completion is not emitted before its waiter registers, resolves it on registration and is dropped unemitted when no waiter registers"
+priority_order = "two early completions A then B whose waiters register B first leave as A then B; a terminal failure, a progress record or a notice queued behind a held completion waits for it, and a dropped early completion releases the events behind it"
+notice = "APPROVAL_REQUESTED, QUESTION_ASKED and FINE_ALERT_RAISED each reach EventSink as CoreEvent::Notice with their kind and text and the sixteen other kinds as no notice; blank or non-UTF-8 text, an unknown alert ordinal or a malformed currency is one warn line each"
+admission = "a verb called after close_admission() answers SHUT_DOWN without a C ABI call, and close_admission() waits for a dispatch already inside the C ABI to register before the callbacks detach"
+log_queue = "on_log returns while LogSink is blocked, and the line is written once LogSink is free"
+drain = "a stalled LogSink makes close() return DeadlineExpired within the bound, and the consumer still flushes once after its late last line; an unstalled sink returns Drained after the flush"
+cancellation = "a dropped verb future leaves the pending map empty, and closing the map resolves a live waiter with SHUT_DOWN"
+update_required = "an UPDATE_REQUIRED record reaches EventSink as CoreEvent::UpdateRequired with its min_app_version"
+
+[quick_check]
+check = """
+- Are there exactly five callbacks, in the two contract shapes?
+- Do on_event and on_log copy, enqueue and return, and do the other three answer UNSUPPORTED?
+- Is every body inside catch_unwind, with a NULL user_data never dereferenced?
+- Does a callback never call a verb or block?
+- Is the pump single, ordered and bounded, and does it resolve one completion?
+- Is an unknown event ignored rather than panicking?
+- Do APPROVAL_REQUESTED, QUESTION_ASKED and FINE_ALERT_RAISED map to HoldAvailable, DueSoon and FineRecorded notices with the core's text, and no other kind?
+"""
+
+[anti_patterns]
+sixth_callback = "❌ a custom on_progress callback -> ✅ on_event carries every event kind"
+borrowed_store = "❌ the sink keeps a &str from the payload -> ✅ it copies into an owned String"
+blocking_callback = "❌ on_event waits on a channel -> ✅ it copies, sends a non-blocking message and returns"
+reentrant = "❌ a callback calls a {c_prefix}_* verb -> ✅ it never calls back into the ABI"
+panic = "❌ .unwrap() inside a trampoline -> ✅ catch_unwind and a best-effort queued log line"
+unbounded = "❌ an unbounded VecDeque -> ✅ EVENT_QUEUE_CAPACITY with a drop rule"
+duplicate = "❌ a completion emitted to the UI and resolved again -> ✅ resolve once, emit once"
+
+[example]
+code = '''
+// crates/shell/infrastructure/src/core/callbacks.rs (excerpt)
+unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const {c_prefix}_agent_event_t) {
+    if user_data.is_null() || event.is_null() {
+        return;
+    }
+    // SAFETY: user_data and event were verified non-null; user_data is the CallbackSink
+    // installed by set_callbacks and event is library-owned for the duration of the call.
+    let sink = unsafe { &*(user_data as *const CallbackSink) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let record = unsafe { crate::core::json::copy_agent_event(&*event) };
+        let _ = sink.pump.submit(record);
+    }));
+    if result.is_err() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sink.pump.submit_log(ShellLogLine {
+                level: LogLevel::Error,
+                action_kind: Some("on_event".to_owned()),
+                status: Some("panic".to_owned()),
+                error_code: Some("INTERNAL_PANIC".to_owned()),
+                ..ShellLogLine::empty()
+            });
+        }));
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 rule 10 and section 4 rows 8-9",
+  "folder-structures/core/callbacks.toml and events.toml",
+  "c-abi-contract.toml [callbacks] and [records_and_results]",
+]
+do = [
+  "copy every borrowed view before the callback returns",
+  "answer UNSUPPORTED for the three request/response members",
+  "resolve one completion per correlation id",
+]
+never = [
+  "add a sixth callback",
+  "call a verb from a callback",
+  "hold a borrowed payload, block or panic",
+]

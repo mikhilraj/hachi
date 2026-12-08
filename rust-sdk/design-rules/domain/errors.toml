@@ -1,0 +1,142 @@
+# ============================================================
+# DESIGN RULE: Domain Errors
+# ============================================================
+# Path: crates/{module}/domain/src/errors/
+# Shared path: crates/shared/{module}/domain/src/errors/
+# Files: {aggregate}_error.rs -> {Aggregate}Error, repository_error.rs -> RepositoryError
+
+[metadata]
+rule_id = "domain-error-types"
+layer = "domain"
+category = "errors"
+applies_to = "domain"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Domain Error Types"
+description = """
+Every aggregate owns one {Aggregate}Error enum; the module owns one technical-free port error,
+RepositoryError { NotFound, Conflict, Unavailable }, plus a contract error where a port's callers
+act on a failure vocabulary of its own. Each variant names a business outcome, every variant maps
+to exactly one registry code through error_code(), and no ERR_* constant is defined under sdk/.
+The presentation layer turns these into {Object}Error; the infrastructure layer maps technical
+failures down to RepositoryError or GatewayError.
+"""
+
+[cross_cutting]
+inherit_from = ["_domain_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/error-handling/domain-errors.toml",
+    "../_cross_cutting/error-handling/error-propagation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]
+
+# ============================================================
+# ERROR-SPECIFIC RULES
+# ============================================================
+
+[error_rules]
+one_error_per_aggregate = "One {Aggregate}Error enum per aggregate in errors/{aggregate}_error.rs, re-exported from errors/mod.rs: ScreenSnapshotError, RouteError, CirculationRunError, OfflineQueueError, UtteranceError, MemoryFactError, ConsentError, LendingItemError, TransactionError, FineAlertError, ScreeningListError, ScreenedCallError, UsageLimitError, FocusScheduleError"
+business_signatures = "An aggregate, entity, value object, collection or specification returns Result<T, {Aggregate}Error>; a type no aggregate owns returns its own {Type}Error from errors/{type}_error.rs"
+no_generic_domain_error = "No single DomainError enum for a module and no DomainError::Infrastructure(String): that is the anti-pattern this rule replaces"
+business_variants_only = "Variants name business outcomes only (InvalidTransition, AlreadyGranted, ReplyTargetMissing); no technical variant and no String payload carrying infrastructure text"
+no_infrastructure_errors = "No rusqlite::Error, reqwest::Error, tungstenite::Error or std::io::Error in a domain signature"
+port_error = "RepositoryError { NotFound, Conflict, Unavailable } in errors/repository_error.rs is the module's one domain-owned, technical-free port error, returned by repository traits and the other infrastructure-implemented ports; there is no second per-port error type except a contract error"
+contract_errors = "A contract with its own failure vocabulary gets its own thiserror enum in the owning domain's errors/: DecisionError { NoDecision, LowConfidence, Unavailable } (internal to the cascade), ActionExecutorError { Denied, Unsupported, Interrupted, TimedOut, Unexpected } (the error of ScreenSource and ActionExecutor, variant for variant the five of KioskControllerError), ScannerError, and GatewayError { Unauthenticated, CodeRefused, UpdateRequired { min_app_version }, ProtocolMismatch { min_app_version }, Rejected { code: ErrorCode }, Unavailable, MalformedResponse } for the gateway ports"
+error_code = "Every variant maps to one registry constant through pub fn error_code(&self) -> ErrorCode; the constants are shared_api_domain::ERR_* (the one registry, ALL_ERROR_CODES). No ERR_* constant is defined under sdk/; a code the sdk needs is added to contracts/"
+descriptive_names = "InvalidQuantity, RouteStepMissing, BudgetExhausted; a variant reads as the outcome, not as a layer"
+derive_error = "Use #[derive(Debug, thiserror::Error)]; no anyhow, no manual Display where thiserror can derive it"
+no_detail_in_variant = "A technical detail is logged redacted by the infrastructure layer, never stored in a variant; a domain error is safe to hand to the presentation mapper as it is"
+gateway_unknown_rule = "GatewayError::Rejected keeps an ErrorResponse code verbatim; a DTO enum's Unknown is never ProtocolMismatch, it follows the per-enum rule of _cross_target §9.2.8"
+
+[quick_check]
+check = """
+✅ One {Aggregate}Error per aggregate (no generic DomainError)?
+✅ Every variant names a business outcome, with no technical String payload?
+✅ Does RepositoryError carry exactly NotFound, Conflict and Unavailable?
+✅ Does every variant implement error_code() with one shared_api_domain::ERR_* constant?
+✅ Is no ERR_* constant defined under sdk/?
+✅ Is DecisionError internal to the cascade and never exported?
+✅ Is KioskControllerError mirrored variant for variant by ActionExecutorError?
+"""
+
+[example]
+code = """
+// crates/circulation/domain/src/errors/circulation_run_error.rs
+use shared_api_domain::constants::{ERR_RUN_NOT_FOUND};
+use shared_api_domain::constants::{
+    ERR_BUDGET_EXHAUSTED, ERR_INVALID_LOAN_TRANSITION, ERR_POLICY_BLOCKED, ERR_VALIDATION_FAILED,
+};
+use shared_common_domain::errors::GoalTextError;
+use shared_common_domain::models::types::enums::RunStatus;
+use shared_kernel_domain::ErrorCode;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CirculationRunError {
+    #[error("run is not Running (it is {status:?})")]
+    NotRunning { status: RunStatus },
+
+    #[error("a run cannot move from {from:?} to {to:?}")]
+    InvalidTransition { from: RunStatus, to: RunStatus },
+
+    #[error("the step budget is exhausted")]
+    BudgetExhausted,
+
+    #[error("the policy blocked the action")]
+    PolicyBlocked,
+
+    #[error("the run goal is invalid")]
+    InvalidGoal(#[from] GoalTextError),
+}
+
+impl CirculationRunError {
+    /// The one registry code each variant answers.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            CirculationRunError::NotRunning { .. }
+            | CirculationRunError::InvalidTransition { .. } => ERR_INVALID_LOAN_TRANSITION,
+            CirculationRunError::BudgetExhausted => ERR_BUDGET_EXHAUSTED,
+            CirculationRunError::PolicyBlocked => ERR_POLICY_BLOCKED,
+            CirculationRunError::InvalidGoal(_) => ERR_VALIDATION_FAILED,
+        }
+    }
+}
+
+// A not-found run is the application's ApplicationError::RunNotFound (ERR_RUN_NOT_FOUND), because
+// a repository reports RepositoryError::NotFound and the aggregate never exists to build this
+// error. The domain error names only outcomes an aggregate itself decides.
+
+// crates/circulation/domain/src/errors/repository_error.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    #[error("record not found")]
+    NotFound,
+    #[error("record was changed by another write")]
+    Conflict,
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+
+// crates/circulation/domain/src/errors/action_executor_error.rs
+#[derive(Debug, thiserror::Error)]
+pub enum ActionExecutorError {
+    #[error("the host denied the action")]
+    Denied,
+    #[error("the capability does not exist on this device")]
+    Unsupported,
+    #[error("the window changed under the call")]
+    Interrupted,
+    #[error("the host did not answer in time")]
+    TimedOut,
+    #[error("the host reported an unexpected failure")]
+    Unexpected,
+}
+"""
+
+[anti_patterns]
+generic = "❌ enum DomainError { Infrastructure(String) } -> ✅ RepositoryError or a typed contract error"
+technical_payload = "❌ Sqlite(String) -> ✅ RepositoryError::Unavailable plus a redacted log line in infrastructure"
+local_code = "❌ const ERR_POLICY_BLOCKED: &str = \"POLICY_BLOCKED\"; -> ✅ shared_api_domain::ERR_POLICY_BLOCKED"
+unmapped_variant = "❌ a variant with no error_code() arm -> ✅ every variant maps to exactly one registry constant"

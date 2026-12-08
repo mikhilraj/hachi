@@ -1,0 +1,139 @@
+# ============================================================
+# DESIGN RULE: Application Ports
+# ============================================================
+# Path: crates/{module}/application/src/ports/
+# Shared path: crates/shared/{module}/application/src/ports/
+
+[metadata]
+rule_id = "application-ports"
+layer = "application"
+category = "ports"
+severity = "error"
+
+[cross_cutting]
+inherit_from = ["_application_layer_rules.toml"]
+
+[port_rules]
+purpose = "A port names one capability a use case needs from outside the application layer. The trait lives in application/ports/, the implementation lives in infrastructure/adapters/ and the module wiring injects it. A port carries no implementation, no framework type and no presentation type, so application services import the trait and infrastructure imports it too."
+naming = "The file is {capability}_port.rs and the trait is {Capability}Port, one capability per file. A port is not a repository, a domain contract or a shared contract: a store the application itself owns (the login and OTP-verify counters) belongs here, not in domain/interfaces."
+where_not_here = "A capability the domain itself needs and every provider implements behind it (web search, page fetch, page render, document extraction, option comparison, summarisation, drafting) is a technical contract of shared-tools-domain, not an application port (server-tools.toml [ports]); a capability the circulation module needs from another module (a plan repository, a planner, a step dispatcher, a server-step runner, a device registry) is a circulation-domain technical contract or repository (product data, an override under `product/overrides/<target>/`, table `[planner]`). This category is for the capabilities an application use case owns and the composition root injects, like LoginAttemptPort."
+fake_required = "Every application port has a fake in the owning module's infrastructure fakes/ category behind the `fakes` feature, with the same trait and the same error type (design-rules/infrastructure/fakes.toml). A new method on a port adds it to the fake in the same change."
+login_attempt = "LoginAttemptPort is the L-137 login and OTP-verify attempt store: check_phone(phone_hash) -> PhoneAttempt { Allowed | Limited { retry_after_s } }, begin_attempt(challenge_id) -> AttemptReservation { Allowed(token) | Spent }, and settle(token, correct: bool). The phone argument is already a keyed hash, never a raw number, and no method logs or stores it."
+atomic_reservation = """begin_attempt reserves one attempt under the adapter's challenge lock before the code is
+compared, so a burst cannot admit more attempts than the remaining budget; settle consumes the token
+once after the compare. A wrong code increments the count, a correct code releases the reservation
+without counting, and at most RATE_LIMIT_VERIFY_WRONG_CODES wrong codes can ever be counted, even
+when every request in a burst begins before any of them settles. The token is not Clone, so one
+reservation cannot be settled twice. A dropped token releases its reservation: AttemptToken carries
+an optional one-shot release hook, and Drop calls it under the adapter's synchronous mutex when
+settle was not reached (a cancelled request or a panic). Drop never awaits; it recovers a poisoned
+guard only to lower the counter, and settle disarms the token before it releases, so one reservation
+is released exactly once."""
+spent_never_revives = "The spent state is kept apart from the fixed window: a challenge that reached RATE_LIMIT_VERIFY_WRONG_CODES wrong codes answers Spent on every later begin_attempt, so it never revives. The adapter stores the time the state was set (spent_at) and expires it after OTP_CHALLENGE_TTL_SECONDS; an unspent challenge expires with its wrong-code window. A shared store keys the same state to the challenge row and deletes it with it."
+wrong_codes_only = "Only a wrong code is counted. The verify use case first loads the challenge through its repository and refuses a missing or expired challenge with ApplicationError::Unauthenticated (401 UNAUTHENTICATED) before it touches the port, so a forged id never creates state. It then calls begin_attempt, refuses Spent with the same 401, compares the code once and calls settle(token, correct); a correct code releases the reservation and is accepted, a wrong one counts and also answers 401, so the client cannot tell a wrong code from a spent challenge."
+challenge_consumption = "A correct code consumes the challenge in one repository call, PhoneOtpRepository::consume(id, now), which marks the row used only if it is still unused and unexpired and returns it (Some) or None. The compare happens before consume; a concurrent replay therefore loses the consume race, gets None and answers 401 UNAUTHENTICATED with no second session. The reservation is settled after consume: true releases it on the winning call and on a replay, false counts only a wrong code."
+code_comparison = "The code comparison is constant-time through the declared owner helper shared_crypto_domain::constant_time_eq(&[u8], &[u8]) -> bool, wrapped by PhoneOtp::matches(&self, otp: &str) so application code never compares the strings with ==. shared_crypto_domain is a tier-1 owner facade the application layer may import; no external crypto crate is named directly."
+phone_limit = "The login use case calls check_phone before minting an OTP; PhoneAttempt::Limited { retry_after_s } becomes ApplicationError::RateLimited { retry_after_s }, which presentation renders as 429 RATE_LIMITED with Retry-After. The time left is the adapter's window remainder rounded up, never a constant."
+limits_from_constants = "The counts, the window and the challenge TTL remain the presentation constants of L-137: RATE_LIMIT_LOGIN_PHONE_PER_WINDOW, RATE_LIMIT_VERIFY_WRONG_CODES, RATE_LIMIT_WINDOW_SECONDS and OTP_CHALLENGE_TTL_SECONDS. S-54 adds RATE_LIMIT_DEVICE_APPROVE_WRONG_CODES and RATE_LIMIT_DEVICE_APPROVE_WINDOW_SECONDS for DeviceApprovalPort, read by the same composition-root path. The composition root reads them and passes them to the adapter constructor, so application and infrastructure import no presentation type and the ledger's placement holds."
+device_approval = "DeviceApprovalPort is the L-137 per-user wrong-approval store for PATH_DEVICE_AUTHORIZATION_APPROVE (S-54): check_user(user_id) -> ApprovalAttempt { Allowed | Limited { retry_after_s } }, begin_approval(user_id) -> ApprovalReservation { Allowed(token) | Spent }, settle(token, correct: bool), the same atomic-reservation shape as LoginAttemptPort, and delete_expired(now, limit) -> u64, which the Wear sweep drains once a window ended two windows ago (VF-07). A first-use insert races through INSERT ... ON CONFLICT DO NOTHING plus a re-select, so it never answers a store error (N5), and a settle on an expired window resets the in-flight count (N4). The key is the approving principal's UserId, never a user code. `begin_approval` charges one attempt as it reserves (wrong_count and in_flight both move), a correct settle refunds the charge only while the row is still in the window the reservation began in, and a reservation dropped without settle releases only in_flight, so the aborted attempt stays charged (SF-B); the token carries that window start, so a settle after a reset cannot refund or release the new window (N-6); a wrong code counts and answers 404 NOT_FOUND exactly as an unknown code does, and at most RATE_LIMIT_DEVICE_APPROVE_WRONG_CODES attempts are charged in RATE_LIMIT_DEVICE_APPROVE_WINDOW_SECONDS even under a burst. Its adapter is backed by the shared Postgres `device_approval_windows` table (matching presentation/middleware.toml, presentation/constants.toml and infrastructure/repositories.toml expired_row_sweep), and the composition root passes both constants."
+storage = "For LoginAttemptPort, the default adapter is in-process, like the presentation limiter: a Mutex<HashMap> behind an Arc, with a bounded sweep of expired phone buckets on every check and of expired challenge entries on every begin_attempt. A challenge entry is swept when its window has elapsed (unspent) or when OTP_CHALLENGE_TTL_SECONDS has elapsed since spent_at (spent), and an entry with a reservation in flight is never swept. A multi-instance deployment replaces the LoginAttemptPort adapter behind the same port with a shared store; no rule names Redis today (new-project-setup.toml records no Redis). DeviceApprovalPort is already backed by the shared Postgres table `device_approval_windows` across replicas."
+errors = "A poisoned lock or an unavailable store is RepositoryError::Unavailable; the port never carries a technical string. The adapter logs the technical cause through shared_observability_infrastructure and returns the variant only."
+
+[structure]
+constructor_injection = "Services take the port through a generic bound (P: LoginAttemptPort), never an Arc<dyn Trait>, except a wiring that stores one object-safe adapter."
+interface_dependencies = "The trait uses RPITIT (fn ... -> impl Future<Output = ...> + Send), so it is statically dispatched and no async-trait crate is used."
+
+[quick_check]
+check = """
+✅ Trait in application/ports/, implementation in infrastructure/adapters/?
+✅ No presentation type, framework type or provider word in the trait?
+✅ LoginAttemptPort check_phone, begin_attempt and settle present?
+✅ begin_attempt reserves atomically and settle is called once after the compare?
+✅ A dropped, unsettled token releases its reservation through Drop, without awaiting?
+✅ Only wrong codes counted, a correct code releases its reservation, and the budget holds under a burst?
+✅ Spent state kept apart from the window and expired after OTP_CHALLENGE_TTL_SECONDS?
+✅ Verify loads the challenge (exists, unexpired) before touching the port?
+✅ A correct code consumes the challenge through one repository call that marks it used only if still unused and unexpired, so a replay answers 401?
+✅ The code comparison is constant-time through shared_crypto_domain::constant_time_eq, wrapped by PhoneOtp::matches?
+✅ Callers are the login and verify application services, mapped to 401 UNAUTHENTICATED or 429?
+✅ Does DeviceApprovalPort key the wrong-approval budget by the approving UserId, charge every reservation at begin, refund only a correct settle in the same window, and expire it after its window?
+"""
+
+[example]
+code = """
+use {module}_domain::errors::RepositoryError;
+use {module}_domain::models::types::identifiers::PhoneOtpId;
+
+/// The login and OTP-verify attempt counters, owned by the account application layer.
+pub trait LoginAttemptPort: Send + Sync {
+    /// Counts one login start for the phone-number hash and answers Allowed or the window
+    /// remainder.
+    fn check_phone(
+        &self,
+        phone_hash: &str,
+    ) -> impl std::future::Future<Output = Result<PhoneAttempt, RepositoryError>> + Send;
+
+    /// Reserves one attempt under the store lock; Allowed carries the token settle consumes.
+    fn begin_attempt(
+        &self,
+        challenge_id: PhoneOtpId,
+    ) -> impl std::future::Future<Output = Result<AttemptReservation, RepositoryError>> + Send;
+
+    /// Consumes the reservation once: a wrong code counts, a correct one releases it.
+    fn settle(
+        &self,
+        token: AttemptToken,
+        correct: bool,
+    ) -> impl std::future::Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+/// What begin_attempt answers.
+pub enum AttemptReservation {
+    /// One attempt is reserved; settle consumes this token.
+    Allowed(AttemptToken),
+    /// The challenge is spent, or every remaining slot is reserved.
+    Spent,
+}
+
+/// The opaque reservation handle begin_attempt returns; settle consumes it.
+pub struct AttemptToken {
+    challenge_id: PhoneOtpId,
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AttemptToken {
+    /// Builds the token the adapter returns; `release` lowers the adapter's in_flight count.
+    pub fn with_release(challenge_id: PhoneOtpId, release: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            challenge_id,
+            release: Some(release),
+        }
+    }
+
+    /// Disarms the drop guard once settle owns the reservation.
+    pub fn disarm(&mut self) {
+        self.release = None;
+    }
+
+    /// The challenge this reservation belongs to.
+    pub fn challenge_id(&self) -> &PhoneOtpId {
+        &self.challenge_id
+    }
+}
+
+impl Drop for AttemptToken {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+/// What the login start may do after counting one attempt.
+pub enum PhoneAttempt {
+    /// The attempt is inside the window.
+    Allowed,
+    /// The window is full; the value is the time left, rounded up.
+    Limited { retry_after_s: u32 },
+}
+"""

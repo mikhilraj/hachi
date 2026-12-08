@@ -1,0 +1,186 @@
+# ============================================================
+# DESIGN RULE: Infrastructure Components
+# ============================================================
+# Path: android/sdk/{module}/infrastructure/src/main/kotlin/{project_package_path}/sdk/{module}/infrastructure/components/
+# Shared path: android/sdk/shared/{module}/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/{module}/infrastructure/components/
+# File: {Project}{Kind}Service.kt -> internal class {Project}{Kind}Service : the Android component
+# Note: Android components are system-instantiated actors. The source model's actors/ category is renamed components/.
+
+[metadata]
+rule_id = "components"
+layer = "infrastructure"
+category = "components"
+severity = "error"
+applies_to = [
+    "android/sdk/{module}/infrastructure/components/",
+    "android/sdk/shared/{module}/infrastructure/components/",
+]
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["_infrastructure_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/android/services.toml",
+    "../_cross_cutting/android/play-policy.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+]
+
+[rules]
+naming = "Every component is {Project}{Kind}Service ({Project}AccessibilityService, {Project}NotificationListenerService, {Project}CallScreeningService, {Project}ForegroundService), a derived identifier of project-identity.toml [enforcement] positions."
+internal = "A component is internal: Android instantiates it by manifest name, and internal compiles to a public JVM class that stays out of the ABI dump. A public component leaks a platform type into the API."
+registry_attach = "onCreate/onServiceConnected attaches the component to the module's {Module}ComponentRegistry; onDestroy/onUnbind detaches it. A component that starts before the graph is filled disables itself and reports through the registry; it never throws and never calls requireGraph()."
+delegates = "A component contains lifecycle plumbing only: it builds the platform request, hands it to the registry's service and applies the answer. The relay service owns the call; the component owns the Android callback."
+always_answer_calls = "CallScreeningService answers every call: it applies the CallVerdict the core returned in time and responds ALLOW when consent is missing, the SDK is not ready, the core has not answered by the platform deadline or the relay failed. A real call is never dropped."
+foreground_type = "The foreground service type follows the API range and the shared cross-cutting rule (microphone while capturing below 34, specialUse with FOREGROUND_SERVICE_SPECIAL_USE and its subtype property on 34+ plus microphone while capturing). The value is cited from ../_cross_cutting/android/services.toml, never re-derived here."
+no_app_reference = "A component holds no Activity, no View and no host callback; a Settings intent and a notification tap are routed through the public surface and the registry."
+on_interrupt = "The accessibility component implements onInterrupt, stops the gesture or capture in flight, reports the interruption as PortError.Interrupted and keeps the overlay consistent."
+test = "A Robolectric test drives onServiceConnected, the detach path and the not-ready path; the call-screening test asserts ALLOW on a late or absent verdict."
+
+[api_level]
+min_sdk = "cited from ../_cross_cutting/android/min-sdk-and-api-levels.toml (L-15); a component exists on every supported level"
+call_screening = "the call-screening role and CallScreeningService are available from the minSdk floor (29+)"
+foreground = "typed foreground service from 29+; specialUse from 34+, microphone type where the API range allows it"
+notifications = "POST_NOTIFICATIONS is a 33+ runtime permission; below 33 the notification is posted without it"
+screenshot = "takeScreenshot is available from the floor; takeScreenshotOfWindow is 34+"
+
+[threading]
+main = "every Android lifecycle callback arrives on main; a component starts no thread"
+callback_hop = "onAccessibilityEvent, onNotificationPosted and onScreenCall hand their payload to the SDK scope at once and return, so the platform is never blocked"
+deadline = "CallScreeningService's respondToCall is called on the callback thread before the platform deadline, with ALLOW as the fallback"
+scope = "the component is a child of the SDK scope; shutdown() detaches it, it does not close the process"
+
+[platform_policy]
+manifest = "Each component is declared in its module's manifest fragment with the permission the system binds it by (BIND_ACCESSIBILITY_SERVICE, BIND_NOTIFICATION_LISTENER_SERVICE, BIND_SCREENING_SERVICE), and no banned permission."
+accessibility = "The accessibility service is declared isAccessibilityTool=false with the prominent disclosure Play requires; its non-accessibility uses (app control, usage-limit blocking) are declared."
+notification_access = "Notification content arrives only through NotificationListenerService; SMS is never read with READ_SMS and a reply leaves only through the notification's reply action."
+usage_access = "UsageStatsManager is read only under PACKAGE_USAGE_STATS, a special access the host grants through its system screen."
+role = "The call-screening role is requested through RoleManager.createRequestRoleIntent from the host's Context; the SDK never grants it itself."
+
+[quick_check]
+check = """
+✅ {Project}{Kind}Service, internal, declared in the module manifest?
+✅ Registry attach/detach, no requireGraph() and no throw on a missing graph?
+✅ The component delegates to a relay service and holds no policy?
+✅ Every screened call answered, ALLOW when the core is late or absent?
+✅ Foreground type per API range from the cited rule?
+✅ No Activity, View or stored host reference?
+"""
+
+[example]
+code = """
+// android/sdk/{module}/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/
+// infrastructure/components/{Project}CallScreeningService.kt
+package {project_package}.sdk.kiosk.infrastructure.components
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+import android.os.Handler
+import android.os.Looper
+import android.telecom.Call
+import android.telecom.CallScreeningService
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kernel.models.types.primitives.PhoneNumber
+import {project_package}.sdk.kernel.models.types.primitives.Timestamp
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
+import {project_package}.sdk.kiosk.infrastructure.constants.DeviceInfrastructureConstants
+import {project_package}.sdk.shared.core.domain.models.types.enums.CallVerdict
+import {project_package}.sdk.shared.core.domain.models.types.enums.CallerVerification
+import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
+import {project_package}.sdk.shared.observability.application.LogEvent
+import {project_package}.sdk.shared.observability.application.SdkLog
+
+/**
+ * Purpose: The system-bound entry point for incoming calls; it reads `DeviceComponentRegistry`,
+ * schedules a main-looper ALLOW deadline before starting the core lookup. Verdict and fallback
+ * compete on the main looper, where only the first may respond.
+ * Threading: onScreenCall arrives on main; the SDK scope runs the lookup off main.
+ * ...
+ */
+@OptIn({Project}InternalApi::class)
+internal class {Project}CallScreeningService : CallScreeningService() {
+    public override fun onScreenCall(call: Call.Details) {
+        val service: DeviceComponentService? = DeviceComponentRegistry.service
+        val scope: CoroutineScope? = DeviceComponentRegistry.scope
+        if (service == null || scope == null) {
+            SdkLog.warn(LogEvent.COMPONENT_NOT_INITIALISED)
+            respondToCall(call, CallResponse.Builder().build())
+            return
+        }
+        // A main-loop deadline remains effective even if the native lookup ignores cancellation.
+        val main = Handler(Looper.getMainLooper())
+        var answered = false
+        fun answerOnce(response: CallResponse) {
+            if (answered) return
+            answered = true
+            respondToCall(call, response)
+        }
+        val allow = CallResponse.Builder().build()
+        val deadline = Runnable { answerOnce(allow) }
+        main.postDelayed(deadline, DeviceInfrastructureConstants.SCREEN_CALL_DEADLINE_MS)
+        val incoming: IncomingCall = call.toIncomingCall()
+        scope.launch {
+            var response: CallResponse = CallResponse.Builder().build()
+            try {
+                val verdict: CallVerdict = withTimeoutOrNull(
+                    DeviceInfrastructureConstants.SCREEN_CALL_DEADLINE_MS,
+                ) {
+                    service.screenCall(incoming)
+                } ?: CallVerdict.ALLOW
+                response = verdict.toCallResponse()
+            } finally {
+                main.post {
+                    main.removeCallbacks(deadline)
+                    answerOnce(response)
+                }
+            }
+        }.invokeOnCompletion { failure ->
+            if (failure != null) main.post {
+                main.removeCallbacks(deadline)
+                answerOnce(allow)
+            }
+        }
+    }
+
+    // The typed phone boundary: a withheld, non-telephone or non-E.164 handle is no number, and
+    // the platform's caller verification travels with the call.
+    private fun Call.Details.toIncomingCall(): IncomingCall = IncomingCall(
+        callerNumber = handle
+            ?.takeIf { it.scheme.equals("tel", ignoreCase = true) }
+            ?.schemeSpecificPart
+            ?.let(::parseCallerNumber),
+        callerDisplayName = callerDisplayName,
+        verification = callerNumberVerificationStatus.toCallerVerification(),
+        receivedAt = Timestamp(creationTimeMillis),
+    )
+
+    private fun parseCallerNumber(text: String): PhoneNumber? =
+        when (val parsed = PhoneNumber.parse(text)) {
+            is Outcome.Ok -> parsed.value
+            is Outcome.Err -> null
+        }
+
+    private fun Int.toCallerVerification(): CallerVerification = when (this) {
+        android.telecom.Connection.VERIFICATION_STATUS_PASSED -> CallerVerification.PASSED
+        android.telecom.Connection.VERIFICATION_STATUS_FAILED -> CallerVerification.FAILED
+        else -> CallerVerification.NOT_VERIFIED
+    }
+
+    private fun CallVerdict.toCallResponse() = when (this) {
+        CallVerdict.ALLOW -> CallResponse.Builder().build()
+        CallVerdict.SILENCE -> CallResponse.Builder().setSilenceCall(true).build()
+        CallVerdict.REJECT -> CallResponse.Builder()
+            .setDisallowCall(true)
+            .setRejectCall(true)
+            .build()
+    }
+}
+"""
+
+[agent_instructions]
+write = "Write the component, its manifest entry, the registry slot and the Robolectric test of the not-ready path."
+never = "Never put a policy decision, a network call, an Activity reference or a banned permission in a component."
+cite = "The lifecycle table is android/services.toml's; the Play declarations are android/play-policy.toml's."

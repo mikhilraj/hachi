@@ -1,0 +1,188 @@
+# ============================================================
+# CROSS-CUTTING RULE: Performance budgets
+# ============================================================
+# Applies to: the tree reader, the screenshot adapter, the audio capture and the packaged AAR.
+# Authority: stack/_blueprints/kotlin-sdk.md §4.3, §10 D25; rust-sdk decision 27 (its caps) and
+# _cross_target folder-structures/generated/artefacts.toml [android] (the `.so` budget and
+# page alignment, D27). The heaviest work happens on a 2-3 GB phone: Kotlin caps it before it
+# crosses JNA, and no budget is restated as a second literal.
+# ============================================================
+
+[metadata]
+rule_id = "performance-budgets"
+category = "android"
+severity = "error"
+applies_to = ["infrastructure", "android"]
+version = "1.0.0"
+
+[rule]
+name = "Cap the tree, the screenshot and the audio before they cross the FFI"
+description = """
+Kotlin enforces rust-sdk decision 27's caps before any record reaches the bridge: at most 1,500
+nodes, depth 40 and a capped node text; a screenshot downscaled to a long edge of at most
+768 px and handed across as raw pixels (Kotlin encodes no JPEG); a 20 ms audio read of
+`FRAMES_PER_READ` frames. The packaged AAR stays at or under 6 MB without the `.so`; the
+overlay's views stay at or under 2 MB; an instrumented memory test on the fixture checks the
+run. The per-ABI `.so` size budgets and the page alignment are cited from
+`generated/artefacts.toml [android]`, never restated here.
+"""
+
+# ============================================================
+# THE BUDGETS
+# ============================================================
+
+[[budgets]]
+name = "screen tree"
+limit = "1,500 nodes, depth 40, node text capped at MAX_NODE_TEXT_CHARS"
+enforced_by = "NodeTreeReaderAdapter, before the ScreenTree is built"
+on_exceed = "PortError.Unsupported; the core falls back to a partial read or asks again"
+why = "rust-sdk decision 27; the copy is the heaviest operation on a low-memory phone"
+
+[[budgets]]
+name = "screenshot"
+limit = "long edge at most 768 px, raw RGBA_8888 or RGB_565, stride recorded"
+enforced_by = "ScreenshotAdapter: HardwareBuffer copy off main, downscale on screenReader"
+on_exceed = "the image is downscaled, never cropped"
+why = "Kotlin hands raw pixels; Rust grids, zooms and encodes the JPEG for grid_image (L-23)"
+
+[[budgets]]
+name = "audio"
+limit = "16 kHz mono PCM16, FRAMES_PER_READ frames of 20 ms per read"
+enforced_by = "AudioRecordAdapter; buffer size = FRAMES_PER_READ * 20 ms"
+on_exceed = "the buffer is bounded; a slow consumer drops a frame only at the core's instruction"
+why = "Opus runs at 48 kHz internally and the Ogg header records the 16 kHz input rate"
+
+[[budgets]]
+name = "packaged AAR"
+limit = "at most 6 MB without the .so"
+enforced_by = "the publishing plugin's artifact size check in CI"
+why = "every dependency is forced on a partner app"
+
+[[budgets]]
+name = "overlay"
+limit = "at most 2 MB of views and bitmaps"
+enforced_by = "OverlayViewFactory: no bitmap background, no full-screen layer"
+why = "the overlay is drawn over another app on a low-memory device"
+
+[[budgets]]
+name = "instrumented memory"
+limit = "one instrumented test on :sdk:fixture measures the run's peak heap"
+enforced_by = "androidTest on the fixture; a regression is a failing build"
+why = "the caps above are only real if a test watches them"
+
+[native_library_budget]
+rule = "the per-ABI `.so` size budgets and the page alignment are cited from generated/artefacts.toml [android], never restated"
+keys = ["so_size_budget_bytes", "page_alignment_bytes", "abis"]
+value = "read from the table above; no ABI's number is restated here"  # per-ABI table, cited not restated (L-14 amended on 28th-Oct-2026)
+checked_by = "checkNativeLibraries (kotlin-sdk) and cargo xtask size-gate (rust-sdk)"
+not_here = "this rule names no second budget; the only budgets are the per-ABI entries of ffi/native-libraries.toml"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+no_jpeg = "Kotlin encodes no JPEG and compresses no image: raw pixels cross and Rust encodes"
+no_allocation_in_loop = "the tree walk reuses one UiNode builder list; no per-node Regex, no String.format, no boxing of a value class on the hot path"
+recycle = "every AccessibilityNodeInfo is recycled on the same path (the product's accessibility-service override under product/overrides/<target>/, see stack/STACK.md)"
+off_main = "the copy and the downscale run on screenReader; the platform call runs on main"
+no_debug_work = "no logging inside the per-node loop; one INFO at the end with the node count"
+bounded = "every list that grows per event has a bound: pending approvals from the core, messages paged by the core, audio frames per read"
+measure = "a change to a cap or a pipeline is measured on the fixture before it merges, not after"
+strings = "no String concatenation in a hot path; a log event is a constant and a map"
+
+[budget_home]
+constants = "DeviceConstants (MAX_NODES, MAX_DEPTH, MAX_NODE_TEXT_CHARS, MAX_LONG_EDGE_PX), DeviceInfrastructureConstants (FRAMES_PER_READ), CirculationApiConstants (MAX_GOAL_CHARS)"
+never = ["a literal 1500, 40, 768 or 6 in a source file", "a budget restated in a module's KDoc", "one .so budget shared across ABIs"]
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "no-inline-caps"
+pattern = '\b(1500|768|6 \* 1024 \* 1024)\b'
+scope = "android/sdk/**/src/main/kotlin/**"
+command = "grep -rnE '\\b(1500|768|6 \\* 1024 \\* 1024)\\b' android/sdk --include='*.kt'"
+expectation = "no hit: the caps are named constants"
+
+[[scan_greps]]
+id = "no-jpeg-encoder"
+pattern = 'compress\(Bitmap\.CompressFormat|JPEG|ImageIO'
+scope = "android/sdk/**"
+command = "grep -rnE 'compress\\(Bitmap\\.CompressFormat|JPEG|ImageIO' android/sdk --include='*.kt'"
+expectation = "no hit: raw pixels cross and Rust encodes"
+
+[[scan_greps]]
+id = "downscale-before-cross"
+pattern = 'createScaledBitmap|inSampleSize|scaleFactor'
+scope = "android/sdk/kiosk/infrastructure/src/main/kotlin/**/adapters/**"
+command = "grep -rnE 'createScaledBitmap|inSampleSize|scaleFactor' android/sdk --include='*.kt'"
+expectation = "the downscale happens in ScreenshotAdapter before the ScreenCapture is built"
+
+[[scan_greps]]
+id = "audio-buffer-bounded"
+pattern = 'FRAMES_PER_READ|AudioRecord\.getMinBufferSize'
+scope = "android/sdk/kiosk/infrastructure/**"
+command = "grep -rnE 'FRAMES_PER_READ|AudioRecord\\.getMinBufferSize' android/sdk --include='*.kt'"
+expectation = "the buffer is FRAMES_PER_READ frames or the platform minimum, whichever is larger"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ if (nodes.size > 1500) return                                   // a literal cap
+❌ bitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)            // Kotlin encodes
+❌ val scaled = Bitmap.createScaledBitmap(bitmap, 1440, 2560, true) // no 768 px cap
+❌ // the tree walk allocates a Regex per node
+❌ nodes.forEach { if (Regex("\\\\d+").matches(it.text)) ... }
+"""
+
+good = """
+✅ if (nodes.size > DeviceConstants.MAX_NODES) return Outcome.Err(PortError.Unsupported)
+✅ // downscale to the long edge, then hand raw pixels across
+✅ val scaled = downscale(buffer, maxLongEdge = DeviceConstants.MAX_LONG_EDGE_PX)
+✅ val record = ScreenCapture(
+✅     width = scaled.width, height = scaled.height, stride = scaled.stride,
+✅     format = PixelFormat.RGBA_8888, pixels = scaled.pixels,
+✅ )
+✅ // one INFO at the end of the walk, never per node
+✅ SdkLog.info(LogEvent.SCREEN_TREE_READ, mapOf(LogField.DURATION_MS to elapsed.toString()))
+"""
+
+[examples.budget_table]
+code = """
+// The enforced numbers, one home each:
+//   DeviceConstants.MAX_NODES             = 1500
+//   DeviceConstants.MAX_DEPTH             = 40
+//   DeviceConstants.MAX_NODE_TEXT_CHARS
+//   DeviceConstants.MAX_LONG_EDGE_PX      = 768
+//   DeviceInfrastructureConstants.FRAMES_PER_READ
+//   the AAR and overlay budgets: the publishing plugin's check and the fixture's memory test
+// the .so budgets: generated/artefacts.toml [android] so_size_budget_bytes, one per ABI (L-14
+// amended on 28th-Oct-2026)
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is the tree capped at 1,500 nodes, depth 40 and a capped text before the FFI?
+✅ Is the screenshot downscaled to 768 px and handed across as raw pixels?
+✅ Is the audio buffer FRAMES_PER_READ frames of 20 ms?
+✅ Is the AAR at most 6 MB without the .so and the overlay at most 2 MB?
+✅ Is there an instrumented memory test on the fixture?
+✅ Are the caps named constants, never literals?
+✅ Is the .so budget cited from artefacts.toml as decided (L-14), not restated?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+]

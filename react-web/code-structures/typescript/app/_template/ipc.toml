@@ -1,0 +1,1358 @@
+# ============================================================
+# App IPC Contract Code Structure
+# ============================================================
+# The desktop app's one IPC contract: the command names, the one event channel, the envelope parser
+# and the update-required boundary. It mirrors the shell's ipc/commands.rs, ipc/events.rs and
+# ipc/version.rs; it is the only place the desktop UI spells a command or event name.
+# Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
+# _cross_target design-rules and the comment structures of this folder.
+
+[metadata]
+category = "ipc-contract"
+layer = "ipc"
+description = '''
+The desktop app's one IPC contract: COMMANDS (hello included), EVENTS, DESKTOP_IPC_VERSION,
+parseEnvelope, isCompatibleHello, showUpdateRequired, onUpdateRequired, ErrorPayload and
+parseErrorPayload. It is the only place the desktop UI spells a shell command or event name; the
+app shell starts the cached hello handshake on mount, the transport gates every operational command
+on it, maps a shell rejection to a typed ApiError and records one update-required verdict that
+every later command rethrows and every mount starts from.
+'''
+typescript_type = "module with named constants and functions"
+file_pattern = "ipc/contract.ts"
+primary_export = "COMMANDS, EVENTS, DESKTOP_IPC_VERSION, parseEnvelope, isCompatibleHello, showUpdateRequired, onUpdateRequired, parseErrorPayload"
+owner = "web/apps/desktop/src/ipc"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+export const COMMANDS = {
+  hello: "hello",
+  listLoans: "list_loans",
+  decideApproval: "decide_approval",
+  setTrayLabels: "set_tray_labels",
+} as const;
+
+export const EVENTS = {
+  any: "desktop-event",
+} as const;
+
+export const DESKTOP_IPC_VERSION = 1 as const;
+
+export type Envelope<T> = {
+  readonly v: number;
+  readonly data: T;
+};
+
+export type HelloPayload = {
+  readonly ipc_version: number;
+  readonly app_version: string;
+  readonly abi_version: number;
+};
+
+export type MoneyAmount = {
+  readonly minor_units: number;
+  readonly currency: string;
+};
+
+export type ApprovalHandoff = {
+  readonly url: string | null;
+  readonly payment_uri: string | null;
+  readonly expected_origin: string | null;
+  readonly expected_package: string | null;
+  readonly task_id: string | null;
+};
+
+export type DecideApprovalResponse = {
+  readonly approval_id: string;
+  readonly task_id: string;
+  readonly kind: string;
+  readonly amount: MoneyAmount | null;
+  readonly summary: string;
+  readonly expires_at_ms: number;
+  readonly decision: string | null;
+  readonly handoff: ApprovalHandoff | null;
+};
+
+const UPDATE_REQUIRED_EVENT = "desktop:update-required";
+const MAX_ABI_VERSION = 4_294_967_295;
+
+export function parseEnvelope(payload: unknown): Envelope<unknown> {
+  if (typeof payload !== "object" || payload === null) {
+    throw new TypeError("Malformed desktop IPC envelope");
+  }
+  const candidate = payload as { readonly v?: unknown; readonly data?: unknown };
+  if (typeof candidate.v !== "number" || !("data" in candidate)) {
+    throw new TypeError("Malformed desktop IPC envelope");
+  }
+  return { v: candidate.v, data: candidate.data };
+}
+
+export function isCompatibleHello(payload: unknown): boolean {
+  let envelope: Envelope<unknown>;
+  try {
+    envelope = parseEnvelope(payload);
+  } catch {
+    return false;
+  }
+  if (typeof envelope.data !== "object" || envelope.data === null) {
+    return false;
+  }
+  const hello = envelope.data as Readonly<Partial<Record<keyof HelloPayload, unknown>>>;
+  return (
+    envelope.v === DESKTOP_IPC_VERSION &&
+    hello.ipc_version === DESKTOP_IPC_VERSION &&
+    typeof hello.app_version === "string" &&
+    typeof hello.abi_version === "number" &&
+    Number.isInteger(hello.abi_version) &&
+    hello.abi_version >= 0 &&
+    hello.abi_version <= MAX_ABI_VERSION
+  );
+}
+
+export function showUpdateRequired(): void {
+  window.dispatchEvent(new CustomEvent(UPDATE_REQUIRED_EVENT));
+}
+
+export function onUpdateRequired(listener: () => void): () => void {
+  window.addEventListener(UPDATE_REQUIRED_EVENT, listener);
+  return () => {
+    window.removeEventListener(UPDATE_REQUIRED_EVENT, listener);
+  };
+}
+
+export const DESKTOP_LOCAL_CODES = {
+  IPC_VERSION_MISMATCH: "updateRequired",
+  CORE_INCOMPATIBLE: "updateRequired",
+  CORE_UNAVAILABLE: "retryable",
+  PLATFORM_UNAVAILABLE: "retryable",
+} as const;
+
+const ERROR_PAYLOAD_KEYS: ReadonlySet<string> = new Set(["code", "correlation_id", "details"]);
+const ERROR_DETAIL_KEYS: ReadonlySet<string> = new Set([
+  "field",
+  "expected",
+  "actual",
+  "retry_after_s",
+  "correlation_id",
+]);
+
+export type ErrorPayload = {
+  readonly code: string;
+  readonly correlation_id: string | null;
+  readonly details: Readonly<Record<string, string>>;
+};
+
+export function parseErrorPayload(payload: unknown): ErrorPayload | undefined {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return undefined;
+  }
+  const keys = Object.keys(payload);
+  if (keys.length !== ERROR_PAYLOAD_KEYS.size || keys.some((key) => !ERROR_PAYLOAD_KEYS.has(key))) {
+    return undefined;
+  }
+  const candidate = payload as Readonly<Record<keyof ErrorPayload, unknown>>;
+  const { code, correlation_id: correlationId, details } = candidate;
+  if (
+    typeof code !== "string" ||
+    (correlationId !== null && typeof correlationId !== "string") ||
+    typeof details !== "object" ||
+    details === null ||
+    Array.isArray(details) ||
+    !Object.entries(details).every(
+      ([key, value]) => ERROR_DETAIL_KEYS.has(key) && typeof value === "string",
+    )
+  ) {
+    return undefined;
+  }
+  return {
+    code,
+    correlation_id: correlationId,
+    details: details as Readonly<Record<string, string>>,
+  };
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148 documented desktop IPC contract exception)
+# ============================================================
+[exports]
+one_primary = false
+style = "named"
+multi_export_exception = '''
+Documented L-148 contract-module exception: ipc/contract.ts mirrors Rust
+ipc/{commands,events,version,errors}.rs as one atomic contract surface (COMMANDS, EVENTS,
+DESKTOP_IPC_VERSION, DESKTOP_LOCAL_CODES, envelope/hello/handoff/error types, parseEnvelope,
+isCompatibleHello, showUpdateRequired, onUpdateRequired and parseErrorPayload) so
+transport/tauri.ts imports one file with zero @tauri-apps/api coupling.
+'''
+allowed_secondary = [
+  "EVENTS",
+  "DESKTOP_IPC_VERSION",
+  "Envelope",
+  "HelloPayload",
+  "MoneyAmount",
+  "ApprovalHandoff",
+  "DecideApprovalResponse",
+  "DESKTOP_LOCAL_CODES",
+  "ErrorPayload",
+  "parseEnvelope",
+  "isCompatibleHello",
+  "showUpdateRequired",
+  "onUpdateRequired",
+  "parseErrorPayload",
+]
+barrel = '''
+No barrel: transport/tauri.ts and the app shell import the contract file directly.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["types"]
+blank_line_between_groups = false
+sort_within_group = false
+type_imports = "separate (verbatimModuleSyntax)"
+
+external = "none"
+first_party = "none"
+relative = "none"
+
+[imports.forbidden]
+paths = [
+  "@tauri-apps/api/core",
+  "@tauri-apps/api/event",
+  "any FetchTransport",
+]
+reason = '''
+The ipc layer is data and names only; transport/tauri.ts owns the Tauri invoke and listen calls
+(layer-dependencies.toml [forbidden_edges] ipc_to_network).
+'''
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/app/_template/ipc/"
+use_comment_structure = true
+elements = [
+  "file",
+  "inline-constant",
+  "type",
+  "function",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Bounded Context",
+  "Team",
+  "Constant Meaning",
+  "Used By",
+  "Properties",
+  "Invariants",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+]
+
+# ============================================================
+# RULES
+# ============================================================
+[rules]
+one_channel = "Every shell event arrives on EVENTS.any; the envelope's v is checked against DESKTOP_IPC_VERSION before data is used."
+hello = "COMMANDS.hello is started once per app instance by the app shell's mount path (useUpdateRequired installs the update-required listener first, then calls startDesktopHandshake), before any operational command or event subscription, and every command and subscription awaits that same cached promise; isCompatibleHello accepts only a well-formed Envelope<HelloPayload> whose v and ipc_version both equal DESKTOP_IPC_VERSION, whose app_version is a string and whose abi_version is an integer from 0 through 4_294_967_295 (the Rust u32). On a mismatch or a malformed reply, and on a hello rejection whose ErrorPayload is an update-required code such as CORE_INCOMPATIBLE, the transport records the typed 426 verdict (with that local code and the shell's correlation id), only then calls showUpdateRequired, invokes no operational command and rejects each one with that recorded ApiError; any other hello rejection is its own typed ApiError and the next call retries hello (versioning-compatibility.toml [[seams]] desktop-ipc)."
+errors = "An operational invoke or listen rejection is validated by parseErrorPayload as the shell's ErrorPayload with exactly the keys code, correlation_id and details and only the five allow-listed details keys (field, expected, actual, retry_after_s, correlation_id), then mapped to the port's ApiError with the shell's correlation id kept (one is minted only when the shell sent null). The four shell-local codes are classified first and keep their identity in ApiError.localCode: IPC_VERSION_MISMATCH and CORE_INCOMPATIBLE record this app instance as incompatible before they show update-required and are the 426 PROTOCOL_UNSUPPORTED, and CORE_UNAVAILABLE and PLATFORM_UNAVAILABLE are the retryable 503 BACKEND_UNAVAILABLE with retry_after_s as retryAfterMs. A forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED is recorded as the update-required verdict before the view shows and is a 426 with that code. Every other code is kind api with status 0 because IPC has no HTTP status, the code kept when KNOWN_ERROR_CODES has it and UNKNOWN otherwise, and retry_after_s as retryAfterMs; a rejection without that shape is ApiError.parse(). A plain object never reaches a caller."
+incompatible = "Once a hello, an IPC_VERSION_MISMATCH or CORE_INCOMPATIBLE (answering hello or a command), a forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED, or an event envelope with another version has shown that this app instance needs an update, the transport records that typed ApiError as the verdict before it notifies the UI and consults it before every later invoke, subscription and event delivery: a later invoke rejects with that same ApiError, so its localCode and correlation_id survive, startDesktopHandshake resolves false at once, useUpdateRequired starts every mount from isUpdateRequired(), no command is sent and no event reaches a handler."
+no_literal = "A command or event name is read from COMMANDS or EVENTS, never written as a string at an invoke or listen site."
+no_transport = "This file imports no @tauri-apps/api and no FetchTransport; transport/tauri.ts owns the invoke and listen calls."
+handoff_fields = "ApprovalHandoff mirrors the Rust IPC type field for field: url, payment_uri, expected_origin, expected_package, task_id. Exactly one of url and payment_uri is non-null; no payment rail is named that product contract data does not name."
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
+design_rules = [
+  ".code-generation-config/stack/react-web/design-rules/_cross_cutting/layer-dependencies.toml",
+  ".code-generation-config/stack/desktop/design-rules/_cross_cutting/ipc/command-and-event-contract.toml",
+]
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Desktop IPC Contract
+Declares the desktop app's single IPC contract mirroring the Tauri shell's `ipc/commands.rs`,
+`ipc/events.rs`, and `ipc/version.rs`. It holds command and event constants, envelope, hello and
+hand-off types, envelope parsing, the hello compatibility check the transport runs before any
+operational command, and the version-mismatch signal, with no `@tauri-apps/api` or network
+imports. A shell whose hello carries another DESKTOP_IPC_VERSION, or no well-formed hello at all,
+is incompatible: the UI shows the update-required state and sends no operational command to it.
+
+## Provides
+- `COMMANDS`: the closed map of Tauri command names, `hello` included, read at every invoke site,
+- `EVENTS`: the single desktop event channel name every shell event arrives on, read by listen,
+- `DESKTOP_IPC_VERSION`: the expected IPC envelope version the hello and every event envelope must
+  carry,
+- `Envelope`, `HelloPayload`, `MoneyAmount`, `ApprovalHandoff`, `DecideApprovalResponse`: the IPC
+  payload types that mirror the Rust shell's structs field for field,
+- `DESKTOP_LOCAL_CODES`: the shell's four local codes, each with its update-required or retryable
+  action,
+- `ErrorPayload`: the shell's serialized command error that a rejected operational invoke carries,
+- `parseEnvelope`: validates an untrusted IPC event payload as a versioned envelope before any data
+  is read,
+- `isCompatibleHello`: validates the hello envelope and compares both of its versions,
+- `showUpdateRequired`: signals a protocol version mismatch to the shell UI, which shows the
+  update-required view,
+- `onUpdateRequired`: installs the update-required listener the mount path needs before hello,
+- `parseErrorPayload`: validates an untrusted command rejection as the shell's `ErrorPayload` before
+  the transport maps it.
+
+## Architecture Layer: IPC (apps/desktop)
+## Bounded Context: desktop-ipc
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+/**
+ * Closed Tauri command names mirroring Rust ipc/commands.rs - callers never spell literals.
+ * Used by: TauriTransport (apps/desktop/src/transport/tauri.ts) and IPC fixture tests.
+ */
+export const COMMANDS = {
+  /** The handshake command that returns the shell's IPC, app and core ABI versions on mount. */
+  hello: "hello",
+  /** The command that lists loans through the shell, sent only after the hello matched. */
+  listLoans: "list_loans",
+  /** The command that records one approval decision through the shell after the hello matched. */
+  decideApproval: "decide_approval",
+  /** The optional command that updates the native tray menu's translated labels in the shell. */
+  setTrayLabels: "set_tray_labels",
+} as const;
+
+/**
+ * Single desktop event channel name mirroring Rust ipc/events.rs - every shell event arrives here.
+ * Used by: TauriTransport (apps/desktop/src/transport/tauri.ts) and IPC fixture tests.
+ */
+export const EVENTS = {
+  /** The one event channel every shell event arrives on, each wrapped in a versioned envelope. */
+  any: "desktop-event",
+} as const;
+
+/**
+ * Desktop IPC envelope version mirroring Rust ipc/version.rs - mismatch triggers update-required.
+ * Used by: TauriTransport (apps/desktop/src/transport/tauri.ts) and IPC fixture tests.
+ */
+export const DESKTOP_IPC_VERSION = 1 as const;
+
+/**
+ * Purpose:
+ * Versioned envelope carrying one desktop IPC event payload or the hello reply, mirroring the
+ * Rust `Envelope<T>` the shell serializes, so the UI reads the version before it trusts any
+ * field of the data.
+ *
+ * Properties:
+ * - `v`: the numeric envelope version matched against `DESKTOP_IPC_VERSION` before the data is
+ *   read,
+ * - `data`: the untrusted event payload, forwarded to the handler only after version verification.
+ *
+ * Invariants:
+ * `v` is checked against `DESKTOP_IPC_VERSION` before `data` is inspected; a malformed envelope
+ * is rejected, never partly read.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type Envelope<T> = {
+  /** The numeric envelope version matched against `DESKTOP_IPC_VERSION` before the data is read. */
+  readonly v: number;
+  /** The untrusted event payload, forwarded to the handler only after version verification. */
+  readonly data: T;
+};
+
+/**
+ * Purpose:
+ * The hello reply's data mirroring the Rust IPC `HelloPayload` struct field for field: the shell's
+ * IPC version, its app version and the core's ABI version, the first value the UI reads on mount
+ * before it sends any operational command.
+ *
+ * Properties:
+ * - `ipc_version`: the shell's `DESKTOP_IPC_VERSION`, compared for equality before any operational
+ *   command,
+ * - `app_version`: the shell's own version string, reported for support and never used as a gate,
+ * - `abi_version`: the core's ABI version the shell read through the C ABI.
+ *
+ * Invariants:
+ * The UI proceeds only when `ipc_version` and the envelope's `v` both equal
+ * `DESKTOP_IPC_VERSION`; anything else shows the update-required state.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type HelloPayload = {
+  /** The shell's `DESKTOP_IPC_VERSION`, compared for equality before any operational command. */
+  readonly ipc_version: number;
+  /** The shell's own version string, reported for support and never used as a gate. */
+  readonly app_version: string;
+  /** The core's ABI version the shell read through the C ABI. */
+  readonly abi_version: number;
+};
+
+/**
+ * Purpose:
+ * Integer minor-unit monetary amount mirroring the Rust IPC `MoneyAmount` struct field for field,
+ * so an amount crosses the shell boundary without a float and is formatted only by the one money
+ * formatter of the i18n package.
+ *
+ * Properties:
+ * - `minor_units`: the integer amount in the currency's minor unit, a safe integer and never a
+ *   float,
+ * - `currency`: the ISO-4217 alpha-3 currency code the minor units are counted in, as sent.
+ *
+ * Invariants:
+ * `minor_units` is a safe integer formatted only through `@{project}/i18n`'s `formatMoney`, and
+ * the currency is the code the shell sent.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type MoneyAmount = {
+  /** The integer amount in the currency's minor unit, a safe integer and never a float. */
+  readonly minor_units: number;
+  /** The ISO-4217 alpha-3 currency code the minor units are counted in, as sent. */
+  readonly currency: string;
+};
+
+/**
+ * Purpose:
+ * Checkout or payment-app hand-off payload mirroring the Rust IPC `ApprovalHandoff` struct, which
+ * the approval screen validates before it opens the one checkout URL or payment-app URI the shell
+ * returned for a decided approval.
+ *
+ * Properties:
+ * - `url`: the optional https checkout URL, opened only after its origin matches `expected_origin`,
+ * - `payment_uri`: the optional payment-app URI, set only when the hand-off targets a payment app,
+ * - `expected_origin`: the required https origin accompanying `url`, compared before any
+ *   navigation,
+ * - `expected_package`: the optional expected native payment package identifier for a payment-app
+ *   hand-off,
+ * - `task_id`: the optional related task identifier from the Rust IPC struct, passed through
+ *   unchanged.
+ *
+ * Invariants:
+ * Exactly one of `url` and `payment_uri` is non-null; `url` requires `expected_origin`, and the
+ * UI navigates only after checking the origin.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type ApprovalHandoff = {
+  /** The optional https checkout URL, opened only after its origin matches `expected_origin`. */
+  readonly url: string | null;
+  /** The optional payment-app URI, set only when the hand-off targets a payment app. */
+  readonly payment_uri: string | null;
+  /** The required https origin accompanying `url`, compared before any navigation. */
+  readonly expected_origin: string | null;
+  /** The optional expected native payment package identifier for a payment-app hand-off. */
+  readonly expected_package: string | null;
+  /** The optional related task identifier from the Rust IPC struct, passed through unchanged. */
+  readonly task_id: string | null;
+};
+
+/**
+ * Purpose:
+ * Approval decision response payload mirroring the Rust IPC `DecideApprovalResponse` struct, the
+ * one result the approval screen renders after the shell recorded a decision, including the
+ * optional hand-off that continues a payment outside the app.
+ *
+ * Properties:
+ * - `approval_id`: the approval identifier the decision was recorded for, as the shell returned it,
+ * - `task_id`: the parent task identifier the approval belongs to, as the shell returned it,
+ * - `kind`: the approval kind discriminator, kept as the shell's string and mapped by the approval
+ *   screen,
+ * - `amount`: the optional `MoneyAmount` of the approval, null when the approval carries no amount,
+ * - `summary`: the server-supplied non-PII summary label the approval screen renders as plain text,
+ * - `expires_at_ms`: the approval's expiry as epoch milliseconds, after which no decision is
+ *   accepted,
+ * - `decision`: the recorded decision, or `null` while the approval is still pending a decision,
+ * - `handoff`: the optional `ApprovalHandoff` payload that continues the payment outside the app.
+ *
+ * Invariants:
+ * Mirrors the Rust IPC contract field for field; consumers validate `handoff` before navigation
+ * and format `amount` only through `formatMoney`.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type DecideApprovalResponse = {
+  /** The approval identifier the decision was recorded for, as the shell returned it. */
+  readonly approval_id: string;
+  /** The parent task identifier the approval belongs to, as the shell returned it. */
+  readonly task_id: string;
+  /** The approval kind discriminator, kept as the shell's string for the approval screen to map. */
+  readonly kind: string;
+  /** The optional `MoneyAmount` of the approval, null when the approval carries no amount. */
+  readonly amount: MoneyAmount | null;
+  /** The server-supplied non-PII summary label the approval screen renders as plain text. */
+  readonly summary: string;
+  /** The approval's expiry as epoch milliseconds, after which no decision is accepted. */
+  readonly expires_at_ms: number;
+  /** The recorded decision, or `null` while the approval is still pending a decision. */
+  readonly decision: string | null;
+  /** The optional `ApprovalHandoff` payload that continues the payment outside the app. */
+  readonly handoff: ApprovalHandoff | null;
+};
+
+/**
+ * The shell's four local codes and the UI action each needs - Rust's [local_codes], unregistered.
+ * Used by: TauriTransport's toIpcError, which classifies them before the registry fallback
+ */
+export const DESKTOP_LOCAL_CODES = {
+  /** The UI and the shell disagree on the IPC version: show update-required, stop the bridge. */
+  IPC_VERSION_MISMATCH: "updateRequired",
+  /** The core's ABI version check failed at startup: show update-required, disable every action. */
+  CORE_INCOMPATIBLE: "updateRequired",
+  /** The core timed out, crashed or refused the call: offer a retry after `retry_after_s`. */
+  CORE_UNAVAILABLE: "retryable",
+  /** The keyring, notifications, startup entry or single-instance socket failed: offer a retry. */
+  PLATFORM_UNAVAILABLE: "retryable",
+} as const;
+
+/**
+ * The three ErrorPayload keys, code, correlation_id and details - Rust serializes all, no more.
+ * Used by: parseErrorPayload, which refuses a rejection with a missing or an extra key
+ */
+const ERROR_PAYLOAD_KEYS: ReadonlySet<string> = new Set(["code", "correlation_id", "details"]);
+
+/**
+ * The five allowed details keys - Rust's [details] allowed_keys; any other key is malformed.
+ * Used by: parseErrorPayload, which refuses a rejection carrying any other details key
+ */
+const ERROR_DETAIL_KEYS: ReadonlySet<string> = new Set([
+  "field",
+  "expected",
+  "actual",
+  "retry_after_s",
+  "correlation_id",
+]);
+
+/**
+ * Purpose:
+ * The one serialized shell error, mirroring the Rust IPC `ErrorPayload` struct field for field: a
+ * registry or shell-local code, the operation's correlation id and the allow-listed details, so an
+ * operational command's rejection reaches the transport as data it validates and maps.
+ *
+ * Properties:
+ * - `code`: a registry code the shell keeps verbatim, or one of its four shell-local codes,
+ * - `correlation_id`: the failed operation's correlation id, or null before the core minted one,
+ * - `details`: the five allow-listed keys as short strings, of which the UI reads only
+ *   `retry_after_s`.
+ *
+ * Invariants:
+ * The payload carries no server message, token, command payload or stack; `parseErrorPayload`
+ * accepts exactly these three keys and only the five allow-listed details keys, and the transport
+ * maps it to the port's `ApiError` before any caller sees it.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type ErrorPayload = {
+  /** A registry code the shell keeps verbatim, or one of its four shell-local codes. */
+  readonly code: string;
+  /** The failed operation's correlation id, or null before the core minted one. */
+  readonly correlation_id: string | null;
+  /** The five allow-listed keys as short strings, of which the UI reads only `retry_after_s`. */
+  readonly details: Readonly<Record<string, string>>;
+};
+
+/**
+ * Purpose:
+ * Validates an untrusted operational command rejection as the shell's `ErrorPayload` before the
+ * transport maps it: exactly the keys `code`, `correlation_id` and `details`, and only the five
+ * allow-listed details keys, so a plain string, a missing or extra key, an unlisted detail or a
+ * non-string value never reaches a caller as if it were the shell's typed error.
+ *
+ * Parameters:
+ * - `payload`: the raw value an operational `invoke` rejected with, untrusted until its shape is
+ *   checked.
+ *
+ * Returns:
+ * The validated `ErrorPayload`, or undefined when the rejection does not have its exact shape;
+ * the transport maps undefined to `ApiError.parse()`.
+ *
+ * Errors:
+ * None - a malformed rejection is reported as undefined, never thrown.
+ *
+ * Side Effects:
+ * None - pure structural validation.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread inside the desktop webview, when an operational command rejects.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function parseErrorPayload(payload: unknown): ErrorPayload | undefined {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return undefined;
+  }
+  const keys = Object.keys(payload);
+  if (keys.length !== ERROR_PAYLOAD_KEYS.size || keys.some((key) => !ERROR_PAYLOAD_KEYS.has(key))) {
+    return undefined;
+  }
+  const candidate = payload as Readonly<Record<keyof ErrorPayload, unknown>>;
+  const { code, correlation_id: correlationId, details } = candidate;
+  if (
+    typeof code !== "string" ||
+    (correlationId !== null && typeof correlationId !== "string") ||
+    typeof details !== "object" ||
+    details === null ||
+    Array.isArray(details) ||
+    !Object.entries(details).every(
+      ([key, value]) => ERROR_DETAIL_KEYS.has(key) && typeof value === "string",
+    )
+  ) {
+    return undefined;
+  }
+  return {
+    code,
+    correlation_id: correlationId,
+    details: details as Readonly<Record<string, string>>,
+  };
+}
+
+/**
+ * The window event, "desktop:update-required" - one signal for the update view.
+ * Used by: showUpdateRequired, which dispatches it, and onUpdateRequired
+ */
+const UPDATE_REQUIRED_EVENT = "desktop:update-required";
+
+/**
+ * The largest ABI version, 4_294_967_295 - the Rust u32 hello field never exceeds it.
+ * Used by: isCompatibleHello, which refuses a larger or fractional abi_version
+ */
+const MAX_ABI_VERSION = 4_294_967_295;
+
+/**
+ * Purpose:
+ * Validates that an untrusted Tauri event payload is a versioned `{ v, data }` envelope before
+ * `TauriTransport` checks `DESKTOP_IPC_VERSION`, so no event handler ever reads the data of a
+ * payload that has no numeric version.
+ *
+ * Parameters:
+ * - `payload`: the raw event or hello payload delivered by `@tauri-apps/api`, still untrusted at
+ *   this point.
+ *
+ * Returns:
+ * The validated `Envelope<unknown>`, with its data still untrusted.
+ *
+ * Errors:
+ * Throws `TypeError` when `payload` is not an object carrying a numeric `v` and `data` key.
+ *
+ * Side Effects:
+ * None - pure structural validation.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread inside the desktop webview event callback.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function parseEnvelope(payload: unknown): Envelope<unknown> {
+  if (typeof payload !== "object" || payload === null) {
+    throw new TypeError("Malformed desktop IPC envelope");
+  }
+  const candidate = payload as { readonly v?: unknown; readonly data?: unknown };
+  if (typeof candidate.v !== "number" || !("data" in candidate)) {
+    throw new TypeError("Malformed desktop IPC envelope");
+  }
+  return { v: candidate.v, data: candidate.data };
+}
+
+/**
+ * Purpose:
+ * Decides whether the shell that answered `hello` speaks this UI's IPC version: the reply must be
+ * a well-formed `Envelope<HelloPayload>` whose `v` and `ipc_version` both equal
+ * `DESKTOP_IPC_VERSION`, with a string app version and a numeric ABI version.
+ *
+ * Parameters:
+ * - `payload`: the raw value the `hello` command resolved with, untrusted until both versions are
+ *   compared.
+ *
+ * Returns:
+ * True only for a matching, well-formed hello; false for a mismatch or a malformed reply.
+ *
+ * Errors:
+ * None - a malformed reply is an incompatible shell, reported as false.
+ *
+ * Side Effects:
+ * None - pure structural validation and comparison.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread, once on mount, before the first operational command or event subscription.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function isCompatibleHello(payload: unknown): boolean {
+  let envelope: Envelope<unknown>;
+  try {
+    envelope = parseEnvelope(payload);
+  } catch {
+    return false;
+  }
+  if (typeof envelope.data !== "object" || envelope.data === null) {
+    return false;
+  }
+  const hello = envelope.data as Readonly<Partial<Record<keyof HelloPayload, unknown>>>;
+  return (
+    envelope.v === DESKTOP_IPC_VERSION &&
+    hello.ipc_version === DESKTOP_IPC_VERSION &&
+    typeof hello.app_version === "string" &&
+    typeof hello.abi_version === "number" &&
+    Number.isInteger(hello.abi_version) &&
+    hello.abi_version >= 0 &&
+    hello.abi_version <= MAX_ABI_VERSION
+  );
+}
+
+/**
+ * Purpose:
+ * Signals the desktop shell UI to render the update-required view when the hello reply or an IPC
+ * envelope version does not match `DESKTOP_IPC_VERSION`, so the user is told to update instead of
+ * seeing operational screens fail.
+ *
+ * Parameters:
+ * None
+ *
+ * Returns:
+ * Nothing; the app shell's update-required boundary listens for the event.
+ *
+ * Errors:
+ * None.
+ *
+ * Side Effects:
+ * Dispatches the custom `desktop:update-required` event on `window` once per call.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread inside the desktop webview, from the transport's version checks.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function showUpdateRequired(): void {
+  window.dispatchEvent(new CustomEvent(UPDATE_REQUIRED_EVENT));
+}
+
+/**
+ * Purpose:
+ * Installs the update-required listener the desktop mount path needs before it starts the hello
+ * handshake, so a mismatch reported by the handshake or by a later event envelope always reaches
+ * the update-required view instead of being dispatched to nobody.
+ *
+ * Parameters:
+ * - `listener`: the callback that switches the shell UI to its update-required view.
+ *
+ * Returns:
+ * The function that removes exactly this listener, for the mount effect's cleanup.
+ *
+ * Errors:
+ * None.
+ *
+ * Side Effects:
+ * Adds one `desktop:update-required` listener on `window`; the returned function removes it.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread inside the desktop webview, once when the app shell mounts.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function onUpdateRequired(listener: () => void): () => void {
+  window.addEventListener(UPDATE_REQUIRED_EVENT, listener);
+  return () => {
+    window.removeEventListener(UPDATE_REQUIRED_EVENT, listener);
+  };
+}
+'''
+
+output_example_tauri_transport = '''
+/*
+# Tauri Transport Adapter
+Implements `ApiTransport` over `@tauri-apps/api` in `apps/desktop/src/transport/tauri.ts` (S-18;
+documented `file_equals_export` path exception aligned with the `desktop` target's
+`command-and-event-contract.toml`). This is the only layer in `apps/desktop` allowed to import
+`@tauri-apps/api`; every command name, event name and version check comes from `../ipc/contract`.
+The app shell's mount path starts the cached `hello` handshake through `startDesktopHandshake`
+right after it installs the update-required listener, and every operational command and event
+subscription awaits that same promise; on a mismatch the UI shows the update-required state, no
+operational command is sent and each call rejects with the port's `ApiError`, a 426
+PROTOCOL_UNSUPPORTED. A shell rejection after a compatible `hello` is validated as the shell's
+`ErrorPayload` and becomes a typed `ApiError` that keeps its code and correlation id: the four
+shell-local codes keep their identity in `localCode` with an update-required 426 or a retryable
+503, and a forwarded 426 registry code stays a 426. Every update-required outcome, a hello
+mismatch, a shell-local update code (`CORE_INCOMPATIBLE` answering `hello` included), a forwarded
+registry 426 and a future event envelope, is recorded as one typed verdict before the UI hears of
+it; every later invoke rethrows that `ApiError`, so its local code and correlation id survive,
+and every subscription, event delivery and app shell mount starts from it.
+
+## Provides
+- `startDesktopHandshake`: the cached hello handshake the app shell starts on mount and every
+  command awaits,
+- `isUpdateRequired`: the recorded update-required verdict every app shell mount starts from,
+- `TauriTransport`: the desktop `ApiTransport` implementation gated on that one hello handshake.
+
+## Architecture Layer: Transport (apps/desktop)
+## Bounded Context: desktop-ipc
+## Team: AI Developer
+
+Created_on: 6th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { ApiError, newCorrelationId } from "@{project}/api-client";
+import type { ApiTransport } from "@{project}/api-client";
+import { KNOWN_ERROR_CODES } from "@{project}/generated-types";
+import type { ErrorCode } from "@{project}/generated-types";
+
+import {
+  COMMANDS,
+  DESKTOP_IPC_VERSION,
+  DESKTOP_LOCAL_CODES,
+  EVENTS,
+  isCompatibleHello,
+  parseEnvelope,
+  parseErrorPayload,
+  showUpdateRequired,
+} from "../ipc/contract";
+
+/**
+ * The update-required status, 426 - the port's status for a shell or server too old.
+ * Used by: protocolUnsupported and toIpcError in this file
+ */
+const UPGRADE_REQUIRED_STATUS = 426;
+
+/**
+ * The retryable status, 503 - the port's status for an unavailable core or platform.
+ * Used by: toIpcError, for CORE_UNAVAILABLE and PLATFORM_UNAVAILABLE
+ */
+const UNAVAILABLE_STATUS = 503;
+
+/**
+ * The registry code PROTOCOL_UNSUPPORTED - the 426 for a shell this UI cannot use.
+ * Used by: protocolUnsupported and toIpcError in this file
+ */
+const PROTOCOL_UNSUPPORTED_CODE = "PROTOCOL_UNSUPPORTED";
+
+/**
+ * The registry code APP_UPDATE_REQUIRED - a forwarded 426 that keeps its own code.
+ * Used by: toIpcError, which records it as the update-required verdict before the view shows
+ */
+const APP_UPDATE_REQUIRED_CODE = "APP_UPDATE_REQUIRED";
+
+/**
+ * The registry code BACKEND_UNAVAILABLE - the retryable 503 a local outage maps to.
+ * Used by: toIpcError, for CORE_UNAVAILABLE and PLATFORM_UNAVAILABLE
+ */
+const BACKEND_UNAVAILABLE_CODE = "BACKEND_UNAVAILABLE";
+
+/**
+ * The update action of a local code, "updateRequired" - a DESKTOP_LOCAL_CODES value.
+ * Used by: toIpcError, which records the update-required verdict for it
+ */
+const UPDATE_REQUIRED_ACTION = "updateRequired";
+
+/**
+ * The status of an ordinary IPC failure, 0 - a command over IPC has no HTTP status.
+ * Used by: toIpcError, for every code that is neither local nor a 426
+ */
+const NO_HTTP_STATUS = 0;
+
+/**
+ * The code outside the registry, "UNKNOWN" - a newer shell code never shows raw.
+ * Used by: toIpcError, for a code that KNOWN_ERROR_CODES lacks
+ */
+const UNKNOWN_CODE = "UNKNOWN";
+
+/**
+ * The wait detail key, retry_after_s - whole seconds the shell asks the UI to wait.
+ * Used by: toIpcError, which passes its value to retryAfterMs
+ */
+const RETRY_AFTER_DETAIL = "retry_after_s";
+
+/**
+ * ASCII decimal digits only, [0-9]+ - a retry_after_s with any other text is ignored.
+ * Used by: retryAfterMs, before it converts the seconds to milliseconds
+ */
+const DECIMAL_DIGITS = /^[0-9]+$/;
+
+/**
+ * Milliseconds per second, 1_000 - retry_after_s is seconds, retryAfterMs milliseconds.
+ * Used by: retryAfterMs, which converts the shell's seconds
+ */
+const MS_PER_SECOND = 1_000;
+
+/**
+ * The one cached hello handshake of this app instance - only a transient failure is retried.
+ * Used by: startDesktopHandshake, awaited by every command and subscription
+ */
+let handshake: Promise<boolean> | undefined;
+
+/**
+ * The first update-required ApiError of this app instance - recorded before the UI is told.
+ * Used by: requireUpdate, isUpdateRequired, startDesktopHandshake, ensureCompatible and onEvent
+ */
+let updateRequired: ApiError | undefined;
+
+/**
+ * Purpose:
+ * Starts the one `hello` handshake of this app instance and caches its promise. The app shell's
+ * mount path calls it right after it installs the update-required listener, so an idle mounted UI
+ * reports an unusable shell at once, and every operational command and event subscription awaits
+ * the same promise instead of starting a second handshake. A `hello` rejection is parsed like any
+ * shell rejection, so `CORE_INCOMPATIBLE` becomes the recorded 426 verdict with its local code and
+ * the shell's correlation id instead of a bare false.
+ *
+ * Parameters:
+ * None.
+ *
+ * Returns:
+ * The cached promise of the compatibility verdict: true only for a well-formed, matching hello,
+ * false for a mismatched hello or an update-required rejection, and false at once after this app
+ * instance recorded an update-required verdict.
+ *
+ * Errors:
+ * Rejects with the typed `ApiError` of any other `hello` rejection, such as the retryable 503 of
+ * `CORE_UNAVAILABLE` or `ApiError.parse()`; that failed handshake is dropped, so the next call
+ * sends `hello` again instead of reporting an update.
+ *
+ * Side Effects:
+ * Invokes `hello` once per app instance unless a transient failure dropped it; a mismatch or an
+ * update-required rejection records the typed verdict and only then calls `showUpdateRequired`.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread inside the desktop webview, first from the app shell's mount effect.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function startDesktopHandshake(): Promise<boolean> {
+  if (updateRequired !== undefined) {
+    return Promise.resolve(false);
+  }
+  handshake ??= invoke(COMMANDS.hello).then(
+    (reply) => {
+      if (isCompatibleHello(reply)) {
+        return true;
+      }
+      requireUpdate(protocolUnsupported());
+      return false;
+    },
+    (error: unknown) => {
+      const failure = toIpcError(error);
+      if (updateRequired !== undefined) {
+        return false;
+      }
+      handshake = undefined;
+      throw failure;
+    },
+  );
+  return handshake;
+}
+
+/**
+ * Purpose:
+ * Reports whether this app instance recorded an update-required verdict, so every mount of the
+ * app shell, a remount included, starts from that verdict instead of from a cached successful
+ * `hello` and keeps showing the update-required view.
+ *
+ * Parameters:
+ * None.
+ *
+ * Returns:
+ * True once a mismatched hello, a shell-local update code, a forwarded registry 426 or a future
+ * event envelope was recorded; false before any of them.
+ *
+ * Errors:
+ * None.
+ *
+ * Side Effects:
+ * None - it reads the recorded verdict only.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread inside the desktop webview, from the app shell's state initializer.
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function isUpdateRequired(): boolean {
+  return updateRequired !== undefined;
+}
+
+/** Records the first update-required verdict, then tells the UI; returns the error it was given. */
+function requireUpdate(error: ApiError): ApiError {
+  updateRequired ??= error;
+  showUpdateRequired();
+  return error;
+}
+
+/** Builds the port's 426 PROTOCOL_UNSUPPORTED, keeping the shell's id and code when it sent one. */
+function protocolUnsupported(correlationId?: string, localCode?: string): ApiError {
+  return ApiError.api({
+    status: UPGRADE_REQUIRED_STATUS,
+    code: PROTOCOL_UNSUPPORTED_CODE,
+    ...(localCode === undefined ? {} : { localCode }),
+    correlationId: correlationId ?? newCorrelationId(),
+  });
+}
+
+/** Narrows a shell code to the generated registry union; any other code maps to UNKNOWN. */
+function isErrorCode(code: string): code is ErrorCode {
+  return KNOWN_ERROR_CODES.has(code);
+}
+
+/** Narrows a shell code to one of the shell's four local codes, which the registry never holds. */
+function isDesktopLocalCode(code: string): code is keyof typeof DESKTOP_LOCAL_CODES {
+  return Object.hasOwn(DESKTOP_LOCAL_CODES, code);
+}
+
+/** Reads `retry_after_s` as whole decimal seconds and returns the wait in milliseconds. */
+function retryAfterMs(seconds: string | undefined): number | undefined {
+  if (seconds === undefined || !DECIMAL_DIGITS.test(seconds)) {
+    return undefined;
+  }
+  const milliseconds = Number(seconds) * MS_PER_SECOND;
+  return Number.isSafeInteger(milliseconds) ? milliseconds : undefined;
+}
+
+/** Maps a shell rejection to the port's ApiError; a malformed rejection is `ApiError.parse()`. */
+function toIpcError(error: unknown): ApiError {
+  const payload = parseErrorPayload(error);
+  if (payload === undefined) {
+    return ApiError.parse();
+  }
+  const { code } = payload;
+  const correlationId = payload.correlation_id ?? newCorrelationId();
+  const wait = retryAfterMs(payload.details[RETRY_AFTER_DETAIL]);
+  const retry = wait === undefined ? {} : { retryAfterMs: wait };
+  if (isDesktopLocalCode(code)) {
+    if (DESKTOP_LOCAL_CODES[code] === UPDATE_REQUIRED_ACTION) {
+      return requireUpdate(protocolUnsupported(correlationId, code));
+    }
+    return ApiError.api({
+      status: UNAVAILABLE_STATUS,
+      code: BACKEND_UNAVAILABLE_CODE,
+      localCode: code,
+      ...retry,
+      correlationId,
+    });
+  }
+  if (code === PROTOCOL_UNSUPPORTED_CODE || code === APP_UPDATE_REQUIRED_CODE) {
+    return requireUpdate(ApiError.api({ status: UPGRADE_REQUIRED_STATUS, code, correlationId }));
+  }
+  return ApiError.api({
+    status: NO_HTTP_STATUS,
+    code: isErrorCode(code) ? code : UNKNOWN_CODE,
+    ...retry,
+    correlationId,
+  });
+}
+
+/** Resolves once `hello` matched; throws the recorded verdict or the handshake's typed error. */
+async function ensureCompatible(): Promise<void> {
+  await startDesktopHandshake();
+  if (updateRequired !== undefined) {
+    throw updateRequired;
+  }
+}
+
+/** Invokes one operational command after `hello` matched; a rejection becomes an `ApiError`. */
+async function invokeChecked<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  await ensureCompatible();
+  try {
+    return await invoke<T>(command, args);
+  } catch (error: unknown) {
+    throw toIpcError(error);
+  }
+}
+
+/**
+ * Desktop ApiTransport over Tauri invoke/listen, gated on hello, with versioned event envelopes.
+ * Used by: apps/desktop/src/main.tsx (createApiClient({ transport: TauriTransport }))
+ */
+export const TauriTransport: ApiTransport = {
+  listLoans: (request) => invokeChecked(COMMANDS.listLoans, { request }),
+  decideApproval: (request) => invokeChecked(COMMANDS.decideApproval, { request }),
+  setTrayLabels: (request) => invokeChecked(COMMANDS.setTrayLabels, { request }),
+  onEvent: async (handler) => {
+    if (!(await startDesktopHandshake()) || updateRequired !== undefined) {
+      return () => undefined;
+    }
+    try {
+      return await listen(EVENTS.any, (event) => {
+        if (updateRequired !== undefined) {
+          return;
+        }
+        const envelope = parseEnvelope(event.payload);
+        if (envelope.v !== DESKTOP_IPC_VERSION) {
+          requireUpdate(protocolUnsupported());
+          return;
+        }
+        handler(envelope.data);
+      });
+    } catch (error: unknown) {
+      throw toIpcError(error);
+    }
+  },
+};
+'''
+
+output_example_update_required = '''
+/*
+# Update Required Hook
+The desktop app shell's mount path for the IPC handshake: it installs the update-required listener
+first and then starts the cached `hello` handshake, so a shell this UI cannot talk to switches the
+idle, freshly mounted window to its update-required view before the user issues any command. The
+hook starts from the transport's recorded update-required verdict and also applies the
+handshake's own, so a verdict recorded before this mount, a forwarded registry 426 included,
+still reaches the view. It holds no Tauri import of its own; the transport
+owns `invoke` and the contract owns the event name.
+
+## Provides
+- `useUpdateRequired`: the app shell's mount hook that starts the handshake and reports the
+  update-required state.
+
+## Architecture Layer: Composition Root (apps/desktop)
+## Bounded Context: desktop-ipc
+## Team: AI Developer
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { useEffect, useState } from "react";
+
+import { onUpdateRequired } from "../ipc/contract";
+import { isUpdateRequired, startDesktopHandshake } from "../transport/tauri";
+
+/**
+ * Purpose:
+ * Reports whether the desktop shell needs an update: its state starts from the transport's
+ * recorded verdict, then on mount it installs the update-required listener and only then starts
+ * the cached `hello` handshake, so `App.tsx` renders the update-required view on a first mount and
+ * on every remount while the window is still idle, without waiting for the first command.
+ *
+ * Errors:
+ * None - an update-required hello sets the state, and a transient hello failure is left to the
+ * commands that report it; nothing is thrown into the render.
+ *
+ * Idempotency:
+ * The handshake runs once per app instance; a remount, including the Strict Mode double effect,
+ * awaits the same cached promise and never sends a second `hello`.
+ *
+ * Execution Context:
+ * The React render thread inside the desktop webview; the effect runs once when the shell mounts.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function useUpdateRequired(): boolean {
+  const [required, setRequired] = useState(isUpdateRequired);
+  useEffect(() => {
+    const show = (): void => {
+      setRequired(true);
+    };
+    const stop = onUpdateRequired(show);
+    void startDesktopHandshake().then(
+      (compatible) => {
+        if (!compatible) {
+          show();
+        }
+      },
+      () => undefined,
+    );
+    return stop;
+  }, []);
+  return required;
+}
+'''
+
+[quick_check]
+check = '''
+✅ Are the command and event names declared once and read from COMMANDS/EVENTS?
+✅ Is every event on EVENTS.any and the envelope's v checked before data is used?
+✅ Is hello in COMMANDS, started once on mount after the update-required listener is installed,
+   and checked by isCompatibleHello before any operational command, with update-required and no
+   operational invoke on a mismatch?
+✅ Do commands and subscriptions await the same cached handshake promise?
+✅ Is a hello CORE_INCOMPATIBLE recorded as the typed 426 verdict, rethrown by every gated command
+   with its localCode and correlation_id, and is a transient hello failure retried instead?
+✅ Is every update-required outcome, a forwarded registry 426 included, recorded before the event,
+   and does every mount of useUpdateRequired start from isUpdateRequired()?
+✅ Is abi_version accepted only as an integer from 0 through 4_294_967_295?
+✅ Is every operational invoke rejection validated as ErrorPayload and mapped to a typed ApiError
+   that keeps its code and correlation id, never passed on as a plain object?
+✅ Are there no @tauri-apps/api imports and no FetchTransport, fetch, WebSocket or EventSource?
+✅ Is Envelope<T> exactly { v, data }?
+✅ Does ApprovalHandoff carry the Rust hand-off's five fields, with exactly one target?
+'''

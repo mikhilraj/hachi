@@ -1,0 +1,219 @@
+# ============================================================
+# CROSS-CUTTING RULE: Layer Dependencies (C includes)
+# ============================================================
+# Applies to: ALL LAYERS (abi, native, verification, examples)
+# The toolchain pseudo-layer (the c/ root files CMakeLists.txt, toolchain/*, .clang-format and
+# .gitignore; later .clang-tidy) declares no C type or function and includes nothing, so it has no
+# row in this file (c-lib §3, §4.7).
+
+[metadata]
+rule_id = "layer-dependencies"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Layer Dependency Rule (C includes)"
+description = "Includes point inward, toward the ABI contract and the common support, never outward. Each layer is a folder of c/ (abi = c/include/ + c/cbindgen.toml, native = c/src/, verification = c/tests/ + c/fuzz/, examples = c/examples/), and every allowed edge is an #include of a header name pattern listed below, resolved through the include roots of c-lib §2.2 (-I c/include, -I c/tests/support, -I c/src). The public header depends on nothing first-party: it is generated from shared-cabi-presentation."
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+[local_notes]
+monorepo_edge = "monorepo-layout.toml [dependency_flow.edges] gives c-lib one outward edge, c-lib -> rust-sdk: c/ links lib{project}_core and includes the header generated from sdk/. An #include of anything under backend/, contracts/ or android/ fails just check-boundaries; this file governs the edges inside c/."
+native_never_public = "c-abi-contract.toml [hand_written_c] no_public_header: native code never includes the public header. It is the forbidden native -> abi edge below."
+
+# ============================================================
+# DEPENDENCY FLOW
+# ============================================================
+
+[dependency_flow]
+allowed = "examples → abi; verification/abi_tests → abi | tests/support; verification/unit_tests → native/{feature} | native/common | tests/support; verification/fuzz → native/{feature} | native/common | fuzz/support; native/{feature} → native/common; native/common → acyclic intra-common DAG (span -> compiler, checked -> compiler + status)"
+forbidden = "abi → anything first-party; native → abi | verification | examples | another feature; examples → native | verification; verification → examples"
+diagram = """
+examples ──────────────► abi (public header) + lib{project}_core
+verification/abi_tests ─► abi (public header) + lib{project}_core + tests/support
+verification/unit_tests ──► native/{feature} + native/common + tests/support            [deferred]
+verification/fuzz ────────► native/{feature} + native/common + fuzz/support             [deferred]
+native/{feature} ───────► native/common                                                 [deferred]
+native/common ──────────► acyclic intra-common DAG + libc subset                        [deferred]
+abi ────────────────────► <stdint.h> <stddef.h> <stdbool.h> only
+                          (generated from shared-cabi-presentation)
+"""
+# Features never include each other: two features that need each other's output are composed in
+# Rust by the owner crate's wrappers (organization/shared-vs-modules.toml; the deferred
+# module-communication rule, c-lib §7.8).
+
+# ============================================================
+# RULES BY LAYER
+# ============================================================
+# Key schema: rust-backend's, renamed for C. can_import_from / cannot_import_from become
+# can_include_from / cannot_include_from (C includes, not imports); allowed_external_crates becomes
+# allowed_system_headers; allowed_workspace_crates becomes allowed_first_party_includes (the exact
+# header name patterns, as written in the #include line). There is no thiserror equivalent: no
+# third-party header is allowed in any layer (dependencies/external-dependencies.toml).
+
+[abi]
+folders = ["c/include/", "c/cbindgen.toml"]
+can_include_from = []  # nothing first-party: the header is generated
+cannot_include_from = ["native", "verification", "examples"]
+allowed_system_headers = ["<stdint.h>", "<stddef.h>", "<stdbool.h>"]  # cbindgen sys_includes, no_includes = true
+allowed_first_party_includes = []
+allowed_tooling = ["cbindgen, run only through just export-header (cargo xtask export-header in sdk/)"]
+
+[native]
+status = "code deferred until the first hot-path admission (organization/hot-path-admission.toml; L-82 as amended on 5th-Nov-2026: this layer rule is generated now)"
+folders = ["c/src/common/", "c/src/{feature}/"]
+can_include_from = ["common (from a {feature} unit or header, or along the acyclic intra-common DAG)"]
+cannot_include_from = ["abi", "verification", "examples", "any other {feature}"]
+allowed_system_headers = [
+    "<stdint.h>",
+    "<stddef.h>",
+    "<stdbool.h>",
+    "<limits.h>",
+    "<float.h>",
+    "<string.h> (memcpy, memmove, memset only)",
+    "<math.h> (the two f-suffixed sets of dependencies/external-dependencies.toml: bit-exact-safe and platform-approximate)",
+]
+allowed_first_party_includes = [
+    "\"common/{c_prefix}_native_{support}.h\"  ({support} = status | span | compiler | checked | assert)",
+    "\"{feature}/{c_prefix}_native_{feature}.h\"  (the feature's own FFI header; a unit includes it first)",
+    "\"{feature}/{c_prefix}_native_{feature}_internal.h\"  (only from a unit of the same feature)",
+    "\"{feature}/{c_prefix}_native_{feature}_constants.h\"  (only from a header or unit of the same feature)",
+]
+common_rule = "A c/src/common/ header may include only allowed system headers and other common/ headers along the acyclic intra-common DAG (compiler, status and assert include no first-party header; span includes compiler; checked includes compiler and status); never a feature header, the public header or a test header."
+allowed_tooling = ["cc (from sdk/crates/shared/native/infrastructure/build.rs, the one owner)", "clang/gcc", "clang-format", "clang-tidy"]
+
+[verification]
+folders = ["c/tests/", "c/fuzz/ (deferred)"]
+can_include_from = [
+    "abi (c/tests/abi/: the public header)",
+    "native (c/tests/{feature}/ and c/fuzz/{feature}/, deferred: the feature under test through its FFI header, and common)",
+    "tests/support (c/tests/ only: the unit/ABI test harness)",
+    "fuzz/support (c/fuzz/ only, deferred: the fuzz harness support header)",
+]
+cannot_include_from = ["examples"]
+allowed_system_headers = [
+    "<stdio.h>",
+    "<stdlib.h>",
+    "<string.h>",
+    "<stddef.h> (offsetof)",
+    "<stdint.h>, <stdbool.h> (already reached through the public header)",
+    "<math.h> (feature tests only, deferred)",
+    "<cstddef>, <cstdint> (test_header_cpp.cpp only: the C++ spellings of the two C headers)",
+]
+include_shapes = [
+    "a C ABI test (c/tests/abi/test_*.c): <{project}_core.h>, then \"{c_prefix}_test.h\", then system headers",
+    "the C++ compile test (c/tests/abi/test_header_cpp.cpp): <{project}_core.h>, then <cstddef> and <cstdint>; it never includes the harness and never links it or the library",
+    "a native unit test (c/tests/{feature}/test_*.c, deferred): the feature FFI header, then optional \"common/...\" headers, then \"{c_prefix}_test.h\", then system headers",
+    "a fuzz harness (c/fuzz/{feature}/fuzz_*.c, deferred): \"{c_prefix}_fuzz.h\", then the feature FFI header, then optional \"common/...\" headers, then system headers; never \"{c_prefix}_test.h\"",
+    "the two support headers (c/tests/support/{c_prefix}_test.h, c/fuzz/support/{c_prefix}_fuzz.h): system headers only",
+]
+banned_system_headers = [
+    "<assert.h> (the harness asserts: {C_PREFIX}_ASSERT_* keeps counting and reports every failure)",
+    "<dlfcn.h> (tests link lib{project}_core through the imported CMake target, c-lib D22; no dlopen)",
+]
+allowed_first_party_includes = [
+    "<{project}_core.h>  (c/tests/abi/ and test_header_cpp.cpp: the header under test, angle brackets)",
+    "\"{c_prefix}_test.h\"  (c/tests/ only: the header-only harness of c/tests/support/; never c/fuzz/)",
+    "\"{feature}/{c_prefix}_native_{feature}.h\"  (c/tests/{feature}/ and c/fuzz/{feature}/, deferred: the FFI header only, never _internal.h or a unit)",
+    "\"common/{c_prefix}_native_{support}.h\"  (deferred, as above)",
+    "\"{c_prefix}_fuzz.h\"  (c/fuzz/{feature}/, deferred: c/fuzz/support/)",
+]
+allowed_tooling = [
+    "CMake + CTest",
+    "clang/gcc (C)",
+    "a C++17 compiler (test_header_cpp.cpp only, flags from cxxflags.txt)",
+    "${CMAKE_NM} (llvm-nm or nm) on ELF/Mach-O, or dumpbin / llvm-readobj on Windows PE/COFF, passed to check_exports.cmake as -DNM= / -DDUMPBIN=",
+    "AddressSanitizer, UndefinedBehaviorSanitizer",
+    "libFuzzer (clang only, deferred)",
+]
+
+[examples]
+folders = ["c/examples/{example}/"]
+can_include_from = ["abi (the public header only)"]
+cannot_include_from = ["native", "verification", "tests/support"]
+allowed_system_headers = ["the hosted C11 standard library: <stdio.h> for output, <stdlib.h> for getenv and the exit status, <string.h> and the like", "<time.h> and the platform's mutex and condition-variable header (<pthread.h> on POSIX, <threads.h> on Windows), only in an example that waits for a completion event (dependencies/external-dependencies.toml [allowed.examples] host_synchronisation)"]
+allowed_first_party_includes = ["<{project}_core.h>  (the only first-party include of an example)"]
+allowed_tooling = ["CMake"]
+
+# ============================================================
+# NAMED EXCEPTIONS
+# ============================================================
+
+[named_exceptions]
+note = "None inside c/. The one cross-workspace read that touches c/ is the deferred build edge of monorepo-layout.toml [dependency_flow] build_time_reads (shared-native-infrastructure's build.rs compiling c/src/**, D6, L-82): a read from sdk/, not an #include inside c/, and the Rust side reaches the native symbols only through shared-native-infrastructure's unsafe extern \"C\" blocks."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+mechanical = "just check-boundaries reads every C #include line across registry rows (monorepo-layout.toml [dependency_flow] what_counts_as_an_edge); the edges inside c/ are scanned by the compliance row layer-dependencies."
+compliance_scan = '''
+grep -rn '#include' c/examples: only <{project}_core.h>, standard headers and, in a waiting host, <time.h> plus <pthread.h> or <threads.h>.
+grep -rn '#include "' c/tests/abi: only "{c_prefix}_test.h", and never in test_header_cpp.cpp.
+grep -rn '#include' c/include: only <stdint.h>, <stddef.h>, <stdbool.h>.
+grep -rnE '#include ["<]{project}_core\.h' c/src: none (native never includes the public header).
+grep -rnE '#include <(assert|dlfcn)\.h>' c/tests c/fuzz: none.
+grep -rn '#include "' c/src/common: only acyclic "common/{c_prefix}_native_{compiler,status}.h" includes (span -> compiler; checked -> compiler, status; compiler/status/assert: none).
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Am I including from the right layer?"
+check = """
+✅ abi (generated header): <stdint.h>, <stddef.h>, <stdbool.h> only; nothing first-party
+✅ examples: <{project}_core.h> + hosted standard headers (+ <time.h> and the platform mutex header in a waiting host); never "{c_prefix}_test.h", never c/src/
+✅ tests/abi C tests: <{project}_core.h> + "{c_prefix}_test.h" + hosted standard headers; never <assert.h> or <dlfcn.h>
+✅ test_header_cpp.cpp: <{project}_core.h> + <cstddef> and <cstdint>; no harness
+✅ native {feature} (deferred): its own feature headers + "common/..." + the allowed libc subset; never the public header
+✅ native common (deferred): system headers + acyclic intra-common DAG only (span -> compiler; checked -> compiler, status; compiler/status/assert: system only)
+✅ unit tests (deferred): the feature's FFI header + common + "{c_prefix}_test.h"; fuzz harnesses (deferred): the feature's FFI header + common + "{c_prefix}_fuzz.h" (never "{c_prefix}_test.h", never _internal.h or a .c)
+✅ no third-party header anywhere in c/
+"""
+
+[example]
+code = '''
+/* c/examples/{example}/main.c (excerpt) */
+/* ✅ an example reaches the sdk through the public header only */
+#include <{project}_core.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+
+/* ❌ an example never borrows the test harness or a native header */
+#include "{c_prefix}_test.h"                  /* verification layer */
+#include "common/{c_prefix}_native_span.h"    /* native layer       */
+
+/* c/tests/abi/test_core.c (excerpt) */
+/* ✅ the header under test first (its own IncludeCategories priority), then the harness */
+#include <{project}_core.h>
+
+#include "{c_prefix}_test.h"
+
+#include <string.h>
+
+/* ❌ the harness asserts; dlopen is never needed because CMake links lib{project}_core */
+#include <assert.h>
+#include <dlfcn.h>
+
+/* c/src/vad/{c_prefix}_native_vad_frame.c (deferred; vad is the running example only) */
+/* ✅ own feature header first, then common, then the allowed libc subset */
+#include "vad/{c_prefix}_native_vad.h"
+
+#include "common/{c_prefix}_native_checked.h"
+
+#include <string.h>
+
+/* ❌ native code never includes the public header or another feature */
+#include <{project}_core.h>
+#include "denoise/{c_prefix}_native_denoise.h"
+'''

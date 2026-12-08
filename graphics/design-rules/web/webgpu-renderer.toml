@@ -1,0 +1,121 @@
+# ============================================================
+# DESIGN RULE: The WebGPU renderer
+# ============================================================
+# Applies to: webgpu-infrastructure src/render/ (graphics.md §4.2, §13.1; L-150, L-154). WebGPU through
+# web-sys in a dedicated module Worker on an OffscreenCanvas.
+# Source: graphics.md §13.1, §10.3; react-web §11.4 (the worker and degrade path).
+
+[metadata]
+rule_id = "webgpu-renderer"
+layer = "web"
+category = "webgpu"
+severity = "error"
+applies_to = ["renderer", "binding"]
+version = "1.0.0"
+
+[rule]
+name = "WebGPU in a dedicated worker on an OffscreenCanvas, configured sRGB with premultiplied alpha"
+description = """
+webgpu-infrastructure implements Renderer with WebGPU through web-sys, behind
+--cfg=web_sys_unstable_apis, in a dedicated module Worker on an OffscreenCanvas the page transfers.
+requestAdapter then requestDevice with default limits; the canvas is configured with
+navigator.gpu.getPreferredCanvasFormat() plus an sRGB view format and alphaMode "premultiplied". One
+render or compute pipeline per PipelineKind comes from the naga-normalised WGSL. One command encoder
+per frame holds the compute passes first and the render pass after; one submit per frame.
+device.lost is forwarded to the TypeScript side, which recreates once and then degrades. No WebGL2
+path.
+"""
+
+[device]
+adapter = "navigator.gpu.requestAdapter() in the worker; no adapter is Unsupported(NoAdapter)"
+device = "adapter.requestDevice(); default limits, no optional feature required"
+lost = "the device.lost handler is registered as the device is created (DeviceLoss::watch) and keeps the loss as terminal state, so every later render reports FrameStatus::DeviceLost; it calls the worker's on_device_lost callback as the promise resolves, so an idle worker that requests no frame still learns of it; the TypeScript side recreates once, then shows the feature's Canvas 2D / SVG version (§13.1)"
+errors = "an uncaptured device error is reported through the typed JS error and logged with no user data"
+caps = "RendererCaps comes from the device limits: max_storage_buffer_bytes, max_workgroup_invocations, max_workgroups_per_dimension and the texture size"
+
+[canvas]
+format = "navigator.gpu.getPreferredCanvasFormat() plus an sRGB view format (a -srgb view over the configured texture) so blending matches Vulkan (§10.3)"
+alpha = "alphaMode \"premultiplied\"; the colour input is premultiplied linear RGBA"
+size = "the canvas size is SurfaceSize in physical pixels; devicePixelRatio is read on the page side, never here"
+context = "the worker gets its own context from the transferred OffscreenCanvas; it never touches the DOM, window or document"
+one_canvas = "one canvas and one session per worker; a second create replaces nothing and is rejected"
+headless = "the canvas is optional: a session built without one runs compute() only, and render() and resize() without one are a canvas error"
+
+[frame]
+encoder = "one GPUCommandEncoder per frame: every compute pass first, then the render pass"
+submit = "one queue.submit per frame; no second submission and no submit inside a pass; a buffer replacement submits nothing of its own: the bytes it keeps and the writes after it are copies staged for the next frame's encoder, recorded in order before its passes, and the old buffers and write staging buffers stay alive until that encoder is submitted"
+passes = "WebGPU orders the passes' buffer use itself; the core's reads/writes still decide the passes' order"
+clear = "the render pass clears the colour attachment on load and resolves the MSAA attachment in the same pass"
+readback = "mapAsync through a MAP_READ staging buffer; poll_readback checks the map state and never blocks"
+buffers = "a delta's buffer is created at exactly its declared size with the usage its flags declare plus COPY_SRC and COPY_DST, keeps that declared (logical) usage beside it, READBACK included, which no GPU flag of its own carries, and is reused only when the held one has that size and its logical usage covers the declaration; otherwise it is replaced, the old bytes the new size covers copied in first by the next frame's encoder (the submit rule above), so a shrink leaves no tail for a copy, a binding or a readback to reach and a partial update of a grown or re-usaged buffer keeps its unchanged bytes; a declaration or write of a partial word is an error; before a frame writes or records anything, every buffer its work declares must be held at exactly the declared size with every declared usage in its logical usage (FrameBuffers::check_declared), or the work is rejected, so a buffer uploaded as STORAGE alone is never read back; a delta delivered again after a frame the renderer did not submit writes only the changes appended since the last submit (FrameBuffers::upload), so a replayed resize or write is never staged twice"
+
+idle = "an idle FrameOutput submits nothing; the worker posts an idle status and the page stops scheduling frames"
+
+[rules]
+no_webgl = "No WebGL or WebGL2 path and no second renderer (react-web D18)"
+no_threads = "No SharedArrayBuffer and no second worker inside the renderer: the worker itself is the render thread"
+no_unsafe = "No hand-written unsafe; #![deny(unsafe_code)] and a source grep (unsafe-policy.toml)"
+no_dom = "No window, document, HTMLElement or main-thread API; the renderer runs only in the worker"
+
+[enforcement]
+xtask = "cargo xtask check runs clippy with --target wasm32-unknown-unknown, greps for a DOM or WebGL name and checks the pipeline set"
+wasm_test = "wasm-bindgen-test in headless Chromium renders the goldens on the software adapter and reads back through copyTextureToBuffer (§15.2)"
+build = "just build-graphics-web compiles the wasm-release profile and gates the gzip size"
+
+[quick_check]
+check = """
+- Does the renderer run only in a dedicated worker on an OffscreenCanvas?
+- Is the view an sRGB format with alphaMode "premultiplied"?
+- Is there one encoder and one submit per frame, with the compute passes first and a buffer
+  replacement's copies staged into it rather than submitted on their own?
+- Does a delta delivered again after a skipped frame write only the changes appended since the
+  last submit, and is a held buffer's logical usage (READBACK included) checked?
+- Are the caps read from the device limits?
+- Is device.lost forwarded and degraded after one recreation?
+- Is there no WebGL, DOM, SharedArrayBuffer or unsafe?
+"""
+
+[example]
+code = '''
+// Uses web_sys::wasm_bindgen::JsCast::dyn_into (never direct wasm-bindgen) and
+// wasm_bindgen_futures::JsFuture (via Into) on typed web-sys >= 0.3.97 / 0.3.106 promises.
+let gpu = worker_gpu()?;
+let adapter = Into::<wasm_bindgen_futures::JsFuture<_>>::into(gpu.request_adapter())
+    .await
+    .map_err(|_| WebGpuError::Adapter)?
+    .into_option()
+    .ok_or(WebGpuError::Adapter)?;
+let device = Into::<wasm_bindgen_futures::JsFuture<_>>::into(adapter.request_device())
+    .await
+    .map_err(|_| WebGpuError::Device)?;
+let context = canvas
+    .get_context("webgpu")
+    .map_err(|_| WebGpuError::Canvas)?
+    .ok_or(WebGpuError::Canvas)?
+    .dyn_into::<web_sys::GpuCanvasContext>()
+    .map_err(|_| WebGpuError::Canvas)?;
+let format = gpu.get_preferred_canvas_format();
+// srgb_view_format returns &'static str (e.g. "rgba8unorm-srgb" / "bgra8unorm-srgb").
+let srgb_view: js_sys::JsString = srgb_view_format(format).into();
+let config = web_sys::GpuCanvasConfiguration::new(&device, format);
+config.set_alpha_mode(web_sys::GpuCanvasAlphaMode::Premultiplied);
+config.set_view_formats(&[srgb_view]);
+context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §13.1, §10.3 and §15.2",
+  "stack/react-web/design-rules/wasm/graphics-adoption.toml",
+  "design-rules/web/webgpu-compute.toml",
+]
+do = [
+  "run only in the worker on the transferred OffscreenCanvas",
+  "configure an sRGB view and premultiplied alpha",
+  "use one encoder and one submit per frame and forward device loss",
+]
+never = [
+  "add a WebGL path, touch the DOM or use SharedArrayBuffer",
+  "write unsafe or a second renderer",
+  "block on a readback",
+]

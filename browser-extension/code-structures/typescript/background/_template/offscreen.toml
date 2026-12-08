@@ -1,0 +1,1109 @@
+# ============================================================
+# Background Offscreen Code Structure
+# ============================================================
+# The redactor hosts' background side: the Chromium offscreen client (one shared acquisition, typed
+# exchanges under the caller's deadline, the host-requested idle close), the browser-agnostic
+# redactText entry and the Firefox and Safari background RedactorClient host.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: stack/_blueprints/browser-extension.md section 3.5, section 4.1, section 9.5;
+# design-rules/background/offscreen.toml and the comment structures of this folder.
+
+[metadata]
+category = "offscreen"
+layer = "background"
+description = '''
+One offscreenClient, redactText or backgroundRedactor file: offscreenClient acquires the Chromium
+document on the first exchange, reuses it, validates every reply and closes it when the host
+reports its 30 s idle deadline; redactText picks this browser's host; backgroundRedactor is the
+Firefox and Safari host. The placeholder map lives only in the host; a failure refuses the send.
+'''
+typescript_type = "offscreen client module"
+file_pattern = "offscreenClient.ts, redactText.ts, backgroundRedactor.ts"
+primary_export = "offscreenClient"
+owner = "web/extensions/browser-extension/src/background/offscreen"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+/** The tail of the document lifecycle queue: every acquisition and teardown runs behind it. */
+let lifecycle: Promise<void> = Promise.resolve();
+/** The one acquisition in flight, installed before its discovery starts and shared by callers. */
+let acquiring: Promise<void> | null = null;
+/** Counts the exchanges holding the document; an idle close runs only when none remain. */
+let activeRequests = 0;
+
+/**
+ * Purpose:
+ * Owns communication with the Chromium document that hosts the redactor. The background uses this
+ * client to redact a capture, detokenise a backend value with the host's map, drop that map on
+ * sign-out and close the document when the host reports its idle deadline.
+ *
+ * Properties:
+ * - `redact` and `detokenise` run one typed exchange under the caller's AbortSignal
+ * - `dropPlaceholderMap` drops the map and always closes the document, queued with acquisition
+ * - `closeIfIdle` closes the document after the host's idle notice when no exchange is in flight
+ * - `isIdleNotice` recognises the host's hostIdle notice from the exact offscreen document URL
+ *
+ * Invariants:
+ * One acquisition is in flight at a time and every teardown waits for it. An exchange sends only
+ * after a validated acquisition and before its deadline, and accepts only the success kind it
+ * asked for with its own request id.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export const offscreenClient = {
+  /**
+   * Purpose:
+   * Sends one typed redaction request to the Chromium offscreen document and returns its validated
+   * reply. The caller's AbortSignal bounds discovery, creation and the send together: an abort
+   * rejects the caller at once while the shared acquisition settles for the other callers, and no
+   * message is sent after the abort.
+   *
+   * Parameters:
+   * - `request`: the validated redact request with its request id and text
+   * - `signal`: the caller's deadline, usually AbortSignal.timeout(CLOSE_TIMEOUT_MS)
+   *
+   * Returns:
+   * The `ok` reply with the redacted text and the placeholder count for this request id.
+   *
+   * Errors:
+   * `OFFSCREEN_UNAVAILABLE` when the document cannot be found or created, `REDACTOR_TIMEOUT` when
+   * the signal aborts first, the host's typed failure code, and `REDACTION_FAILED` for any reply
+   * that is malformed, for another request or of another kind; a failure refuses the send.
+   *
+   * Side Effects:
+   * Creates or reuses one document and sends one message; it keeps no token and persists no map.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only, in the service worker for one capture's redaction; Firefox and
+   * Safari call the redactor in the background page through backgroundRedactor, which redactText
+   * selects instead.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  redact(
+    request: Extract<RedactRequest, { kind: "redact" }>,
+    signal: AbortSignal,
+  ): Promise<Extract<RedactResponse, { kind: "ok" }>> {
+    return exchange(request, "ok", signal);
+  },
+
+  /**
+   * Purpose:
+   * Asks the Chromium offscreen host to detokenise one backend value with the placeholder map it
+   * owns, under the same shared acquisition, deadline and reply validation as a redaction.
+   *
+   * Parameters:
+   * - `request`: the detokenise request with its request id, the text and the loan id
+   * - `signal`: the caller's deadline across discovery, creation and the send
+   *
+   * Returns:
+   * The `detokenised` reply with the display text for this request id.
+   *
+   * Errors:
+   * `OFFSCREEN_UNAVAILABLE`, `REDACTOR_TIMEOUT`, the host's typed failure code and
+   * `REDACTION_FAILED` for a malformed or mismatched reply.
+   *
+   * Side Effects:
+   * Creates or reuses one document and sends one message; the map never leaves the host.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only, in the service worker when a backend value needs its placeholders
+   * shown; Firefox and Safari detokenise through backgroundRedactor in the background page instead
+   * of this method.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  detokenise(
+    request: Extract<RedactRequest, { kind: "detokenise" }>,
+    signal: AbortSignal,
+  ): Promise<Extract<RedactResponse, { kind: "detokenised" }>> {
+    return exchange(request, "detokenised", signal);
+  },
+
+  /**
+   * Purpose:
+   * Drops the in-memory placeholder map in the Chromium offscreen document on sign-out and always
+   * closes the document in a finally block, queued behind any acquisition in flight so a document
+   * that is still being created is found and closed rather than missed.
+   *
+   * Parameters:
+   * None - the queued step checks runtime.getContexts and mints its own request id.
+   *
+   * Returns:
+   * Resolves once the dropMap message has been attempted and the document has closed.
+   *
+   * Errors:
+   * Propagates a typed ExtensionError when dropMap fails or its reply is not `dropped`, after
+   * closing the document.
+   *
+   * Side Effects:
+   * Sends a dropMap message when a document exists and closes it.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only; dropRedactorMap calls this method during sign-out or session expiry,
+   * alongside the storage and alarm cleanups that sessionStore.clear starts and settles all
+   * together.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  dropPlaceholderMap(): Promise<void> {
+    return enqueue(async () => {
+      if (!(await offscreenDocumentExists())) return;
+      try {
+        const request = { kind: "dropMap", requestId: newRequestId() } as const;
+        const reply = await sendToOffscreen(request, AbortSignal.timeout(CLOSE_TIMEOUT_MS));
+        expectReply(reply, request.requestId, "dropped");
+      } finally {
+        await closeOffscreenDocument();
+      }
+    });
+  },
+
+  /**
+   * Purpose:
+   * Closes the offscreen document after the host reported its idle deadline, queued with the
+   * lifecycle and skipped while any exchange still holds the document.
+   *
+   * Parameters:
+   * None - the host's hostIdle notice is the only trigger.
+   *
+   * Returns:
+   * Resolves once the document is closed or the close was skipped.
+   *
+   * Errors:
+   * Propagates a native close failure to the listener, which logs it.
+   *
+   * Side Effects:
+   * Closes the document when it exists and no exchange is in flight.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only, on the wake a hostIdle runtime message starts, which may be a fresh
+   * service worker after suspension that has no redaction in flight and no timer.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  closeIfIdle(): Promise<void> {
+    return enqueue(async () => {
+      if (activeRequests === 0) await closeOffscreenDocument();
+    });
+  },
+
+  /**
+   * Purpose:
+   * Recognises the host's hostIdle notice so registerRuntimeListeners can route it here instead of
+   * to the surface router, which accepts only popup, options and content senders.
+   *
+   * Parameters:
+   * - `message`: the untrusted runtime message
+   * - `sender`: the sender the browser reported
+   *
+   * Returns:
+   * True only for `{ kind: "hostIdle" }` from this extension at the exact offscreen document URL.
+   *
+   * Errors:
+   * None - any other message returns false.
+   *
+   * Side Effects:
+   * None
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, inside the runtime.onMessage listener registered at top level, before the surface
+   * router, so the offscreen host's notice never reaches the popup, options and content allowlist
+   * checks.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  isIdleNotice(message: unknown, sender: MessageSender): boolean {
+    const runtime = {Project}ExtensionApi.runtime;
+    return (
+      sender.id === runtime.id &&
+      sender.url === runtime.getURL(OFFSCREEN_DOCUMENT_PATH) &&
+      typeof message === "object" &&
+      message !== null &&
+      !Array.isArray(message) &&
+      Object.hasOwn(message, "kind") &&
+      (message as { readonly kind?: unknown }).kind === "hostIdle"
+    );
+  },
+} as const;
+
+/** Runs one exchange: shared acquisition, a pre-send deadline check, the send and validation. */
+async function exchange<K extends "ok" | "detokenised">(
+  request: RedactRequest,
+  expected: K,
+  signal: AbortSignal,
+): Promise<Extract<RedactResponse, { kind: K }>> {
+  activeRequests += 1;
+  try {
+    await untilAborted(acquireDocument(), signal);
+    const reply = await sendToOffscreen(request, signal);
+    return expectReply(reply, request.requestId, expected);
+  } finally {
+    activeRequests -= 1;
+  }
+}
+
+/** Appends one lifecycle step behind every earlier acquisition and teardown. */
+function enqueue(step: () => Promise<void>): Promise<void> {
+  const run = lifecycle.then(step);
+  lifecycle = run.catch(() => undefined);
+  return run;
+}
+
+/** Shares the one in-flight acquisition, installing it before discovery starts. */
+function acquireDocument(): Promise<void> {
+  acquiring ??= enqueue(ensureOffscreenDocument).finally(() => {
+    acquiring = null;
+  });
+  return acquiring;
+}
+
+/** Creates the document when discovery finds none; a native create failure is a typed error. */
+async function ensureOffscreenDocument(): Promise<void> {
+  const offscreen = {Project}ExtensionApi.offscreen;
+  if (offscreen === undefined) throw toExtensionError({ code: "OFFSCREEN_UNAVAILABLE" });
+  if (await offscreenDocumentExists()) return;
+  try {
+    await offscreen.createDocument({
+      url: {Project}ExtensionApi.runtime.getURL(OFFSCREEN_DOCUMENT_PATH),
+      reasons: [OFFSCREEN_REASON],
+      justification: OFFSCREEN_JUSTIFICATION,
+    });
+  } catch {
+    // A concurrent wake may have created it; only a document that still does not exist fails.
+    if (!(await offscreenDocumentExists())) {
+      throw toExtensionError({ code: "OFFSCREEN_UNAVAILABLE" });
+    }
+  }
+}
+
+/** Checks for the offscreen context at the exact packaged extension URL. */
+async function offscreenDocumentExists(): Promise<boolean> {
+  const offscreenUrl = {Project}ExtensionApi.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
+  const contexts = await {Project}ExtensionApi.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+    documentUrls: [offscreenUrl],
+  });
+  return contexts.length > 0;
+}
+
+/** Sends one request unless the deadline has passed; the wait for the reply is bounded too. */
+function sendToOffscreen(request: RedactRequest, signal: AbortSignal): Promise<unknown> {
+  if (signal.aborted) return Promise.reject(toExtensionError({ code: "REDACTOR_TIMEOUT" }));
+  return untilAborted({Project}ExtensionApi.runtime.sendMessage<unknown>(request), signal);
+}
+
+/** Rejects the caller when its signal aborts while the shared step keeps running for others. */
+function untilAborted<T>(step: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(toExtensionError({ code: "REDACTOR_TIMEOUT" }));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(toExtensionError({ code: "REDACTOR_TIMEOUT" }));
+    signal.addEventListener("abort", onAbort, { once: true });
+    step.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/** Accepts only a valid reply of the expected success kind that echoes the request id. */
+function expectReply<K extends RedactResponse["kind"]>(
+  reply: unknown,
+  requestId: string,
+  expected: K,
+): Extract<RedactResponse, { kind: K }> {
+  if (isRedactResponse(reply) && reply.requestId === requestId) {
+    if (reply.kind === expected) return reply as Extract<RedactResponse, { kind: K }>;
+    if (reply.kind === "failed") throw toExtensionError({ code: reply.code });
+  }
+  throw toExtensionError({ code: "REDACTION_FAILED" });
+}
+
+/** Closes the offscreen document if it still exists. */
+async function closeOffscreenDocument(): Promise<void> {
+  if (!(await offscreenDocumentExists())) return;
+  await {Project}ExtensionApi.offscreen?.closeDocument();
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = []
+barrel = '''
+The background context has no barrel; redactText and dropRedactorMap import offscreenClient and
+backgroundRedactor by name, and routeCaptureSend imports redactText.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["@{project}/*", "relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+first_party = "the extension-API facade, the request-id minter, the reply guard, the error mapper, the offscreen constants and, for backgroundRedactor only, @{project}/wasm-redactor"
+
+[imports.forbidden]
+paths = [
+  "the token, a base URL or a route",
+  "a React component or a UI string",
+  "a second ApiClient",
+  "a persisted placeholder map",
+  "a fallback that sends unredacted text",
+]
+reason = '''
+The offscreen document is a worker host: text in, redacted text out, no token and no UI. A
+redaction failure refuses the send.
+'''
+
+# ============================================================
+# CONTEXT
+# ============================================================
+[context]
+name = "background"
+dom = false
+trust = "trusted"
+entry = "src/background/index.ts"
+may_import = ["shared/protocol", "shared/constants", "shared/browser", "shared/errors", "@{project}/generated-types", "@{project}/wasm-redactor (backgroundRedactor: the Firefox and Safari host only)"]
+must_never = ["the token", "unredacted text in a log", "a second offscreen document", "a persisted map", "a UI or a React component", "a worker timer the idle close depends on", "a send after the caller's deadline"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/background/"
+use_comment_structure = true
+elements = [
+  "file",
+  "type",
+  "method",
+  "function",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Properties",
+  "Invariants",
+  "Provides",
+  "Architecture Layer",
+  "Extension Context",
+  "Bounded Context",
+  "Team",
+  "Lifecycle",
+  "Registrations",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/browser-extension.md section 3.5, section 4.1, section 9.5"
+design_rules = [
+  ".code-generation-config/stack/browser-extension/design-rules/background/offscreen.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/wasm/redactor-host.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/background-lifecycle.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/security-csp.toml",
+  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/observability.toml",
+]
+folder_structures = ".code-generation-config/stack/browser-extension/folder-structures/offscreen.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Offscreen Redaction Client
+Declares the background's Chromium-only offscreen client: one shared acquisition (discovery, then
+create) queued with every teardown, typed redact and detokenise exchanges under the caller's
+deadline, the sign-out map drop and the close the host's idle notice requests. The document keeps
+the placeholder map; the client never sees the token and never falls back to raw text.
+## Provides
+- `offscreenClient`: the redact, detokenise, drop-map, idle-close and idle-notice operations
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: redaction
+## Team: AI Developer
+Lifecycle: The document is acquired on demand by one shared acquisition that is installed before
+discovery runs and queued behind any teardown, so two requests never create twice and sign-out
+never misses a document being created. The host tracks its own 30 s idle deadline, drops its map
+and sends hostIdle, which wakes a suspended worker to close the document; nothing depends on a
+worker timer that suspension would cancel.
+Registrations:
+- None - registerRuntimeListeners routes a hostIdle notice here; redactText calls redact
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import {
+  CLOSE_TIMEOUT_MS,
+  OFFSCREEN_DOCUMENT_PATH,
+  OFFSCREEN_JUSTIFICATION,
+  OFFSCREEN_REASON,
+} from "../../shared/constants/offscreenConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { isRedactResponse } from "../../shared/protocol/isRedactResponse";
+import { newRequestId } from "../../shared/protocol/newRequestId";
+
+import type { RedactRequest, RedactResponse } from "../../shared/protocol/RedactMessages";
+import type { MessageSender } from "../../shared/protocol/types";
+
+/** The tail of the document lifecycle queue: every acquisition and teardown runs behind it. */
+let lifecycle: Promise<void> = Promise.resolve();
+/** The one acquisition in flight, installed before its discovery starts and shared by callers. */
+let acquiring: Promise<void> | null = null;
+/** Counts the exchanges holding the document; an idle close runs only when none remain. */
+let activeRequests = 0;
+
+/**
+ * Purpose:
+ * Owns communication with the Chromium document that hosts the redactor. The background uses this
+ * client to redact a capture, detokenise a backend value with the host's map, drop that map on
+ * sign-out and close the document when the host reports its idle deadline.
+ *
+ * Properties:
+ * - `redact` and `detokenise` run one typed exchange under the caller's AbortSignal
+ * - `dropPlaceholderMap` drops the map and always closes the document, queued with acquisition
+ * - `closeIfIdle` closes the document after the host's idle notice when no exchange is in flight
+ * - `isIdleNotice` recognises the host's hostIdle notice from the exact offscreen document URL
+ *
+ * Invariants:
+ * One acquisition is in flight at a time and every teardown waits for it. An exchange sends only
+ * after a validated acquisition and before its deadline, and accepts only the success kind it
+ * asked for with its own request id.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export const offscreenClient = {
+  /**
+   * Purpose:
+   * Sends one typed redaction request to the Chromium offscreen document and returns its validated
+   * reply. The caller's AbortSignal bounds discovery, creation and the send together: an abort
+   * rejects the caller at once while the shared acquisition settles for the other callers, and no
+   * message is sent after the abort.
+   *
+   * Parameters:
+   * - `request`: the validated redact request with its request id and text
+   * - `signal`: the caller's deadline, usually AbortSignal.timeout(CLOSE_TIMEOUT_MS)
+   *
+   * Returns:
+   * The `ok` reply with the redacted text and the placeholder count for this request id.
+   *
+   * Errors:
+   * `OFFSCREEN_UNAVAILABLE` when the document cannot be found or created, `REDACTOR_TIMEOUT` when
+   * the signal aborts first, the host's typed failure code, and `REDACTION_FAILED` for any reply
+   * that is malformed, for another request or of another kind; a failure refuses the send.
+   *
+   * Side Effects:
+   * Creates or reuses one document and sends one message; it keeps no token and persists no map.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only, in the service worker for one capture's redaction; Firefox and
+   * Safari call the redactor in the background page through backgroundRedactor, which redactText
+   * selects instead.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  redact(
+    request: Extract<RedactRequest, { kind: "redact" }>,
+    signal: AbortSignal,
+  ): Promise<Extract<RedactResponse, { kind: "ok" }>> {
+    return exchange(request, "ok", signal);
+  },
+
+  /**
+   * Purpose:
+   * Asks the Chromium offscreen host to detokenise one backend value with the placeholder map it
+   * owns, under the same shared acquisition, deadline and reply validation as a redaction.
+   *
+   * Parameters:
+   * - `request`: the detokenise request with its request id, the text and the loan id
+   * - `signal`: the caller's deadline across discovery, creation and the send
+   *
+   * Returns:
+   * The `detokenised` reply with the display text for this request id.
+   *
+   * Errors:
+   * `OFFSCREEN_UNAVAILABLE`, `REDACTOR_TIMEOUT`, the host's typed failure code and
+   * `REDACTION_FAILED` for a malformed or mismatched reply.
+   *
+   * Side Effects:
+   * Creates or reuses one document and sends one message; the map never leaves the host.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only, in the service worker when a backend value needs its placeholders
+   * shown; Firefox and Safari detokenise through backgroundRedactor in the background page instead
+   * of this method.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  detokenise(
+    request: Extract<RedactRequest, { kind: "detokenise" }>,
+    signal: AbortSignal,
+  ): Promise<Extract<RedactResponse, { kind: "detokenised" }>> {
+    return exchange(request, "detokenised", signal);
+  },
+
+  /**
+   * Purpose:
+   * Drops the in-memory placeholder map in the Chromium offscreen document on sign-out and always
+   * closes the document in a finally block, queued behind any acquisition in flight so a document
+   * that is still being created is found and closed rather than missed.
+   *
+   * Parameters:
+   * None - the queued step checks runtime.getContexts and mints its own request id.
+   *
+   * Returns:
+   * Resolves once the dropMap message has been attempted and the document has closed.
+   *
+   * Errors:
+   * Propagates a typed ExtensionError when dropMap fails or its reply is not `dropped`, after
+   * closing the document.
+   *
+   * Side Effects:
+   * Sends a dropMap message when a document exists and closes it.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only; dropRedactorMap calls this method during sign-out or session expiry,
+   * alongside the storage and alarm cleanups that sessionStore.clear starts and settles all
+   * together.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  dropPlaceholderMap(): Promise<void> {
+    return enqueue(async () => {
+      if (!(await offscreenDocumentExists())) return;
+      try {
+        const request = { kind: "dropMap", requestId: newRequestId() } as const;
+        const reply = await sendToOffscreen(request, AbortSignal.timeout(CLOSE_TIMEOUT_MS));
+        expectReply(reply, request.requestId, "dropped");
+      } finally {
+        await closeOffscreenDocument();
+      }
+    });
+  },
+
+  /**
+   * Purpose:
+   * Closes the offscreen document after the host reported its idle deadline, queued with the
+   * lifecycle and skipped while any exchange still holds the document.
+   *
+   * Parameters:
+   * None - the host's hostIdle notice is the only trigger.
+   *
+   * Returns:
+   * Resolves once the document is closed or the close was skipped.
+   *
+   * Errors:
+   * Propagates a native close failure to the listener, which logs it.
+   *
+   * Side Effects:
+   * Closes the document when it exists and no exchange is in flight.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, Chromium only, on the wake a hostIdle runtime message starts, which may be a fresh
+   * service worker after suspension that has no redaction in flight and no timer.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  closeIfIdle(): Promise<void> {
+    return enqueue(async () => {
+      if (activeRequests === 0) await closeOffscreenDocument();
+    });
+  },
+
+  /**
+   * Purpose:
+   * Recognises the host's hostIdle notice so registerRuntimeListeners can route it here instead of
+   * to the surface router, which accepts only popup, options and content senders.
+   *
+   * Parameters:
+   * - `message`: the untrusted runtime message
+   * - `sender`: the sender the browser reported
+   *
+   * Returns:
+   * True only for `{ kind: "hostIdle" }` from this extension at the exact offscreen document URL.
+   *
+   * Errors:
+   * None - any other message returns false.
+   *
+   * Side Effects:
+   * None
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * background, inside the runtime.onMessage listener registered at top level, before the surface
+   * router, so the offscreen host's notice never reaches the popup, options and content allowlist
+   * checks.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  isIdleNotice(message: unknown, sender: MessageSender): boolean {
+    const runtime = {Project}ExtensionApi.runtime;
+    return (
+      sender.id === runtime.id &&
+      sender.url === runtime.getURL(OFFSCREEN_DOCUMENT_PATH) &&
+      typeof message === "object" &&
+      message !== null &&
+      !Array.isArray(message) &&
+      Object.hasOwn(message, "kind") &&
+      (message as { readonly kind?: unknown }).kind === "hostIdle"
+    );
+  },
+} as const;
+
+/** Runs one exchange: shared acquisition, a pre-send deadline check, the send and validation. */
+async function exchange<K extends "ok" | "detokenised">(
+  request: RedactRequest,
+  expected: K,
+  signal: AbortSignal,
+): Promise<Extract<RedactResponse, { kind: K }>> {
+  activeRequests += 1;
+  try {
+    await untilAborted(acquireDocument(), signal);
+    const reply = await sendToOffscreen(request, signal);
+    return expectReply(reply, request.requestId, expected);
+  } finally {
+    activeRequests -= 1;
+  }
+}
+
+/** Appends one lifecycle step behind every earlier acquisition and teardown. */
+function enqueue(step: () => Promise<void>): Promise<void> {
+  const run = lifecycle.then(step);
+  lifecycle = run.catch(() => undefined);
+  return run;
+}
+
+/** Shares the one in-flight acquisition, installing it before discovery starts. */
+function acquireDocument(): Promise<void> {
+  acquiring ??= enqueue(ensureOffscreenDocument).finally(() => {
+    acquiring = null;
+  });
+  return acquiring;
+}
+
+/** Creates the document when discovery finds none; a native create failure is a typed error. */
+async function ensureOffscreenDocument(): Promise<void> {
+  const offscreen = {Project}ExtensionApi.offscreen;
+  if (offscreen === undefined) throw toExtensionError({ code: "OFFSCREEN_UNAVAILABLE" });
+  if (await offscreenDocumentExists()) return;
+  try {
+    await offscreen.createDocument({
+      url: {Project}ExtensionApi.runtime.getURL(OFFSCREEN_DOCUMENT_PATH),
+      reasons: [OFFSCREEN_REASON],
+      justification: OFFSCREEN_JUSTIFICATION,
+    });
+  } catch {
+    // A concurrent wake may have created it; only a document that still does not exist fails.
+    if (!(await offscreenDocumentExists())) {
+      throw toExtensionError({ code: "OFFSCREEN_UNAVAILABLE" });
+    }
+  }
+}
+
+/** Checks for the offscreen context at the exact packaged extension URL. */
+async function offscreenDocumentExists(): Promise<boolean> {
+  const offscreenUrl = {Project}ExtensionApi.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
+  const contexts = await {Project}ExtensionApi.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+    documentUrls: [offscreenUrl],
+  });
+  return contexts.length > 0;
+}
+
+/** Sends one request unless the deadline has passed; the wait for the reply is bounded too. */
+function sendToOffscreen(request: RedactRequest, signal: AbortSignal): Promise<unknown> {
+  if (signal.aborted) return Promise.reject(toExtensionError({ code: "REDACTOR_TIMEOUT" }));
+  return untilAborted({Project}ExtensionApi.runtime.sendMessage<unknown>(request), signal);
+}
+
+/** Rejects the caller when its signal aborts while the shared step keeps running for others. */
+function untilAborted<T>(step: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(toExtensionError({ code: "REDACTOR_TIMEOUT" }));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(toExtensionError({ code: "REDACTOR_TIMEOUT" }));
+    signal.addEventListener("abort", onAbort, { once: true });
+    step.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/** Accepts only a valid reply of the expected success kind that echoes the request id. */
+function expectReply<K extends RedactResponse["kind"]>(
+  reply: unknown,
+  requestId: string,
+  expected: K,
+): Extract<RedactResponse, { kind: K }> {
+  if (isRedactResponse(reply) && reply.requestId === requestId) {
+    if (reply.kind === expected) return reply as Extract<RedactResponse, { kind: K }>;
+    if (reply.kind === "failed") throw toExtensionError({ code: reply.code });
+  }
+  throw toExtensionError({ code: "REDACTION_FAILED" });
+}
+
+/** Closes the offscreen document if it still exists. */
+async function closeOffscreenDocument(): Promise<void> {
+  if (!(await offscreenDocumentExists())) return;
+  await {Project}ExtensionApi.offscreen?.closeDocument();
+}
+'''
+
+redact_text_example = '''
+/*
+# Redact Text
+The one browser-agnostic redaction entry the capture route calls: it selects the Chromium
+offscreen host when the offscreen API exists and the Firefox or Safari background redactor
+otherwise, before any text is redacted. Both hosts run RedactorClient's wasm_api_version handshake
+against EXPECTED_WASM_API_VERSION, so a mismatch refuses the send on every browser.
+## Provides
+- `redactText`: redacts one capture text through this browser's one redactor host
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: redaction
+## Team: AI Developer
+Lifecycle: Stateless per call. The selected host owns the worker, the version handshake and the
+placeholder map, and sign-out drops that map through dropRedactorMap. Each capture selects its
+host anew by checking whether the browser exposes the offscreen API.
+Registrations:
+- None - routeCaptureSend calls it once per capture
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { CLOSE_TIMEOUT_MS } from "../../shared/constants/offscreenConstants";
+import { newRequestId } from "../../shared/protocol/newRequestId";
+import { backgroundRedactor } from "./backgroundRedactor";
+import { offscreenClient } from "./offscreenClient";
+
+import type { LoanId } from "../../shared/protocol/types";
+
+/**
+ * Purpose:
+ * Redacts one capture text in this browser's one redactor host before it can leave the browser:
+ * the Chromium offscreen document when the offscreen API exists, the background page's
+ * RedactorClient on Firefox and Safari.
+ *
+ * Parameters:
+ * - `text`: the validated plain text of the capture
+ * - `loanId`: the optional branded loan id whose numbered placeholders the map keeps
+ *
+ * Returns:
+ * The redacted text with secrets as <SECRET> and identifiers as numbered placeholders.
+ *
+ * Errors:
+ * `SDK_API_MISMATCH` from either host's version handshake, `OFFSCREEN_UNAVAILABLE`,
+ * `REDACTOR_TIMEOUT` and `REDACTION_FAILED`; every failure refuses the send.
+ *
+ * Side Effects:
+ * Starts the selected host on first use; it never returns or logs unredacted text.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * background, on every browser, inside routeCaptureSend before the wire send; the host choice is a
+ * capability check on the offscreen API, never a user-agent read, and both hosts check the version.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function redactText(text: string, loanId?: LoanId): Promise<string> {
+  if ({Project}ExtensionApi.offscreen === undefined) {
+    return backgroundRedactor.redact(text, loanId);
+  }
+  const reply = await offscreenClient.redact(
+    {
+      kind: "redact",
+      requestId: newRequestId(),
+      text,
+      ...(loanId === undefined ? {} : { loanId }),
+    },
+    AbortSignal.timeout(CLOSE_TIMEOUT_MS),
+  );
+  return reply.redactedText;
+}
+'''
+
+background_redactor_example = '''
+/*
+# Background Redactor
+The Firefox and Safari redactor host: the background page's document owns one RedactorClient from
+@{project}/wasm-redactor with the extension's worker URL and EXPECTED_WASM_API_VERSION, so the
+same wasm_api_version handshake as the Chromium offscreen host runs before the first redaction.
+## Provides
+- `backgroundRedactor`: redact, detokenise and close over the one background RedactorClient
+## Architecture Layer: background
+## Extension Context: background
+## Bounded Context: redaction
+## Team: AI Developer
+Lifecycle: The client and its Worker start on the first redaction and live with the background
+page; close signs the client out, which clears every loan's map and terminates the Worker, and the
+next redaction starts a fresh client with an empty map.
+Registrations:
+- None - redactText and dropRedactorMap call it on Firefox and Safari only
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { EXPECTED_WASM_API_VERSION, RedactorClient } from "@{project}/wasm-redactor";
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { REDACTOR_WORKER_PATH } from "../../shared/constants/offscreenConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+
+import type { LoanId } from "../../shared/protocol/types";
+
+/** The background page's one redactor client, started on first use and dropped on close. */
+let client: RedactorClient | null = null;
+
+/**
+ * Purpose:
+ * The Firefox and Safari host over one RedactorClient: it redacts and detokenises in the
+ * background page's Worker, maps every WasmLoadError to a typed ExtensionError and drops the map
+ * on sign-out.
+ *
+ * Properties:
+ * - `redact`: redacts one text after the client's version handshake
+ * - `detokenise`: detokenises one backend value with this host's map
+ * - `close`: signs the client out, dropping its map and terminating its Worker
+ *
+ * Invariants:
+ * One client per background page, constructed only with EXPECTED_WASM_API_VERSION; a failure is a
+ * typed ExtensionError and never a raw-text fallback.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export const backgroundRedactor = {
+  async redact(text: string, loanId?: LoanId): Promise<string> {
+    try {
+      return (await requireClient().redact(text, loanId)).text;
+    } catch (error: unknown) {
+      throw toExtensionError(error);
+    }
+  },
+
+  async detokenise(text: string, loanId: LoanId): Promise<string> {
+    try {
+      return await requireClient().detokenise(text, loanId);
+    } catch (error: unknown) {
+      throw toExtensionError(error);
+    }
+  },
+
+  async close(): Promise<void> {
+    const current = client;
+    client = null;
+    await current?.signOut();
+  },
+} as const;
+
+/** Starts the one client with the extension's worker URL and the committed API version. */
+function requireClient(): RedactorClient {
+  client ??= new RedactorClient({
+    workerUrl: {Project}ExtensionApi.runtime.getURL(REDACTOR_WORKER_PATH),
+    expectedApiVersion: EXPECTED_WASM_API_VERSION,
+  });
+  return client;
+}
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
+✅ Is the document created on demand with reasons WORKERS?
+✅ Is it reused and closed after 30 s idle (host-tracked, surviving worker suspension) and on sign-out?
+✅ Is one acquisition installed before discovery and is every teardown queued behind it?
+✅ Does the caller's AbortSignal bound discovery, creation and the send, with no send after abort?
+✅ Is a native create failure OFFSCREEN_UNAVAILABLE and is only a validated reply with the request id accepted?
+✅ Does redactText pick the offscreen host or backgroundRedactor, with the version handshake on both?
+✅ Does the document keep the only placeholder map, in memory?
+✅ Does a failure or a version mismatch refuse the send?
+✅ Does the document hold no token and no UI?
+✅ The TSDoc sections present in order, the stakeholder include last?
+'''

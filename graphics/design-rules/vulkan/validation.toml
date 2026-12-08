@@ -1,0 +1,145 @@
+# ============================================================
+# DESIGN RULE: Vulkan validation layers
+# ============================================================
+# Applies to: vulkan-infrastructure vk/debug.rs, the debug variant of :graphics and the androidTest suite
+# (graphics.md §4.2, §12.5; D14). The layer is a debug-only build input; release contains neither
+# the layer nor the feature.
+# Source: graphics.md §12.5, §11.6; design-rules/vulkan/instance-device.toml.
+
+[metadata]
+rule_id = "validation"
+layer = "vulkan"
+category = "vulkan"
+severity = "error"
+applies_to = ["renderer", "binding", "kotlin"]
+version = "1.0.0"
+
+[rule]
+name = "Validation is a debug-only input, fetched by a recipe, and a validation error fails the suite"
+description = """
+Debug builds only: the Gradle debug variant packages the pinned validation-layer .so from
+src/debug/jniLibs/ (fetched by cargo xtask fetch-validation-layers and git-ignored), and builds
+android-cdylib with the debug-validation feature (propagating debug-validation =
+["android-presentation/debug-validation", "vulkan-infrastructure/debug-validation"]), which enables
+the layer when present and routes VK_EXT_debug_utils messages to logcat. A validation error fails
+the androidTest suite. Release variants contain neither the layer nor the feature, and
+checkGraphicsLibraries fails a release bundle that contains the layer.
+"""
+
+[debug]
+feature = "the debug-validation feature of android-cdylib propagates debug-validation = [\"android-presentation/debug-validation\", \"vulkan-infrastructure/debug-validation\"] to gate android_logger (android-presentation only), log (shared two-crate debug-validation grant in android-presentation and vulkan-infrastructure) and the Vulkan layer enablement"
+layer = "the pinned validation-layer release, fetched into android/graphics/src/debug/jniLibs/ by cargo xtask fetch-validation-layers; git-ignored, never committed"
+instance = "the debug instance adds VK_EXT_debug_utils and the layer; only when that extension is enabled is the messenger info chained into vkCreateInstance (instance creation and destruction), and a persistent VkDebugUtilsMessengerEXT is then created and kept by the instance owner for the instance's lifetime, destroyed before the instance"
+messenger = "a VK_EXT_debug_utils callback in vulkan-infrastructure/src/vk/debug.rs emits via log (behind debug-validation) to the android_logger sink initialised in android-presentation with severity and object name; the message text carries no user data (§9.1)"
+enable = "the layer is enabled only when the feature is on and the library is present; a debug build without it still runs, and availability() says so"
+
+[release]
+absent = "a release variant carries no validation-layer library and does not enable the feature"
+gate = "checkGraphicsLibraries fails a release bundle that contains the layer; a release build naming debug-validation fails the same task"
+no_debug_code = "no debug messenger, no layer name and no android_logger symbol exists in a release .so"
+
+[test]
+android_test = "the emulator suite runs with the layer and fails on any validation error, including synchronisation validation (§15.3)"
+messages = "a warning is reviewed; an error is a failure; a message is quoted with its object name, never a renderer's data"
+nightly = "the nightly Android job runs the suite; a validation error is a release-blocking finding"
+
+[enforcement]
+fetch = "cargo xtask fetch-validation-layers downloads the pinned release; its version is recorded in the graphics folder-structures and in the debug variant's build file"
+check = "checkGraphicsLibraries checks the release bundle; the debug variant's own packaging is checked by the layer's presence at runtime"
+ci = "the android fan-out's test phase runs the emulator suite with the layer; a message fails it"
+
+[quick_check]
+check = """
+- Is the layer packaged by the debug variant only, from the git-ignored src/debug/jniLibs/?
+- Is it fetched by cargo xtask fetch-validation-layers at the pinned release?
+- Is the messenger created only with VK_EXT_debug_utils enabled and kept for the instance lifetime?
+- Are debug messages routed to logcat with no user data?
+- Does a validation error fail the androidTest suite?
+- Does a release variant carry neither the layer nor the feature?
+"""
+
+[example]
+code = '''
+// graphics/crates/vulkan/infrastructure/src/vk/debug.rs
+// Enabled by android-cdylib's feature:
+// debug-validation = ["android-presentation/debug-validation",
+// "vulkan-infrastructure/debug-validation"]
+/// The Khronos validation layer the debug variant packages.
+#[cfg(feature = "debug-validation")]
+const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
+
+/// Adds the validation layer and VK_EXT_debug_utils when the packaged layer is present.
+#[cfg(feature = "debug-validation")]
+pub(crate) fn push_validation_layers(
+    entry: &ash::Entry,
+    layers: &mut Vec<&'static CStr>,
+    extensions: &mut Vec<&'static CStr>,
+) -> Result<bool, VulkanError> {
+    // SAFETY: entry is a live loaded Vulkan entry point.
+    let available = unsafe { entry.enumerate_instance_layer_properties() }
+        .map_err(|_| VulkanError::Loader)?;
+    let present = available
+        .iter()
+        .any(|layer| layer.layer_name_as_c_str() == Ok(VALIDATION_LAYER_NAME));
+    if present {
+        layers.push(VALIDATION_LAYER_NAME);
+        extensions.push(ash::ext::debug_utils::NAME);
+    }
+    Ok(present)
+}
+
+/// Creates the instance and, only when `extensions` enables VK_EXT_debug_utils, chains the
+/// messenger info (it covers instance creation and destruction) and then creates the persistent
+/// DebugMessenger the instance owner keeps for the instance's whole lifetime.
+#[cfg(feature = "debug-validation")]
+pub(crate) fn create_instance_with_validation(
+    entry: &ash::Entry,
+    app_info: &ash::vk::ApplicationInfo<'_>,
+    layers: &[&CStr],
+    extensions: &[&CStr],
+) -> Result<(ash::Instance, Option<DebugMessenger>), VulkanError> {
+    let layer_names: Vec<*const c_char> = layers.iter().map(|name| name.as_ptr()).collect();
+    let extension_names: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
+    let debug_utils = extensions.contains(&ash::ext::debug_utils::NAME);
+    let mut chained = messenger_create_info();
+    let mut create_info = ash::vk::InstanceCreateInfo::default()
+        .application_info(app_info)
+        .enabled_layer_names(&layer_names)
+        .enabled_extension_names(&extension_names);
+    if debug_utils {
+        create_info = create_info.push_next(&mut chained);
+    }
+    // SAFETY: app_info (configured with ash::vk::API_VERSION_1_1), the name arrays and `chained`
+    // outlive create_instance, and entry outlives the returned Instance.
+    let instance = unsafe { entry.create_instance(&create_info, None) }
+        .map_err(|_| VulkanError::Instance)?;
+    if !debug_utils {
+        return Ok((instance, None));
+    }
+    match DebugMessenger::new(entry, &instance) {
+        Ok(messenger) => Ok((instance, Some(messenger))),
+        Err(error) => {
+            // SAFETY: nothing was created from the instance yet, so it is destroyed alone.
+            unsafe { instance.destroy_instance(None) };
+            Err(error)
+        }
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §12.5, §11.6 and §9.1",
+  "design-rules/vulkan/instance-device.toml",
+  "folder-structures/android_plugin.toml",
+]
+do = [
+  "keep the layer a debug-only input, fetched by the recipe",
+  "route messages to logcat with object names and no data",
+  "fail the suite on a validation error",
+]
+never = [
+  "commit the validation-layer library",
+  "package the layer or the feature in release",
+  "ignore a validation error as a warning",
+]

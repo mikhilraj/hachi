@@ -1,0 +1,560 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "technical_contracts"
+layer = "domain"
+description = '''
+A technical contract is the port a module's application layer uses to reach the platform, the
+kernel or a capability it does not own: `protocol {Name}Contract: Sendable`, or the bare
+capability name (`Clock`, `KeyProvider`) when the type reads as one. Exactly one adapter in the
+module's infrastructure target implements it; the testing target's fake is the only other
+implementation. A signature speaks domain values and returns `Result<T, PortError>`; no UIKit
+type, generated binding or dispatch queue appears in it.
+
+The contract exists so the application layer can be read without the platform: a test injects a
+fake and asserts the use case, and the adapter is the single place that catches a platform error
+and maps it to `PortError`. A contract that would need a platform type in its signature is
+designed wrong: the adapter converts the platform object into a domain value first, as a
+notification source converts a posted notification into a snapshot.
+
+A contract owns one capability. Two unrelated capabilities are two protocols, because a consumer
+that needs only the clock must not be handed a key provider as well. The protocol is `internal`
+to the module unless the module exports it; a public contract marks the protocol and every member
+`public` and nothing else in the file is public.
+'''
+swift_type = "protocol"
+file_pattern = "{Name}Contract.swift"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "package"
+declaration = "protocol"
+name_pattern = "{Name}Contract"
+body = '''
+package protocol {Name}Contract: Sendable {
+    /// {One sentence naming the effect the caller asks for.}
+    ///
+    /// Parameters:
+    /// - `{argument}`: {the validated domain value, never a platform object}
+    ///
+    /// Returns: `{Return}` on success, or the `PortError` the adapter mapped.
+    func {operation}(_ {argument}: {Type}) async -> Result<{Return}, PortError>
+
+    /// {The stream this contract owns, cold and cancellation-scoped.}
+    var {stream}: AsyncStream<{Event}> { get }
+}
+'''
+notes = '''
+`async` when the platform call suspends, synchronous when the value is local (a `Clock` reads a
+stored instant) or the decision is pure (a policy check over an already-read value). A protocol
+that declares both a pull method and a stream is still one capability when the method is the
+catch-up read for the stream; otherwise split it into two protocols.
+
+The adapter owns the task, the timeout and the queue hop; the contract documents the thread it
+returns on in `Threading:` but names no queue. The implementation is the module's one adapter per
+capability and is named `{Name}Adapter`; the testing target's fake drops the suffix
+(`FakeClock`), so a reader tells production from test at the call site.
+
+Kotlin's `@OptIn`, `@RequiresApi`, companion object and `Flow` have no Swift equivalent: a
+non-public contract is `internal`, availability is the package's deployment target, and a stream
+is `AsyncStream`. No annotation section is generated for this target.
+'''
+
+# ============================================================
+# CONFORMANCES
+# ============================================================
+
+[conformances]
+required = ["Sendable"]
+conditional = []
+notes = '''
+An implementation is a `final class: Sendable` when it holds immutable collaborators, or an
+`actor` when it holds mutable state such as a cache or a scripted clock. It never inherits from a
+class and never adds `@unchecked Sendable`: a type that cannot prove `Sendable` is redesigned
+rather than silenced. A pure capability may be a `struct` value; such a value has no identity,
+so two reads of it agree.
+
+The protocol requires only `Sendable`, so a consumer may store it in a `let` and pass it across a
+task boundary without a lock. `Equatable` is not required, because an adapter over a system object
+cannot implement it honestly; the fake adds it in the testing target.
+'''
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+
+[properties]
+default_visibility = "internal"
+val_only = true
+constructor_properties = true
+notes = '''
+A read-only capability may be a method: `func now() -> Timestamp` on `Clock`, or a property such
+as `var events: AsyncStream<CirculationEvent> { get }` when the contract owns the stream. A
+property has no setter and never exposes mutable state; a consumer must not push into a source it
+does not own.
+
+A property is never fallible. When reading the value can fail (the store is locked, the listener
+is unbound), it is a method returning `Result<T, PortError>` and the failure is part of the
+signature. `constructor_properties = true` records that the adapter receives its collaborators
+through the initialiser, so the protocol declares no stored property.
+
+No Foundation import is needed for a property type: `Timestamp` is the kernel's integer instant,
+not `Date`, and `AsyncStream` is in the standard library.
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+notes = '''
+One method per capability operation, named for the effect (`renew`, `placeHold`, `print`) rather
+than `get`/`set`. The return is `Result<T, PortError>` for an expected failure and a plain value
+for an infallible capability. The contract never declares `throws`: a thrown Swift error cannot
+carry the kernel's typed `PortError`, and every caller would need a `do`/`catch`.
+
+A protocol requirement cannot carry a default argument and must not be overloaded: a new
+parameter is a new signature with a new name, never a default that changes an existing caller. A
+cancelled call loses only its reply; the adapter's `Cancellation:` note says whether the platform
+work is abandoned or left to finish, and a write that must not be lost says so there.
+'''
+
+[[methods.common]]
+name = "{operation}"
+signature = "func {operation}(_ {argument}: {Type}) async -> Result<{Return}, PortError>"
+returns = "Result<{Return}, PortError>"
+description = '''
+One platform or core operation, converted at the adapter boundary. The adapter catches the
+platform error, maps it through the module's error mapper and returns the matching `PortError`;
+the caller switches on the case instead of inspecting a platform code. A retryable failure is
+returned as a `PortError` the caller may retry, never hidden by a retry loop inside the adapter.
+'''
+
+[[methods.common]]
+name = "{capability}"
+signature = "func {capability}() -> {Value}"
+returns = "{Value}"
+description = '''
+A pure capability that cannot fail and cannot suspend, such as `Clock.now()` or a policy answer
+over an already-read snapshot. It is synchronous so a caller can use it inside a `map` or a test
+assertion without a task. If it later needs the platform, it becomes `async` returning `Result`,
+which is a deliberate breaking change and not hidden behind a default.
+'''
+
+[[methods.common]]
+name = "{stream}"
+signature = "var {stream}: AsyncStream<{Event}> { get }"
+returns = "AsyncStream<{Event}>"
+description = '''
+The host-driven stream, when the contract owns one: cold, ordered and cancellation-scoped.
+Collecting registers with the adapter; cancelling the consuming task unregisters and leaves the
+platform source untouched. It never completes on its own while the source is bound, and a removed
+item is an event with `removed = true`, never a silent drop.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = []
+
+[imports.rules]
+notes = '''
+The kernel and the module's own domain values only. Foundation is imported when a signature names
+a Foundation type (`URL`, `Data`); `Timestamp`, `Money` and the identifiers are kernel types and
+need no import. UIKit, CoreServices and any generated binding belong to the adapter, never to the
+protocol: importing one here would let a platform type leak into the application layer.
+
+A cross-module contract is declared in `shared/gate` and imports the kernel alone, so neither
+consumer names the other module. A contract that would need another module's type is declared in
+its own module instead, and the shared gate gets a value object both sides can name.
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/domain/interfaces/technical_contracts.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/domain/interfaces/technical_contracts/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "protocol", "method"]
+notes = '''
+`protocol.toml` for the contract and `method.toml` for each member. The protocol's doc carries
+`Purpose:`, `Implements:` naming the one adapter, `Guarantees:` with the invariants a caller may
+rely on, and `Threading:` with the thread the members return on. Each member carries `Purpose:`,
+`Parameters:`, `Returns:` naming the `PortError` cases it can answer, and `Cancellation:` when it
+is `async`.
+
+A guarantee is testable: "reads the live state on every call" is a guarantee, "fast" is not. The
+fake documents which guarantees it preserves and which it relaxes, so a test never assumes more
+than the contract promises.
+'''
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}Kernel/Interfaces/TechnicalContracts/Clock.swift
+
+/// The kernel's one time source.
+///
+/// Purpose:
+/// Gives every layer a deterministic now, so a test can freeze time and no domain type names
+/// `Date`. A renewal quoted at 31st-Oct-2026 is reproducible in a test that injects a clock.
+///
+/// Implements:
+/// `SystemClockAdapter` in shared common infrastructure; a test injects `FakeClock`.
+///
+/// Guarantees:
+/// - Every call returns unix milliseconds, monotonic within one process
+/// - The value is a kernel `Timestamp`; no locale, no time zone, no formatting
+public protocol Clock: Sendable {
+    /// The current instant as unix milliseconds.
+    ///
+    /// Returns:
+    /// A kernel `Timestamp`; never a `Date` and never a rendered string.
+    func now() -> Timestamp
+}
+
+// Sources/{swift_module_prefix}CirculationDomain/Interfaces/TechnicalContracts/CirculationCoreContract.swift
+import {swift_module_prefix}Kernel
+
+/// The circulation module's port to the core.
+///
+/// Purpose:
+/// Declares how the desk reads loans, renews one, places a hold and receives circulation
+/// events, without naming a generated binding or a transport. The adapter maps every generated
+/// error through `UniffiErrorMapper`; the domain sees only `PortError`.
+///
+/// Implements:
+/// `CirculationCoreAdapter` in the circulation infrastructure target; the fake is
+/// `FakeLoansCore`.
+///
+/// Guarantees:
+/// - A loan identifier is the core's opaque `LoanId`, never a display string
+/// - Money crosses the boundary in minor units as `Money(minorUnits:currency:)`
+/// - A refused renewal is a value in `RenewalQuote`, not a thrown error
+///
+/// Threading:
+/// Members suspend and return on the caller's executor; the adapter owns the serial queue that
+/// talks to the core.
+package protocol CirculationCoreContract: Sendable {
+    /// The loans a member currently holds.
+    ///
+    /// Parameters:
+    /// - `member`: the member whose shelf is read.
+    ///
+    /// Returns: the open circulation loans, oldest first, or a port failure.
+    func loans(for member: MemberId) async -> Result<[CirculationLoan], PortError>
+
+    /// The loan with one id.
+    ///
+    /// Parameters:
+    /// - `id`: the loan whose record is read.
+    ///
+    /// Returns: the circulation loan, or a port failure for an unavailable or missing loan.
+    func loan(for id: LoanId) async -> Result<CirculationLoan, PortError>
+
+    /// Quotes a renewal for one loan at a given instant.
+    ///
+    /// Purpose:
+    /// The desk shows the new due date and any fine before the member accepts. The quote
+    /// reserves nothing, so an abandoned quote leaves the loan unchanged.
+    ///
+    /// Parameters:
+    /// - `loanID`: the loan to renew; `LN-1042` on the desk today.
+    /// - `instant`: the instant the desk asks, from `Clock.now`.
+    ///
+    /// Returns: a `RenewalQuote` with the new due date and any fine in pence, `.denied` when
+    /// the loan is not renewable, or `.unavailable` when the core cannot be read.
+    ///
+    /// Cancellation: Cancelling loses only the quote; the loan keeps its due date.
+    func renew(_ loanID: LoanId, at instant: Timestamp) async -> Result<RenewalQuote, PortError>
+
+    /// Places a hold for a member on a title that is out.
+    ///
+    /// Parameters:
+    /// - `request`: the title, the member and the desk that asked.
+    ///
+    /// Returns: the new `LoanId`, or `.unavailable` when the hold queue is closed.
+    func placeHold(_ request: HoldRequest) async -> Result<LoanId, PortError>
+
+    /// Circulation events for the desk, in the order the core committed them.
+    ///
+    /// Cancellation: collector-scoped; cancelling stops the registration and leaves the core's
+    /// event log untouched. The stream never completes while the core is bound.
+    var events: AsyncStream<CirculationEvent> { get }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/ReceiptPrinterContract.swift
+import {swift_module_prefix}Kernel
+
+/// The desk's port to the receipt printer.
+///
+/// Purpose:
+/// Prints the receipt for a completed loan or renewal without naming a print framework. The
+/// receipt carries the total in pence as a kernel `Money`, the desk code and the instant; the
+/// adapter renders it, so the domain format never depends on the printer.
+///
+/// Implements:
+/// `ReceiptPrinterAdapter` in the desk infrastructure target; the testing target uses
+/// `FakeReceiptPrinter`.
+package protocol ReceiptPrinterContract: Sendable {
+    /// Prints one receipt and returns the job the desk can reprint by.
+    ///
+    /// Parameters:
+    /// - `receipt`: the receipt to print; its total is in pence.
+    ///
+    /// Returns: a `ReceiptId` once the printer accepted the job, `.unavailable` when the
+    /// printer is offline or out of paper, and `.denied` when the operator may not print.
+    ///
+    /// Threading: The call returns when the job is queued, not when paper comes out.
+    func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError>
+}
+
+// Tests/{swift_module_prefix}LendingDomainTests/ReceiptPrinterContractTests.swift
+import Testing
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}Testing
+@testable import {swift_module_prefix}LendingDomain
+
+private func printerReceipt() throws -> Receipt {
+    let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+    return try #require(Receipt(
+        number: ReceiptNumber(rawValue: "R-2026-0081"),
+        loan: try LoanId(validating: "LN-1042"),
+        amount: Money(minorUnits: 4500, currency: gbp), paidOn: CalendarDay(2026, 10, 31),
+        desk: DeskId(validating: "desk-2"), issuedAt: Timestamp(unixMillis: 1_793_491_200_000),
+        correlationId: CorrelationId(validating: "00000000-0000-4000-8000-000000000001")
+    ))
+}
+
+@Test func aQueuedReceiptReturnsTheJobID() async throws {
+    let expectedJob = try ReceiptId(validating: "PJ-31")
+    let printer = FakeReceiptPrinter(result: .success(expectedJob))
+    let receipt = try printerReceipt()
+    let result = await printer.print(receipt)
+    #expect(result == .success(expectedJob))
+    #expect(await printer.printed == [receipt])
+}
+
+@Test func anEmptyPrinterIsUnavailableNotDenied() async throws {
+    let printer = FakeReceiptPrinter(result: .failure(.unavailable))
+    let result = await printer.print(try printerReceipt())
+    #expect(result == .failure(.unavailable))
+}
+'''
+
+loans_core_contract_example = '''
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/LoansCoreContract.swift
+import {swift_module_prefix}Kernel
+
+/// The lending module's port for loan queries, renewals and fine payments.
+///
+/// Purpose:
+/// Declares how the desk renews a loan and pays a fine without naming a generated binding or a
+/// transport. The adapter maps every generated error through `UniffiErrorMapper`; the domain sees
+/// only `PortError`. Test code implements it as `FakeLoansCore`.
+///
+/// Guarantees:
+/// - A loan reference is the core's opaque `LoanReference`, never a display string
+/// - A refused renewal is a value in `RenewalOutcome`, not a thrown error
+/// - A fine payment returns the one `Receipt` the core recorded
+///
+/// Threading:
+/// Members suspend and return on the caller's executor; the adapter owns the serial queue that
+/// talks to the core.
+package protocol LoansCoreContract: Sendable {
+    func renewLoan(_ id: LoanId, days: Int) async -> Result<RenewalOutcome, PortError>
+    func overdueLoans(on day: CalendarDay, limit: Int) async -> Result<[OverdueLoan], PortError>
+    func renewalEligibility(_ id: LoanId, on day: CalendarDay) async
+        -> Result<CalendarDay, PortError>
+    func renewLoan(_ id: LoanId, until day: CalendarDay) async -> Result<ReceiptNumber, PortError>
+    func fine(_ id: FineId) async -> Result<(loanId: LoanId, amount: Money), PortError>
+
+    /// Renews one loan and returns its new due date and fee.
+    func renew(_ reference: LoanReference) async -> Result<RenewalOutcome, PortError>
+
+    /// Pays one fine and returns the receipt.
+    func payFine(fineId: FineId, amount: Money) async -> Result<Receipt, PortError>
+
+    /// Submits one settlement with its optional receipt and correlation identifiers.
+    func settleFine(
+        fineId: FineId, amount: Money, receiptId: ReceiptId?, correlationId: CorrelationId?
+    ) async -> Result<Receipt, PortError>
+}
+'''
+
+kernel_and_module_contracts_example = '''
+// Sources/{swift_module_prefix}Kernel/Interfaces/TechnicalContracts/KeyProvider.swift
+/// The kernel's one key source: the 32-byte database key the core opens the store with.
+public protocol KeyProvider: Sendable {
+    /// Returns the key, generating and storing it on first use.
+    ///
+    /// Returns:
+    /// Exactly 32 bytes in a zeroisable buffer, or the `PortError` the adapter mapped.
+    func databaseKey(createIfMissing: Bool) -> Result<SecureBytes, PortError>
+}
+
+public extension KeyProvider {
+    func databaseKey() -> Result<SecureBytes, PortError> {
+        databaseKey(createIfMissing: true)
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/LendingCoreContract.swift
+/// The lending application layer's name for the module's core port.
+package typealias LendingCoreContract = LoansCoreContract
+
+// Sources/{swift_module_prefix}SharedGateDomain/Interfaces/BusinessContracts/ConsentGateContract.swift
+import {swift_module_prefix}Kernel
+
+/// The consent questions a module asks `shared/gate` before a consent-bound call.
+package protocol ConsentGateContract: Sendable {
+    /// Whether the member has consented to one purpose.
+    func check(_ purpose: SharingPurpose) async -> Result<Bool, PortError>
+
+    /// Whether a passive signal may be sent for one purpose.
+    func maySend(_ purpose: SharingPurpose) -> Result<Bool, PortError>
+
+    /// The notice version the member granted one purpose against.
+    func noticeVersion(for purpose: SharingPurpose) -> Result<NoticeVersion, PortError>
+}
+
+// Sources/{swift_module_prefix}DeviceDomain/Interfaces/TechnicalContracts/LocalNotificationContract.swift
+import {swift_module_prefix}Kernel
+
+/// The device module's port to the local-notification centre: authorization, categories and
+/// scheduling.
+/// The members are the generated notification contract's; the adapter is
+/// `UnUserNotificationAdapter`.
+package protocol LocalNotificationContract: Sendable {
+    /// Posts the receipt already committed by the desk.
+    func postReceipt(_ number: ReceiptNumber) async
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/DeskQueueContract.swift
+/// The desk queue a renewal asks before it hands the copy over; the fake is `FakeDeskQueue`.
+package protocol DeskQueueContract: Sendable {}
+
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/ReceiptNumbering.swift
+import {swift_module_prefix}Kernel
+
+/// The receipt-number source the desk's receipt service reads.
+package protocol ReceiptNumbering: Sendable {
+    /// The next receipt number for one loan on one business day.
+    func next(for loanId: LoanId, on day: CalendarDay) -> ReceiptNumber
+}
+
+// Sources/{swift_module_prefix}AccessDomain/Interfaces/TechnicalContracts/SettingsURIBuilderContract.swift
+import Foundation
+
+/// The one settings-URL builder; the host opens the value, the SDK never opens a page.
+package protocol SettingsURIBuilderContract: Sendable {
+    /// The app's own settings URL as a plain value.
+    func settingsURL() -> URL?
+}
+'''
+
+core_bridge_contracts_example = '''
+// Sources/{swift_module_prefix}SharedCoreDomain/Interfaces/TechnicalContracts/KioskControllerContract.swift
+/// The device-control port the core pulls the current screen, one screenshot and one action
+/// through. Its member list is product data (`product/contracts/callback-interfaces.toml
+/// [device_controller]`), so this template declares the type and never restates a member the
+/// generator reads from that data.
+package protocol KioskControllerContract: Sendable {}
+
+// Sources/{swift_module_prefix}SharedCoreDomain/Interfaces/TechnicalContracts/AgentEventSinkContract.swift
+/// The one callback interface the core pushes events through; the relay is the only implementer.
+package protocol AgentEventSinkContract: Sendable {
+    /// Delivers one mapped domain event from the off-main callback thread to bounded ingress.
+    /// The native producer must provide bounded admission before invoking this callback.
+    /// No per-event Task or main-thread wait is permitted.
+    func onEvent(_ event: CoreEvent)
+}
+
+// Sources/{swift_module_prefix}SharedCoreDomain/Interfaces/TechnicalContracts/AgentCoreContract.swift
+/// The root core port. Its exported member list is product data (rust-sdk `exports`), so this
+/// template declares the type and never restates a member the generator reads from that data.
+package protocol AgentCoreContract: Sendable {
+    func shutdown() async -> Result<Void, CoreError>
+}
+'''
+
+store_contracts_example = '''
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/LoanStore.swift
+import {swift_module_prefix}Kernel
+
+/// The desk's loan store: the reads and the one write the renewal service needs.
+package protocol LoanStore: Sendable {
+    /// Reads one loan, or nil when the store holds none with that id.
+    func loan(_ id: LoanId) -> Result<Loan?, PortError>
+    /// Renews one loan to the supplied day and returns the receipt.
+    func renew(_ id: LoanId, day: Timestamp) -> Result<Receipt, PortError>
+    /// Reads one page of loans, newest first.
+    func fetch(limit: Int) async -> Result<[Loan], PortError>
+}
+
+// Sources/{swift_module_prefix}CirculationDomain/Interfaces/TechnicalContracts/FineStore.swift
+import {swift_module_prefix}Kernel
+
+/// The fine total a member owes, as the gate contract reads it.
+package protocol FineStore: Sendable {
+    /// The member's unpaid total, in pence.
+    func total(for member: MemberId) -> Result<Money, PortError>
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/HoldStore.swift
+import {swift_module_prefix}Kernel
+
+/// The hold queue a renewal asks before it hands the copy over.
+package protocol HoldStore: Sendable {
+    /// The hold on one item, or nil when none waits.
+    func activeHold(on item: ItemId) -> Result<Hold?, PortError>
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/LoanReading.swift
+import {swift_module_prefix}Kernel
+
+/// The one reading seam over a loan; a desk adapter and a test both implement it.
+package protocol LoanReading: Sendable {
+    /// Reads one loan by its identifier, or nil when it does not exist.
+    func loan(_ id: LoanId) async -> Result<Loan?, PortError>
+}
+'''

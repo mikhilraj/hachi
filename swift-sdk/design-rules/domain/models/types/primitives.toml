@@ -1,0 +1,179 @@
+# ============================================================
+# DESIGN RULE: Primitives (Wrapped)
+# ============================================================
+# Applies to: every `Models/Types/Primitives/{Type}.swift` of the kernel and a module.
+# Kernel: Sources/{swift_module_prefix}Kernel/Models/Types/Primitives/{Type}.swift
+# Module: Sources/{swift_module_prefix}{Module}Domain/Models/Types/Primitives/{Type}.swift
+# Shared: Sources/{swift_module_prefix}Shared{Module}Domain/Models/Types/Primitives/{Type}.swift
+# File: {Type}.swift -> public struct {Type} (Kernel) / package struct {Type} (Module/Shared Domain): Sendable, Hashable[, RawRepresentable]
+# swift-sdk.md section 4; the rules of the owning layer file; kotlin-sdk's
+# domain/models/types/primitives rule translated to Swift.
+
+[metadata]
+rule_id = "primitives"
+layer = "domain"
+category = "primitives"
+subcategory = "models/types"
+severity = "error"
+applies_to = ["domain"]
+version = "1.0.0"
+binds = ["swift-sdk"]
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/swift-sdk/design-rules/domain/_domain_layer_rules.toml"]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml"]
+
+[rule]
+name = "A one-property wrapper that makes a primitive mean something"
+description = '''
+A primitive is a one-property `struct` that validates its raw value at construction:
+`Timestamp(unixMillis:)`, `LanguageTag`, `CurrencyCode`, `ErrorCode`, `PhoneNumber`,
+`Confidence(perMille:)`, `DurationMillis`, `Pixels`, and `NoticeVersion` belong to the kernel.
+A module may define its own `NodeId` or `WindowId`. A primitive is `RawRepresentable`
+where the raw value is stable,
+`Sendable` and `Hashable`, and never literal-convertible.
+The kernel declares the cross-module set once. A module adds only a value its own device fact
+needs and never a second spelling of a kernel one. A raw `String`, `Int64`, `Int`, `Double` or
+`Bool` in a public signature where a wrapper exists is a bug the compiler cannot catch.
+'''
+
+[rules]
+always_wrap = "No raw `String`, `Int64`, `Int`, `Double` or `Bool` in a public signature when the kernel has a wrapper; a raw primitive is a bug the compiler cannot catch."
+kernel_set = '''
+The kernel declares `Timestamp`, `LanguageTag`, `CurrencyCode`, `ErrorCode`, `PhoneNumber`,
+`OtpCode`, `Confidence`, `DurationMillis`, `Pixels` and `NoticeVersion` once. A module adds only a value its own
+device fact needs (`NodeId`, `WindowId`), never a kernel twin.
+'''
+value_type = '''
+A primitive is a `struct` over one `let rawValue`, with a throwing `init(validating:)` (and a
+failable `init?(rawValue:) { try? self.init(validating: rawValue) }` when adopting
+`RawRepresentable`) or a static `parse`. `RawRepresentable` keeps the runtime cost of the raw
+value and gives a distinct Swift type. Kotlin's `@JvmInline value class` and `companion object`
+have no Swift equivalent: the struct is an ordinary value type and its factories are static
+members; noted here once.
+'''
+validate_at_construction = '''
+The initialiser enforces the rule: E.164 syntax and a digit range for `PhoneNumber`, BCP-47
+syntax for `LanguageTag`, `KernelConstants.otpCodeLength` digits for `OtpCode`, per mille
+0...1000 for `Confidence`, non-negative for `DurationMillis` and `Pixels`, and the length cap for
+a free-text value and `LoanNumber`. A value that cannot be valid never exists.
+'''
+hand_written_checks = "Format checks are hand-written `Character` scans; a regex is not allowed in the domain (pattern checks belong to application validators). Phone digit counts and the OTP length come from `KernelConstants`, never a literal."
+no_platform_units = "No `Foundation.Date`, no `CGSize`, no `TimeInterval`; `Pixels` and `DurationMillis` are the kernel's and an adapter converts at the boundary."
+parsing = "Parsing an id, a phone number or an OTP code from text throws the module error naming the rule, never traps for expected input; a failable `init?` is reserved for a caller that treats nil as an ordinary branch."
+test = "Every initialiser boundary and every invalid input is a table-driven Swift Testing case; a wrapper has no device dependency."
+constant_locations = "Kernel caps live in `KernelConstants.swift`; module caps live in `{Module}Constants.swift`; the initialiser and its test read the same constant."
+
+[rules.rules]
+rule = '''
+one `let` property of the raw type
+'''
+detail = [
+  "validation in `init?` or a throwing `init`",
+  "no `ExpressibleByStringLiteral` or `ExpressibleByIntegerLiteral`",
+  "`LanguageTag` validates BCP-47 syntax only; the supported set is the handshake record (D12, L-08)",
+  "`Confidence` is per mille 0...1000",
+  "`RawRepresentable` only where the raw value is the stable public spelling",
+]
+
+[rules.examples]
+rule = '''
+`Timestamp(unixMillis: Int64)`; no `Date`
+'''
+detail = [
+  "`PhoneNumber` E.164, digits after `+`",
+  "`Pixels` a non-negative integer (`>= 0`)",
+  "a free-text value trimmed and capped",
+  "`LoanNumber` trimmed, upper-cased and capped, for example `LN-1042`",
+]
+
+[decision_flow]
+steps = [
+  "1. Does the kernel already name the value? Use `Timestamp`, `LanguageTag`, `CurrencyCode`, `ErrorCode`, `PhoneNumber`, `OtpCode`, `Confidence`, `DurationMillis`, `Pixels` or `NoticeVersion`; never declare a module twin.",
+  "2. Is the value a bare primitive in a public signature? Wrap it; the wrapper is where the rule lives.",
+  "3. Does the value have a syntax or range rule? Put the check in `init(validating:)` (delegating `init?(rawValue:)` to it on `RawRepresentable` wrappers) and throw the module error that names the rule.",
+  "4. Does the value come from the wire? Add `init(wire:)` beside the initialiser and keep the inverse `wire` in the same file.",
+]
+
+[quick_check]
+check = '''
+✅ Is a kernel primitive enough, or is this genuinely the module's own value?
+✅ Is it a one-property `struct` with no literal conformance?
+✅ Does `init(validating:)` throw the module error for expected input (with `init?(rawValue:)`
+  delegating for `RawRepresentable`)?
+✅ Is the check hand-written and are the caps read from constants?
+✅ Is `LanguageTag` syntax-only and `Confidence` per mille?
+✅ Is no `Date`, `CGSize` or raw `Int64` time in a signature?
+✅ Is a PII value redacted in `description`?
+'''
+
+[example]
+code = '''
+// Sources/{swift_module_prefix}LendingDomain/Models/Types/Primitives/LoanNumber.swift
+import Foundation
+
+package struct LoanNumber: Sendable, Hashable, RawRepresentable, CustomStringConvertible {
+    package let rawValue: String
+
+    package init(validating rawValue: String) throws {
+        let number = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !number.isEmpty else { throw LendingError.loanNumberEmpty }
+        guard number.count <= LendingConstants.maxLoanNumberLength else {
+            throw LendingError.loanNumberTooLong(limit: LendingConstants.maxLoanNumberLength)
+        }
+        let allowed = number.allSatisfy {
+            $0.isASCII && ($0.isUppercase || $0.isNumber || $0 == "-")
+        }
+        guard allowed, !number.hasPrefix("-"), !number.hasSuffix("-") else {
+            throw LendingError.loanNumberMalformed(number)
+        }
+        self.rawValue = number
+    }
+
+    package init?(rawValue: String) {
+        try? self.init(validating: rawValue)
+    }
+
+    package var description: String { rawValue }
+}
+'''
+
+[examples.otp_code]
+code = '''
+// Sources/{swift_module_prefix}Kernel/Models/Types/Primitives/OtpCode.swift
+public struct OtpCode: Sendable, Hashable, RawRepresentable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(validating rawValue: String) throws {
+        let digits = rawValue.allSatisfy { $0.isASCII && $0.isNumber }
+        guard digits, rawValue.count == KernelConstants.otpCodeLength else {
+            throw KernelError.invalidInput("code")
+        }
+        self.rawValue = rawValue
+    }
+
+    public init?(rawValue: String) {
+        try? self.init(validating: rawValue)
+    }
+
+    public var description: String { "<redacted>" }
+}
+'''
+
+[agent_instructions]
+write = "Write only the declarations this category owns; the layer file and the code-structures template are the shape."
+never = "Never add a rule of another layer, a third-party package or an expanded project name."
+cite = "The layer file, the code-structures template of this category and the cited _cross_target rule own the detail."

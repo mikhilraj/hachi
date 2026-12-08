@@ -1,0 +1,499 @@
+# ============================================================
+# PATTERNS: ASYNC (RPITIT, THE FFI SEAM, THE RUNTIME)
+# ============================================================
+# Trait definitions use RPITIT; implementations use async fn; the one runtime
+# belongs to the core; the FFI seam is the one place a dyn-compatible companion
+# trait is sanctioned.
+
+[metadata]
+rule_id = "async-patterns"
+category = "patterns"
+severity = "warning"
+applies_to = "sdk/crates/**/domain/, application/, infrastructure/ and presentation/"
+version = "1.0.0"
+description = "Async trait patterns, the FFI facade seam, spawn_blocking and cancellation"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+[rule]
+name = "Async Patterns"
+description = """
+Use RPITIT (Return Position Impl Trait in Traits): fn method(&self, ..) ->
+impl Future<Output = T> + Send. The async-trait crate is not used anywhere in the workspace.
+Dependency injection is by generics inside the application layer. The one sanctioned exception
+is the FFI seam, where a #[derive(uniffi::Object)] type cannot be generic and a presentation crate
+may not name the infrastructure types that instantiate a service: each exporting module
+declares a dyn-compatible {Resource}Facade trait returning shared_kernel_domain::BoxFuture, and the
+wiring erases the concrete service into Arc<dyn {Resource}Facade>.
+"""
+
+[core_principle]
+benefits = [
+    "Zero heap allocation (no Box<dyn Future> for an ordinary call)",
+    "No dynamic dispatch overhead (no vtable lookup)",
+    "The compiler can inline and optimize the future",
+    "No external crate in the domain layer (std::future::Future only)",
+    "Better compiler errors than a macro rewrite",
+]
+
+# ============================================================
+# RPITIT SYNTAX
+# ============================================================
+[rpitit]
+basic_syntax = """
+// crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+use std::future::Future;
+
+pub trait RouteRepository: Send + Sync {
+    fn find_by_key(
+        &self,
+        key: &RouteKey,
+    ) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+}
+
+❌ Never: #[async_trait] (the async-trait crate is not a dependency of any crate)
+"""
+
+why_send_sync = """
+Why `+ Send` on the Future?
+
+The future must cross await points on a multi-threaded runtime (the one tokio runtime, reached
+through shared_async_infrastructure). A trait method that returns a non-Send future cannot be spawned.
+
+// ✅ Correct - the future is Send
+fn find_by_key(&self, key: &RouteKey)
+    -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+
+// ❌ Wrong - a future that may not be Send cannot be spawned
+fn find_by_key(&self, key: &RouteKey)
+    -> impl Future<Output = Result<Option<Route>, RepositoryError>>;
+
+// A bare async fn in a trait cannot promise callers `+ Send` either, which is why trait
+// DEFINITIONS use the explicit RPITIT form. Implementations still write async fn.
+
+The trait itself is Send + Sync so it can be shared across the runtime's workers.
+"""
+
+full_example = """
+// crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+use std::future::Future;
+
+use shared_common_domain::RouteKey;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::Route;
+
+/// Repository for the Route aggregate.
+pub trait RouteRepository: Send + Sync {
+    /// Saves a new route or replaces the existing one.
+    fn save(&self, route: &Route) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Finds a route by its key (app package + version + screen fingerprint).
+    fn find_by_key(
+        &self,
+        key: &RouteKey,
+    ) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+
+    /// Deletes a route.
+    fn delete(&self, key: &RouteKey) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""
+
+# ============================================================
+# IMPLEMENTATION
+# ============================================================
+[implementation]
+impl_with_async_fn = """
+// crates/catalogue/infrastructure/src/repositories/sqlite_route_repository.rs
+// The impl uses async fn to satisfy the domain trait's Send future.
+    async fn delete(&self, key: &RouteKey) -> Result<(), RepositoryError> {
+        let app_package = key.app_package().as_str().to_owned();
+        let app_version_code = i64::from(key.app_version_code().get());
+        let fingerprint = key.fingerprint().to_hex();
+        self.database
+            .with_connection(move |connection| {
+                connection
+                    .execute(
+                        "DELETE FROM route
+                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
+                        params![app_package, app_version_code, fingerprint],
+                    )
+                    .map(|_| ())
+                    .map_err(|_| RepositoryError::Unavailable)
+            }, map_sqlite_error)
+            .await
+    }
+"""
+
+# ============================================================
+# GENERICS INSIDE THE APPLICATION
+# ============================================================
+[pairing_with_generics]
+why_pair = """
+RPITIT traits are not object-safe, so an application service takes its ports as generic
+parameters and the compiler monomorphizes one service type per wiring. That is the intended
+design, not a limitation: it keeps dispatch static and makes every dependency visible in the
+type.
+"""
+
+service_example = """
+// The complete generic cascade, including fresh-snapshot request construction and typed
+// RouteService::next_step / DecisionService::decide calls, is maintained in
+// code-structures/rust/modules/_template/application/orchestration/services.toml.
+// Reuse that implementation: every port is a generic bound, the private fields hold those
+// concrete ports, and only the facade is erased to Arc<dyn CirculationFacade> at wiring.
+// A test instantiates the same service with deterministic fakes. There is no recall() method
+// and no synthetic StepReportDto::from_route/blocked conversion.
+"""
+
+# ============================================================
+# THE FFI SEAM: WHEN DYN IS NEEDED
+# ============================================================
+[when_dyn_is_needed]
+statement = """
+Runtime polymorphism over an async trait is rare, and async-trait is still not used. Two
+forms exist: enum dispatch for a closed set, and a hand-written object-safe companion trait
+for an open set. The sdk needs the second form once, at the FFI seam.
+"""
+
+enum_dispatch = """
+// A closed set of implementations: an enum dispatching to each variant.
+pub enum AnyScreenSource {
+    Device(KioskControllerAdapter),
+    Fixture(FixtureScreenSource),
+}
+
+impl ScreenSource for AnyScreenSource {
+    fn read_screen(&self) -> Result<ScreenSnapshot, ActionExecutorError> {
+        match self {
+            Self::Device(s) => s.read_screen(),
+            Self::Fixture(s) => s.read_screen(),
+        }
+    }
+
+    fn take_screenshot(&self, max_long_edge: u32) -> Result<PixelBuffer, ActionExecutorError> {
+        match self {
+            Self::Device(source) => source.take_screenshot(max_long_edge),
+            Self::Fixture(source) => source.take_screenshot(max_long_edge),
+        }
+    }
+}
+"""
+
+sdk_clause = """
+At the FFI seam generics are impossible:
+- a #[derive(uniffi::Object)] type cannot carry generic parameters, so {Resource}Api cannot
+  be `struct CirculationApi<F: CirculationFacade>`;
+- the RPITIT application services are not dyn-compatible;
+- a presentation crate may not name the infrastructure types that instantiate a service.
+
+So each exporting module declares a dyn-compatible companion trait in its APPLICATION crate:
+
+// crates/circulation/application/src/orchestration/services/circulation_facade.rs
+use shared_kernel_domain::BoxFuture;
+
+pub trait CirculationFacade: Send + Sync {
+    fn run_status<'a>(&'a self, query: GetRunStatusQuery)
+        -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>;
+
+    fn start_run<'a>(&'a self, command: StartRunCommand)
+        -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>;
+
+    fn approve_step<'a>(&'a self, command: DecideApprovalCommand)
+        -> BoxFuture<'a, Result<ApprovalDto, ApplicationError>>;
+}
+
+The generic service implements it by forwarding to its own async methods:
+
+// run_status from the blanket impl<T: CirculationUseCases> CirculationFacade for T.
+// The other methods use the same forwarding pattern in application/orchestration/services.toml.
+fn run_status<'a>(&'a self, query: GetRunStatusQuery)
+    -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>
+{
+    Box::pin(<Self as CirculationUseCases>::run_status(self, query))
+}
+
+The presentation object holds the erased trait, never a concrete service:
+
+#[derive(uniffi::Object)]
+pub struct CirculationApi {
+    facade: Arc<dyn CirculationFacade>,
+    runtime: shared_async_application::RuntimeHandle,
+}
+
+src/wiring/circulation_wiring.rs builds the concrete service and erases it once:
+
+let agent = Arc::new(RunCirculationApplicationService::new(screen, executor, policy, routes, decide, observer, clock));
+let circulation_api = CirculationApi::new(agent, runtime.handle());   // Arc<dyn CirculationFacade>
+
+BoxFuture is the kernel's alias (shared_kernel_domain::BoxFuture<'a, T>, defined once in
+contracts/crates/shared/kernel/domain/src/interfaces/technical_contracts/box_future.rs). The sdk declares
+no alias of its own. `exports.toml [dependency_injection] style = "dyn facade"`.
+"""
+
+facade_rules = """
+- The trait lives in the module's application crate, beside the service that implements it.
+- Every method returns shared_kernel_domain::BoxFuture<'_, Result<{Name}Dto, ApplicationError>>.
+- The presentation object stores Arc<dyn {Resource}Facade> plus shared_async_application::RuntimeHandle, and its
+  exported methods convert the record to a command, dispatch on the runtime, and convert the
+  DTO back to a record.
+- The wiring file is the ONLY place that names both the concrete service and the trait object:
+  generics are preserved everywhere inside the application layer.
+- A facade method is a use case, never a raw port: it returns an application DTO, not an
+  aggregate, and never a wire DTO.
+"""
+
+# ============================================================
+# SPAWN_BLOCKING
+# ============================================================
+[spawn_blocking]
+rule = """
+Foreign calls and SQL are blocking. They run in infrastructure and the composition root
+(sdk/src/wiring/) under shared_async_infrastructure::tokio::task::spawn_blocking,
+never on a runtime worker and never inside a presentation crate (which never imports
+shared-async-infrastructure; S-65). The blocking pool is the only other thread source besides the
+runtime itself; std::thread::spawn is banned outside shared-async-infrastructure.
+"""
+
+foreign_calls = """
+KioskController (read_screen, take_screenshot, perform) calls into the host and can block for
+as long as the host takes. The composition-root adapter wraps every foreign call:
+
+```rust
+// sdk/src/wiring/circulation_wiring.rs (composition root bridging presentation callback to domain port)
+let controller = Arc::clone(&self.controller);
+let result = shared_async_infrastructure::tokio::task::spawn_blocking(move || {
+    controller.read_screen()          // the foreign call, on a blocking thread
+}).await;
+```
+"""
+
+why_one_mib = """
+The blocking thread is built with a 1 MiB stack (RUNTIME_THREAD_STACK_BYTES = 1_048_576, built
+in bootstrap/runtime.rs). The host's JNA/JNI frame plus a deep accessibility-tree walk can
+exceed a default small stack; 1 MiB is Android's default for threads that call into the host
+and is never lowered.
+"""
+
+sql = """
+SqliteRouteRepository calls EncryptedDatabaseAdapter::with_connection for each operation.
+The adapter acquires the connection inside spawn_blocking and releases it before the future
+returns. See the delete example above and the infrastructure repositories template for a
+transaction spanning the aggregate and its child rows.
+"""
+
+bounded_work = """
+A CPU-only computation that can take longer than a frame (image grid, Opus encode, fingerprint
+digest) also runs under spawn_blocking when its caller is async (ScannerService is the named
+case), so a runtime worker is never occupied by a 60 ms encode.
+"""
+
+# ============================================================
+# THE RUNTIME
+# ============================================================
+[runtime]
+rule = """One tokio multi-thread runtime per process, owned by the core, reached only
+through shared_async_infrastructure::tokio"""
+
+creation = """
+// src/bootstrap/runtime.rs
+const RUNTIME_WORKER_THREADS: usize = 2;
+const RUNTIME_MAX_BLOCKING_THREADS: usize = 4;
+const RUNTIME_THREAD_KEEP_ALIVE_MS: u64 = 60_000;
+const RUNTIME_THREAD_STACK_BYTES: usize = 1_048_576;
+
+The runtime is built once, in the runtime phase, and stored in CoreState. Every actor, every
+exported async method and every spawn_blocking call runs on it. A second runtime is a
+violation; so is a hidden runtime created by an attribute.
+"""
+
+no_block_on = """
+Never call block_on inside the runtime. block_on on a worker deadlocks the runtime; block_on
+from the host thread is what the FFI seam exists to avoid. An exported async method hands its
+future to the owned runtime and awaits it; a synchronous method is bounded and returns at once.
+"""
+
+never_async_runtime_attribute = """
+❌ #[uniffi::export(async_runtime = "tokio")]   (UniFFI's tokio feature would run the future
+   on async-compat's hidden runtime, a second runtime and the wrong thread)
+✅ #[uniffi::export] impl CirculationApi { pub async fn run_status(..) -> Result<..> { .. } }
+   (the body dispatches on self.runtime)
+"""
+
+dispatch_classes = """
+Every exported call is in exactly one of three classes (ffi-async-runtime.toml owns the list):
+- abandon-safe: queries and reads, spawned as AbortOnDrop::new(runtime.spawn(..)).await, so a
+  cancelled coroutine loses only the reply;
+- run-to-completion: create, shutdown and every state change, spawned detached and awaited
+  without abort-on-drop, so the operation finishes and reports through AgentEventSink;
+- synchronous, never dispatched: sdk_version(), sdk_api_version() and the ten accessors.
+"""
+
+# ============================================================
+# CANCELLATION
+# ============================================================
+[cancellation]
+tokens = """
+Long-running work owns a shared_async_infrastructure::CancellationToken. Actors select on the token:
+
+shared_async_infrastructure::tokio::select! {
+    _ = token.cancelled() => return Ok(()),
+    message = self.rx.recv() => { /* handle one message */ }
+}
+
+shutdown() cancels every token, awaits the actors with shutdown_timeout, and every later call
+returns ShutDown. A token is never cloned into a place that outlives the core.
+"""
+
+abort_on_drop = """
+AbortOnDrop<T> wraps a JoinHandle<T> and aborts the task when the wrapper is dropped. It is the
+mechanism of the abandon-safe dispatch class:
+
+let status = AbortOnDrop::new(self.runtime.spawn(async move { facade.run_status(query).await }));
+status.await
+
+It is never used for a state-changing call: a half-applied approval is worse than a call that
+cannot be cancelled. Dropping a future abandons the call, never the run; a run ends only
+through cancel_run or the backend's cancellation stream.
+"""
+
+one_core = """
+One live core per process. {Project}Core::create refuses a second one with
+CoreError::Conflict { code: "CORE_ALREADY_CREATED" }, on the UniFFI and the C seam alike; the
+C path reaches the same check through the core-factory hook.
+"""
+
+# ============================================================
+# COMMON PATTERNS
+# ============================================================
+[common_patterns]
+default_implementation = """
+A default method works with RPITIT; it must still return the explicit future type:
+
+fn exists(&self, key: &RouteKey)
+    -> impl Future<Output = Result<bool, RepositoryError>> + Send
+{
+    async move { Ok(self.find_by_key(key).await?.is_some()) }
+}
+"""
+
+lifetimes = """
+A method that borrows across an await states the lifetime on the returned future:
+
+fn read<'a>(&'a self, key: &'a str)
+    -> impl Future<Output = Result<Option<Vec<u8>>, RepositoryError>> + Send + 'a;
+"""
+
+sync_boundary = """
+A sync function called from async code must not block: either it is bounded (a pure
+computation, a cache read) or the caller moves it to spawn_blocking. The four sync stage
+contracts (PolicyService, RedactionService, ConsentService, ScannerService) are the sanctioned
+bounded cases; ScannerService's caller still moves it to spawn_blocking because image work is
+tens of milliseconds.
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ Every async trait definition uses fn ... -> impl Future<Output = ...> + Send?
+✅ Every implementation uses async fn, with no #[async_trait] anywhere?
+✅ Is the trait Send + Sync?
+✅ Are ports injected as generics inside application crates?
+✅ Is the only dyn usage the {Resource}Facade companion at the FFI seam?
+✅ Does every facade method return shared_kernel_domain::BoxFuture<'_, Result<Dto, ApplicationError>>?
+✅ Do foreign calls and SQL run under spawn_blocking, on a 1 MiB stack?
+✅ Is there exactly one runtime, built in bootstrap/runtime.rs, reached through shared_async_infrastructure?
+✅ Is there no block_on inside the runtime and no async_runtime attribute on an export?
+✅ Is cancellation through CancellationToken, and is AbortOnDrop used only for abandon-safe calls?
+"""
+
+[examples]
+wrong = """
+❌ #[async_trait] on a domain port:
+#[async_trait]
+pub trait RouteRepository: Send + Sync {
+    async fn find_by_key(&self, key: &RouteKey) -> Result<Option<Route>, RepositoryError>;
+}
+
+❌ A presentation object holding a concrete service:
+#[derive(uniffi::Object)]
+pub struct CirculationApi {
+    facade: RunCirculationApplicationService<Policy, Routes, Decide>,   // ❌ generics at the FFI seam
+}
+
+❌ A second runtime hidden in an attribute:
+#[uniffi::export(async_runtime = "tokio")]
+
+❌ Blocking the runtime:
+fn status(&self) -> RunStatus { self.runtime.block_on(self.facade.run_status(id)) }   // ❌
+
+❌ A foreign call on a runtime worker:
+let tree = self.controller.read_screen();   // ❌ synchronous host call inside async fn
+"""
+
+correct = """
+✅ crates/circulation/application/src/orchestration/services/circulation_facade.rs:
+
+use shared_kernel_domain::BoxFuture;
+
+pub trait CirculationFacade: Send + Sync {
+    fn run_status<'a>(&'a self, query: GetRunStatusQuery)
+        -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>;
+}
+
+// run_status from the blanket impl<T: CirculationUseCases> CirculationFacade for T.
+// The other methods use the same forwarding pattern in application/orchestration/services.toml.
+fn run_status<'a>(&'a self, query: GetRunStatusQuery)
+    -> BoxFuture<'a, Result<RunStatusDto, ApplicationError>>
+{
+    Box::pin(<Self as CirculationUseCases>::run_status(self, query))
+}
+
+✅ crates/circulation/presentation/src/exports/circulation_api.rs:
+
+#[derive(uniffi::Object)]
+pub struct CirculationApi {
+    facade: Arc<dyn CirculationFacade>,          // ✅ erased once, in the wiring
+    runtime: shared_async_application::RuntimeHandle,
+}
+
+#[uniffi::export]
+impl CirculationApi {
+    pub async fn run_status(&self, run_id: String) -> Result<RunStatusRecord, CirculationError> {
+        reject_if_reentrant()?;
+        let query = GetRunStatusQuery::from_hyphenated(&run_id).map_err(CirculationError::from)?;
+        let facade = Arc::clone(&self.facade);
+        let dto =
+            AbortOnDrop::new(self.runtime.spawn(async move { facade.run_status(query).await }))
+            .await
+            .map_err(|_| CirculationError::Internal {
+                code: ERR_INTERNAL_PANIC.as_str().to_owned(),
+            })??;
+        Ok(run_status_record(dto))
+    }
+}
+
+✅ src/wiring/circulation_wiring.rs:
+
+let facade: Arc<dyn CirculationFacade> = Arc::new(use_cases);
+let api = CirculationApi::new(facade, runtime.handle());   // the only concrete/erased meeting point
+"""
+
+[local_notes]
+sdk_use = """
+The source model's RPITIT rule, generic injection and spawn_blocking rule carry over unchanged.
+The sdk adds: the FFI facade clause in [when_dyn_is_needed] (generics are impossible across
+UniFFI, so one dyn-compatible companion trait per exporting module returns the kernel's
+BoxFuture), the one-runtime rule with the four RUNTIME_* constants, the two dispatch classes
+and the cancellation rule that a dropped future abandons the call but never the run. The C ABI
+reaches the same facades through the core-factory hook, so the seam has one shape on both
+hosts.
+"""

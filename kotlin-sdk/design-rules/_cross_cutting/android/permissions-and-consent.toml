@@ -1,0 +1,225 @@
+# ============================================================
+# CROSS-CUTTING RULE: Permissions and consent
+# ============================================================
+# Applies to: the module whose roles hold "permission-module" ({permission_module}), every
+# component that needs a special access, and the api
+# surface that hands a host a settings screen.
+# Authority: stack/_blueprints/kotlin-sdk.md §1, §2.4, §4.1-§4.4, §10 D11/D31;
+# _cross_target security/security-privacy.toml [play_policy], product/features/feature-scope.toml
+# [[features]] consent_purposes and [platform_constraints]. The SDK never asks for a runtime
+# permission itself: it probes, explains, and opens the one system screen.
+
+[metadata]
+rule_id = "permissions-and-consent"
+category = "android"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api"]
+version = "1.0.0"
+
+[rule]
+name = "Probe, explain, open the system screen; consent is per purpose and passed through"
+description = """
+`PermissionProbeContract` answers a `PermissionSnapshot`; `SettingsIntentContract` returns a
+platform-free `SettingsTarget`; `Access.settingsIntent(context, kind)` turns it into the one
+`Intent` the host launches. The SDK never calls `requestPermissions` and never grants a
+special access by itself. Notification access, the call-screening role (`ROLE_CALL_SCREENING`),
+usage access (`PACKAGE_USAGE_STATS`) and the accessibility service are each requested through
+their system screen after their disclosure, and each maps to the consent purposes of the
+feature that needs it. Consent is per purpose (the type and variants are product data), with the
+notice version the user saw;
+the backend is the record and the core mirrors it, so Kotlin keeps no ledger.
+"""
+
+# ============================================================
+# PERMISSION STATE
+# ============================================================
+
+[permission_kinds]
+# `FOREGROUND_SERVICE` is the reported kind: no probe reads it. The agent's keep-alive adapter
+# reports the state from an actual start (accepted or refused), and the host renders `Denied` as
+# "background running was blocked". The other seven are probed.
+list = [
+  "ACCESSIBILITY",
+  "NOTIFICATION_ACCESS",
+  "MICROPHONE",
+  "POST_NOTIFICATIONS",
+  "OVERLAY",
+  "CALL_SCREENING",
+  "USAGE_ACCESS",
+  "FOREGROUND_SERVICE",
+]
+declared_note = "the manifest declarations per kind, in [permission_kinds.declared]; FOREGROUND_SERVICE is the one reported (not probed) kind"
+
+[permission_kinds.declared]
+ACCESSIBILITY = "BIND_ACCESSIBILITY_SERVICE on {Project}AccessibilityService"
+NOTIFICATION_ACCESS = "BIND_NOTIFICATION_LISTENER_SERVICE on {Project}NotificationListenerService"
+MICROPHONE = "RECORD_AUDIO (dangerous, the host requests it)"
+POST_NOTIFICATIONS = "POST_NOTIFICATIONS (dangerous on 33+, the host requests it)"
+OVERLAY = "SYSTEM_ALERT_WINDOW (special, and only when the host declares it)"
+CALL_SCREENING = "BIND_SCREENING_SERVICE on {Project}CallScreeningService; the role is RoleManager's"
+USAGE_ACCESS = "PACKAGE_USAGE_STATS (special, appops)"
+FOREGROUND_SERVICE = "FOREGROUND_SERVICE (normal; the service declares its types) and POST_NOTIFICATIONS for its notice; the state is reported by an actual start, never probed"
+
+[permission_states]
+shape = "sealed interface PermissionState { Granted; Denied; Restricted; ConflictingHost(packageName) }"
+Restricted = "API 33+ sideloaded build: the user must allow the access by hand (restricted settings)"
+ConflictingHost = "another app holds the accessibility or notification-listener role this SDK needs"
+snapshot = "PermissionSnapshot(checkedAt: Timestamp, states: Map<PermissionKind, PermissionState>)"
+
+[probes]
+home = ":sdk:{permission_module}:infrastructure, adapters/{Kind}ProbeAdapter.kt"
+contract = "PermissionProbeContract"
+contracts = ["AccessibilityProbeAdapter", "NotificationAccessProbeAdapter", "MicrophoneProbeAdapter", "PostNotificationsProbeAdapter", "OverlayFallbackProbeAdapter", "CallScreeningRoleProbeAdapter", "UsageAccessProbeAdapter", "HostConflictProbeAdapter"]
+rule = "a probe reads the platform's state and returns a PermissionState; it never requests, opens a screen or changes a setting"
+refresh = "a probe is re-run on resume and on the host's request, with PROBE_DEBOUNCE_MS"
+
+# ============================================================
+# THE SETTINGS SCREENS
+# ============================================================
+
+[settings]
+contract = "SettingsIntentContract, :sdk:{permission_module}:domain interfaces/technicalcontracts"
+domain_type = "SettingsTarget: a platform-free action name, whether it is package-scoped, or the call-screening role to request"
+adapter = "SettingsIntentAdapter builds an Intent for a SettingsTarget, or RoleManager.createRequestRoleIntent(ROLE_CALL_SCREENING)"
+surface = "Access.settingsIntent(context, kind): Intent, in :sdk:{permission_module}:api; the one place the api layer constructs a platform object (D11)"
+parameters = "context is the caller's application Context; it is used for this one call and never stored"
+never = ["requestPermissions", "startActivityForResult from the SDK", "a reflection into AppOps", "a settings screen the user did not ask for"]
+
+[access_table]
+accessibility = "Settings.ACTION_ACCESSIBILITY_SETTINGS, after the prominent disclosure (play-policy.toml)"
+notification_access = "Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS (the app's listener detail on 30+)"
+call_screening_role = "RoleManager.createRequestRoleIntent(RoleManager.ROLE_CALL_SCREENING), API 29+ (always available at the minSdk floor of min-sdk-and-api-levels.toml)"
+usage_access = "Settings.ACTION_USAGE_ACCESS_SETTINGS, package-scoped"
+overlay_fallback = "Settings.ACTION_MANAGE_OVERLAY_PERMISSION with the package Uri"
+restricted_settings = "the host's explanation screen first; the setting is changed by hand on 33+"
+
+# ============================================================
+# CONSENT
+# ============================================================
+
+[consent]
+purposes = "the purpose type of product/contracts/vocabularies.toml [values.consent] (when the app defines it), projected into :sdk:kernel from that product table (_cross_target shared-vocabularies.toml [data].values; S-59)"
+phase_1 = "the list in product/contracts/kotlin-sdk-permissions.toml [consent].phase_1"
+phase_2 = "the list in product/contracts/kotlin-sdk-permissions.toml [consent].phase_2; phase-2 modules add their purposes when generated, the arbiter list is authoritative"
+record = "PurposeConsent(noticeVersion: NoticeVersion, grantedAt: Timestamp), one per purpose"
+state = "ConsentState(purposes: Map<Purpose, PurposeConsent>, language: LanguageTag); Purpose is the enum of product/contracts/vocabularies.toml [values.consent], when the app defines it"
+grant = "Access.grantConsent(ConsentGrant(purpose, noticeVersion)) or a list: one passthrough call per purpose, as rust-sdk's GrantConsentCommand carries one purpose and one notice version"
+withdraw = "Access.withdrawConsent(purpose): stops the purpose immediately and triggers deletion within ERASURE_SLA_DAYS"
+notice = "the notice version comes from Account.handshake's consentNoticeVersions; Kotlin compiles in no version"
+ledger = "the backend's account module is the record; Kotlin keeps no consent ledger and no local database"
+feature_map_note = "one purpose per row, in product/contracts/kotlin-sdk-permissions.toml [consent.feature_map]"
+
+[consent.feature_map]
+# The purpose-to-feature map is product data:
+# product/contracts/kotlin-sdk-permissions.toml [consent.feature_map], one purpose per row.
+
+[gates]
+purpose_map = "the access-to-purpose map of product/contracts/kotlin-sdk-permissions.toml [gates].purpose_map"
+run = "RunMayStartSpec: every required permission granted, no conflicting host, consent for the purposes in product/contracts/kotlin-sdk-permissions.toml [gates].run_purposes"
+passive = "a relay pushes a passive signal only while its purpose is granted: NotificationRelayService, CallScreeningRelayService and UsageRelayService each with the purpose in product/contracts/kotlin-sdk-permissions.toml [gates].purpose_map"
+not_granted = "the relay drops the signal and logs the purpose, never the content"
+withdrawal = "a withdrawal stops the relay at its next check; a run in flight is cancelled by the core"
+wipe = "withdrawal of the store's purposes calls StoreApi.wipe() once all of them are gone (the passthrough, never a Kotlin deletion)"
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "no-request-permissions"
+pattern = 'requestPermissions\('
+scope = "android/sdk/**"
+command = "grep -rn 'requestPermissions(' android/sdk --include='*.kt'"
+expectation = "no hit: the host requests a dangerous permission; the SDK opens a settings screen"
+
+[[scan_greps]]
+id = "no-sms-call-log"
+pattern = 'READ_SMS|RECEIVE_SMS|SEND_SMS|RECEIVE_MMS|READ_CALL_LOG|WRITE_CALL_LOG|PROCESS_OUTGOING_CALLS'
+scope = "android/sdk/**/AndroidManifest.xml"
+command = "grep -rnE 'READ_SMS|RECEIVE_SMS|SEND_SMS|RECEIVE_MMS|READ_CALL_LOG|WRITE_CALL_LOG|PROCESS_OUTGOING_CALLS' android/sdk --include='AndroidManifest.xml'"
+expectation = "no hit in any manifest"
+
+[[scan_greps]]
+id = "no-media-permission"
+pattern = 'READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_EXTERNAL_STORAGE'
+scope = "android/sdk/**/AndroidManifest.xml"
+command = "grep -rnE 'READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_EXTERNAL_STORAGE' android/sdk --include='AndroidManifest.xml'"
+expectation = "no hit at launch (the photo feature of product/features/feature-scope.toml is phase 2)"
+
+[[scan_greps]]
+id = "role-through-rolemanager"
+pattern = 'ROLE_CALL_SCREENING|createRequestRoleIntent'
+scope = "android/sdk/entry/**"
+command = "grep -rnE 'ROLE_CALL_SCREENING|createRequestRoleIntent' android/sdk --include='*.kt'"
+expectation = "the role is requested through RoleManager in SettingsIntentAdapter only"
+
+[[scan_greps]]
+id = "consent-passthrough"
+pattern = 'grantConsent|withdrawConsent|listConsents'
+scope = "android/sdk/**"
+command = "grep -rnE 'grantConsent|withdrawConsent|listConsents' android/sdk --include='*.kt'"
+expectation = "every hit reaches the core's AccountApi; no local consent store"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+❌ // a consent flag kept in Kotlin
+class ConsentStore { var hasConsent = false }
+❌ // a probe that changes the setting
+fun probe() { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+❌ // a relay that pushes without checking its purpose
+core.pushNotification(snapshot)
+"""
+
+good = """
+✅ // the host launches the one screen the SDK builds
+✅ val intent = access.settingsIntent(context, PermissionKind.USAGE_ACCESS)
+✅ hostLauncher.launch(intent)
+✅ // a relay checks its purpose first
+✅ if (!consent.isGranted(SharingPurpose.MEMBER_CARD_SCAN)) {
+✅     SdkLog.info(LogEvent.PURPOSE_NOT_GRANTED, mapOf(LogField.STATUS to "member_card_scan"))
+✅     return
+✅ }
+✅ core.pushNotification(snapshot)
+✅ // consent is one purpose with the notice version the user saw
+✅ access.grantConsent(ConsentGrant(SharingPurpose.LOAN_HISTORY, noticeVersion))
+"""
+
+[examples.snapshot]
+code = """
+// PermissionSnapshot is a value: the host renders it, the gate reads it, nothing mutates it.
+data class PermissionSnapshot(
+    val checkedAt: Timestamp,
+    val states: Map<PermissionKind, PermissionState>,
+) {
+    fun isGranted(kind: PermissionKind): Boolean = states[kind] is PermissionState.Granted
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does the SDK never call requestPermissions?
+✅ Does every special access go through its system screen after its disclosure?
+✅ Does Access.settingsIntent(context, kind) return a platform-free-built Intent and store nothing?
+✅ Is the call-screening role requested through RoleManager?
+✅ Is consent per purpose, with the notice version from the handshake?
+✅ Does a relay push a passive signal only while its purpose is granted?
+✅ Is there no Kotlin consent ledger or local store?
+✅ Are the SMS, call-log and media permissions absent from every manifest?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]

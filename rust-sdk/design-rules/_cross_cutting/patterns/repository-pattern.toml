@@ -1,0 +1,390 @@
+# ============================================================
+# PATTERNS: REPOSITORY (SQLITE)
+# ============================================================
+# One repository per aggregate root, over the encrypted SQLite store, with
+# every call on a blocking task and every save in one transaction.
+
+[metadata]
+rule_id = "repository-pattern"
+category = "patterns"
+severity = "warning"
+applies_to = "sdk/crates/**/domain/interfaces/repositories/ and infrastructure/repositories/"
+version = "1.0.0"
+description = "Repository pattern over the encrypted SQLite store, with migrations and caps"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+]
+
+[rule]
+name = "Repository Pattern"
+description = """
+A repository is the collection metaphor for one AGGREGATE ROOT, never for an entity or a value
+object. Its trait is in the module's domain crate under interfaces/repositories/, its
+implementation in the module's infrastructure crate under repositories/ and named
+Sqlite{Name}Repository. Methods return Result<T, RepositoryError>, save takes the aggregate by
+reference, and every call body runs inside shared_async_infrastructure::tokio::task::spawn_blocking. A save
+writes the whole aggregate in one transaction. A repository enforces no business rule: the
+aggregate validates itself before it is saved.
+"""
+
+[core_principles]
+one_repo_per_aggregate = "One repository per aggregate root only, not per entity or value object"
+interface_in_domain = """
+crates/{module}/domain/src/interfaces/repositories/{aggregate}_repository.rs
+"""
+implementation_in_infrastructure = """
+crates/{module}/infrastructure/src/repositories/{aggregate}_repository.rs
+"""
+collection_metaphor = "The repository behaves like an in-memory collection of aggregates"
+port_error = """
+Every method returns Result<T, RepositoryError>; RepositoryError { NotFound, Conflict,
+Unavailable } is domain-owned and technical-free (errors/repository_error.rs).
+"""
+save_by_reference = "save takes the aggregate by reference: fn save(&self, route: &Route)"
+rpitit_async = """
+fn m(&self, ..) -> impl Future<Output = Result<T, RepositoryError>> + Send, no async-trait.
+"""
+no_business_rules = """
+A repository never validates an aggregate, never decides a state transition and never
+publishes an event. It persists and loads.
+"""
+
+# ============================================================
+# RESPONSIBILITIES
+# ============================================================
+[repository_responsibilities]
+does = """
+✅ Save an aggregate (save(&Aggregate): insert or replace)
+✅ Load an aggregate whole
+✅ Find an aggregate by id or by its key
+✅ Delete an aggregate
+✅ Map storage failures to RepositoryError (NotFound, Conflict, Unavailable)
+✅ Log the technical detail, redacted, through shared_observability_infrastructure
+"""
+
+does_not = """
+❌ Enforce a business rule (the aggregate does, in its constructor)
+❌ Create an aggregate (the constructor or a factory does)
+❌ Validate an aggregate
+❌ Publish an event (the handler publishes after save)
+❌ Join across aggregates (load each aggregate separately)
+❌ Return a partial aggregate
+❌ Return a technical error (rusqlite::Error) or technical text
+❌ Return a DTO or a row model
+"""
+
+# ============================================================
+# THE PORT ERROR
+# ============================================================
+[repository_error]
+shape = """
+// crates/catalogue/domain/src/errors/repository_error.rs
+/// Why a storage call failed, in terms the domain and application understand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    /// The requested aggregate does not exist.
+    #[error("record not found")]
+    NotFound,
+    /// An optimistic-concurrency or state conflict on the local row.
+    #[error("record was changed by another write")]
+    Conflict,
+    /// The store could not be reached; detail was logged by infrastructure.
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+"""
+
+rules = """
+- One RepositoryError per module, owned by the module's domain crate.
+- No String payloads and no technical variants: the detail is logged, not carried.
+- The application wraps it: #[error("route storage failed")] Repository(#[from] RepositoryError).
+- A row the domain cannot read maps to Unavailable (a storage fault), never to a business error.
+"""
+
+# ============================================================
+# INTERFACE
+# ============================================================
+[repository_interface]
+trait = """
+// crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+use std::future::Future;
+
+use shared_common_domain::models::value_objects::RouteKey;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::Route;
+
+pub trait RouteRepository: Send + Sync {
+    /// Saves a new route or replaces the existing one (one transaction).
+    fn save(&self, route: &Route) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Finds a route by its key; absence is not an error.
+    fn find_by_key(
+        &self,
+        key: &RouteKey,
+    ) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+
+    /// Deletes a route; deleting an absent route is not an error.
+    fn delete(&self, key: &RouteKey) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+"""
+
+find_vs_get = """
+fn find_* returns Option: absence is a valid answer.
+fn get_* returns RepositoryError::NotFound: absence is an error condition.
+A `list_*` method returns Vec<T> for a bounded device collection, never an unbounded stream.
+"""
+
+append_only = """
+An append-only record (a step report, a consent decision, an upload row) is persisted with
+append(&{Record}) beside its reads; it declares no update and no delete and need not offer
+save(&Aggregate). Its rows carry opaque ids, Money, kinds, decisions and timestamps only, and
+its table has a BEFORE UPDATE OR DELETE trigger that raises.
+"""
+
+# ============================================================
+# IMPLEMENTATION
+# ============================================================
+[repository_implementation]
+shape = """
+// crates/catalogue/infrastructure/src/repositories/sqlite_route_repository.rs
+// The delete method of SqliteRouteRepository<C: RouteStorageCodec>. The SQL binds the complete
+// composite key, and the shared database adapter acquires its lock on a blocking thread.
+    async fn delete(&self, key: &RouteKey) -> Result<(), RepositoryError> {
+        let app_package = key.app_package().as_str().to_owned();
+        let app_version_code = i64::from(key.app_version_code().get());
+        let fingerprint = key.fingerprint().to_hex();
+        self.database
+            .with_connection(move |connection| {
+                connection
+                    .execute(
+                        "DELETE FROM route
+                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
+                        params![app_package, app_version_code, fingerprint],
+                    )
+                    .map(|_| ())
+                    .map_err(|_| RepositoryError::Unavailable)
+            }, map_sqlite_error)
+            .await
+    }
+"""
+
+naming = """
+✅ SqliteRouteRepository, SqliteCirculationRunRepository, SqliteOfflineQueueRepository
+✅ one file per aggregate under infrastructure/repositories/
+❌ RouteRepositoryImpl (the sdk names the adapter by its store: Sqlite{Name}Repository)
+❌ a generic Repository<T> trait
+"""
+
+# ============================================================
+# BLOCKING ACCESS
+# ============================================================
+[blocking_access]
+rule = """
+One Connection per process, held as Arc<std::sync::Mutex<Connection>> (rust-sdk §4, rule key
+blocking_access). Every repository method body is
+shared_async_infrastructure::tokio::task::spawn_blocking(move || { let conn = conn.lock()...; ... }); the
+guard is taken INSIDE the blocking closure and is never held across an .await. One transaction
+per aggregate save. rusqlite errors map to RepositoryError with redacted detail.
+"""
+
+why_one_connection = """
+SQLCipher opens one encrypted file with one writer, and the sdk has one store per process. A
+single shared connection keeps every module on the same schema, cache and PRAGMA state; opening
+a second connection per call would duplicate the key schedule and let two connections race the
+schema check. The mutex serialises the store, which is small (one aggregate per use case) and
+whose blocking pool is bounded at RUNTIME_MAX_BLOCKING_THREADS = 4. The guard is never taken on
+a worker thread and never held across an .await, so the runtime keeps serving.
+"""
+
+shape = """
+EncryptedDatabaseAdapter::with_connection(work, map_error) owns the spawn_blocking call.
+The closure borrows the locked Connection only on that thread. Lock poison and task failure
+are translated using the calling repository's error mapper. The implementation is in
+code-structures/rust/modules/_template/infrastructure/adapters.toml.
+"""
+
+migrate_section = """
+// src/bootstrap/storage.rs
+let database = EncryptedDatabaseAdapter::open(&config)?;
+// open applies pending migrations before this adapter can be passed to a repository.
+let routes = SqliteRouteRepository::new(database, route_codec);
+"""
+
+# ============================================================
+# TRANSACTIONS
+# ============================================================
+[transactions]
+rule = """
+One transaction per aggregate save. The aggregate root and every entity it owns are written in
+that one transaction; a partial aggregate is never committed. A read uses no transaction
+unless it must see several tables consistently, in which case it opens a deferred transaction
+inside the same blocking call.
+"""
+
+shape = """
+SqliteRouteRepository::save in the infrastructure repositories template obtains a single
+transaction through with_connection. It checks the persisted version, updates the root and
+replaces all steps. Returning Conflict or encountering any SQL error before commit rolls back
+both the root and its children.
+"""
+
+no_unit_of_work = """
+There is no UnitOfWork contract in v1: every use case writes one aggregate root. A use case
+that must write two aggregates is two saves and a compensating action, or a blueprint change;
+it is never a cross-module transaction.
+"""
+
+# ============================================================
+# MIGRATIONS
+# ============================================================
+[migrations]
+rule = """
+Each module owns its tables. Migrations live at
+crates/{module}/infrastructure/migrations/{NNNN}_{name}.sql (shared modules use the same
+folder). Each file is loaded at compile time with include_str! into a MIGRATION_{NNNN}_{NAME}
+constant and listed in the crate's pub const MIGRATIONS; bootstrap/storage.rs collects every
+crate's list and applies them in version sequence per module.
+"""
+
+shape = """
+// crates/catalogue/infrastructure/src/constants/migrations.rs
+use shared_sqlite_infrastructure::Migration;
+
+pub const MIGRATION_0001_ROUTES: &str =
+    include_str!("../../migrations/0001_routes.sql");
+pub const MIGRATION_0002_ROUTE_STEPS: &str =
+    include_str!("../../migrations/0002_route_steps.sql");
+
+pub const MIGRATIONS: &[Migration] = &[
+    Migration { module: "routes", version: 1, sql: MIGRATION_0001_ROUTES },
+    Migration { module: "routes", version: 2, sql: MIGRATION_0002_ROUTE_STEPS },
+];
+"""
+
+schema_version = """
+A (module, version) row in schema_version records what has been applied. bootstrap/storage.rs
+reads it before applying anything:
+
+- recorded version < code version: apply every pending migration in version sequence, one
+  transaction per migration, then update the row;
+- recorded version == code version: nothing to do;
+- recorded version > code version: the store was written by a newer build; fail bootstrap with
+  CoreError::StoreSchemaTooNew { code: "STORE_SCHEMA_TOO_NEW" } and do not open for business.
+
+A test pins each migration file's hash, so an edit is always deliberate.
+"""
+
+rules = """
+- Only infrastructure crates hold a migrations/ folder.
+- No migrations/ at the sdk workspace root.
+- A migration is append-only: a shipped file is never edited, a correction is a new file.
+- No business data in a migration; seed rows belong to a test fixture.
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+[anti_patterns]
+per_entity = """
+❌ pub trait RouteStepRepository { }   (RouteStep is an entity inside Route)
+
+✅ RouteRepository saves and loads the Route and its steps as one unit.
+"""
+
+business_logic = """
+❌ if route.steps().is_empty() { return Err(RepositoryError::Conflict); }
+
+✅ The Route constructor rejects an empty route; the repository just persists.
+"""
+
+dto_return = """
+❌ fn find_by_key(..) -> impl Future<Output = Result<Option<RouteDto>, RepositoryError>>
+
+✅ Returns Option<Route>; the application mapper builds RouteDto.
+"""
+
+technical_error = """
+❌ fn save(..) -> Result<(), shared_sqlite_infrastructure::rusqlite::Error>
+
+✅ Result<(), RepositoryError>, with one map_sqlite_error function.
+"""
+
+mutex_across_await = """
+❌ let guard = self.connection.lock().unwrap();
+   guard.execute(..)?;
+   something.await;                      // ❌ the guard is held across an await
+
+✅ Take the guard (or, here, open the connection) inside spawn_blocking and never await
+   while it is held.
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ One repository per aggregate root only?
+✅ Trait in crates/{module}/domain/src/interfaces/repositories/?
+✅ Implementation in crates/{module}/infrastructure/src/repositories/, named Sqlite{Name}Repository?
+✅ Methods return Result<T, RepositoryError>, and save takes &Aggregate?
+✅ RPITIT async methods with + Send, no async-trait?
+✅ Does every method body run inside spawn_blocking, on the one shared Connection?
+✅ Is the std::sync::Mutex guard taken inside the blocking closure, never across an .await?
+✅ Is a save one transaction covering the root and its entities?
+✅ Are row models mapped with TryFrom and failures reported as RepositoryError::Unavailable?
+✅ Do migrations live per module with include_str! constants and a schema_version check?
+✅ Does STORE_SCHEMA_TOO_NEW fail bootstrap when the store is newer than the code?
+✅ Is there no business rule, DTO or technical error on the port?
+"""
+
+[examples]
+correct = """
+// sdk/src/wiring/
+let repository = SqliteRouteRepository::new(database, route_codec);
+
+// An application use case takes a domain port. Presence is optional; database failures stay
+// distinguishable from an empty result. find_by_key reads root and steps on the same connection.
+async fn find_route<R: RouteRepository>(
+    repository: &R,
+    key: &RouteKey,
+) -> Result<Option<Route>, RepositoryError> {
+    repository.find_by_key(key).await
+}
+
+✅ crates/catalogue/infrastructure/migrations/0001_routes.sql
+   include_str! -> MIGRATION_0001_ROUTES -> MIGRATIONS -> bootstrap/storage.rs
+"""
+
+wrong = """
+❌ A repository per entity:
+   pub trait RouteStepRepository { }                  // ❌ entity, not aggregate root
+
+❌ A save that is two transactions:
+   save_route(&route).await?;  save_steps(&route).await?;   // ❌ partial aggregate on failure
+
+❌ A lock held across the whole call:
+   let conn = self.connection.lock().unwrap();
+   let rows = conn.prepare(..)?.query_map(..)?;       // ❌ blocks every other module
+   self.something().await?;                           // ❌ and across an await
+
+❌ A repository deciding a rule:
+   if route.steps().is_empty() { return Err(RepositoryError::Conflict); }   // ❌
+
+❌ A migration at the workspace root:
+   sdk/migrations/0001_init.sql                        // ❌ per module, beside src/
+"""
+
+[local_notes]
+sdk_use = """
+The source model's rules carry over with the sdk's store: Sqlite{Name}Repository replaces the
+Postgres repository, rusqlite replaces sqlx, and each module owns its migrations instead of a
+workspace-root sqlx set. blocking_access follows rust-sdk §4 exactly: one Connection per
+process behind Arc<std::sync::Mutex<Connection>>, every method body in spawn_blocking, the
+guard inside the closure and never across an .await. The port error and the no-business-rule
+rule are unchanged.
+"""

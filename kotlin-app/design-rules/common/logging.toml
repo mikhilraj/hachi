@@ -1,0 +1,153 @@
+# ============================================================
+# DESIGN RULE: Logging
+# ============================================================
+# Path: core/common/src/main/kotlin/{project_package_path}/core/common/logging/.
+# Files: Logger.kt, AppLogField.kt, LogEvents.kt.
+
+[metadata]
+rule_id = "logging"
+layer = "common"
+category = "logging"
+severity = "error"
+applies_to = ["common"]
+version = "1.0.0"
+
+[rule]
+name = "Logging"
+description = """
+Logger is the app's one logging port: debug/info/warn/error(event: String, vararg fields:
+AppLogField). AppLogField is a closed sealed set carrying exactly the log-field allow-list of
+_cross_target observability-correlation, one subtype per allowed field with a typed payload, so free
+text and PII cannot be logged. Event names are constants in LogEvents; the release adapter forwards
+each field to the SDK's Diagnostics.log under its kernel LogField key.
+"""
+
+[cross_cutting]
+inherit_from = ["_common_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  "../_cross_cutting/security-and-privacy.toml",
+  "../_cross_cutting/error-handling/error-propagation.toml",
+]
+
+[logging_rules]
+interface_shape = """
+interface Logger { fun debug(event: String, vararg fields: AppLogField); fun info(...); fun
+warn(...); fun error(...) }. One method per level, the event name first, the fields after; there is
+no log(String) and no format-string overload, so a caller cannot smuggle free text.
+"""
+closed_field_set = """
+AppLogField is sealed and its subtypes are exactly the fields of the cited allow-list; no subtype
+is added without adding the field to that list first, and no field of the list is missing.
+Adding a field is a two-file change: the allow-list (with its reason) and this sealed set.
+"""
+payload_type_per_field = """
+Each subtype carries its payload with its kernel type where :sdk:kernel has one (the product's
+kernel ids of _cross_target shared-vocabularies.toml [values.ids], RunId, CorrelationId,
+ErrorCode, the product's task-status enum, LanguageTag, DurationMillis), a non-negative Int for
+step_index, one of the nested closed enums AmountBucket or DeviceClass, and a String only for
+app_package and action_kind, copied from an SDK model field of that meaning. No subtype carries a
+free String of screen text.
+"""
+kernel_key_per_field = """
+Every subtype declares val key: LogField (the :sdk:kernel enum entry for the same field) and val
+text: String (an id's value, a code's value, an enum entry's name, a number in decimal, a copied
+String as it is). The key is spelled once, in the kernel; the app keeps no mapping table. A
+:core:common unit test builds one subtype per LogField entry through an exhaustive when, so a new
+kernel field fails to compile until its subtype exists.
+"""
+typed_payloads_no_free_text = """
+There is no LogField.String(message), no PII field, no prompt, model or provider field and no
+screen text. A value that might be device text arrives as a redacted type and is logged as a
+bucket or an enum; a transcript, an OTP, a phone number, a member card number and a message body are never
+fields.
+"""
+event_name_constants = """
+Event names are const val in LogEvents (SDK_STARTUP, SDK_STARTUP_FAILED, SDK_CORE_READY,
+APPROVAL_DECISION_FAILED, TASK_STREAM_FAILED), SCREAMING_SNAKE,
+one per event. A string literal event name at a call site fails review; a name is stable because a
+dashboard or a log search keys on it.
+"""
+levels = """
+debug for developer detail, info for a state transition, warn for a recoverable failure, error for
+a failure the user sees or a start-up failure. The release logger keeps info and above; debug is
+Logcat-only. A level is chosen by what happened, not by who is reading.
+"""
+implementations_in_app = """
+LogcatLogger (debug: the only android.util.Log call site) and SdkForwardingLogger (release) live in
+:app/platform; a test double (RecordingLogger) lives in :core:testing; no other implementation
+exists. A feature never constructs a Logger.
+"""
+release_forwarding_to_sdk = """
+SdkForwardingLogger forwards every field through Diagnostics.log under its key with its text, field
+by field, with no per-field mapping table and no extra value (D25). Diagnostics owns redaction and
+the consent-gated export; the app logs through its port and displays.
+"""
+why_its_own_set = """
+The kernel's LogField carries the key, not a payload type. The app's set exists beside it only to
+type the payloads, which makes PII impossible by construction rather than by review; that is why
+the set is not just a list of enum entries.
+"""
+
+[quick_check]
+check = """
+✅ Logger has four level methods, event first, vararg AppLogField; no log(String)?
+✅ AppLogField is sealed and matches the cited allow-list exactly (no extra, none missing)?
+✅ Each subtype has a typed payload, val key: LogField and val text: String?
+✅ No free text, PII, prompt, model, provider or screen content in any field?
+✅ Event names are LogEvents constants; levels chosen by meaning?
+✅ Implementations only LogcatLogger, SdkForwardingLogger, RecordingLogger?
+✅ Release forwarding goes through Diagnostics.log with no mapping table?
+"""
+
+[example]
+code = '''
+// Logger.kt
+interface Logger {
+    fun debug(event: String, vararg fields: AppLogField)
+    fun info(event: String, vararg fields: AppLogField)
+    fun warn(event: String, vararg fields: AppLogField)
+    fun error(event: String, vararg fields: AppLogField)
+}
+
+// AppLogField.kt (abridged: one subtype per allow-listed field)
+import java.util.Locale
+
+public sealed class AppLogField {
+    public abstract val key: LogField
+    public abstract val text: String
+
+    public data class LoanIdField(val value: LoanId) : AppLogField() {
+        override val key: LogField get() = LogField.TASK_ID
+        override val text: String get() = value.value
+    }
+
+    public data class ErrorCodeField(val value: ErrorCode) : AppLogField() {
+        override val key: LogField get() = LogField.ERROR_CODE
+        override val text: String get() = value.value
+    }
+
+    public data class CorrelationIdField(val value: CorrelationId) : AppLogField() {
+        override val key: LogField get() = LogField.CORRELATION_ID
+        override val text: String get() = value.value
+    }
+
+    public data class AmountBucketField(val value: AmountBucket) : AppLogField() {
+        override val key: LogField get() = LogField.AMOUNT_BUCKET
+        override val text: String get() = value.name.lowercase(Locale.ROOT)
+    }
+
+    public enum class AmountBucket { SMALL, MEDIUM, LARGE }
+    public enum class DeviceClass { LOW, MID, HIGH }
+}
+
+// Call site: no free text, no PII, event from LogEvents.
+logger.error(
+    LogEvents.APPROVAL_DECISION_FAILED,
+    AppLogField.LoanIdField(loanId),
+    AppLogField.ErrorCodeField(error.code),
+    AppLogField.CorrelationIdField(correlationId),
+)
+'''

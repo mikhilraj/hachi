@@ -1,0 +1,529 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "services"
+layer = "application"
+description = '''
+The long-lived application services: the relay, the capture service, the notification service, the
+session service and the device controller service. An `actor` when it owns mutable state, a
+`final class: Sendable` when it does not. It takes its ports by injection, runs on the SDK task
+tree and never names a view.
+
+A service is built once by the module's wiring and lives as long as the SDK scope. It implements
+one domain contract, holds no business rule of its own, and returns
+`Result<{Result}, ApplicationError>`. Its one piece of mutable state is a buffered
+`BroadcastChannel` it exposes as a read-only `SdkEventStream`, plus the in-flight map a
+deduplicating operation needs. A service that finds itself branching on a policy owns too much:
+that branch belongs in a domain specification, and the service only applies the answer.
+'''
+swift_type = "actor"
+file_pattern = "{Name}Service.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+[template]
+visibility = "package"
+declaration = "actor"
+name_pattern = "{Name}Service"
+body = '''
+package actor {Name}Service {
+    private let core: {CoreContract}
+    private let desk: {DeskContract}
+    private let channel: BroadcastChannel<{Event}>
+
+    package init(
+        core: {CoreContract},
+        desk: {DeskContract},
+        channel: BroadcastChannel<{Event}>
+    ) {
+        self.desk = desk
+        self.core = core
+        self.channel = channel
+    }
+
+    package func {operation}(_ request: {Request}) async -> Result<{Result}, ApplicationError> {
+        ...
+    }
+
+    package func publish(_ event: {Event}) async { await channel.send(event) }
+
+    package func stream() async -> SdkEventStream<{Event}> { await channel.stream() }
+}
+'''
+notes = '''
+A service is constructed once by the module's wiring and lives as long as the SDK scope. It owns
+no dispatcher and no task tree of its own: work that must hop uses the caller's task or a port's
+`async` method. The only mutable state allowed is the buffered `BroadcastChannel` exposed as a
+read-only stream and, for an operation that must not run twice, a `[Key: Task]` map cleared in a
+`defer`. Every public method returns `Result` and names its `ApplicationError` case in the DocC.
+
+An `actor` is the default because most services own one of those two pieces of state. A service
+that owns neither is a `final class: Sendable` with its ports stored in `let`; the isolation is
+then compile-time only. A service that needs a lock to be a class declares it with an `NSLock`
+cell and no `@unchecked Sendable`. A relay with one trigger and no contract still follows the
+shape and documents why it has no operation of its own; its `publish` is the whole surface.
+
+Kotlin's `companion object` has no Swift equivalent: the caps and keys are `private static let`
+on the type, placed last, and a test sees them only through behaviour. The class-level
+`@RequiresApi` annotation has no equivalent either; availability is `@available` on the adapter
+that touches the framework, never here.
+'''
+
+[conformances]
+required = ["Sendable"]
+conditional = []
+notes = '''
+`Sendable`; an actor gets it by construction, a `final class` declares it directly because every
+stored port is a `Sendable` protocol and the lock cell is `Sendable`. No `@unchecked` unless a
+port is a legacy framework type, and then the exception is named in the type's doc comment. A
+service never conforms to `ObservableObject`: surfaces observe the stream, not the service.
+'''
+
+[properties]
+default_visibility = "internal"
+val_only = true
+constructor_properties = true
+notes = '''
+`private let` ports and buffers; no public stored property. A stream is returned by a method and
+is collector-scoped: closing the surface's subscription does not close the channel, and the
+channel drops nothing until its buffer is full. The in-flight map is the one `private var`, keyed
+by the domain id, and it is emptied in every exit path.
+
+No `UIView`, no `UIViewController`, no window and no scene reference is stored; a service that
+needs one takes it as a call parameter from the api surface and drops it. No `Date()` and no
+`UUID()` in the stored state: the clock and the id generator are ports, so a test can pin
+`31st-Oct-2026` and assert a deterministic receipt number.
+'''
+
+[methods]
+notes = '''
+The contract's `async` members are implemented with the same name; a relay adds `publish` and no
+public operation. An implementation does not repeat the interface's full DocC: it follows the
+protocol member and adds only `Threading:` and `Cancellation:` when they differ. A service with
+more than five public operations is a sign two capabilities were merged; split it and let the
+composition root hold both.
+
+A method that must not run twice starts by checking the in-flight map, stores the `Task` before
+it awaits, and clears it in a `defer` so a thrown cancellation cannot leave a stale entry. The
+mapping from a port error to `ApplicationError` happens once, at the boundary; the service never
+re-wraps an error it already mapped.
+'''
+
+[[methods.common]]
+name = "{operation}"
+signature = "package func {operation}(_ request: {Request}) async -> Result<{Result}, ApplicationError>"
+returns = "Result<{Result}, ApplicationError>"
+description = '''
+One capability operation. The service converts the domain request to the port's call, applies the
+checks the contract owns, and returns the port's error unchanged or mapped to its own application
+error. It performs exactly one core call unless the contract documents a read-then-write pair; a
+second write is a second operation, not a longer method.
+'''
+
+[[methods.common]]
+name = "stream"
+signature = "package func stream() async -> SdkEventStream<{Event}>"
+returns = "SdkEventStream<{Event}>"
+description = '''
+The cold, multi-subscriber stream of the events the service publishes. It never suspends, never
+throws and never replays an event to a subscriber that joined later; a surface that needs the
+current state reads it from the core once at appearance. The stream ends when the channel closes,
+which the composition root does at shutdown.
+'''
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = []
+
+[imports.rules]
+notes = '''
+The module's application layer, the domain contract it implements, the kernel's error and event
+types, the observability owner and the shared gate contracts. Foundation is for `Date`,
+`Duration` and `UUID` only; a service that imports `FoundationNetworking` or a UI framework is
+doing an adapter's job.
+
+Never imported: an infrastructure adapter, the composition root, another module's application
+layer, or a surface. The contract is the seam and the wiring chooses the adapter; the service
+must compile against the contract alone so a test can pass a fake. A conditional import is a
+signal the type leaked a platform detail into the application layer.
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/application/orchestration/services.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/application/orchestration/services/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "actor", "extension", "method", "property"]
+notes = '''
+The file header names the service and lists what it provides; the actor takes `actor.toml` with
+`Purpose:`, `Isolation:`, `Guarantees:` and `Threading:`, and each operation takes `method.toml`
+with `Parameters:`, `Returns:`, `Cancellation:` and `Since:`. A private property takes the
+one-line `property.toml` form; a conformance helper takes `extension.toml` with the protocol it
+adds and the reason the main type does not carry it.
+
+`Implements:` lists the domain contract and any protocol the extension adds. `Guarantees:` states
+the invariants a caller may rely on, not the implementation: "a second renewal joins the first",
+"no event is dropped while the buffer has room". `Threading:` names the executor the mutable
+state lives on, and `Cancellation:` says what a cancelled call leaves behind. A service that
+implements no contract documents under `Purpose:` why it has no trigger, as the reply relay does.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}LendingApplication/Orchestration/Services/LoanRenewalService.swift
+import Foundation
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// The service behind a renewal at the desk.
+///
+/// Purpose:
+/// Reads eligibility through the core port, submits the approved due date and publishes its
+/// receipt. The core checks the current hold and renewal rules before committing the write.
+///
+/// Implements:
+/// `LendingService`, the module's application contract.
+///
+/// Isolation:
+/// an actor, because the in-flight map is mutable. The ports are `Sendable` protocols, so the
+/// actor may hold them across a suspension.
+///
+/// Guarantees:
+/// - A second renewal of the same loan joins the first instead of calling the core twice.
+/// - A refusal is an `ApplicationError`, never a thrown error.
+/// - Money is integer pence; no `Double` crosses this boundary.
+///
+/// Threading:
+/// every method starts on the caller's task and awaits the core; the actor's executor is the
+/// only place the in-flight map is touched.
+package actor LoanRenewalService {
+    private let core: LendingCoreContract
+    private let channel: BroadcastChannel<RenewalReceipt>
+
+    /// Loans with a renewal in flight, keyed by loan id.
+    private var inFlight: [LoanId: Task<Result<RenewalReceipt, ApplicationError>, Never>] = [:]
+
+    /// Creates the service with the ports the wiring chose.
+    package init(
+        core: LendingCoreContract,
+        channel: BroadcastChannel<RenewalReceipt>
+    ) {
+        self.core = core
+        self.channel = channel
+    }
+
+    /// Renews one loan to the next due date.
+    ///
+    /// Parameters:
+    /// `loanId`: the loan the desk is renewing.
+    /// `requestedOn`: the desk's business date, `31st-Oct-2026` in the fixture.
+    ///
+    /// Returns:
+    /// `.success` with the receipt and the new due date, or `.failure` with `.validation`,
+    /// `.gateRefused` or `.core`.
+    ///
+    /// Cancellation:
+    /// a cancelled caller stops waiting; the core call already sent is run to completion, so a
+    /// retry must first read the loan back.
+    ///
+    /// Since: 1.0.0
+    package func renew(
+        _ loanId: LoanId,
+        requestedOn: CalendarDay
+    ) async -> Result<RenewalReceipt, ApplicationError> {
+        if let running = inFlight[loanId] { return await running.value }
+        let task = Task { () -> Result<RenewalReceipt, ApplicationError> in
+            switch await core.renewalEligibility(loanId, on: requestedOn) {
+            case .failure(let error):
+                return .failure(.port(error))
+            case .success(let dueOn):
+                return await core.renewLoan(loanId, until: dueOn)
+                    .map { RenewalReceipt(loanId: loanId, dueOn: dueOn, receipt: $0) }
+                    .mapError(ApplicationError.from)
+            }
+        }
+        inFlight[loanId] = task
+        let result = await task.value
+        inFlight[loanId] = nil
+        if case .success(let receipt) = result { await publish(receipt) }
+        return result
+    }
+
+    /// Publishes one event to every surface subscribed to the lending channel.
+    package func publish(_ event: RenewalReceipt) async { await channel.send(event) }
+
+    /// The cold stream a surface observes; a late subscriber sees only later events.
+    package func stream() async -> SdkEventStream<RenewalReceipt> { await channel.stream() }
+}
+
+// Sources/{swift_module_prefix}LendingApplication/Orchestration/Services/FineReceiptService.swift
+import Foundation
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// The stateless service that issues a receipt for a fine paid at the desk.
+///
+/// Purpose:
+/// Turns a paid fine into a receipt the desk can print. It owns no mutable state, so it is a
+/// `final class: Sendable` rather than an actor and costs no hop per call.
+///
+/// Guarantees:
+/// - The total is the sum of integer pence, never a `Double`.
+/// - A receipt number is issued once per `(loanId, paidOn)` pair.
+package final class FineReceiptService: Sendable {
+    private let core: LendingCoreContract
+    private let receipts: ReceiptNumbering
+
+    /// Creates the service with the core port and the numbering port.
+    package init(core: LendingCoreContract, receipts: ReceiptNumbering) {
+        self.core = core
+        self.receipts = receipts
+    }
+
+    /// Issues a receipt for one paid fine.
+    ///
+    /// Returns:
+    /// `.success(FineReceiptDto)` with `amountPence` and `receiptNumber`, or `.failure(.core)`
+    /// when the fine is already waived.
+    package func receipt(for fineId: FineId, paidOn: CalendarDay) async
+        -> Result<FineReceiptDto, ApplicationError> {
+        await core.fine(fineId)
+            .map { fine in
+                FineReceiptDto(
+                    fineId: fineId,
+                    amount: fine.amount,
+                    receiptNumber: receipts.next(for: fine.loanId, on: paidOn),
+                    paidOn: paidOn
+                )
+            }
+            .mapError(ApplicationError.from)
+    }
+}
+
+// Tests/{swift_module_prefix}LendingApplicationTests/LoanRenewalServiceTests.swift
+import Testing
+@testable import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}Testing
+import {swift_module_prefix}Kernel
+
+@Test func renewalOnThirtyFirstOctoberReturnsTheNextDueDate() async throws {
+    let day = CalendarDay(2026, 11, 30)
+    let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+    let outcome = RenewalOutcome(
+        reference: LoanReference("LN-4417"), dueOn: day,
+        receipt: ReceiptNumber(rawValue: "R-88"), fee: Money(minorUnits: 0, currency: gbp)
+    )
+    let core = FakeLendingCore(renewal: .success(outcome), eligibility: .success(day))
+    let service = LoanRenewalService(
+        core: core,
+        channel: BroadcastChannel(bufferSize: 8)
+    )
+    let result = await service.renew(try LoanId(validating: "LN-4417"), requestedOn: CalendarDay(
+        2026, 10, 31))
+    guard case .success(let receipt) = result else {
+        Issue.record("expected renewal success, got \(result)")
+        return
+    }
+    #expect(receipt.dueOn == CalendarDay(2026, 11, 30))
+    #expect(await core.renewalWrites == 1)
+}
+
+// The error path: a hold ready for pickup blocks the renewal before the core writes anything.
+@Test func renewalRefusedWhenAHoldIsReady() async throws {
+    let core = FakeLendingCore(eligibility: .failure(.conflict(code: ErrorCodes.itemNotAvailable)))
+    let service = LoanRenewalService(
+        core: core,
+        channel: BroadcastChannel(bufferSize: 8)
+    )
+    let result = await service.renew(try LoanId(validating: "LN-4417"), requestedOn: CalendarDay(
+        2026, 10, 31))
+    guard case .failure(.port(.conflict(code: ErrorCodes.itemNotAvailable))) = result else {
+        Issue.record("expected the hold refusal, got \(result)")
+        return
+    }
+    #expect(await core.renewalWrites == 0)
+}
+'''
+
+relay_and_notification_services_example = '''
+// Sources/{swift_module_prefix}SharedCoreApplication/Orchestration/Services/CoreEventRelayService.swift
+import Foundation
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreDomain
+
+/// The one relay: the callback thread enqueues domain `CoreEvent`s, the SDK tree fans out DTOs
+/// with zero `*Api` or FFI imports (S-68), and nothing is dropped.
+package actor CoreEventRelayService {
+    private let channel: BroadcastChannel<CoreEvent>
+    private var subscription: UUID?
+    private var collector: Task<Void, Never>?
+
+    package init(channel: BroadcastChannel<CoreEvent>) {
+        self.channel = channel
+    }
+
+    /// The scope-owned ingress pump awaits delivery to every subscribed reader.
+    package func publish(_ event: CoreEvent) async {
+        await channel.send(event)
+    }
+
+    /// Register before returning so the first event after start reaches both services.
+    package func start(_ handler: @escaping @Sendable (CoreEventDto) async -> Void) async {
+        guard subscription == nil else { return }
+        let id = UUID()
+        subscription = id
+        let events = await stream().subscribe()
+        guard subscription == id else { return }
+        collector = Task {
+            for await event in events {
+                guard !Task.isCancelled else { break }
+                await handler(event)
+            }
+        }
+    }
+
+    package func stop() async {
+        subscription = nil
+        let task = collector
+        collector = nil
+        task?.cancel()
+        await task?.value
+    }
+
+    /// Each consumer pulls DTOs from its own bounded channel subscription.
+    package func stream() async -> SdkEventStream<CoreEventDto> {
+        let updates = await channel.stream()
+        return SdkEventStream {
+            let events = await updates.subscribe()
+            return AsyncStream(unfolding: {
+                var reader = events.makeAsyncIterator()
+                return await reader.next().map(CoreEventMapper.toDto)
+            })
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}DeviceApplication/Orchestration/Services/NotificationService.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreApplication
+
+/// Authorization, category registration and scheduling through the local-notification port.
+package actor NotificationService {
+    /// One alert the router decided to post.
+    package enum Alert: Sendable, Hashable {
+        /// A renewal reminder for one loan.
+        case renewal(loanId: LoanId, dueOn: CalendarDay)
+        /// A hold that is ready for pick-up.
+        case holdReady(loanId: String, shelf: String)
+    }
+
+    /// Every alert posted since the last read.
+    package private(set) var alerts: [Alert] = []
+
+    /// Records a reminder when the core changes a loan's due date.
+    package func onEvent(_ event: CoreEventDto) {
+        if case let .dueDateChanged(loanId, day) = event {
+            alerts.append(.renewal(loanId: loanId, dueOn: day))
+        }
+    }
+
+    /// Every receipt the router posted.
+    package private(set) var receipts: [String] = []
+
+    /// Creates the service; the port arrives through the wiring.
+    package init() {
+        // ...
+    }
+}
+
+// Sources/{swift_module_prefix}DeviceApplication/Orchestration/Services/OverlayService.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreApplication
+
+/// The in-app overlay state: the hold prompt and the block screen, never a window over an app.
+package actor OverlayService {
+    package private(set) var pendingApproval: ApprovalId?
+
+    /// The current approval prompt follows approval requests from the core.
+    package func onEvent(_ event: CoreEventDto) {
+        if case let .approvalRequested(id, _, _, _, _, _) = event { pendingApproval = id }
+    }
+
+    /// Creates the service; the graph builds it once.
+    package init() {
+        // ...
+    }
+}
+
+// Sources/{swift_module_prefix}LendingApplication/Orchestration/Services/FinesService.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}SharedCoreDomain
+
+/// The fines use case: records one charge against a loan and answers the core's record.
+package actor FinesService {
+    package typealias RecordCharge = @Sendable (FineCharge) async
+        -> Result<(fineId: FineId, receipt: Receipt), CoreError>
+
+    private let recordCharge: RecordCharge
+
+    package init(recordCharge: @escaping RecordCharge) { self.recordCharge = recordCharge }
+
+    /// Records one charge. A duplicate preserves the core's conflict code.
+    package func record(_ charge: FineCharge) async -> Result<FineReceiptDto, ApplicationError> {
+        await recordCharge(charge).map { result in
+            FineReceiptDto(
+                fineId: result.fineId, amount: result.receipt.amount,
+                receiptNumber: result.receipt.number, paidOn: result.receipt.paidOn
+            )
+        }.mapError(ApplicationError.from)
+    }
+}
+'''
+
+module_services_example = '''
+// Sources/{swift_module_prefix}LendingApplication/Orchestration/Services/DeskService.swift
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}SharedGateDomain
+
+/// The desk's one service: issues and returns the copies the desk surface reads.
+package actor DeskService {
+    /// Creates the service with the core port and the consent gate.
+    package init(core: LendingCoreContract, gates: ConsentGateContract) {
+        // ...
+    }
+}
+
+// Sources/{swift_module_prefix}LendingApplication/Orchestration/Services/ReceiptService.swift
+import {swift_module_prefix}LendingDomain
+
+/// The receipt service: prints the one receipt a settled payment produced.
+package actor ReceiptService {
+    /// Creates the service with the core port and the desk service it shares.
+    package init(core: LendingCoreContract, desk: DeskService) {
+        // ...
+    }
+}
+'''

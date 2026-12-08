@@ -1,0 +1,355 @@
+# ============================================================
+# ORGANIZATION: MODULE COMMUNICATION
+# ============================================================
+# How two sdk modules reach each other: through a stage contract in
+# shared-step-domain or an event in shared-events-domain, never directly.
+
+[metadata]
+rule_id = "module-communication"
+category = "organization"
+severity = "error"
+applies_to = "sdk/crates/**/application/ and sdk/src/wiring/ (every module edge)"
+version = "1.0.0"
+description = "Rules for how sdk modules communicate inside one bounded context graph"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]
+
+[rule]
+name = "Module Communication Rules"
+description = """
+A module is a bounded context with its own aggregates and its own store. It never imports
+another module's domain or application crate. Two mechanisms exist, and only two:
+
+1. A stage contract, declared in shared-step-domain and implemented by the owning module's
+   application crate; the consumer depends on the trait, the composition root injects the
+   implementation.
+2. A cross-module event, declared in shared-events-domain and delivered by the EventBus port
+   over its broadcast adapter.
+
+There are NO sanctioned module-to-module application edges in the sdk: the xtask's
+SANCTIONED_APPLICATION_EDGES list is empty. The only edges in the workspace graph are
+consumer -> shared contract -> implementing module, and every such edge is assembled in
+src/wiring/.
+"""
+
+[core_principle]
+rule = "Modules MUST NOT depend on each other's internal implementation"
+reason = """
+Bounded-context isolation keeps a kiosk module replaceable and testable alone. A direct
+edge between two application crates would also let a business rule escape its owner and
+would make the store boundary unenforceable: each module owns its tables, so a caller that
+reached into another module would read a schema it does not own.
+"""
+
+# ============================================================
+# PATTERN 1: STAGE CONTRACTS
+# ============================================================
+[stage_contracts]
+home = "crates/shared/step/domain/src/interfaces/services/"
+reason = """
+The contracts live in shared-step-domain because shared-step-domain is the lowest shared
+module all the participants may import: it sits above common, screen and actions, and below
+events and gateway. A contract names only kernel, [api] and lower shared types, so the
+trait's signature compiles in every consumer crate.
+"""
+
+table = """
+Each stage contract is implemented by the application crate of exactly one module row of
+`product/product.toml [[modules]]`; the product's mapping is
+`product/contracts/rust-sdk-modules.toml [stage_contracts]`.
+"""
+
+signatures = """
+One line per contract, the shape it declares:
+
+PolicyService      fn evaluate(&self, &ResolvedAction, &StepContext) -> PolicyVerdict
+RedactionService   fn redact(&self, &UntrustedText, PiiClass, &mut PlaceholderMap) -> Redaction;
+                   fn detokenise(&self, &str, &PlaceholderMap) -> String
+ConsentService     fn is_granted(&self, purpose: SharingPurpose) -> bool
+ScannerService     fn render_grid(&self, &ScreenSnapshot) -> Result<GridImage, ScannerError>
+RouteService       fn next_step(&self, &RouteScope, position: u32, &ScreenFingerprint)
+                   -> impl Future<Output = Result<Option<RouteStep>, RepositoryError>>
+                   + Send
+PlanProgressService fn read(&self, LoanId)
+                   -> impl Future<Output = Result<PlanProgress, RepositoryError>> + Send;
+                   fn refresh(&self, LoanId)
+                   -> impl Future<Output = Result<PlanProgress, RepositoryError>> + Send
+DecisionService    fn decide(&self, &DecisionRequest)
+                   -> impl Future<Output = Result<Decision, DecisionError>> + Send
+ReplyTargetService fn reply_target(&self, LoanId)
+                   -> impl Future<Output = Option<NotificationKey>> + Send
+"""
+sync_rule = """
+A stage contract whose implementation performs no I/O is sync, and infallible when it is
+deterministic over domain values. Everything that reaches a repository, the backend or the
+device is RPITIT async (fn ... -> impl Future<Output = ...> + Send). The sync contracts:
+
+- PolicyService: pure over the [api] FieldClass and the two imported specifications.
+- RedactionService: pure over the task's PlaceholderMap; the caller owns the map.
+- ConsentService: an in-memory snapshot, no store read on the call path.
+- ScannerService: CPU only; the caller runs it under spawn_blocking.
+
+Why sync matters: policy and redaction run on every step before any await, and a sync trait
+makes the product's deterministic-policy rule (an override under `product/overrides/<target>/`,
+see `stack/STACK.md`) visible in the type. Never
+make these async "for consistency": an async call would put a future between rule and action.
+"""
+
+declaration_end = """
+// crates/shared/step/domain/src/interfaces/services/route_service.rs
+use std::future::Future;
+
+use shared_api_domain::{RouteStep, ScreenFingerprint};
+
+use crate::errors::RepositoryError;
+use crate::models::value_objects::RouteScope;
+
+pub trait RouteService: Send + Sync {
+    fn next_step(
+        &self,
+        scope: &RouteScope,
+        position: u32,
+        observed: &ScreenFingerprint,
+    ) -> impl Future<Output = Result<Option<RouteStep>, RepositoryError>> + Send;
+}
+"""
+
+implementation_end = """
+The catalogue application implements RouteService for ReceivedRouteApplicationService<R: ReceivedRouteRepository>.
+It loads the signed route for the scope, checks only the requested position against the observed
+fingerprint, and saves a newly diverged verdict before returning a miss. The signed step comes
+from shared_api_domain::RouteStep. The implementation and its repository-error conversion are
+in code-structures/rust/modules/_template/application/orchestration/services.toml [examples.received_route_service].
+"""
+
+# ============================================================
+# PATTERN 2: CROSS-MODULE EVENTS
+# ============================================================
+[events]
+home = "crates/shared/events/domain/src/events/"
+port = """EventBus, the technical contract in
+crates/shared/events/domain/src/interfaces/technical_contracts/"""
+adapter = "the broadcast adapter in crates/shared/events/infrastructure/src/adapters/"
+wiring = "src/wiring/events_wiring.rs subscribes every consumer"
+
+list = """
+The product's cross-module event set is product data:
+`product/contracts/rust-sdk-modules.toml [events]`. Every event is a {EventName}Event in
+shared-events-domain; the rule is that it is past-tense, immutable, report-only and carries only
+kernel, [api] and lower shared types.
+"""
+
+bus_shape = """
+// crates/shared/events/domain/src/interfaces/technical_contracts/event_bus.rs
+use shared_kernel_domain::BoxFuture;
+
+pub trait EventBus: Send + Sync {
+    fn publish(&self, event: DomainEvent) -> BoxFuture<'_, Result<(), EventBusError>>;
+    fn subscribe(&self, sink: Arc<dyn EventSink>) -> SubscriptionId;
+}
+
+// The broadcast adapter fans one published event out to every subscriber in registration
+// sequence, on the one sdk runtime. A subscriber never runs under a lock and never blocks the
+// publisher: the adapter hands each event to the subscriber's own channel or dispatch task.
+"""
+
+delivery_rules = """
+- Publish after the aggregate has been saved, never before: a subscriber that reacts to a
+  StepCompletedEvent must be able to read the step it names.
+- One published event reaches every subscriber exactly once per subscription; the adapter
+  does not retry. A subscriber that must survive a restart writes its own outbox row (the
+  sync module's offline queue owns that concern).
+- An event is report-only: it carries what happened, never a request for an outcome. A
+  module that needs an answer calls a stage contract, not a publish.
+- A subscription is registered in src/wiring/events_wiring.rs, never in a library
+  constructor, so a test can build only the subscriptions it needs.
+"""
+
+event_payload_rule = """
+An event of shared-events-domain carries ONLY three kinds of field:
+
+1. kernel types (Timestamp, the product's kernel ids of _cross_target shared-vocabularies.toml
+   [values.ids]; RunId is NOT kernel: it is shared-common-domain),
+2. [api] types (LoanStatus, ApprovalKind, SharingPurpose, UntrustedText),
+3. lower shared types (RunId, StepId, RunStatus, ConnectivityState, NotificationKey,
+   FineAlertId, FineAlertKind from shared-common-domain).
+
+It never carries a module type (a Route, an CirculationRun, an LendingItem): events sits above common
+and below every module, so a module type in an event would create an upward edge. A module
+types the payload by naming the id, never the aggregate.
+"""
+
+# ============================================================
+# NO DIRECT EDGES
+# ============================================================
+[edge_rule]
+statement = """
+The only edges in the sdk workspace graph are:
+
+    consumer application crate -> shared stage contract or shared event -> implementing module
+
+Every such edge is assembled in sdk/src/wiring/{module}_wiring.rs, which knows the concrete
+types on both sides. The consumer's Cargo.toml names shared-step-domain or shared-events-domain;
+it never names another module's domain or application crate.
+"""
+
+sanctioned_edges = """
+SANCTIONED_APPLICATION_EDGES in sdk/xtask/src/main.rs is an empty list. The check fails on any
+application crate that path-depends on another application crate, in either direction. A
+proposed addition is a blueprint change, never a local exception: the sanctioned escape is a
+new stage contract in shared-step-domain (sync or RPITIT async) or a new event in
+shared-events-domain.
+"""
+
+why_no_shared_application_crate = """
+There is no crates/shared/application/ catch-all. A shared application crate would be a third
+mechanism and would put orchestration outside a bounded context. The composition root plays
+that role: it may depend on every module's application crate, and it is the only place that
+sees all of them at once.
+"""
+
+forbidden = """
+❌ crates/circulation/application/Cargo.toml names catalogue-application (a direct edge)
+❌ crates/circulation/application uses catalogue_application::ReplayRouteApplicationService directly
+❌ crates/lending/application imports circulation_domain::CirculationRun
+❌ an event in shared-events-domain carries a Route, an CirculationRun or an LendingItem
+❌ a module publishes an event from inside its domain crate (events are published by the
+   application handler after the save, through the EventBus port)
+❌ a library constructor registers a subscription (wiring owns subscriptions)
+"""
+
+# ============================================================
+# WHERE A SHARED TYPE SITS
+# ============================================================
+[shared_type_placement]
+rule = """
+A type several layers or modules name sits in the LOWEST shared module every one of them may
+import. Moving it up would force an upward edge; keeping a local copy would let two copies
+drift. The table below is exhaustive for the types the blueprint names.
+"""
+
+table = """
+| Type                                   | Shared module |
+|----------------------------------------|---------------|
+| RunId, StepId                          | common        |
+| RunStatus                              | common        |
+| Environment                            | common        |
+| IdempotencyKey                         | common        |
+| ConnectivityState                      | common        |
+| NotificationKey                        | common        |
+| FineAlertId, FineAlertKind       | common        |
+| FieldClassifier                        | screen        |
+| PolicyReason, PlaceholderMap           | step          |
+| gateway value objects                  | gateway       |
+"""
+
+why = """
+- common: events and several modules name these, and common is the lowest shared module.
+- screen: policy applies the same FieldClassifier that fills OutlineEntry.field_class.
+- step: PolicyVerdict names PolicyReason; redaction and de-tokenisation take PlaceholderMap.
+- gateway: only the gateway and its consumers name HandshakeResult, CheckoutHandoff,
+  PromotedTitle and DeviceToken.
+- contracts/: [api] types are imported from shared-api-domain, never mirrored.
+"""
+never = """
+❌ Never put a type in common "because it is shared": common is below screen, actions and
+   step, so a screen type there would force screen to depend on a copy.
+❌ Never put a module aggregate in events/ or gateway/ to avoid a contract.
+❌ Never define a local mirror of an [api] type; import it from shared-api-domain.
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ Does the consumer depend on a shared contract or an event, never on a module crate?
+✅ Is the contract in shared-step-domain and does it name only kernel, [api] and lower types?
+✅ Is a pure or CPU-only stage sync, and is everything reaching a repository, backend or
+   device RPITIT async?
+✅ Is the implementation in the owning module's application crate?
+✅ Is the edge assembled in src/wiring/{module}_wiring.rs?
+✅ Does an event carry only kernel, [api] and lower shared types?
+✅ Is the subscription registered in src/wiring/events_wiring.rs?
+✅ Is SANCTIONED_APPLICATION_EDGES still empty?
+"""
+
+[examples]
+wrong_direct_call = """
+❌ crates/circulation/application/src/orchestration/services/run_circulation_application_service.rs
+
+use catalogue_application::ReplayRouteApplicationService;   // ❌ direct module edge
+use crate::errors::ApplicationError;
+
+pub struct RunCirculationApplicationService<R> {
+    routes: ReplayRouteApplicationService<R>,            // ❌ concrete foreign service
+}
+
+impl<R> RunCirculationApplicationService<R> {
+    async fn route_tier(&self, key: &RouteKey) -> Option<RouteStep> {
+        self.routes.recall(key).await.ok().flatten()     // ❌ bypasses the contract
+    }
+}
+
+Why it is wrong: agent now compiles against routes' application crate, so a change in routes
+breaks agent, a test of agent must build the real routes service, and the empty
+SANCTIONED_APPLICATION_EDGES check fails.
+"""
+
+correct_contract_call = """
+✅ crates/circulation/application/src/orchestration/services/run_circulation_application_service.rs
+
+// The route tier accepts only the shared service interface.
+async fn route_tier(
+    routes: &impl RouteService,
+    scope: &RouteScope,
+    position: u32,
+    observed: &ScreenFingerprint,
+) -> Result<Option<shared_api_domain::RouteStep>, RepositoryError> {
+    routes.next_step(scope, position, observed).await
+}
+
+✅ sdk/src/wiring/circulation_wiring.rs assembles it:
+
+let routes = ReceivedRouteApplicationService::new(
+    SqliteReceivedRouteRepository::new(db.clone(), route_codec),
+);
+let circulation = RunCirculationApplicationService::new(
+    screen, executor, policy, routes, decide, observer, clock,
+);
+"""
+
+correct_event_edge = """
+✅ crates/lending/application/src/orchestration/handlers/classify_notification_handler.rs
+
+use shared_events_domain::events::NotificationObservedEvent;
+
+// ClassifyNotificationHandler's complete generic implementation is in
+// code-structures/rust/modules/_template/application/orchestration/handlers.toml.
+// It accepts NotificationObservedEvent, constructs LendingItem from domain text, saves through
+// LendingItemRepository, then publishes LendingDigestUpdatedEvent through EventBus.
+// It never calls circulation-application or fines-application directly.
+
+✅ src/wiring/events_wiring.rs registers the lending module and fines on the same event:
+
+bus.subscribe(Arc::new(lending_subscription));
+bus.subscribe(Arc::new(fines_subscription));
+"""
+
+[local_notes]
+sdk_use = """
+The source model's three allowed patterns are reduced to two: there are no shared read-model
+queries between modules, because a module's read model stays behind its own facade and the
+presentation object exposes it. The source's shared application orchestrator is replaced by the
+composition root's wiring, which is the only place that may name several modules' concrete
+services. The stage-contract set, the event list and the type-placement rows above are the
+sdk's; the shapes of the seven contracts are owned by layer-dependencies.toml and the domain
+interfaces rules, and are cited here only by name.
+"""

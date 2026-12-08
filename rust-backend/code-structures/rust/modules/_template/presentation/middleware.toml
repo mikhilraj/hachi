@@ -1,0 +1,1617 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "middleware"
+layer = "presentation"
+description = "HTTP middleware for cross-cutting concerns"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Middleware}Middleware"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(logger: Arc<dyn StructuredLogger>) -> Self"
+description = "Creates a new middleware instance"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall (S-65): axum only through shared_web_presentation,
+# structured logging through the StructuredLogger port in
+# shared_observability_application, id parsing/formatting through
+# shared_id_application. Strict presentation -> application only: middleware
+# names application boundary contracts only (shared_identity_application,
+# shared_api_application), NEVER any *_domain or *_infrastructure crate.
+[imports]
+std = ["std::sync::Arc", "std::time::{Duration, Instant}"]
+external = [
+    "shared_api_application::constants::{ERR_BACKEND_UNAVAILABLE, ERR_LOAN_RECORD_NOT_FOUND, ERR_TOKEN_EXPIRED, ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED, HEADER_CORRELATION_ID, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY}",
+    "shared_api_application::dtos::{CorrelationId, UserId}",
+    "shared_id_application::IdFactory",
+    "shared_identity_application::dtos::{BearerToken, Principal}",
+    "shared_identity_application::errors::SessionError",
+    "shared_identity_application::ports::SessionVerifier",
+    "shared_identity_application::ports::RateLimitBucketStore",
+    "shared_observability_application::StructuredLogger",
+    "shared_web_presentation::axum::{extract::{ConnectInfo, Request, State}, http::{header, HeaderName, HeaderValue, StatusCode}, middleware::Next, response::Response}",
+]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::...), shared_api_application,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules. Presentation NEVER imports *_domain or *_infrastructure
+# (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/presentation/middleware/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/presentation/src/middleware/logging_middleware.rs
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use shared_api_application::constants::{
+    ERR_BACKEND_UNAVAILABLE, ERR_TOKEN_EXPIRED, ERR_UNAUTHENTICATED, HEADER_CORRELATION_ID,
+    MAX_JSON_BODY_BYTES, PATH_DEVICE_AUTHORIZATION_DESCRIBE, PATH_DEVICE_AUTHORIZATION_TOKEN,
+    PATH_DEVICE_AUTHORIZATIONS, PATH_SESSION_COMPANION, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY,
+};
+use shared_api_application::dtos::{CorrelationId, UserId};
+use shared_api_presentation::requests::DeviceTokenRequest;
+use shared_crypto_application::Hasher;
+use shared_id_application::IdFactory;
+use shared_identity_application::dtos::{BearerToken, Principal};
+use shared_identity_application::errors::SessionError;
+use shared_identity_application::ports::{RateLimitBucketStore, SessionVerifier};
+use shared_observability_application::StructuredLogger;
+use shared_serialization_presentation::from_json;
+use shared_web_presentation::axum::{
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+
+use crate::constants::server_constants::{
+    CORS_ALLOWED_HEADERS, CORS_ALLOWED_METHODS, CORS_EXPOSED_HEADERS,
+    RATE_LIMIT_AUTHENTICATED_PER_MINUTE, RATE_LIMIT_AUTHENTICATED_WINDOW_SECONDS,
+    RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_DEVICE_PER_WINDOW,
+    RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_IP_PER_WINDOW, RATE_LIMIT_DEVICE_DESCRIBE_PER_WINDOW,
+    RATE_LIMIT_LOGIN_IP_PER_WINDOW, RATE_LIMIT_VERIFY_IP_PER_WINDOW, RATE_LIMIT_WINDOW_SECONDS,
+};
+use crate::responses::errors::ApiError;
+
+/*
+Purpose: State of the request logging middleware of the user presentation crate
+(middleware/logging_middleware.rs): it holds the Arc<dyn StructuredLogger> port injected by the
+composition root. The per-request work is done by the logging_middleware function next to it, which
+the router registers with shared_web_presentation::axum::middleware::from_fn_with_state: it reads
+the correlation id of each request, runs the rest of the chain, and records the status and elapsed
+time through the StructuredLogger port (shared_observability_application), using only the fields of
+_cross_target observability-correlation.toml [log_field_allowlist] without importing tracing in
+presentation (S-65).
+
+Middleware Type: Logging middleware - request and response logging for monitoring and debugging.
+
+Execution Order: An outer layer, just inside correlation_id_middleware: it wraps every route, so it
+sees each request first and each response last, including responses produced by inner layers (401
+from authentication, 429 from rate limiting), and its duration is the full server-side time.
+
+Request Processing: logging_middleware reads the CorrelationId the correlation middleware inserted
+into the request extensions (or none) and keeps it for the response line; it never reads the method,
+the URI or the query string, and the request is passed on unchanged.
+
+Response Processing: It logs the correlation id, the status code and the elapsed duration of the
+response at info level and returns the response unchanged.
+
+Error Handling: Nothing can fail: logging never rejects a request, and error responses from inner
+layers are logged like any other response.
+
+Configuration: Holds the injected `Arc<dyn StructuredLogger>` built by the composition root.
+
+State Management: Immutable shared state (`Arc<dyn StructuredLogger>`); the timing lives in a
+local Instant for each request.
+
+Thread Safety: Holds an `Arc<dyn StructuredLogger>`, so it is Send + Sync and cheap to clone; the
+function keeps all per-request data on its own stack, so concurrent requests never share mutable
+state.
+
+Testing Support: Tests register logging_middleware on a small router with a stub handler, send a
+request and assert the response passes through unchanged; a fake StructuredLogger captures the
+recorded request entries so their fields can be asserted without installing a tracing subscriber.
+
+Usage Context: Applied to the whole application router by the composition root
+(layer(from_fn_with_state(Arc::new(LoggingMiddleware::new(logger)), logging_middleware))), so every
+route of every module is logged the same way.
+
+Security Considerations: It logs the correlation id, the status and the duration only - never the
+method, the URI, the query string, a header or a body - so tokens and personal data stay out of the
+logs (the allow-list has no method, uri or query field).
+
+Fields Overview: logger: Arc<dyn StructuredLogger>, injected by the composition root.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct LoggingMiddleware {
+    /// Structured logging port (backed by shared_observability_infrastructure in composition root)
+    logger: Arc<dyn StructuredLogger>,
+}
+
+/*
+Purpose: Inherent impl of LoggingMiddleware providing its constructor `new(logger)`. The
+composition root calls it with the `Arc<dyn StructuredLogger>` adapter when it assembles the
+middleware stack and registers `logging_middleware` via `from_fn_with_state`.
+
+Implementation Type: Inherent impl - provides the constructor `new(logger)`.
+
+Methods Overview:
+- `new(logger)`: stores the injected `Arc<dyn StructuredLogger>` port
+
+Constructor Pattern: `new(logger)` takes `Arc<dyn StructuredLogger>` and returns Self; there is
+nothing to validate.
+
+Trait Implementation: N/A - inherent impl, no trait
+
+State Management: Immutable shared handle to the structured logger port.
+
+Error Handling: `new(logger)` cannot fail; the impl has no other method.
+
+Async Implementation: N/A - synchronous implementation only
+
+Testing Support: `LoggingMiddleware::new(fake_logger)` accepts a fake `StructuredLogger` in tests.
+
+Thread Safety: `new(logger)` touches no shared mutable state and can be called from any thread.
+
+Generics: None
+Lifetimes: None
+
+Associated Types: None
+
+Trait Bounds: None
+
+Related Traits: Clone is derived on the struct, so the Arc handle can be copied into router state.
+
+Usage Example: `let middleware = Arc::new(LoggingMiddleware::new(logger));` in the composition root,
+next to `router.layer(from_fn_with_state(middleware, logging_middleware))`.
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+impl LoggingMiddleware {
+    /*
+    Purpose: Creates the LoggingMiddleware around the injected `StructuredLogger` port so the
+    composition root wires every middleware with explicit dependencies and presentation never
+    imports `tracing` directly (S-65).
+
+    Middleware Operation: No request or response processing: construction only.
+
+    Algorithm: Straightforward implementation: stores `logger` in Self.
+
+    Request Inspection: N/A - constructor; it inspects no request
+
+    Request Transformation: N/A - constructor; it transforms no request
+
+    Response Processing: N/A - constructor; it processes no response
+
+    Chain Continuation: N/A - constructor; it is not a step of the middleware chain
+
+    Short-Circuit Conditions: None
+
+    Error Handling: Cannot fail.
+
+    State Mutations: None
+
+    Side Effects: None
+
+    Pre/Post Conditions: Pre: `logger` is a wired `StructuredLogger`. Post: a `LoggingMiddleware`
+    holding that logger.
+
+    Thread Safety: Pure; callable from any thread.
+
+    Idempotency: Idempotent for the same logger handle.
+
+    Testing Support: Pass a fake `StructuredLogger`:
+    `LoggingMiddleware::new(Arc::new(fake_logger))`.
+
+    Parameters:
+    - `logger`: `Arc<dyn StructuredLogger>`, the structured logging port injected by the composition
+      root
+
+    Returns: Self, the configured LoggingMiddleware.
+
+    Panics: None
+
+    Async Behavior: N/A - synchronous method
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Architect
+    Related_tickets: N/A
+    */
+    pub fn new(logger: Arc<dyn StructuredLogger>) -> Self {
+        Self { logger }
+    }
+}
+
+/*
+Description: Logs every request and its response with allow-listed fields only: it reads the
+CorrelationId from the request extensions, runs the rest of the chain, then records the correlation
+id, status code and elapsed time through the injected StructuredLogger port
+(shared_observability_application). It never logs the method, the URI or the query string. The
+router registers it with shared_web_presentation::axum::middleware::from_fn_with_state.
+
+Parameters:
+`state` - the LoggingMiddleware carrying Arc<dyn StructuredLogger>
+`request` - the incoming request, passed on unchanged
+`next` - the rest of the middleware chain and the handler
+
+Returns: The response of the chain, unchanged.
+
+Errors: None - infallible: logging never rejects a request
+
+Side Effects: Records one info-level log entry per response with correlation_id, status and
+duration_ms; never a method, URI, query string, header or body.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn logging_middleware(
+    State(state): State<Arc<LoggingMiddleware>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let start = Instant::now();
+    // Only allow-listed fields: correlation_id, status and duration_ms. Never the
+    // method, the URI or its query string (observability-correlation.toml
+    // [log_field_allowlist]).
+    let correlation_id = request.extensions().get::<CorrelationId>().copied();
+
+    let response = next.run(request).await;
+
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let status = response.status().as_u16();
+    let correlation_id_text =
+        correlation_id.map(|id| shared_id_application::to_hyphenated(id.as_bytes()));
+    state
+        .logger
+        .info_request(correlation_id_text.as_deref(), status, duration_ms);
+
+    response
+}
+
+/*
+Purpose: State of the bearer authentication middleware (in this backend
+crates/shared/identity/presentation/src/middleware/bearer_auth_middleware.rs): it holds the
+SessionVerifier port that resolves the opaque bearer token of a request to a Principal. The
+per-request check is done by the auth_middleware function, registered with
+shared_web_presentation::axum::middleware::from_fn_with_state on the routes that need a signed-in
+user: it reads the Authorization: Bearer token, verifies it through the port and inserts the
+Principal (user id, role, device, session) into the request extensions, or rejects the request with
+401 before any handler runs.
+
+Middleware Type: Authentication middleware - verifies bearer tokens and rejects unauthenticated
+requests.
+
+Execution Order: Inside request id and logging, before rate limiting and the handlers, so
+unauthenticated requests are logged with their correlation id and never reach business logic.
+
+Request Processing: auth_middleware reads the token with shared_web_presentation::bearer_token,
+verifies it through SessionVerifier::verify (one lookup of the token's SHA-256) and inserts the
+returned Principal into the request extensions, where the AuthenticatedUser extractor reads it.
+
+Response Processing: N/A - auth_middleware does not modify the handler's response
+
+Error Handling: A missing or unknown token short-circuits with ApiError::Unauthorized { code:
+ERR_UNAUTHENTICATED } (401), a revoked or expired session with ERR_TOKEN_EXPIRED (401), both mapped
+from SessionError; a session store that cannot be reached answers ApiError::ServiceUnavailable {
+code: ERR_BACKEND_UNAVAILABLE } (503), never 401. The handler is not called.
+
+Configuration: session_verifier, the Arc<dyn SessionVerifier> the composition root builds from
+account's implementation of the port and passes to new(). The middleware holds no key material: the
+token is opaque and the server keeps only its SHA-256.
+
+State Management: Immutable after construction: the port is only read.
+
+Thread Safety: Send + Sync (one Arc of a Send + Sync trait object); cloning copies the Arc, so each
+router layer shares the same verifier and no locking is needed.
+
+Testing Support: Tests build AuthMiddleware::new(Arc::new(StubSessionVerifier)) with a stub that
+knows a few tokens, and send requests through a router with auth_middleware: no header gives 401
+UNAUTHENTICATED, a token the stub reports expired gives 401 TOKEN_EXPIRED, and a known token reaches
+the stub handler with the Principal in its extensions.
+
+Usage Context: Layered on the client routes that need a signed-in device; PATH_HANDSHAKE,
+PATH_HEALTH, PATH_SESSION_LOGIN and PATH_SESSION_VERIFY stay outside it.
+
+Security Considerations: The token is never logged or echoed, and a rejection names only its
+registry code. Verification is a lookup of the token's hash, so revocation and expiry take effect on
+the next request.
+
+Fields Overview: session_verifier: Arc<dyn SessionVerifier>, the port bearer tokens are verified
+through.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct AuthMiddleware {
+    /// Session port the bearer token is verified through
+    session_verifier: Arc<dyn SessionVerifier>,
+}
+
+/*
+Purpose: Inherent impl of AuthMiddleware providing the constructor new(session_verifier), which
+stores the SessionVerifier port the bearer-token check will use. The composition root builds the
+port from account's implementation and constructs the middleware once at start-up, before the
+router is assembled. The per-request check is not a method of this impl but the free
+auth_middleware function, because axum's from_fn_with_state takes a plain async function of
+(State, Request, Next).
+
+Implementation Type: Inherent impl - provides the constructor new().
+
+Methods Overview:
+- `new(session_verifier)`: stores the port the bearer token is verified through
+
+Constructor Pattern: new(session_verifier: Arc<dyn SessionVerifier>) moves the port into the
+struct; there is nothing to parse or validate, so it cannot fail.
+
+Trait Implementation: N/A - inherent impl, no trait
+
+State Management: session_verifier is set once by new() and only read afterwards.
+
+Error Handling: new() cannot fail; request rejections come from auth_middleware.
+
+Async Implementation: N/A - synchronous implementation only
+
+Testing Support: Tests pass a stub verifier to new() and assert that requests are verified through
+it.
+
+Thread Safety: new() touches no shared state; the value it returns is Send + Sync.
+
+Generics: None
+Lifetimes: None
+
+Associated Types: None
+
+Trait Bounds: None
+
+Related Traits: Clone is derived on the struct, so from_fn_with_state can hand each request a copy
+(an Arc clone).
+
+Usage Example: `let auth = AuthMiddleware::new(session_verifier);` with the port the composition
+root built, then `router.layer(from_fn_with_state(auth, auth_middleware))` on the protected routes.
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+impl AuthMiddleware {
+    /*
+    Purpose: Creates the authentication middleware around the SessionVerifier port. The composition
+    root builds the port from account's implementation and calls new() once at start-up, and the
+    value keeps it for the bearer-token check of auth_middleware. It performs no validation and no
+    I/O, so it cannot fail and returns Self.
+
+    Middleware Operation: No request or response processing: construction only.
+
+    Algorithm: Straightforward implementation: Self { session_verifier }.
+
+    Request Inspection: N/A - constructor; it inspects no request
+
+    Request Transformation: N/A - constructor; it transforms no request
+
+    Response Processing: N/A - constructor; it processes no response
+
+    Chain Continuation: N/A - constructor; it is not a step of the middleware chain
+
+    Short-Circuit Conditions: None
+
+    Error Handling: Cannot fail.
+
+    State Mutations: None
+
+    Side Effects: None
+
+    Pre/Post Conditions: Pre: session_verifier is the port the composition root built. Post: the
+    middleware holds it.
+
+    Thread Safety: Pure; callable from any thread.
+
+    Idempotency: Idempotent: the same port gives an equivalent value.
+
+    Testing Support: `AuthMiddleware::new(Arc::new(StubSessionVerifier))` in tests, with a stub that
+    maps test tokens to a Principal or to a SessionError.
+
+    Parameters:
+    - `session_verifier`: Arc<dyn SessionVerifier>, the session port, moved into the struct
+
+    Returns: Self, holding the port.
+
+    Panics: None
+
+    Async Behavior: N/A - synchronous method
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Architect
+    Related_tickets: N/A
+    */
+    pub fn new(session_verifier: Arc<dyn SessionVerifier>) -> Self {
+        Self { session_verifier }
+    }
+}
+
+/*
+Description: Rejects requests without a valid bearer token: it reads the token with
+shared_web_presentation::bearer_token, verifies it through the SessionVerifier port of the
+AuthMiddleware state (one lookup of the token's SHA-256), inserts the returned Principal into the
+request extensions and runs the rest of the chain. It is registered with from_fn_with_state on the
+routes that need a signed-in user and never parses or decodes the token itself.
+
+Parameters:
+`State(auth)` - the AuthMiddleware state holding the session verifier
+`request` - the incoming request, whose Authorization header is read and whose extensions receive
+the Principal
+`next` - the rest of the middleware chain and the handler
+
+Returns: Ok with the response of the chain when the token belongs to a live session.
+
+Errors: ApiError::Unauthorized { code: ERR_UNAUTHENTICATED } (401) when the header is missing, does
+not use the Bearer scheme or carries an unknown token; ApiError::Unauthorized { code:
+ERR_TOKEN_EXPIRED } (401) for a revoked or expired session; ApiError::ServiceUnavailable { code:
+ERR_BACKEND_UNAVAILABLE } (503) when the session store cannot be reached. The handler is not called.
+
+Side Effects: One session-store read through the port; the request's extensions receive the
+Principal.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn auth_middleware(
+    State(auth): State<AuthMiddleware>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    // Read the bearer token from the Authorization header (never a cookie or
+    // a query parameter)
+    let token = shared_web_presentation::bearer_token(request.headers())
+        .map(|raw| BearerToken::new(raw.to_string()))
+        .ok_or(ApiError::Unauthorized {
+            code: ERR_UNAUTHENTICATED,
+        })?;
+
+    // Verify it through the session port: one lookup of the token's SHA-256
+    let principal = auth
+        .session_verifier
+        .verify(&token)
+        .await
+        .map_err(|error| match error {
+            SessionError::Unknown => ApiError::Unauthorized {
+                code: ERR_UNAUTHENTICATED,
+            },
+            SessionError::Revoked | SessionError::Expired => ApiError::Unauthorized {
+                code: ERR_TOKEN_EXPIRED,
+            },
+            SessionError::Unavailable => ApiError::ServiceUnavailable {
+                code: ERR_BACKEND_UNAVAILABLE,
+            },
+        })?;
+
+    // Hand the opaque Principal (user id, role, device, session) to the extractors, the
+    // rate limiter and the handlers
+    request.extensions_mut().insert(principal);
+
+    Ok(next.run(request).await)
+}
+
+/*
+Purpose: Unit type naming the correlation-id middleware (in this backend
+crates/shared/identity/presentation/src/middleware/correlation_id_middleware.rs,
+observability-correlation.toml [correlation_id_rules]). The per-request work is done by
+correlation_id_middleware, registered with
+shared_web_presentation::axum::middleware::from_fn_with_state over the
+IdFactory port: it reads the HEADER_CORRELATION_ID request header (X-Correlation-Id, which rust-sdk
+mints once per operation and keeps across retries), mints an id through IdFactory only when the
+header is absent or is not hyphenated uuid text, stores the kernel's CorrelationId in the request
+extensions, and sets the same id on every response, success or error, so the client, the logs and
+every layer of the server share one id per operation. The struct holds no configuration.
+
+Middleware Type: Correlation middleware - correlation id propagation, minting only as a fallback (a
+webhook, the staff console, a health probe).
+
+Execution Order: Outermost: it runs before logging and every other layer, so all of them, the
+request span the logging middleware opens, and the handler see the id.
+
+Request Processing: correlation_id_middleware parses HEADER_CORRELATION_ID with
+shared_id_application::parse
+into CorrelationId::from_bytes; a missing or malformed header gets
+CorrelationId::from_bytes(ids.new_id()). It inserts the CorrelationId into the request extensions.
+
+Response Processing: Sets HEADER_CORRELATION_ID to the id's hyphenated uuid text on the response.
+
+Error Handling: Nothing is rejected: a missing or malformed header just gets a minted id, and the
+header is set only when its name and value convert, so the middleware never panics.
+
+Configuration: None
+
+State Management: Stateless: a unit struct; the IdFactory port comes from the router state, and the
+id lives in the request extensions for the duration of the request.
+
+Thread Safety: A unit struct is Send + Sync; the IdFactory port is Send + Sync and shared by Arc.
+
+Testing Support: With a fixed IdFactory, send a request without the header and assert the response
+carries the minted id; send one with a valid X-Correlation-Id and assert the response echoes it and
+a stub handler read the same CorrelationId; send a malformed one and assert the minted id replaces
+it.
+
+Usage Context: Applied to the whole application router as the outermost layer; the Correlation
+extractor (extractors) reads what it stores.
+
+Security Considerations: Only hyphenated uuid text is taken from the client, so no free client text
+reaches the logs through this header; a correlation id carries no personal data and is never derived
+from one.
+
+Fields Overview: No fields: CorrelationIdMiddleware is a unit struct.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+#[derive(Clone, Default)]
+pub struct CorrelationIdMiddleware;
+
+/*
+Purpose: Inherent impl of CorrelationIdMiddleware providing its only method, the constructor new().
+The middleware carries no configuration, so new() returns the unit value; the composition root calls
+it when it assembles the middleware stack. The correlation handling itself is not a method of this
+impl: it is the free correlation_id_middleware function, because axum's from_fn_with_state takes a
+plain async function of (State, Request, Next).
+
+Implementation Type: Inherent impl - provides the constructor new().
+
+Methods Overview:
+- `new()`: returns the middleware value; there is no configuration to take
+
+Constructor Pattern: new() takes nothing and returns Self; there is nothing to validate.
+
+Trait Implementation: N/A - inherent impl, no trait
+
+State Management: Stateless: new() builds a unit value.
+
+Error Handling: new() cannot fail; the impl has no other method.
+
+Async Implementation: N/A - synchronous implementation only
+
+Testing Support: CorrelationIdMiddleware::new() needs no setup, so tests construct it directly.
+
+Thread Safety: new() touches no shared state and can be called from any thread.
+
+Generics: None
+Lifetimes: None
+
+Associated Types: None
+
+Trait Bounds: None
+
+Related Traits: Clone is derived on the struct, so the value can be copied into every router that
+needs it.
+
+Usage Example: `let middleware = CorrelationIdMiddleware::new();` in the composition root, next to
+`router.layer(from_fn_with_state(id_factory.clone(), correlation_id_middleware))`.
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+impl CorrelationIdMiddleware {
+    /*
+    Purpose: Creates the CorrelationIdMiddleware value. The struct is a unit struct with no
+    settings, so new() returns Self without reading configuration or doing any I/O; it exists so the
+    composition root constructs every middleware the same way, and so settings can be added later
+    without changing the call sites that build the middleware stack.
+
+    Middleware Operation: No request or response processing: construction only.
+
+    Algorithm: Straightforward implementation: returns Self.
+
+    Request Inspection: N/A - constructor; it inspects no request
+
+    Request Transformation: N/A - constructor; it transforms no request
+
+    Response Processing: N/A - constructor; it processes no response
+
+    Chain Continuation: N/A - constructor; it is not a step of the middleware chain
+
+    Short-Circuit Conditions: None
+
+    Error Handling: Cannot fail.
+
+    State Mutations: None
+
+    Side Effects: None
+
+    Pre/Post Conditions: Pre: none. Post: a CorrelationIdMiddleware value.
+
+    Thread Safety: Pure; callable from any thread.
+
+    Idempotency: Idempotent: every call returns an equal value.
+
+    Testing Support: No setup: `CorrelationIdMiddleware::new()` in a test.
+
+    Parameters: None
+
+    Returns: Self, the unit CorrelationIdMiddleware.
+
+    Panics: None
+
+    Async Behavior: N/A - synchronous method
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Architect
+    Related_tickets: N/A
+    */
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/*
+Description: Gives every request its correlation id: it parses the HEADER_CORRELATION_ID request
+header into the kernel's CorrelationId, mints one through the IdFactory port when the header is
+absent or is not hyphenated uuid text, inserts it into the request extensions for the extractors,
+the request span and the handlers, runs the rest of the chain, and sets the same id, as hyphenated
+uuid text, on the response.
+
+Parameters:
+`ids` - the IdFactory port from the router state (from_fn_with_state)
+`request` - the incoming request; its extensions receive the CorrelationId
+`next` - the rest of the middleware chain and the handler
+
+Returns: The response of the chain with the HEADER_CORRELATION_ID header set.
+
+Errors: None - infallible: a missing or malformed header gets a minted id, and the response header
+is set only when its name and value convert (HeaderName::from_static takes lowercase names only, so
+the mixed-case wire constant goes through TryFrom)
+
+Side Effects: None - builds values only (it changes only the request it owns and the response it
+returns)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn correlation_id_middleware(
+    State(ids): State<Arc<dyn IdFactory>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    // Keep the sdk's id; mint one only when it is absent or not uuid text
+    let correlation_id = request
+        .headers()
+        .get(HEADER_CORRELATION_ID)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| shared_id_application::parse(text).ok())
+        .map(CorrelationId::from_bytes)
+        .unwrap_or_else(|| CorrelationId::from_bytes(ids.new_id()));
+    let header_text = shared_id_application::to_hyphenated(correlation_id.as_bytes());
+
+    // Hand the id to the extractors, the request span and the handler
+    request.extensions_mut().insert(correlation_id);
+
+    let mut response = next.run(request).await;
+
+    // Echo the id on every response, success or error
+    if let (Ok(name), Ok(value)) = (
+        HeaderName::try_from(HEADER_CORRELATION_ID),
+        HeaderValue::try_from(header_text),
+    ) {
+        response.headers_mut().insert(name, value);
+    }
+
+    response
+}
+
+/// Runtime CORS origin allow-list seeded from CORS_DEVELOPMENT_ORIGIN in development
+/// and read from {PROJECT}_CORS_ALLOWED_ORIGINS in every other environment (B3, L-149).
+#[derive(Debug, Clone)]
+pub struct CorsConfig {
+    /// Allowed Origin header values (never a wildcard when Authorization may travel)
+    pub allowed_origins: Vec<String>,
+}
+
+/*
+Description: Applies CORS across the whole /api/v1 tree (client and staff routes; B3, L-149):
+reads the runtime origin allow-list from CorsConfig, answers OPTIONS preflights directly with
+204 No Content, echoes an allowed origin only (never `*`, because requests may carry
+Authorization), and sets Access-Control-Allow-Methods, Access-Control-Allow-Headers and
+Access-Control-Expose-Headers from presentation constants (CORS_ALLOWED_METHODS,
+CORS_ALLOWED_HEADERS, CORS_EXPOSED_HEADERS). A request from any other origin gets no CORS headers.
+Every response it passes, with an allowed, a refused or no Origin, varies by Origin: the
+middleware adds Origin to Vary and keeps every Vary value already set (such as Accept-Encoding),
+so a cache never serves a response built for one origin to another.
+
+Parameters:
+`State(config)` - the runtime CorsConfig holding allowed_origins from configuration
+`request` - the incoming request; OPTIONS preflights short-circuit with 204 No Content
+`next` - the rest of the middleware chain and the handler
+
+Returns: The preflight or downstream response with Origin added to its Vary values, and with
+Access-Control-Allow-Origin, Access-Control-Allow-Methods, Access-Control-Allow-Headers and
+Access-Control-Expose-Headers set for an allowed origin only.
+
+Errors: None - infallible: a refused origin gets no CORS headers, and a value that does not
+convert to a header value is skipped, never unwrapped
+
+Side Effects: None - builds values only
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn cors_middleware(
+    State(config): State<Arc<CorsConfig>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let is_preflight = request.method() == shared_web_presentation::axum::http::Method::OPTIONS;
+
+    let mut response = if is_preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(request).await
+    };
+
+    let headers = response.headers_mut();
+
+    // The CORS headers depend on the Origin of every request, allowed, refused or absent:
+    // add Origin to Vary and keep the values already set (such as Accept-Encoding)
+    vary_on_origin(headers);
+
+    // Echo one allowed origin only: never "*" while Authorization may travel, and
+    // never a header value built by unwrap. The lists are presentation constants.
+    if let Some(origin) = origin
+        && config
+            .allowed_origins
+            .iter()
+            .any(|allowed| allowed == &origin)
+        && let Ok(value) = HeaderValue::from_str(&origin)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        if let Ok(methods) = HeaderValue::from_str(&CORS_ALLOWED_METHODS.join(", ")) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, methods);
+        }
+        if let Ok(allowed) = HeaderValue::from_str(&CORS_ALLOWED_HEADERS.join(", ")) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allowed);
+        }
+        if let Ok(exposed) = HeaderValue::from_str(&CORS_EXPOSED_HEADERS.join(", ")) {
+            headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
+        }
+    }
+
+    response
+}
+
+/// Adds Origin to the response's Vary values unless one already names it, keeping every other
+/// Vary value (a downstream Accept-Encoding stays).
+fn vary_on_origin(headers: &mut HeaderMap) {
+    let names_origin = headers.get_all(header::VARY).iter().any(|value| {
+        value.to_str().is_ok_and(|names| {
+            names
+                .split(',')
+                .any(|name| name.trim().eq_ignore_ascii_case(header::ORIGIN.as_str()))
+        })
+    });
+    if !names_origin {
+        headers.append(header::VARY, HeaderValue::from(header::ORIGIN));
+    }
+}
+
+/*
+Purpose: The per-IP, per-user and per-device-code limits of the user presentation crate: the
+per-IP and per-user counters are in-process, and the per-device-code poll budget is charged
+through the shared RateLimitBucketStore (the persisted rate_limit_buckets rows), so every backend
+replica spends the same budget. The per-phone-hash and per-challenge limits are the application's
+LoginAttemptPort, called by the login and verify use cases, so this middleware never checks them.
+The per-request check is done by rate_limit_middleware, registered with
+shared_web_presentation::axum::middleware::from_fn_with_state, which classifies the request path
+(RouteClass) and answers ApiError::TooManyRequests { retry_after_s } (429, the registry's
+RATE_LIMITED code, Retry-After set by ApiError) once a window's limit is exceeded. The limits are
+the presentation constants of L-137 and S-54: 120 per minute per user; 20 per ten minutes per IP on
+login, on OTP verify, on the companion exchange and on the device-authorization begin; on the
+device-authorization poll a 600-per-ten-minutes IP ceiling and 140 per ten minutes per SHA-256 of
+the device code; and 10 per ten minutes per user on the describe route, beside the per-user bucket.
+Keys are the principal's UserId (alone or scoped to the describe route), the client IP derived per
+L-137 scoped to its route class, so two classes from one address never share a bucket, or a
+device-code hash (the shared bucket's key). No key is ever a raw phone number, device code or
+user code.
+
+Middleware Type: Rate limiting middleware - bounds the requests per client and window.
+
+Execution Order: After the correlation id and the auth gate for the per-user limit, so the
+Principal is present; on the login and verify routes it runs before the handler, so a flood is
+refused before any OTP work.
+
+Request Processing: rate_limit_middleware selects the route class from the request path (the wire
+crate's PATH_SESSION_LOGIN, PATH_SESSION_VERIFY, PATH_SESSION_COMPANION, PATH_DEVICE_AUTHORIZATIONS,
+PATH_DEVICE_AUTHORIZATION_TOKEN and PATH_DEVICE_AUTHORIZATION_DESCRIBE) and the Principal, counts
+the request in each of its buckets through RateLimiter::check, and either passes the request on or
+returns ApiError. On the poll route it buffers the small body, hashes the device code through the
+injected Hasher port and hands the handler the same bytes.
+
+Response Processing: N/A - rate_limit_middleware does not modify responses.
+
+Error Handling: Over the limit it returns Err(ApiError::TooManyRequests { retry_after_s }) with
+the registry's RATE_LIMITED code and the time left in the window, rounded up; the client always
+receives the ApiResponse envelope. It never returns a bare StatusCode and never calls the handler
+while over the limit.
+
+Configuration: the limits and windows are the constants; RateLimiter::new() builds the in-process
+store, and the composition root passes the parsed {PROJECT}_TRUSTED_PROXY_HOPS value (None when it
+is unset) and the Arc<dyn RateLimitBucketStore> over the database to RateLimitMiddleware::new.
+
+State Management: The per-device-code poll budget lives in the persisted rate_limit_buckets rows,
+charged through the RateLimitBucketStore port in one atomic statement, so two replicas never grant
+independent allowances and the scheduled Wear sweep expires the rows by their own stored window
+(_cross_target wire-contract.toml [wear_sign_in] polling). The other counters live in a
+std::sync::Mutex<HashMap<..>> behind an Arc, correct for one process (the repository notes no Redis
+and no shared-cache-infrastructure owner); the RateLimiter type is the seam that moves them to the
+shared store without touching the middleware. Every in-process check also examines a bounded batch
+of buckets from a rotating queue (RATE_LIMIT_SWEEP_BATCH, whether or not any has expired) and
+removes the expired ones, each judged by its own stored window, never by the caller's, so a
+60-second check can never evict a 600-second bucket, no request scans the whole store, and the map
+does not grow without bound.
+
+Thread Safety: RateLimiter is Send + Sync; the mutex serializes the short counter update, and a
+poisoned lock fails closed with a retry-after rather than admitting the request.
+
+Testing Support: Call the middleware with a fixed clock-like window: the limit-th request passes,
+the next one is ApiError::TooManyRequests with the time left, and a different key is unaffected.
+A 60-second bucket and a 600-second bucket are swept independently, so a check on one window never
+evicts a bucket of the other.
+
+Usage Context: Layered on the client routes; the probes (/health, /ready) stay outside it, so
+orchestrators are never limited.
+
+Security Considerations: It limits brute-force and enumeration attempts (OTP guessing, id
+guessing) and bounds the load one client can put on the service. The client IP is the socket peer
+address, or, when {PROJECT}_TRUSTED_PROXY_HOPS is set, the address that many hops from the right of
+X-Forwarded-For; any other forwarded value is ignored, and an IP enters a key only as that address
+and is never logged. bootstrap/serve.rs serves the router with
+into_make_service_with_connect_info::<SocketAddr>(); a request that reaches client_ip without
+ConnectInfo answers 500 through ApiError and logs one error line, because client_ip has no
+LOCALHOST fallback.
+
+Fields Overview: limiter: Arc<RateLimiter>, the in-process counter store; trusted_proxy_hops: the
+parsed {PROJECT}_TRUSTED_PROXY_HOPS value, None when the deployment has no trusted proxy; logger:
+Arc<dyn StructuredLogger>, reports missing ConnectInfo configuration errors; hasher:
+Arc<dyn Hasher>, the SHA-256 of a polled device code; buckets: Arc<dyn RateLimitBucketStore>, the
+persisted per-device-code poll buckets shared by every replica.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct RateLimitMiddleware {
+    /// The shared counter store.
+    limiter: Arc<RateLimiter>,
+    /// The parsed {PROJECT}_TRUSTED_PROXY_HOPS value: None when no proxy is trusted.
+    trusted_proxy_hops: Option<usize>,
+    /// Structured logger port for reporting missing ConnectInfo.
+    logger: Arc<dyn StructuredLogger>,
+    /// SHA-256 port that hashes a polled device code before it keys a bucket.
+    hasher: Arc<dyn Hasher>,
+    /// The persisted rate_limit_buckets store the per-device-code poll budget is charged in.
+    buckets: Arc<dyn RateLimitBucketStore>,
+}
+
+/// The client-route class of a rate-limit bucket (L-137, S-54). Each per-IP class is its own
+/// bucket, so a session start, an OTP verify, a companion exchange, a device-authorization begin
+/// and a device-authorization poll from one address never share a count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RouteClass {
+    /// PATH_SESSION_LOGIN: 20 per ten minutes per IP.
+    SessionStart,
+    /// PATH_SESSION_VERIFY: 20 per ten minutes per IP.
+    OtpVerify,
+    /// PATH_SESSION_COMPANION: the OTP-verify limit under its own class (S-54).
+    CompanionExchange,
+    /// PATH_DEVICE_AUTHORIZATIONS: the OTP-verify limit under its own class (S-54).
+    DeviceAuthorizationBegin,
+    /// PATH_DEVICE_AUTHORIZATION_TOKEN: the 600-per-ten-minutes IP ceiling plus the 140 per
+    /// device-code hash (S-54).
+    DeviceAuthorizationPoll,
+    /// PATH_DEVICE_AUTHORIZATION_DESCRIBE: the per-user bucket plus its own 10-per-ten-minutes
+    /// per-user budget (S-54).
+    DeviceAuthorizationDescribe,
+    /// Any other route: the per-user bucket when a principal is present, else no limit here.
+    Other,
+}
+
+impl RouteClass {
+    /// The class of a request path, matched against the wire crate's PATH_* constants.
+    fn of(path: &str) -> Self {
+        match path {
+            PATH_SESSION_LOGIN => Self::SessionStart,
+            PATH_SESSION_VERIFY => Self::OtpVerify,
+            PATH_SESSION_COMPANION => Self::CompanionExchange,
+            PATH_DEVICE_AUTHORIZATIONS => Self::DeviceAuthorizationBegin,
+            PATH_DEVICE_AUTHORIZATION_TOKEN => Self::DeviceAuthorizationPoll,
+            PATH_DEVICE_AUTHORIZATION_DESCRIBE => Self::DeviceAuthorizationDescribe,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The key of one counter bucket. No key is a raw phone number, device code or user code.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RateLimitKey {
+    /// The principal's per-user bucket of every authenticated client route.
+    User(UserId),
+    /// A per-user budget of one route class, apart from the per-user bucket (the describe budget,
+    /// which never touches the approval window).
+    UserScoped { route: RouteClass, user: UserId },
+    /// A client IP scoped to its route class.
+    Ip {
+        route: RouteClass,
+        addr: std::net::IpAddr,
+    },
+}
+
+/// One fixed window's count.
+#[derive(Clone, Copy)]
+struct Bucket {
+    window_start: Instant,
+    window: Duration,
+    count: u32,
+}
+
+impl Bucket {
+    /// Whether the bucket's own stored window has elapsed, whatever window the caller checks.
+    fn is_expired(&self, now: Instant) -> bool {
+        now.duration_since(self.window_start) >= self.window
+    }
+}
+
+/// The maximum number of buckets one check examines for expiry.
+const RATE_LIMIT_SWEEP_BATCH: usize = 64;
+
+/// The counters and their sweep queue. Every key sits once in the queue; a sweep examines at
+/// most RATE_LIMIT_SWEEP_BATCH keys from its front, removes the expired ones and moves the live
+/// ones to the back, so the work per check is bounded by the buckets examined, never by the
+/// buckets that happen to be expired, and every bucket is reached in turn.
+#[derive(Default)]
+struct BucketStore {
+    buckets: HashMap<RateLimitKey, Bucket>,
+    sweep_queue: VecDeque<RateLimitKey>,
+}
+
+impl BucketStore {
+    /// Examines at most RATE_LIMIT_SWEEP_BATCH queued buckets, each judged by its own window.
+    fn sweep(&mut self, now: Instant) {
+        for _ in 0..RATE_LIMIT_SWEEP_BATCH.min(self.sweep_queue.len()) {
+            let Some(key) = self.sweep_queue.pop_front() else {
+                break;
+            };
+            match self.buckets.get(&key).map(|bucket| bucket.is_expired(now)) {
+                Some(true) => {
+                    self.buckets.remove(&key);
+                }
+                Some(false) => self.sweep_queue.push_back(key),
+                None => {}
+            }
+        }
+    }
+
+    /// The bucket of a key, created and queued for the sweep on first use.
+    fn bucket(&mut self, key: RateLimitKey, now: Instant, window: Duration) -> &mut Bucket {
+        if !self.buckets.contains_key(&key) {
+            self.sweep_queue.push_back(key.clone());
+        }
+        self.buckets.entry(key).or_insert(Bucket {
+            window_start: now,
+            window,
+            count: 0,
+        })
+    }
+}
+
+/*
+Purpose: The in-process counter store of the per-IP and per-user rate limits. It
+is one Mutex<BucketStore> behind an Arc, so every middleware clone shares the same counters. A
+multi-instance deployment replaces this struct with a shared-store implementation behind the same
+methods; no rule names a store today (new-project-setup.toml records no Redis), so this is the
+documented single-process default. The per-phone-hash and per-challenge counters are not here: the
+login and verify use cases reach them through the application's LoginAttemptPort.
+
+Methods Overview:
+- `new()`: builds an empty store
+- `check(key, limit, window)`: examines a bounded batch of queued buckets and removes the expired
+  ones, counts one attempt and returns Some(retry_after_s) with the time left in the window,
+  rounded up, when over
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: 7th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub struct RateLimiter {
+    buckets: Arc<std::sync::Mutex<BucketStore>>,
+}
+
+impl RateLimiter {
+    /*
+    Purpose: Creates an empty in-process counter store.
+
+    Returns: The RateLimiter.
+
+    Errors: None.
+
+    Side Effects: None.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Architect
+    Related_tickets: N/A
+    */
+    pub fn new() -> Self {
+        Self {
+            buckets: Arc::new(std::sync::Mutex::new(BucketStore::default())),
+        }
+    }
+
+    /*
+    Purpose: Counts one attempt for a key and answers whether it is over the limit. Each call first
+    examines at most RATE_LIMIT_SWEEP_BATCH queued buckets and removes the expired ones, then
+    restarts the window of this key when it has elapsed; the count is never reset by a refused
+    attempt.
+
+    Parameters:
+    `key`: the bucket key (principal, scoped principal or client IP)
+    `limit`: the allowed attempts in the window
+    `window`: the window length
+
+    Returns: Some(retry_after_s) with the time left in the window, rounded up, when the attempt is
+    refused; None when it is admitted.
+
+    Errors: None - a poisoned lock fails closed with the whole window as the retry-after.
+
+    Side Effects: Mutates the counter for the key and removes up to RATE_LIMIT_SWEEP_BATCH expired
+    buckets.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Architect
+    Related_tickets: N/A
+    */
+    fn check(&self, key: RateLimitKey, limit: u32, window: Duration) -> Option<u32> {
+        let now = Instant::now();
+        let Ok(mut store) = self.buckets.lock() else {
+            return Some(retry_after_s(window));
+        };
+
+        // Bounded sweep: examine at most RATE_LIMIT_SWEEP_BATCH buckets per call, expired or not,
+        // so no single request scans the whole store. Each bucket is swept on its own window,
+        // never the caller's: a 60-second bucket and a 600-second bucket never evict each other.
+        store.sweep(now);
+
+        let bucket = store.bucket(key, now, window);
+        if bucket.is_expired(now) {
+            bucket.window_start = now;
+            bucket.window = window;
+            bucket.count = 0;
+        }
+        if bucket.count >= limit {
+            let elapsed = now.duration_since(bucket.window_start);
+            return Some(retry_after_s(bucket.window.saturating_sub(elapsed)));
+        }
+        bucket.count += 1;
+        None
+    }
+}
+
+/// The time left in a window as whole seconds, rounded up and never zero.
+fn retry_after_s(remaining: Duration) -> u32 {
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    u32::try_from(seconds).unwrap_or(u32::MAX).max(1)
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RateLimitMiddleware {
+    /*
+    Purpose: Creates the middleware around the shared counter store. The composition root builds
+    one RateLimiter, reads {PROJECT}_TRUSTED_PROXY_HOPS from the process-wide environment constants
+    (None when it is unset; a malformed value is a startup error), wraps both here with the logger
+    the SHA-256 Hasher port and the shared RateLimitBucketStore, and puts the Arc in the router
+    state for from_fn_with_state.
+    bootstrap/serve.rs must serve the router with
+    into_make_service_with_connect_info::<SocketAddr>(), so no request is ever bucketed under a
+    fallback address; a request without ConnectInfo answers 500 and logs once.
+
+    Parameters:
+    `limiter`: the shared RateLimiter
+    `trusted_proxy_hops`: the parsed {PROJECT}_TRUSTED_PROXY_HOPS value, None when no proxy is
+    trusted
+    `logger`: the `Arc<dyn StructuredLogger>` port injected by the composition root for recording
+    missing `ConnectInfo` errors
+    `hasher`: the `Arc<dyn Hasher>` port (shared_crypto_application, implemented in
+    shared-crypto-infrastructure) that hashes a polled device code before it keys a bucket
+    `buckets`: the `Arc<dyn RateLimitBucketStore>` port (shared_identity_application, implemented
+    over rate_limit_buckets in shared-identity-infrastructure) the per-device-code budget is
+    charged in
+
+    Returns: Self.
+
+    Errors: None.
+
+    Side Effects: None.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: 7th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Architect
+    Related_tickets: N/A
+    */
+    pub fn new(
+        limiter: Arc<RateLimiter>,
+        trusted_proxy_hops: Option<usize>,
+        logger: Arc<dyn StructuredLogger>,
+        hasher: Arc<dyn Hasher>,
+        buckets: Arc<dyn RateLimitBucketStore>,
+    ) -> Self {
+        Self {
+            limiter,
+            trusted_proxy_hops,
+            logger,
+            hasher,
+            buckets,
+        }
+    }
+
+    /// Counts one attempt against a bucket: Err(TooManyRequests) with the time left when over.
+    fn admit(&self, key: RateLimitKey, limit: u32, window: Duration) -> Result<(), ApiError> {
+        match self.limiter.check(key, limit, window) {
+            Some(retry_after_s) => Err(ApiError::TooManyRequests { retry_after_s }),
+            None => Ok(()),
+        }
+    }
+
+    /// Charges a device-code hash in the shared, persisted bucket store: one atomic statement
+    /// for every replica, the retry-after taken from the bucket's own stored window. A store
+    /// that cannot be reached fails closed with 503, never an unmetered poll.
+    async fn admit_shared(
+        &self,
+        key: [u8; 32],
+        limit: u32,
+        window: Duration,
+    ) -> Result<(), ApiError> {
+        match self.buckets.charge(key, limit, window).await {
+            Ok(None) => Ok(()),
+            Ok(Some(retry_after_s)) => Err(ApiError::TooManyRequests { retry_after_s }),
+            Err(_) => Err(ApiError::ServiceUnavailable {
+                code: ERR_BACKEND_UNAVAILABLE,
+            }),
+        }
+    }
+
+    /// Buffers the small poll body (at most MAX_JSON_BODY_BYTES), hashes the device code it names
+    /// with SHA-256 through the Hasher port and rebuilds the request with the same bytes for the
+    /// handler. A body that does not decode names no code, so it returns None and only the address
+    /// ceiling applies; the handler then answers its 400. The code itself is never kept.
+    async fn device_code_hash(
+        &self,
+        request: Request,
+    ) -> Result<(Request, Option<[u8; 32]>), ApiError> {
+        let (parts, body) = request.into_parts();
+        let bytes = to_bytes(body, MAX_JSON_BODY_BYTES).await.map_err(|_| {
+            ApiError::PayloadTooLarge(u64::try_from(MAX_JSON_BODY_BYTES).unwrap_or(u64::MAX))
+        })?;
+        let hash = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| from_json::<DeviceTokenRequest>(text).ok())
+            .map(|poll| self.hasher.sha256(poll.device_code.as_bytes()));
+        Ok((Request::from_parts(parts, Body::from(bytes)), hash))
+    }
+}
+
+/*
+Description: Limits the client routes by the L-137 rule and the S-54 Wear sign-in budgets: 120
+per minute per user on an authenticated route; 20 per ten minutes per IP on PATH_SESSION_LOGIN and
+on PATH_SESSION_VERIFY, and the same 20 per ten minutes, each under its own route class, on the
+companion exchange (PATH_SESSION_COMPANION) and the device-authorization begin
+(PATH_DEVICE_AUTHORIZATIONS); on the device-authorization poll (PATH_DEVICE_AUTHORIZATION_TOKEN) a
+600-per-ten-minutes ceiling per IP plus 140 per ten minutes per SHA-256 of the polled device code,
+charged in the shared rate_limit_buckets store so the budget holds across replicas;
+and on PATH_DEVICE_AUTHORIZATION_DESCRIBE a UserScoped 10-per-ten-minutes budget beside the
+per-user bucket. The login per-phone-hash and per-challenge limits and the device-approval
+wrong-code limit are checked by the application's ports where the phone hash, the challenge and the
+user code are known, not here. It answers ApiError::TooManyRequests { retry_after_s } (429,
+RATE_LIMITED, the time left in the window rounded up, with Retry-After) and never a bare
+StatusCode. A product without the S-54 routes drops their four classes and constants.
+
+Parameters:
+`State(middleware)`: the shared RateLimitMiddleware from the router state
+`request`: the incoming request; its path and Principal select the buckets
+`next`: the rest of the middleware chain and the handler
+
+Returns: Ok with the response of the chain, or Err(ApiError::TooManyRequests),
+Err(ApiError::PayloadTooLarge) for a poll body over MAX_JSON_BODY_BYTES, or
+Err(ApiError::InternalServerError) when ConnectInfo is not wired.
+
+Errors: Err(ApiError::TooManyRequests { retry_after_s }) once a bucket of the request is over its
+limit.
+
+Side Effects: Increments one or two counters; buffers the poll body, which the handler receives
+unchanged.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: 7th-Dec-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn rate_limit_middleware(
+    State(middleware): State<Arc<RateLimitMiddleware>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let ten_minutes = Duration::from_secs(RATE_LIMIT_WINDOW_SECONDS);
+    let hops = middleware.trusted_proxy_hops;
+    let logger = middleware.logger.as_ref();
+    let route = RouteClass::of(request.uri().path());
+    let request = match route {
+        RouteClass::SessionStart => {
+            let addr = client_ip(&request, hops, logger)?;
+            let key = RateLimitKey::Ip { route, addr };
+            middleware.admit(key, RATE_LIMIT_LOGIN_IP_PER_WINDOW, ten_minutes)?;
+            request
+        }
+        // OTP verify, and the two Wear starts that take its limit, each under its own class
+        RouteClass::OtpVerify
+        | RouteClass::CompanionExchange
+        | RouteClass::DeviceAuthorizationBegin => {
+            let addr = client_ip(&request, hops, logger)?;
+            let key = RateLimitKey::Ip { route, addr };
+            middleware.admit(key, RATE_LIMIT_VERIFY_IP_PER_WINDOW, ten_minutes)?;
+            request
+        }
+        // The poll: the address ceiling first, then the shared bucket of the device code's hash
+        RouteClass::DeviceAuthorizationPoll => {
+            let addr = client_ip(&request, hops, logger)?;
+            let key = RateLimitKey::Ip { route, addr };
+            let ceiling = RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_IP_PER_WINDOW;
+            middleware.admit(key, ceiling, ten_minutes)?;
+            let (request, device_code_hash) = middleware.device_code_hash(request).await?;
+            if let Some(hash) = device_code_hash {
+                let per_device = RATE_LIMIT_DEVICE_AUTHORIZATION_POLL_PER_DEVICE_PER_WINDOW;
+                middleware
+                    .admit_shared(hash, per_device, ten_minutes)
+                    .await?;
+            }
+            request
+        }
+        RouteClass::DeviceAuthorizationDescribe | RouteClass::Other => {
+            // L-137 limits no other unauthenticated route (handshake, health)
+            let Some(user) = request
+                .extensions()
+                .get::<Principal>()
+                .map(Principal::user_id)
+            else {
+                return Ok(next.run(request).await);
+            };
+            let minute = Duration::from_secs(RATE_LIMIT_AUTHENTICATED_WINDOW_SECONDS);
+            let key = RateLimitKey::User(user);
+            middleware.admit(key, RATE_LIMIT_AUTHENTICATED_PER_MINUTE, minute)?;
+            if route == RouteClass::DeviceAuthorizationDescribe {
+                // Its own per-user budget, apart from the per-user bucket and the approval window
+                let key = RateLimitKey::UserScoped { route, user };
+                middleware.admit(key, RATE_LIMIT_DEVICE_DESCRIBE_PER_WINDOW, ten_minutes)?;
+            }
+            request
+        }
+    };
+
+    Ok(next.run(request).await)
+}
+
+/// The client IP for L-137: the socket peer address, or, when
+/// {PROJECT}_TRUSTED_PROXY_HOPS is set, the address that many hops from the
+/// right of X-Forwarded-For. Any other forwarded value is ignored and the peer
+/// address is used. There is no LOCALHOST fallback: a missing ConnectInfo is an
+/// internal error that logs once, and bootstrap/serve.rs serves the router with
+/// into_make_service_with_connect_info::<SocketAddr>().
+fn client_ip(
+    request: &Request,
+    trusted_proxy_hops: Option<usize>,
+    logger: &dyn StructuredLogger,
+) -> Result<std::net::IpAddr, ApiError> {
+    let Some(peer) = request
+        .extensions()
+        .get::<shared_web_presentation::axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip())
+    else {
+        logger.error_rate_limit(
+            "request is missing ConnectInfo<SocketAddr>; serve the router with \\
+             into_make_service_with_connect_info::<SocketAddr>()",
+        );
+        return Err(ApiError::InternalServerError);
+    };
+    Ok(trusted_proxy_hops
+        .and_then(|hops| forwarded_ip(request, hops))
+        .unwrap_or(peer))
+}
+
+/// Header name for forwarded proxy hops (http::header has no X_FORWARDED_FOR constant).
+const HEADER_X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+/// The address that many hops from the right across all X-Forwarded-For headers
+/// in wire order, when present, valid UTF-8, and naming at least that many addresses.
+fn forwarded_ip(request: &Request, hops: usize) -> Option<std::net::IpAddr> {
+    if hops == 0 {
+        return None;
+    }
+    let mut addresses: Vec<&str> = Vec::new();
+    for header in request.headers().get_all(&HEADER_X_FORWARDED_FOR) {
+        let value = header.to_str().ok()?;
+        addresses.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|address| !address.is_empty()),
+        );
+    }
+    if addresses.len() < hops {
+        return None;
+    }
+    addresses[addresses.len() - hops].parse().ok()
+}
+
+/*
+Description: Pass-through seam for response compression: it runs the rest of the chain and
+returns the response unchanged. Compression itself is a tower-http layer at the router, so this
+function only marks where it sits in the middleware stack.
+
+Parameters:
+`request` - the incoming request, passed on unchanged
+`next` - the rest of the middleware chain and the handler
+
+Returns: The response of the chain, unchanged and not compressed.
+
+Errors: None - infallible
+
+Side Effects: None - builds values only
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub async fn compression_middleware(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+
+    // Compression is a tower-http layer at the router; this function stays a
+    // pass-through so the stack has one named seam.
+
+    response
+}
+"""

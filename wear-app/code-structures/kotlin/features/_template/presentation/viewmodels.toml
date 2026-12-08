@@ -1,0 +1,705 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "viewmodels"
+layer = "presentation"
+description = """
+One `{Screen}ViewModel` per screen: the screen's orchestration and its only state owner. It is a
+`@HiltViewModel` with constructor injection of the SDK surfaces, the preference port, the
+snapshot/auth ports, the formatters and the mappers the screen needs, plus the dispatcher qualifiers
+for work the app itself schedules; it exposes one `StateFlow<{Screen}UiState>`, one
+`Flow<{Screen}UiEffect>` and one `onEvent({Screen}UiEvent)` entry point. It maps every `Outcome`
+exhaustively, turns an `SdkError` into a `UiText` through the error mapper, logs once through
+`Logger` with the correlation id and the closed `WearLogField` set, and holds no Android type at
+all: the watch has no `Access.settingsIntent` field to inject for, so the phone app's two D41
+exceptions do not travel here.
+"""
+kotlin_type = "class"
+file_pattern = "{Screen}ViewModel.kt"
+source_set = "main"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+ktlint_style = "official"
+editorconfig = "android/.editorconfig: ktlint_code_style = ktlint_official, max_line_length = 100 and ktlint_function_naming_ignore_when_annotated_with = Composable, so a PascalCase @Composable passes standard:function-naming"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+constructor_one_parameter_per_line = true
+comment_style = "kdoc"
+comment_before_each_property = true
+comment_before_each_method = true
+private_helpers_one_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "internal"
+name_pattern = "{Screen}ViewModel"
+mutability = "immutable"          # every property is val; mutable state is private to the class
+body = """
+private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
+
+@HiltViewModel
+internal class {Screen}ViewModel @Inject constructor(
+    private val agent: Circulation,
+    private val mapper: {Name}UiMapper,
+    private val errorMessages: ErrorMessageMapper,
+    private val logger: Logger,
+    savedStateHandle: SavedStateHandle,
+) : ViewModel() {
+
+    private val {id}: {IdType} = {IdType}(
+        checkNotNull(savedStateHandle[ARG_{ID}]),
+    )
+
+    private val contentState =
+        MutableStateFlow<{Screen}UiState>({Screen}UiState.Loading)
+
+    private val submitting = MutableStateFlow(false)
+
+    val uiState: StateFlow<{Screen}UiState> = combine(contentState, submitting) {
+        state,
+        isSubmitting,
+        ->
+        state.withSubmitting(isSubmitting)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = {Screen}UiState.Loading,
+    )
+
+    private val _effects = Channel<{Screen}UiEffect>(Channel.BUFFERED)
+    val effects: Flow<{Screen}UiEffect> = _effects.receiveAsFlow()
+
+    private var observeJob: Job? = null
+
+    init {
+        observe()
+    }
+
+    fun onEvent(event: {Screen}UiEvent) {
+        when (event) {
+            {Screen}UiEvent.ReviewCompleted -> markReviewed()
+            {Screen}UiEvent.HoldConfirmed -> confirm()
+            {Screen}UiEvent.DenyClicked -> deny()
+            {Screen}UiEvent.RetryClicked -> observe()
+        }
+    }
+
+    private fun markReviewed() {
+        contentState.update { state -> state.withReviewed() }
+    }
+
+    private fun confirm() {
+        val current = contentState.value
+        if (current !is {Screen}UiState.Content || !current.reviewed) return
+        if (!submitting.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                when (val result = agent.approveStep({id})) {
+                    is Outcome.Ok -> _effects.send({Screen}UiEffect.NavigateBack)
+                    is Outcome.Err -> {
+                        logger.warn(
+                            event = LogEvents.APPROVAL_DECISION_FAILED,
+                            WearLogField.ErrorCode(result.error.code),
+                        )
+                        contentState.value = {Screen}UiState.Failed(
+                            message = RenewalErrorMessages.map(result.error)
+                                ?: errorMessages.map(result.error),
+                            retryable = result.error.retryable,
+                        )
+                    }
+                }
+            } finally {
+                submitting.value = false
+            }
+        }
+    }
+
+    private fun deny() {
+        if (contentState.value !is {Screen}UiState.Content) return
+        if (!submitting.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                when (val result = agent.denyStep({id})) {
+                    is Outcome.Ok -> _effects.send({Screen}UiEffect.NavigateBack)
+                    is Outcome.Err -> {
+                        logger.warn(
+                            event = LogEvents.APPROVAL_DECISION_FAILED,
+                            WearLogField.ErrorCode(result.error.code),
+                        )
+                        contentState.value = {Screen}UiState.Failed(
+                            message = RenewalErrorMessages.map(result.error)
+                                ?: errorMessages.map(result.error),
+                            retryable = result.error.retryable,
+                        )
+                    }
+                }
+            } finally {
+                submitting.value = false
+            }
+        }
+    }
+
+    private fun observe() {
+        observeJob?.cancel()
+        contentState.value = {Screen}UiState.Loading
+        observeJob = viewModelScope.launch {
+            agent.pendingApprovals
+                .onEach { renewals ->
+                    val mapped = mapper.toState(renewals, {id})
+                    contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+                }
+                .catch { failure ->
+                    if (failure is CancellationException) throw failure
+                    logger.warn(
+                        event = LogEvents.APPROVAL_STREAM_FAILED,
+                        WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+                    )
+                    contentState.value = {Screen}UiState.Failed(
+                        message = UiText.Resource(R.string.renewals_error_unknown),
+                        retryable = true,
+                    )
+                }
+                .collect()
+        }
+    }
+}
+"""
+notes = """
+The class is `internal` because the feature's Route is its only caller; `@HiltViewModel` and
+`@Inject constructor` are the only annotations. The constructor takes interfaces, never the
+`{Project}Sdk` object and never a `Context`. The `SavedStateHandle` read uses the route key's
+argument name, so the route contract and the ViewModel cannot drift. `uiState` is a read-only
+`StateFlow`; the mutable one is private and never exposed. A decision call is guarded so a double
+tap cannot submit twice, and `HoldConfirmed` is refused before the guard is taken unless the current
+state is reviewed Content for the screen's subject: a hold that reaches the ViewModel on an
+unreviewed, expired or failed state makes no SDK call. Each stream emission is mapped and passed
+through `keepingReviewFrom(previous)`, so an unrelated update keeps the member's review and a
+changed displayed field closes the gate for a fresh review.
+"""
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+[annotations]
+standard = ["@HiltViewModel"]
+compose = []
+hilt = ["@HiltViewModel", "@Inject constructor"]
+serialization = []
+opt_in = [
+    "@OptIn(ExperimentalCoroutinesApi::class) only around flatMapLatest with a parameterised stream", ]
+notes = """
+No `@Composable`, no `@Stable` and no `@Immutable` here: a ViewModel is not a Compose type. The
+state types it exposes are annotated at their own declaration (`state.toml`).
+"""
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+[properties]
+state_flow = "val uiState: StateFlow<{Screen}UiState> - read-only, backed by a private MutableStateFlow that only the class writes"
+effects_flow = "val effects: Flow<{Screen}UiEffect> - the receive side of a private Channel(BUFFERED)"
+route_argument = "private val {id}: {IdType} - read once from SavedStateHandle with the top-level ARG_{ID} constant"
+observer_job = "private var observeJob: Job? - the one stream collector a Retry cancels before observing again"
+dependencies = "private val, one per injected dependency; a dependency the class does not use is deleted"
+visibility = "private for every mutable property; internal/public only for the two read-only flows"
+notes = """
+No `var` is public. A property that exposes a collection exposes it as
+`StateFlow<ImmutableList<...>>` or through the UiState, never as a mutable list. A `Flow` property is
+`stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), initial)` when it is derived from a
+surface stream and the screen needs a value before the first emission.
+"""
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "@Inject constructor"
+constructor_pattern = "one parameter per dependency, interfaces only"
+
+[[methods.common]]
+name = "onEvent"
+visibility = "internal"
+signature = "fun onEvent(event: {Screen}UiEvent)"
+description = "The single entry point for every user intent; an exhaustive when over the sealed UiEvent"
+
+[[methods.common]]
+name = "observe"
+visibility = "private"
+signature = "private fun observe()"
+description = """
+Cancels the previous collector, collects the surface's stream, keeps Loading until the first
+emission, maps the loaded value into the UiState variants, and maps a failure into Failed
+"""
+
+[[methods.common]]
+name = "submit"
+visibility = "private"
+signature = "private fun submit(action: {Action})"
+description = "Runs one surface call in viewModelScope, sets the busy flag, maps the Outcome and logs once"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "Hilt constructor injection"
+qualifiers = [
+    "@Dispatcher({Project}WearDispatchers.IO) private val ioDispatcher: CoroutineDispatcher - only for the app's own DataStore-free work; a surface call is main-safe and needs no dispatcher",
+]
+provided_in = ":wear:app/di/SdkModule provides every surface and {Project}Sdk.state; :wear:app/di/AppModule provides the dispatchers, Clock and Logger; :wear:core:preferences/di provides the preference port; :wear:core:data/di provides the snapshot store"
+forbidden = [
+    "the {Project}Sdk object",
+    "a Context, an Activity, a Fragment, a View or a NavController",
+    "a DataStore or a SharedPreferences",
+    "a use-case or repository wrapper around a surface",
+    "a model, a prompt or a provider SDK",
+]
+notes = """
+A surface is injected as its interface, never as its `Default*` class. The ViewModel never wraps a
+surface call in `withContext(Dispatchers.IO)`: the SDK's contract is main-safe. It never retries on
+its own either: `SdkError.retryable` drives the Retry affordance, and the surface owns backoff. A
+ViewModel that needs the snapshot injects `WearSnapshotStore`, never the writer.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = [
+    "kotlinx.coroutines.CancellationException",
+    "kotlinx.coroutines.CoroutineDispatcher",
+    "kotlinx.coroutines.Job",
+    "kotlinx.coroutines.channels.Channel",
+    "kotlinx.coroutines.flow.Flow",
+    "kotlinx.coroutines.flow.MutableStateFlow",
+    "kotlinx.coroutines.flow.SharingStarted",
+    "kotlinx.coroutines.flow.StateFlow",
+    "kotlinx.coroutines.flow.asStateFlow",
+    "kotlinx.coroutines.flow.catch",
+    "kotlinx.coroutines.flow.collect",
+    "kotlinx.coroutines.flow.combine",
+    "kotlinx.coroutines.flow.onEach",
+    "kotlinx.coroutines.flow.receiveAsFlow",
+    "kotlinx.coroutines.flow.stateIn",
+    "kotlinx.coroutines.flow.update",
+    "kotlinx.coroutines.launch",
+]
+first_party = [
+    "{project_package}.sdk.kernel.generated.ErrorCodes",
+    "{project_package}.sdk.kernel.models.types.identifiers.ApprovalId",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.lending.api.surface.Circulation",
+    "{project_package}.wear.core.common.dispatchers.Dispatcher",
+    "{project_package}.wear.core.common.dispatchers.{Project}WearDispatchers",
+    "{project_package}.wear.core.common.logging.LogEvents",
+    "{project_package}.wear.core.common.logging.Logger",
+    "{project_package}.wear.core.common.logging.WearLogField",
+    "{project_package}.wear.core.preferences.PreferencesRepository",
+    "{project_package}.wear.core.ui.mappers.ErrorMessageMapper",
+    "{project_package}.wear.core.ui.uimodels.UiText",
+    "{project_package}.wear.feature.{feature}.R",
+    "{project_package}.wear.feature.{feature}.presentation.mappers.{Feature}ErrorMessages",
+    "{project_package}.wear.feature.{feature}.presentation.navigation.ARG_{ID}",
+    "{project_package}.wear.feature.{feature}.presentation.state.keepingReviewFrom",
+    "{project_package}.wear.feature.{feature}.presentation.state.withReviewed",
+    "{project_package}.wear.feature.{feature}.presentation.state.withSubmitting",
+]
+external = [
+    "androidx.lifecycle.SavedStateHandle",
+    "androidx.lifecycle.ViewModel",
+    "androidx.lifecycle.viewModelScope",
+    "dagger.hilt.android.lifecycle.HiltViewModel",
+    "javax.inject.Inject",
+]
+forbidden = [
+    "android.content.Context",
+    "android.content.Intent",
+    "android.util.Log",
+]
+notes = "`androidx.compose.*` and `android.*` never appear: a ViewModel knows nothing about Compose or the platform."
+
+[imports.rules]
+surface = "import the surface interface only; its models come from the module's models package"
+kernel = "kernel ids, enums and primitives come from {project_package}.sdk.kernel.models.types.{identifiers,enums,primitives}; Outcome comes from {project_package}.sdk.kernel.models.types.results.Outcome"
+no_default_dispatcher = "Dispatchers.IO/Default/Main are named only in :wear:app/di/AppModule and :wear:core:testing"
+snapshot = "WearSnapshot and WearSnapshotStore come from {project_package}.wear.core.data.snapshot; the writer is never imported"
+
+[imports.ordering]
+groups = ["all"]
+grouping = "one lexicographic block"
+sort = "lexicographic"
+java_last = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/presentation/viewmodels.toml",
+    ".code-generation-config/stack/wear-app/design-rules/presentation/_presentation_layer_rules.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/patterns/sdk-access.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/patterns/unidirectional-data-flow.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/error-handling/error-propagation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/features/_template/presentation/viewmodels/"
+use_comment_structure = true
+elements = ["file", "class", "method", "inline-property"]
+class_sections = [
+    "Purpose (minimum 80 words)",
+    "UI State (minimum 30 words)",
+    "Events Handled (one entry per UiEvent)",
+    "Effects Emitted (one entry per UiEffect)",
+    "Surfaces Used (one entry per injected surface and port)",
+    "Flows & Lifecycle (stateIn, SavedStateHandle keys, process death)",
+    "Error Handling (which error codes reach the user as which UiText)",
+]
+method_sections = [
+    "Purpose (minimum 40 words)",
+    "Parameters (one entry per parameter)",
+    "Return Value (Unit or the flow it returns)",
+    "Threading (dispatcher, viewModelScope, main-safety)",
+]
+notes = """
+`Events Handled:` lists every variant of the sealed `{Screen}UiEvent`; a variant with no branch is a
+compile error from the exhaustive `when`, and the list is reviewed against that `when`.
+`Effects Emitted:` names the effect subtypes and where each is delivered. `Error Handling:` names
+the registry codes the screen can show (`UNAUTHENTICATED`, `TOKEN_EXPIRED`, `RATE_LIMITED`,
+`OFFLINE`, `RENEWAL_TIME_BOX_ENDED`) and the `UiText` each becomes. A ViewModel logs through
+`WearLogField` only; a test with `RecordingLogger` asserts the field set.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// android/wear/feature/renewals/src/main/kotlin/{project_package_path}/wear/feature/
+//   renewals/presentation/viewmodels/RenewalDetailViewModel.kt
+/*
+# Renewal Detail ViewModel
+The orchestration of one renewal screen. It reads the renewal from the Circulation surface, projects
+it into the one UiState variant its kind needs, runs the explicit sign-off or denial the member
+asked for, and emits the one-off effects the Route performs. It owns the review gate and the busy
+flag: a sign-off is accepted only for current, reviewed content of this approval, and a review
+survives a stream update only while the displayed fields are unchanged. It owns no business rule
+and no money arithmetic, both of which belong to the backend and the SDK.
+
+## Provides
+- `uiState: StateFlow<RenewalDetailUiState>`: the whole rendering input of the screen
+- `effects: Flow<RenewalDetailUiEffect>`: navigation and transient messages, delivered once
+- `onEvent(event)`: the screen's single intent entry point for every member action
+
+## Architecture Layer: Presentation
+Presentation, a Hilt ViewModel over the SDK's Circulation surface and the feature's mappers.
+
+## Bounded Context: renewals
+renewals, package {project_package}.wear.feature.renewals.presentation.viewmodels;
+this file's own declarations only.
+
+## Gradle Project
+:wear:feature:renewals
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Security Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.feature.renewals.presentation.viewmodels
+
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.wear.core.common.logging.LogEvents
+import {project_package}.wear.core.common.logging.Logger
+import {project_package}.wear.core.common.logging.WearLogField
+import {project_package}.wear.core.ui.mappers.ErrorMessageMapper
+import {project_package}.wear.core.ui.uimodels.UiText
+import {project_package}.wear.feature.renewals.R
+import {project_package}.wear.feature.renewals.presentation.mappers.RenewalErrorMessages
+import {project_package}.wear.feature.renewals.presentation.mappers.RenewalUiMapper
+import {project_package}.wear.feature.renewals.presentation.navigation.ARG_RENEWAL_ID
+import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiEffect
+import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiEvent
+import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiState
+import {project_package}.wear.feature.renewals.presentation.state.keepingReviewFrom
+import {project_package}.wear.feature.renewals.presentation.state.withReviewed
+import {project_package}.wear.feature.renewals.presentation.state.withSubmitting
+import javax.inject.Inject
+
+/** Milliseconds the state stays shared after the last collector leaves, surviving a rotation. */
+private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
+
+/**
+ * The renewal detail ViewModel.
+ *
+ * Purpose: Orchestrates one renewal: it observes the Circulation surface's pending approvals,
+ * projects the one approval the route names into a UiState, carries the member's review across an
+ * update only while the displayed fields are unchanged, and runs the one decision call the member
+ * asked for. A sign-off is refused unless the current state is reviewed Content for this approval,
+ * and the submitting guard keeps a second tap from starting a second call. It holds no business
+ * rule: the SDK decides whether a decision is allowed and returns the outcome.
+ *
+ * UI State: One `StateFlow<RenewalDetailUiState>`: Loading until the first emission, then
+ * Content, Empty or Failed; the submitting flag is combined into Content and the review gate lives
+ * in Content itself, so the Screen renders a single value.
+ *
+ * Events Handled:
+ * - `ReviewCompleted`: opens the review gate on the current content
+ * - `HoldConfirmed`: approves, only when the current content is reviewed
+ * - `DenyClicked`: denies the current approval while no other call runs
+ * - `RetryClicked`: restarts the observation of the pending approvals stream
+ *
+ * Effects Emitted:
+ * - `NavigateBack`: once, after the SDK accepted the approval or the denial
+ *
+ * Surfaces Used:
+ * - `Circulation.pendingApprovals`: the stream the detail is projected from
+ * - `Circulation.approveStep` and `denyStep`: the two decision calls on the approval
+ *
+ * Flows & Lifecycle: The observation runs in `viewModelScope` from `init` and is replaced on retry;
+ * the state is shared while subscribed and five seconds after, and the effects channel delivers
+ * each effect to exactly one collector.
+ *
+ * Error Handling: A failed decision is logged by registry code and mapped to a Failed state with
+ * the feature's text or the shared mapper's; a stream failure becomes a retryable Failed state.
+ *
+ * Threading: Main thread: `viewModelScope` runs on the main dispatcher, and the SDK's suspend
+ * calls are main-safe, so no dispatcher is injected.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
+ */
+@HiltViewModel
+internal class RenewalDetailViewModel
+    @Inject
+    constructor(
+        private val agent: Circulation,
+        private val mapper: RenewalUiMapper,
+        private val errorMessages: ErrorMessageMapper,
+        private val logger: Logger,
+        savedStateHandle: SavedStateHandle,
+    ) : ViewModel() {
+        /** The approval this screen shows, read once from the route's saved state handle. */
+        private val approvalId: ApprovalId =
+            ApprovalId(
+                checkNotNull(savedStateHandle[ARG_RENEWAL_ID]),
+            )
+
+        /** The mapped screen state before the submitting flag is combined into its content. */
+        private val contentState =
+            MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+
+        /** True while one approve or deny call is in flight; guards against a second call. */
+        private val submitting = MutableStateFlow(false)
+
+        /** The screen's one rendering input, with the submitting flag combined into Content. */
+        val uiState: StateFlow<RenewalDetailUiState> =
+            combine(contentState, submitting) {
+                state,
+                isSubmitting,
+                ->
+                state.withSubmitting(isSubmitting)
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = RenewalDetailUiState.Loading,
+            )
+
+        /** The buffered channel behind the one-off effects, so each is delivered exactly once. */
+        private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+
+        /** The one-off effects the route performs once each, such as navigating back. */
+        val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+
+        /** The running observation of the pending approvals stream, replaced on each retry. */
+        private var observeJob: Job? = null
+
+        init {
+            observe()
+        }
+
+        /**
+         * Handles one member action from the screen.
+         *
+         * Purpose: The screen's single intent entry point. Each event maps to exactly one private
+         * handler: a completed review opens the gate, a confirmed hold approves only reviewed
+         * content of this approval, a deny tap denies, and a retry restarts the observation. The
+         * `when` is exhaustive, so a new event fails the build until it has a handler.
+         *
+         * Parameters:
+         * - `event`: the member action the stateless screen reported through its callback
+         *
+         * Returns: Unit; results arrive through `uiState` and `effects`.
+         *
+         * State Changes: Opens the review gate, sets the submitting guard during a decision, or
+         * resets the state to Loading on retry.
+         *
+         * Threading: Main thread; a decision call runs in `viewModelScope`.
+         *
+         * Errors: A failed decision becomes a Failed state; nothing is thrown to the caller.
+         *
+         * Generics: None
+         *
+         * Created_on: 5th-Nov-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Security Lead
+         * Related_tickets: N/A
+         */
+        fun onEvent(event: RenewalDetailUiEvent) {
+            when (event) {
+                RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
+                RenewalDetailUiEvent.HoldConfirmed -> confirm()
+                RenewalDetailUiEvent.DenyClicked -> deny()
+                RenewalDetailUiEvent.RetryClicked -> observe()
+            }
+        }
+
+        /** Opens the review gate on the current content; any other state is left unchanged. */
+        private fun markReviewed() {
+            contentState.update { state -> state.withReviewed() }
+        }
+
+        /** Approves only reviewed content of this approval, and only while no call is running. */
+        private fun confirm() {
+            val current = contentState.value
+            if (current !is RenewalDetailUiState.Content ||
+                current.approvalId != approvalId ||
+                !current.reviewed
+            ) {
+                return
+            }
+            if (!submitting.compareAndSet(expect = false, update = true)) return
+            viewModelScope.launch {
+                try {
+                    when (val result = agent.approveStep(approvalId)) {
+                        is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+                        is Outcome.Err -> {
+                            logger.warn(
+                                event = LogEvents.APPROVAL_DECISION_FAILED,
+                                WearLogField.ErrorCode(result.error.code),
+                            )
+                            contentState.value =
+                                RenewalDetailUiState.Failed(
+                                    message =
+                                        RenewalErrorMessages.map(result.error)
+                                            ?: errorMessages.map(result.error),
+                                    retryable = result.error.retryable,
+                                )
+                        }
+                    }
+                } finally {
+                    submitting.value = false
+                }
+            }
+        }
+
+        /** Denies the current approval's content while no other decision call is running. */
+        private fun deny() {
+            val current = contentState.value
+            if (current !is RenewalDetailUiState.Content || current.approvalId != approvalId) return
+            if (!submitting.compareAndSet(expect = false, update = true)) return
+            viewModelScope.launch {
+                try {
+                    when (val result = agent.denyStep(approvalId)) {
+                        is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+                        is Outcome.Err -> {
+                            logger.warn(
+                                event = LogEvents.APPROVAL_DECISION_FAILED,
+                                WearLogField.ErrorCode(result.error.code),
+                            )
+                            contentState.value =
+                                RenewalDetailUiState.Failed(
+                                    message =
+                                        RenewalErrorMessages.map(result.error)
+                                            ?: errorMessages.map(result.error),
+                                    retryable = result.error.retryable,
+                                )
+                        }
+                    }
+                } finally {
+                    submitting.value = false
+                }
+            }
+        }
+
+        /** Restarts the approvals observation, keeping a review only for unchanged fields. */
+        private fun observe() {
+            observeJob?.cancel()
+            contentState.value = RenewalDetailUiState.Loading
+            observeJob =
+                viewModelScope.launch {
+                    agent.pendingApprovals
+                        .onEach { renewals ->
+                            val mapped = mapper.toState(renewals, approvalId)
+                            contentState.update { previous -> mapped.keepingReviewFrom(previous) }
+                        }.catch { failure ->
+                            if (failure is CancellationException) throw failure
+                            logger.warn(
+                                event = LogEvents.APPROVAL_STREAM_FAILED,
+                                WearLogField.ErrorCode(ErrorCodes.INTERNAL),
+                            )
+                            contentState.value =
+                                RenewalDetailUiState.Failed(
+                                    message = UiText.Resource(R.string.renewals_error_unknown),
+                                    retryable = true,
+                                )
+                        }.collect()
+                }
+        }
+    }
+"""

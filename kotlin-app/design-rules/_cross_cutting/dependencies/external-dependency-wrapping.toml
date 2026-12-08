@@ -1,0 +1,174 @@
+# ============================================================
+# CROSS-CUTTING RULE: External-Dependency Wrapping ("dependency firewall")
+# ============================================================
+# Applies to: every module and every third-party library of the app build.
+# This is the authoritative rule for how a library enters the codebase. It composes with (and
+# tightens) external-libraries.toml, external-dependencies.toml and layer-dependencies.toml.
+# Source: kotlin-app.md §5.1-§5.4, §2.6; _cross_target organization/monorepo-layout.toml
+# [forbidden_edges], organization/cross-workspace-owners.toml.
+
+[metadata]
+rule_id = "external-dependency-wrapping"
+layer = "cross_cutting"
+category = "dependencies"
+severity = "error"
+applies_to = ["feature_presentation", "core", "composition_root", "baselineprofile"]
+version = "1.0.0"
+
+[rule]
+name = "Dependency firewall: every third-party library has one owner module"
+description = """
+No first-party module imports a third-party library that an owner module has not declared. One
+library, one owner module: the owner declares it in its build.gradle.kts through the version
+catalog and is the only module whose sources may import it. Every other module depends on the
+owner's first-party surface, never on the library. Two classes of library are declared by a
+convention plugin instead (a "plugin" library) because no Compose module can be written without
+it: those are named in external-libraries.toml [owners] and are importable wherever that file's
+row says. The kotlin-sdk is first-party and needs no owner.
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "The only build.gradle.kts entry for a library and the only import of it outside a plugin-declared library live in that library's owner module (or in the one file its owner row names)."
+scope = "Every third-party library the app uses: compose, material3, material-icons-core, lifecycle, navigation, hilt, datastore, browser, appcompat, activity-compose, biometric, media3, the test libraries and any future library."
+one_owner_per_concern = "One owner per concern, not per artifact: :core:ui owns androidx.browser for both launchers, not one owner per launcher."
+new_library_rule = "The moment a module needs a new library, it enters through its owner: either an existing owner declares it (and its row in external-libraries.toml names the new importable site) or a catalog row and a new owner row are added by PR. Never an ad-hoc dependency in a feature."
+imports_not_dependencies = "This forbids naming the library in a module's build file and importing it in a module outside its owner. The dependency still exists in the resolved graph, transitively."
+plugin_libraries = "compose, lifecycle, hilt, navigation, serialization, kotlinx-coroutines, kotlinx-collections-immutable and the test libraries are declared by a {project}.app.* plugin; they are importable in the module kinds the plugin applies, which is what makes a Compose module writable."
+
+# ============================================================
+# THE OWNERS
+# ============================================================
+
+[owners]
+note = "The full row set (library, purpose, owner, importable_in) is external-libraries.toml [owners]; this table states the wrapping shape only."
+shape = "An owner is a module with a purpose, not a leaf facade crate: :core:designsystem (the visual language and the icon facade), :core:ui (product-level shared UI and the four launchers), :core:common (dispatchers, Logger, AppLogField), :core:preferences (the preference port, DataStore, Hilt modules), :feature:renewals (androidx.biometric), :feature:receipts (media3-exoplayer), :app (splash, profileinstaller) and :baselineprofile (macrobenchmark)."
+facade = "The owner exposes only the declared surface to its consumers: {Project}Theme and its tokens, {Project}Icons, {Project}Button and the base components; UiText, ErrorMessageMapper, MoneyFormatter, LoanStatusBadge, PromotedTitle, UpdateRequiredScreen, the four launchers, PermissionStep, SecureScreen; the @Dispatcher qualifier and Logger; PreferencesRepository; rememberDeviceCredentialGate; rememberRecordingPlayerState."
+no_undeclared_helper = "A consumer calls only a declared surface. An owner that needs a new export adds it to external-libraries.toml [owners] and to the owner's public API first; nobody calls an internal helper through a friend path."
+tiers = "Kotlin has no proc-macro tier: there is tier 1 only, a module that re-exports or wraps the library behind a first-party name. A tier-2 derive or a tier-3 macro is not available and is never invented."
+
+# ============================================================
+# THE SDK IS FIRST-PARTY
+# ============================================================
+
+[sdk_rule]
+rule = "kotlin-sdk is first-party and is treated like a shared application layer, not like a third-party library: it needs no owner facade."
+importable = ":sdk:runtime from presentation (surfaces only as ViewModel constructor types), from :core:ui (types), from :core:testing (fixtures) and from :app (four sanctioned uses); :sdk:kernel from everywhere; :sdk:testing-android in test source sets only, through :core:testing."
+not_owned = "The app never wraps a surface in a repository, a use case or a mapper of its own (D4): the SDK's public models are the app's read models, and its Outcome is the app's result type."
+narrower = "Exactly :sdk:runtime and (from :core:common) :sdk:kernel are declared; every other :sdk:* project is forbidden as a dependency (L-21, L-50)."
+
+# ============================================================
+# WHY ONE OWNER
+# ============================================================
+
+[why]
+swap_seam = "A library swap is one module's change: media3 for another player touches RecordingPlayerState, not the feature's screens."
+version_seam = "One catalog accessor per library: a version bump is one line in the shared catalog, not a search."
+review_seam = "A new library is one reviewed owner row; a feature cannot add a transitive surprise."
+boundary = "Gradle enforces it mechanically: a module that does not declare a library cannot import it, and a module that adds an undeclared one fails the dependency review."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+gradle = "A module's build.gradle.kts declares only its allowed projects and libraries; a module that does not declare one cannot import it (the compiler and the IDE resolve nothing)."
+konsist = "the FirewallTest scans the imports of every module against external-libraries.toml [owners]; the SdkAccessTest scans the :sdk:* edge; both run in :app's architecture tests."
+boundaries = "scripts/check_boundaries.sh reads the Gradle project dependencies and the :sdk:* rule; `just check-boundaries` is the mechanical verdict."
+compliance_scan = "For every module outside an owner, grep its sources for an import of the library's package; any hit is a violation. For every build.gradle.kts, every dependency line is a libs. accessor whose owner row names the module."
+catalog_review = "A new library without a catalog row and an owner row is a violation even when it compiles: the dependency review rejects it."
+exception = "No exception exists for a 'small' library, a debug-only library or a preview-only library: a debug tool is still dependencies { debugImplementation(...) } in :app, and a preview helper lives in :core:designsystem."
+
+# ============================================================
+# QUICK CHECKLIST
+# ============================================================
+
+[quick_check]
+check = """
+□ Does this module's build.gradle.kts name a library (directly or through an owner)?
+□ If yes: is this the library's owner module, or a site its owner row names?
+    - No  -> VIOLATION. Go through the owner's first-party surface.
+    - Yes -> OK: this is the sanctioned import.
+□ Is the library declared by a convention plugin (a plugin library)? Then the module kind may import it.
+□ Adding a library? Add the catalog row and the owner row first; never in a feature.
+□ Does the owner expose the surface this call needs? If not, add it to the owner first.
+□ Is this an :sdk:* project? Only :sdk:runtime, :sdk:kernel from :core:common, :sdk:testing-android in tests.
+□ Does the app wrap an SDK surface in a repository or a use case? It must not (D4).
+□ Did `just check-boundaries` and the Konsist FirewallTest pass?
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_adding_a_dependency = """
+1. Identify the concern the library serves; find its owner row in external-libraries.toml.
+2. If an owner exists and this module is named in importable_in, use the owner's surface and stop.
+3. If the owner exists but this module is not named, ask whether the concern belongs in the owner;
+   a new import site is an owner-row change, reviewed with the code.
+4. If no owner exists, add a catalog row (by PR to the shared file) and an owner row, and have the
+   owner declare it. Never add it to a feature's build file.
+5. If the library is declared by a {project}.app.* plugin, do not declare it again.
+6. Never wrap an SDK surface in a repository, use case or app-side model (D4, D5).
+7. Run the Konsist FirewallTest and `just check-boundaries` before the compliance prompts.
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// :core:ui owns androidx.browser; only its two launchers import it.
+// android/core/ui/build.gradle.kts
+dependencies {
+    implementation(libs.androidx.browser)
+}
+
+// android/core/ui/src/main/kotlin/.../components/CheckoutLauncher.kt
+import androidx.browser.customtabs.CustomTabsIntent   // allowed: this is the owner's file
+
+// android/feature/renewals/.../screens/RenewalDetailRoute.kt
+// import androidx.browser.customtabs.CustomTabsIntent   // VIOLATION: the feature is not the owner
+import {project_package}.core.ui.components.rememberCheckoutLauncher
+
+@Composable
+internal fun RenewalDetailRoute(
+    approvalId: ApprovalId,
+    onNavigateBack: () -> Unit,
+    onNavigateToLoan: (LoanId) -> Unit,
+    viewModel: RenewalDetailViewModel = hiltViewModel<
+        RenewalDetailViewModel,
+        RenewalDetailViewModel.Factory,
+    > { factory ->
+        factory.create(approvalId.value)
+    },
+) {
+    val launcher = rememberCheckoutLauncher()          // the owner's facade
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    RenewalDetailScreen(
+        uiState = state,
+        onEvent = viewModel::onEvent,
+        onNavigateToLoan = onNavigateToLoan,
+    )
+}
+
+// A catalogue row and its owner row travel together (the catalog file is _cross_target's):
+// [libraries]
+// androidx-browser = { module = "androidx.browser:browser", version.ref = "browser" }
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]

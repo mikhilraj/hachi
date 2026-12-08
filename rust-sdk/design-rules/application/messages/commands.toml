@@ -1,0 +1,125 @@
+# ============================================================
+# DESIGN RULE: Commands
+# ============================================================
+# Path: crates/{module}/application/src/messages/commands/
+# Shared path: crates/shared/{module}/application/src/messages/commands/
+
+[metadata]
+rule_id = "commands"
+layer = "application"
+category = "messages"
+subcategory = "commands"
+applies_to = "application"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Commands"
+description = """
+A command is an immutable request to change device state, named in the imperative and handled by
+exactly one handler. The SDK's commands are the host's and the backend's intents: start a run,
+execute one step, decide an approval, answer a question, push a notification or an audio frame,
+start or stop a recording, create or cancel a task, send a message, grant or withdraw consent,
+log in, top up, request the data-protection rights, classify a notification, record a transaction, screen a
+call, set a usage limit or a focus schedule. The device-step pair is `ExecuteDeviceStepCommand`
+(the typed instruction plus its budget, route and deadline) and `CancelDeviceStepCommand` (a
+superseded or cancelled step). There is no `RecordRouteCommand`: the device stores received routes
+only, and the local recording path is removed.
+"""
+
+[cross_cutting]
+inherit_from = ["../_application_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/validation/input-validation.toml",
+    "../../_cross_cutting/security/consent-gating.toml",
+]
+
+# ============================================================
+# COMMAND-SPECIFIC RULES
+# ============================================================
+
+[command_rules]
+imperative_naming = "StartRunCommand, DraftReplyCommand, SetUsageLimitCommand; the type ends in Command and the file is {command_name}_command.rs"
+represents_intent = "The request to change state, not the change; the aggregate and the handler do the change"
+immutable = "A command is immutable once built; fields are pub and no method mutates them"
+validation_separate = "The validator checks shape and format, the aggregate checks the business rule; a command carries no rule"
+command_set = "StartRunCommand, ExecuteDeviceStepCommand, CancelDeviceStepCommand, ExecuteStepCommand, DecideApprovalCommand, AnswerUserCommand, CancelRunCommand, PushNotificationCommand, RenderGridCommand, EnqueueUploadCommand, RememberFactCommand, PushAudioFramesCommand, StartRecordingCommand, StopRecordingCommand, SetConnectivityCommand, WipeStoreCommand, CreateLoanCommand, CancelLoanCommand, SendMessageCommand, GrantConsentCommand, WithdrawConsentCommand, LoginCommand, VerifyOtpCommand, SetLanguageCommand, TopUpCommand, HandshakeCommand, RequestDataExportCommand, RequestDataErasureCommand, ClassifyNotificationCommand, RecordTransactionCommand, DismissLendingItemCommand, DraftReplyCommand, ReleaseReplyBindingCommand, DismissFineAlertCommand, ScreenCallCommand, BlockNumberCommand, AllowNumberCommand, PushUsageEventCommand, SetUsageLimitCommand, SetFocusScheduleCommand"
+device_step = """
+ExecuteDeviceStepCommand carries the step binding (task_id, plan_id, step_id, attempt), the typed
+instruction, the optional verified-route candidate, the budget and the deadline; the handler
+re-checks consent and admission and hands it to ExecuteDeviceStepApplicationService. It carries no
+goal and no plan, because the device never plans. CancelDeviceStepCommand carries the same binding
+and only ends the step at its next loop iteration. ExecuteStepCommand stays the inner loop's
+one-iteration message.
+"""
+route_receive = "There is no RecordRouteCommand and no local route-learning command: a route arrives only inside DeviceStepRequested, is verified by RouteVerifier and stored as ReceivedRoute for that step. A command that would record, extend or share a route is a violation"
+verify_otp = """
+VerifyOtpCommand { phone_number: PhoneNumber, otp: String } carries the phone number and the code,
+matching the wire's VerifyOtpRequest { phone_number, otp }; it carries no challenge id, because the
+wire returns none and the code is verified against the phone number. `login` returns
+LoginRecord { otp_expires_at_ms: i64, resend_after_ms: u32, correlation_id }.
+"""
+set_language = """
+SetLanguageCommand { tag: LanguageTag } carries the agent language the user chose. The handler
+validates it against the cached handshake's supported_languages once that answer is known and saves
+it through LanguagePreferenceRepository, whose one encrypted-store row is the default task
+language; CoreConfigRecord.language_tag is only the first-run default, used when no row exists.
+"""
+one_decide_approval = "DecideApprovalCommand carries the approval id and the [api] ApprovalDecision; approve_step builds it with Approved and deny_step with Denied, so one message decides every approval and LoanApi has no decide_approval"
+optional_loan_id = "SendMessageCommand carries text and an optional LoanId; ListMessagesQuery carries the same optional id"
+idempotency_not_a_field = "A command does not carry an IdempotencyKey: the handler that issues the POST mints one through IdFactory once per logical operation and the offline queue keeps it across retries (D14)"
+sharing_purpose = "A command gated by consent names its purpose in the handler, not as a command field: PushNotificationCommand is gated on MemberCardScan, DraftReplyCommand and StartRunCommand on LoanHistory, PushAudioFramesCommand on the app's recording purpose, ScreenCallCommand on the app's screening purpose, RecordTransactionCommand on the app's transaction-tracking purpose, and PushUsageEventCommand, SetUsageLimitCommand and SetFocusScheduleCommand on the app's usage-access purpose. The core checks the gate before it stores anything and answers ConsentRequired without the grant; RemoveUsageLimitCommand, RemoveFocusScheduleCommand, ListReadingLogRulesQuery and GetReadingLogSummaryQuery stay allowed because removing or reading stored data collects nothing new. The product's command-to-purpose gates are product/contracts/rust-sdk-consent.toml [gates]"
+no_wire_types = "No shared-api-presentation or shared-api-infrastructure type in a command; the gateway adapter maps the command to its request DTO"
+no_model = "No command names a model, prompt or provider"
+
+[vs_events]
+command = "Imperative, future, can fail"
+event = "Past tense, already happened, cannot fail"
+
+[quick_check]
+check = """
+✅ Named in the imperative and suffixed Command?
+✅ Immutable, with public fields and no setter?
+✅ Does it carry no business rule and no idempotency key?
+✅ Is one DecideApprovalCommand the only approval message?
+✅ Is a consent-gated command's purpose named in its handler?
+✅ No wire type and no model name?
+"""
+
+[example]
+code = """
+// crates/lending/application/src/messages/commands/draft_reply_command.rs
+use shared_common_domain::models::types::identifiers::LendingItemId;
+
+/// Starts LD-10's reply draft for one lending desk item. Online-only: the handler creates the
+/// DraftNotice task through LoanGateway::create_task and then binds the item's NotificationKey
+/// to the returned task id. An Otp item is refused with Validation.
+#[derive(Debug, Clone)]
+pub struct DraftReplyCommand {
+    pub item_id: LendingItemId,
+}
+
+// crates/circulation/application/src/messages/commands/send_message_command.rs
+use shared_kernel_domain::LoanId;
+
+#[derive(Clone)]
+pub struct SendMessageCommand {
+    pub text: String,
+    pub loan_id: Option<LoanId>,
+}
+
+impl std::fmt::Debug for SendMessageCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendMessageCommand")
+            .field("text", &"<redacted>")
+            .field("loan_id", &self.loan_id)
+            .finish()
+    }
+}
+"""
+
+[anti_patterns]
+command_is_query = "❌ GetRunCommand for a read -> ✅ GetRunStatusQuery, a query"
+setter = "❌ fn set_goal(&mut self, ..) -> ✅ build the command once"
+rule = "❌ fn is_within_budget(&self) -> bool -> ✅ the handler and StepBudget decide"
+idempotency = "❌ pub idempotency_key: IdempotencyKey -> ✅ the handler mints it, the queue keeps it"

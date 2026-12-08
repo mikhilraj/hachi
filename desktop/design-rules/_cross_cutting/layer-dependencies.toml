@@ -1,0 +1,204 @@
+# ============================================================
+# CROSS-CUTTING RULE: Layer dependencies
+# ============================================================
+# Applies to: src-tauri/ (composition root), crates/shell/{domain,application,infrastructure,presentation}/,
+# and crates/shared/{capability}/{layer}/.
+# Source: desktop.md section 3, section 4, section 7.2; S-65, S-66; principle P1 and P11.
+# Cargo itself enforces every 4-layer edge across separate crates under desktop/crates/, backed by
+# scripts/check_boundaries.sh and cargo xtask check.
+
+[metadata]
+rule_id = "layer-dependencies"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["app", "application", "commands", "core", "platform", "ipc", "build"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "Strict Cargo-enforced 4-layer Hexagonal DDD: presentation -> application -> domain <- infrastructure (S-66)"
+description = """
+src-tauri/ (app/) is the pure composition root outside crates/ and the only builder. Every non-wiring
+module lives in a strict 4-layer crate under desktop/crates/:
+- crates/shell/domain/ (shell-domain): CorePort (incl. expected_abi_version), TrayPort, EventSink, LogSink, CoreError, CoreEvent, pure port inputs/outcomes (ZERO serde, ZERO ipc, ZERO tauri).
+- crates/shell/application/ (shell-application): AppState, ShellError, orchestration and DTO re-exports (ZERO serde, ZERO infrastructure, ZERO tauri).
+- crates/shell/infrastructure/ (shell-infrastructure): core/ (CabiCore, CoreHandle, callbacks, events, json via shared-json-infrastructure) and platform/ (OS adapters via shared-platform-infrastructure) (ZERO ipc, ZERO presentation).
+- crates/shell/presentation/ (shell-presentation): ipc/ (JSON wire DTOs via shared-json-presentation) and commands/ (#[shared_tauri_presentation::tauri::command] handlers calling shell_application::AppState) (ZERO shell-domain, ZERO shell-infrastructure, ZERO app/).
+Cargo and scripts/check_boundaries.sh mechanically enforce every edge with ZERO exceptions.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# THE LAYERS
+# ============================================================
+
+[layers]
+app = "composition root (src-tauri/, outside crates/): run(), the builder, ProcessGuards, the window, TauriTrayAdapter, TauriEventSink, ipc_event_from_core, ShellLogSink, the lifecycle"
+shell_domain = "crates/shell/domain/ (shell-domain): CorePort, TrayPort, EventSink, LogSink, CoreError, CoreEvent, CoreNoticeKind, pure port inputs/outcomes (zero serde)"
+shell_application = "crates/shell/application/ (shell-application): AppState (private fields + orchestration methods), ShellError, and pure domain re-exports (zero serde, zero infrastructure)"
+commands = "crates/shell/presentation/src/commands/ (shell-presentation): one #[shared_tauri_presentation::tauri::command] per use case, From<*Request> for *Input, From<*Outcome> for *Response and From<ShellError> for IpcError"
+core = "crates/shell/infrastructure/src/core/ (shell-infrastructure): CabiCore, CoreHandle, CallbackSink, EventPump, json codec (zero ipc)"
+platform = "crates/shell/infrastructure/src/platform/ (shell-infrastructure): Windows and Linux OS adapters implementing shared-platform-domain traits"
+ipc = "crates/shell/presentation/src/ipc/ (shell-presentation): command/event names (including EVENT_NAME), wire DTOs, Envelope<T>, ErrorPayload and validate() ONLY (pure shared-json-presentation + std; zero shell-application or core imports)"
+capabilities = "crates/shared/{tauri/{presentation,infrastructure},json/{presentation,infrastructure},platform/{domain,infrastructure},logging/{domain,application,infrastructure}}: strict 4-layer DDD capability crates (S-65)"
+
+[allowed_edges]
+app = ["shell-domain", "shell-application", "shell-infrastructure", "shell-presentation", "shared-tauri-presentation", "shared-tauri-infrastructure", "shared-logging-domain", "shared-platform-domain"]
+shell_domain = ["thiserror", "shared-platform-domain", "shared-logging-domain"]
+shell_application = ["thiserror", "shell-domain", "shared-platform-domain", "shared-logging-domain", "shared-logging-application"]
+commands = ["shell-application (AppState, ShellError, re-exported inputs/outcomes/errors)", "ipc (same-crate sibling in shell-presentation)", "shared-tauri-presentation (the command macro, State)", "shared-json-presentation", "shared-logging-application"]
+core = ["shell-domain", "shared-json-infrastructure", "shared-tauri-infrastructure (async_runtime, oneshot, timeout, Mutex only)", "shared-logging-domain", "the {project}-core crate's public cabi re-export (NEVER ipc)"]
+platform = ["shared-platform-domain", "shared-platform-infrastructure", "shared-logging-domain", "shared-logging-infrastructure"]
+ipc = ["shared-json-presentation (pure wire DTOs + std only; From conversions live in commands/ and composition_root)"]
+capabilities = "strict non-skipping layer edges (presentation -> application -> domain <- infrastructure); domain names std + thiserror only; infrastructure names its domain ports + wrapped external crates only; presentation never imports infrastructure and infrastructure never imports presentation (S-65, S-66)"
+
+[forbidden_edges]
+app_to_abi = "app names no {c_prefix}_* symbol and no extern block; it holds Arc<dyn CorePort> inside AppState and Arc<CoreHandle> inside ProcessGuards"
+commands_to_abi = "commands names no {c_prefix}_* symbol; it calls typed methods on shell_application::AppState"
+commands_to_os = "commands names no windows, zbus, keyring, zeroize, getrandom, std::fs, shared-platform-domain or shared-platform-infrastructure"
+commands_to_infra = "commands (shell-presentation) names NO *-domain crate and NO *-infrastructure crate (no shell-domain, shell-infrastructure, core::adapter::EXPECTED_ABI_VERSION, shared-*-infrastructure) and NEVER imports app/ (S-65, S-66)"
+core_to_ipc = "core (shell-infrastructure) NEVER imports ipc or shell-presentation (zero infrastructure -> presentation edge; core decodes C-ABI JSON into shell-domain outcomes/CoreEvent only; S-66)"
+core_to_tauri = "core names no tauri type and never imports shared-tauri-presentation; the runtime handle comes from shared-tauri-infrastructure"
+core_to_platform = "core names no OS adapter; the only permitted same-crate type from platform/ is KeyBytes passed into CabiConfig::new so the key zeroizes on drop"
+platform_to_core = "platform names no CorePort, no CoreError and no {c_prefix}_* symbol"
+ipc_to_any = "ipc (shell-presentation) names no tauri, shell-domain, shell-application, shell-infrastructure, OS type or *-infrastructure crate; it imports shared-json-presentation and std only and has no behavior beyond validate() (S-66)"
+layer_to_app = "no layer imports app/; the arrow points inward"
+flat_crates = "no flat crate under crates/ whose directory does not end in /{domain,application,infrastructure,presentation} (S-65)"
+second_serde = "only shared-json-presentation and shared-json-infrastructure name serde or serde_json"
+
+[allowed_crates]
+app = ["shared_tauri_presentation", "shared_tauri_infrastructure", "shared_logging_domain", "shared_platform_domain"]
+commands = ["shared_tauri_presentation", "shared_json_presentation", "shared_logging_application (a log line only)"]
+core = ["shared_tauri_infrastructure::async_runtime", "shared_tauri_infrastructure::oneshot", "shared_tauri_infrastructure::timeout", "shared_tauri_infrastructure::Mutex", "shared_json_infrastructure", "shared_logging_domain (LogLevel, ShellLogLine)", "{project}_core::cabi (the public C ABI re-export)"]
+platform = ["shared_platform_domain", "shared_platform_infrastructure", "shared_logging_domain", "shared_logging_infrastructure"]
+ipc = ["shared_json_presentation"]
+capabilities = "its own domain ports + wrapped crate only; presentation never imports infrastructure"
+
+[layer_edge]
+rule = "a Rust use path and a trait-object bound are the edge; a function call through a trait is the allowed shape"
+check = "cargo xtask check resolves every use path to its layer and compares it with [allowed_edges]"
+exception = "NONE (S-66): every layer is its own Cargo crate under crates/shell/{domain,application,infrastructure,presentation}/ and crates/shared/{capability}/{layer}/, so Cargo and scripts/check_boundaries.sh mechanically enforce every edge"
+test = "an architecture test in tests/main.rs resolves the use paths and fails one outside [allowed_edges]"
+
+[dependency_firewall]
+owner = "every crate under crates/ ends in /{domain,application,infrastructure,presentation} (S-65), and an external crate is named only inside its designated capability layer crate under crates/shared/"
+facade = "a layer imports shared_{capability}_{layer} matching its own layer, never the wrapped crate"
+pin = "one exact pin in desktop/Cargo.toml [workspace.dependencies]"
+registry = "desktop/dependency-owners.toml is read by cargo xtask check"
+named_exceptions = "thiserror in every crate; tauri-build in src-tauri's build script only; tauri = { workspace = true } in src-tauri/Cargo.toml ONLY as a named macro-resolution dependency for generate_handler![] (zero direct `use tauri::` in Rust source)"
+tauri = "under desktop/crates/, tauri is named by shared-tauri-presentation only; commands pass `root = \"shared_tauri_presentation::tauri\"` and all Rust source files import shared_tauri_presentation"
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+xtask = "cargo xtask check walks every .rs file, resolves each use path to a layer or an owner and fails an edge outside the table"
+clippy = "cargo clippy --workspace --all-targets -- -D warnings"
+test = "an architecture test in tests/main.rs asserts the same table over the parsed use paths"
+review = "a new edge changes this table first, in the same change, with its reason"
+
+[quick_check]
+question = "Am I importing from the right layer?"
+check = """
+✅ app (src-tauri composition root) wires shell-{domain,application,infrastructure,presentation} and capability crates
+✅ shell-domain imports thiserror, shared-platform-domain and shared-logging-domain only (zero serde, zero ipc)
+✅ shell-application imports shell-domain, shared-platform-domain and shared-logging-{domain,application} only (zero serde, zero infrastructure)
+✅ shell-presentation (commands/ + ipc/) imports shell-application, shared-tauri-presentation, shared-json-presentation and shared-logging-application only (NEVER shell-domain, NEVER shell-infrastructure, NEVER app/)
+✅ shell-infrastructure (core/ + platform/) imports shell-domain, shared-{json,tauri,platform,logging}-infrastructure, shared-platform-domain, shared-logging-domain and {project}-core::cabi only (NEVER shell-application, NEVER ipc, NEVER shared-*-presentation)
+✅ every crate under crates/ ends in /{domain,application,infrastructure,presentation} (S-65)
+❌ app or commands naming a {c_prefix}_* symbol
+❌ core naming a tauri type, shared-tauri-presentation, ipc, or platform OS adapters (except KeyBytes for CabiConfig), or platform naming core
+❌ ipc naming tauri, core, platform, an OS crate or *-infrastructure
+❌ a layer importing app/, or a flat non-layered crate under crates/
+"""
+
+[example]
+code = '''
+// crates/shell/presentation/src/commands/loans.rs: ✅ presentation -> application and same-crate
+// ipc.
+use crate::ipc::commands::{LoanListRequest, LoanListResponse};
+use shell_application::AppState;
+
+// crates/shell/presentation/src/commands/loans.rs: ❌ a command names the ABI symbol or
+// core::adapter.
+unsafe { {c_prefix}_core_list_tasks(handle, request, out) };
+
+// crates/shell/infrastructure/src/core/adapter.rs: ✅ infrastructure -> domain and
+// shared-json-infrastructure (NEVER ipc).
+use shared_json_infrastructure::from_str;
+use shell_domain::port::CoreEvent;
+
+// crates/shell/infrastructure/src/core/adapter.rs: ❌ core names a tauri type.
+use tauri::AppHandle;
+
+// crates/shell/presentation/src/ipc/events.rs: ✅ ipc -> shared-json-presentation only.
+use shared_json_presentation::{Deserialize, Serialize};
+
+// crates/shell/presentation/src/ipc/events.rs: ❌ ipc names the core or the OS.
+use shell_domain::port::CoreEvent;
+use windows::Win32::Foundation::HANDLE;
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 and section 4",
+  "folder-structures/workspace.toml and folder-structures/dependency_owner.toml",
+  "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml",
+]
+do = [
+  "put a new file in its layer and category",
+  "call a lower layer through its port or facade",
+  "put shared port inputs/outcomes/events in shell-domain (re-exported by shell-application); never let shell-infrastructure import ipc/",
+]
+never = [
+  "name an extern \"C\" block or callback trampoline outside core/adapter.rs and core/callbacks.rs, or any {c_prefix}_* opaque type/constant outside crates/shell/infrastructure/src/core/",
+  "write a direct `use tauri::` import outside shared-tauri-presentation (app and commands reach Tauri strictly through shared_tauri_presentation::tauri)",
+  "import an OS crate outside shared-platform-infrastructure",
+  "let ipc name a core, shell-application or platform type",
+]
+
+# ============================================================
+# THE EDGE IN DETAIL
+# ============================================================
+# One row per allowed edge: what crosses and why. A use path that does not fit a row is a finding,
+# not a judgement call.
+
+[layer_matrix]
+app_to_commands = "the generate_handler! list names the command functions; no command body is called directly"
+app_to_application = "run() constructs shell_application::AppState::new(...) once and calls state.shutdown_core() and state.log().flush() on exit"
+app_to_core = "run() builds CabiCore and keeps Arc<CoreHandle> inside composition-root ProcessGuards; app never names a {c_prefix}_* symbol"
+app_to_platform = "run() selects the platform adapters, passes pure domain ports to AppState::new(...) and holds SingleInstanceGuard inside ProcessGuards"
+app_to_ipc = "TauriEventSink maps CoreEvent -> ipc::events::Event via ipc_event_from_core and emits on ipc::events::EVENT_NAME; setup emits HelloPayload"
+commands_to_application = "a command receives State<'_, AppState>, calls typed orchestration methods on AppState (never state.core) and maps ShellError -> IpcError"
+commands_to_ipc = "the request/response types, command name constants and From<*Request> for *Input / From<*Outcome> for *Response conversions live in commands/ so ipc/ stays pure"
+core_to_domain = "core (shell-infrastructure) decodes C-ABI JSON into shell_domain::port::CoreOutcome and shell_domain::port::CoreEvent; composition_root converts CoreEvent -> ipc::Event (ZERO core -> ipc edge; S-66)"
+core_to_shared_json = "shared-json-infrastructure is the C ABI JSON codec gate"
+core_to_shared_tauri = "shared-tauri-infrastructure provides async_runtime, oneshot, timeout and Mutex only"
+core_to_core_cabi = "the root package's public cabi re-export; the adapter, handle, callbacks and json name the opaque types and status constants, never a private Rust API"
+platform_to_shared_platform = "ports from shared-platform-domain and Windows/Linux adapters + zeroize_bytes + random_uuid_v4 from shared-platform-infrastructure"
+platform_to_shared_logging = "ShellLog, LogField, LogLevel and ShellLogLine from shared-logging-domain; init_log from shared-logging-infrastructure"
+ipc_to_shared_json = "shared-json-presentation Serialize and Deserialize derives only"
+owner_to_wrapped = "the one external crate the capability layer wraps; nothing else"
+
+[edge_cases]
+app_to_platform = "allowed: app selects the platform adapters once in run(), passes pure domain ports into AppState::new(...) and holds ProcessGuards; commands never import platform"
+commands_to_application = "commands reach core and tray effects strictly through typed AppState methods; no command touches CorePort, TrayPort or shared-platform-* directly"
+core_to_shared_tauri = "only shared-tauri-infrastructure's async_runtime, oneshot, timeout and Mutex; a window, AppHandle or Manager type is forbidden"
+platform_to_shared_logging = "allowed: platform/logging.rs initializes the one rolling log via shared-logging-infrastructure"
+owner_to_std = "allowed: the standard library is not an external crate and needs no owner"
+tests = "tests/main.rs and tests/support/ are outside the production layers; they construct AppState::new(...) with FakeCore, FakeTrayPort and platform fakes"
+xtask = "xtask is a workspace tool, not a layer; it reads the tree and the manifests and names no product crate"
+
+[review]
+new_edge = "a new edge changes [allowed_edges] and [layer_matrix] in the same change, with its reason"
+exception = "an exception is named in [edge_cases] with the reason; a silent exception is the finding"
+cycle = "xtask check builds the use graph and fails a cycle before it fails an edge"
+private = "a layer reaches another through its public type or trait; a pub(crate) helper is not an edge and must not be relied on"

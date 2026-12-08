@@ -1,0 +1,147 @@
+# ============================================================
+# FOLDER STRUCTURE: features/{feature}/hooks
+# ============================================================
+# The mutation hooks of one user capability (react-web.md section 2.2, 3.1, 4.1, 10.5): one
+# use{Name}.ts per mutation, wrapping @tanstack/react-query's useMutation around one api-client
+# call. A hook mints its Idempotency-Key when the user acts, keeps it in the mutation variables
+# across every retry, maps the ApiError to message ids and invalidates the entity keys it changed.
+
+[category]
+name = "hooks"
+layer = "features"
+description = """
+One mutation per hook: useTakeOverLoan, useSendStaffMessage, useDecideRenewal, useUploadVoiceNote.
+The hook is the only code in a feature that changes server state; it calls one api-client method,
+owns the mutation lifecycle (idle, pending, success, error) and invalidates the query keys of the
+entities it touched. It never reads a query, never renders, and never retries by hand: api-client
+owns retries and reuses the key it was given.
+"""
+
+[paths]
+app_path = "apps/{app}/src/features/{feature}/hooks"
+source_set = "main"
+package_root = "apps/{app}/src/features/{feature}"
+
+[files]
+main_file = "use{Name}.ts"
+naming = "camelCase with the use prefix, named after the action: useTakeOverLoan.ts, useSendStaffMessage.ts"
+type_file = "{Name}Variables.ts only when the variables shape is used by a test or a second hook; otherwise it is private in the hook file"
+test_file = "use{Name}.test.ts(x) beside the hook, with a fresh QueryClient and an MSW handler typed by generated-types"
+story_file = "none"
+
+[structure]
+creates_directory = true
+nesting_level = 1
+file_per_entity = true
+declarations_per_file = "one exported hook and its private helpers; a second exported hook moves to its own file"
+visibility = "internal to the feature; a route imports it through features/{feature}/index.ts when the page needs it"
+
+[mutation_contract]
+variables = "The variables object holds every input plus the minted Idempotency-Key and the correlation id; the key is minted in the event handler that starts the operation, not in the mutation function, so a retry and a re-render reuse it."
+mutation_fn = "mutationFn: (variables) => apiClient.request<LoanResponse>({ path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }), method: 'POST', body: { reason: variables.reason }, idempotencyKey: variables.idempotencyKey, correlationId: variables.correlationId }); the hook reads apiClient from getApiClient(), makes one call and has no try/catch that swallows the error."
+on_success = "Invalidate the exact entity keys the mutation changed (loanQueryKeys.detail(loanId), loanQueryKeys.lists()) and no unrelated key; a replacement value may be written with setQueryData instead of a refetch."
+on_error = "Map the ApiError to a message id through @{project}/i18n's errorMessageId and surface it through the feature's error state; a 401 UNAUTHENTICATED or TOKEN_EXPIRED has already run signOutNow, another 401 code is an ordinary error; a 426 renders the update-required state; a 429 honours Retry-After."
+retry = "retry: false on the mutation; api-client retries an idempotency-keyed POST on 429, 503 and network loss with the same key."
+select = "No select that reshapes an entity; the render reads the entity's query hook."
+
+[action_map]
+staff_console = [
+  "useTakeOverLoan: POST the staff takeover route and invalidate the loan and queue keys",
+  "useSendStaffMessage: POST the staff message route and append through the message query key",
+  "useSignInWithOidc: POST the ID token to the backend's staff sign-in route, then keep the returned bearer in the Session; the one-time PKCE values are handled by the OIDC redirect module",
+]
+user_web = [
+  "useSendMessage: POST a redacted message and invalidate the loan's message key",
+  "useDecideRenewal: POST the approval decision with the key minted at the decision",
+  "useUploadVoiceNote: upload the Ogg blob through PATH_COVERS with its metadata part",
+  "useVerifyOtp: POST the code once; a refusal starts a new login, never an automatic retry",
+]
+
+[package]
+name = "the feature's slice"
+exports = "through features/{feature}/index.ts only"
+allowed_dependencies = "react, @tanstack/react-query, @{project}/api-client, @{project}/i18n, @{project}/generated-types, the feature's validation and constants, the entity's query keys through its index.ts"
+
+[barrel]
+path = "apps/{app}/src/features/{feature}/index.ts"
+rule = "barrel only; the hook is exported by name when a route or a container outside the feature uses it."
+public = "the entry component, its page, the one mutation hook its container needs"
+
+[rules]
+one_mutation = "A hook calls one api-client method and invalidates the keys it changed; a second mutation is a second hook."
+key_minted_once = "The Idempotency-Key is minted with crypto.randomUUID() once per logical operation and stored in the variables; a render, a retry and a resubmission of the same operation reuse it."
+no_query = "A mutation hook never calls useQuery or a query hook; the container reads the entity separately."
+no_business_rule = "The hook does not decide whether the action is allowed; the backend decides and the response or the error is the answer."
+error_mapping = "The hook returns the ApiError; the container maps it to a message id and a state. The hook never renders text."
+no_storage = "Nothing in a hook writes a token or a response cache to localStorage, sessionStorage, IndexedDB or a cookie; the token lives in the Session closure, and the one-time OIDC PKCE values belong to the redirect module."
+
+[examples]
+path_examples = "apps/staff-console/src/features/takeover/hooks/useTakeOverLoan.ts and its test"
+
+[enforcement]
+test = "each hook test asserts one successful invalidation, one 409 IDEMPOTENCY_CONFLICT not retried, one 429 with the same key retried and one 401 UNAUTHENTICATED or TOKEN_EXPIRED that runs signOutNow"
+lint = "eslint-plugin-react-hooks enforces the dependency list; boundaries forbids an api-client import outside api-client and a feature hook"
+review = "a hook with a hand-written retry, a new key per attempt or a setState mirror of server data is a finding"
+
+[quick_check]
+check = """
+- Does the hook wrap exactly one api-client mutation?
+- Is the Idempotency-Key in the variables and reused by every retry?
+- Are the invalidated keys the ones the mutation changed?
+- Is the ApiError returned and mapped outside the hook?
+- Is there no query, no render and no storage write?
+"""
+
+[example]
+code = '''
+// apps/staff-console/src/features/takeover/hooks/useTakeOverLoan.ts
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { buildPath, getApiClient } from "@{project}/api-client";
+import { PATH_LOAN_HANDOFF } from "@{project}/generated-types";
+import { loanQueryKeys } from "../../../entities/loan";
+
+export function useTakeOverLoan() {
+  const apiClient = getApiClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (variables: TakeOverLoanVariables) =>
+      apiClient.request<LoanResponse>({
+        path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
+        method: "POST",
+        body: variables.reason === undefined ? {} : { reason: variables.reason },
+        correlationId: variables.correlationId,
+        idempotencyKey: variables.idempotencyKey,
+      }),
+    retry: false,
+    onSuccess: (_result, variables) => {
+      void queryClient.invalidateQueries({ queryKey: loanQueryKeys.detail(variables.loanId) });
+      void queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() });
+    },
+  });
+}
+
+export interface TakeOverLoanVariables {
+  readonly loanId: LoanId;
+  readonly idempotencyKey: string;
+  readonly correlationId: string;
+  readonly reason?: string;
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.5 and section 9.1 (idempotency and limits)",
+  "design-rules/features/hooks.toml",
+  "design-rules/api-client/idempotency.toml",
+  "design-rules/api-client/retries.toml",
+]
+do = [
+  "mint the idempotency key where the user acts",
+  "invalidate the exact keys the mutation changed",
+  "return the ApiError and let the container translate it",
+]
+never = [
+  "retry by hand or mint a new key per attempt",
+  "call useQuery from a mutation hook",
+  "write the token or a cache to browser storage",
+]

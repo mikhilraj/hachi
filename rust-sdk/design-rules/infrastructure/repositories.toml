@@ -1,0 +1,462 @@
+# ============================================================
+# DESIGN RULE: Repository Implementations
+# ============================================================
+# Path: crates/{module}/infrastructure/src/repositories/
+# Shared path: crates/shared/{module}/infrastructure/src/repositories/
+
+[metadata]
+rule_id = "repository-implementations"
+layer = "infrastructure"
+category = "repositories"
+applies_to = "infrastructure"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Repository Implementations"
+description = """
+A repository implementation is Sqlite{Name}Repository over the one encrypted database: one
+Arc<std::sync::Mutex<Connection>> per process, every method body inside spawn_blocking, the guard
+never held across an .await, one transaction per aggregate save, and one migration set per module.
+It implements the domain trait, converts row models to aggregates, maps the adapter's SqliteError
+and every rusqlite failure to its own RepositoryError, logs only the SQLSTATE or error kind, and
+holds the device token only as Secret<String>.
+"""
+
+[cross_cutting]
+inherit_from = ["_infrastructure_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/patterns/repository-pattern.toml",
+    "../_cross_cutting/security/storage-encryption.toml",
+    "../_cross_cutting/performance/performance-budgets.toml",
+]
+
+# ============================================================
+# IMPLEMENTATION-SPECIFIC RULES
+# ============================================================
+
+[implementation_rules]
+implements_domain_trait = "impl ReceivedRouteRepository for SqliteReceivedRouteRepository; the trait lives in routes' domain crate and the implementation names no trait of its own"
+repository_set = "SqliteReceivedRouteRepository, SqliteCirculationRunRepository, SqliteUploadQueueRepository, SqliteMemoryFactRepository, SqliteDecisionCacheRepository, SqliteConsentRepository, SqliteLoanViewRepository, SqlitePlanProgressRepository, SqliteRecordingRepository, SqliteDeviceTokenRepository, SqliteLanguagePreferenceRepository, SqliteLendingItemRepository, SqliteTransactionRepository, SqliteFineAlertRepository, SqliteScreeningListRepository, SqliteScreenedCallRepository, SqliteUsageLimitRepository, SqliteFocusScheduleRepository"
+received_route_store = "SqliteReceivedRouteRepository is the only route store: one row per (task_id, step_id) in received_route with the authoritative canonical body blob retaining signed step order, and the signed body's route_id copied into its own indexed route_id column, which a reopened store reads back and checks against the body. It stores the verified body and verdict, has no key by (app_package, app_version_code, fingerprint), and deletes rows at step end, task end, expiry and wipe. The old route table and its column set are dropped by the migration this crate adds; no migration keeps a learned-route table"
+plan_progress_cache = "SqlitePlanProgressRepository stores the tasks module's PlanProgress row per task: task_id, plan_id, revision, updated_at and its ordered plan_step rows (step_id, seq, executor, status, label). A refresh replaces the row set in one transaction; a server step stores its label and nothing else, and no route, objective or tool column exists"
+converts_models = "{Name}Model (persistence) <-> {Aggregate} (domain) through checked local model methods (or TryFrom when no injected codec is needed); the repository never returns a row type"
+converts_errors = "SqliteError and rusqlite::Error -> this module's RepositoryError (NotFound / Conflict / Unavailable) at the boundary; the SQLSTATE or error kind is logged through shared_observability_infrastructure::tracing, never %error, a query or a driver message in the variant"
+wraps_database_types = "Never return rusqlite::Row, Connection or Transaction to a caller; shared_sqlite_infrastructure::rusqlite is named only in this crate and its models"
+owner_facades = "rusqlite via shared_sqlite_infrastructure::rusqlite, ids via shared_id_infrastructure, tracing via shared_observability_infrastructure, the token via shared_secrets_infrastructure"
+save_by_reference = "Implement save(&self, route: &ReceivedRoute); one transaction wraps the aggregate and its RouteStep children"
+blocking_access = "Every method body is shared_async_infrastructure::tokio::task::spawn_blocking(move || { let conn = conn.lock()...; ... }); the std::sync::MutexGuard is never held across an .await"
+one_connection = "One Connection per process, opened once by bootstrap/storage.rs through EncryptedDatabaseAdapter; no pool, no second connection and no per-call open"
+encrypted_store = "The database is opened by shared-common-infrastructure EncryptedDatabaseAdapter with the raw-key PRAGMA through the sqlite owner; there is no plain SQLite path, no platform preference and no second store"
+migrations = "Each module's migrations/{NNNN}_{name}.sql is include_str!'d into MIGRATION_{NNNN}_{NAME} and listed in MIGRATIONS; EncryptedDatabaseAdapter::migrate applies them in version order against schema_version (module, version)"
+not_found = "No row is Ok(None) for optional lookup methods such as find_by_key and find_for_step and RepositoryError::NotFound only where the trait documents a required row; UPDATE 0 rows is NotFound"
+token_secret = "SqliteDeviceTokenRepository holds the token as Secret<String> and the install's DeviceId; it is the only repository with a credential, and it never logs either value"
+language_preference = """
+SqliteLanguagePreferenceRepository implements LanguagePreferenceRepository over one row of the
+language_preference table in the encrypted store: load() is a bounded read returning Some(tag) or
+None, and save(&LanguageTag) upserts that one row in one transaction. It has no aggregate model,
+never logs the tag, and the core reads it at start as the default task language;
+CoreConfigRecord.language_tag is the first-run fallback only.
+"""
+bounded_queries = "Every list query has LIMIT and an ORDER BY backed by an index; a page cursor is a keyset, never OFFSET over a large table"
+wipe = "A wipe deletes every table, the recordings, the device_token and the DeviceId in one transaction; the next start mints a new DeviceId"
+schema_too_new = "A recorded version newer than the code's fails bootstrap with STORE_SCHEMA_TOO_NEW; a repository never writes schema_version"
+ledger_append_only = "An append-only ledger table has a BEFORE UPDATE OR DELETE trigger that raises and no UPDATE or DELETE statement in the repository; its rows carry opaque ids, money, kinds, decisions and timestamps only"
+
+[performance]
+database_open_budget_ms = 50
+database_open_constant = "DEVICE_MAX_DB_OPEN_MS"
+database_open_note = "raw-key PRAGMA, no KDF, PRAGMA order fixed; a wrong key fails with STORE_LOCKED inside the budget"
+one_connection = "one Connection per process behind Arc<std::sync::Mutex<Connection>>; no pool and no per-call open"
+spawn_blocking = "one spawn_blocking hop per repository call; work inside the hop is batched so five reads are not five hops"
+prepared_statements = "rusqlite caches a prepared statement per connection; a repository calls connection.prepare_cached(...) so the statement is reused, never formatted per call"
+indexes = "every list and lookup has an index on its keyset and on the foreign key the query filters by"
+no_n_plus_one = "a parent and its children are read in one query or a bounded set of queries, never one per row"
+page_size = "MAX_PAGE_SIZE is imported from shared-api-application::constants; a repository clamps a caller's page size to it"
+write_transaction = "one transaction per aggregate save, with the children inserted in the same transaction"
+memory = "a row is read into a model field by field; a whole table is never loaded into memory"
+measured_by = "the timing tests under #[ignore] check the budgets on a device-class host; no repository call runs on a runtime worker"
+[quick_check]
+check = """
+✅ Does it implement a domain trait and return domain types?
+✅ Is every body inside spawn_blocking, with the mutex guard never across an await?
+✅ Is there one Connection per process, opened through EncryptedDatabaseAdapter?
+✅ Is one transaction used per aggregate save?
+✅ Are SqliteError and rusqlite errors mapped to RepositoryError, with only the SQLSTATE or error kind logged?
+✅ Is the device token Secret<String> and never logged?
+✅ Does SqliteLanguagePreferenceRepository load/save the one language row without an aggregate?
+✅ Do the [performance] budgets hold: open <= 50 ms, no N+1, LIMIT and a keyset index?
+"""
+[example]
+code = """
+// crates/catalogue/infrastructure/src/repositories/sqlite_route_repository.rs
+//
+// One repository per file, re-exported from repositories/mod.rs:
+//     pub mod sqlite_route_repository;
+//     pub use sqlite_route_repository::SqliteRouteRepository;
+//
+// The domain trait is RouteRepository; this is its one implementation.
+
+use std::sync::Arc;
+
+use shared_common_infrastructure::adapters::encrypted_database_adapter::{
+    EncryptedDatabaseAdapter, SqliteError,
+};
+use shared_sqlite_infrastructure::rusqlite::{params, OptionalExtension};
+use shared_observability_infrastructure::tracing;
+
+use catalogue_domain::errors::RepositoryError;
+use catalogue_domain::interfaces::repositories::RouteRepository;
+use catalogue_domain::models::aggregates::Route;
+use shared_common_domain::models::value_objects::RouteKey;
+
+use crate::models::persistence::route_model::{RouteModel, route_key_from_columns};
+use crate::adapters::route_storage_codec::RouteStorageCodec;
+use crate::models::persistence::route_step_model::RouteStepModel;
+
+/// Maps the adapter's open, migrate or lock failure onto this module's own port error. The
+/// adapter's SqliteError never crosses the repository trait. This is a local function, not an
+/// `impl From<SqliteError> for RepositoryError`: both types are foreign to the crate that would
+/// hold such an impl, so the conversion is passed to `with_connection` as its mapper.
+fn map_sqlite_error(error: SqliteError) -> RepositoryError {
+    match error {
+        SqliteError::NotADatabase => {
+            tracing::warn!(error_code = "STORE_LOCKED", "route store key did not open the store");
+            RepositoryError::Unavailable
+        }
+        SqliteError::SchemaTooNew => {
+            tracing::warn!(error_code = "STORE_SCHEMA_TOO_NEW", "route store schema too new");
+            RepositoryError::Unavailable
+        }
+        SqliteError::Engine(_) => RepositoryError::Unavailable,
+    }
+}
+
+/*
+Purpose: SqliteRouteRepository is the routes module's one implementation of RouteRepository over
+the encrypted SQLite database: it loads a route and its steps by key, saves the aggregate and its
+steps in one transaction, deletes a route and lists recent keys. Every method body runs on a
+blocking thread through EncryptedDatabaseAdapter::with_connection, so the runtime worker never
+waits on SQLite, and every rusqlite error is mapped to RepositoryError with the technical cause
+logged redacted.
+
+Mapping:
+- RouteKey: (app_package, app_version_code, fingerprint) is the primary key
+- RouteStepModel rows are loaded in index order; a missing step means a corrupt route, reported
+  as Unavailable
+- The aggregate's version is the optimistic check on save
+
+Business Implications:
+- A save is atomic: a crash never leaves half a route
+- A read never blocks the UI's runtime worker
+- A technical error is visible in the log, not in the host's error
+
+Usage Context:
+- ReplayRouteApplicationService and RecordRouteApplicationService
+- The routes wiring, which builds one instance over the shared adapter
+
+Methods Overview:
+`find_by_key()`: loads one route and its steps, or None
+`save()`: upserts the route and its steps in one transaction
+`delete()`: removes the route and its steps
+`list_recent()`: returns the newest keys up to the caller's limit
+
+Generics: C is the required checked RouteStorageCodec supplied by product wiring.
+Lifetimes: The returned futures borrow self and their arguments.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct SqliteRouteRepository<C> {
+    /// The one encrypted-database adapter
+    database: EncryptedDatabaseAdapter,
+
+    /// Checked storage spelling of contract leaves, supplied once by product wiring
+    codec: Arc<C>,
+}
+
+impl<C> Clone for SqliteRouteRepository<C> {
+    fn clone(&self) -> Self {
+        Self { database: self.database.clone(), codec: Arc::clone(&self.codec) }
+    }
+}
+
+impl<C> SqliteRouteRepository<C> {
+    /// Creates the repository over the shared adapter and the actual product vocabulary codec;
+    /// no default enum spellings or raw-leaf constructors are assumed. Construction does no I/O.
+    pub fn new(database: EncryptedDatabaseAdapter, codec: Arc<C>) -> Self {
+        Self { database, codec }
+    }
+}
+
+impl<C: RouteStorageCodec + 'static> RouteRepository for SqliteRouteRepository<C> {
+    /*
+    Purpose: Loads one route and its steps by key. The row is read by key, the steps by the same
+    key in index order, and the aggregate is rebuilt; a missing route is Ok(None). It runs inside
+    with_connection, so the query is on a blocking thread.
+
+    Parameters:
+    - `key: &RouteKey`: the route's key
+
+    Returns: Ok(Some(Route)), Ok(None) when no row exists, or Err(RepositoryError::Unavailable).
+
+    Error Handling: A rusqlite error is logged with its SQLSTATE only and mapped to Unavailable.
+
+    Side Effects: None - two reads
+
+    Performance: One indexed route lookup plus one indexed step lookup, both bounded.
+
+    Thread Safety: Takes &self; the adapter serializes the connection.
+
+    Testing Support: An in-memory database with one route asserts the hit and the miss.
+
+    Visibility: pub - the trait impl is the public path.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The future borrows self and key.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    async fn find_by_key(&self, key: &RouteKey) -> Result<Option<Route>, RepositoryError> {
+        let app_package = key.app_package().as_str().to_owned();
+        let app_version_code = i64::from(key.app_version_code().get());
+        let fingerprint = key.fingerprint().to_hex();
+
+        let model = self
+            .database
+            .with_connection(move |connection| {
+                let route = connection
+                    .query_row(
+                        "SELECT app_package, app_version_code, fingerprint,
+                                recorded_at_ms, last_used_at_ms, version
+                         FROM route
+                         WHERE app_package = ?1 AND app_version_code = ?2
+                           AND fingerprint = ?3",
+                        params![app_package, app_version_code, fingerprint],
+                        RouteModel::try_from_row,
+                    )
+                    .optional()
+                    .map_err(|error| {
+                        tracing::warn!(
+                            error_code = ?error.sqlite_error_code(),
+                            "route load failed"
+                        );
+                        RepositoryError::Unavailable
+                    })?;
+
+                let Some(mut route) = route else {
+                    return Ok(None);
+                };
+
+                let mut statement = connection
+                    .prepare_cached(
+                        "SELECT app_package, app_version_code, fingerprint,
+                                step_index, element_id, role, field_class, bounds
+                         FROM route_step
+                         WHERE app_package = ?1 AND app_version_code = ?2
+                           AND fingerprint = ?3
+                         ORDER BY step_index ASC",
+                    )
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                let steps = statement
+                    .query_map(
+                        params![
+                            route.app_package.clone(),
+                            route.app_version_code,
+                            route.fingerprint.clone()
+                        ],
+                        RouteStepModel::try_from_row,
+                    )
+                    .map_err(|_| RepositoryError::Unavailable)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                route.steps = steps;
+                Ok(Some(route))
+            }, map_sqlite_error)
+            .await?;
+
+        match model {
+            Some(model) => Ok(Some(model.try_into_domain(self.codec.as_ref())?)),
+            None => Ok(None),
+        }
+    }
+
+    /*
+    Purpose: Saves the route and its steps in one transaction: delete the old steps, upsert the
+    route row, insert every step. The transaction rolls back on the first failure, so a crash
+    never leaves half a route. The aggregate's version is written as the optimistic value.
+
+    Parameters:
+    - `route: &Route`: the aggregate to save
+
+    Returns: Ok(()) when the transaction committed, or Err(RepositoryError).
+
+    Error Handling: A version miss on the upsert (zero affected rows) is Conflict; any other
+    failure is Unavailable, logged. Local writes are upserts, so a duplicated key updates the row
+    rather than raising a unique-key violation.
+
+    Side Effects: Writes the route and its steps.
+
+    Performance: One transaction, bounded by DEVICE_MAX_STEPS_PER_RUN.
+
+    Thread Safety: Takes &self and &Route; the adapter serializes the write.
+
+    Testing Support: Save, reload and compare the aggregate value for value.
+
+    Visibility: pub - the trait impl is the public path.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: The future borrows self and route.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    async fn save(&self, route: &Route) -> Result<(), RepositoryError> {
+        let model = RouteModel::from_domain(route, self.codec.as_ref());
+        self.database
+            .with_connection(move |connection| {
+                let transaction = connection
+                    .unchecked_transaction()
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                transaction
+                    .execute(
+                        "DELETE FROM route_step
+                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
+                        params![model.app_package, model.app_version_code, model.fingerprint],
+                    )
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                let updated = transaction
+                    .execute(
+                        "INSERT INTO route
+                             (app_package, app_version_code, fingerprint,
+                              recorded_at_ms, last_used_at_ms, version)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(app_package, app_version_code, fingerprint)
+                         DO UPDATE SET recorded_at_ms = excluded.recorded_at_ms,
+                                       last_used_at_ms = excluded.last_used_at_ms,
+                                       version = excluded.version
+                         WHERE route.version + 1 = excluded.version",
+                        params![
+                            model.app_package,
+                            model.app_version_code,
+                            model.fingerprint,
+                            model.recorded_at_ms,
+                            model.last_used_at_ms,
+                            model.version
+                        ],
+                    )
+                    .map_err(|_| RepositoryError::Unavailable)?;
+                if updated == 0 {
+                    return Err(RepositoryError::Conflict);
+                }
+                for step in model.steps {
+                    transaction
+                        .execute(
+                            "INSERT INTO route_step
+                                 (app_package, app_version_code, fingerprint,
+                                  step_index, element_id, role, field_class, bounds)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![
+                                model.app_package,
+                                model.app_version_code,
+                                model.fingerprint,
+                                step.step_index,
+                                step.element_id,
+                                step.role,
+                                step.field_class,
+                                step.bounds
+                            ],
+                        )
+                        .map_err(|_| RepositoryError::Unavailable)?;
+                }
+                transaction.commit().map_err(|_| RepositoryError::Unavailable)
+            }, map_sqlite_error)
+            .await
+    }
+
+    /// Deletes the route and its steps; deleting a missing route is Ok(()).
+    async fn delete(&self, key: &RouteKey) -> Result<(), RepositoryError> {
+        let app_package = key.app_package().as_str().to_owned();
+        let app_version_code = i64::from(key.app_version_code().get());
+        let fingerprint = key.fingerprint().to_hex();
+        self.database
+            .with_connection(move |connection| {
+                connection
+                    .execute(
+                        "DELETE FROM route
+                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
+                        params![app_package, app_version_code, fingerprint],
+                    )
+                    .map(|_| ())
+                    .map_err(|_| RepositoryError::Unavailable)
+            }, map_sqlite_error)
+            .await
+    }
+
+    /// Returns at most `limit` keys, newest first.
+    async fn list_recent(&self, limit: u32) -> Result<Vec<RouteKey>, RepositoryError> {
+        let limit = i64::from(limit);
+        let rows = self
+            .database
+            .with_connection(
+                move |connection| {
+                    let mut statement = connection
+                        .prepare_cached(
+                            "SELECT app_package, app_version_code, fingerprint
+                             FROM route ORDER BY last_used_at_ms DESC LIMIT ?1",
+                        )
+                        .map_err(|_| RepositoryError::Unavailable)?;
+                    statement
+                        .query_map(params![limit], |row| {
+                            Ok((
+                                row.get::<_, String>("app_package")?,
+                                row.get::<_, i64>("app_version_code")?,
+                                row.get::<_, String>("fingerprint")?,
+                            ))
+                        })
+                        .map_err(|_| RepositoryError::Unavailable)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| RepositoryError::Unavailable)
+                },
+                map_sqlite_error,
+            )
+            .await?;
+
+        rows.into_iter()
+            .map(|(app_package, app_version_code, fingerprint)| {
+                route_key_from_columns(&app_package, app_version_code, &fingerprint)
+            })
+            .collect()
+    }
+}
+"""
+
+[anti_patterns]
+lock_across_await = "❌ let guard = conn.lock(); something.await; -> ✅ lock inside the spawn_blocking closure and drop it there"
+pool = "❌ a connection pool on a phone -> ✅ one Connection behind a Mutex"
+second_store = "❌ a plain SQLite file for the decision cache -> ✅ the one encrypted database"
+n_plus_one = "❌ for step in route.steps() { query(..) } -> ✅ one query for the parent and its children"
+token_log = "❌ tracing::info!(token = %token) -> ✅ never log it; the type redacts its Debug"

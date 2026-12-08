@@ -1,0 +1,69 @@
+# ============================================================
+# FOLDER STRUCTURE: core / handle
+# ============================================================
+# The RAII CoreHandle: Send + Sync, Drop (_shutdown then _free), the null check.
+# Source: desktop.md section 3 rule 5, section 4 row 7, section 7.1.
+
+[category]
+name = "handle"
+layer = "core"
+description = """
+The one owning wrapper around the opaque C core handle. CoreHandle is constructed only after a
+non-null _core_new, is Send + Sync because c-abi-contract.toml guarantees the core internally
+synchronizes concurrent verb calls across threads while Arc ownership ensures Drop runs _shutdown
+first, then _free exclusively once all shared references end. It exposes no raw pointer to a caller
+and is never cloned.
+"""
+
+[paths]
+folder = "crates/shell/infrastructure/src/core/"
+files = ["handle.rs"]
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+
+[files]
+main_file = "handle.rs"
+struct = "pub struct CoreHandle { ptr: NonNull<{c_prefix}_core_t>, shutdown: AtomicBool, abi: HandleAbi }"
+functions = ["CoreHandle::new(ptr: *mut {c_prefix}_core_t, abi: HandleAbi) -> Result<Self, CoreError> (pub(super) unsafe fn: the caller guarantees the live, uniquely owned handle a successful _core_new wrote)", "CoreHandle::as_ptr(&self) -> *mut {c_prefix}_core_t (pub(crate))", "CoreHandle::shutdown(&self) -> Option<{c_prefix}_status_t>", "impl Drop for CoreHandle"]
+traits = ["unsafe impl Send for CoreHandle", "unsafe impl Sync for CoreHandle"]
+null_check = "new() rejects a null pointer with CoreError::Internal and never stores it; CabiCore::new propagates that error with ?"
+adoption = "only adapter.rs calls new, once, inside an unsafe block whose // SAFETY: names the successful _core_new ownership transfer; safe code cannot adopt a pointer, so two owners of one core cannot be built"
+
+[structure]
+creates_directory = false
+requires_mod_file = false
+nesting_level = 0
+one_owner = true
+drop_order = "_core_shutdown(ptr) then _core_free(ptr); the order is fixed and asserted by a test"
+no_clone = "CoreHandle is not Clone and does not expose a copy of the pointer; a second owner is a second core"
+no_public_raw = "as_ptr is pub(crate); a caller outside core/ uses CorePort, never a pointer"
+no_null = "the type cannot hold null: NonNull plus the constructor's check"
+send_sync = "the unsafe impls cite c-abi-contract.toml internal C-ABI synchronization across threads and Arc-enforced single Drop (_free) with no concurrent free"
+double_free = "Drop runs once; a second shutdown is a no-op because shutdown() sets a private bool"
+
+[rules]
+unsafe = "unsafe inside core/handle.rs is restricted strictly to the pub(super) unsafe fn new (with a # Safety section), unsafe impl Send, unsafe impl Sync, CoreHandle::shutdown(&self) and impl Drop, each with // SAFETY:, while #![deny(unsafe_code)] applies outside core/{adapter,callbacks,handle,json}.rs"
+shutdown = "CoreHandle::shutdown() returns Option<{c_prefix}_status_t> (Some(status) on a first non-OK shutdown so CabiCore::shutdown logs it via LogSink before state.log().flush()); Drop calls let _ = self.shutdown(); without logging and still calls _core_free"
+no_panic = "Drop never panics or logs (it runs after state.log().flush()); an FFI shutdown status is discarded in Drop and _core_free still runs"
+lifetime = "the handle outlives every verb; the adapter holds it in a field and joins in-flight work before drop"
+
+[tests]
+unit = "a test constructs a fake pointer, drops the handle and asserts the recorded call order is shutdown then free"
+null = "a test asserts new(null) returns CoreError::Internal"
+contract = "tests/main.rs drops the real handle after a completed operation and asserts no callback arrives afterwards"
+
+[examples]
+struct = '''
+pub struct CoreHandle {
+    ptr: NonNull<{c_prefix}_core_t>,
+    shutdown: AtomicBool,
+    abi: HandleAbi,
+}'''
+drop = '''
+impl Drop for CoreHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+        unsafe { (self.abi.free)(self.ptr.as_ptr()) };
+    }
+}'''
+safety = "// SAFETY: the pointer came from _core_new and is freed exactly once, here."
+rule = "design-rules/core/port-and-adapter.toml"

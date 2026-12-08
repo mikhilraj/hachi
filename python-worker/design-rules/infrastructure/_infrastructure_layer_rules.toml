@@ -1,0 +1,299 @@
+# ============================================================
+# INFRASTRUCTURE LAYER RULES
+# ============================================================
+# Path: workers/{worker_package}/src/{worker_package}/infrastructure/
+# Category folders: telephony/, speech/, http/, config/, signing/, browser/, extraction/, ocr/
+
+[metadata]
+rule_id = "infrastructure-layer"
+layer = "infrastructure"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Infrastructure implements the ports and owns every outside call — in region, signed, timed out"
+description = """
+The infrastructure layer is the only place the worker touches the outside world: the telephony media
+leg, the in-region speech legs, the backend's signed webhook endpoint and control-call verifier,
+the environment, and the server tools' render, extraction and OCR adapters (the chosen runtime is product data; the control routes are L-120). Each adapter implements one application port, converts the provider's shapes into the
+application's frozen models, maps every failure to a typed port error, and never lets a provider type,
+a provider word or a raw response body escape.
+
+One HTTP client serves them all. One settings object feeds them all. One signing module signs every
+webhook. That is the whole layer.
+"""
+
+[cross_cutting]
+must_read = [
+  "../_cross_cutting/layer-dependencies.toml",
+  "../_cross_cutting/dependencies/external-dependencies.toml",
+  "../_cross_cutting/security/redaction-handoff.toml",
+  "../_cross_cutting/configuration/env.toml",
+  "../_cross_cutting/error-handling/errors.toml",
+  "../_cross_cutting/observability/logging.toml",
+]
+
+[infrastructure_rules]
+implements_ports = "Every adapter implements exactly one Protocol from application/ports/, and is constructed in main.py. An adapter that adds a method the port does not declare is a finding."
+one_http_owner = "infrastructure/http/http_client.py owns the HTTP client: every outbound request goes through it, with an explicit timeout from constants (or a per-call read timeout such as SPEECH_POLL_TIMEOUT_SECONDS; an omitted timeout uses the client's HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT and never disables it), at most MAX_ATTEMPTS attempts with exponential backoff and jitter, `follow_redirects=False` so a redirect cannot leave the region, and certificate verification on. The AsyncClient is built with httpx.AsyncHTTPTransport(retries=0) because the owner owns the bounded retry; only this module imports httpx."
+retry = "The owner retries a 5xx, a 429, a timeout and a transport failure with bounded exponential backoff and jitter, up to MAX_ATTEMPTS and capped at MAX_BACKOFF_SECONDS; any other 4xx is refused at once and is never retried (L-126(5), L-135). A webhook retry keeps its delivery id, re-signs with a fresh timestamp on every attempt, and lets the backend de-duplicate it; the worker keeps no replay cache for control calls (L-124), where start is idempotent by call_id and stop by session_id."
+residency = "Only in-region endpoints. A base URL comes from Settings, is validated at start-up, and no module holds a host literal (D15)."
+no_model_client = "No model-provider SDK, host, name or prompt appears here or anywhere in the worker (L-111). Speech-to-text is an I/O leg; a decision is the backend's."
+media_pipeline = "The media-pipeline library is imported in infrastructure/telephony/ only, behind the media-transport port. Replacing it changes that module and main.py, nothing else."
+provider_sdk = "A provider SDK is used only when that provider has no in-region HTTP API, and then only inside its own module; a provider word in a class name, a log line or an error message is a finding. The server-tool runtimes are the exception the rule already anticipated: Playwright and Docling are imported lazily inside their one tool adapter each (browser/, extraction/), never at module load, while the OCR runtime is an executable that ocr/ runs as one fixed-argv subprocess (TESSERACT_ARGV) and never imports; a missing runtime or one that cannot start is ToolUnavailableError."
+render_egress = "The render adapter owns the layer's one socket server: the per-render loopback egress proxy of organization/server-tools.toml [egress_proxy]. It is standard library only, binds 127.0.0.1, relays its own browser's bytes to the backend-checked upstream and nowhere else, and carries no call data. It is not an HTTP client: it builds no request of the worker's, and httpx stays the one client."
+conversion = "An adapter converts the provider's payload into an application model at the boundary: a raw dict, a provider response object or a provider enum never crosses into application/."
+error_mapping = "A provider failure becomes one member of the PortError family the adapter raises (PortUnavailableError, PortTimeoutError, PortRejectedError, SpeechUnavailableError, SpeechRefusedError, MediaLegFailedError); [confirm] (L-134) settles which provider status and body map to which member. The provider's text is dropped: it can quote the audio or the transcript."
+signing = "infrastructure/signing/ owns the HMAC and states no second scheme: it implements the one canonical message of security/redaction-handoff.toml [signed_handoff] (L-121), with one function used by the webhook signer and the control-call verifier, hmac.compare_digest, SIGNATURE_TOLERANCE_SECONDS = 300, and the delivery id minted once per event or control call and reused on retry. The secret is a SecretStr from Settings and never appears in a log, an error or a file."
+config = "infrastructure/config/ owns the environment (settings.py and constants.py): Settings is the only reader of product configuration and is validated before anything is built, a misspelled {PROJECT}_WORKER_ key included. settings.py's child_environment() is the one other environment read: it copies the fixed CHILD_ENV_NAMES allow-list, never a {PROJECT}_ key or a secret, for every child process the worker starts (the render helper, its browser and the OCR CLI)."
+observability = "The logging setup is configured once from Settings; adapters log allow-listed fields only, and never a payload, a segment, an audio buffer or a provider answer."
+custody = "An adapter holds no call data after returning: it returns a result and keeps no field of audio or transcript. Buffers are bounded by constants, and a bound applies while the data is read, never after it was buffered whole: the HTTP owner asks for every answer unencoded, refuses a content-encoded one before reading it and checks each chunk against the room left in HTTP_MAX_RESPONSE_BYTES before keeping it, the OCR adapter keeps stdout within TESSERACT_MAX_OUTPUT_BYTES and discards stderr, the render adapter caps a page's text and outline inside the browser before transfer, and the extraction adapter writes the Markdown item by item into a buffer of MAX_TOOL_TEXT_CHARS, reading no item once it is full and cutting each paragraph to the room left before copying it, so neither a long document nor one long paragraph is ever written out whole, and copies tables within the shared cell and text budget, dropping a row with no cell and a table with no row."
+async_only = "Every adapter method is async; no blocking call (a synchronous client, a file read, a sleep) runs on the event loop."
+shutdown = "An adapter that opens a resource exposes aclose()/stop(); main.py closes it on shutdown. A process that leaks a socket or a task is a finding."
+
+[allowed]
+third_party = "the HTTP client (httpx, in infrastructure/http/), the settings library (pydantic-settings alongside pydantic Field, SecretStr and validators, in infrastructure/config/settings.py), the media-pipeline library (in infrastructure/telephony/), a provider SDK only when its provider has no in-region HTTP API, and the server-tool runtimes: Playwright in the render adapter (infrastructure/browser/) and Docling in the extraction adapter (infrastructure/extraction/), each lazy-imported in its own module, and the OCR executable, run but never imported by infrastructure/ocr/; the chosen runtimes are product data. The render adapter also imports idna, the HTTP client's own IDNA library, for the UTS 46 mapping table its host canonicalization needs (dependencies/external-dependencies.toml [allowed] idna)"
+first_party = "application (ports, models, errors), the contract constants module, the observability module"
+stdlib = "asyncio, hmac, hashlib, json, time, logging, typing, contextlib, dataclasses, enum, itertools; socket, selectors and threading in the render adapter's egress proxy, urllib.parse and unicodedata for its host and URL canonicalization, and sys and pathlib for its supervised helper process; os in infrastructure/config/settings.py only (child_environment())"
+
+[forbidden]
+imports = "api, a model-provider SDK or host, an ORM or database driver, a queue or cache client, a JWT library, the synchronous HTTP library, a third-party analytics or crash-reporting SDK"
+practices = "a host literal, a secret literal, a secret default, a second HTTP client, a redirect followed, a certificate check disabled, an unbounded retry, an unbounded buffer, a provider response body logged, a payload written to disk"
+
+[quick_check]
+question = "Does this adapter implement one port, call in region, time out, and leak nothing?"
+check = """
+✅ class SpeechToTextClient — satisfies SpeechPort structurally, converted at the boundary
+✅ every call goes through HttpClient.post_bytes(url_or_path, *, headers, content, timeout=None) with its bounded backoff; a None timeout keeps HTTP_TIMEOUT_SECONDS
+✅ a 5xx, a 429, a timeout and a transport error are retried; any other 4xx is refused at once (L-126(5))
+✅ the speech long poll passes SPEECH_POLL_TIMEOUT_SECONDS, checks each line so a final segment and the close line in one response both land, and treats a timeout or empty answer as another poll; only the close line ends it (L-130(2), L-131(2), L-133(1))
+✅ a lifecycle webhook that exhausts its retries is logged and dropped, so it never fails a start or stop (L-126(4))
+✅ a provider 5xx or a transport failure raises one member of the PortError family (PortUnavailableError, PortTimeoutError, PortRejectedError, SpeechUnavailableError, SpeechRefusedError or MediaLegFailedError); [confirm] (L-134): which provider failure maps to which member
+✅ the media-pipeline library is imported only in infrastructure/telephony/
+✅ Playwright and Docling are imported lazily in their one tool adapter each; Tesseract is no import at all but one fixed-argv subprocess (TESSERACT_ARGV) with a timeout; a missing runtime, or a CLI that cannot start, is ToolUnavailableError
+✅ every output is bounded while it is read: HTTP answers, OCR stdout, a page's content and a document's tables
+✅ the render adapter's egress proxy is the layer's only socket server: bound to 127.0.0.1 for one render, dialling the checked upstream only, closed in finally
+✅ signing uses the one canonical message in infrastructure/signing/ and hmac.compare_digest
+✅ the secret comes from Settings as a SecretStr; a missing one fails the boot
+✅ the adapter clears its buffer on stop and keeps nothing after returning
+❌ import httpx in infrastructure/speech/ and build a second client
+❌ await client.post("https://speech.example/v1/transcribe", ...) with a host literal
+❌ raise PortError(response.text) — the provider's answer may quote the transcript
+❌ logger.info("provider said %s", response.text)
+❌ open("session.jsonl", "w").write(segment.text)
+❌ httpx.AsyncClient(verify=False, follow_redirects=True)
+❌ an adapter that holds the last N audio frames as an attribute
+"""
+
+[examples]
+correct = '''
+# src/{worker_package}/infrastructure/speech/speech_to_text_client.py — one port, polled
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Final
+
+from {worker_package}.application.errors import (
+    PortRejectedError,
+    PortTimeoutError,
+    SpeechRefusedError,
+)
+from {worker_package}.application.sessions.media_session import MediaSession
+from {worker_package}.application.sessions.transcript import TranscriptSegment
+from {worker_package}.infrastructure.config.constants import (
+    SPEECH_BATCH_MAX_LINES,
+    SPEECH_POLL_TIMEOUT_SECONDS,
+)
+from {worker_package}.infrastructure.config.settings import Settings
+from {worker_package}.infrastructure.http.http_client import HttpClient
+
+_CONTENT_TYPE_JSON: Final[str] = "application/json"
+_CONTENT_TYPE_STREAM: Final[str] = "application/octet-stream"
+# [confirm] (L-134): the provider's real close/hangup signal, the one JSON object
+# {"event": "closed"}; it is recognized by its decoded fields, in any valid JSON spelling.
+_CLOSE_FIELD: Final[str] = "event"
+_CLOSE_EVENT: Final[str] = "closed"
+
+
+def _batch_lines(batch: bytes) -> int:
+    """Counts a batch's lines without splitting it; a non-empty last line counts unterminated."""
+    last_line = batch[batch.rfind(b"\n") + 1 :]
+    return batch.count(b"\n") + (1 if last_line.strip() else 0)
+
+
+def _decode_line(line: bytes) -> TranscriptSegment | None:
+    """Decodes one transcript line once: a segment, or None for the provider's close object.
+
+    A null text never becomes the string "None" and a "false" flag never a final segment: the
+    record is checked before a TranscriptSegment exists. json.loads raises RecursionError, not
+    ValueError, for nesting past its depth, so both are the provider's refusal.
+
+    Args:
+        line: One non-empty line of the speech answer.
+
+    Returns:
+        The segment the line carries, or None when it is the close object.
+
+    Raises:
+        SpeechRefusedError: The line is neither the close object nor a JSON object with a
+            non-negative integer step_index, a string text and a boolean is_final.
+    """
+    try:
+        payload = json.loads(line)
+    except (ValueError, RecursionError) as error:
+        raise SpeechRefusedError() from error
+    if not isinstance(payload, dict):
+        raise SpeechRefusedError()
+    if payload == {_CLOSE_FIELD: _CLOSE_EVENT}:
+        return None
+    step_index = payload.get("step_index")
+    text = payload.get("text")
+    is_final = payload.get("is_final")
+    # bool is an int subclass, so a JSON true is refused as a step index explicitly.
+    if (
+        not isinstance(step_index, int)
+        or isinstance(step_index, bool)
+        or step_index < 0
+        or not isinstance(text, str)
+        or not isinstance(is_final, bool)
+    ):
+        raise SpeechRefusedError()
+    return TranscriptSegment(step_index=step_index, text=text, is_final=is_final)
+
+
+class SpeechToTextClient:
+    """Speaks to the in-region speech provider through the worker's one HTTP client.
+
+    Args:
+        http: The process-wide HTTP owner.
+        settings: The validated settings carrying the speech endpoint.
+    """
+
+    def __init__(self, *, http: HttpClient, settings: Settings) -> None:
+        self._http = http
+        self._base_url = settings.speech_endpoint
+
+    async def start(self, session: MediaSession) -> None:
+        """Attaches the speech leg to one media session.
+
+        Args:
+            session: The session whose media leg is already attached.
+        """
+        body = json.dumps(
+            {"session_id": session.media_session_id, "language": session.language},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        await self._http.post_bytes(
+            f"{self._base_url}/sessions",
+            headers={"Content-Type": _CONTENT_TYPE_JSON},
+            content=body,
+        )
+
+    async def stop(self, session: MediaSession) -> None:
+        """Releases the speech leg attached to one media session.
+
+        Args:
+            session: The session whose speech leg is released.
+        """
+        body = json.dumps(
+            {"session_id": session.media_session_id},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        await self._http.post_bytes(
+            f"{self._base_url}/sessions/release",
+            headers={"Content-Type": _CONTENT_TYPE_JSON},
+            content=body,
+        )
+
+    async def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]:
+        """Yields the transcript segments for the life of one media session.
+
+        Each long poll waits up to SPEECH_POLL_TIMEOUT_SECONDS, its own read timeout above the
+        provider's hold time. A timeout or an empty answer is a silent poll and starts another
+        poll; each line is checked, so a final segment and the close line in one response deliver
+        the segment and then close the stream, and only the explicit close line ends it
+        (L-130(2), L-131(2), L-133(1)).
+
+        Args:
+            session: The live media session whose transcript is read.
+
+        Yields:
+            One TranscriptSegment per decoded line, in step-index order.
+
+        Raises:
+            SpeechRefusedError: The speech endpoint refused the audio, answered a batch past
+                HTTP_MAX_RESPONSE_BYTES or SPEECH_BATCH_MAX_LINES, or returned a line that is not
+                a well-typed segment.
+        """
+        # [confirm] (L-134): the poll query is provider-dependent; from_step_index is the first
+        # step the next answer includes, so a batch never skips a segment.
+        from_step = 0
+        while True:
+            try:
+                raw = await self._http.post_bytes(  # [confirm] (L-134): shared retry loop.
+                    f"{self._base_url}/sessions/{session.media_session_id}/transcript"
+                    f"?from_step_index={from_step}",
+                    headers={"Content-Type": _CONTENT_TYPE_STREAM},
+                    content=b"",
+                    timeout=SPEECH_POLL_TIMEOUT_SECONDS,
+                )
+            except PortTimeoutError:
+                # L-131(2): a silent poll is not the end of the leg; poll again.
+                continue
+            except PortRejectedError as error:
+                raise SpeechRefusedError() from error
+            if not raw:
+                # An empty answer is a silent poll too, never the end of the stream (L-131(2)).
+                continue
+            if _batch_lines(raw) > SPEECH_BATCH_MAX_LINES:
+                # The HTTP owner bounded the batch's bytes; one with more lines than a batch may
+                # hold, an unterminated last line included, is refused whole before any line is
+                # split, decoded or queued.
+                raise SpeechRefusedError()
+            for line in raw.split(b"\n"):
+                if not line.strip():
+                    continue
+                segment = _decode_line(line)
+                if segment is None:
+                    # The close line may share the response with the final segment; the
+                    # provider's explicit close is the only end of the stream (L-131(2)).
+                    return
+                from_step = max(from_step, segment.step_index + 1)
+                yield segment
+
+
+# The signing scheme is stated once in security/redaction-handoff.toml [signed_handoff]
+# (L-121); this layer cites it and declares no second construction.
+'''
+incorrect = '''
+❌ a second client, a host literal, a disabled certificate and a leaked payload
+import httpx
+
+async def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]:
+    async with httpx.AsyncClient(verify=False, follow_redirects=True) as client:
+        response = await client.post("https://speech.example/v1/transcribe", content=audio)
+    logger.info("answer %s", response.text)          # may quote the transcript
+    if response.status_code != 200:
+        raise PortError(response.text)
+    return response.json()                           # a raw dict crosses into application/
+
+❌ custody and secret handling broken
+self._last_frames.append(audio)                      # kept after returning, unbounded
+SECRET = "shared-with-backend"                       # a literal secret in the module
+if received == expected:                             # a timing-unsafe comparison
+    accept()
+'''
+
+[anti_patterns]
+patterns = [
+  "An adapter that keeps a buffer or a provider response object as a field, extending the custody window.",
+  "A retry loop with no bound and no backoff, so one failing provider stalls the event loop path.",
+  "A provider SDK imported in two modules, so a replacement is a rename across the package.",
+  "A settings read outside infrastructure/config/, which makes the layer untestable without an environment.",
+]
+
+[inherits]
+note = "The cross-cutting obligations of this layer are the files in [cross_cutting] must_read; this file states only what the infrastructure layer itself must satisfy."

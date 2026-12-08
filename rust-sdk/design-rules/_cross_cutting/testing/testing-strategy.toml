@@ -1,0 +1,615 @@
+# ============================================================
+# CROSS-CUTTING RULE: Testing strategy
+# ============================================================
+# Applies to: every crate, the root test program, the fixture set and the fuzz package.
+# A device SDK is tested at three levels: pure unit tests beside the code, one integration
+# program at the FFI seam, and one fuzz target per C export. Nothing here reaches a network,
+# a real clock or a real device.
+
+[metadata]
+rule_id = "testing-strategy"
+category = "testing"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Inline unit tests, one root scenario program, fixtures, and one fuzz target per export"
+description = """
+Every crate carries its unit tests inline in `#[cfg(test)]` modules. Cross-crate behaviour is
+tested by one program, `sdk/tests/main.rs`, over `tests/support/` doubles that are deterministic
+by construction: `FakeKioskController` (scripted from fixture screens), `FakeAgentEventSink`,
+`FakeLogSink`, `FakeGateway`, `FixedClock` and `SequenceIdFactory`. Golden screen fixtures compare
+byte for byte, policy cases run per language through `FieldClassifier` and the two [api]
+specifications, and the `cabi` smoke tests run under `--features cabi` on the host triple. One
+cargo-fuzz target per C export covers every method verb. A test that needs the network, the wall
+clock, a real id or a real device is a design bug in the test, not a slow test.
+"""
+
+# ============================================================
+# WHERE TESTS LIVE
+# ============================================================
+
+[test_homes]
+unit = """
+`#[cfg(test)] mod tests` beside the code in the same file, or a `#[cfg(test)]` sibling module
+inside the crate. Unit tests cover pure computations (`OutlineBuilder::build`,
+`FieldClassifier::classify`, `Redactor::redact`, `BackoffPolicy::delay`, `TransactionParser`)
+and aggregate invariants.
+"""
+integration = """
+`sdk/tests/main.rs` plus one file per scenario under `sdk/tests/`, with
+`tests/support/` for the doubles and the fixture loaders. `sdk/Cargo.toml` sets
+`autotests = false` and declares the one `[[test]] name = "scenarios"`, so no file in `tests/`
+is picked up as a second program.
+"""
+forbidden = """
+❌ A `tests/` folder under `sdk/crates/**` (the per-crate integration test folder of the source
+model). Cross-crate behaviour needs the whole wiring, which only the root program builds.
+"""
+cabi = """
+The `cabi` scenarios live in the same program behind `#[cfg(feature = "cabi")]` and run with
+`cargo test -p {project}-core --features cabi` on the host triple; the Android build leaves the
+feature off, so a broken C seam cannot ship silently.
+"""
+fuzz = """
+`sdk/fuzz/` is its own cargo-fuzz package (its own `[workspace]`, excluded from the sdk members
+and from the firewall scan); it names `libfuzzer-sys` only there.
+"""
+dev_dependencies = """
+A test-only crate is a `[dev-dependencies]` entry of the crate that needs it; a test helper never
+becomes a normal dependency and never appears in the shipped `.so`.
+"""
+
+# ============================================================
+# DOUBLES
+# ============================================================
+
+[doubles]
+fake_kiosk_controller = """
+Implements `KioskController` from a script of fixture screens: `read_screen` returns the
+recorded tree for the current golden, `take_screenshot` returns the fixture pixels,
+`perform` returns a recorded `ActionOutcomeRecord` or a scripted `KioskControllerError`. It
+records every call, so a test asserts what the agent asked for, in order.
+"""
+fake_agent_event_sink = """
+Implements `AgentEventSink` and forwards every `AgentEventRecord` to an unbounded
+test channel in delivery order. Scenarios collect the events and assert their expected correlation
+ids. The callback never waits for a receiver and never re-enters the core.
+"""
+fake_log_sink = """
+Implements `LogSink`, records every `LogRecord` in order and lets a test assert that each field
+is on the allowlist and no value contains a token, a phone number or a text.
+"""
+fake_gateway = """
+Implements the five gateway ports (`SessionGateway`, `DecisionGateway`, `ReportGateway`,
+`LoanGateway`, `MembersGateway`) and `InstructionStream`: scripted answers, scripted errors
+(`GatewayError::Unavailable`, `Rejected { code }`, `Unauthenticated`) and a call log. A test
+asserts one POST per logical operation and the same idempotency key across retries.
+"""
+fixed_clock = """
+Implements the kernel `Clock`, returns a fixed `Timestamp` and advances only when the test says
+so; no test reads `SystemTime`.
+"""
+sequence_id_factory = """
+Implements the kernel `IdFactory`, returns ids from a fixed sequence and the same value for the
+same call number, so an id assertion is stable across runs.
+"""
+rules = """
+A double never sleeps, never touches the filesystem outside a temp `data_dir`, never opens a
+socket and never panics on an expected input. `FakeKioskController` and `FakeGateway` are the
+only fakes that can answer errors; every other double is infallible.
+"""
+
+# ============================================================
+# FIXTURES
+# ============================================================
+
+[fixtures]
+screens = """
+`sdk/fixtures/screens/{app_package}/{screen}.tree.json` is the recorded accessibility tree;
+`.outline.txt` and `.fingerprint` are the expected outputs. The test compares them byte for
+byte: `OutlineBuilder` -> `.outline.txt`, `FingerprintMapper` -> `.fingerprint`. A changed
+output is a reviewed fixture change, never a tolerant assertion.
+"""
+screen_names = """
+`{app_package}` uses the loan vocabulary of the feature scope: a fine-payment screen, a
+catalogue-search screen, a loan-renewal screen, a due-date reminder and a borrow-and-return
+screen. No fixture names the product, a provider or a real person.
+"""
+policy = """
+`sdk/fixtures/policy/{language_tag}/{case}.json` (language tags `en`, `sr-Cyrl`, `sr-Latn` in v1)
+holds an action, a `UiNode` snippet and the expected `PolicyVerdict`; the test classifies with
+`FieldClassifier` and runs `ActionPermittedSpecification` and `ApprovalRequiredSpecification`.
+"""
+lending_desk = """
+`sdk/fixtures/lending/{language_tag}/{case}.json`, `fines/...` and `holds/...` hold the
+rule-table cases of the lending-desk modules; the tables are deterministic, so each case has
+one expected category, transaction, alert or verdict.
+"""
+audio = """
+`sdk/fixtures/audio/{sample}.pcm` holds synthetic 16 kHz mono frames; no recording of a person
+is committed.
+"""
+data = """
+Every fixture is synthetic and obviously fake (`security-privacy.toml [invariant].example_data`);
+no real phone number, name, member card number or card number appears.
+"""
+no_live = """
+No fixture is fetched at test time and no test writes a golden file: `cargo test` is offline and
+read-only.
+"""
+
+# ============================================================
+# SCENARIOS
+# ============================================================
+
+[scenarios]
+unit_crates = """
+Each crate's inline tests: aggregate invariants, value-object constructors, pure computations,
+the error-code mapping of every `{Aggregate}Error` variant and the `Debug`-redaction tests of
+`log-redaction.toml`.
+"""
+golden_screen = """
+Every fixture screen: tree -> outline and fingerprint, compared byte for byte, under the
+`DEVICE_MAX_*` caps.
+"""
+policy_per_language = """
+Per language, the two [api] specifications over `FieldClassifier`'s `FieldClass`: secret fields
+block typing, the final-confirmation class blocks without an approval, a money-moving or an outbound-message kind
+requires its `ApprovalKind`, and `Block` wins over `RequireApproval` over `Allow`.
+"""
+route_replay = """
+A recorded `Route` is replayed on a matching `ScreenFingerprint` and yields the recorded step;
+a changed fingerprint falls through to the cache or the backend tier. The replay never performs
+an action the policy blocks.
+"""
+route_admission = """
+`RouteBody::canonical_bytes()` of the api_domain.toml fixture is the 206-byte format-1 vector
+(route_id right after format). A route of 41 steps, and one of 41 entry fingerprints, is refused
+as `RouteCheck::Limits` with zero `canonical_bytes()` calls and zero signature checks; an
+admitted route is encoded once and those bytes are the ones verified. Revocation matches the
+signed `body.route_id`, and the received-route store writes that id into its `route_id` column,
+reads it back, and treats a column that disagrees with the body as `Unavailable`.
+"""
+store_schema = """
+An encrypted store whose `schema_version` names a module this build has no migration for is
+refused as `SchemaTooNew` at version 0 as well as at a later version; a known module newer than
+this build is refused, and a fresh store migrates and reopens.
+"""
+redaction_ordinals = """
+`PlaceholderMap::try_record` derives the rendering from the class and the ordinal, so no value
+is ever bound to `<SECRET>`; with `<PHONE_2>` restored first, the next two phone numbers receive
+`<PHONE_1>` and `<PHONE_3>`, and a bound ordinal or value is refused.
+"""
+opus_encoding = """
+One valid 20 ms frame of 16 kHz mono PCM, encoded and finished, is a non-empty Ogg stream:
+`OpusHead` (input rate 16 000, a non-zero pre-skip) and `OpusTags` pages, one audio packet that
+decodes to 960 samples at 48 kHz, granule position 960 and the end-of-stream flag on the last
+page.
+"""
+circulation_loop = """
+One observe -> decide -> act loop with a scripted `FakeKioskController`: step budget exhausted
+reports `BudgetExhausted`, a retry keeps its step index, a policy block reports
+`StepOutcome::PolicyBlocked`, and the loop never exceeds `DEVICE_MAX_STEPS_PER_RUN` or the [api]
+`MAX_STEPS_PER_TASK`.
+"""
+consent_withdrawal = """
+Start a run and a recording, queue one upload of each purpose, withdraw `loan_history` and
+then `audio_capture`: the run is cancelled, capture stops, the withdrawn purposes' uploads are
+dropped, the withdrawal decision is still queued as critical, and the host receives
+`ConsentWithdrawn` per purpose.
+"""
+auth_expiry = """
+`login` -> `verify_otp` stores the `device_token` -> `FakeGateway` answers 401 `TOKEN_EXPIRED` on
+the next call -> the repository is empty, `Unauthenticated` reaches the caller and a second
+`verify_otp` stores a new token. There is no refresh path to test.
+"""
+caps = """
+One unit test per pair asserts every `DEVICE_MAX_*` is not looser than the [api] `MAX_*` it
+narrows: `DEVICE_MAX_OUTLINE_ENTRIES` <= `MAX_OUTLINE_ENTRIES`,
+`DEVICE_MAX_OUTLINE_BYTES` <= `MAX_OUTLINE_BYTES` and `DEVICE_MAX_STEPS_PER_RUN` <=
+`MAX_STEPS_PER_TASK`; the tree caps have no [api] counterpart and are held to the performance
+budget.
+"""
+pf10_reply = """
+`draft_reply` refuses an `Otp` item and binds a message item's `NotificationKey` to its
+`DraftNotice` task; a `SendDueNotice` is refused with `PolicyBlocked` before the
+app's outbound-message approval and handed to `perform` with the bound `notification_key` after it; a task
+with no binding ends the step as `TargetMissing`; the binding is released at the task's terminal
+status (`_cross_target` §4.2; the drafting feature of `product/features/feature-scope.toml`).
+"""
+lending_desk = """
+Golden lending-desk rule fixtures per language tag under `fixtures/lending/`, `fixtures/fines/`
+and `fixtures/holds/`, plus each new purpose's consent gate; `fixtures/readinglog/` covers
+the block and focus rules. Every rule replays from its fixture byte for byte.
+"""
+dto_bijection = """
+A `shared-gateway-infrastructure` test asserts `Action <-> ActionDto` is a bijection over every
+`ActionKind`: every `Action` maps to one DTO and back unchanged, so the hand-authored schema and
+the Rust vocabulary cannot drift.
+"""
+checkout_handoff = """
+A `CheckoutHandoff` test asserts exactly one of `url` | `payment_uri` is present, `expected_origin`
+with `url`, `expected_package` with `payment_uri`, and a refusal at construction otherwise; the
+wire DTO is never constructed with both or neither.
+"""
+approval_record = """
+An `approval_record(dto)` test asserts every `ApprovalDto` field reaches `ApprovalRecord`: `kind`
+as its wire text, `amount` as `Some(MoneyRecord { minor_units, currency })` for a money approval
+and `None` otherwise, and the id, task, summary, expiry, decision and hand-off unchanged. The cabi
+smoke program decodes the record's JSON and finds the same eight keys by name.
+"""
+unknown_enum = """
+A DTO enum's `Unknown` is handled per `_cross_target` §9.2.8: `ApprovalKindDto::Unknown` renders
+generically and still requires the user's decision; an `ActionKindDto::Unknown` from the
+backend is refused with `VALIDATION_FAILED`; no `Unknown` is silently mapped to a default.
+"""
+decision_timeout = """
+A unit test asserts the three decision calls (`decide_step`, `classify_screen`, `match_screen`)
+are configured with `DECISION_TIMEOUT_MS` plus the connect margin, and not with
+`HTTP_TIMEOUT_MS`; the constant is imported/re-exported from `shared-api-application::constants`, never redefined.
+"""
+client_retry = """
+A wiremock server asserts that an idempotency-keyed call retries on 429, 503 and a dropped
+connection with the same `Idempotency-Key`, stops at `MAX_ATTEMPTS`, waits at least
+`Retry-After` on a 429, returns `Rejected { code, retry_after_s }` on a final 429 with that
+response's own code (`RATE_LIMITED` for a bodyless 429 after an earlier 429 named another code)
+and `Unavailable` on a final 503, and does not retry 401 or 426. No attempt starts once
+`RETRY_BUDGET_MS` is spent (a zero remainder included), a slow response body is cut by the call's
+deadline, and a registry code carried by another HTTP status is `MalformedResponse`. A second test enqueues one row
+and asserts the queue's next-attempt delay is applied once per flush, not once per client wire
+attempt.
+"""
+run_requested = """
+`InstructionStream` delivers `RunRequested { task_id, goal }` -> `InstructionReceivedEvent` ->
+`lending` queues and starts one run under `member_card_scan` and `loan_history`; a second
+`RunRequested` waits in arrival order; a missing consent leaves it queued and reports
+`ConsentRequired`.
+"""
+device_step = """
+One test per refusal of `agent-executor [route_verification]` (bad root certificate, bad
+signature, expired, future-issued beyond skew, wrong task, wrong step, wrong device, wrong
+package, wrong version, entry fingerprint absent, oversize payload, too many steps, revoked
+route); each asserts `RouteVerdict::Rejected`, no action from the route and the decide path
+continuing. A replay test asserts the first `expect` mismatch yields `RouteVerdict::Diverged` with
+`diverged_at` and the decide path; an offline test finishes a held route with no gateway and
+asserts the result is queued; an approval-stops-offline test asserts no `perform` for a
+`RequireApproval` route action; an at-most-once test delivers the same `(step_id, attempt)` twice
+and asserts one action sequence and one re-posted result. A signed-route fixture is shared with
+the backend's route-library signer (S4) so canonical bytes are proved on both sides.
+"""
+wipe = """
+`wipe` deletes every table, every recording and queue body file, the token and the `DeviceId`;
+the next start mints a new `DeviceId`, and a `create` with the old database key fails with
+`STORE_LOCKED`.
+"""
+
+# ============================================================
+# C ABI SMOKE TESTS (--features cabi, host triple)
+# ============================================================
+
+[cabi_smoke]
+feature = """
+`cargo test -p {project}-core --features cabi` on the host triple; the Android build leaves the
+feature off.
+"""
+callback_shapes = """
+Both shapes of `{c_prefix}_core_callbacks_t` (`c-abi-contract.toml [callbacks]`): the report-only
+members (`on_event`, `on_log`) and the request/response members (`read_screen`,
+`take_screenshot`, `perform`). `_set_callbacks` copies the table and publishes it once the
+previous table has drained, `void *user_data` comes back unchanged and a NULL table clears.
+"""
+null_rule = """
+The NULL rule per shape: a NULL report-only member is skipped (no delivery, no crash); a NULL
+request/response member answers `{C_PREFIX}_STATUS_UNSUPPORTED` (the core falls back to tree-only
+observation).
+"""
+error_mapping = """
+The status -> callback-error mapping of `c-abi-contract.toml [callbacks.status_mapping]`, onto the
+product's configured `[device_controller.errors].type` (`KioskControllerError` in the worked
+library product): `UNAUTHORIZED` -> `Denied { reason }`, `UNSUPPORTED` -> `Unsupported`,
+`UNAVAILABLE` -> `Interrupted`, `INTERNAL` -> `Unexpected { detail }`, any other -> `Unexpected`.
+"""
+timed_out = """
+A request/response callback that does not return within the adapter's `timeout` is abandoned:
+`TimedOut` is set by Rust, the late result is discarded, and the handle stays usable. The test
+injects a millisecond timeout; production passes `CALLBACK_TIMEOUT_MS` (5 000 ms).
+"""
+delivering_thread = """
+`_free` and `_set_callbacks` are called from inside a callback on the delivering thread:
+`_free` returns at once and the handle is released once that callback and every other admitted
+callback has returned; `_set_callbacks` answers `{C_PREFIX}_STATUS_CONFLICT` and changes
+neither admission nor the table.
+"""
+transactional_replace = """
+`_set_callbacks` is called while a callback of the previous table is in flight: it does not
+return, no callback of the previous table starts and the proposed table is not used until that
+callback returns; then it answers `{C_PREFIX}_STATUS_OK` and an event that arrived meanwhile is
+delivered to the new table. With the drain grace expired instead (the test injects a millisecond
+grace into `replace`; production passes `SET_CALLBACKS_DRAIN_GRACE_MS`), it answers
+`{C_PREFIX}_STATUS_UNAVAILABLE` with `DEVICE_UNAVAILABLE`, the previous table still receives
+events and no proposed member or `user_data` was ever used.
+"""
+free_quiescence = """
+`_free` is called from another thread while a callback is in flight: it does not return and the
+handle is not released until that callback has returned, however long that takes (the test holds
+the callback longer than the drain grace); no new callback starts meanwhile, and the handle is
+released exactly once. A `_set_callbacks` that races it publishes nothing and answers
+`{C_PREFIX}_STATUS_SHUT_DOWN`.
+"""
+shutdown_admission = """
+`_shutdown` is called while a callback is in flight: it answers `{C_PREFIX}_STATUS_OK` without
+waiting for it, no callback starts afterwards, a later `_set_callbacks` answers
+`{C_PREFIX}_STATUS_SHUT_DOWN`, a repeated `_shutdown` answers `OK`, and `_free` still waits for
+the admitted callback before it releases the handle.
+"""
+log_levels = """
+The five `{C_PREFIX}_LOG_LEVEL_*` constants are `0..=4` in `LogLevelRecord` order,
+`log_level_value` names the constant of every variant, and an `on_log` payload built from a
+`LogRecord` carries that value in `level`.
+"""
+seven_statuses = """
+The seven statuses a CI host with no device and no backend cannot produce: `UNAUTHORIZED`,
+`CONSENT_REQUIRED`, `POLICY_BLOCKED`, `UNAVAILABLE` and `INTERNAL` through generated verbs with
+`FakeGateway` and `FakeKioskController` answering the matching errors (`CONSENT_REQUIRED` and
+`POLICY_BLOCKED` as the status of a network-backed run's one completion event);
+`UNSUPPORTED` through the NULL-member rule of a request/response callback; `PANIC` through
+`catch_unwind` around a body made to panic.
+"""
+c_lib_statuses = """
+The other seven statuses are the ones a CI host produces deterministically, and c-lib's ABI tests
+keep them (c-lib `verification/abi_tests.toml [abi_test_rules]` status_reachable and
+other_statuses): four in `test_status.c`, which needs no live core (`OK`, `NULL_POINTER`,
+`INVALID_UTF8`, `INVALID_ARGUMENT`), and three in `test_core.c`, which does (`NOT_FOUND`,
+`CONFLICT`, `SHUT_DOWN`). This program adds only the seven above, so the two suites do not
+duplicate each other and together reach all 14.
+"""
+completion_event = """
+A network-backed verb returns `{C_PREFIX}_STATUS_OK` at once with `out_correlation_id`, then
+delivers exactly one `{C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED` event carrying the same
+correlation id, the final status, the registry code and the result JSON. A business failure of an
+accepted operation (`CONSENT_REQUIRED`, `UNAUTHENTICATED`) is that event's status, never the
+verb's; only a `SubmissionRefusal` (`INVALID_ARGUMENT`, `SHUT_DOWN`) returns synchronously.
+"""
+free_races_a_verb = """
+A verb is held inside its facade on one thread while `_free` runs on another: `_free` takes the
+state out of the live-handle slot and returns, the state is dropped only when the verb returns,
+and every later call on the handle (a verb, `_set_callbacks`, `_shutdown`) answers
+`{C_PREFIX}_STATUS_SHUT_DOWN` without touching freed memory. A loop of concurrent verbs and one
+`_free` never fails and always releases the state once.
+"""
+reply_member_serialised = """
+Two threads call the same request/response member while the host holds the first call: the
+second does not reach the host until the first reply is copied, the host reuses its one reply
+buffer at the second call, and each caller gets its own bytes. A reply that arrives after the
+wait timed out is still copied before the member and the guard are released: an external
+`_free` waits for it, and a queued call of the member waits too.
+"""
+null_pointer_detail = """
+After an INVALID_UTF8 left `VALIDATION_FAILED`/`request` in the detail, a NULL out pointer, a
+`{ NULL, 1 }` request view and a `{ NULL, 1 }` config view each answer
+`{C_PREFIX}_STATUS_NULL_POINTER` with an empty code and field; `_last_error_detail(NULL)` answers
+NULL_POINTER and leaves the slot as it was.
+"""
+handle_state_before_lengths = """
+After a successful `_shutdown`, `{ NULL, 0 }` passed to `_core_create_task` with valid output
+storage answers `{C_PREFIX}_STATUS_SHUT_DOWN` (11), not INVALID_ARGUMENT, and writes no out; the
+same view on a live handle answers INVALID_ARGUMENT with `VALIDATION_FAILED`/`request`.
+"""
+queued_replacement_grace = """
+One `_set_callbacks` drains behind an admitted callback while a second, with a millisecond grace,
+queues behind it: the second answers `{C_PREFIX}_STATUS_UNAVAILABLE` within its own grace from
+entry, leaves the first one's draining state alone and never uses its proposed table; when the
+first publishes in time, the queued one publishes after it, within its grace.
+"""
+
+# ============================================================
+# FUZZ
+# ============================================================
+
+[fuzz]
+package = "`sdk/fuzz/`, its own cargo-fuzz package with `libfuzzer-sys` named only there"
+targets = """
+One target per export of `shared-cabi-presentation`: `sdk/fuzz/fuzz_targets/core_{verb}.rs`. Every
+method verb of the exports row has its target, and every target has its smoke case; a verb added
+to the ABI adds its target in the same change.
+"""
+smoke = """
+Each target seeds arbitrary bytes for the views and asserts the function returns a status, never
+a crash: every status is reachable without a panic, and a NULL handle is a no-op or a status.
+"""
+network_backed = """
+A network-backed verb's case asserts the immediate `{C_PREFIX}_STATUS_OK` with `out_correlation_id`
+and the one `OPERATION_COMPLETED` event that follows, matched by correlation id.
+"""
+targets_list = [
+    "core_new",
+    "core_free",
+    "core_set_callbacks",
+    "core_shutdown",
+    "core_start_run",
+    "core_push_notification",
+    "core_wipe",
+    "core_create_task",
+    "core_grant_consent",
+]
+note = """
+The list shows the shape; every verb of the exports row has its target, not only these examples.
+"""
+
+# ============================================================
+# GATES BEFORE A COMPLIANCE REVIEW
+# ============================================================
+
+[gates]
+rule = """
+`just lint`, `just check-boundaries`, `just check-drift` and `just rename-check` run before any
+compliance review, in that order. A failing gate is the review's first finding; a config review
+does not start while one is red.
+"""
+lint = """
+`just lint` runs `cargo fmt --check` and clippy with the workspace deny list, in every workspace.
+"""
+check_boundaries = """
+`just check-boundaries` proves the crate graph, the module edges and the forbidden edges:
+`sdk/` never imports `backend/`, an `extern \"C\"` export lives only in `shared-cabi-presentation`, and
+NO sdk crate names `shared-api-presentation`, and no crate outside `shared-gateway-infrastructure` names `shared-api-infrastructure` (S-66).
+"""
+check_drift = """
+`just check-drift` proves the generated artefacts match their source: the C header, the Kotlin
+bindings and the error-code registry. A test fixture is not a generated artefact and is never
+excluded from review by this gate.
+"""
+rename_check = """
+`just rename-check` proves no expanded product name appears outside the derived identifiers, so
+the token discipline of every file in this folder still holds.
+"""
+compliance = """
+Only then does `compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md` run.
+"""
+no_device = """
+There is no device or emulator in Rust CI: the `cabi` scenarios run on the host triple, the
+golden fixtures are files, and every timing check is a `#[ignore]` test run on an A53-class
+reference device by the performance job, never in the pull-request pipeline.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does every crate keep its unit tests inline, with no `sdk/crates/**/tests/` folder?
+✅ Is every cross-crate test in `sdk/tests/main.rs` over the six doubles, with `autotests = false`?
+✅ Is every clock `FixedClock` and every id `SequenceIdFactory`, with no `SystemTime` or `Uuid`?
+✅ Do the golden outlines and fingerprints compare byte for byte?
+✅ Are the policy cases run per language through `FieldClassifier` and the two [api] specifications?
+✅ Are the consent withdrawal cascade, the 401 token clear and the `RunRequested` flow covered?
+✅ Is every `DEVICE_MAX_*` asserted `<=` its [api] `MAX_*`?
+✅ Do the `cabi` smoke tests cover both callback shapes, the NULL rule, the status mapping, the
+   deadline, the delivering-thread rules, the transactional `_set_callbacks` (publish after the
+   drain, rollback on its timeout), the quiescent external `_free`, the log levels and the seven
+   statuses c-lib's ABI tests cannot produce?
+✅ Does every C export have its fuzz target and its smoke case?
+✅ Do the four `just` gates pass before the compliance review?
+"""
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[scan_greps]
+command = "Run from the repo root; scan roots sdk/tests, sdk/crates and sdk/fuzz."
+must_not_match = [
+    "find sdk/crates -type d -name tests",
+    "grep -rn 'SystemTime::now' sdk/tests --include='*.rs'",
+    "grep -rnE 'Uuid::new_v4|thread_rng' sdk/tests --include='*.rs'",
+    "grep -rnE 'reqwest|tokio_tungstenite' sdk/tests --include='*.rs'",
+    "grep -rn '#\\[ignore\\]' sdk/tests --include='*.rs' --exclude='*timing*'",
+]
+must_match = [
+    "grep -rn 'autotests = false' sdk/Cargo.toml",
+    "grep -rn 'name = \"scenarios\"' sdk/Cargo.toml",
+    "grep -n 'pub struct FakeKioskController' sdk/tests/support/fake_kiosk_controller.rs",
+    "grep -n 'pub struct FakeAgentEventSink' sdk/tests/support/fake_agent_event_sink.rs",
+    "grep -n 'pub struct FakeLogSink' sdk/tests/support/fake_log_sink.rs",
+    "grep -n 'pub struct FakeGateway' sdk/tests/support/fake_gateway.rs",
+    "grep -n 'pub struct FixedClock' sdk/tests/support/fixed_clock.rs",
+    "grep -n 'pub struct SequenceIdFactory' sdk/tests/support/sequence_id_factory.rs",
+    "grep -rn 'cfg(feature = \"cabi\")' sdk/tests/",
+    "grep -rn 'DECISION_TIMEOUT_MS' sdk/tests/",
+]
+counts = """
+Zero per-crate `tests/` folders; zero `SystemTime::now` or `Uuid::new_v4` in the test program;
+one `[[test]]` target; one fuzz target per exported C verb (count the verbs in the presentation
+`exports` row and the files under `sdk/fuzz/fuzz_targets/` and compare); zero `#[ignore]` on
+non-timing tests (only the A53 device-budget timing tests under `*timing*.rs` carry `#[ignore]`).
+"""
+test_code = """
+The code this rule governs is test code: the `[test_code]` exemption of `formatting.toml`
+applies to `sdk/tests/` and `sdk/fuzz/`, but not to a golden file's content, which is reviewed
+like production data.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad_test = """
+// ❌ The test reads the wall clock, mints a random id and reaches the network.
+#[tokio::test]
+async fn flush_sends_a_report() {
+    let queue = OfflineQueue::new(SystemClockAdapter::new(), UuidIdFactory::new());
+    queue.enqueue(QueuedUpload::sample()).await.unwrap();
+    queue.flush().await.unwrap();
+    assert!(queue.is_empty());
+}
+"""
+
+good_test = """
+// ✅ Fixtures, a fixed clock, a scripted gateway and an assertion on the sent key.
+#[test]
+fn flush_sends_one_report_with_the_stored_key() {
+    let fixture = Fixtures::load_screen("com.example.library", "catalogue");
+    let device = FakeKioskController::from_tree(fixture.tree());
+    let gateway = FakeGateway::answering_ok();
+    let core = TestCore::new(FixedClock::at(1_760_000_000_000), SequenceIdFactory::new(7));
+
+    let queued = core.enqueue_step_report(&device, &gateway).expect("queued");
+    core.flush_once().expect("flushed");
+
+    assert_eq!(gateway.report_calls().len(), 1);
+    assert_eq!(gateway.report_calls()[0].idempotency_key, queued.idempotency_key);
+    assert!(core.queue_is_empty());
+}
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before writing a test:
+1. Is the behaviour pure? An inline unit test beside the code.
+2. Does it cross a crate, the FFI seam or the event bus? The root scenario program.
+3. Name the double: `FakeKioskController`, `FakeAgentEventSink`, `FakeLogSink`,
+   `FakeGateway`, `FixedClock`, `SequenceIdFactory`.
+4. If the answer needs a real clock, a real id, a socket or a device, the test is wrong: change
+   the seam, not the test's tolerances.
+5. Add the fixture under `sdk/fixtures/` and assert byte for byte.
+6. Does it touch a C export? Add the `cabi` case and, for a new verb, its fuzz target.
+"""
+
+when_reviewing = """
+When reviewing tests:
+1. Look for `unwrap`, `sleep`, `SystemTime::now`, `Uuid::new_v4` and a network client: each is a
+   finding.
+2. Check that the assertion names the value (a key, a status, a byte) and not just `is_ok()`.
+3. Check that a policy test runs through `FieldClassifier` rather than hand-building a
+   `FieldClass`.
+4. Check the caps: is a new `DEVICE_MAX_*` covered by its `<=` assertion?
+5. Run the four `just` gates and record their exit codes before the compliance review.
+"""
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]
+
+[local_notes]
+where = """
+`sdk/tests/main.rs` and `sdk/tests/support/` hold the program and the six doubles;
+`sdk/fixtures/` holds the golden screens, the policy cases and the lending-desk rule cases;
+`sdk/fuzz/` holds the targets; `src/bootstrap/` is what the test core wires, so a scenario uses
+the same composition root as production.
+"""

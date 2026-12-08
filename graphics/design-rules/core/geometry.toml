@@ -1,0 +1,91 @@
+# ============================================================
+# DESIGN RULE: Geometry — tessellation, stroking, bounds, hit testing
+# ============================================================
+# Applies to: graphics-domain geometry/ (graphics.md §4.1, §10.1). The one place a path or a rounded
+# rect becomes triangles, a polyline becomes a stroked strip, or a point becomes a hit.
+# Source: graphics.md §4.1, §10.3; design-rules/core/scene.toml.
+
+[metadata]
+rule_id = "geometry"
+layer = "core"
+category = "geometry"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+
+[rule]
+name = "Tessellation is deterministic, bounded and free of degenerate triangles"
+description = """
+geometry/ turns the scene's paths and rounded rects into indexed triangles (a rect through its
+PathData::rounded_rect outline, the path the vertex cap counts it by), strokes a polyline into
+a triangle strip, computes a node's bounds and answers a hit test. It is pure and deterministic: the
+same points and transform give the same vertices and indices in the same order. It never exceeds
+MAX_VERTICES_PER_FRAME silently: an over-limit tessellation returns CoreError::LimitExceeded before
+it writes. A degenerate triangle (zero area, a repeated index) is a bug, not a tolerated output.
+"""
+
+[tessellation]
+arc_steps = "an arc is approximated by a fixed number of segments derived from its radius and a named tolerance constant; the step count is not a call-site literal; the step angle comes from the sagitta in f64 through 2 * asin(sqrt(tolerance / (2 * r))), so no radius cancels it, and a radius whose tolerance would need more than MAX_ARC_STEPS is CoreError::LimitExceeded, never a coarser arc"
+winding = "one winding order for every path: a contour with positive signed area is an outline and one with the opposite winding a hole of the smallest outline around it; each outline is bridged to its holes and ear-clipped, so a concave outline or a hole is never overfilled by a fan; every orientation test (the signed area, summed relative to the first corner, and each cross product) runs in f64, so translating a path never changes its winding, and every bridge is clean: it leaves the hole's rightmost vertex for the vertex the +x ray sees, or else the nearest vertex right of the hole, at the occurrence of a duplicated bridge end whose interior corner faces the hole, and it crosses no edge and runs through no vertex and along no edge of the polygon or of a hole still to be merged (a ray running exactly through vertices never picks one behind them); the ear clipper drops a collinear corner without a triangle only once no other corner still in the ring sits at its point, so a bridge's duplicated end is never dropped while its twin remains and the ring never folds onto itself"
+rounded_rect = "a Rect node is drawn and counted through the same path: PathData::rounded_rect, tessellated like any outline, so its share of MAX_VERTICES_PER_FRAME is its tessellated outline's vertices; only square corners (radius 0) keep the RECT_VERTICES quad"
+index = "indices are u32 and reference the vertex buffer this mesh returned; no index points outside it"
+determinism = "the multiplication order and the segment count are fixed, so two runs give equal bytes (§10.2)"
+limits = "the tessellator checks the vertex cap against MAX_VERTICES_PER_FRAME and returns LimitExceeded without a partial write"
+
+[stroking]
+polyline = "stroke_polyline turns an interleaved x, y polyline into a triangle strip with a constant width; a join is a mitre or a round join, chosen by the caller's argument"
+width = "the width is a host argument in physical pixels; a default width is not written here"
+degrade = "a hairline narrower than one pixel widens to one pixel rather than disappearing"
+caps = "no stroke produces a NaN, an infinite coordinate or a zero-length normal"
+check = "Mesh::check rejects a non-finite position, colour or uv as well as an out-of-range or degenerate triangle, so every attribute the GPU reads is finite"
+
+[bounds_and_hit]
+bounds = "a node's bounds include its stroke width and its children; the dirty region is derived from them"
+hit_test = "hit_test(x, y) returns the topmost node under the point, honouring the transform and the rounded corner; it returns None outside every node"
+order = "hit testing walks the scene in reverse paint order, the same order the renderer draws"
+
+[property_tests]
+proptest = "property tests bound the triangle count, assert no degenerate triangle and assert no index outside the buffer"
+fixtures = "a fixed path, a rounded rect and a polyline are the unit-test fixtures; a golden covers the drawn result (§15.1-§15.2)"
+
+[enforcement]
+xtask = "cargo xtask check fails a float cast or an unsafe block in the module; clippy runs -D warnings"
+tests = "the geometry tests and the proptest suite run with cargo test (§15.1)"
+goldens = "the heatmap and the fine strip goldens cover the tessellated output"
+
+[quick_check]
+check = """
+- Is tessellation deterministic, with a fixed step count for an arc?
+- Does an over-limit tessellation return LimitExceeded without a partial write?
+- Is every index inside its vertex buffer, with no zero-area triangle?
+- Does a stroke take its width as an argument and stay finite?
+- Does hit testing walk the reverse paint order and honour the rounded corner?
+"""
+
+[example]
+code = '''
+/// Strokes an interleaved x, y polyline of the host's `width` and `join` into a checked triangle
+/// strip; fewer than two points or an odd count is GeometryError::PointCount.
+pub fn stroke_polyline(points: &[f32], width: f32, join: Join) -> Result<Mesh, CoreError> {
+    if points.len() < 4 || !points.len().is_multiple_of(2) {
+        return Err(CoreError::Geometry { at: "stroke_polyline", kind: GeometryError::PointCount });
+    }
+    Mesh::strip(offset_strip(points, width, join)?).check(MAX_VERTICES_PER_FRAME)
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §10.3 and §15.1",
+  "design-rules/core/scene.toml",
+]
+do = [
+  "keep the segment count and the multiplication order fixed",
+  "return LimitExceeded before a partial write",
+  "cover a new shape with a unit test, a property test and a golden",
+]
+never = [
+  "emit a degenerate triangle or an out-of-range index",
+  "write a width or a tolerance at the call site",
+  "make tessellation depend on a clock, a thread or a GPU",
+]

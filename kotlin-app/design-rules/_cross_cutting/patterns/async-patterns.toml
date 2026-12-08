@@ -1,0 +1,158 @@
+# ============================================================
+# CROSS-CUTTING RULE: Async Patterns
+# ============================================================
+# Applies to: every coroutine, Flow and dispatcher use in the app.
+# Source: kotlin-app.md §3.2 (dispatchers), §4.1 (viewmodels, state), §4.3
+# (common/dispatchers), §7.2 (async-patterns); DECISIONS D7, D41.
+
+[metadata]
+rule_id = "async-patterns"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core"]
+version = "1.0.0"
+
+[rule]
+name = "Structured concurrency: a scope per owner, a Flow per stream, an injected dispatcher per need"
+description = """
+Every coroutine runs in a scope its owner cancels: viewModelScope for a screen, the
+composition's remembered scope in the shell, or a test's runTest ({Project}Application owns no
+start-up coroutine scope). A stream is a Flow collected once
+with stateIn, and a stream that depends on a parameter uses flatMapLatest so the old one is
+cancelled. The app injects a dispatcher for its own CPU work and for DataStore; it never names
+Dispatchers.* at a call site and never wraps an SDK call. GlobalScope and runBlocking do not exist
+in main code.
+"""
+
+# ============================================================
+# SCOPES
+# ============================================================
+
+[scopes]
+viewmodel = "viewModelScope in a ViewModel; cancelled when the ViewModel clears, so a navigation cancels the call."
+application = "none: {Project}Application starts no coroutine. The shell's {Project}AppState collects the injected StateFlow<SdkState> in the composition and logs the first Ready or Failed (§3.3); nothing in :app starts an unbounded coroutine."
+test = "runTest with a TestDispatcher; MainDispatcherRule replaces Dispatchers.Main."
+never = ["GlobalScope", "runBlocking in main code", "a scope created per call and never cancelled", "a CoroutineScope stored in a companion", "a suspend function called from a non-suspend context through a new thread"]
+cancel = "a cancelled screen cancels its work: no coroutine outlives the ViewModel and no callback writes to a cleared state."
+
+# ============================================================
+# FLOWS
+# ============================================================
+
+[flows]
+state = "stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial) for every screen state."
+parameterised = "flatMapLatest for a stream that depends on a changing parameter: a selected day, a loan id, a filter; the previous upstream is cancelled."
+combine = "combine for two streams the screen needs at once; no nested collect inside a collect."
+map = "map for a pure transformation; a suspend transformation inside a stream uses transform or mapLatest."
+one_shot = "a one-shot suspend call is launched from viewModelScope; it is not modelled as a Flow."
+errors = "an upstream failure is a typed state (or the SDK's Outcome), not a catch that emits a default; a CancellationException is never caught."
+effect = "the one-off effect channel is separate from the state flow (unidirectional-data-flow.toml)."
+collection = "collect once in the ViewModel and once in the Route for effects; a composable collects with collectAsStateWithLifecycle."
+
+# ============================================================
+# DISPATCHERS
+# ============================================================
+
+[dispatchers]
+rule = "Dispatchers.* is named only in :app/di/AppModule (the @Provides functions) and in :core:testing; every other use is an injected @Dispatcher qualifier."
+inject = "@Dispatcher({Project}Dispatchers.IO) for DataStore, @Dispatcher({Project}Dispatchers.DEFAULT) for the app's own CPU work (parsing, sorting a large list, a diff)."
+sdk = "no dispatcher for a surface call: the surfaces are main-safe by contract; wrapping one in withContext(IO) is a violation."
+main = "the main dispatcher is implicit in viewModelScope and in a composable; the app does not switch to it by hand."
+datastore = "DataStorePreferencesRepository takes the IO dispatcher; its Flow is main-safe to collect."
+cpu = "a CPU-bound mapping of a large list runs on Default and returns to the caller's context; a small map stays where it is."
+
+# ============================================================
+# CANCELLATION
+# ============================================================
+
+[cancellation]
+rule = "A suspending call is cancellation-safe: no finally that swallows CancellationException, no catch (Throwable) that turns a cancel into an error, no mutex held across a suspension that cannot be cancelled."
+rethrown = "a CancellationException is rethrown (error-propagation.toml [failures])."
+timeout = "the SDK owns a call's timeout; the app adds none. A UI-level wait is a state, not a withTimeout."
+debounce = "a debounce is a job the ViewModel cancels (input-validation.toml [timing]); it is not a delay in a composable."
+idempotent = "a retried action is safe because the SDK's key makes the backend idempotent (the product's confirmation override under product/overrides/<target>/ [confirmation], see stack/STACK.md); the app does not retry a non-idempotent call."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+konsist = "the PlacementTest checks Dispatchers.* only in :app/di/AppModule and :core:testing, and no GlobalScope or runBlocking in main code."
+scan = "grep -rn 'GlobalScope\\|runBlocking\\|Dispatchers\\.' android/feature android/core --include=*.kt: every hit is a violation except the two allowed sites."
+scan_io = "grep -rn 'withContext(Dispatchers.IO)' android/feature --include=*.kt: a surface call wrapped in IO is a violation."
+test = "a ViewModel test uses runTest and MainDispatcherRule; an uncompleted coroutine fails the test."
+review = "a new Flow names its SharingStarted and its Initial; a new dispatcher is a qualifier, not a literal."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this concurrent work structured and injected?"
+check = """
+✅ viewModelScope for a screen; no start-up coroutine scope in {Project}Application (the shell observes SdkState in composition); runTest in a test
+✅ stateIn(WhileSubscribed(5_000), Initial); flatMapLatest for a parameterised stream; combine for two
+✅ A one-shot call is launched, not modelled as a Flow; the effect channel is separate
+✅ Dispatchers.* only in :app/di/AppModule and :core:testing; elsewhere an injected @Dispatcher
+✅ No dispatcher around an SDK call (the surfaces are main-safe)
+✅ CancellationException is rethrown; a cancelled screen cancels its work
+✅ A debounce is a cancellable ViewModel job; the SDK owns a call's timeout
+❌ Never: GlobalScope, runBlocking, a per-call scope, a catch(Throwable) that hides a cancel
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+@HiltViewModel
+internal class LoansViewModel @Inject constructor(
+    private val tasks: Tasks,
+    @Dispatcher({Project}Dispatchers.DEFAULT) private val cpu: CoroutineDispatcher,
+) : ViewModel() {
+
+    private val selectedDay = MutableStateFlow<LocalDate?>(null)
+    private var debounce: Job? = null
+
+    // A parameterised stream: the surface's list is the input the CPU mapping runs over.
+    val uiState: StateFlow<LoansUiState> = selectedDay
+        .flatMapLatest { tasks.tasks }
+        .map { loans -> withContext(cpu) { loans.toUiState() } }   // the app's own CPU work
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LoansUiState.Initial)
+
+    fun onEvent(event: LoansUiEvent) {
+        when (event) {
+            is LoansUiEvent.DaySelected -> selectedDay.value = event.day
+            is LoansUiEvent.FilterChanged -> {
+                debounce?.cancel()
+                debounce = viewModelScope.launch {
+                    delay(FILTER_DEBOUNCE_MS)
+                    selectedDay.value = event.day
+                }
+            }
+        }
+    }
+}
+
+// DataStore takes the injected IO dispatcher; nothing else in the app names Dispatchers.IO.
+internal class DataStorePreferencesRepository @Inject constructor(
+    private val dataStore: DataStore<Preferences>,
+    @Dispatcher({Project}Dispatchers.IO) private val ioDispatcher: CoroutineDispatcher,
+) : PreferencesRepository {
+    override val preferences: Flow<AppPreferences> = dataStore.data
+        .flowOn(ioDispatcher)
+        .map { it.toAppPreferences() }
+}
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]

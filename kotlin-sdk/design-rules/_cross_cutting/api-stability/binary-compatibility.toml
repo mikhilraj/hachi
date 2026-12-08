@@ -1,0 +1,159 @@
+# ============================================================
+# CROSS-CUTTING RULE: Binary compatibility
+# ============================================================
+# Applies to: the public projects of kotlin-sdk: :sdk:runtime, :sdk:kernel, the :sdk:{module}:api
+# project of every product.toml [[modules]] row with target = "kotlin-sdk" whose layers include
+# api, and :sdk:shared:common:api.
+# Authority: stack/_blueprints/kotlin-sdk.md §2.1, §5.1, §5.3, §6.4 `Since`, §10 D16; the source's
+# binary-compatibility.toml. A host compiles against the ABI dump, not against the source: a
+# removed or changed public declaration breaks a partner's build even when the source looks
+# additively changed.
+# ============================================================
+
+[metadata]
+rule_id = "binary-compatibility"
+category = "api-stability"
+severity = "error"
+applies_to = ["api", "kernel", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "ABI dumps on the public projects of the manifest, one Gradle task table, no silent break"
+description = """
+`:sdk:runtime`, `:sdk:kernel`, the `:sdk:{module}:api` project of every kotlin-sdk manifest row
+whose `layers` include `api`, and `:sdk:shared:common:api` keep an `api/{project.name}.api` dump,
+and the build's ABI validation task fails when the public surface differs from it. The two
+test-time projects and the implementation projects carry no dump and no `Since:`; a change there
+is internal. The public-project set and its count are computed from product/product.toml
+[[modules]], never hard-coded. The
+validation is Kotlin 2.2 or later's built-in `abiValidation` (the pin is L-107), so there is
+no `kotlinx-binary-compatibility-validator` plugin and no `apiCheck`/`apiDump` task pair.
+"""
+
+# ============================================================
+# THE PUBLIC PROJECTS
+# ============================================================
+
+[public_projects]
+list = ":sdk:runtime, :sdk:kernel, the :sdk:{module}:api project of every product.toml [[modules]] row with target = \"kotlin-sdk\" whose layers include api, and :sdk:shared:common:api"
+dumps = [
+  "android/sdk/runtime/api/runtime.api",
+  "android/sdk/kernel/api/kernel.api",
+  "android/sdk/{module}/api/api/api.api (one per manifest module whose layers include api)",
+  "android/sdk/shared/common/api/api/api.api",
+]
+path_rule = "api/{project.name}.api, inside the project's own directory, so equal project names (every module has a domain project) cannot collide"
+not_dumped = [":sdk:testing", ":sdk:testing-android", "every implementation project (published and not public or test-time)", ":sdk:fixture"]
+
+[gradle]
+note = "one [gradle.tasks] table in the convention plugin"
+source = "Kotlin 2.2 or later's built-in abiValidation; the pin is L-107"
+not_used = "apiCheck/apiDump (the kotlinx-binary-compatibility-validator names, needed only below 2.2)"
+android = "With AGP built-in Kotlin the publishing plugin supplies the release variant's project classes and referenceDumpDir, and attaches checkKotlinAbi to check."
+non_public_markers = ["{project_package}.sdk.kernel.annotations.{Project}InternalApi"]
+why_markers = "a public declaration of an implementation project carries the internal marker, so no dump would include it even if the project were validated"
+ci = "checkKotlinAbi runs in the android CI job; a changed dump is committed in the same change as its source"
+update = "updateKotlinAbi is run only after a reviewed additive change; a removal needs a MAJOR and a deprecation cycle (api-evolution.toml)"
+
+[gradle.tasks]
+checkKotlinAbi = "verify: fails on a changed surface, in CI"
+updateKotlinAbi = "write: regenerates api/{project.name}.api, after a reviewed additive change"
+
+[compatibility_rules]
+additive = "a new optional parameter with a default, a new overload, a new sealed member where the hierarchy is additive, a new enum entry where the mirror has UNKNOWN"
+breaking = ["removing a declaration", "changing a parameter type, a return type or a nullability", "renaming a parameter that a named argument uses", "adding a parameter without a default", "changing a value class's underlying type", "adding a member to a closed hierarchy", "changing a sealed hierarchy's member data"]
+default_parameter = "a Kotlin default argument is source-compatible, not binary-compatible: a new parameter with a default still changes the synthetic method, so it is a MINOR with a dump update and a note"
+appended_property = "a property added to a public data class is appended after the existing ones, so componentN keeps its meaning, and the previous constructor and copy stay as @Deprecated(level = DeprecationLevel.HIDDEN) overloads with the previous parameter list: invisible to source, present in the dump with their default-argument entry points, so a host compiled against the earlier shape still links (SdkConfig keeps its pre-isWear seven-property constructor and copy, SF-13)"
+interface_member = "a new interface method needs a default implementation to stay binary-compatible"
+inline = "an inline function's body is in the host's bytecode: changing it is source-only, and a public inline function is avoided unless it must be"
+value_class = "a value class's members are mangled; a change to it is a breaking change even when the source reads the same"
+
+[test_time]
+rule = "the two test-time projects follow the surface they implement and change in the same release; they carry no ABI dump and no Since: (F204)"
+fakes = "a fake's shape is pinned by the public surface's dump; a surface change updates its fake in the same change"
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "dumps-on-public"
+pattern = 'api/[a-z-]+\.api'
+scope = "android/sdk/**/api/"
+command = "find android/sdk -path '*/api/*.api' -type f"
+expectation = "one dump per public project of product/product.toml [[modules]], and none elsewhere"
+
+[[scan_greps]]
+id = "no-bcv-plugin"
+pattern = 'binary-compatibility-validator|apiValidation|apiDump'
+scope = "android/**/build.gradle.kts, android/build-logic/**"
+command = "grep -rnE 'binary-compatibility-validator|apiValidation|apiDump' android --include='*.kts' --include='*.kt'"
+expectation = "no hit: Kotlin 2.2+ built-in abiValidation is the mechanism"
+
+[[scan_greps]]
+id = "marker-registered"
+pattern = 'nonPublicMarkers|InternalApi'
+scope = "android/build-logic/convention/src/main/kotlin/sdk/**"
+command = "grep -rnE 'nonPublicMarkers|InternalApi' android/build-logic/convention/src/main/kotlin/sdk --include='*.kt'"
+expectation = "the internal marker is registered as a non-public marker"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // a changed parameter without a default or a MAJOR
+suspend fun startRun(goal: RunGoal, correlationId: CorrelationId): SdkResult<RunStarted>
+❌ // a public dump on a test-time project
+android/sdk/testing/api/testing.api
+❌ // the dump updated by hand to make CI pass
+git add android/sdk/kernel/api/kernel.api   // without a reviewed additive change
+❌ // the validator plugin added beside the built-in
+id("org.jetbrains.kotlinx.binary-compatibility-validator")
+"""
+
+good = """
+✅ // additive: a new defaulted parameter is a MINOR with a dump update
+suspend fun startRun(goal: RunGoal, correlationId: CorrelationId? = null): SdkResult<RunStarted>
+✅ // a new interface member keeps binary compatibility with a default
+interface Diagnostics {
+    fun exportRedactedLogs(): RedactedLogBundle
+    /** Since: 1.1.0 */
+    fun lastCrash(): CrashReport? = null
+}
+✅ // the dumps, one per public project of the manifest
+android/sdk/runtime/api/runtime.api
+android/sdk/kernel/api/kernel.api
+android/sdk/shared/common/api/api/api.api
+"""
+
+[examples.task_table]
+code = """
+// The one [gradle] tasks table the publishing plugin and the build share:
+//   checkKotlinAbi  -> verify, runs in CI, fails on a changed surface
+//   updateKotlinAbi -> writes api/{project.name}.api for the public projects of the manifest
+// A dump is committed only after a reviewed additive change; a removal is a MAJOR + deprecation.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does each public project of the manifest have api/{project.name}.api?
+✅ Do the test-time and implementation projects carry no dump?
+✅ Is the mechanism Kotlin 2.2+ built-in abiValidation, with checkKotlinAbi/updateKotlinAbi?
+✅ Is the internal marker registered as non-public?
+✅ Is a removal or a changed parameter a MAJOR with a deprecation cycle?
+✅ Does a new interface member have a default implementation?
+✅ Is no dump updated by hand to make CI pass?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]

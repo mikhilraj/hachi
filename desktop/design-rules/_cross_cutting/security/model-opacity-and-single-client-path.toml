@@ -1,0 +1,116 @@
+# ============================================================
+# DESIGN RULE: Model opacity and the single client path
+# ============================================================
+# Applies to: every file under desktop/, the IPC contract, the packaging files and the UI it hosts.
+# Source: desktop.md section 1 (How it reaches the backend; What this target must never contain),
+# section 5, section 10 items 4 and 6; L-07, L-12, S-18; _cross_target model-opacity.toml.
+
+[metadata]
+rule_id = "desktop-model-opacity"
+layer = "cross-cutting"
+category = "security"
+severity = "error"
+applies_to = ["app", "commands", "core", "ipc", "platform", "build"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "The shell is not a client and never learns which model, provider or prompt answered"
+description = """
+The shell has no HTTP, WebSocket or gRPC client, no TLS stack and no model provider. It reaches the
+backend only through the core: the UI calls the shell over Tauri IPC, the shell calls the core over
+the C ABI, and the core is the one client of /api/v1 (L-07). The webview's CSP allows no network
+origin. No provider, model, prompt, token count, sampling parameter or routing word appears in the
+shell, the IPC, the fixtures, the packaging or the local log. The UI's TauriTransport maps a typed
+operation to one shell command and never retries.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]
+
+[single_client_path]
+ui_to_shell = "the UI calls one #[tauri::command] per typed operation through @tauri-apps/api core invoke"
+shell_to_core = "the shell calls one CorePort method, which the adapter maps to one C ABI verb"
+core_to_backend = "the core's shared-gateway-infrastructure is the one HTTP/WebSocket client (L-07)"
+no_second_client = "no HTTP, WebSocket, gRPC or SSE client in the shell or the UI; no second core copy"
+no_tls = "the shell links no TLS crate; the core uses rustls + webpki-roots (L-12, D25)"
+transport = "the UI's TauriTransport maps ApiOperation -> command; it does not retry, because the core owns retries and idempotency"
+fetch_ban = "no fetch, WebSocket or EventSource in web/apps/desktop; the ESLint rule in web/eslint.config.js enforces it"
+csp = "the webview CSP allows no network origin: no http:, https:, ws: or wss: in connect-src"
+
+[banned]
+http_crates = ["reqwest", "hyper", "ureq", "curl", "isahc", "surf", "awc"]
+ws_crates = ["tokio-tungstenite", "tungstenite", "ws"]
+grpc_crates = ["tonic", "grpcio", "prost with a transport"]
+plugins = ["tauri-plugin-http", "tauri-plugin-updater", "tauri-plugin-shell", "every tauri-plugin-* that opens a socket, spawns a process or downloads a file"]
+capabilities = ["http:*", "shell:* (including shell:allow-execute)", "updater:*", "fs:*", "dialog:*", "notification:*", "process:*"]
+config = ["dangerousDisableAssetCspModification", "withGlobalTauri = true", "a remote frontendDist", "an http(s) origin in the CSP"]
+ui = ["FetchTransport", "fetch(", "new WebSocket", "new EventSource", "a service worker"]
+words = ["a provider, model, prompt, completion-token, sampling or routing word in Rust, JSON, TOML, a comment, a fixture or a log"]
+
+[opacity]
+may_see = "the `[clients_may_see] items` list of _cross_target model-opacity.toml, read at scan time; never restated here"
+may_not_see = "the `[clients_may_not_see] items` list of _cross_target model-opacity.toml, read at scan time; never restated here"
+log = "the local log's allow-listed fields carry none of the above (logging-and-correlation.toml)"
+fixtures = "a fixture carries an outcome and a code, never a provider word"
+packaging = "the MSIX manifest, the .appinstaller and the NSIS script carry no provider or model name"
+
+[enforcement]
+grep = "the compliance scan reads model-opacity.toml [grep_patterns] and scans desktop/; the provider word list is product data, never restated here"
+xtask = "cargo xtask check greps every Cargo.toml and .rs file for a banned client crate and every capability file for a banned permission"
+boundaries = "just check-boundaries fails a desktop -> backend source edge and a UI -> backend fetch"
+eslint = "web/eslint.config.js bans FetchTransport, fetch, WebSocket and EventSource in apps/desktop"
+review = "a new dependency that speaks to the network is the finding; the core is the only client"
+
+[quick_check]
+check = """
+- Is the shell free of every HTTP, WebSocket, gRPC and TLS crate?
+- Is the UI free of fetch, WebSocket, EventSource and FetchTransport?
+- Does the CSP allow no network origin, and is withGlobalTauri false?
+- Are the banned plugins and capabilities absent?
+- Does no provider, model, prompt or routing word appear in the shell, IPC, fixtures or log?
+- Does the shell reach the backend only through the core?
+"""
+
+[anti_patterns]
+client = "❌ reqwest in commands/ -> ✅ the core is the only client"
+proxy = "❌ a raw request proxy command -> ✅ a typed operation on the transport port"
+network_csp = "❌ connect-src https://api.example -> ✅ no network origin"
+word = "❌ a model or provider name in a comment -> ✅ an outcome, a code and a correlation id"
+tls = "❌ rustls in src-tauri -> ✅ the core owns TLS (L-12)"
+fetch = "❌ fetch() in the UI -> ✅ TauriTransport.listLoans"
+
+[example]
+code = '''
+// ✅ the UI maps an operation to one command (nesting the payload under the Rust `request` param)
+// and does not retry; implements react-web's ApiTransport.
+export const TauriTransport = {
+  listLoans: (request) => invoke(COMMANDS.listLoans, { request }),
+  onEvent: async (handler) => {
+    const unlisten = await listen(EVENTS.any, (event) => handler(parseEnvelope(event.payload)));
+    try {
+      await emit(EVENTS.listenerReady);
+    } catch (error) {
+      unlisten();
+      throw error;
+    }
+    return unlisten;
+  },
+};
+
+// ❌ the UI opens its own socket.
+const socket = new WebSocket("wss://api.example/v1");
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 1 (How it reaches the backend) and section 10 items 4 and 6",
+  "model-opacity.toml [grep_patterns] and wire-contract.toml [clients]",
+]
+do = ["call one typed command per operation", "leave retries to the core", "keep the CSP free of a network origin"]
+never = ["add an HTTP, WebSocket, gRPC or TLS crate", "add a raw request proxy", "name a provider or model word"]

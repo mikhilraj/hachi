@@ -1,0 +1,108 @@
+# ============================================================
+# DESIGN RULE: The ABI version
+# ============================================================
+# Path: c/include/{project}_core.h (generated), the `version` declaration group
+# Source: c-abi-contract.toml [abi_version]; c-lib §4.1 version, §7.2 abi/version, D12
+
+[metadata]
+rule_id = "abi-version"
+layer = "abi"
+category = "version"
+severity = "error"
+applies_to = "abi"
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["_abi_layer_rules.toml"]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+    "../_cross_cutting/abi-stability.toml",
+]
+
+[rule]
+name = "One ABI version, compile-time and run-time"
+description = "The ABI carries one number: the macro {C_PREFIX}_ABI_VERSION rendered from a Rust pub const and the function {c_prefix}_abi_version() returning the same value from the loaded library. A host compares the two for equality at start-up, before {c_prefix}_core_new. The number is independent of the wire protocol version and of sdk_api_version(), and nothing that crosses _new carries a version, so no status reports a mismatch."
+
+# ============================================================
+# HEADER CONTRACT
+# ============================================================
+
+[header_contract]
+text = '''
+#define {C_PREFIX}_ABI_VERSION n
+
+{C_PREFIX}_API uint32_t {C_PREFIX}_CALL {c_prefix}_abi_version(void);
+'''
+text_notes = "`n` is the value of the Rust `pub const {C_PREFIX}_ABI_VERSION` in shared-cabi-presentation, 2 today (rust-sdk presentation/constants.toml); c-lib renders the macro and the function, never a guessed number, and only test_version.c and test_header_cpp.cpp pin it."
+one_number = "One integer, no major/minor pair and no second counter. The macro and the function are the same value by construction."
+
+# ============================================================
+# VERSION RULES
+# ============================================================
+
+[version_rules]
+same_value = "The macro and {c_prefix}_abi_version() are the same number: the macro is cbindgen's rendering of a Rust `pub const`, and the function returns that const. test_version.c asserts `{c_prefix}_abi_version() == {C_PREFIX}_ABI_VERSION`."
+host_check = "A host reads both at start-up and refuses to call {c_prefix}_core_new when they differ. The check is the host's: the library cannot report a mismatch because nothing crossing _new carries a version (c-abi-contract.toml [abi_version] host_check)."
+bump_rule = "The number is bumped on any removed or changed declaration, including adding, removing, reordering or changing any field of an existing struct (which changes sizeof(struct) and breaks binaries built against older headers; a struct evolution instead introduces a new struct type or bumps {C_PREFIX}_ABI_VERSION). An additive change (a new function, a new struct type, a new appended status, a new appended enumeration constant) does not bump it."
+additive = "Within one ABI version the surface is additive only: never remove, rename or renumber a symbol, a status, an enumeration constant or a struct field; never re-order fields (abi-stability.toml)."
+independence = "The ABI version is independent of PROTOCOL_VERSION and of sdk_api_version() (versioning-compatibility.toml [[seams]]). A bump of one is not a bump of the others."
+since = "Every declaration carries `@since {sdk_version}`, the sdk release that introduced it. The pair (@since, the committed header diff) is the change record; there is no change-log section (abi-stability.toml)."
+no_status = "There is no VERSION_MISMATCH status and no ABI-status code. A mismatch is a host-side refusal before _new, not a call outcome (c-abi-contract.toml [status_table])."
+no_string = "The version is not a string, not a semver triplet and not exposed on an event or a status message. A host compares two integers."
+
+# ============================================================
+# RUST-SIDE REFERENCE (informative; owner rust-sdk)
+# ============================================================
+
+[rust_side_reference]
+owner = "rust-sdk"
+rule_ids = ["c-abi-conventions", "cabi-functions", "ffi-panic-safety", "build-profiles-and-size", "feature-flags"]
+shape = "`pub const {C_PREFIX}_ABI_VERSION: u32 = n;` in shared-cabi-presentation, rendered as the macro; `#[unsafe(no_mangle)] pub unsafe extern \"C\" fn {c_prefix}_abi_version() -> u32` returns it"
+review = "rust-sdk reviews the number with the exports row: a removed or changed declaration must bump it in the same change"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ One number: {C_PREFIX}_ABI_VERSION + {c_prefix}_abi_version(), same value?
+✅ Host checks equality before {c_prefix}_core_new; no status reports a mismatch?
+✅ Bumped on a removed or changed declaration, not on an additive one?
+✅ Independent of the wire protocol version and sdk_api_version()?
+✅ Every declaration carries @since {sdk_version}?
+✅ No version string, no semver triplet, no version on an event?
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ c/tests/abi/test_version.c: the two values agree */
+static void test_abi_version(void) {
+    uint32_t runtime = {c_prefix}_abi_version();
+    {C_PREFIX}_ASSERT_EQ_I32((int32_t){C_PREFIX}_ABI_VERSION, (int32_t)runtime);
+}
+
+/* ✅ a host checks before _new, creates the core from the config it filled from its
+ *    {PROJECT}_* environment, and hands the handle to the caller that shuts it down and frees it */
+static int host_start(const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out_core) {
+    if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) {
+        return 1;                       // refuse before creating a handle: no status to read
+    }
+    if ({c_prefix}_core_new(config, out_core) != {C_PREFIX}_STATUS_OK) {
+        return 1;                       // *out_core was not written: there is nothing to free
+    }
+    return 0;                           // the caller owns *out_core: shutdown, then free
+}
+
+/* ❌ patterns the rule forbids */
+#define {C_PREFIX}_ABI_VERSION_MAJOR 1          /* a second counter to keep in step        */
+#define {C_PREFIX}_ABI_VERSION "1.0.0"          /* a string a host must parse              */
+#define {C_PREFIX}_STATUS_ABI_MISMATCH 14       /* a version mismatch is not a call status */
+{c_prefix}_core_config_t zeroed = {0};          /* a zeroed config is not a host's config   */
+if ({c_prefix}_core_new(&zeroed, &core) == {C_PREFIX}_STATUS_OK) { return 0; }  /* leaks core */
+'''

@@ -1,0 +1,545 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "facade_owner"
+layer = "dependency_owner"
+description = '''
+The observability capability across three strict DDD layer targets (S-68 — flat `SharedObservability` without a layer suffix is forbidden):
+- `{swift_module_prefix}SharedObservabilityDomain` (Foundation-only; depends only on `{swift_module_prefix}Kernel`): `LogSinkContract` (accepting `LogRecord` whose fields use `String`, `LogLevel` and `CorrelationId?`), `LogRecord`, `LogFormatter`, `Redactor`.
+- `{swift_module_prefix}SharedObservabilityApplication` (Foundation-only; depends only on `{swift_module_prefix}SharedObservabilityDomain` and `{swift_module_prefix}Kernel`; never imports `os` or `SharedObservabilityInfrastructure`): `SdkLog`, `LogEvent`, `LogKey`, `CorrelationScope` — letting `Application` and `Api` targets log with zero `SharedObservabilityDomain` imports.
+- `{swift_module_prefix}SharedObservabilityInfrastructure` (depends on `{swift_module_prefix}SharedObservabilityDomain`, `{swift_module_prefix}SharedObservabilityApplication` and `{swift_module_prefix}Kernel`): `UnifiedLogSink` (the sole target importing `os`) and `RingBuffer`, both conforming to `LogSinkContract`.
+A host never imports any of these targets; it exports redacted logs through `Diagnostics`.
+
+The target owns three things and no more: the event names, the redaction point and the buffer a support export reads. Every line is built from an event and typed fields, never from a formatted string at the call site, so a field cannot be added without passing the allowlist. A renewal of LN-1042 logs the loan reference and the new due date; it never logs the borrower's name, phone or the text of the 4,500-pence fine receipt.
+
+Edge cases the owner owns. A full ring buffer drops the oldest line and counts the drop; it never grows without a bound and never blocks the desk. A sink that cannot deliver loses the line rather than throwing, because the call may arrive on a Rust callback thread. A line with no correlation id is still written, with the field absent rather than invented.
+'''
+swift_type = "enum"
+file_pattern = "SdkLog.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+
+[template]
+visibility = "package"
+declaration = "enum"
+name_pattern = "SdkLog"
+body = '''
+package enum SdkLog {
+    package static func info(
+        _ event: LogEvent,
+        fields: [LogKey: String] = [:],
+        correlation: CorrelationId?
+    ) { ... }
+}
+
+package struct Redactor: Sendable {
+    package func redact(_ text: String) -> String { ... }
+}
+
+package protocol LogSinkContract: Sendable {
+    func emit(_ record: LogRecord)
+}
+'''
+notes = '''
+`SdkLog`, `LogEvent`, `LogKey` and `CorrelationScope` live in `{swift_module_prefix}SharedObservabilityApplication` (Foundation-only), so `*Application` and `*Api` callers import ONLY `SharedObservabilityApplication` with zero `SharedObservabilityDomain` imports (S-68). `SdkLog` is a caseless `enum` of static functions, one per level, dispatching to installed `LogSinkContract` sinks without importing `os` or `SharedObservabilityInfrastructure`. `LogSinkContract`, `LogRecord` (carrying `LogLevel`, `String` event, `CorrelationId?` and `[String: String]` fields), `LogFormatter` and `Redactor` live in `{swift_module_prefix}SharedObservabilityDomain` (Foundation-only, depending only on `{swift_module_prefix}Kernel`, which owns `LogLevel` and `CorrelationId`). `RingBuffer` and `UnifiedLogSink` live in `{swift_module_prefix}SharedObservabilityInfrastructure` (the sole `os` importer) and both conform to `LogSinkContract`. A log line is built from an event and its fields, never from a formatted string at the call site, so the redaction point is the only place a value becomes text.
+
+`RingBuffer` is a `final class: LogSinkContract, @unchecked Sendable` guarded by `NSLock` (S-4) with a fixed capacity and synchronous `emit(_:)` so no lines are lost on crash or shutdown; `UnifiedLogSink` writes through `os.Logger` and resolves to a no-op sink in tests. `LogSinkContract` requires `Sendable` because `emit` may be called from a Rust callback thread, and it must return promptly with no disk or network I/O under lock.
+'''
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+`RingBuffer` is a `final class: LogSinkContract, @unchecked Sendable` guarded by `NSLock` (S-4); `LogSinkContract` requires `Sendable`. `SdkLog` is a caseless `enum` whose installed sinks live in a private `NSLock`-guarded `@unchecked Sendable` `SinkRegistry` held in a `private static let` (Swift 6 strict-concurrency clean, with no mutable `static var`). `Redactor` is a value type of pure functions, which is why a test can call it without a sink. The Kotlin facade's `object` and `companion object` have no Swift twin; the note is made once here.
+'''
+
+[owner]
+target = "{swift_module_prefix}SharedObservabilityDomain, {swift_module_prefix}SharedObservabilityApplication, {swift_module_prefix}SharedObservabilityInfrastructure (S-68)"
+kind = "facade (strict DDD capability split across Domain, Application and Infrastructure)"
+wraps = "os: Logger, OSLogPrivacy (solely inside {swift_module_prefix}SharedObservabilityInfrastructure/UnifiedLogSink.swift)"
+facade = "Domain: LogSinkContract, LogRecord, LogFormatter, Redactor; Application: SdkLog, LogEvent, LogKey, CorrelationScope; Infrastructure: UnifiedLogSink, RingBuffer"
+never = "a host imports any observability target, a non-infrastructure target imports os, or a flat SharedObservability target exists without a DDD layer suffix (S-68)"
+
+[only_importer]
+rule = "No host imports this target; a host reads the buffer through `Diagnostics.exportRedactedLogs`, and domain code imports nothing here."
+why = "a host must not depend on an implementation target, and a domain type must not carry a logger; the public surface is the one logging seam a host sees."
+
+[levels]
+debug = "a development detail; filtered by the sink and never shown at the desk"
+info = "a state change; one line per loan, renewal, hold or fine event"
+warning = "a handled refusal; the desk retries and the line says what was refused"
+error = "a reported failure; the line carries the code, not a stack trace"
+
+[rules]
+redact = "`Redactor` on every text before a sink sees it; the borrower name and phone never reach a line"
+correlation = "`CorrelationScope` on every line; the id is the core's and is absent, not invented, when there is none"
+fields = "`LogKey` from the arbiter's allowlist only; a PII key does not compile"
+no_crash = "no uncaught-exception hook and no crash reporting"
+bounded = "the ring buffer keeps the last 512 lines; a full buffer drops the oldest and counts the drop"
+sink = "`emit` never throws and never blocks; a slow sink loses lines, not the desk's receipt"
+
+[properties]
+default_visibility = "package"
+val_only = "true"
+notes = '''
+`SdkLog` holds only one `private static let registry = SinkRegistry()` (placed last per `static_let_last`) backing its static dispatch functions; the `NSLock`-guarded `RingBuffer`'s `lock`, `lines` and `dropped` are private and reachable through `emit(_:)` and `snapshot()`. The Kotlin reference keeps constants in a `companion object`; Swift has no companion object, so `RingBuffer.capacity` is a `package static let` on the class, and `static_let_last` keeps both `static let` declarations below the members they serve.
+'''
+
+[methods]
+
+notes = '''
+One static function per level plus the `LogSinkContract.emit` the adapter and sinks implement. `info` is the reference member; `debug`, `warning` and `error` differ only in the level they pass. Every one takes an event, typed fields and an optional correlation id, so no overload takes a free string.
+'''
+
+[[methods.common]]
+name = "info"
+signature = "package static func info(_ event: LogEvent, fields: [LogKey: String] = [:], correlation: CorrelationId?)"
+returns = "Void"
+description = '''
+Writes one redacted line at info level.
+'''
+parameters = '''
+`event`: the structured event name. `fields`: the allow-listed values, already strings because the caller formats no text. `correlation`: the core's id, when the line belongs to a call.
+'''
+error_path = '''
+None: a sink that cannot deliver drops the line. The ring buffer still receives it, so the support export keeps the evidence even when the unified log is off.
+'''
+notes = '''
+`SdkLog` converts `LogEvent` and `[LogKey: String]` into a domain `LogRecord` and hands it to every installed `LogSinkContract` outside the registry lock. Redaction happens inside `LogFormatter`, so a caller cannot forget it; a test asserts on the formatted line, not on the sink.
+'''
+
+[[methods.common]]
+name = "emit"
+signature = "package func emit(_ record: LogRecord)"
+returns = "Void"
+description = '''
+The `LogSinkContract` member the UniFFI adapter calls on a Rust thread and `SdkLog` calls on every installed sink; records synchronously without I/O blocking and returns.
+'''
+parameters = '''
+`record`: the level, the event name, the correlation id and the allow-listed fields, already assembled.
+'''
+error_path = '''
+None by contract: a sink that cannot deliver drops the record. Throwing across the FFI boundary would turn a log line into a core failure.
+'''
+notes = '''
+`RingBuffer.emit(_:)` formats via `LogFormatter` outside the lock and appends into its bounded in-memory array under `NSLock` (S-4), so the Rust caller is never blocked by disk or network I/O and lines are never lost on crash or shutdown.
+'''
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = ["os (solely in {swift_module_prefix}SharedObservabilityInfrastructure/UnifiedLogSink.swift, S-68)"]
+
+[imports.rules]
+groups = ["foundation", "apple_framework", "first_party"]
+no_wildcards = true
+forbidden = ["a third-party logging, crash-reporting or analytics library", "a module or api target", "a second redaction helper", "import os in SharedObservabilityDomain or SharedObservabilityApplication (S-68)"]
+notes = '''
+`SharedObservabilityDomain` imports `Foundation` and `{swift_module_prefix}Kernel` only. `SharedObservabilityApplication` imports `Foundation`, `{swift_module_prefix}Kernel` and `{swift_module_prefix}SharedObservabilityDomain` only (ZERO `os` import, ZERO `SharedObservabilityInfrastructure` import, S-68). `SharedObservabilityInfrastructure` is the sole target importing `os` (`UnifiedLogSink.swift`), alongside `Foundation`, `{swift_module_prefix}Kernel`, `{swift_module_prefix}SharedObservabilityDomain` and `{swift_module_prefix}SharedObservabilityApplication`. No module target and no api target may be imported, and no third-party logging library is allowed.
+'''
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "enum", "extension", "method", "property"]
+notes = '''
+`enum.toml` for `SdkLog`, `struct.toml` for `Redactor` and `LogRecord`, `class.toml` for `RingBuffer` and `UnifiedLogSink`, `protocol.toml` for `LogSinkContract`, `method.toml` and `property.toml`. The enum's DocC names the one redaction point and the bounded buffer; the protocol's names the thread it is called on. The file header states the facade role and that a host sees the buffer only through `Diagnostics`.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}SharedObservabilityApplication/SdkLog.swift
+import Foundation
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedObservabilityDomain
+
+/// Lock-guarded sink storage keeping `SdkLog` Swift 6 strict-concurrency clean (S-4).
+private final class SinkRegistry: @unchecked Sendable {
+    // reason: every access to `sinks` is serialised by `lock` (S-4).
+    private let lock = NSLock()
+
+    /// Installed sinks replaced once during `ObservabilityPhase`.
+    private var sinks: [any LogSinkContract] = []
+
+    /// Replaces the active sinks.
+    func install(_ installed: [any LogSinkContract]) {
+        lock.lock()
+        defer { lock.unlock() }
+        sinks = installed
+    }
+
+    /// Snapshots the active sinks so emission never runs while holding the lock.
+    func current() -> [any LogSinkContract] {
+        lock.lock()
+        defer { lock.unlock() }
+        return sinks
+    }
+}
+
+/// The one logging facade of the SDK (Foundation-only; zero `os` import, S-68).
+///
+/// Purpose:
+/// Dispatches every SDK log record to the installed `LogSinkContract` sinks (`UnifiedLogSink`
+/// and `RingBuffer`, installed by `ObservabilityPhase` in the composition root) with the core's
+/// correlation id. `LogEvent`, `LogKey` and `CorrelationScope` live alongside `SdkLog` in
+/// `SharedObservabilityApplication`, so `*Application` and `*Api` targets never import
+/// `SharedObservabilityDomain`. No call site formats a string or names a PII field: `Redactor`
+/// runs inside `LogFormatter` and `LogKey` limits the fields to the arbiter's allowlist.
+package enum SdkLog {
+    /// Installs the infrastructure sinks once during `ObservabilityPhase`.
+    package static func install(_ installed: [any LogSinkContract]) {
+        registry.install(installed)
+    }
+
+    /// Writes one debug line through every installed `LogSinkContract`.
+    package static func debug(
+        _ event: LogEvent,
+        fields: [LogKey: String] = [:],
+        correlation: CorrelationId?
+    ) {
+        emit(level: .debug, event: event, fields: fields, correlation: correlation)
+    }
+
+    /// Writes one info line through every installed `LogSinkContract`.
+    ///
+    /// Parameters:
+    /// `event`: the structured event name.
+    /// `fields`: the allow-listed fields; a PII name is a compile-time miss.
+    /// `correlation`: the core's id, when the line belongs to a call.
+    package static func info(
+        _ event: LogEvent,
+        fields: [LogKey: String] = [:],
+        correlation: CorrelationId?
+    ) {
+        emit(level: .info, event: event, fields: fields, correlation: correlation)
+    }
+
+    /// Writes one warning line through every installed `LogSinkContract`.
+    package static func warning(
+        _ event: LogEvent,
+        fields: [LogKey: String] = [:],
+        correlation: CorrelationId?
+    ) {
+        emit(level: .warning, event: event, fields: fields, correlation: correlation)
+    }
+
+    /// Writes one error line through every installed `LogSinkContract`.
+    package static func error(
+        _ event: LogEvent,
+        fields: [LogKey: String] = [:],
+        correlation: CorrelationId?
+    ) {
+        emit(level: .error, event: event, fields: fields, correlation: correlation)
+    }
+
+    /// Projects typed application inputs into a domain `LogRecord` and dispatches outside the lock.
+    private static func emit(
+        level: LogLevel,
+        event: LogEvent,
+        fields: [LogKey: String],
+        correlation: CorrelationId?
+    ) {
+        let rawFields = Dictionary(
+            uniqueKeysWithValues: fields.map { ($0.key.rawValue, $0.value) }
+        )
+        let record = LogRecord(
+            level: level,
+            event: event.rawValue,
+            correlation: correlation ?? CorrelationScope.current,
+            fields: rawFields
+        )
+        for sink in registry.current() {
+            sink.emit(record)
+        }
+    }
+
+    /// The `NSLock`-guarded sink registry; placed last per `static_let_last`.
+    private static let registry = SinkRegistry()
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityApplication/CorrelationScope.swift
+import Foundation
+import {swift_module_prefix}Kernel
+
+/// Carries the active correlation id across structured tasks (Foundation-only, S-68).
+package enum CorrelationScope {
+    @TaskLocal package static var current: CorrelationId?
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityDomain/LogFormatter.swift
+import Foundation
+import {swift_module_prefix}Kernel
+
+/// Formats only the structured fields registered for this worked desk.
+package enum LogFormatter {
+    package static func format(_ record: LogRecord) -> String {
+        let redactor = Redactor()
+        var parts = [record.level.rawValue, redactor.event(record.event)]
+        if let correlation = record.correlation {
+            let id = UUID(uuidString: correlation.rawValue)?.uuidString.lowercased()
+            parts.append("correlationId=" + (id ?? redactor.redact(correlation.rawValue)))
+        }
+        for key in record.fields.keys.sorted() {
+            if let value = record.fields[key], let field = redactor.field(key, value: value) {
+                parts.append(field)
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityDomain/Redactor.swift
+/// Free text is replaced in full. The worked desk admits a registered event, a coarse bucket
+/// and the printed four-digit loan reference. Unknown keys and their values are omitted.
+package struct Redactor: Sendable {
+    package func redact(_ text: String) -> String { "<REDACTED>" }
+
+    package func event(_ name: String) -> String {
+        name == "fineCharged" ? name : redact(name)
+    }
+
+    package func field(_ key: String, value: String) -> String? {
+        switch key {
+        case "loanRef":
+            let digits = value.utf8.dropFirst(3)
+            let valid = value.hasPrefix("LN-") && digits.count == 4
+                && digits.allSatisfy { (48...57).contains($0) }
+            return key + "=" + (valid ? value : redact(value))
+        case "amountBucket":
+            let buckets = ["lt_100", "100_to_500", "500_to_2000", "2000_to_10000", "gte_10000"]
+            return key + "=" + (buckets.contains(value) ? value : redact(value))
+        default:
+            return nil
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityInfrastructure/UnifiedLogSink.swift
+import Foundation
+import os
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedObservabilityDomain
+
+/// The sole `os.Logger` sink in the package, implementing `LogSinkContract` (S-68).
+package final class UnifiedLogSink: LogSinkContract, Sendable {
+    private let logger = Logger(subsystem: "{project}.sdk", category: "runtime")
+
+    package init() {}
+
+    /// Formats, redacts and writes one record to Apple's unified log at its matching severity.
+    package func emit(_ record: LogRecord) {
+        let line = LogFormatter.format(record)
+        switch record.level {
+        case .debug:
+            logger.debug("\(line, privacy: .public)")
+        case .info:
+            logger.info("\(line, privacy: .public)")
+        case .warning:
+            logger.warning("\(line, privacy: .public)")
+        case .error:
+            logger.error("\(line, privacy: .public)")
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityInfrastructure/RingBuffer.swift
+import Foundation
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedObservabilityDomain
+
+/// The bounded buffer a support export reads; the newest line wins.
+package final class RingBuffer: LogSinkContract, @unchecked Sendable {
+    // reason: every access to `lines` and `dropped` is serialised by `lock` (S-4).
+    private let lock = NSLock()
+
+    /// The redacted lines currently retained in memory, oldest first.
+    private var lines: [String] = []
+
+    /// How many oldest lines were evicted because the buffer was full.
+    private var dropped: Int = 0
+
+    /// Creates an empty bounded ring buffer.
+    package init() {}
+
+    /// Formats, redacts and appends one record synchronously, dropping the oldest when full.
+    package func emit(_ record: LogRecord) {
+        let line = LogFormatter.format(record)
+        lock.lock()
+        defer { lock.unlock() }
+        if lines.count == Self.capacity {
+            lines.removeFirst()
+            dropped += 1
+        }
+        lines.append(line)
+    }
+
+    /// Returns the redacted lines and the drop count for `Diagnostics.exportRedactedLogs()`.
+    package func snapshot() -> RedactedLogBundle {
+        lock.lock()
+        defer { lock.unlock() }
+        return RedactedLogBundle(lines: lines, dropped: dropped)
+    }
+
+    /// The last 512 lines; a full buffer drops the oldest and counts the drop.
+    package static let capacity: Int = 512
+}
+
+// Tests/{swift_module_prefix}SharedObservabilityInfrastructureTests/SdkLogTests.swift
+import Testing
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedObservabilityApplication
+import {swift_module_prefix}SharedObservabilityDomain
+@testable import {swift_module_prefix}SharedObservabilityInfrastructure
+
+@Suite("SdkLog and RingBuffer")
+struct SdkLogTests {
+    /// A fine line carries the loan reference and coarse amount bucket, and no borrower name or
+    /// exact pence.
+    @Test
+    func fineLineKeepsTheLoanAndBucketAndDropsTheName() throws {
+        let record = LogRecord(
+            level: .info,
+            event: LogEvent.fineCharged.rawValue,
+            correlation: try CorrelationId(validating: "core-91"),
+            fields: [LogKey.loanRef.rawValue: "LN-1042", LogKey.amountBucket.rawValue: "lt_100"]
+        )
+        let line = LogFormatter.format(record)
+        #expect(line.contains("LN-1042"))
+        #expect(line.contains("lt_100"))
+        #expect(!line.contains("4500"))
+        #expect(!line.contains("Asha"))
+    }
+
+    /// The error path: a full buffer drops the oldest line and counts it, keeping the newest
+    /// bucketed entry.
+    @Test
+    func fullBufferDropsOldest() {
+        let buffer = RingBuffer()
+        for index in 0..<RingBuffer.capacity {
+            buffer.emit(
+                LogRecord(
+                    level: .info,
+                    event: LogEvent.fineCharged.rawValue,
+                    correlation: nil,
+                    fields: [LogKey.loanRef.rawValue: "LN-\(index)"]
+                )
+            )
+        }
+        buffer.emit(
+            LogRecord(
+                level: .info,
+                event: LogEvent.fineCharged.rawValue,
+                correlation: nil,
+                fields: [LogKey.loanRef.rawValue: "LN-1042", LogKey.amountBucket.rawValue: "lt_100"]
+            )
+        )
+        let snapshot = buffer.snapshot()
+        #expect(snapshot.lines.count == RingBuffer.capacity)
+        #expect(snapshot.dropped == 1)
+        #expect(snapshot.lines.last?.contains("lt_100") == true)
+    }
+}
+'''
+
+log_vocabulary_example = '''
+// Sources/{swift_module_prefix}SharedObservabilityApplication/LogEvent.swift
+/// The structured event names the SDK logs; one case per call site a reader greps.
+package enum LogEvent: String, Sendable {
+    /// A fine was charged on a loan.
+    case fineCharged
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityApplication/LogKey.swift
+/// The allow-listed field keys a log line may carry; a PII name or exact amount is not one of them.
+package enum LogKey: String, Sendable, Hashable {
+    /// The loan reference, `LN-1042` in the sample.
+    case loanRef
+    /// Coarse monetary amount bucket (`lt_100`, `100_to_500`, etc.; never exact minor units).
+    case amountBucket
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Types/Enums/LogLevel.swift
+/// The four severities a log line or a host entry may carry.
+public enum LogLevel: String, Sendable, Hashable {
+    case debug
+    case info
+    case warning
+    case error
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Types/Primitives/LogField.swift
+/// A host-supplied structured log field name; kept verbatim so a host can name its own.
+public struct LogField: Sendable, Hashable {
+    /// The field name the host wrote.
+    public let rawValue: String
+
+    /// Wraps the host's field name.
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Types/Primitives/RedactedLogBundle.swift
+/// The user-exportable redacted log bundle: the core's export plus the Swift ring buffer.
+public struct RedactedLogBundle: Sendable, Equatable {
+    /// The redacted lines, oldest first.
+    public let lines: [String]
+    /// How many entries the bounded buffer dropped.
+    public let dropped: Int
+
+    /// Wraps the redacted lines and the drop count.
+    public init(lines: [String], dropped: Int) {
+        self.lines = lines
+        self.dropped = dropped
+    }
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityDomain/LogSinkContract.swift
+/// Receives a structured log record synchronously from any task.
+package protocol LogSinkContract: Sendable {
+    func emit(_ record: LogRecord)
+}
+
+// Sources/{swift_module_prefix}SharedObservabilityDomain/LogRecord.swift
+import {swift_module_prefix}Kernel
+
+/// One built log line: its level, its event name, the correlation id and the allow-listed fields.
+package struct LogRecord: Sendable {
+    /// The line's severity.
+    package let level: LogLevel
+    /// The structured event name (`LogEvent.rawValue` or core trace event).
+    package let event: String
+    /// The core's correlation id, when the line belongs to a call.
+    package let correlation: CorrelationId?
+    /// The allow-listed fields keyed by raw field name.
+    package let fields: [String: String]
+
+    /// Creates one domain log record from kernel and primitive values.
+    package init(
+        level: LogLevel,
+        event: String,
+        correlation: CorrelationId?,
+        fields: [String: String]
+    ) {
+        self.level = level
+        self.event = event
+        self.correlation = correlation
+        self.fields = fields
+    }
+}
+'''

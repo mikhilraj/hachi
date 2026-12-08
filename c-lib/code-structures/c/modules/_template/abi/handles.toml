@@ -1,0 +1,259 @@
+# Code Structure: the opaque handle and its lifecycle
+# The per-object handles group of the public header (one object, core, today).
+# Source: c-lib.md §4.1 (handles), §7.3; _cross_target c-abi-contract.toml [handles].
+
+[metadata]
+category = "handles"
+layer = "abi"
+description = "The lifetime unit of the C ABI: one opaque typedef per object with the struct tag equal to the typedef name, plus the lifecycle three new, shutdown and free. A host creates the handle with new, installs callbacks, uses the object verbs, calls shutdown and finally free. After shutdown every other status-returning call answers SHUT_DOWN (shutdown itself is idempotent and answers OK). free is void and NULL-safe: called outside a callback it closes admission and returns only when every admitted callback has returned, so the host's user_data is safe to retire; called from a callback on the delivering thread it is deferred."
+c_kind = "opaque_typedef"
+
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+indent_style = "spaces"
+indent_size = 4
+column_limit = 100
+comment_style = "doxygen_block"
+line_prefix = " * "
+handle_parameter = "{c_prefix}_{object}_t *{object}"
+handle_doc_line = "@param[in]  core     The core handle."
+
+[template]
+object = "core"
+typedef = "typedef struct {c_prefix}_core_t {c_prefix}_core_t;"
+new = "{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_new(const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out);"
+shutdown = "{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_shutdown({c_prefix}_core_t *core);"
+free = "{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_core_free({c_prefix}_core_t *core);"
+opaque_rule = "The struct is declared and never defined in the header: a host cannot size, copy or dereference it. The tag equals the typedef name, as cbindgen's style = \"both\" renders it with no rename table (CT-10)."
+one_live = "One live handle per process: a second new answers CONFLICT and creates no partial object."
+after_shutdown = "After shutdown every other status-returning call answers SHUT_DOWN (shutdown itself is idempotent and answers OK); free remains legal and required."
+free_null = "free(NULL) is a no-op; double free is undefined and documented."
+free_quiescence = "Called outside the delivering callback, free keeps admission closed and waits, with no timeout, for every admitted callback to return before it releases the handle and returns (c-abi-contract.toml [handles] free_external). CALLBACK_TIMEOUT_MS never bounds this wait: it expires one request's reply, and a late call is still in flight until it returns."
+registration_serialised = "Changes to the callback registration are serialised per handle; once free has started closing the handle, a concurrent set_callbacks cannot publish a table or reopen admission (c-abi-contract.toml [handles] drain)."
+free_deferral = "Called from a callback on the delivering thread, free closes admission, marks the handle for release and returns immediately; the library releases the handle once that callback and all other admitted callbacks return, and the host keeps user_data alive through the last callback return (c-abi-contract.toml [handles] free_from_callback)."
+shutdown_no_quiescence = "shutdown stops the sdk and starts no new callback after OK, but it is not a drain: a callback admitted earlier may still be returning, so user_data stays valid until free completes."
+
+[qualifiers]
+opaque = true
+typedef_tag_equals_name = true
+must_use = "{C_PREFIX}_MUST_USE on new and shutdown (status returns)"
+void_free = true
+const_config = "new takes const {c_prefix}_core_config_t *"
+handle_by_pointer = "no function takes a handle by value"
+
+[fields]
+config = "The config struct is {c_prefix}_core_config_t, rendered by the vocabulary template; largest-first it carries the data directory, the database key, the optional device token, the language tag, the host app version, the local base URL and the environment kind."
+
+[functions]
+new = "Creates the handle from a validated config; writes *out only on OK."
+shutdown = "Stops the sdk so no new callback starts; idempotent (a second call answers OK), while every other status-returning call answers SHUT_DOWN. It does not promise that an admitted callback has returned."
+free = "Closes admission, waits for every admitted callback to return, then releases the handle; NULL-safe; from the delivering thread it marks the handle and returns at once."
+
+[includes]
+system = []
+first_party = []
+rules = "The handles group declares only; the header's system includes precede it. The config struct is declared earlier by the vocabulary group."
+
+[includes.ordering]
+groups = ["system"]
+blank_line_between_groups = true
+sort_within_group = false
+
+# ============================================================
+# Rendered text
+# ============================================================
+[rendered.typedef]
+c_kind = "opaque_typedef"
+text = "typedef struct {c_prefix}_core_t {c_prefix}_core_t;"
+
+[rendered.new]
+c_kind = "handle_function"
+text = """{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_new(const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out);"""
+
+[rendered.shutdown]
+c_kind = "handle_function"
+text = """{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_shutdown({c_prefix}_core_t *core);"""
+
+[rendered.free]
+c_kind = "handle_function"
+text = "{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_core_free({c_prefix}_core_t *core);"
+
+# ============================================================
+# Rust side (informative; owner rust-sdk)
+# ============================================================
+[rust_side_reference]
+owner = "rust-sdk"
+rule_ids = ["c-abi-conventions", "cabi-functions", "ffi-panic-safety", "feature-flags"]
+shape = "`pub struct {c_prefix}_core_t;`, a zero-sized unit struct with no `#[repr(C)]`, as the opaque tag; new publishes one `Arc<CoreState>` in the crate's live-handle slot (`LIVE_HANDLES`, a `Mutex<Vec<Arc<CoreState>>>`) and writes its address through out; no verb dereferences that pointer: each acquires its own `Arc` from the slot by address, so a verb already inside keeps the state alive until it returns and one arriving after free answers SHUT_DOWN; free takes the state out of the slot under the same lock before anything else and releases the slot's reference only after admission is closed and every in-flight guard has dropped (on the delivering thread, the last returning guard drops it); every export wraps catch_unwind; cbindgen emits `typedef struct {c_prefix}_core_t {c_prefix}_core_t;` with no body (rust-sdk c-abi-conventions.toml [handle] allocation)"
+callback_reentry = "the thread-local delivering marker makes set_callbacks answer CONFLICT and defers free on the delivering thread"
+quiescence = "an external free never hands the release to a still-running callback and returns: it waits for the in-flight count to reach zero with no deadline; only the delivering-thread case defers the drop to the last guard"
+
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/abi/handles/"
+use_comment_structure = true
+
+# ============================================================
+# Complete example
+# ============================================================
+[examples]
+output_example = """/* {c_prefix}_core_config_t is declared by the vocabulary group earlier in the header. */
+/**
+ * @brief Opaque handle to one live instance of the on-device core.
+ *
+ * The host creates the object with {c_prefix}_core_new and holds it for as long as it uses the
+ * sdk. The struct is opaque: its size, layout and fields are private to shared-cabi-presentation,
+ * so a host never allocates it, sizes it, copies it or reads a field. One process may hold one
+ * live handle at a time; the library refuses a second creation with {C_PREFIX}_STATUS_CONFLICT and
+ * no partial object.
+ *
+ * @note Functions:
+ * - {c_prefix}_core_new: creates the handle from a {c_prefix}_core_config_t
+ * - {c_prefix}_core_shutdown: stops the sdk (idempotent); every other later call answers
+ *   {C_PREFIX}_STATUS_SHUT_DOWN
+ * - {c_prefix}_core_free: releases the handle; a no-op for NULL
+ * @note Ownership: The library allocates the handle in {c_prefix}_core_new and only
+ * {c_prefix}_core_free releases it; the host never frees the pointer itself or uses it after free.
+ * @note Thread-safety: Internally synchronised and callable from any thread without a host lock;
+ * re-entry from a callback on the delivering thread answers {C_PREFIX}_STATUS_CONFLICT.
+ * @since {sdk_version}
+ */
+typedef struct {c_prefix}_core_t {c_prefix}_core_t;
+
+/**
+ * @brief Creates the core handle from a validated configuration.
+ *
+ * Validates the configuration (a NULL pointer, a missing data directory, a key of the wrong length
+ * and an out-of-range language tag are refused before anything is allocated), checks that no other
+ * live handle exists in the process, allocates the one instance and writes it to *out. On failure
+ * *out is left unwritten, so the host must not free a handle it did not receive.
+ *
+ * @param[in]  config  Creation settings: data directory, database key, device token and
+ *                     environment. Borrowed for the call only; the library copies what it keeps.
+ * @param[out] out     The created handle, written only on {C_PREFIX}_STATUS_OK.
+ * @return {C_PREFIX}_STATUS_OK when the handle was created; otherwise the first failed check.
+ * @retval {C_PREFIX}_STATUS_OK               the handle was created and *out was written
+ * @retval {C_PREFIX}_STATUS_INVALID_ARGUMENT the config failed validation
+ * @retval {C_PREFIX}_STATUS_NULL_POINTER     config or out was NULL, or a config view's ptr was
+ *                                            NULL with len != 0
+ * @retval {C_PREFIX}_STATUS_INVALID_UTF8     a config view was not valid UTF-8 (VALIDATION_FAILED
+ *                                            and the field in the detail)
+ * @retval {C_PREFIX}_STATUS_CONFLICT         delivering-thread re-entry or a second live handle
+ * @retval {C_PREFIX}_STATUS_PANIC            a panic was caught at the boundary
+ * @retval {C_PREFIX}_STATUS_INTERNAL         the store is locked or too new, or another failure
+ * @note Pre: {c_prefix}_abi_version() equals {C_PREFIX}_ABI_VERSION, config and out are
+ *      non-NULL, and no other live handle exists in the process.
+ * @note Post: On {C_PREFIX}_STATUS_OK exactly one live handle exists; on failure none was
+ *       created.
+ * @note Side effects:
+ * Allocates the handle and starts the sdk's internal worker threads; no callback fires before
+ * set_callbacks returns.
+ * @note Ownership: new transfers the handle to the host, which owns it until free; the config is
+ * borrowed and copied.
+ * @note Thread-safety: Callable from any thread without a host lock; the new handle is usable from
+ * every thread.
+ * @note Blocking: Returns in bounded time and never waits on the network, the backend or a model.
+ * @note Panic-safety: The body is wrapped in catch_unwind; a panic is reported as
+ * {C_PREFIX}_STATUS_PANIC and never unwinds across the boundary.
+ * @note Privacy: config carries the database key and the device token; neither is logged or
+ * copied into an event.
+ * @since {sdk_version}
+ *
+ * # Safety
+ *
+ * `config` is NULL or readable for the call. Each non-NULL view pointer is readable for
+ * its stated length. `out` is NULL or valid for one handle write.
+ */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_new(const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out);
+
+/**
+ * @brief Stops the sdk and makes every other later call on the handle answer SHUT_DOWN.
+ *
+ * Stops the internal worker threads and the callback delivery loop, so no new callback starts
+ * after it returns, and leaves the allocation in place so the host can still call free. It is not
+ * a drain: a host callback admitted earlier may still be returning, and only free waits for it.
+ * Shutdown is idempotent (a second call answers {C_PREFIX}_STATUS_OK); every other
+ * status-returning function on the handle answers {C_PREFIX}_STATUS_SHUT_DOWN.
+ *
+ * @param[in]  core     The core handle.
+ * @return {C_PREFIX}_STATUS_OK when the sdk stopped (or was already stopped); else the first
+ *         failure.
+ * @retval {C_PREFIX}_STATUS_OK           the sdk stopped (idempotent on repeat calls); no new
+ *                                        callback starts
+ * @retval {C_PREFIX}_STATUS_NULL_POINTER core was NULL
+ * @retval {C_PREFIX}_STATUS_CONFLICT     called from a callback on the delivering thread
+ * @retval {C_PREFIX}_STATUS_PANIC        a panic was caught at the boundary
+ * @retval {C_PREFIX}_STATUS_INTERNAL     the core could not stop its work
+ * @note Pre: core is a live or already-shut-down handle; the call is not made from a callback on
+ *      the delivering thread.
+ * @note Post: On {C_PREFIX}_STATUS_OK no new callback starts and every other status-returning
+ *       call answers SHUT_DOWN; user_data stays valid until free completes.
+ * @note Side effects:
+ * Stops the sdk's internal threads and releases their local resources; the handle stays allocated.
+ * @note Ownership: shutdown does not release the handle; the host still owns it and must call free
+ * exactly once.
+ * @note Thread-safety: Callable from any thread without a host lock; re-entry from a callback on
+ * the delivering thread answers {C_PREFIX}_STATUS_CONFLICT.
+ * @note Blocking: Returns once the sdk's own work has stopped and never waits on the network; it
+ * is free, not shutdown, that waits for admitted callbacks to return.
+ * @note Panic-safety: The body is wrapped in catch_unwind; a panic is reported as
+ * {C_PREFIX}_STATUS_PANIC and never unwinds across the boundary.
+ * @since {sdk_version}
+ *
+ * # Safety
+ *
+ * `core` is NULL or a live handle from `{c_prefix}_core_new`.
+ */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_shutdown({c_prefix}_core_t *core);
+
+/**
+ * @brief Releases the handle and everything it owns.
+ *
+ * Closes callback admission, waits for every callback already admitted to return and then
+ * releases the allocation made by {c_prefix}_core_new. When free returns no callback is executing
+ * and none will start, so the host may retire its user_data. A NULL handle is a no-op. The one
+ * exception is a call from a callback on the delivering thread, which cannot wait on itself: it
+ * closes admission, marks the handle for release and returns at once, and the library releases
+ * the handle once that callback and every other admitted callback has returned.
+ *
+ * @param[in]  core     The core handle.
+ * @return None (void): free cannot fail, and a NULL handle is a no-op.
+ * @note Pre: core is NULL, a live handle, or a shut-down handle; the host does not touch it
+ *      afterwards.
+ * @note Post: Called outside a callback: the handle is released and no callback is executing or
+ *       will start. Called from a callback: the release is pending until the last admitted
+ *       callback returns, and user_data must stay valid until then.
+ * @note Side effects:
+ * Frees the handle and its owned resources; a deferred release completes on an sdk thread.
+ * @note Ownership: free is the only function that releases the handle; free(NULL) is a no-op and
+ * double free is undefined.
+ * @note Thread-safety: Callable from any thread without a host lock; from the delivering thread the
+ * release is deferred, never refused.
+ * @note Blocking: Waits, with no timeout, until every admitted callback has returned; a host
+ * callback that never returns blocks free. CALLBACK_TIMEOUT_MS does not bound this wait.
+ * @note Panic-safety: The body is wrapped in catch_unwind; a panic is caught and cannot cross the
+ * boundary.
+ * @since {sdk_version}
+ *
+ * # Safety
+ *
+ * `core` is NULL or a handle from `{c_prefix}_core_new` that has not already been freed.
+ * The caller stops using the handle when this call returns.
+ */
+{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_core_free({c_prefix}_core_t *core);"""
+
+[quick_check]
+check = """
+✅ The tag equals the typedef name: typedef struct {c_prefix}_core_t {c_prefix}_core_t;?
+✅ new takes const {c_prefix}_core_config_t * and {c_prefix}_core_t **out; *out only on OK?
+✅ Every declaration carries {C_PREFIX}_API and {C_PREFIX}_CALL; shutdown returns a status with {C_PREFIX}_MUST_USE; free is void and NULL-safe?
+✅ After shutdown every other status-returning call answers SHUT_DOWN, a second shutdown is idempotent (OK), and free is still legal?
+✅ An external free returns only when every admitted callback has returned, with no timeout; the delivering-thread deferral is the one documented exception?
+✅ No drain is described as bounded by CALLBACK_TIMEOUT_MS, and shutdown is not described as a drain?
+✅ The handle parameter is named core (L-112), never `handle`; no function takes a handle by value?
+✅ @since {sdk_version} on every declaration; no stakeholder line?
+"""

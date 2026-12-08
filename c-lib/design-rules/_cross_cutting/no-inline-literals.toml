@@ -1,0 +1,245 @@
+# ============================================================
+# CROSS-CUTTING RULE: No Inline Literals (magic numbers and strings)
+# ============================================================
+# Applies to: ALL LAYERS (abi, native, verification, examples)
+# Priority: HIGH - check this before writing any C that holds a number or a string.
+# Mirrors clang-tidy readability-magic-numbers; the deferred root .clang-tidy enables it
+# (c-lib §5.2, §7.8). Source: c-lib §7.2, §6.4; CONSTITUTION of the C subset §5.3.
+
+[metadata]
+rule_id = "no-inline-literals"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "No magic numbers and no inline strings in C"
+description = """
+Every number that carries meaning and every string that a host can see is a named constant
+with one home. In the ABI, the home is a Rust `pub const` in `shared-cabi-presentation`
+(cbindgen renders it as a `#define` in `c/include/{project}_core.h`); in native code the home
+is the feature's constants header (`{c_prefix}_native_{feature}_constants.h`, deferred); in
+the harness it is a `#define` of `{c_prefix}_test.h`; in an example the only permitted inline
+text is the `printf` usage text the example demonstrates. The rule exists so a limit, a
+status value, a field name or a message changes in one place, so the header stays the
+contract, and so a reviewer can grep for the one definition.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# FORBIDDEN
+# ============================================================
+
+[forbidden]
+magic_numbers = '''
+/* ❌ a bare number where the contract or the feature names the value */
+if (version != 1) { return 1; }
+if (frame_bytes != 960) { return 1; }
+
+/* ✅ one named constant in shared-cabi-presentation (rendered as a #define) or in the feature
+ * constants header; every use reads the name */
+if (version != {C_PREFIX}_ABI_VERSION) { return 1; }
+if (frame_bytes != {C_PREFIX}_NATIVE_VAD_FRAME_BYTES) { return 1; }
+'''
+
+status_values = '''
+/* ❌ a bare number where the contract names a status */
+return 2;
+
+/* ✅ the contract's #define, rendered into the header */
+return {C_PREFIX}_STATUS_NULL_POINTER;
+'''
+
+vocabulary_values = '''
+/* ❌ an invented enumeration number */
+if (kind == 3) { ... }
+
+/* ✅ the rendered vocabulary constant */
+if (kind == {C_PREFIX}_LOAN_KIND_PRINT_BOOK) { ... }
+'''
+
+string_literals = '''
+/* ❌ a user-visible or developer-visible string in C */
+fprintf(stderr, "core is already created");
+out->code = "{c_prefix}_err";
+
+/* ✅ the static text is Rust-owned and rendered as a #define or a function; C does not carry
+ * message text. Test and example output use the example's own usage text. */
+(void)fprintf(stderr, "%s\n", {C_PREFIX}_EXAMPLE_USAGE);
+'''
+
+error_detail_fields = '''
+/* ❌ the field name is an inline string literal at the Rust export site that reports it */
+// sdk/crates/shared/cabi/presentation/src/ (Rust; detail.field is a Rust-owned {c_prefix}_buf_t)
+set_last_error_detail(ERR_VALIDATION_FAILED.as_str(), Some("goal"));
+
+/* ✅ the field constant has one home in shared-cabi-presentation; written into {c_prefix}_buf_t */
+const FIELD_GOAL: &str = "goal";
+set_last_error_detail(ERR_VALIDATION_FAILED.as_str(), Some(FIELD_GOAL));
+'''
+
+limits_and_sizes = '''
+/* ❌ a size repeated as a literal */
+uint8_t key[32];
+
+/* ✅ a named constant, or the contract's type where the size is the type's */
+uint8_t key[{C_PREFIX}_STORE_KEY_BYTES];
+'''
+
+# ============================================================
+# CONSTANT LOCATIONS
+# ============================================================
+
+[constant_locations]
+abi = """
+Home: a Rust `pub const` in `shared-cabi-presentation` (spelled exactly as the C name), rendered
+by cbindgen as `#define {C_PREFIX}_{NAME} value` in `c/include/{project}_core.h`.
+Contains: status values, vocabulary enumeration values, the ABI version, limits and field
+names that the contract fixes, callback timeout names.
+A constant that is not part of the ABI is not in the header.
+"""
+
+native = """
+Home: `c/src/{feature}/{c_prefix}_native_{feature}_constants.h` (deferred; every number the
+feature uses) and `c/src/common/{c_prefix}_native_*.h` (the fixed support set).
+Contains: buffer sizes, frame sizes, table lengths, Q-format shifts, thresholds.
+Integer constants are an anonymous `enum`; a native unit's float constant is a
+`static const float` with an `f` suffix (c/src only: no float or double crosses the ABI);
+a macro only when the preprocessor must see the value.
+Policy constants never live here: the sdk's `policy` module owns them.
+"""
+
+verification = """
+Home: the harness `c/tests/support/{c_prefix}_test.h` for shared limits and the test file's
+own `static const` or `#define` for a case-specific value. A test vector may be a
+`static const` array, written out literally because the literal is the data under test.
+"""
+
+examples = """
+Home: the example's `static const` for a configuration key or a demonstrated value; the
+`{PROJECT}_*` environment key names come from the header or are written once as a
+`static const char *`. The example's `printf` usage text may be inline.
+"""
+
+toolchain = """
+Home: `c/toolchain/cflags.txt`, `cflags_werror.txt`, `cflags_sanitize.txt`, `cxxflags.txt`,
+`cflags_msvc.txt`, `cflags_msvc_werror.txt`, `ldflags_msvc.txt`, `cxxflags_msvc.txt`,
+`cflags_msvc_sanitize.txt`, `versions.txt` (flags and pins; never a C constant), and
+`c/CMakeLists.txt` for the CMake minimum and the options. No C constant belongs in a build file.
+"""
+
+# ============================================================
+# NAMING
+# ============================================================
+
+[naming]
+abi_constant = "{C_PREFIX}_{NAME} (SCREAMING_SNAKE); the Rust spelling is the same name under #[allow(non_upper_case_globals)]"
+native_constant = "{C_PREFIX}_NATIVE_{FEATURE}_{NAME}"
+field_constant = "const FIELD_{NAME}: &str inside shared-cabi-presentation when a field name is written into last_error_detail's {c_prefix}_buf_t"
+example_constant = "a static const in the example file with a lower-case snake name for a value, an upper-case #define only when it must be preprocessor-visible"
+no_lowercase_macro = "Every macro name is upper-case and prefixed (naming/macro-naming.toml)."
+
+# ============================================================
+# EXCEPTIONS
+# ============================================================
+
+[exceptions]
+allowed = """
+The following may be written inline; everything else is a constant:
+
+1. `0` and `1` in an index, a count, an initialiser, a boolean test and a null pointer check.
+2. `sizeof` and `offsetof` expressions, and an array length derived from `sizeof`.
+3. Loop idioms: `for (size_t i = 0; i < len; ++i)`, `++i`, `i += 1` and a `0` initialiser.
+4. Test code: a test assertion may use the literal it checks; `_Static_assert` operands in
+   `test_layout.c` are literals (16, 8, 2, 4, `sizeof`), because the literal is the assertion.
+5. Example `printf` text and the exit status 0/1.
+6. A `static const` initialiser, where the literal is the one definition of the constant.
+7. The `{C_PREFIX}_STATUS_*` and `{C_PREFIX}_{TYPE}_{VARIANT}` names themselves are the
+   constants; no numeric value is written beside them.
+"""
+never = "A limit, a frame size, a sample rate, a timeout, a field name or a status number written in a body is a violation, not an exception."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is that number or string a named constant?"
+check = """
+✅ the value is a {C_PREFIX}_* #define rendered from shared-cabi-presentation, or a native feature constant
+✅ the literal is 0, 1, sizeof, offsetof, a loop idiom, a static initialiser or a test assertion
+✅ the only string is static library text (status_message) or the example's own printf text
+✅ every constant has exactly one definition and every use reads the name
+✅ a new ABI constant is a Rust pub const in shared-cabi-presentation, never a hand-written #define
+❌ a magic number in a condition, an array bound, a comparison or a shift
+❌ a status or vocabulary number where the contract's #define exists
+❌ a message, field name or key repeated at call sites
+❌ a second definition of a value that already has a home
+❌ a policy or business threshold in C at all
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing_code = """
+1. Read the value's owner: ABI -> Rust pub const in shared-cabi-presentation; native -> the feature
+   constants header; harness -> {c_prefix}_test.h; example -> a static const.
+2. If the name exists, use it. If it does not, add the one definition to its home first.
+3. Never write a numeric status, a vocabulary value or an upper limit in a body.
+4. Never write a user-visible message in C: status_message is static library text and lives in
+   shared-cabi-presentation.
+5. Run the magic-number check over hand-written C (deferred .clang-tidy: readability-magic-numbers,
+   WarningsAsErrors: '*'); the test and example overrides relax it only for c/tests and c/examples.
+"""
+
+when_reviewing_code = """
+1. grep the hand-written C for a numeric literal outside the [exceptions] list.
+2. grep for a string literal outside status text, the harness and an example's printf.
+3. For every hit, move the value to its one home and replace the use with the name.
+4. Confirm the header was regenerated (just export-header) after an ABI constant moved.
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ shared-cabi-presentation (Rust) authors one constant; cbindgen renders it. */
+pub const {C_PREFIX}_ABI_VERSION: u32 = 2;
+/* header: #define {C_PREFIX}_ABI_VERSION 2 */
+
+/* ✅ a native feature's constants header (deferred) owns every number the unit uses. */
+enum { {C_PREFIX}_NATIVE_VAD_FRAME_BYTES = 960, {C_PREFIX}_NATIVE_VAD_HOP_BYTES = 480 };
+// c/src only; never in the header.
+static const float {c_prefix}_native_vad_energy_floor = 0.0001f;
+
+/* ✅ the body reads names, never literals. */
+if (abi_version != {C_PREFIX}_ABI_VERSION) {
+    return 1;
+}
+if (len % (size_t){C_PREFIX}_NATIVE_VAD_HOP_BYTES != 0U) {
+    return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+}
+
+/* ❌ a magic number and a bare status number. */
+if (len > 262144) { return 1; }
+if (energy < 0.0001f) { return 2; }
+
+/* ❌ an inline string where a named constant exists (Rust export site, or C example). */
+// set_last_error_detail(ERR_VALIDATION_FAILED.as_str(), Some("goal"));
+fprintf(stderr, "invalid goal\n");
+
+/* ❌ a bare ABI version and a bare status number. */
+#define ABI_VERSION 1
+return 2;
+'''

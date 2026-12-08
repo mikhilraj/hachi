@@ -1,0 +1,194 @@
+"""Write structures/explorer.html: a tree plus a viewer that fetches each file's real content."""
+
+import json
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.9/3.10 read the one key without a TOML library
+    tomllib = None
+
+CFG = Path(__file__).resolve().parent.parent
+REGISTRY = CFG / "_cross_target" / "folder-structures" / "repo.toml"
+FALLBACK_TARGETS = [
+    "_cross_target", "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib",
+    "python-worker", "react-web", "graphics", "swift-sdk", "swift-app",
+    "browser-extension", "desktop", "macos-app", "watchos-app", "wear-app",
+]
+
+
+def active_targets():
+    """The registry's active target ids, or the checked-in list when the registry is unreadable."""
+    if tomllib is None:
+        return FALLBACK_TARGETS
+    try:
+        data = tomllib.loads(REGISTRY.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return FALLBACK_TARGETS
+    rows = data.get("targets")
+    if not isinstance(rows, dict):
+        return FALLBACK_TARGETS
+    found = [
+        target
+        for target, row in rows.items()
+        if isinstance(row, dict) and row.get("status") == "active"
+    ]
+    return found or FALLBACK_TARGETS
+
+
+TARGETS = active_targets()
+
+paths = []
+for target in TARGETS:
+    base = CFG / target
+    for p in sorted(base.rglob("*")):
+        if p.is_file():
+            paths.append(p.relative_to(CFG).as_posix())
+
+manifest = json.dumps(paths, indent=2).replace("<", "\\u003c")
+targets_json = json.dumps(TARGETS).replace("<", "\\u003c")
+html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The reusable stack — config explorer</title>
+<style>
+  :root {{ --bg:#0f1115; --panel:#161a21; --line:#2a2f3a; --fg:#e6e9ef; --muted:#98a2b3;
+           --accent:#7aa2ff; --hit:#57d38c; }}
+  @media (prefers-color-scheme: light) {{
+    :root {{ --bg:#f7f8fa; --panel:#fff; --line:#e2e6ec; --fg:#1b1f27; --muted:#5b6472;
+             --accent:#3056c7; --hit:#1a7f4b; }}
+  }}
+  * {{ box-sizing:border-box; }}
+  html,body {{ height:100%; margin:0; }}
+  body {{ display:flex; flex-direction:column; background:var(--bg); color:var(--fg);
+          font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif; }}
+  header {{ display:flex; align-items:baseline; gap:14px; padding:12px 16px;
+            border-bottom:1px solid var(--line); background:var(--panel); }}
+  header h1 {{ font-size:15px; margin:0; }}
+  header .meta {{ color:var(--muted); font-size:12px; }}
+  header input {{ margin-left:auto; width:260px; padding:6px 9px; border-radius:8px;
+                  border:1px solid var(--line); background:var(--bg); color:var(--fg); }}
+  main {{ flex:1; display:flex; min-height:0; }}
+  #tree {{ width:390px; overflow:auto; border-right:1px solid var(--line); padding:8px 6px 40px; }}
+  #view {{ flex:1; display:flex; flex-direction:column; min-width:0; }}
+  #path {{ padding:8px 14px; border-bottom:1px solid var(--line); color:var(--muted);
+           font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;
+           white-space:nowrap; overflow:hidden; text-overflow:ellipsis; background:var(--panel); }}
+  #content {{ flex:1; overflow:auto; margin:0; padding:14px 16px 60px;
+              font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre; }}
+  ul {{ list-style:none; margin:0; padding-left:14px; }}
+  li.dir {{ margin:1px 0; }}
+  li.dir > span {{ cursor:pointer; color:var(--accent); font-weight:600; }}
+  li.file {{ cursor:pointer; padding:1px 6px; border-radius:6px; color:var(--fg);
+             font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; }}
+  li.file:hover {{ background:var(--line); }}
+  li.file.active {{ background:var(--accent); color:#fff; }}
+  .count {{ color:var(--muted); font-weight:400; font-size:11px; margin-left:6px; }}
+  .hint {{ color:var(--muted); padding:40px; text-align:center; }}
+  .hit {{ color:var(--hit); }}
+</style></head>
+<body>
+<header>
+  <h1>The reusable stack — config explorer</h1>
+  <span class="meta" id="meta"></span>
+  <input id="q" placeholder="filter files…" autocomplete="off">
+</header>
+<main>
+  <div id="tree"></div>
+  <div id="view">
+    <div id="path">pick a file</div>
+    <pre id="content" class="hint">The real content of every file loads here. Click a file in the tree; the page fetches it from the config folder served over HTTP.</pre>
+  </div>
+</main>
+<script>
+const FILES = {manifest};
+const TARGETS = {targets_json};
+document.getElementById('meta').textContent = FILES.length + ' files · ' + TARGETS.length + ' targets';
+
+function buildTree(list) {{
+  const root = {{}};
+  for (const p of list) {{
+    const parts = p.split('/');
+    let node = root;
+    for (let i = 0; i < parts.length; i++) {{
+      const k = parts[i];
+      if (i === parts.length - 1) node[k] = node[k] || null;
+      else {{ node[k] = node[k] || {{}}; node = node[k]; }}
+    }}
+  }}
+  return root;
+}}
+
+function count(node) {{
+  if (node === null) return 1;
+  return Object.values(node).reduce((s, v) => s + count(v), 0);
+}}
+
+function render(node, base, open) {{
+  const ul = document.createElement('ul');
+  const dirs = Object.entries(node).filter(([, v]) => v !== null).sort((a, b) => a[0].localeCompare(b[0]));
+  const files = Object.entries(node).filter(([, v]) => v === null).map(([k]) => k).sort();
+  for (const [name, sub] of dirs) {{
+    const li = document.createElement('li');
+    li.className = 'dir';
+    const span = document.createElement('span');
+    span.textContent = name + '/ ';
+    const badge = document.createElement('span');
+    badge.className = 'count';
+    badge.textContent = String(count(sub));
+    span.appendChild(badge);
+    const inner = render(sub, base + name + '/', open - 1);
+    inner.style.display = open > 0 ? '' : 'none';
+    span.onclick = () => {{ inner.style.display = inner.style.display === 'none' ? '' : 'none'; }};
+    li.appendChild(span); li.appendChild(inner); ul.appendChild(li);
+  }}
+  for (const name of files) {{
+    const li = document.createElement('li');
+    li.className = 'file';
+    li.textContent = name;
+    li.onclick = () => load(base + name, li);
+    ul.appendChild(li);
+  }}
+  return ul;
+}}
+
+async function load(path, el) {{
+  document.querySelectorAll('li.file.active').forEach(n => n.classList.remove('active'));
+  el.classList.add('active');
+  document.getElementById('path').textContent = path;
+  const pre = document.getElementById('content');
+  pre.className = '';
+  pre.textContent = 'loading…';
+  try {{
+    const r = await fetch('../../' + path.split('/').map(encodeURIComponent).join('/'));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    pre.textContent = await r.text();
+  }} catch (e) {{
+    pre.textContent = 'could not load ' + path + '\\n' + e + '\\n\\nServe the config folder over HTTP (stack/scripts/serve_config.py) — file:// blocks fetch.';
+  }}
+}}
+
+const tree = document.getElementById('tree');
+tree.appendChild(render(buildTree(FILES), '', 2));
+if (location.hash) {{
+  let want = '';
+  try {{
+    want = decodeURIComponent(location.hash.slice(1));
+  }} catch {{}}
+  if (want) {{
+    const p = FILES.find(f => f === want) || FILES.find(f => f.endsWith('/' + want));
+    if (p) load(p, document.createElement('li'));
+  }}
+}}
+const q = document.getElementById('q');
+q.oninput = () => {{
+  const t = q.value.trim().toLowerCase();
+  const list = t ? FILES.filter(p => p.toLowerCase().includes(t)) : FILES;
+  tree.innerHTML = '';
+  tree.appendChild(render(buildTree(list), '', t ? 4 : 2));
+}};
+</script>
+</body></html>"""
+out = CFG / "_blueprints" / "structures" / "explorer.html"
+out.write_text(html, encoding="utf-8")
+print("wrote", out, len(html), "bytes,", len(paths), "paths")

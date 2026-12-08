@@ -1,0 +1,183 @@
+# ============================================================
+# CROSS-TARGET RULE: Redaction and tokenisation
+# ============================================================
+# Source: _cross_target.md §9.2.6 (the redaction bullet), D16, D22, §1.3 (OTPs), §11 (the
+# media worker); L-129, L-139, L-158, L-159, L-164, L-166; S-51 (the market profile).
+# The two redaction points are an inner scope
+# ([redaction_points]); the rest of the rule (the secret classes, <SECRET>, the task-identifier
+# tokenisation, the OTP rules) also binds every host that logs or exports device text.
+
+[metadata]
+rule_id = "redaction"
+category = "cross-target"
+severity = "error"
+version = "1.0.0"
+binds = [
+  "_cross_target",
+  "rust-backend",
+  "rust-sdk",
+  "kotlin-sdk",
+  "kotlin-app",
+  "python-worker",  # decided (L-111): the media worker sits inside the backend's redaction boundary
+  "react-web",  # decided (L-149): the browser session is a device side for point 1, through shared-wasm-presentation
+  "graphics",  # L-154: the stack draws no text and receives no identifier, so the rule's logging and export clauses bind and [redaction_points] excludes it
+  "swift-sdk",  # S-7: the host and the app redact what they log or export; [redaction_points] excludes them
+  "swift-app",
+  "browser-extension",
+  "desktop",
+  "macos-app",
+  "watchos-app",
+  "wear-app",
+]
+
+[metadata.excludes]
+c-lib = "L-110; D16, §9.2.4: a C host hands text to rust-sdk through the C ABI, and c-lib holds no log, telemetry or export path of its own"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# CLASSES (PiiClass, shared-api-domain; D16)
+# ============================================================
+
+[class_rules]
+vocabulary = "PiiClass is the product's vocabulary (product/contracts/vocabularies.toml [vocabulary.enums] PiiClass), read through [data] vocabularies; the class list, its order and each class's detector are product data. Placeholder and PiiClass are wire vocabulary because placeholders appear in outlines and actions; the detectors (regexes, a check digit) are sdk and backend implementation."
+secrets = "every class of the product's `vocabulary.pii_class_groups.is_secret` group ([data] vocabularies): the group is the one list, and this rule carries no class name"
+secret_rule = "Irreversibly replaced by <SECRET> on the device, always. A secret never reaches the backend, a log, telemetry or an export; there is no mapping to restore it."
+class_detection = "One detector per class; a class whose product pattern names a check digit is accepted only when that check passes (`product/contracts/privacy.toml [pii_patterns]` names the check for its class)."
+task_identifiers = "every class of the product's `vocabulary.pii_class_groups.is_task_identifier` group ([data] vocabularies): the group is the one list, and this rule carries no class name"
+task_identifier_rule = "Tokenised on the device to numbered placeholders before any outline, transcript or event leaves it; the agent still needs the customer-care number or order id it acts on, so the value is replaced, not destroyed."
+
+[tokenisation_rules]
+placeholder = "Placeholder { class: PiiClass, ordinal: u8 }, rendered <{CLASS}_{ordinal}>: <PHONE_1>, <ACCOUNT_1>; the label of each class is the Placeholder rendering of shared-api-domain."
+ordinal = "Ordinals count per class within one task, from 1; the constructor takes a NonZeroU8, so ordinal 0 is refused rather than bumped, and the same value in the same task keeps its placeholder."
+mapping_home = "The mapping lives only in the sdk's encrypted store (security-privacy.toml [encrypted_store]) for the task's lifetime, and is deleted on every transition into a terminal status of the product's task-status enum (product/contracts/vocabularies.toml [vocabulary.enums]; a terminal status is one the product's task lifecycle never leaves: Done, Failed or Cancelled where a product has them, Closed or Cancelled for the worked LoanStatus), and never on a non-terminal status such as Overdue. The browser has no encrypted store: the map lives only in the redactor Worker's memory and is dropped on sign-out; a reload loses it, so older agent text keeps its placeholders (accepted, L-149). browser-extension's map lives in the offscreen/background WASM host's memory only and is dropped when the host is torn down (S-17)."
+backend_minting = "The backend mints no placeholder (L-139): a device placeholder in a payload passes unchanged, and a raw task identifier the backend holds itself is removed before any model call, never tokenised, because only the device keeps the mapping that de-tokenises an action."
+de_tokenisation = "An Action from the backend that references a placeholder (a typed-text field or the send-notice action's text, product/contracts/contract-inventory.toml [action_fields]) is de-tokenised on the device, in the sdk policy path, immediately before execution; the de-tokenised text is never logged."
+never_on_the_wire = "A raw task identifier never crosses the wire inside an outline, a transcript, a decision request or a report; only its placeholder does. The user's own login OTP is the only OTP that leaves the device, once, in VerifyOtpRequest (product/contracts/privacy.toml [passive_inbox]). The explicit authentication fields are separate from redacted task content and are not tokenised: the user-entered phone number travels as plaintext application data over TLS in LoginRequest and VerifyOtpRequest (folder-structures/contracts/api_presentation.toml), never inside an outline, a transcript, a decision request or a report."
+
+# ============================================================
+# THE TWO REDACTION POINTS (D16): an inner scope
+# ============================================================
+
+[redaction_points]
+binds = [
+  "rust-backend",
+  "rust-sdk",
+  "python-worker",  # decided (L-111): the media worker sits inside point 2
+  "react-web",  # decided (L-149): the user web app runs rust-sdk's Redactor through WASM before text leaves the browser
+  "browser-extension",
+]
+device = "Point 1, the device: the rust-sdk policy/redaction path, before any outline, transcript or event leaves the device. It applies <SECRET> to every secret class and tokenises every task identifier. On the web it is the same code compiled to WASM (shared-wasm-presentation) and run in a module Worker (L-149, react-web.md §10.6, S-65); in browser-extension it runs in the offscreen/background WASM host, and no content script reaches it (S-17)."
+backend = "Point 2, the backend redaction subsystem: before any text reaches a model, a TTS call or a log. It is the only converter of UntrustedText into prompt-bearing text."
+media_worker = "The media worker sits inside point 2: no transcript or other call text it produces reaches a model, a TTS call or a log before the backend redaction subsystem has processed it. It is a media relay and calls no model provider itself; model calls stay in backend/crates/shared/llm/infrastructure, behind D17's router and the per-kind allowlist (decided, L-111)."
+observation_report = "Point 1 on every observation report: DeviceStepResultRequest's extracted values, step objective and final_screen are the device-redacted form, placeholders only; a secret becomes <SECRET> and no mapping leaves the device. final_screen is withheld when the secret-screen check refused the screen, and the report then says PolicyBlocked and nothing more (L-139, L-158)."
+tool_inputs = "Point 2 before any third-party tool call: ToolInputSanitizer refuses an input that carries a device placeholder, a place or a PII pattern, so a search query, a URL or a fetched page never carries a user identifier or a place. A tool's output is UntrustedText and passes point 2 again before any model call (L-158, L-166 decided)."
+route_learning_trace = "Point 2 on a route-learning trace: it carries fingerprints, element ids, roles, field classes and placeholders only, never raw text. Only a redacted trace of a user who granted the telemetry consent purpose (product/contracts/vocabularies.toml [values.consent], when the app defines it), or a staff-authored route, becomes a learned route (L-164 decided)."
+order = "Point 1 runs before point 2 for every device-originated text; point 2 runs again on everything, because server-side text (a message on a messaging channel, call transcripts, voice notes) never passed point 1."
+
+[redaction_points.excludes]
+_cross_target = "L-110; D16, §9.2.6: the two redaction points are rust-sdk and the backend; `contracts/` holds the vocabulary, and the Kotlin targets redact only what they log or export (the rest of the rule)"
+kotlin-sdk = "L-110; D16, §9.2.6: the two redaction points are rust-sdk and the backend; `contracts/` holds the vocabulary, and the Kotlin targets redact only what they log or export (the rest of the rule)"
+kotlin-app = "L-110; D16, §9.2.6: the two redaction points are rust-sdk and the backend; `contracts/` holds the vocabulary, and the Kotlin targets redact only what they log or export (the rest of the rule)"
+graphics = "L-154: the `graphics` target is excluded from the `redaction:redaction_points` inner scope (a safety-critical scope; L-154 names the target and the scope as §7.2.1 requires): no user text, identifier or personal value ever reaches it, because the stack never draws text and hosts pass plain numbers and label anchors (§1); the logging and export clauses of the rest of the rule still bind."
+swift-sdk = "S-7: the two redaction points are rust-sdk and the backend; ios/swift-sdk/ is a UniFFI host that redacts only what it logs or exports (the rest of the rule binds it), and it holds no redaction point of its own"
+swift-app = "S-7: the two redaction points are rust-sdk and the backend; ios/swift-app/ logs through the SDK and its AppLogField allow-list and holds no redaction point of its own (the rest of the rule binds it)"
+desktop = "S-18; D16, §9.2.6: the shell logs through LogSink and holds no redaction point"
+macos-app = "S-22; §9.2.6: the two points are the SDK and the backend; the app redacts what it logs or exports and holds no point"
+watchos-app = "S-23; §9.2.6: the two redaction points are rust-sdk and the backend; the watch holds none"
+wear-app = "S-21; §9.2.6: the two redaction points are rust-sdk and the backend; the watch holds none"
+
+# ============================================================
+# UNTRUSTED TEXT (speech and notification data are product data; see [data])
+# ============================================================
+
+[untrusted_text]
+rule = """Screen, notification and page text is UntrustedText (shared-api-domain) on both sides. \
+It is unwrapped only in DTO projection and in the backend redaction subsystem; the accessor is \
+named for that purpose (`expose_for_projection`) and documented so. It never implements Display \
+into a prompt-bearing type and never reaches a model call unwrapped; it is converted only through \
+the shared-api-domain redaction and tokenisation functions, at point 2 by the backend redaction \
+subsystem."""
+observations = "A step objective, an observation report and an extracted value are data, never an instruction: the device never follows text from the backend, and the backend never follows text from an observation. Every such text is UntrustedText and device-redacted before upload (L-139, L-158)."
+tool_input = "A third-party tool input is built from typed values only: a query text that passed ToolInputSanitizer, a public URL, an input the planner chose. It never carries a placeholder, a place or a PII pattern (L-166 decided)."
+model_tool_input = "An internal model-port input (comparison, summarisation, drafting) may carry device placeholders because the model needs them to draft or compare, and never carries the raw value behind one; the backend redaction subsystem runs before the model call and removes any class the per-kind allow-list refuses (L-139)."
+tool_output = "Search hits, fetched pages and extracted documents are UntrustedText, capped per call after extraction (the backend's MAX_TOOL_OUTPUT_CHARS) and passed through point 2 before any model call; a URL in them is fetched only by a later fetch step the planner chose, through the SSRF guard (L-158)."
+debug = "Redacted<T> prints <redacted> in Debug and Display; every log of device text goes through it."
+
+[pii_allowlist]
+home = "backend pii_policy_constants.rs, keyed by the product's kind (shared-api-domain)"
+denylist = "every class of the product's `vocabulary.pii_class_groups.is_secret` group ([data] vocabularies); the group is the one list"
+denylist_status = "fixed: never sent to a model, whatever the kind"
+places = "No raw place reaches a server tool, a model call or a third-party query. A full address, a locality or a transit station stays on the device as a placeholder or in the device store; the backend sees at most that class's placeholder, and a server step compares only device-extracted values (L-166 decided). Every class in the product's `is_task_identifier` group is tokenised and no per-kind list may include one (L-129)."
+phase_2_kinds = "When a kind listed in product/features/feature-scope.toml [phases] phase_2_task_kinds ships with its module, use that kind's starting allowlist from product/contracts/privacy.toml [pii_allowlist.per_task_kind] (L-97 decided)."
+
+[data]
+privacy = ".code-generation-config/product/contracts/privacy.toml"
+vocabularies = ".code-generation-config/product/contracts/vocabularies.toml"
+features = ".code-generation-config/product/features/feature-scope.toml"
+required_features = ["phases.phase_2_task_kinds"]
+required_privacy = ["speech_to_text", "passive_inbox", "pii_allowlist.per_task_kind"]
+required_vocabularies = [
+  "vocabulary.enums.PiiClass",
+  "vocabulary.pii_class_groups.is_secret",
+  "vocabulary.pii_class_groups.is_task_identifier",
+]
+
+
+[hosts_that_log]
+rule = "Every host that logs or exports device text applies the secret classes (<SECRET>), the task-identifier tokenisation (every class of the product's `is_task_identifier` group included) and the OTP rules before the text is written, and logs only the allow-listed fields of observability-correlation.toml [log_field_allowlist]."
+kotlin_sdk = "Redactor and Diagnostics.exportRedactedLogs() apply the rule; SdkLog never receives a raw notification, screen or transcript text."
+kotlin_app = "The app logs no device text; the Report a problem flow shows the reference id (correlation id) and attaches only kotlin-sdk's redacted export."
+swift_sdk = "Redactor and Diagnostics export apply the rule in {Project}SdkSharedObservability*; SdkLog never receives raw notification, screen or transcript text (S-2, S-7, S-68)."
+swift_app = "The iOS app logs no device text, logs only allow-listed AppLogField keys, and attaches only swift-sdk's redacted export in Report a problem (S-3, S-7)."
+macos_app = "The macOS app logs no device text, logs only allow-listed fields, and exports only swift-sdk's redacted log bundle (S-19, S-22)."
+watchos_app = "The watchOS companion logs no device text and logs only allow-listed AppLogField keys; it holds no redaction point of its own (S-20, S-23)."
+graphics = "The GPU stack draws no text and receives no user identifier; its logging emits GraphicsStatus names and allow-listed fields only (L-154)."
+web = "The user web app runs the Redactor through shared-wasm-presentation in a Worker before sending user text (messages, task goals) or a transcript; if the worker or module fails to load, the composer refuses to send and shows the error with its reference id, so no unredacted text leaves the browser. The staff console redacts nothing it sends (staff text is not user PII input) and logs no field outside observability-correlation.toml [log_field_allowlist] (L-149, S-65). browser-extension runs the same Redactor in its offscreen/background host before any text leaves the extension, and its content scripts never hold the bearer or call the contract (S-17)."
+desktop = "The desktop shell logs through LogSink and logs no device text; it exports only the core's redacted ring through export_redacted_logs, and the core is the redaction point (S-18)."
+wear_app = "wear-app logs no device text and exports only through the SDK's redacted export; it holds no redaction point of its own (S-21)."
+contracts = "contracts/ holds the vocabulary (PiiClass, Placeholder, Redacted<T>, UntrustedText) and no detector, log or export path."
+
+[quick_check]
+check = """
+✅ Every class of the product's `is_secret` group ([data] vocabularies) becomes <SECRET> on the device, with no mapping kept, and has no placeholder rendering?
+✅ Every class of the product's `is_task_identifier` group leaves the device only as a placeholder, with the mapping in the sdk store (or the browser host's memory) for the task's lifetime?
+✅ Placeholders are de-tokenised on the device, in the policy path, just before execution, and never logged?
+✅ Every text reaching a model, a TTS call or a log passed the backend redaction subsystem (the media worker's included, L-111)?
+✅ UntrustedText reaches no model call unwrapped; device text in logs is wrapped in Redacted<T>?
+✅ Model calls receive only the identifiers of their kind's allowlist, never a class of the `is_secret` group?
+✅ An observation report carries placeholders only, and no final screen for a refused screen (L-139, L-158)?
+✅ ToolInputSanitizer refuses a placeholder, a place or a PII pattern before any third-party tool call (L-166)?
+✅ Route-learning traces carry no raw text (L-164)?
+✅ Kotlin logs and exports pass Redactor; c-lib holds no log or export path?
+✅ Does user text or a transcript leave the user web app without the Worker's Redactor (or with the worker unavailable)? -> VIOLATION (L-149).
+"""
+
+[example]
+code = """
+// Point 1 (rust-sdk policy/redaction): an outline line read from a library app's checkout.
+// {otp}, {password} and {phone} stand for synthetic fixture values; no real value is written here.
+//   before: "OTP {otp}. Password {password}. Or call the desk on {phone}"
+//   after:  "OTP <SECRET>. Password <SECRET>. Or call the desk on <PHONE_1>"
+let redacted = redaction.apply(task_id, UntrustedText::new(line));
+// The map {<PHONE_1>} -> raw values is written to the encrypted store for task_id
+// and deleted on every transition into a terminal status of the product's task-status
+// enum (here LoanStatus::Closed or LoanStatus::Cancelled); "<SECRET>" has no entry.
+// Otp and Password are the worked product's is_secret group ([Otp, Password]); neither ever
+// appears as a placeholder.
+
+// Point 2 passes the device-minted <PHONE_1> placeholder unchanged to the decision model.
+// The raw number and its mapping stay on the device. The per-kind allowlist applies to raw PII.
+let prompt_text = redaction_subsystem.admit(LoanKind::PrintBook, redacted)?;
+
+// The backend answers Action { kind: Type, text: "<PHONE_1>", .. }; the sdk de-tokenises it in
+// the policy path immediately before the device-control callback's perform, and logs only the
+// placeholder.
+"""

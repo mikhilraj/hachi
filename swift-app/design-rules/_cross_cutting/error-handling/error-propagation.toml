@@ -1,0 +1,188 @@
+# ============================================================
+# DESIGN RULE: SdkError from the surface to UiText; cancellation rethrown; no throw across the surface
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 3, section 5, section 7.2,
+# section 8; the rule key list of the blueprint's section 7.2 and the Kotlin sibling's file shape.
+# The scope: binds = ["swift-app"] and an exclusion with its reason for every other registry id,
+# as L-110 and _cross_target.md section 7.2.1 require.
+
+[metadata]
+rule_id = "error-propagation"
+layer = "cross_cutting"
+category = "error-handling"
+severity = "error"
+applies_to = ["error-handling"]
+version = "1.0.0"
+binds = ["swift-app"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: ios/swift-app/ is a SwiftUI client, not the axum server"
+rust-sdk = "S-2, section 9.2: the core library is rust-sdk's; the app binds swift-sdk's products"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code; its Swift counterpart is this folder"
+c-lib = "L-77, section 9.2.4: the app never imports the C header; Swift binds through UniFFI"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "L-149: web/ is a browser workspace, not an iOS app"
+graphics = "L-150, L-154: the GPU stack is the graphics target's; the app only hosts GraphicsHostView"
+swift-sdk = "S-3, section 9.2: ios/swift-sdk/ is the SDK package; the app imports its product and never its sources"
+
+[rule]
+name = "SdkError from the surface to UiText; cancellation rethrown; no throw across the surface"
+description = """
+A surface returns SdkResult<T> (the Swift projection of the kernel Outcome) or throws SdkError; the
+view model handles it exhaustively, maps it through ErrorMessageMapper and never lets a raw error
+text reach a view. CancellationError is rethrown, never mapped. SdkError.retryable decides the
+Retry affordance; unauthenticated and tokenExpired raise onSignInRequired; a refused sign-in code
+shows the inline wrong-code text and never raises the callback. The view model logs once with the
+correlationId and errorCode fields. No exception is thrown across the surface boundary.
+"""
+
+[cross_cutting]
+must_read = [
+  "../layer-dependencies.toml",
+  "../separation-of-concerns.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[flow]
+surface = """
+async throws at the surface, SdkResult inside; the view model receives SdkError with code and retryable
+"""
+view_model = """
+catch, rethrow CancellationError, map the error once and log one line with correlationId and errorCode
+"""
+mapper = """
+ErrorMessageMapper maps kernel ErrorCodes to UiText; the unknown code becomes the generic message with a short correlation reference
+"""
+screen = """
+renders the UiText and, when retryable, a Retry control that raises retryClicked
+"""
+
+[codes]
+auth = """
+UNAUTHENTICATED and TOKEN_EXPIRED raise the feature's onSignInRequired callback (D25)
+"""
+code_refused = """
+a refused sign-in code renders the inline error_wrong_otp text on the code screen; it is not an auth failure
+"""
+terminal = """
+RENEWAL_TIME_BOX_ENDED and RENEWAL_REQUEST_ALREADY_DECIDED are states, not error banners (sign-off-ux.toml)
+"""
+update = """
+APP_UPDATE_REQUIRED and SDK_API_MISMATCH are the shell's gates, never a feature's error
+"""
+
+[forbidden]
+items = ["a swallowed error (try? that drops the failure without a state)", "a catch of Error that swallows CancellationError", "a local error hierarchy or an ERR_ constant", "a backend message rendered as UI text", "a second mapping table"]
+
+[path]
+order = "surface -> view model -> ErrorMessageMapper -> UiText -> Screen; the error never crosses the surface boundary as a thrown value"
+surface = "an SDK method returns SdkResult or throws SdkError; the app never unwraps it in a view"
+view_model = "the view model catches, logs once, maps and publishes a state; it rethrows CancellationError"
+mapper = "the one table in {Project}CoreUI maps the code to a UiText; a feature override is {Feature}ErrorMessageMapper"
+screen = "the Screen renders the UiText; it never sees an SdkError"
+
+[failures]
+terminal = "RENEWAL_TIME_BOX_ENDED, RENEWAL_REQUEST_ALREADY_DECIDED, FINE_NOTICE_NOT_FOUND: a state with one action"
+retryable = "OFFLINE, RATE_LIMITED, TIMEOUT: the content stays and the retry flag comes from SdkError.retryable"
+sign_in = "UNAUTHENTICATED and TOKEN_EXPIRED: the onSignInRequired callback, except a refused code, which is inline"
+refused_code = "SdkError.codeRefused(code:) shows the wrong-code text on the sign-in field; it is not a sign-out"
+unknown = "an unknown code shows the generic text and a correlation reference"
+cancellation = "CancellationError is rethrown and writes no state"
+
+[logging]
+once = "the view model logs one line per failure, with the code and the correlation id"
+fields = "the closed AppLogField set: errorCode, correlationId, loanId, actionKind, amountBucket; never a raw amount, a message body or a member card number"
+no_double = "the mapper and the Screen do not log; a second log line is a finding"
+debug = "a debug-only log may add the operation name; release keeps the same fields"
+
+[presentation]
+inline = "a failure that keeps the content: an inline banner or a field error"
+dialog = "a terminal failure: a dialog with one action"
+retry = "the Retry control appears only when retryable is true"
+reference = "the generic text carries a short correlation reference and a Report action"
+no_backend = "the backend's message is never shown"
+
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+retry = "A RATE_LIMITED error with retryable true renders Retry; a CONSENT_REQUIRED error renders the consent action instead."
+cancel = "A cancelled read returns without a state change and without an error banner."
+
+[enforcement]
+compliance_scan = "Scan every view model, mapper and screen that handles an SDK result. Check exhaustive handling with no else and no try? that drops a failure; CancellationError rethrown; retryable driving Retry; auth codes raising onSignInRequired; a refused code rendered inline; one ErrorMessageMapper table; one log line with correlationId and errorCode; and no thrown error across the surface. Report each site and the path the error should take."
+
+[quick_check]
+check = """
+✅ Is every surface result handled exhaustively?
+✅ Is CancellationError rethrown?
+✅ Does retryable drive the Retry affordance?
+✅ Do auth codes raise onSignInRequired, and a refused code stay inline?
+✅ Is the error mapped through ErrorMessageMapper and logged once?
+"""
+
+[agent_instructions]
+before_writing = "Read this file and every must_read; apply the rule to the file you are about to write, not after it."
+when_reviewing = "Report the file, the line, the rule and the smallest fix; do not restate the rule in the finding."
+when_blocked = "Stop and report the missing input; never weaken the rule, and never edit _cross_target or another target's folder."
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests, or the rule's own scan"
+script = "ios/swift-app/scripts/check-manifests.sh or check-boundaries.sh where the rule is mechanical"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// Sources/{Project}FeatureRenewals/ViewModels/RenewalDetailViewModel.swift
+@Observable
+@MainActor
+final class RenewalDetailViewModel {
+    private(set) var state: RenewalDetailUiState = .loading
+    private let callbacks: RenewalsCallbacks
+    private let messages: RenewalsErrorMessages
+    private let logger: Logger
+
+    init(callbacks: RenewalsCallbacks, messages: RenewalsErrorMessages, logger: Logger) {
+        self.callbacks = callbacks
+        self.messages = messages
+        self.logger = logger
+    }
+
+    private func fail(_ error: SdkError) {
+        logger.error(LogEvents.approvalDecisionFailed, [.errorCode(error.code)])
+        if error.endsSession {
+            callbacks.onSignInRequired()
+        }
+        switch error.code {
+        case ErrorCodes.renewalTimeBoxEnded:
+            state = .expired
+        case ErrorCodes.renewalRequestAlreadyDecided:
+            state = .alreadyDecided
+        default:
+            state = .failed(message: messages.text(for: error.code), retryable: error.retryable)
+        }
+    }
+}
+
+// Sources/{Project}FeatureRenewals/Screens/RenewalDetailScreen.swift
+if case .failed(let message, let retryable) = state {
+    InlineBanner(message: message, retryable: retryable) {
+        onEvent(.retryClicked)
+    }
+}
+
+// ❌ Refused: the backend's text, a second log line, an error thrown out of the view model.
+// Text(error.message)
+// logger.error(...) in the mapper
+// try await circulation.approveStep(id)   // in the Screen
+'''

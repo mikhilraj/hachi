@@ -1,0 +1,218 @@
+# ============================================================
+# DESIGN RULE: HTTP Error Responses
+# ============================================================
+# Path: crates/{module}/presentation/src/responses/errors/
+# Shared path: crates/shared/{module}/presentation/src/responses/errors/
+
+[metadata]
+rule_id = "error-responses"
+layer = "presentation"
+category = "responses"
+subcategory = "errors"
+
+[cross_cutting]
+inherit_from = ["../_presentation_layer_rules.toml"]
+
+[error_response_rules]
+one_error_type = "The one HTTP error type is ApiError in responses/errors/api_error.rs (#[derive(Debug, thiserror::Error)], implements IntoResponse), one per presentation crate (source-project precedent: six api_error.rs, none in the wire crate); the wire crate shared-api-presentation holds no ApiError. Controllers, endpoint handlers (endpoints/handlers) and extractors return Result<_, ApiError>. CliError (commands/errors/cli_error.rs) is the one command-line error type (commands/errors.toml); it is not an HTTP error and never reaches a controller. ErrorResponse { code: String, message: String, details: Vec<String> } is only the serialized error body and is never the error type: it keeps its source name and home responses/error_response.rs, in the wire crate shared-api-presentation (../contracts/crates/shared/api/presentation, a path dependency from contracts/), and ApiError::into_response builds it inside ApiResponse. The correlation id is a response header (HEADER_CORRELATION_ID), never a body field"
+variants = "BadRequest { code: ErrorCode, message: String } 400, Validation(Vec<ValidationError>) 400 (VALIDATION_FAILED), Unauthorized { code } 401, Forbidden { code } 403, NotFound { code } 404, Conflict { code } 409, PayloadTooLarge(u64) 413 (PAYLOAD_TOO_LARGE, carrying the limit in bytes), UpgradeRequired { code } 426, TooManyRequests { retry_after_s: u32 } 429 (RATE_LIMITED; into_response also sets Retry-After), ServiceUnavailable { code } 503 and InternalServerError 500 (INTERNAL; opaque, no detail). A variant that can answer more than one registry code carries code: ErrorCode, a shared_api_application ERR_* constant (re-exported from shared_api_domain); every variant answers its code through fn code(&self) -> ErrorCode, which into_response writes into ErrorResponse.code, and the backend never mints a code (the registry is shared-api-domain's, surfaced to presentation strictly through shared-api-application; S-65). No variant is a (String) tuple variant, and only BadRequest carries text (its client-safe message); the 426 body carries no version (the minimums live in HandshakeResponse). There is no RangeNotSatisfiable 416: nothing serves byte ranges"
+convert_to_http_status = "ApplicationError → ApiError in exactly one From<ApplicationError> for ApiError; From<Vec<ValidationError>> and From<ValidationError> build ApiError::Validation"
+user_friendly_messages = "Don't expose internal errors"
+map_port_errors = "Mapping table (every arm names a registry ERR_* constant, never one invented for an example resource): Validation(ValidationError) / Vec<ValidationError> → 400 Validation (VALIDATION_FAILED, details = [\"<field>: <message>\", ...]); {Aggregate}(e) business rule violation → 400 BadRequest { code: ERR_VALIDATION_FAILED, message } (the rule's client-safe text); TransitionError::NotAllowed → 409 Conflict with the app's refused-transition code; any other state conflict → 409 Conflict with the code the use case gives it (the app's expired-approval code after APPROVAL_TTL_MS, the app's already-decided-approval code, the app's superseded-step code for a device result of a superseded attempt, which the use case records as a late result before returning); Repository(Conflict) → 409 Conflict with the app's state-conflict code (a state conflict: a stale version or a concurrent change that loses its retries; the same code a refused transition answers); only idempotency_middleware.rs answers ERR_IDEMPOTENCY_CONFLICT, on the idempotency-key table, so this mapper never sees that conflict; user creation is an upsert keyed by phone_hash: the adapter's zero-row insert Conflict is absorbed by handle_create_user, which re-fetches the caller's own live row with find_by_phone_hash_for_owner (UserNotFound, the route's 404, when another owner holds the hash), and never reaches a client as a 409; a use-case limit → 429 TooManyRequests { retry_after_s } (RATE_LIMITED, the time left rounded up); a wrong or spent OTP challenge → 401 Unauthorized { code: ERR_UNAUTHENTICATED }; Repository(NotFound { resource }) and application XxxNotFound → 404 NotFound { code }, where a repository NotFound carries its resource's registry code (NotFoundResource::Loan → the loan's not-found code, Approval → the approval's not-found code, Receipt → the receipt's not-found code, Plan → the plan's not-found code, Step → the step's not-found code) so an approval lookup never answers the loan's not-found code; Repository(Unavailable) and any other dependency outage (object store, a channel provider) → 503 ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE }; every Llm(LlmFailure::{Timeout, Upstream, RateLimited, OutputRejected}) → 503 ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE } on every route (a rejected model output is never a 400; _cross_target D36); a body or part over its limit → 413 PayloadTooLarge (PAYLOAD_TOO_LARGE); the rest of the use cases → the code table of _cross_cutting/boundaries/wire-contract.toml [code_mapping] (UNAUTHENTICATED, TOKEN_EXPIRED, CONSENT_REQUIRED, the app's plan-quota code, APP_UPDATE_REQUIRED / PROTOCOL_UNSUPPORTED, RATE_LIMITED); anything without a specific mapping → 500 InternalServerError (INTERNAL) with no internal detail"
+bad_ids = "Malformed id text is a ValidationError { field, \"must be a valid id\" } → 400; there is no separate InvalidId variant"
+framework_rejections = "ApiError implements From<JsonRejection>, From<QueryRejection> and, in a crate with a multipart route, From<MultipartRejection>: a rejection whose status() is 413 becomes PayloadTooLarge with the route's limit (MAX_JSON_BODY_BYTES, MAX_AUDIO_CHUNK_BYTES), any other Validation(vec![ValidationError::new(FIELD_BODY | FIELD_QUERY | the part, MSG_MALFORMED_*)]) → 400 VALIDATION_FAILED. Handlers reach these impls through Result extractors and ? (endpoints/handlers.toml decode_through_result); the rejection's own text is neither sent nor logged"
+framework_via_owner = "IntoResponse/Response/StatusCode/Json come from shared_web_presentation::axum"
+
+[example]
+code = """
+// crates/lending/presentation/src/responses/errors/api_error.rs - e.g. the library example's
+// codes (stack/examples/library/product/contracts/error-codes.toml)
+use lending_application::errors::{
+    ApplicationError, NotFoundResource, RepositoryError, ValidationError,
+};
+use shared_api_application::constants::{
+    ERR_BACKEND_UNAVAILABLE, ERR_DECISION_UNAVAILABLE, ERR_INTERNAL, ERR_INVALID_LOAN_TRANSITION,
+    ERR_LOAN_PLAN_NOT_FOUND, ERR_LOAN_PLAN_STEP_NOT_FOUND, ERR_LOAN_PLAN_STEP_SUPERSEDED,
+    ERR_LOAN_RECORD_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED, ERR_READING_NOTE_NOT_FOUND,
+    ERR_RECEIPT_NOT_FOUND, ERR_RENEWAL_REQUEST_NOT_FOUND, ERR_UNAUTHENTICATED,
+    ERR_VALIDATION_FAILED,
+};
+use shared_api_application::dtos::ErrorCode;
+use shared_api_application::errors::{PlanError, TransitionError};
+use shared_api_presentation::responses::ApiResponse;
+use shared_web_presentation::axum::Json;
+use shared_web_presentation::axum::http::header::RETRY_AFTER;
+use shared_web_presentation::axum::http::{HeaderValue, StatusCode};
+use shared_web_presentation::axum::response::{IntoResponse, Response};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("bad request: {message}")]
+    BadRequest { code: ErrorCode, message: String },
+
+    #[error("validation failed")]
+    Validation(Vec<ValidationError>),
+
+    #[error("unauthorized")]
+    Unauthorized { code: ErrorCode },
+
+    #[error("forbidden")]
+    Forbidden { code: ErrorCode },
+
+    #[error("not found")]
+    NotFound { code: ErrorCode },
+
+    #[error("conflict")]
+    Conflict { code: ErrorCode },
+
+    #[error("payload too large: the limit is {0} bytes")]
+    PayloadTooLarge(u64),
+
+    #[error("upgrade required")]
+    UpgradeRequired { code: ErrorCode },
+
+    #[error("too many requests")]
+    TooManyRequests { retry_after_s: u32 },
+
+    #[error("service unavailable")]
+    ServiceUnavailable { code: ErrorCode },
+
+    #[error("internal server error")]
+    InternalServerError,
+}
+
+impl From<ApplicationError> for ApiError {
+    fn from(err: ApplicationError) -> Self {
+        match err {
+            ApplicationError::Validation(v) => ApiError::Validation(vec![v]),
+            ApplicationError::RateLimited { retry_after_s } => {
+                ApiError::TooManyRequests { retry_after_s }
+            }
+            ApplicationError::Unauthenticated => ApiError::Unauthorized {
+                code: ERR_UNAUTHENTICATED,
+            },
+            ApplicationError::Transition(TransitionError::NotAllowed { .. }) => {
+                ApiError::Conflict {
+                    code: ERR_INVALID_LOAN_TRANSITION,
+                }
+            }
+            // Aggregate-specific state conflicts (e.g. ApprovalError::Expired ->
+            // ERR_RENEWAL_TIME_BOX_ENDED, ApprovalError::AlreadyDecided ->
+            // ERR_RENEWAL_REQUEST_ALREADY_DECIDED) map from the aggregate error enum.
+            ApplicationError::Loan(e) => ApiError::BadRequest {
+                code: ERR_VALIDATION_FAILED,
+                message: e.to_string(),
+            },
+            ApplicationError::Repository(RepositoryError::NotFound { resource }) => {
+                ApiError::NotFound {
+                    code: match resource {
+                        NotFoundResource::Loan => ERR_LOAN_RECORD_NOT_FOUND,
+                        NotFoundResource::Approval => ERR_RENEWAL_REQUEST_NOT_FOUND,
+                        NotFoundResource::Receipt => ERR_RECEIPT_NOT_FOUND,
+                        NotFoundResource::ReadingNote => ERR_READING_NOTE_NOT_FOUND,
+                        // the agent split's two: a plan and a plan step (L-138: another user's row
+                        // is the same 404, never 403). NotFoundResource::Plan and ::Step are the
+                        // circulation domain's variants; the codes are the registry's.
+                        NotFoundResource::Plan => ERR_LOAN_PLAN_NOT_FOUND,
+                        NotFoundResource::Step => ERR_LOAN_PLAN_STEP_NOT_FOUND,
+                    },
+                }
+            }
+            // a result for an attempt the circulation module already superseded answers 409; the
+            // use case records it as a late result before returning (the product override under
+            // `product/overrides/<target>/`)
+            ApplicationError::Plan(PlanError::StepSuperseded { .. }) => ApiError::Conflict {
+                code: ERR_LOAN_PLAN_STEP_SUPERSEDED,
+            },
+            // A repository conflict is a state conflict; only idempotency_middleware.rs
+            // answers IDEMPOTENCY_CONFLICT, for the idempotency-key table.
+            ApplicationError::Repository(RepositoryError::Conflict) => ApiError::Conflict {
+                code: ERR_INVALID_LOAN_TRANSITION,
+            },
+            ApplicationError::Repository(RepositoryError::Unavailable) => {
+                ApiError::ServiceUnavailable {
+                    code: ERR_BACKEND_UNAVAILABLE,
+                }
+            }
+            ApplicationError::Llm(_) => ApiError::ServiceUnavailable {
+                code: ERR_DECISION_UNAVAILABLE,
+            },
+            // Exhaustive: no wildcard `_ =>` arm; adding a variant to ApplicationError fails
+            // compilation here until its HTTP status and registry code are explicitly mapped.
+            ApplicationError::LoanNotFound => ApiError::NotFound {
+                code: ERR_LOAN_RECORD_NOT_FOUND,
+            },
+        }
+    }
+}
+
+impl From<Vec<ValidationError>> for ApiError {
+    fn from(errors: Vec<ValidationError>) -> Self {
+        ApiError::Validation(errors)
+    }
+}
+
+impl From<ValidationError> for ApiError {
+    fn from(error: ValidationError) -> Self {
+        ApiError::Validation(vec![error])
+    }
+}
+
+impl ApiError {
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            ApiError::BadRequest { .. } | ApiError::Validation(_) => StatusCode::BAD_REQUEST,
+            ApiError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden { .. } => StatusCode::FORBIDDEN,
+            ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
+            ApiError::Conflict { .. } => StatusCode::CONFLICT,
+            ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::UpgradeRequired { .. } => StatusCode::UPGRADE_REQUIRED,
+            ApiError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    // The registry code the variant answers; ErrorResponse.code is always this
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            ApiError::BadRequest { code, .. }
+            | ApiError::Unauthorized { code }
+            | ApiError::Forbidden { code }
+            | ApiError::NotFound { code }
+            | ApiError::Conflict { code }
+            | ApiError::UpgradeRequired { code }
+            | ApiError::ServiceUnavailable { code } => *code,
+            ApiError::Validation(_) => ERR_VALIDATION_FAILED,
+            ApiError::PayloadTooLarge(_) => ERR_PAYLOAD_TOO_LARGE,
+            ApiError::TooManyRequests { .. } => ERR_RATE_LIMITED,
+            ApiError::InternalServerError => ERR_INTERNAL,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let code = self.code().as_str().to_string();
+        let message = self.to_string();
+        // ErrorResponse { code, message, details } inside ApiResponse: both the wire crate's
+        let body = match &self {
+            ApiError::Validation(errors) => ApiResponse::<()>::error_with_details(
+                message,
+                code,
+                errors.iter().map(ToString::to_string).collect(),
+            ),
+            _ => ApiResponse::<()>::error(message, code),
+        };
+        let mut response = (status, Json(body)).into_response();
+        if let ApiError::TooManyRequests { retry_after_s } = self {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(retry_after_s));
+        }
+        response
+    }
+}
+"""

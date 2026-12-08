@@ -1,0 +1,460 @@
+# ============================================================
+# CODE STRUCTURE: testing fakes
+# ============================================================
+# The Swift shape of one category (macos-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example.
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 2.4, section 4.3,
+# section 7.3, section 8; design-rules/testing/fakes.toml; D13; _cross_target
+# comment-structures/_element_map.toml.
+
+[metadata]
+category = "fakes"
+layer = "testing"
+description = """
+A fake is an in-memory implementation of the app's port with an AsyncStream-backed state and a
+failNextWith switch where a call can fail. FakePreferencesRepository, FakeBookmarkStore,
+FakeClock and RecordingLogger are the four; an SDK surface fake is the SDK's
+{Project}SdkTestingSurfaces, re-exported by {Project}CoreTesting. A fake holds no product rule, no
+formatting and no assertion, and it implements the same public protocol the live type does.
+"""
+swift_type = "final class implementing a public protocol"
+file_pattern = "FakePreferencesRepository.swift, FakeBookmarkStore.swift, FakeClock.swift, RecordingLogger.swift"
+source_set = "test support"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+The recorded state first, the failure switch next, the stream and its continuation, then `init`, the
+protocol members and the test helpers. A fake has one `failNextWith` per fallible call, and the
+helper clears itself after one call. The class is `final`.
+"""
+
+[template]
+access = "public"
+name_pattern = "FakePreferencesRepository, FakeBookmarkStore, FakeClock, RecordingLogger"
+mutability = "a final class with mutable recorded state"
+body = """
+import Foundation
+import os
+import {Project}CoreCommon
+import {Project}CorePreferences
+import {Project}SdkKernel
+@_exported import {Project}SdkTestingSurfaces
+
+nonisolated public final class FakePreferencesRepository: PreferencesRepository {
+    private struct LockedState: Sendable {
+        var value: AppPreferences
+        var failure: (any Error)?
+    }
+
+    public let changes: AsyncStream<AppPreferences>
+
+    private let state: OSAllocatedUnfairLock<LockedState>
+    private let continuation: AsyncStream<AppPreferences>.Continuation
+
+    public var value: AppPreferences {
+        state.withLock { $0.value }
+    }
+
+    public init(value: AppPreferences = .defaults) {
+        self.state = OSAllocatedUnfairLock(initialState: LockedState(value: value, failure: nil))
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1),
+        )
+        self.changes = stream
+        self.continuation = continuation
+    }
+
+    public func set(_ value: AppPreferences) {
+        let updated = state.withLock { state -> Bool in
+            if state.failure != nil {
+                state.failure = nil
+                return false
+            }
+            state.value = value
+            return true
+        }
+        if updated {
+            continuation.yield(value)
+        }
+    }
+
+    public func failNextWith(_ error: any Error) {
+        state.withLock { $0.failure = error }
+    }
+}
+
+nonisolated public final class FakeBookmarkStore: BookmarkStore {
+    private struct LockedState: Sendable {
+        var stored: [BookmarkKey: SecurityScopedBookmark] = [:]
+        var failure: (any Error)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: LockedState())
+
+    public var stored: [BookmarkKey: SecurityScopedBookmark] {
+        state.withLock { $0.stored }
+    }
+
+    public init() {}
+
+    public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
+        state.withLock { $0.stored[key] }
+    }
+
+    public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
+        state.withLock { state in
+            if state.failure != nil {
+                state.failure = nil
+                return
+            }
+            state.stored[key] = bookmark
+        }
+    }
+
+    public func remove(_ key: BookmarkKey) {
+        state.withLock { _ = $0.stored.removeValue(forKey: key) }
+    }
+
+    public func failNextWith(_ error: any Error) {
+        state.withLock { $0.failure = error }
+    }
+}
+
+nonisolated public final class FakeClock: Clock {
+    private let instantLock: OSAllocatedUnfairLock<Timestamp>
+
+    public var instant: Timestamp {
+        instantLock.withLock { $0 }
+    }
+
+    public init(now: Timestamp = Timestamp(unixMillis: 0)) {
+        self.instantLock = OSAllocatedUnfairLock(initialState: now)
+    }
+
+    public func now() -> Timestamp {
+        instantLock.withLock { $0 }
+    }
+
+    public func sleep(for duration: Duration) async throws {
+        let components = duration.components
+        let seconds = TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
+        advance(by: seconds)
+    }
+
+    public func advance(by interval: TimeInterval) {
+        instantLock.withLock { instant in
+            instant = Timestamp(unixMillis: instant.unixMillis + Int64(interval * 1000))
+        }
+    }
+}
+
+nonisolated public final class RecordingLogger: {Project}CoreCommon.Logger {
+    public struct Entry: Sendable, Equatable {
+        public let event: LogEvents
+        public let fields: [AppLogField]
+    }
+
+    private let entriesLock = OSAllocatedUnfairLock(initialState: [Entry]())
+
+    public var entries: [Entry] {
+        entriesLock.withLock { $0 }
+    }
+
+    public init() {}
+
+    public func log(_ event: LogEvents, _ fields: [AppLogField]) {
+        entriesLock.withLock { entries in
+            entries.append(Entry(event: event, fields: fields))
+        }
+    }
+
+    public func reset() {
+        entriesLock.withLock { $0 = [] }
+    }
+}
+"""
+notes = """
+One nonisolated fake per port, one file. Every fake guards its mutable state with
+`OSAllocatedUnfairLock` (`import os`), giving compiler-checked `Sendable` conformance with zero
+`@unchecked Sendable` and zero data races across actors. A fake implements the same public protocol
+the live type does, so a test substitutes it without a test-only protocol. Observable state is
+backed by a continuation; `failNextWith` stores one error and clears it after the next call.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable via OSAllocatedUnfairLock; never @unchecked Sendable"]
+notes = """
+Each fake is a `nonisolated public final class` whose mutable state is held inside
+`OSAllocatedUnfairLock`, so Swift 6.2 verifies `Sendable` without `@unchecked Sendable` and without
+main-actor isolation mismatches inside `{Project}CoreTesting`. No `@Observable`: the stream is the
+observation seam.
+"""
+
+[properties]
+visibility = "public"
+ports = "FakePreferencesRepository, FakeBookmarkStore, FakeClock, RecordingLogger"
+clock = "FakeClock: the kernel Clock over an advanceable instant"
+logger = "RecordingLogger: records every event and field; a test asserts what was and was not logged"
+surface = "no surface fake here; the SDK's {Project}SdkTestingSurfaces are re-exported by CoreTesting"
+notes = """
+A fake stores only what a test asserts: the current value, the calls it received and the failure
+it was told to produce. It never stores a product rule. `RecordingLogger` records the event and the
+typed fields, so a test can assert that a name or an amount never reached the log.
+"""
+
+[methods]
+constructor = "init with the fake's initial value or state"
+constructor_pattern = "the default is the port's default; a test passes the value it asserts"
+
+[[methods.common]]
+name = "failNextWith"
+visibility = "public"
+signature = "func failNextWith(_ error: Error)"
+returns = "Void"
+notes = "Stores one error for the next fallible call and clears it; a second call succeeds."
+
+[[methods.common]]
+name = "record"
+visibility = "public"
+signature = "func record(_ value: {Recorded})"
+returns = "Void"
+notes = "Appends one recorded call for a test to assert; it never asserts itself."
+
+[[methods.common]]
+name = "reset"
+visibility = "public"
+signature = "func reset()"
+returns = "Void"
+notes = "Clears the recorded calls and the failure; TestLifetime calls it between tests."
+
+[[methods.common]]
+name = "advance"
+visibility = "public"
+signature = "func advance(by interval: TimeInterval)"
+returns = "Void"
+notes = "Moves FakeClock's instant forward without sleeping; a test controls every deadline."
+
+[dependency_injection]
+style = "the fake is the injected implementation; it has no dependency of its own"
+implementations = [
+    "a view model test builds the model with fakes",
+    "a preview builds the feature dependencies with fakes",
+    "the shell's AppDependencies.test builds every feature from fakes",
+]
+wiring = "a test constructs the fake, passes it to the model and asserts the state and the recorded calls"
+notes = """
+A fake is never constructed by production code. `AppDependencies.test` is the one place every
+feature's struct is built from fakes, so a preview and a test share the wiring. The fake has no
+dependency: if it needed one, it would be a test helper, not a fake.
+"""
+
+[concurrency]
+isolation = "nonisolated; OSAllocatedUnfairLock guards every mutable field"
+cancellation = "a stream's continuation finishes when the test ends; TestLifetime owns cancellation"
+sendable = "compiler-checked Sendable via OSAllocatedUnfairLock (no @unchecked Sendable)"
+notes = """
+Every fake guards its mutable state inside `OSAllocatedUnfairLock`, so a fake is safe from both
+`@MainActor` tests and background tasks without `@unchecked Sendable`. The stream yields outside
+the lock and is single-consumer, so an effect is recorded once.
+"""
+
+[imports]
+ordering = "alphabetical; Foundation and os, then first-party modules"
+notes = """
+A fake's file imports the module that declares its protocol, `os` for `OSAllocatedUnfairLock`, and
+Foundation where it needs `TimeInterval` or `Data`. `FakeClock` imports the kernel for `Clock`,
+which `{Project}CoreTesting` declares as a direct dependency. It never imports a mock framework:
+there is none. It never imports a view or AppKit, and it never performs a file or network access.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "@_exported import {Project}SdkTestingSurfaces in the one allowlisted test-support file, so tests see the SDK's fake surfaces through {Project}CoreTesting"
+foundation = "Foundation for TimeInterval and Data; os for OSAllocatedUnfairLock"
+first_party = "the ports and values of {Project}CorePreferences and {Project}CoreCommon; the kernel Clock through {Project}SdkKernel"
+test_only = "import Testing only where the fake's self-test lives"
+forbidden = "a mock framework, a product rule, an assertion and a network or file access"
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/testing/fakes/"
+use_comment_structure = true
+elements = ["file", "class", "method", "property"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Implements (the public protocol and the one behaviour it fakes)",
+    "Switches (the failure and recording helpers)",
+    "Isolation (the actor or the lock that makes it Sendable)",
+    "Never (a product rule, an assertion and a test-only protocol)",
+]
+notes = """
+The fake's DocC names its protocol and its one behaviour. `Switches:` lists `failNextWith` and the
+recording helpers. `Isolation:` states the actor or the lock. `Never:` is the review question: a
+fake with a product rule would be a second implementation of the app.
+"""
+
+[shape]
+responsibility = "one public protocol's in-memory test double"
+collaborators = "the test that constructs it and the model under test"
+forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
+state = "the recorded value, the recorded calls and one pending failure"
+error_handling = "failNextWith makes the next fallible call fail; a test asserts the model's mapping"
+test_double = "it is the test double"
+
+[testing]
+self = "FakeTests in {Project}CoreTestingTests"
+negative = "the test asserts the positive and the negative case"
+review = "a fake with a product rule or an assertion is a finding"
+
+[verification]
+architecture_test = "PlacementTests in {Project}ArchitectureTests"
+script = "macos/macos-app/scripts/check-boundaries.sh for an import edge"
+review = "a mock framework or an app-declared surface fake is a blocking finding"
+
+[test_expectations]
+files = [
+    "the fake's self-test asserts failNextWith and the stream",
+    "a view model test asserts the recorded call and its argument",
+    "the reset test asserts no state leaks between tests",
+]
+
+[edge_cases]
+cases = [
+    "failNextWith fails exactly one call",
+    "a change yields once, not once per field",
+    "a bookmark for an unknown key returns nil",
+    "the recording logger records the event and the typed fields, not a formatted string",
+    "reset clears the calls and the failure",
+    "a fake read from a background task is safe because of its lock",
+]
+notes = """
+The most common defect is a fake with an assertion, which makes a test assert a fake instead of the
+model. The second is a fake with a product rule, which drifts from the live implementation. Both
+are review findings.
+"""
+
+[examples]
+output_example = """
+//
+// # Fake Bookmark Store
+// The in-memory BookmarkStore a test and a preview substitute for the live store.
+//
+// ## Provides
+// - `FakeBookmarkStore`: the test double for the bookmark port
+//
+// ## Related Files
+// - `../../{Project}CorePreferences/Contracts/BookmarkStore.swift`: the protocol it implements
+// - `../Rules/TestLifetime.swift`: lets a test register the store's reset callback
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: test support
+// ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: macOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import os
+import {Project}CoreCommon
+import {Project}CorePreferences
+
+/// The in-memory bookmark store.
+///
+/// Purpose: Implements `BookmarkStore` over an `OSAllocatedUnfairLock`-guarded dictionary so a test
+/// can assert a save, a read and a removal without a `UserDefaults` suite or `@unchecked Sendable`.
+/// `failNextWith` makes one call fail, so a test can assert the model's error mapping. It holds no
+/// product rule and no assertion.
+///
+/// Implements: `BookmarkStore.bookmark(for:)`, `save(_:for:)` and `remove(_:)`.
+///
+/// Switches: `failNextWith(_:)`; `recordedSaves` for the call assertion;
+/// `reset()` for TestLifetime.
+///
+/// Isolation: `nonisolated`; `OSAllocatedUnfairLock` guards every read and write across actors.
+///
+/// Never: a product rule, an assertion, `@unchecked Sendable` and a stored path.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public final class FakeBookmarkStore: BookmarkStore {
+    private struct LockedState: Sendable {
+        var stored: [BookmarkKey: SecurityScopedBookmark] = [:]
+        var recordedSaves: [BookmarkKey] = []
+        var failure: (any Error)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: LockedState())
+
+    public var stored: [BookmarkKey: SecurityScopedBookmark] {
+        state.withLock { $0.stored }
+    }
+
+    public var recordedSaves: [BookmarkKey] {
+        state.withLock { $0.recordedSaves }
+    }
+
+    public init() {}
+
+    public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
+        state.withLock { $0.stored[key] }
+    }
+
+    public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
+        state.withLock { state in
+            if state.failure != nil {
+                state.failure = nil
+                return
+            }
+            state.stored[key] = bookmark
+            state.recordedSaves.append(key)
+        }
+    }
+
+    public func remove(_ key: BookmarkKey) {
+        state.withLock { _ = $0.stored.removeValue(forKey: key) }
+    }
+
+    /// Makes the next save fail once.
+    public func failNextWith(_ error: any Error) {
+        state.withLock { $0.failure = error }
+    }
+
+    /// Clears the recorded state between tests.
+    public func reset() {
+        state.withLock { state in
+            state.stored = [:]
+            state.recordedSaves = []
+            state.failure = nil
+        }
+    }
+}
+"""

@@ -1,0 +1,135 @@
+# ============================================================
+# CROSS-CUTTING RULE: Status Codes (rendering of the contract's table)
+# ============================================================
+# Applies to: abi (the status type and its free functions), verification (the status tests)
+# Source: c-lib §7.2 status-codes, §4.1 status, §4.3 abi_tests, §9 C ABI row.
+# The table itself (14 codes, numbers, meanings, PANIC) is _cross_target c-abi-contract
+# [status_table]'s. This file renders it and never restates it with values.
+
+[metadata]
+rule_id = "status-codes"
+category = "error-handling"
+severity = "error"
+applies_to = ["abi", "verification"]
+version = "1.0.0"
+
+[rule]
+name = "One status type, fourteen append-only codes, one function per question"
+description = """
+Every exported function that can fail returns `{c_prefix}_status_t`. The type is
+`typedef int32_t {c_prefix}_status_t`, and its values are `#define {C_PREFIX}_STATUS_{NAME} n`
+macros rendered from the newtype and `pub const`s of `shared-cabi-presentation`. The contract's
+table has fourteen codes, `OK = 0` first and `UNSUPPORTED` appended; values are never reused or
+renumbered. The meaning, the number and the exact spelling of every code are
+`c-abi-contract [status_table.codes]`'s and are not repeated here. `status_message` returns the
+static English text of a code and never request data; `last_error_detail` returns the
+thread-local registry code and, for a validation failure, the field.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# RENDERING
+# ============================================================
+
+[rendering]
+typedef = "typedef int32_t {c_prefix}_status_t;"
+defines = "#define {C_PREFIX}_STATUS_{NAME} n, one per code, exactly the names and values of c-abi-contract [status_table.codes]"
+ok = "{C_PREFIX}_STATUS_OK is 0; a successful call returns it and only then may it write an out-parameter"
+count = "the contract's fourteen codes, including {C_PREFIX}_STATUS_UNSUPPORTED, rendered in the contract's order"
+append_only = "a new code is appended with the next free number; an existing code keeps its number and its meaning forever"
+return_rule = "Every fallible exported function returns {c_prefix}_status_t and carries {C_PREFIX}_MUST_USE; the success/failure decision is made before any out-parameter is written."
+no_error_code_as_status = "A stable registry code such as the resource's not-found code is never a status value; it travels in {c_prefix}_error_detail_t.code."
+
+[status_message]
+signature = "{C_PREFIX}_API const char *{C_PREFIX}_CALL {c_prefix}_status_message({c_prefix}_status_t status);"
+text = "static English text per code, owned by the library and valid for the program's lifetime"
+no_request_data = "The text is fixed and carries no goal, id, phone number, transcript or other user content."
+unknown_value = "A value outside the table returns a fixed fallback text; it is never dereferenced as a table index without a range check."
+usage = "A host may call it from any thread and from inside a callback; it touches no handle."
+
+[last_error_detail]
+signature = "{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_last_error_detail({c_prefix}_error_detail_t *out);"
+shape = "{c_prefix}_error_detail_t { {c_prefix}_buf_t code; {c_prefix}_buf_t field; }"
+thread_local = "The detail is thread-local, overwritten by the next failing call on that thread, like errno; there is no handle parameter and no per-handle accessor."
+owned = "The two buffers are Rust-owned; the host releases each non-empty buffer with {c_prefix}_buf_free."
+empty = "A field with no value has a zero-length buffer; the host checks len before reading."
+null_out = "A NULL out pointer answers NULL_POINTER and writes nothing."
+code = "The registry code string of the failure (error-code-registry); a status alone does not identify the cause."
+validation_detail = "The three validation statuses share the registry's validation codes: INVALID_UTF8 and a refused argument carry VALIDATION_FAILED with the offending parameter in field; a refused config carries INVALID_CONFIG with the config field. The ABI tests compare code and field exactly (verification/abi_tests.toml error_detail_exact)."
+
+# ============================================================
+# TEST REACHABILITY
+# ============================================================
+
+[test_matrix]
+deterministic = "The fixed ABI tests reach the seven statuses a CI host with no device and no backend produces deterministically: OK, INVALID_ARGUMENT, NULL_POINTER, INVALID_UTF8, NOT_FOUND, CONFLICT and SHUT_DOWN. test_status.c reaches the four that need no live core and test_core.c the three that need one (NOT_FOUND, CONFLICT, SHUT_DOWN)."
+how = "OK from a successful local call; NULL_POINTER from a NULL required pointer; INVALID_UTF8 from a malformed {c_prefix}_str_t; INVALID_ARGUMENT from a config the validator refuses; NOT_FOUND from run_status with a well-formed run id no run has; CONFLICT from a second live core; SHUT_DOWN after shutdown (verification/abi_tests.toml states each call). CONSENT_REQUIRED and POLICY_BLOCKED are outcomes of a backend operation and arrive in its completion event, so the C set does not fake them."
+text = "test_status.c asserts {c_prefix}_status_message's text for all fourteen codes, UNSUPPORTED included, and reads last_error_detail after a refused call."
+not_reachable = "The other seven statuses (UNAUTHORIZED, CONSENT_REQUIRED, POLICY_BLOCKED, UNAVAILABLE, UNSUPPORTED, PANIC, INTERNAL) need a device, a backend or a fault; rust-sdk's cabi tests cover them (RS-11; PANIC already there). UNAVAILABLE includes set_callbacks' drain timeout, which needs a callback in flight."
+no_test_status = "No test-only status or debug-only export enters the header to make a status reachable (R2-3)."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this the contract's status, rendered once?"
+check = """
+✅ the type is typedef int32_t {c_prefix}_status_t, never a C enum
+✅ every code is a {C_PREFIX}_STATUS_* #define rendered from shared-cabi-presentation
+✅ OK is 0 and every value, number and meaning is the contract's table's
+✅ a new status is appended; an existing one is never renumbered or reused
+✅ every fallible function returns the status and carries {C_PREFIX}_MUST_USE
+✅ status_message returns fixed text and no user data
+✅ last_error_detail is thread-local, handle-free and released field by field
+✅ the seven reachable deterministic statuses and the text of all fourteen are tested
+❌ a status number written in C, or a second list of the codes
+❌ a registry code used as a status value
+❌ a per-handle last-error accessor
+❌ a C enum or a bare int returned from an export
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ the rendering: one typedef and the contract's #defines (OK shown; the names, numbers and
+ * meanings of the other thirteen are the contract's table and are not repeated here). */
+typedef int32_t {c_prefix}_status_t;
+#define {C_PREFIX}_STATUS_OK 0
+/* #define {C_PREFIX}_STATUS_UNSUPPORTED <the contract's value> */
+
+/* ✅ status_message is static text and touches no handle. */
+{C_PREFIX}_API const char *{C_PREFIX}_CALL {c_prefix}_status_message({c_prefix}_status_t status) {
+    switch (status) {
+    case {C_PREFIX}_STATUS_OK: return "ok";
+    // ... one arm per code ...
+    default: return "unknown status";
+    }
+}
+
+/* ✅ last_error_detail fills the thread-local copy; the host frees each buffer. */
+{c_prefix}_error_detail_t detail = {0};
+if ({c_prefix}_last_error_detail(&detail) == {C_PREFIX}_STATUS_OK) {
+    {c_prefix}_buf_free(&detail.code);
+    {c_prefix}_buf_free(&detail.field);
+}
+
+/* ❌ a second table of numbers with meanings that can drift from the contract. */
+#define STATUS_BAD_REQUEST 2   /* NULL_POINTER is already 2 */
+
+/* ❌ the error code used as a status. */
+return {C_PREFIX}_{CODE};
+
+/* ❌ a C enum or a per-handle last-error accessor. */
+enum { {C_PREFIX}_OK, {C_PREFIX}_FAILED };
+{c_prefix}_status_t {c_prefix}_core_last_error({c_prefix}_core_t *core);
+'''

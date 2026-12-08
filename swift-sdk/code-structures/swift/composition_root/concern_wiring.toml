@@ -1,0 +1,318 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "concern_wiring"
+layer = "composition_root"
+description = '''
+A concern wiring is the composition root's cross-module glue: neither a module's own graph nor a
+phase. Today the one `EventsWiring` fans a core event to the relay's subscribers, the lending-desk
+alerts and the SDK's notifications, and to the device overlay state. It holds no business rule. It
+routes a value to the service that owns the reaction and is built once by the graph, after every
+module wiring, and started once when the core is ready. A second concern gets its own
+`{Concern}Wiring` file with the same role: a second file and a second graph field, never a method
+on a module wiring. It is deliberately thin: no buffer, no retry and no mapping, because the relay
+is lossless and each service owns its reaction. A second `start` while the collector is active
+does nothing, so a second ready signal does not double-post a desk alert or an approval prompt.
+'''
+swift_type = "struct"
+file_pattern = "EventsWiring.swift"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "internal"
+declaration = "struct"
+name_pattern = "EventsWiring"
+body = '''
+struct EventsWiring: Sendable {
+    let relay: CoreEventRelayService
+    let notifications: NotificationService
+    let overlay: OverlayService
+
+    init(graph: SdkGraph) {
+        self.relay = graph.relay
+        self.notifications = graph.notifications
+        self.overlay = graph.overlay
+    }
+
+    func start() async {
+        await relay.start { event in
+            await notifications.onEvent(event)
+            await overlay.onEvent(event)
+        }
+    }
+
+    func stop() async {
+        await relay.stop()
+    }
+}
+'''
+notes = '''
+One `struct` per concern, built in the same order as a module wiring. The relay is the one object
+that receives the callback adapter's events; a per-module subscription is added here, never in the
+facade. The order is fixed: the notification router first, the overlay state second, so a desk
+alert for a renewal and the hold prompt for the same loan never disagree. The wiring owns no
+buffer and no retry; the relay's channel is the buffer and the services retry what they own. It
+owns no state beyond the three stored services, so `Sendable` is checked rather than asserted.
+`stop` is safe to call twice and safe before `start`. Kotlin's `companion object` has no Swift
+equivalent: a shared constant is a `static let`, which is why `static_let_last` names the last
+member position rather than a companion block.
+'''
+
+# ============================================================
+# CONFORMANCES
+# ============================================================
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+The relay is an actor; the wiring stores it. The router and the overlay service are `Sendable` for
+the same reason, so a struct of three immutable stored properties conforms without `@unchecked`.
+The wiring is not `Equatable` or `Hashable`: nothing compares or keys a wiring, and a synthesized
+conformance would compare actor references. It is not `Observable`: the graph builds it, the core
+starts it, and no view observes it. A second concern passes the same check by storing only
+`Sendable` services; a mutable cache or a `Task` held in the struct would fail the check and must
+live in an actor instead.
+'''
+
+# ============================================================
+# CONCERNS
+# ============================================================
+
+[concerns]
+events = "the relay and its subscriptions to the notification router and the overlay state"
+notifications = "the router and the category registration; one call per event, after the relay"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+one_concern = "one file per concern"
+no_module = "a concern wiring holds no module surface"
+no_buffer = "the relay's lossless flow is the only buffer"
+no_mapping = "a value is routed unchanged; each service owns its mapping"
+order_fixed = "notifications first, overlay second, for every event"
+start_idempotent = "a second start while the collector is active does nothing"
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+
+[properties]
+default_visibility = "internal"
+val_only = "true"
+constructor_properties = true
+mutable_state = []
+notes = '''
+The services it routes to are `let`; the graph injects the router and the overlay service and the
+wiring builds its own relay from the channel. There is no mutable field: the collector's task and
+its state belong to the relay actor, so `start` and `stop` forward to it. No cache of events: the
+relay's channel is the buffer and a second copy would reorder or drop a fan-out. No `static`
+storage: the wiring is built once per graph, and a static would outlive a shut-down core and keep a
+cancelled collector alive. A future concern with a mutable field moves that field into an actor
+rather than adding a `var` here, because a `var` in a `Sendable` struct needs a lock.
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+notes = '''
+`init`, `start` and `stop` are the only methods. `start` is idempotent: while the collector is
+active a second call does nothing, so a second ready signal does not double-post. `stop` cancels
+and clears the collector and is safe twice. Neither suspends: `start` hands the closure to the
+relay and returns. There is no `deinit`; the graph owns the lifetime and calls `stop` on shutdown.
+'''
+
+[[methods.common]]
+name = "init"
+signature = "init(graph: SdkGraph)"
+returns = "-"
+description = '''
+Builds the concern's objects: the one relay over a 64-slot channel, the notification router and the
+overlay state from the graph. It reads no module surface and starts nothing, so construction can
+fail nowhere and the core starts the fan-out only when it is ready.
+'''
+
+[[methods.common]]
+name = "start"
+signature = "func start() async"
+returns = "Void"
+description = '''
+Launches the one collector that fans core events out, notifications first and overlay second.
+Idempotent while the collector is active, so a repeated ready signal is harmless.
+'''
+
+[[methods.common]]
+name = "stop"
+signature = "func stop() async"
+returns = "Void"
+description = '''
+Cancels the collector and clears it. Called by the graph on shutdown; safe twice and safe before
+`start`.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = ["Foundation"]
+first_party = ["{swift_module_prefix}Kernel", "{swift_module_prefix}LendingApplication"]
+
+[imports.rules]
+# A concern wiring imports the services it routes to and the graph types it receives. It never
+# imports an adapter, a DTO or an api surface; the services own the mapping and the surface.
+first_party_root = "{swift_module_prefix}"
+cross_layer = "{swift_module_prefix}Kernel"
+same_layer_sibling = "none: a wiring does not import another wiring"
+no_wildcards = true
+no_platform_imports = true
+notes = '''
+The Kotlin rule `no_wildcards` is a no-op in Swift: `import Module` already names one module.
+`no_android_outside_android_projects` also has no Swift equivalent, because a Swift package holds
+no Android API; its translated form, `no_platform_imports`, keeps UIKit and AppKit out of the SDK.
+The relay's type and the graph come from the kernel, the router and the overlay service from the
+application module. A wiring never imports the app target or the test target.
+'''
+
+[imports.ordering]
+groups = ["swift_stdlib", "foundation", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "actor", "enum", "extension", "protocol", "method", "function", "property", "case", "static-let"]
+notes = '''
+`struct.toml`, `property.toml` and `method.toml`; the file header names the concern. The type block
+carries `[roles] concern_wiring`, `Workflow Description:` and `Threading:`; `init`, `start` and
+`stop` take `method.toml` with `Purpose:` and `Since:`; the three stored services take
+`property.toml`, one short sentence each. The file header states the provides list, the layer and
+the concern name, and no module surface. `actor`, `enum` and `protocol` are listed because a
+neighbouring concern may declare a subscription type; this file declares none today, so the
+static-let element is also unused until a shared constant appears.
+'''
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}/Wiring/EventsWiring.swift
+
+// EventsWiring: the cross-module fan-out of the core's event stream.
+//
+// Provides:
+// - one collector that feeds the desk alerts, the receipts and the overlay state
+// - the order the renewal alerts and the hold prompts are posted in
+// - no business rule and no second buffer: the relay's flow is the source
+//
+// Architecture Layer: composition root
+// Team: {team}
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import {swift_module_prefix}DeviceApplication
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreApplication
+
+/// Fans the core's events out to the services that react to them.
+///
+/// Purpose:
+/// The one place the SDK decides who hears a core event. `CoreEventRelayService` owns the lossless
+/// event flow; this wiring collects it once and hands each event to the notification router and
+/// then to the overlay state, in that order, so a desk alert and an overlay never disagree about
+/// the same loan, hold or fine. It has no buffer, no retry and no mapping: each service owns its
+/// reaction.
+///
+/// Workflow Description:
+/// `start` launches one collector. For each event it calls `notifications.onEvent(event)` and then
+/// `overlay.onEvent(event)`. `stop` cancels the collector. A renewal for loan `LN-1042` due on
+/// 31st-Oct-2026 posts one desk alert. An approval request updates the pending overlay.
+///
+/// Threading:
+/// The collector runs on the SDK's task; both services hop to the main actor themselves when they
+/// touch a notification or a window.
+/// Since: 1.0.0
+struct EventsWiring: Sendable {
+    /// The one relay of this process.
+    let relay: CoreEventRelayService
+
+    /// The router that posts the desk alerts and the receipts.
+    let notifications: NotificationService
+
+    /// The device overlay state: the hold prompt and the block screen.
+    let overlay: OverlayService
+
+    /// Builds the concern after every module wiring. Starts nothing.
+    init(graph: SdkGraph) {
+        self.relay = graph.relay
+        self.notifications = graph.notifications
+        self.overlay = graph.overlay
+    }
+
+    /// Starts the fan-out. Idempotent while the collector is active.
+    func start() async {
+        await relay.start { event in
+            await notifications.onEvent(event)
+            await overlay.onEvent(event)
+        }
+    }
+
+    /// Cancels the collector so a shut-down SDK posts nothing more.
+    func stop() async {
+        await relay.stop()
+    }
+}
+
+// NotificationService and OverlayService consume mapped CoreEventDto values in order.
+// Expected business refusals are values produced by the core/application handlers; this
+// composition file neither recalculates them nor manufactures a second refusal.
+
+'''

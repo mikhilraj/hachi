@@ -1,0 +1,102 @@
+# ============================================================
+# DESIGN RULE: WebGPU compute
+# ============================================================
+# Applies to: webgpu-infrastructure src/compute/ (graphics.md §4.2, §13.1; L-154, D17). Compute pipelines
+# beside the render pipelines, the compute passes before the render pass, mapAsync readback.
+# Source: graphics.md §13.1, §10.3, §15.2; design-rules/web/webgpu-renderer.toml.
+
+[metadata]
+rule_id = "webgpu-compute"
+layer = "web"
+category = "webgpu"
+severity = "error"
+applies_to = ["renderer"]
+version = "1.0.0"
+
+[rule]
+name = "One compute pipeline per ComputeKind, passes first, one readback path"
+description = """
+Each ComputeKind has one compute pipeline from its naga-normalised WGSL, with the binding layout and
+workgroup size graphics-domain declares. The frame's WorkList jobs are encoded as compute passes
+before the render pass in the frame's one encoder; WebGPU orders the passes' buffer use itself, and
+the core's reads and writes decide their order. A readback uses a MAP_READ staging buffer and
+mapAsync; poll_readback reports None until the map resolves and never blocks. Renderer::compute
+runs the same passes with no canvas, for headless jobs and tests.
+"""
+
+[pipelines]
+one_per_kind = "one GPUComputePipeline per ComputeKind, created lazily from its naga-normalised WGSL and its binding layout"
+workgroup = "64 invocations, the kind's constant; a mismatch with the WGSL fails cargo xtask check"
+bindings = "the bind group layout mirrors the kind's declared buffers and uniform block; a second layout is a violation; the pipeline's automatic layout holds only the bindings its entry point uses, so cargo xtask check fails any bound binding cs_main never uses, declared or surplus"
+limits = "max_workgroup_invocations and max_workgroups_per_dimension come from the device limits; the core splits a job over them (§10.3)"
+
+[passes]
+order = "the frame's compute passes are recorded before the render pass in the one encoder"
+barrier = "none is hand-written: WebGPU orders the passes' buffer use; the core's reads/writes still decide the pass order"
+headless = "compute() records the passes with no render pass and no canvas; the renderer is built with no presentation target (WebGpuRenderer::new(None, ..)), and only render() and resize() need one, so an offscreen test calls compute() directly"
+split = "a job split by the core arrives as several dispatches with disjoint ranges, each range's base and count in its own parameter block; the renderer never re-splits"
+zero_fill = "a job's clears are recorded with clearBuffer before its compute pass, so WebGPU orders the fill before the shader's access; a job of no workgroups (an empty Bin2d split, [0, 1, 1]; ComputeJob::runs is false) records its clears and no bind group, pass or dispatch, so an empty input buffer is never bound below its shader's minimum binding size, which WorkList::check requires of every binding of a job that runs"
+entry_check = "compute() and render() share one encoding entry that runs WorkList::check with the device's RendererCaps (and DrawList::check for a frame) before any buffer is written or any command recorded, and checks every declared buffer against the one the renderer holds (exactly the declared size, every declared usage in the held buffer's logical usage: FrameBuffers::check_declared), so a job with the wrong bindings, a binding below its minimum binding size, an overlapping writable binding, a parameter block past its buffers, a dispatch shape other than the one its parameter block fixes, a partial-word readback or a declaration the held buffer does not match reaches neither the queue nor a pass (design-rules/core/work-description.toml)"
+uniform = "a job's UniformBlock is written to a uniform buffer through the frame's upload path, before the pass that reads it"
+
+[readback]
+staging = "a MAP_READ staging buffer; a copyBufferToBuffer records the copy, and the readback is published, and mapAsync started, only after its encoder was submitted; a failure before that destroys the staged buffers"
+poll = "poll_readback polls the pending map state and returns None until it resolves; it never awaits and never blocks the worker; each map's promise is observed, so a rejection is reported once"
+lifetime = "the staging buffer and its map are released when the result is polled, when its map fails or its mapped range cannot be read (the entry is removed, so a later readback of the id is not blocked), or when the session closes"
+never_frame = "a readback is never on the frame path: the frame's status is returned without waiting for a map"
+
+[enforcement]
+xtask = "cargo xtask check checks the compute pipeline set against the ComputeKind set and the workgroup sizes"
+goldens = "each ComputeKind runs through compute() over the fixed input and is compared with the CPU reference: integer exact, float relative 1e-5 (§15.2)"
+wasm_test = "the headless-Chromium suite runs the compute goldens on the software adapter"
+
+[quick_check]
+check = """
+- Is there one compute pipeline per ComputeKind, with the declared layout and workgroup size?
+- Are the compute passes encoded before the render pass in the one encoder?
+- Does a readback use a MAP_READ staging buffer and mapAsync without blocking?
+- Does compute() run headless with no canvas?
+- Is a readback never awaited on the frame path?
+"""
+
+[example]
+code = '''
+// Pipelines::encode_compute: the job's checked ComputeKind lookup (a kind no delta created is an
+// error, never a skipped pass), its zero-fills outside the pass, then the pass itself, which a job
+// of no workgroups (an empty Bin2d split) skips with its bind group: it runs no invocation
+// (ComputeJob::runs).
+let pipeline = self
+    .compute
+    .iter()
+    .find(|(entry, _)| *entry == job.kind)
+    .map(|(_, pipeline)| pipeline)
+    .ok_or(WebGpuError::Pipeline)?;
+for id in &job.clears {
+    encoder.clear_buffer(buffers.buffer(*id)?);
+}
+if job.runs() {
+    let pass = encoder.begin_compute_pass();
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, Some(&bind_group));
+    let [x, y, z] = job.workgroups;
+    pass.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
+    pass.end();
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §13.1, §10.3 and §15.2",
+  "design-rules/core/work-description.toml",
+  "design-rules/web/webgpu-renderer.toml",
+]
+do = [
+  "encode the frame's compute passes before the render pass",
+  "use a MAP_READ staging buffer and mapAsync for a readback",
+  "reuse the same passes for headless compute()",
+]
+never = [
+  "hand-write a barrier or a second pass order",
+  "block on a map or put a readback on the frame path",
+  "re-split a job the core already split",
+]

@@ -1,0 +1,197 @@
+# ============================================================
+# CROSS-CUTTING RULE: Compose Performance
+# ============================================================
+# Applies to: every composable and every state class of the app.
+# Source: kotlin-app.md §4.1 (screens, components, state), §5.2 (compose), §7.2
+# (compose-performance), §7.2 (performance, budgets); DECISIONS D29.
+
+[metadata]
+rule_id = "compose-performance"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["feature_presentation", "core"]
+version = "1.0.0"
+
+[rule]
+name = "Keep every composable skippable: stable parameters, stable state, keys and deferred reads"
+description = """
+Compose is fast when it can skip. A composable skips when its parameters are stable and equal; the
+app makes them so with @Immutable state, ImmutableList collections, the stability configuration
+file that tells the compiler the SDK's models are stable, and lambdas that do not capture a
+changing value. A lazy list states its keys and content types, a scroll reads a deferred value, and
+nothing allocates in a draw or layout pass. Strong skipping is on by default; the rules below are
+what keeps its benefit.
+"""
+
+# ============================================================
+# STABILITY
+# ============================================================
+
+[stability]
+rule = "A type passed into a composable is stable: @Immutable or @Stable, with stable fields."
+immutable = "@Immutable on every UiState variant and every UiModel; a var or a MutableList field breaks it."
+collections = "ImmutableList/ImmutableMap from kotlinx-collections-immutable in a UiState and a component parameter; a List parameter is unstable."
+sdk_models = "the :sdk:kernel and :sdk:{module}:api model packages are listed in android/compose_compiler_config.conf (D29), so a LoanSummary parameter does not make a composable unskippable."
+config = "the compose plugin wires composeCompiler { stabilityConfigurationFiles += rootProject.file(\"compose_compiler_config.conf\") } in every Compose module; the file is this target's."
+lambda = "a lambda parameter is stable when it does not capture a changing value: pass a method reference or a remember-ed lambda, not { changingValue -> ... }."
+never = ["a var parameter", "a MutableList as a parameter", "a function type with an unstable capture", "an unstable type from a module that is not in the stability file"]
+
+# ============================================================
+# RECOMPOSITION
+# ============================================================
+
+[recomposition]
+state = "read state as late and as narrowly as possible: a value read inside a lambda recomposes the lambda's scope, not the composable."
+deferred = "Modifier.offset { }, Modifier.drawBehind { } and graphicsLayer { } defer a scroll-driven read to the draw phase."
+derived = "derivedStateOf for a value computed from another State (a 'show the button' from a scroll position), so the writer does not recompose every reader."
+keys = "remember(key) where the value depends on a parameter; a remember without a key keeps the first value forever."
+no_composed = "Modifier.composed is avoided: a factory function or a Modifier.Node replaces it and costs no composition."
+effects = "LaunchedEffect(key) for a one-shot per key, DisposableEffect for a registration; no work in a composable body."
+hoisting = "hoist state to the lowest common ancestor so a change recomposes the smallest subtree (state-hoisting.toml)."
+
+# ============================================================
+# LAZY LISTS
+# ============================================================
+
+[lazy_lists]
+items = "items(items, key = { it.key }, contentType = { it.kind }) — both, on every list."
+no_nested_scroll = "no LazyColumn inside a verticalScroll Column (an unbounded height crashes or measures every item); the list is the scroll container."
+stable_key = "the key is the id's value (a String), stable across a refresh and a process death."
+content_type = "the content type distinguishes row shapes, so a recycled slot of one shape is not reused for another."
+pagination = "a paging trigger is a LaunchedEffect on the last visible index, not a composable per item that launches work."
+image = "no image loading in a row at launch: a vector icon or a drawable, never a remote image (D16)."
+
+# ============================================================
+# FLOWS AND LIFECYCLE
+# ============================================================
+
+[flows]
+collect = "collectAsStateWithLifecycle (lifecycle-runtime-compose), never collectAsState: the collection stops when the screen is not visible."
+viewmodel = "stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Initial) so a flow stops 5 s after the last collector and survives a quick rotation."
+parameterised = "flatMapLatest for a stream that depends on a changing parameter (a selected day, a loan id), so the old stream is cancelled."
+effect = "the one-off effect channel is collected once in the Route under repeatOnLifecycle(STARTED) (unidirectional-data-flow.toml)."
+no_blocking = "no blocking call or withContext(IO) around a surface call: the surfaces are main-safe (sdk-access.toml)."
+
+# ============================================================
+# DRAW AND LAYOUT
+# ============================================================
+
+[draw]
+no_allocation = "no allocation in a draw or layout lambda: a Brush, a Path, a TextMeasurer or a formatter is remembered, not built per frame."
+graphics_layer = "graphicsLayer for a transform or an alpha instead of a layout change; Modifier.alpha, Modifier.scale and Modifier.rotate use it."
+text = "a text style is a theme role, not a per-frame TextStyle construction."
+shapes = "a shape is a theme token, not a RoundedCornerShape created in the composable."
+lists_in_draw = "no list iteration in a draw lambda: precompute it in a remember."
+baseline = "a text baseline alignment is a parameter, not a measure pass of its own."
+
+# ============================================================
+# MEASUREMENT
+# ============================================================
+
+[measurement]
+metrics = "the Compose compiler metrics run in CI for the release build; a composable that becomes unskippable is a review item (performance.toml [compose])."
+benchmark = "ScrollBenchmark on the loans list and the renewals list is the jank gate (5 %); StartupBenchmark is the start gate (1.5 s)."
+screenshot = "the screenshot matrix catches a layout that grew; it does not catch a skipped recomposition."
+review = "a new list, a new state class and a new lambda parameter are reviewed against this file in the same change."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+compose_lints = "slack compose-lints flags an unstable parameter, a remember without a key in a parameterised composable, a LazyColumn inside a scrollable column and a Modifier.composed."
+konsist = "the PlacementTest checks @Immutable on a UiState/UiModel and ImmutableList in a state field; a List field is a violation."
+metrics = "the Compose compiler report is archived; a composable that lost skippability is visible in the diff."
+benchmark = "the Macrobenchmark gates fail the job; the reference device is the same for every run."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Will this composable skip, and will this list scroll?"
+check = """
+✅ Parameters are stable: @Immutable state, ImmutableList, the SDK model packages in the stability file
+✅ A lambda parameter does not capture a changing value; a method reference or a remembered lambda
+✅ A lazy list sets key and contentType; no LazyColumn inside a verticalScroll Column
+✅ A scroll-driven read is deferred ({ }, drawBehind, graphicsLayer) or derivedStateOf
+✅ remember has a key where it depends on a parameter; Modifier.composed is not used
+✅ Flows: collectAsStateWithLifecycle and stateIn(WhileSubscribed(5_000)); flatMapLatest for a parameter
+✅ No allocation in a draw/layout lambda; styles, shapes and brushes are remembered or tokenised
+❌ Never: a var or MutableList parameter, collectAsState, a per-frame TextStyle, an unstable SDK model
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// Stable state: @Immutable, ImmutableList, a stable key per row.
+@Immutable
+internal data class LoansUiState(
+    val days: ImmutableList<FineDayUiModel> = persistentListOf(),
+    val isLoading: Boolean = false,
+) {
+    companion object {
+        val Initial: LoansUiState = LoansUiState()
+    }
+}
+
+// A skippable row: stable parameters and a remembered formatter taken from the theme.
+@Composable
+internal fun FineDaySection(
+    day: FineDayUiModel,
+    onFineClick: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        Text(text = day.dateLabel, style = MaterialTheme.typography.titleSmall)
+        day.fines.forEach { fine ->
+            FineRow(fine = fine, onClick = onFineClick)
+        }
+    }
+}
+
+// A lazy list with keys, content types and a deferred top-bar elevation.
+@Composable
+internal fun LoansScreen(uiState: LoansUiState, onFineClick: (String) -> Unit) {
+    val listState = rememberLazyListState()
+    val elevated by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
+    LazyColumn(
+        state = listState,
+        contentPadding = PaddingValues({Project}Theme.spacing.lg),
+        verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.sm),
+    ) {
+        items(
+            items = uiState.days,
+            key = { day -> day.key },
+            contentType = { FinesPresentationConstants.CONTENT_TYPE_FINE_DAY },
+        ) { day ->
+            FineDaySection(day = day, onFineClick = onFineClick)
+        }
+    }
+}
+
+// A scroll-driven read deferred to the draw and layout phases: no recomposition on scroll.
+val surface = MaterialTheme.colorScheme.surface          // read once, in the composition
+val elevatedOffset = {Project}Theme.spacing.sm           // token read once, in the composition
+Spacer(
+    modifier = Modifier
+        .fillMaxWidth()
+        .height({Project}Theme.spacing.md)
+        .offset { IntOffset(0, if (elevated) elevatedOffset.roundToPx() else 0) }
+        .drawBehind { drawRect(surface) },
+)
+'''
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]

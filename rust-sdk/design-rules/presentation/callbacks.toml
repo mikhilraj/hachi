@@ -1,0 +1,239 @@
+# ============================================================
+# DESIGN RULE: FFI Callbacks
+# ============================================================
+# Path: crates/{module}/presentation/src/callbacks/
+# Shared path: crates/shared/{module}/presentation/src/callbacks/
+
+[metadata]
+rule_id = "ffi-callbacks"
+layer = "presentation"
+category = "callbacks"
+applies_to = "presentation"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "FFI Callbacks"
+description = """
+Exactly three foreign-implemented interfaces cross the FFI: KioskController (read_screen,
+take_screenshot, perform), AgentEventSink (on_event) and LogSink (emit). Each is a
+#[uniffi::export(with_foreign)] trait with synchronous methods and FFI-safe records defined in
+crates/*/presentation/src/callbacks/ alongside its record <-> DTO helpers (strict presentation ->
+application only; S-65). Its concrete domain-port adapter (KioskControllerAdapter,
+AgentEventSinkAdapter, LogSinkAdapter) lives in the composition root (sdk/src/wiring/),
+where it bridges the foreign callback to the domain port using shared_async_infrastructure::tokio::task::spawn_blocking,
+maps records to DTOs to domain values, and maps errors variant for variant. A callback is
+report-only or request/response, bounded by CALLBACK_TIMEOUT_MS, one-directional and never
+invoked under a lock.
+"""
+
+[cross_cutting]
+inherit_from = ["_presentation_layer_rules.toml"]
+must_read = [
+    # A product may narrow or extend this rule with an override under
+    # `product/overrides/<target>/` (see `stack/STACK.md`).
+    "../_cross_cutting/ffi/threading-send-sync.toml",
+    "../_cross_cutting/ffi/ffi-panic-safety.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# CALLBACK-SPECIFIC RULES
+# ============================================================
+
+[callback_rules]
+product_contract = "The product's own device-control callback contract is product/contracts/callback-interfaces.toml [device_controller]; the names above are the sample lending domain's, and the mechanism is the same"
+exactly_three = "KioskController, AgentEventSink and LogSink are the only #[uniffi::export(with_foreign)] traits; a fourth anywhere under sdk/ is a violation"
+declaration = "#[uniffi::export(with_foreign)] pub trait {Name}: Send + Sync; every method is synchronous, because a foreign future would need a second runtime"
+kiosk_controller = "KioskController { fn read_screen(&self) -> Result<ScreenTreeRecord, KioskControllerError>; fn take_screenshot(&self, max_long_edge: u32) -> Result<ScreenshotRecord, KioskControllerError>; fn perform(&self, action: ActionRecord) -> Result<ActionOutcomeRecord, KioskControllerError>; }"
+kiosk_controller_error = "KioskControllerError { Denied { reason }, Unsupported, Interrupted, TimedOut, Unexpected { detail } }: exactly the five variants of uniffi-contract. Denied is a permission the host lacks, Unsupported a capability the device or API level does not have, Interrupted a service or window momentarily unavailable or a screen changed under the call, TimedOut is set by Rust when a callback misses CALLBACK_TIMEOUT_MS, and Unexpected comes from the required foreign-exception conversion"
+unexpected_callback_error = "impl From<uniffi::UnexpectedUniFFICallbackError> for KioskControllerError maps to Unexpected { detail }, redacted; the impl is required so a foreign exception never panics the Rust thread"
+agent_event_sink = "AgentEventSink { fn on_event(&self, event: AgentEventRecord); } is report-only: it returns immediately, carries no result and is delivered in order"
+log_sink = "LogSink { fn emit(&self, record: LogRecord); } is report-only; the level is inside LogRecord and only the allow-listed fields are present"
+adapter = "Concrete domain-port adapters live in the composition root (sdk/src/wiring/), keeping presentation crates free of *-domain and *-infrastructure imports (S-65): KioskControllerAdapter { controller: Arc<dyn KioskController>, timeout: DurationMillis } implements ScreenSource and ActionExecutor; AgentEventSinkAdapter implements the report-only RunObserver; LogSinkAdapter implements shared_observability_infrastructure::LogEmitter"
+conversion = "The presentation callbacks/ file holds the #[uniffi::export(with_foreign)] trait and record <-> DTO helpers; the composition-root adapter converts record -> application DTO -> domain value (and the reverse for a result), never letting a record or DTO reach domain"
+error_mapping = "In sdk/src/wiring/, KioskControllerAdapter maps KioskControllerError -> ActionExecutorError variant for variant: Denied -> Denied, Unsupported -> Unsupported, Interrupted -> Interrupted, TimedOut -> TimedOut, Unexpected -> Unexpected; a vanished target is ActionOutcome::TargetMissing, never an error"
+calling_thread_device = "A KioskController call runs via shared_async_infrastructure::tokio::task::spawn_blocking (in sdk/src/wiring/) on a blocking thread with the 1 MiB stack of RUNTIME_THREAD_STACK_BYTES, never on a runtime worker and never the host's main thread"
+calling_thread_sink = "An AgentEventSink call runs on the runtime worker of the adapter's one ordered dispatch task, so events arrive in order"
+calling_thread_log = "A LogSink call runs synchronously on whichever sdk thread emits the record; the host returns at once and never logs back into the core"
+timeout = "Each KioskController call is bounded by CALLBACK_TIMEOUT_MS (5 000 ms, defined once in shared-api-domain, re-exported by shared_api_application::constants and through shared_common_application::constants for the root package {project}-core so sdk/Cargo.toml never names a contracts crate directly, never defined under sdk/); a late result is discarded as TimedOut"
+one_directional = "A callback never calls an exported method on its own stack: the host posts to its own scope and calls after returning"
+reentrancy = "KioskControllerAdapter sets the IN_CALLBACK thread-local around every foreign call; a re-entrant exported method returns Reentrant { code: REENTRANT_CALL } and the C side answers CONFLICT"
+no_rust_owned_out = "A callback never takes a Rust-owned buffer out parameter and never returns a Rust-owned allocation; a report-only pointee is library-owned until return, a request/response out view is host-owned and copied at once"
+report_only_no_result = "A report-only callback returns nothing and its failure never fails the use case; a contract whose caller needs the outcome is not report-only"
+screenshot = "Raw pixels cross in ScreenshotRecord, already downscaled by the host to max_long_edge (768 px); the host encodes nothing, and Rust encodes the gridded JPEG through shared-image-infrastructure (L-23)"
+notification_reply = "An approved notification reply reaches the host only as the SendDueNotice kind of perform: the record carries the notification_key the sdk bound to the task, the host fires that notification's reply action and answers TargetMissing when it or its action is gone (the drafting feature of product/features/feature-scope.toml)"
+snapshot = "The composition root injects the typed snapshot builder from presentation/callbacks.toml [wiring.snapshot]. It fingerprints the bounded tree and derives per-node classifications and final payment confirmations before constructing ScreenSnapshot."
+no_lock = "A callback is never invoked while a lock of the core is held; a slow host never blocks a runtime worker"
+bounded_queue = "The AgentEventSink dispatch task holds a bounded channel; when the host falls behind it applies backpressure or drops with a counter, never grows without bound"
+no_model = "No callback name or payload names a model, prompt or provider"
+
+[uniffi]
+attribute = "#[uniffi::export(with_foreign)] pub trait {Name}: Send + Sync"
+async_runtime = "none: every callback method is synchronous"
+dispatch = "the adapter dispatches its own work; the callback itself runs where [callback_rules] states"
+dispatch_class = "report-only (returns nothing) or request/response (bounded by CALLBACK_TIMEOUT_MS)"
+with_foreign = true
+flat_error = false
+remote_types = "records and enums from records/, custom types from shared-common-presentation"
+
+[foreign_side]
+kotlin = "Kotlin implements KioskController, AgentEventSink and LogSink as classes over the generated interfaces; KioskControllerException.Variant carries reason/detail, and the host maps its PortError to the five variants"
+swift = "The same traits as protocols with the same five error cases; no Rust change (D19)"
+naming = "UniFFI emits the trait as an interface and each method in camelCase; the adapter keeps the Rust name"
+threading = "The host marshals to its own main thread itself and returns within CALLBACK_TIMEOUT_MS; it never calls an exported method on the callback's own stack"
+errors = "A foreign exception becomes Unexpected { detail }; a missing capability is Unsupported; a missing permission is Denied"
+privacy = "The callback receives a screen tree, an action or a log record; the host must not log an OTP, a secret field or the device token from it"
+
+[quick_check]
+check = """
+✅ Are there exactly three with_foreign traits: KioskController, AgentEventSink and LogSink?
+✅ Does KioskControllerError have exactly the five variants, with the required From<UnexpectedUniFFICallbackError>?
+✅ Does presentation/src/callbacks/ hold only the with_foreign traits and DTO helpers, while the composition-root adapter in sdk/src/wiring/ converts record -> DTO -> domain and maps errors variant for variant?
+✅ Is each callback's calling thread stated, and is CALLBACK_TIMEOUT_MS imported not defined?
+✅ Is a callback one-directional, with IN_CALLBACK checked by every export?
+✅ Is a report-only callback returning nothing and never failing the use case?
+✅ Does perform carry SendDueNotice's notification_key, with TargetMissing for a vanished target?
+"""
+
+[example]
+code = """
+// crates/circulation/presentation/src/callbacks/kiosk_controller_callback.rs
+// Presentation holds ONLY the #[uniffi::export(with_foreign)] trait and record <-> DTO
+// helpers — zero *-domain and zero *-infrastructure imports (S-65). KioskControllerError
+// lives in its one canonical home `errors/kiosk_controller_error.rs` (one type per file).
+
+use crate::errors::kiosk_controller_error::KioskControllerError;
+use crate::records::action_outcome_record::ActionOutcomeRecord;
+use crate::records::action_record::ActionRecord;
+use crate::records::screenshot_record::ScreenshotRecord;
+use crate::records::screen_tree_record::ScreenTreeRecord;
+
+#[uniffi::export(with_foreign)]
+pub trait KioskController: Send + Sync {
+    fn read_screen(&self) -> Result<ScreenTreeRecord, KioskControllerError>;
+    fn take_screenshot(
+        &self,
+        max_long_edge: u32,
+    ) -> Result<ScreenshotRecord, KioskControllerError>;
+    fn perform(&self, action: ActionRecord) -> Result<ActionOutcomeRecord, KioskControllerError>;
+}
+
+// sdk/src/wiring/circulation_wiring.rs
+// The composition root bridges presentation callbacks to domain technical contracts
+// using local wiring helper functions (avoiding E0117 orphan impls and cross-layer
+// presentation <-> domain conversions) and applies spawn_blocking + CALLBACK_TIMEOUT_MS
+// + IN_CALLBACK around every foreign invocation.
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+
+use circulation_domain::errors::ActionExecutorError;
+use circulation_domain::interfaces::technical_contracts::ActionExecutor;
+use circulation_presentation::callbacks::KioskController;
+use circulation_presentation::errors::KioskControllerError;
+use circulation_presentation::records::{ActionOutcomeRecord, ActionRecord};
+use shared_actions_domain::{ActionOutcome, ResolvedAction};
+use shared_async_infrastructure::tokio;
+// CALLBACK_TIMEOUT_MS: u32 (5_000 ms), re-exported from shared_api_application so {project}-core
+// never imports a contracts crate directly.
+use shared_common_application::constants::CALLBACK_TIMEOUT_MS;
+use shared_common_domain::models::types::primitives::DurationMillis;
+use shared_common_presentation::IN_CALLBACK;
+use shared_screen_domain::models::aggregates::ScreenSnapshot;
+use shared_screen_domain::models::types::collections::UiNodeTree;
+
+struct CallbackScope {
+    was_active: bool,
+}
+
+impl CallbackScope {
+    fn enter() -> Self {
+        let was_active = IN_CALLBACK.with(|active| active.replace(true));
+        Self { was_active }
+    }
+}
+
+impl Drop for CallbackScope {
+    fn drop(&mut self) {
+        IN_CALLBACK.with(|active| active.set(self.was_active));
+    }
+}
+
+fn map_controller_error(error: KioskControllerError) -> ActionExecutorError {
+    match error {
+        KioskControllerError::Denied { .. } => ActionExecutorError::Denied,
+        KioskControllerError::Unsupported => ActionExecutorError::Unsupported,
+        KioskControllerError::Interrupted => ActionExecutorError::Interrupted,
+        KioskControllerError::TimedOut => ActionExecutorError::TimedOut,
+        KioskControllerError::Unexpected { .. } => ActionExecutorError::Unexpected,
+    }
+}
+
+
+fn outcome_record_to_domain(outcome: ActionOutcomeRecord) -> ActionOutcome {
+    match outcome {
+        ActionOutcomeRecord::Executed => ActionOutcome::Executed,
+        ActionOutcomeRecord::TargetMissing => ActionOutcome::TargetMissing,
+        ActionOutcomeRecord::Failed => ActionOutcome::Failed,
+    }
+}
+
+pub struct KioskControllerAdapter {
+    controller: Arc<dyn KioskController>,
+    runtime: tokio::runtime::Handle,
+    timeout: DurationMillis,
+
+    /// Builds a snapshot using the injected fingerprint mapper and product classification.
+    build_snapshot:
+        Arc<dyn Fn(UiNodeTree) -> Result<ScreenSnapshot, ActionExecutorError> + Send + Sync>,
+
+    /// Required composition-root projection for the product's complete Action vocabulary.
+    project_action: fn(&ResolvedAction) -> Result<ActionRecord, ActionExecutorError>,
+}
+
+impl KioskControllerAdapter {
+    pub fn new(
+        controller: Arc<dyn KioskController>,
+        runtime: tokio::runtime::Handle,
+        build_snapshot: Arc<
+            dyn Fn(UiNodeTree) -> Result<ScreenSnapshot, ActionExecutorError> + Send + Sync,
+        >,
+        project_action: fn(&ResolvedAction) -> Result<ActionRecord, ActionExecutorError>,
+    ) -> Self {
+        Self {
+            controller,
+            runtime,
+            timeout: DurationMillis::new(CALLBACK_TIMEOUT_MS),
+            build_snapshot,
+            project_action,
+        }
+    }
+}
+
+impl ActionExecutor for KioskControllerAdapter {
+    fn perform(&self, action: &ResolvedAction) -> Result<ActionOutcome, ActionExecutorError> {
+        let record = (self.project_action)(action)?;
+        let controller = Arc::clone(&self.controller);
+        let deadline = self.timeout.as_duration();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _handle = self.runtime.spawn_blocking(move || {
+            let _in_callback = CallbackScope::enter();
+            let _ = tx.send(controller.perform(record));
+        });
+        match tokio::task::block_in_place(|| rx.recv_timeout(deadline)) {
+            Ok(Ok(outcome)) => Ok(outcome_record_to_domain(outcome)),
+            Ok(Err(error)) => Err(map_controller_error(error)),
+            Err(RecvTimeoutError::Timeout) => Err(ActionExecutorError::TimedOut),
+            Err(RecvTimeoutError::Disconnected) => Err(ActionExecutorError::Unexpected),
+        }
+    }
+}
+"""
+
+[anti_patterns]
+fourth = "❌ a ConsentPrompter callback -> ✅ grant_consent / withdraw_consent, exported methods"
+async_callback = "❌ async fn read_screen in the trait -> ✅ sync fn bounded by CALLBACK_TIMEOUT_MS"
+flat_error = "❌ #[uniffi(flat_error)] on KioskControllerError -> ✅ named fields on every variant"
+error_as_outcome = "❌ ElementGone as an error -> ✅ ActionOutcomeRecord::TargetMissing"
+lock = "❌ self.mutex.lock(); self.controller.perform(..) -> ✅ no lock held across a foreign call"

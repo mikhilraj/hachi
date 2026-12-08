@@ -1,0 +1,531 @@
+# ============================================================
+# DESIGN RULE: External Service Clients
+# ============================================================
+# Path: crates/{module}/infrastructure/src/services/clients/
+# Shared path: crates/shared/{module}/infrastructure/src/services/clients/
+
+[metadata]
+rule_id = "clients"
+layer = "infrastructure"
+category = "services"
+subcategory = "clients"
+applies_to = "infrastructure"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Service Clients"
+description = """
+The SDK has one HTTP client and one WebSocket client, both in shared-gateway-infrastructure.
+HttpsBackendClient wraps shared_http_infrastructure's reqwest builder with the base URL, the timeouts and gzip;
+it retries every idempotency-keyed call with jittered backoff on 429, 503 and connection loss,
+always with the same Idempotency-Key, under MAX_ATTEMPTS and RETRY_BUDGET_MS. BackendWsClient
+wraps shared_websocket_infrastructure's tokio-tungstenite stream with reconnect, the ping interval and the idle
+close. `HttpsBackendClient` is the one holder of the device token: an in-memory `Secret<String>`
+built from `DeviceToken::as_str()` plus the `DeviceTokenRepository` port. It owns the token's
+whole life: `install_token` writes the row, then memory; `forget_token` clears memory, then the
+row; the 401 clear reuses `forget_token`. `BackendWsClient` delegates the Authorization value and
+the clear to it. Both map 401, 426 and every other error code as the wire contract states.
+"""
+
+[cross_cutting]
+inherit_from = ["../_infrastructure_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/security/storage-encryption.toml",
+    "../../_cross_cutting/security/log-redaction.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+# ============================================================
+# CLIENT-SPECIFIC RULES
+# ============================================================
+
+[client_rules]
+wrap_external_apis = "HTTP through shared_http_infrastructure::reqwest, WebSocket through shared_websocket_infrastructure; never import reqwest or tokio-tungstenite directly and never add a second client"
+one_client = "One HttpsBackendClient and one BackendWsClient per process, built by shared-gateway-infrastructure and passed through GatewayConfig; no client per call"
+implement_domain_interface = "The clients are the transport; HttpsGatewayAdapter and WsInstructionStreamAdapter implement the domain gateway ports over them"
+base_url = "The base URL is Environment::base_url(); a request path is a re-exported PATH_* constant, never a literal and never an absolute URL"
+plan_routes = "HttpsBackendClient serves the three plan routes through their re-exported constants: PATH_TASK_PLAN (GET, abandon-safe, off the decision deadline), PATH_DEVICE_STEPS_PENDING (GET on every reconnect, after the PATH_TASKS refresh) and PATH_DEVICE_STEP_RESULT (POST, idempotency-keyed, queued, one key across retries). A 409 LOAN_PLAN_STEP_SUPERSEDED is returned as Rejected { code } and is never retried; a 404 LOAN_PLAN_NOT_FOUND (the plan route) or LOAN_PLAN_STEP_NOT_FOUND (the step route) is Rejected { code } and dropped. No plan call carries a model, tier, route preference or route body"
+timeouts = """
+HTTP_TIMEOUT_MS alone for every non-decision call, and the re-exported DECISION_TIMEOUT_MS plus
+CONNECT_MARGIN_MS for decide_step, classify_screen and match_screen only. That deadline is
+absolute from the call's start: every send, every response-body read and every retry wait runs
+under what is left of it, so a slow body cannot outlive it, and the retry budget is under it; a
+unit test asserts the three decision calls and that no other call receives the margin.
+"""
+headers = "HEADER_PROTOCOL_VERSION, Authorization: Bearer <device_token> (except PATH_HANDSHAKE, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY and PATH_HEALTH), HEADER_CORRELATION_ID, HEADER_DEVICE_ID (the install's DeviceId, on login and verify too), HEADER_APP_VERSION and HEADER_IDEMPOTENCY_KEY on every POST; the standard User-Agent"
+retry = """
+Every idempotency-keyed call is retried with jittered backoff on 429, 503 and connection loss,
+always with the same Idempotency-Key. The retry is bounded by MAX_ATTEMPTS (3) and
+RETRY_BUDGET_MS (2 000 ms) inside the call's own timeout: no attempt starts once the budget is
+spent, a zero remainder included, or when its wait would not fit in what is left. A 429 waits at
+least Retry-After, or gives up at once with Rejected { code, retry_after_s } when that wait would
+exceed the remaining budget. A final 429 is that Rejected answer with its own response's code,
+never an earlier attempt's, and a final 503 or transport failure is Unavailable. 401 and 426 are
+never retried; a call without an idempotency key is not retried.
+"""
+auth = "The token is one in-memory Secret<String> owned by HttpsBackendClient, built from DeviceToken::as_str(), plus the DeviceTokenRepository port it writes and clears through. install_token(DeviceToken) writes the persisted row first and then the in-memory Secret; forget_token() clears the in-memory Secret and the persisted row. The SessionGateway adapter calls install_token after a successful PATH_SESSION_VERIFY; only a 401 on an authenticated route calls on_unauthorized, which reuses forget_token and returns GatewayError::Unauthenticated, while a 401 on PATH_SESSION_VERIFY is CodeRefused and the other unauthenticated routes clear nothing. HttpsBackendClient implements the gateway-domain TokenForgetter trait, so the wipe handler depends on that port, not on the concrete client. A failing forget_token during that 401 still returns Unauthenticated and logs the store failure with allow-listed fields only; it never becomes Unavailable. No adapter clears anything. PATH_SESSION_VERIFY sends no token, so a 401 is GatewayError::CodeRefused (registry code UNAUTHENTICATED) and the host asks for the code again or starts a new login, never re-runs login by itself"
+update = "One 426 fallthrough everywhere: APP_UPDATE_REQUIRED -> GatewayError::UpdateRequired, anything else -> GatewayError::ProtocolMismatch; the minimum app version comes from the handshake, not from the error body"
+rejected = """
+Any other registered ErrorResponse code becomes GatewayError::Rejected { code,
+retry_after_s: None } verbatim when the registry gives that code the response's own HTTP status;
+429 carries retry_after_s from Retry-After and the 429 response's own code (RATE_LIMITED when its
+body has none or an unregistered one), and a final 429 keeps that answer for the queue to honour.
+An unregistered body code, a device-only code and a code registered for another HTTP status are
+GatewayError::MalformedResponse (which maps to BACKEND_UNAVAILABLE), except that a 429 with no or
+an unregistered code is RATE_LIMITED. A non-503 5xx is Unavailable, and a non-JSON error body is
+Unavailable.
+"""
+ws_upgrade = "BackendWsClient sends Authorization: Bearer <device_token> and HEADER_PROTOCOL_VERSION on the upgrade request itself, never a query parameter and never a cookie; it reconnects, pings every WS_PING_INTERVAL_MS and closes after WS_IDLE_TIMEOUT_MS, both re-exported"
+ws_frames = "A ServerMessage maps to its one event; Unknown is dropped with its type logged and no acknowledgement frame is sent"
+tls = "TLS trust is the bundled webpki-roots that shared-http-infrastructure and shared-websocket-infrastructure select, with one process-global rustls CryptoProvider install; no platform trust store and no native-tls"
+no_body_detail = "A response body's screen text or error text is never logged; only the status, the registry code and the correlation id"
+no_model = "No client names a model, a prompt or a provider endpoint: the SDK talks only to the {project} backend"
+no_blocking = "A client call is async and never blocks a runtime worker; no reqwest::blocking"
+
+[quick_check]
+check = """
+✅ Is there one HTTP client and one WebSocket client, built once and passed in?
+✅ Is the base URL Environment::base_url() and every path a re-exported PATH_* constant?
+✅ Do the three decision calls run under DECISION_TIMEOUT_MS and the rest under HTTP_TIMEOUT_MS?
+✅ Are the token, correlation, device, app-version and idempotency headers set where the wire contract says?
+✅ Does the client retry every idempotency-keyed call on 429, 503 and connection loss with
+   jittered backoff, the same key, MAX_ATTEMPTS and RETRY_BUDGET_MS?
+✅ Does a 429 wait at least Retry-After, and does a final 429 return RATE_LIMITED with
+   retry_after_s while a final 503 or connection loss returns Unavailable?
+✅ Does an unregistered body code, or one registered for another HTTP status, become
+   MalformedResponse, while a 429 without a registered code is RATE_LIMITED, a non-503 5xx is
+   Unavailable and a non-JSON error body is Unavailable?
+✅ Does a final 429 report its own response's code, never an earlier attempt's?
+✅ Does no attempt start once RETRY_BUDGET_MS is spent, and does the call's deadline bound every
+   body read as well as every send?
+✅ Are 401 and 426 never retried?
+✅ Does install_token write the persisted row and then the in-memory Secret, and does forget_token
+   clear both, with the SessionGateway adapter and wipe as its two call sites?
+✅ On 401 does only an authenticated route call on_unauthorized (the one forget_token owner), still
+   return Unauthenticated when that clear fails (logging it), and never return Unavailable; is
+   PATH_SESSION_VERIFY CodeRefused and do the other unauthenticated routes clear nothing?
+✅ Does the adapter go through the client, never a raw reqwest request?
+✅ Does the WebSocket authenticate on the upgrade request by delegating to the client, never in a
+   query parameter?
+✅ Is the token Secret<String> built from DeviceToken and never logged?
+"""
+
+[example]
+code = """
+// crates/shared/gateway/infrastructure/src/services/clients/https_backend_client.rs
+use std::sync::{Arc, RwLock};
+
+use shared_api_domain::{ERR_APP_UPDATE_REQUIRED, ERR_RATE_LIMITED};
+use shared_kernel_domain::ErrorCode;
+use shared_api_application::constants::{
+    DECISION_TIMEOUT_MS, HEADER_APP_VERSION, HEADER_CORRELATION_ID, HEADER_DEVICE_ID,
+    HEADER_IDEMPOTENCY_KEY, HEADER_PROTOCOL_VERSION, PATH_HANDSHAKE, PATH_HEALTH,
+    PATH_SHELVES_CLASSIFY, PATH_SHELVES_MATCH, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY,
+    PATH_STEPS_DECIDE, PROTOCOL_VERSION,
+};
+use shared_api_infrastructure::responses::{ApiResponse, ResponseStatus};
+use shared_async_infrastructure::tokio::time::{sleep, timeout};
+use shared_gateway_domain::errors::GatewayError;
+use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
+use shared_gateway_domain::models::value_objects::DeviceToken;
+use shared_http_infrastructure::reqwest;
+use shared_observability_infrastructure::tracing;
+use shared_secrets_infrastructure::Secret;
+
+use crate::constants::gateway_constants::{
+    CONNECT_MARGIN_MS, HTTP_TIMEOUT_MS, MAX_ATTEMPTS, RETRY_BASE_MS, RETRY_BUDGET_MS, RETRY_CAP_MS,
+};
+use crate::models::config::GatewayConfig;
+use crate::repositories::sqlite_device_token_repository::SqliteDeviceTokenRepository;
+
+/// One request body: JSON, or the decision call's multipart pair.
+pub enum RequestBody<'a> {
+    /// A JSON body; the client sets application/json.
+    Json(&'a [u8]),
+    /// The decision call's multipart/form-data: the DTO JSON plus one JPEG.
+    Multipart {
+        /// The serialized DecideStepRequest JSON
+        request_json: String,
+        /// The optional gridded JPEG, at most MAX_GRID_IMAGE_BYTES
+        grid_image: &'a [u8],
+    },
+}
+
+/// The one owner of the device token and of every HTTP call. The default is the one persisted
+/// store; tests substitute a fake port without changing a caller.
+pub struct HttpsBackendClient<R = SqliteDeviceTokenRepository>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
+    client: reqwest::Client,
+    base_url: String,
+    /// The one in-memory credential; built from DeviceToken, never from a wire string
+    token: RwLock<Option<Secret<String>>>,
+    /// The persisted token's port; a 401 clears both through this one owner
+    tokens: Arc<R>,
+    device_id: String,
+    app_version: String,
+    /// The minimum app version the last handshake stored; a 426 never carries it.
+    min_app_version: RwLock<String>,
+}
+
+impl<R> HttpsBackendClient<R>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
+    /// Builds the client and takes the one in-memory copy of the stored token.
+    pub fn new(
+        config: &GatewayConfig,
+        tokens: Arc<R>,
+        stored: Option<DeviceToken>,
+        device_id: String,
+        app_version: String,
+    ) -> Result<Self, GatewayError> {
+        let client = shared_http_infrastructure::client_builder()
+            .build()
+            .map_err(|_| GatewayError::Unavailable)?;
+        Ok(Self {
+            client,
+            base_url: config.base_url().to_owned(),
+            token: RwLock::new(stored.map(|token| Secret::new(token.as_str().to_owned()))),
+            tokens,
+            device_id,
+            app_version,
+            min_app_version: RwLock::new(String::new()),
+        })
+    }
+
+    /// Installs a fresh token: the persisted row first, then the in-memory Secret.
+    pub async fn install_token(&self, token: DeviceToken) -> Result<(), GatewayError> {
+        self.tokens
+            .save(&token)
+            .await
+            .map_err(|_| GatewayError::Unavailable)?;
+        let mut guard = self.token.write().map_err(|_| GatewayError::Unavailable)?;
+        *guard = Some(Secret::new(token.as_str().to_owned()));
+        Ok(())
+    }
+
+    /// Clears the token's whole life: the in-memory Secret first, then the persisted row.
+    pub async fn forget_token(&self) -> Result<(), GatewayError> {
+        let lock_failed = match self.token.write() {
+            Ok(mut guard) => {
+                *guard = None;
+                false
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = None;
+                true
+            }
+        };
+        let cleared = self.tokens.clear().await.map_err(|_| GatewayError::Unavailable);
+        if lock_failed {
+            return Err(GatewayError::Unavailable);
+        }
+        cleared
+    }
+
+    /// The one 401 clear: forget the token, log a store failure, and still answer Unauthenticated.
+    pub async fn on_unauthorized(&self) -> GatewayError {
+        if let Err(error) = self.forget_token().await {
+            tracing::warn!(
+                status = 401,
+                error_code = %error.error_code(),
+                "device token forget failed; still answering Unauthenticated"
+            );
+        }
+        GatewayError::Unauthenticated
+    }
+
+    /// Records the handshake's minimum version for a later 426.
+    pub fn store_handshake_min_app_version(&self, version: String) {
+        if let Ok(mut guard) = self.min_app_version.write() {
+            *guard = version;
+        }
+    }
+
+    /// The upgrade request's Authorization value; the WebSocket client delegates it here.
+    pub fn authorization_header(&self) -> Result<String, GatewayError> {
+        let token = self.token.read().map_err(|_| GatewayError::Unavailable)?;
+        let token = token.as_ref().ok_or(GatewayError::Unauthenticated)?;
+        Ok(format!("Bearer {}", token.expose()))
+    }
+
+    /// The one 426 fallthrough: APP_UPDATE_REQUIRED, or anything else as ProtocolMismatch.
+    pub fn upgrade_error(&self, body: &[u8]) -> GatewayError {
+        let min_app_version = self
+            .min_app_version
+            .read()
+            .map(|version| version.clone())
+            .unwrap_or_default();
+        decode_upgrade_error(body, min_app_version)
+    }
+
+    /// Sends one idempotency-keyed request and returns the success body bytes.
+    pub async fn post(
+        &self,
+        route_template: &str,
+        path: &str,
+        correlation_id: &shared_kernel_domain::CorrelationId,
+        idempotency_key: &shared_common_domain::models::types::primitives::IdempotencyKey,
+        body: RequestBody<'_>,
+    ) -> Result<Vec<u8>, GatewayError> {
+        // The retry budget starts once, at the call; every wait is charged to it. The call's
+        // deadline is absolute and bounds every send, every body read and every wait. Only the
+        // three decision calls add CONNECT_MARGIN_MS to the re-exported DECISION_TIMEOUT_MS;
+        // every other call is bounded by HTTP_TIMEOUT_MS alone.
+        let budget_start = std::time::Instant::now();
+        let timeout_ms = if matches!(
+            route_template,
+            PATH_STEPS_DECIDE | PATH_SHELVES_CLASSIFY | PATH_SHELVES_MATCH
+        ) {
+            DECISION_TIMEOUT_MS + CONNECT_MARGIN_MS
+        } else {
+            HTTP_TIMEOUT_MS
+        };
+        let deadline = budget_start
+            .checked_add(std::time::Duration::from_millis(timeout_ms))
+            .ok_or(GatewayError::Unavailable)?;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut request = self
+                .client
+                .post(format!("{}{path}", self.base_url))
+                .header(HEADER_PROTOCOL_VERSION, PROTOCOL_VERSION.to_string())
+                .header(
+                    HEADER_CORRELATION_ID,
+                    shared_id_infrastructure::to_hyphenated(correlation_id.as_bytes()),
+                )
+                .header(HEADER_DEVICE_ID, &self.device_id)
+                .header(HEADER_APP_VERSION, &self.app_version)
+                .header(
+                    HEADER_IDEMPOTENCY_KEY,
+                    shared_id_infrastructure::to_hyphenated(idempotency_key.as_bytes()),
+                );
+            let unauthenticated = matches!(
+                route_template,
+                PATH_HANDSHAKE | PATH_SESSION_LOGIN | PATH_SESSION_VERIFY | PATH_HEALTH
+            );
+            if !unauthenticated {
+                request = request.header("Authorization", self.authorization_header()?);
+            }
+            request = match &body {
+                RequestBody::Json(bytes) => request
+                    .header("Content-Type", "application/json")
+                    .body(bytes.to_vec()),
+                RequestBody::Multipart { request_json, grid_image } => {
+                    let form = reqwest::multipart::Form::new()
+                        .part(
+                            "request",
+                            reqwest::multipart::Part::text(request_json.clone())
+                                .mime_str("application/json")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        )
+                        .part(
+                            "grid_image",
+                            reqwest::multipart::Part::bytes(grid_image.to_vec())
+                                .mime_str("image/jpeg")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        );
+                    request.multipart(form)
+                }
+            };
+            let response = match within(deadline, request.send()).await {
+                Some(Ok(response)) => response,
+                // Connection loss or the deadline: retried only while budget and attempts last.
+                Some(Err(_)) | None => match next_attempt(attempt, budget_start, None) {
+                    Some(wait) => {
+                        sleep(wait).await;
+                        continue;
+                    }
+                    None => return Err(GatewayError::Unavailable),
+                },
+            };
+            let status = response.status().as_u16();
+            match status {
+                401 => {
+                    if unauthenticated {
+                        // These routes send no token, so there is nothing to clear. On verify a
+                        // 401 means the code was refused; the host asks for it again.
+                        return match route_template {
+                            PATH_SESSION_VERIFY => Err(GatewayError::CodeRefused),
+                            _ => Err(GatewayError::Unauthenticated),
+                        };
+                    }
+                    return Err(self.on_unauthorized().await);
+                }
+                426 => {
+                    let bytes = within(deadline, response.bytes())
+                        .await
+                        .ok_or(GatewayError::Unavailable)?
+                        .map_err(|_| GatewayError::MalformedResponse)?;
+                    return Err(self.upgrade_error(&bytes));
+                }
+                503 => match next_attempt(attempt, budget_start, None) {
+                    Some(wait) => sleep(wait).await,
+                    None => return Err(GatewayError::Unavailable),
+                },
+                200..=299 => {
+                    return within(deadline, response.bytes())
+                        .await
+                        .ok_or(GatewayError::Unavailable)?
+                        .map(|bytes| bytes.to_vec())
+                        .map_err(|_| GatewayError::MalformedResponse);
+                }
+                500..=599 => return Err(GatewayError::Unavailable),
+                _ => {
+                    let retry_after_s = retry_after_seconds(&response);
+                    let bytes = within(deadline, response.bytes())
+                        .await
+                        .ok_or(GatewayError::Unavailable)?;
+                    let error = decode_rejection(
+                        status, bytes.as_deref().unwrap_or_default(), retry_after_s,
+                    );
+                    if status != 429 || !matches!(error, GatewayError::Rejected { .. }) {
+                        return Err(error);
+                    }
+                    let Some(wait) = next_attempt(attempt, budget_start, retry_after_s) else {
+                        return Err(error);
+                    };
+                    sleep(wait).await;
+                }
+            }
+        }
+        // Every attempt above returns or retries; MAX_ATTEMPTS of retries ends here.
+        Err(GatewayError::Unavailable)
+    }
+}
+
+/// Runs one step of a call, a send or a body read, under the call's absolute deadline: None
+/// once the deadline has passed, so no step outlives the call's timeout.
+async fn within<T>(
+    deadline: std::time::Instant,
+    step: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    timeout(remaining, step).await.ok()
+}
+
+/// Reads the registry code only from the error arm of the contracts envelope.
+fn envelope_error_code(bytes: &[u8]) -> Option<String> {
+    let envelope = shared_serialization_infrastructure::from_json_slice::<ApiResponse<()>>(bytes)
+        .ok()?;
+    match (envelope.status, envelope.data, envelope.error) {
+        (ResponseStatus::Error, None, Some(error)) => Some(error.code),
+        _ => None,
+    }
+}
+
+fn decode_upgrade_error(bytes: &[u8], min_app_version: String) -> GatewayError {
+    if envelope_error_code(bytes).as_deref() == Some(ERR_APP_UPDATE_REQUIRED.as_str()) {
+        GatewayError::UpdateRequired { min_app_version }
+    } else {
+        GatewayError::ProtocolMismatch { min_app_version }
+    }
+}
+
+fn decode_rejection(status: u16, bytes: &[u8], retry_after_s: Option<u32>) -> GatewayError {
+    let code = envelope_error_code(bytes);
+    let registered = match status {
+        429 => rate_limited_code(code.as_deref().unwrap_or_default(), status),
+        _ => code.as_deref().ok_or(GatewayError::Unavailable)
+            .and_then(|text| registry_code(text, status)),
+    };
+    match registered {
+        Ok(code) => GatewayError::Rejected {
+            code,
+            retry_after_s: if status == 429 { retry_after_s } else { None },
+        },
+        Err(error) => error,
+    }
+}
+
+/// Resolves a body code to the registry constant. The registry must give the code exactly the
+/// HTTP status that carried it: an unregistered code, a device-only code (no http_status) and a
+/// code registered for another status are malformed on the wire.
+fn registry_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
+    shared_api_domain::ALL_ERROR_CODES
+        .iter()
+        .find(|entry| entry.code.as_str() == text)
+        .filter(|entry| entry.http_status == Some(status))
+        .map(|entry| entry.code)
+        .ok_or(GatewayError::MalformedResponse)
+}
+
+/// Resolves one 429 response's own code: an absent or unregistered code is RATE_LIMITED, a
+/// code the registry gives this status is kept, and a device-only code or one registered for
+/// another status is malformed.
+fn rate_limited_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
+    match shared_api_domain::ALL_ERROR_CODES
+        .iter()
+        .find(|entry| entry.code.as_str() == text)
+    {
+        None => Ok(ERR_RATE_LIMITED),
+        Some(entry) if entry.http_status == Some(status) => Ok(entry.code),
+        Some(_) => Err(GatewayError::MalformedResponse),
+    }
+}
+
+/// Returns the jittered delay of one attempt, capped by RETRY_CAP_MS and the remaining budget.
+/// Every step is saturating or checked, so no value wraps.
+fn retry_delay(attempt: u32, budget_start: std::time::Instant) -> std::time::Duration {
+    let elapsed_ms = u64::try_from(budget_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let remaining_ms = RETRY_BUDGET_MS.saturating_sub(elapsed_ms);
+    let backoff_ms = 1_u64
+        .checked_shl(attempt.saturating_sub(1))
+        .map_or(u64::MAX, |factor| RETRY_BASE_MS.saturating_mul(factor));
+    let ceiling_ms = RETRY_CAP_MS.min(backoff_ms).min(remaining_ms);
+    // The monotonic clock supplies the jitter here; the shared-id-infrastructure random source
+    // is the production source and needs no extra dependency in this example.
+    let jitter_ms = elapsed_ms.checked_rem(ceiling_ms).unwrap_or(0);
+    std::time::Duration::from_millis(jitter_ms)
+}
+
+/// Decides whether another attempt starts and how long to wait first: the larger of the
+/// jittered delay and a 429's Retry-After. None, so the caller stops, after the last attempt,
+/// once the retry budget is spent (a zero remainder included) or when the wait would not fit
+/// in what is left of it.
+fn next_attempt(
+    attempt: u32,
+    budget_start: std::time::Instant,
+    retry_after_s: Option<u32>,
+) -> Option<std::time::Duration> {
+    if attempt >= MAX_ATTEMPTS {
+        return None;
+    }
+    let remaining = std::time::Duration::from_millis(RETRY_BUDGET_MS)
+        .saturating_sub(budget_start.elapsed());
+    if remaining.is_zero() {
+        return None;
+    }
+    let delay = retry_delay(attempt, budget_start);
+    let wait = retry_after_s
+        .map(|seconds| std::time::Duration::from_secs(u64::from(seconds)))
+        .filter(|retry_after| *retry_after > delay)
+        .unwrap_or(delay);
+    (wait <= remaining).then_some(wait)
+}
+
+/// Reads Retry-After as whole seconds; an absent or unparsable header is None.
+fn retry_after_seconds(response: &reqwest::Response) -> Option<u32> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+}
+
+// One call keeps one Idempotency-Key on every attempt; the offline queue then schedules its
+// own retry across flushes.
+"""
+
+[anti_patterns]
+direct = "❌ use reqwest::Client -> ✅ shared_http_infrastructure::reqwest::Client"
+second = "❌ a second client for the chat route -> ✅ one HttpsBackendClient and one BackendWsClient"
+retry_post = """
+❌ a retry loop around a GET, or a retry of 401/426
+✅ retry only an idempotency-keyed call, under MAX_ATTEMPTS, with the same key
+"""
+query_token = "❌ ws://host/stream?token=.. -> ✅ Authorization on the upgrade request"
+log_body = "❌ tracing::debug!(body = %response.text()) -> ✅ status, code and correlation id only"

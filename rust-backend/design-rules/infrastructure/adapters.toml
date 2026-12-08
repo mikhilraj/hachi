@@ -1,0 +1,67 @@
+# ============================================================
+# DESIGN RULE: Adapters
+# ============================================================
+# Path: crates/{module}/infrastructure/src/adapters/
+# Shared path: crates/shared/{module}/infrastructure/src/adapters/
+
+[metadata]
+rule_id = "adapters"
+layer = "infrastructure"
+category = "adapters"
+
+[cross_cutting]
+inherit_from = ["_infrastructure_layer_rules.toml"]
+
+[adapter_rules]
+anti_corruption_layer = "Translate external systems to domain"
+wrap_external_types = "Never expose external types"
+owner_facades_only = "Reach external SDKs/HTTP through owner crates (shared_http_infrastructure::reqwest, shared_serialization_infrastructure); a new vendor crate gets its own owner crate first"
+port_errors = "Map external failures to RepositoryError (NotFound/Conflict/Unavailable) and log details via shared_observability_infrastructure"
+tool_egress = "The agent split's tool adapters live here as well: SsrfGuardedHttpClient (PageFetch's adapter), the WebSearch adapter over the backend-run search service (with its hosted fallback), IsolatedRendererClient with WorkerRendererBackend (PageRender in the worker) and WorkerDocumentExtractor (DocumentExtract in the worker). Every public-web hop goes through EgressGuard once per hop (server-tools.toml [egress]); the worker calls use the L-120 signed control channel and never an unsigned route (server-tools.toml [rendering]). A module crate that calls shared_http_infrastructure directly is a violation; the provider behind each port is product data (`product/contracts/providers.toml`), and a provider SDK enters as an owner crate first."
+fake_pair = "Every technical contract an adapter here implements has a fake in the sibling fakes/ category (design-rules/infrastructure/fakes.toml), so a use-case test never needs the adapter. An adapter whose port has no fake is incomplete, not merely untested."
+login_attempts = """login_attempt_adapter.rs implements the account application's LoginAttemptPort over an in-process
+store: a per-phone-number-hash fixed window and a per-challenge wrong-code budget with an in-flight
+reservation count. begin_attempt reserves under the challenge lock and settle consumes the token
+once, so a burst can never count more than RATE_LIMIT_VERIFY_WRONG_CODES wrong codes: a wrong code
+increments the count, a correct one releases the reservation. begin_attempt builds the token with a
+release hook that lowers in_flight under the same synchronous mutex; a token dropped without settle
+(a cancelled request or a panic) runs that hook in Drop, so a reservation cannot leak, and Drop never
+awaits. A poisoned guard is recovered only to lower the counter. settle disarms the token once it
+holds the lock, so the reservation is released exactly once.
+The spent state is kept apart from the window and stores the time it was set (spent_at); it answers
+Spent on every later begin_attempt and expires after OTP_CHALLENGE_TTL_SECONDS. The adapter takes the
+L-137 limits and the TTL from its constructor (the composition root reads the presentation
+constants), sweeps a bounded batch of expired phone buckets on every check and of expired challenge
+entries on every begin_attempt, logs a poisoned lock and returns RepositoryError::Unavailable, and
+holds no presentation type. A multi-instance deployment replaces it behind the same port with a
+shared store"""
+
+[example]
+code = """
+use lending_domain::errors::RepositoryError;
+use lending_domain::interfaces::business_contracts::FinePaymentService;
+use shared_http_infrastructure::reqwest;
+use shared_kernel_domain::{Money, UserId};
+
+pub struct FinePaymentProviderAdapter {
+    // ✅ via the shared_http_infrastructure owner, no vendor SDK imported directly
+    client: reqwest::Client,
+}
+
+impl FinePaymentService for FinePaymentProviderAdapter {
+    async fn collect_fine(
+        &self,
+        user_id: UserId,
+        amount: Money,
+        fine_payment_method_id: &str,
+    ) -> Result<String, RepositoryError> {
+        // Translate domain → the payment provider, call API, map failures to RepositoryError
+        let _ = (&self.client, user_id, amount, fine_payment_method_id);
+        let payment_id = format!(
+            "fine_payment_{}",
+            shared_id_domain::to_hyphenated(&shared_id_infrastructure::new_random_bytes()),
+        );
+        Ok(payment_id)
+    }
+}
+"""

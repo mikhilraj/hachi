@@ -1,0 +1,201 @@
+# ============================================================
+# CROSS-CUTTING RULE: STRATEGY AND INJECTION
+# ============================================================
+# Applies to: every port, every adapter and every place a dependency is chosen.
+# swift-sdk.md section 3.2, section 5.2; kotlin-sdk's strategy-pattern rule with Swift protocols
+# and no DI framework.
+
+[metadata]
+
+rule_id = "strategy-pattern"
+
+layer = "cross_cutting"
+
+category = "patterns"
+
+severity = "error"
+
+applies_to = ["application", "infrastructure", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "A protocol is the strategy; the composition root injects one adapter; no DI framework"
+
+description = '''
+A policy that varies is a protocol with one or more adapters, chosen once by the
+composition root and injected through an initialiser: `LocalNotificationContract` with a real
+`UnUserNotificationAdapter` and a `FakeLocalNotifications` in tests, `ConnectivityContract` with
+`ConnectivityAdapter`, `CapabilityProbe` with `CapabilityProbeAdapter` and a table fake. A type never
+constructs its own adapter and never reads a global. There is no DI framework, no service locator
+and no property-wrapper injection: the graph is built by hand in `SdkGraph` and `*Wiring`.
+The protocol is the only type the caller sees; the adapter is the only type that imports the
+platform; the wiring is the only type that chooses. Kotlin build modules, DI framework modules,
+companion objects and sealed classes have no Swift counterpart and are not carried over.
+'''
+
+[decision_flow]
+
+steps = [
+  "Name the policy as a `Sendable` protocol in the domain, then write one production adapter and one fake in `{swift_module_prefix}Testing`.",
+  "Read the platform fact once in `SdkGraph` or the module `*Wiring`: a configuration flag, a capability probe or an authorisation state.",
+  "Choose one adapter in that initialiser and inject it as `any Contract`; the caller stores it in a `let`.",
+  "Test each adapter against a fake platform boundary, the service against the fake contract, and the choice once in the wiring test.",
+]
+
+[strategies.local_notifications]
+contract = "LocalNotificationContract"
+production = "`UnUserNotificationAdapter`: the real notification centre, one instance"
+test = "`FakeLocalNotifications`: records the request and never touches a centre"
+selected_by = "`SdkGraph`, once, from the build configuration and the notification authorisation state"
+never = "a service reading the shared centre or asking for authorisation itself"
+
+[strategies.connectivity]
+contract = "ConnectivityContract"
+production = "`ConnectivityAdapter`: the platform reachability monitor"
+test = "`FakeConnectivity`: a settable flag with no monitor"
+selected_by = "`SdkGraph`, once at launch"
+never = "a per-call reachability read or a global network singleton"
+
+[not_strategies]
+items = [
+  "a receipt layout: fixed by the core, not a strategy",
+  "a fine calculation: the core decides, Swift applies",
+  "a storage engine: the core owns the store",
+]
+rule = "a second implementation exists only when the platform forces it; a strategy around a business choice is a violation of core decides, Swift applies"
+
+[selection]
+home = "`SdkGraph` and the module `*Wiring`, in `Sources/{swift_module_prefix}/Wiring/`, one initialiser per graph"
+inputs = "a configuration flag, a capability probe result read once, the notification authorisation state"
+output = "`any Contract`, stored in a `let` on the graph and passed to the service initialiser"
+no_dynamic = "the strategy is not re-selected per call; a connectivity change updates the monitor, not the wiring choice"
+no_leak = "the contract names no platform type; the adapter owns the platform import, and the domain target imports none"
+logging = "the chosen strategy is logged once at launch with the capability result; no per-call log"
+
+[constants]
+contract = "one protocol file per contract in the domain target's `Interfaces/TechnicalContracts/` folder"
+adapter = "one file per adapter in the infrastructure target's `Adapters` folder"
+selection = "`Sources/{swift_module_prefix}/Wiring/SdkGraph.swift` or the module `*Wiring.swift`, the only place a concrete adapter is named"
+fake = "the matching fake in `{swift_module_prefix}Testing`, one file per contract"
+
+[shape]
+protocol = "the contract sits in the domain, is `Sendable` and takes and returns domain types only"
+adapter = "the implementation is a package `struct` or `final class` in infrastructure, with a threading comment"
+tests = "each adapter has a test against a fake platform boundary; the selection is tested once in the wiring test"
+
+[examples.bad]
+code = '''
+❌ final class NotificationService { let center = UNUserNotificationCenter.current() }
+❌ final class RenewalService { let printer = SystemReceiptPrinterAdapter() }
+❌ protocol RenewalQuoteStrategy { func quote(_ loan: Loan) -> RenewalQuote }
+'''
+[examples.good]
+code = '''
+✅ package final class NotificationService: Sendable {
+✅     private let notifications: LocalNotificationContract
+✅     package init(notifications: LocalNotificationContract) { self.notifications = notifications }
+✅ }
+✅ // the choice is made once in SdkGraph, never here
+'''
+
+[examples.lending]
+code = '''
+✅ package protocol ReceiptPrinterContract: Sendable {
+✅     func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError>
+✅ }
+✅ package struct SystemReceiptPrinterAdapter: ReceiptPrinterContract {
+✅     let submit: @Sendable (Receipt) async -> Result<ReceiptId, PortError>
+✅
+✅     package init(submit: @escaping @Sendable (Receipt) async -> Result<ReceiptId, PortError>) {
+✅         self.submit = submit
+✅     }
+✅
+✅     package func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
+✅         await submit(receipt)
+✅     }
+✅ }
+✅ package struct NoOpReceiptPrinter: ReceiptPrinterContract {
+✅     package init() {}
+✅
+✅     package func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
+✅         // A disabled printer cannot issue a receipt identifier.
+✅         .failure(.unsupported)
+✅     }
+✅ }
+✅ package struct RenewalService: Sendable {
+✅     private let printer: any ReceiptPrinterContract
+✅     package init(printer: any ReceiptPrinterContract) { self.printer = printer }
+✅     package func printReceipt(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
+✅         return await printer.print(receipt)
+✅     }
+✅ }
+✅ // composition root: one choice
+✅ func makePrinter(
+✅     hasPrinter: Bool, submit: @escaping @Sendable (Receipt) async -> Result<ReceiptId, PortError>
+✅ ) -> any ReceiptPrinterContract {
+✅     hasPrinter ? SystemReceiptPrinterAdapter(submit: submit) : NoOpReceiptPrinter()
+✅ }
+✅ // the chosen printer is injected into the one service that prints, never built there
+'''
+
+[quick_check]
+
+check = '''
+✅ Is every varying policy a protocol with one adapter per implementation?
+✅ Is the choice made once in the composition root and injected?
+✅ Is there no DI framework or service locator?
+✅ Is the test strategy a fake?
+✅ Is no global read by a service?
+✅ Does the call site see only the contract and never the adapter type?
+✅ Is the platform fact read once, at launch, and not per call?
+✅ Is the adapter the only type that imports the platform module?
+✅ Is a business rule kept in the core instead of a Swift strategy?
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."
+
+[rules]
+
+protocol = "the strategy is a protocol in the domain with `Sendable` and a `Result` return"
+adapter = "the implementation is an infrastructure adapter, one per platform"
+inject = "constructor injection through the wiring; the choice is made once"
+no_framework = "no DI framework, no service locator, no `@Injected` property wrapper"
+fake = "the test strategy is a fake in `{swift_module_prefix}Testing`, never a mock library"
+default = "a default argument is a documented production choice, not a hidden global"

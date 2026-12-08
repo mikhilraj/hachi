@@ -1,0 +1,892 @@
+# ============================================================
+# CROSS-CUTTING RULE: Domain errors
+# ============================================================
+# Applies to: every domain crate of sdk/ (crates/{module}/domain/,
+# crates/shared/{module}/domain/) and the shared step/gateway vocabulary.
+# The error enums of a domain crate describe business problems; technical
+# failures belong to the port error (RepositoryError) or the adapter.
+
+[metadata]
+rule_id = "domain-errors"
+category = "error-handling"
+severity = "error"
+applies_to = "domain_layer"
+version = "1.0.0"
+
+[rule]
+name = "One error enum per aggregate, every variant carrying a registry code"
+description = """
+A domain operation returns Result<T, {Aggregate}Error>. Each aggregate owns ONE
+enum in crates/{module}/domain/src/errors/{aggregate}_error.rs, re-exported from
+errors/mod.rs. The module also owns the port error RepositoryError, the stage
+contract errors (DecisionError, ActionExecutorError, GatewayError) and the value
+object errors of reusable value objects.
+
+Every variant maps to exactly one stable registry code: the enum implements
+error_code() -> ErrorCode, returning a shared_api_domain::ERR_* constant. No
+sdk crate defines an ERR_* constant, and no variant carries a code as a String
+built locally. The code is what the host renders and what the C error detail
+carries; the Display text is for developers only.
+"""
+
+[core_principles]
+errors_are_domain_concepts = """
+A domain error is a broken business rule or an aggregate invariant, expressed in the domain's
+own words.
+"""
+one_error_enum_per_aggregate = """
+The ReceivedRoute aggregate has RouteError; CirculationRun has CirculationRunError. There is no DomainError, no
+ModuleError and no shared-errors crate.
+"""
+no_generic_domain_error = """
+A catch-all DomainError enum (per module or per project) is an anti-pattern in every layer,
+and it is the one the SDK most often inherits by accident.
+"""
+use_thiserror = """
+Every domain error derives Debug and thiserror::Error. thiserror is the one external crate a
+domain crate may name (the firewall's named exception).
+"""
+never_anyhow = """
+anyhow appears nowhere: a typed enum carries the failure, and ? converts with #[from].
+"""
+never_string = """
+Domain code never returns Result<T, String> and never stores a pre-formatted message in a
+variant.
+"""
+business_variants_only = """
+Variants describe business problems only: no Database, Io, Serialization,
+Timeout or Infrastructure variant and no variant that carries a technical
+message. A persistence failure is RepositoryError; a network failure is
+GatewayError; a codec failure is CodecError mapped by infrastructure.
+"""
+errors_are_values = """
+Errors are immutable value objects: Clone, PartialEq and Eq where the fields allow it, so a
+test can assert the exact variant.
+"""
+codes_are_registry_codes = """
+A variant's error_code() returns a registry constant. The registry owns the
+string, the HTTP status (for a wire code) and the coarse C status, so a new
+variant either reuses an existing code or adds one in contracts/ -- never in
+sdk/.
+"""
+
+# ============================================================
+# BUSINESS RULE VIOLATIONS
+# ============================================================
+
+[domain_error_types]
+
+business_rule_violations = """
+// sdk/crates/catalogue/domain/src/errors/route_error.rs
+use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RouteError {
+    #[error("a route needs at least one step")]
+    Empty,
+
+    #[error("a route may hold at most {max} steps")]
+    TooManySteps { max: u32 },
+
+    #[error("route step indices must be contiguous from zero, got {index}")]
+    NonContiguousStepIndex { index: u32 },
+}
+
+impl RouteError {
+    /// The stable registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Empty | Self::TooManySteps { .. } | Self::NonContiguousStepIndex { .. } => {
+                ERR_VALIDATION_FAILED
+            }
+        }
+    }
+}
+
+✅ Descriptive variants, typed context, one code per variant
+✅ No String, no technical detail, no ambient clock
+"""
+
+invariant_violations = """
+// Aggregate invariant violations are variants of the SAME enum.
+// Never a second enum (RouteInvariantError) for one aggregate.
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CirculationRunError {
+    #[error("run is not Running (it is {status:?})")]
+    NotRunning { status: RunStatus },
+
+    #[error("a run cannot move from {from:?} to {to:?}")]
+    InvalidTransition { from: RunStatus, to: RunStatus },
+
+    #[error("the run's step budget is exhausted")]
+    BudgetExhausted,
+
+    #[error("the policy blocked the action")]
+    PolicyBlocked,
+
+    #[error("the run goal is invalid")]
+    InvalidGoal(#[from] GoalTextError),
+}
+
+✅ Guards in the constructor and in every mutating method
+✅ One enum per aggregate; the status is a domain type, not a string
+"""
+
+value_object_errors = """
+// A value object reused by several aggregates may own an error enum, in the
+// same errors/ category (never inside the value object file).
+
+// sdk/crates/shared/common/domain/src/errors/goal_text_error.rs
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GoalTextError {
+    #[error("goal text is empty")]
+    Empty,
+
+    #[error("goal text is longer than {max} chars, got {actual}")]
+    TooLong { max: usize, actual: usize },
+
+    #[error("goal text carries untrusted screen content")]
+    UntrustedContent,
+}
+
+// The aggregate wraps it with #[from], which also gives source():
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CirculationRunError {
+    #[error("the run goal is invalid")]
+    InvalidGoal(#[from] GoalTextError),
+    // ...
+}
+
+✅ Validation of a value object is a domain error
+✅ #[from] gives From<GoalTextError> and source() chaining
+"""
+
+# ============================================================
+# THE ERROR SET OF ONE DOMAIN CRATE
+# ============================================================
+
+[error_hierarchy]
+
+per_aggregate_errors = """
+sdk/crates/catalogue/domain/src/errors/
+├── mod.rs               -> pub mod route_error; pub use route_error::RouteError;
+├── route_error.rs       -> RouteError       (Route aggregate)
+├── route_key_error.rs   -> RouteKeyError    (the RouteKey value object)
+└── repository_error.rs  -> RepositoryError  (the port error)
+
+sdk/crates/circulation/domain/src/errors/
+├── mod.rs
+├── circulation_run_error.rs   -> CirculationRunError    (CirculationRun aggregate)
+└── step_budget_error.rs -> StepBudgetError  (StepBudget value object)
+
+Other crates import them by lib name:
+use catalogue_domain::errors::RouteError;
+use circulation_domain::errors::CirculationRunError;
+
+✅ Scoped to the aggregate, one file per enum
+❌ No generic DomainError enum anywhere
+"""
+
+shared_contract_errors = """
+The stage contracts live in shared-step-domain, and their errors live with them:
+
+// sdk/crates/shared/step/domain/src/errors/decision_error.rs
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DecisionError {
+    #[error("no decision could be produced")]
+    NoDecision,
+
+    #[error("the best decision was below the confidence threshold")]
+    LowConfidence,
+
+    #[error("the decision backend is unavailable")]
+    Unavailable,
+}
+
+impl DecisionError {
+    /// The stable registry code of this variant.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::NoDecision | Self::LowConfidence => ERR_DECISION_UNAVAILABLE,
+            Self::Unavailable => ERR_BACKEND_UNAVAILABLE,
+        }
+    }
+}
+
+✅ NoDecision and LowConfidence are cascade outcomes, not failures reported to the host
+"""
+
+port_errors = """
+Repository traits return the module-owned, technical-free port error:
+
+// sdk/crates/catalogue/domain/src/errors/repository_error.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    #[error("record not found")]
+    NotFound,
+
+    #[error("record was changed by another write")]
+    Conflict,
+
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+
+impl RepositoryError {
+    /// The stable registry code the mapper uses when no entity code is closer.
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::NotFound => ERR_LOAN_RECORD_NOT_FOUND,      // the entity's *_NOT_FOUND code
+            Self::Conflict => ERR_INVALID_LOAN_TRANSITION,
+            Self::Unavailable => ERR_BACKEND_UNAVAILABLE,
+        }
+    }
+}
+
+✅ Owned by the domain crate (one per module), so traits and callers share it
+✅ Three variants only; infrastructure logs the rusqlite detail and maps it
+❌ No RepositoryError::Database(String), no Io variant
+"""
+
+# ============================================================
+# THE CROSS-MODULE CONTRACT ERRORS
+# ============================================================
+
+[contract_errors]
+rule = """
+Three errors cross a contract seam inside the sdk: ActionExecutorError (the
+agent calls the host), GatewayError (the gateway adapter calls the backend) and
+DecisionError (the step cascade). Each lives in the domain crate that declares
+its port, and each carries business variants only.
+"""
+
+[contract_errors.action_executor_error]
+home = "sdk/crates/circulation/domain/src/errors/action_executor_error.rs"
+rule = """
+The five variants mirror the host's KioskControllerError exactly, so the
+adapter maps one-for-one and no information is invented on the way in.
+"""
+shape = """
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActionExecutorError {
+    /// The host lacks the permission the action needs.
+    #[error("the host denied the action")]
+    Denied,
+
+    /// The capability does not exist on this device or API level.
+    #[error("the capability is unsupported on this device")]
+    Unsupported,
+
+    /// The service or window was momentarily unavailable.
+    #[error("the action was interrupted")]
+    Interrupted,
+
+    /// The callback did not return within CALLBACK_TIMEOUT_MS.
+    #[error("the host callback timed out")]
+    TimedOut,
+
+    /// A foreign exception crossed the callback boundary.
+    #[error("the host failed unexpectedly")]
+    Unexpected,
+}
+"""
+mapping_note = """
+The five domain variants are fieldless (no String payload in domain errors); the adapter logs
+any redacted permission name or exception marker in wiring/infrastructure before returning the
+variant. A vanished target is NOT an error: it is ActionOutcome::TargetMissing, because the run
+continues.
+"""
+error_code = """
+error_code(): Denied -> ERR_UNAUTHENTICATED, Unsupported -> ERR_DEVICE_UNAVAILABLE,
+Interrupted -> ERR_DEVICE_UNAVAILABLE, TimedOut -> ERR_DEVICE_UNAVAILABLE,
+Unexpected -> ERR_INTERNAL. The registry strings are the source; the enum never
+builds one.
+"""
+
+[contract_errors.gateway_error]
+home = "sdk/crates/shared/gateway/domain/src/errors/gateway_error.rs"
+shape = """
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GatewayError {
+    #[error("no device token is stored")]
+    Unauthenticated,
+
+    #[error("the login code was refused")]
+    CodeRefused,
+
+    #[error("the server rejected the request with {code}")]
+    Rejected { code: ErrorCode, retry_after_s: Option<u32> },
+
+    #[error("the backend is unreachable")]
+    Unavailable,
+
+    #[error("the app must be updated")]
+    UpdateRequired { min_app_version: String },
+
+    #[error("the protocol version is not supported")]
+    ProtocolMismatch { min_app_version: String },
+
+    #[error("the response could not be decoded")]
+    MalformedResponse,
+}
+"""
+rejected_rule = """
+Rejected { code, retry_after_s } keeps the registry code the backend sent, verbatim; retry_after_s
+is Some only for a 429 with a Retry-After. The gateway adapter is the only place a wire error body
+is read, and it does not re-map a code: every code it does not handle as a 401 or 426 stays
+Rejected. The one closer-variant mapping happens at the FFI edge, in the presentation layer's From
+implementation (CONSENT_REQUIRED -> ConsentRequired, a *_NOT_FOUND code -> NotFound,
+INVALID_LOAN_TRANSITION -> Conflict). The domain never compares code strings.
+"""
+error_code = """
+error_code(): Unauthenticated -> ERR_UNAUTHENTICATED, CodeRefused ->
+ERR_UNAUTHENTICATED (the registry has no separate code: on PATH_SESSION_VERIFY the
+same 401 means the code was refused), Rejected { code } -> the code itself
+(already an ErrorCode), Unavailable -> ERR_BACKEND_UNAVAILABLE, UpdateRequired ->
+ERR_APP_UPDATE_REQUIRED, ProtocolMismatch -> ERR_PROTOCOL_UNSUPPORTED,
+MalformedResponse -> ERR_BACKEND_UNAVAILABLE.
+"""
+no_wire_types = """
+GatewayError carries no reqwest type, no status code and no header map: those are the
+adapter's, and it logs them redacted.
+"""
+
+[contract_errors.decision_error_scope] 
+rule = """
+DecisionError never crosses the FFI seam. A run that cannot decide falls
+through the cascade or retries, and reports DECISION_UNAVAILABLE in its events;
+the host never receives a DecisionError variant.
+"""
+
+# ============================================================
+# error_code — the new key
+# ============================================================
+
+[error_code]
+rule = """
+Every error variant in every layer maps to exactly ONE registry code through
+error_code() -> shared_kernel_domain::ErrorCode, and the value is a
+shared_api_domain::ERR_* constant. The method is total: a `match` with no
+catch-all arm, so a new variant fails to compile until its code is chosen.
+"""
+why = """
+The host renders text from the code (D13), the C error detail carries the code
+string, and the registry test asserts no device-only code reaches an
+ErrorResponse. A locally built string would escape all three checks.
+"""
+home = """
+shared_api_domain constants/error_code_constants.rs is the only place a code is defined; a
+consumer reads it with as_str().
+"""
+forbidden = """
+❌ pub const ERR_RUN_NOT_FOUND: ErrorCode = ... under sdk/   (a local definition)
+❌ ErrorCode::new("PICKUP_ROUTE_DENIED") in a domain crate     (a local mint)
+❌ Rejected { code: String }                                   (a string code)
+❌ a variant whose error_code() returns a code chosen at run time
+"""
+variant_table = """
+Every variant of every error enum has its own row in the compliance prompt's
+variant-to-code table. The mapping is data the generator checks, not a comment:
+a variant with no row fails the prompt, a row whose code is not in ALL_ERROR_CODES
+fails the registry test.
+"""
+code_shape = """
+The method takes &self, returns ErrorCode (Copy) and is declared on the enum's
+own impl block in the same file. It is not a trait: a trait object is never
+needed, and a default implementation would invite a catch-all arm.
+"""
+
+[error_code.examples]
+wrong = """
+❌ A code assembled at the call site
+
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    #[error("route not found")]
+    NotFound,
+}
+
+impl RouteError {
+    pub fn code(&self) -> String {
+        "ROUTE_NOT_FOUND".to_string()          // ❌ a local string, never a registry entry
+    }
+}
+"""
+right = """
+✅ A registry constant, returned by a total match
+
+use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RouteError {
+    #[error("a route needs at least one step")]
+    Empty,
+}
+
+impl RouteError {
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Empty => ERR_VALIDATION_FAILED,   // ✅ defined in contracts/
+        }
+    }
+}
+"""
+
+# ============================================================
+# PROPAGATION AND CONVERSION
+# ============================================================
+
+[error_propagation]
+
+result_type = """
+Every fallible domain operation returns Result<T, {Aggregate}Error>. Time
+arrives as shared_kernel_domain::Timestamp from a Clock; ids arrive already minted
+through IdFactory; the domain reads no clock and mints no id, so neither failure
+needs a variant.
+
+// sdk/crates/catalogue/domain/src/models/aggregates/route.rs
+impl Route {
+    pub fn record(
+        key: RouteKey,
+        steps: Vec<RouteStep>,
+        recorded_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        if steps.is_empty() {
+            return Err(RouteError::Empty);
+        }
+        if steps.len() > MAX_ROUTE_STEPS as usize {
+            return Err(RouteError::TooManySteps { max: MAX_ROUTE_STEPS });
+        }
+        Ok(Self { key, steps, recorded_at })
+    }
+}
+"""
+
+question_mark = """
+? propagates, and #[from] converts a value object error automatically:
+
+impl CirculationRun {
+    pub fn start(
+        id: RunId,
+        goal: &str,
+        ids: &dyn IdFactory,
+        now: Timestamp,
+    ) -> Result<Self, CirculationRunError> {
+        let goal = GoalText::new(goal)?;        // GoalTextError -> InvalidGoal
+        let budget = StepBudget::new(DEVICE_MAX_STEPS_PER_RUN)?;
+        Ok(Self { id, goal, budget, started_at: now, status: RunStatus::Running })
+    }
+}
+
+✅ Concise, early return, no panic
+✅ The error declares itself; the caller decides how to surface it
+"""
+
+[error_conversion]
+rule = """
+Convert at the boundary, not inside the domain. The application crate declares
+ONE ApplicationError that wraps domain and repository errors with #[from] and collects
+validation failures through From<Vec<ValidationError>>; the domain never knows that ApplicationError
+exists.
+"""
+example = """
+// sdk/crates/circulation/application/src/errors/application_error.rs
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("run rule violated")]
+    Run(#[from] CirculationRunError),
+
+    #[error("run storage failed")]
+    Repository(#[from] RepositoryError),
+
+    #[error("invalid input")]
+    Validation(Vec<ValidationError>),
+}
+
+// The handler converts automatically:
+let run = CirculationRun::new(run_id, loan_id, budget, placeholders, now);
+self.runs.save(&run).await?;   // RepositoryError
+"""
+see_also = """
+application-errors.toml declares the full variant list and the wrapping rules;
+error-propagation.toml owns the boundary tables.
+"""
+
+[testing_errors]
+test_error_conditions = """
+#[cfg(test)]
+mod tests {
+    use shared_kernel_domain::Timestamp;
+
+    use super::*;
+
+    fn route_key() -> RouteKey {
+        RouteKey::test_value()
+    }
+
+    #[test]
+    fn a_route_needs_one_step() {
+        let result = Route::record(route_key(), vec![], Timestamp::from_unix_millis(0));
+
+        assert_eq!(result.unwrap_err(), RouteError::Empty);
+    }
+
+    #[test]
+    fn every_variant_has_a_registry_code() {
+        let errors = [
+            RouteError::Empty,
+            RouteError::TooManySteps { max: 40 },
+            RouteError::NonContiguousStepIndex { index: 3 },
+        ];
+
+        for error in errors {
+            assert!(!error.error_code().as_str().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_value_object_error_is_the_source() {
+        use std::error::Error;
+
+        let err = CirculationRun::start(
+            RunId::from_bytes([1; 16]), "", &TestIds, Timestamp::from_unix_millis(0),
+        )
+        .unwrap_err();
+
+        assert_eq!(err, CirculationRunError::InvalidGoal(GoalTextError::Empty));
+        assert!(err.source().is_some());
+    }
+}
+
+✅ Assert the exact variant, not a message
+✅ Assert the code is a registry entry
+✅ Assert the source chain where #[from] is used
+"""
+
+[documentation]
+document_errors = """
+Document when and why each error occurs, on the method that returns it:
+
+impl Route {
+    /// Records a route for a screen fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouteError::Empty`] when `steps` is empty.
+    /// Returns [`RouteError::TooManySteps`] when it holds more than
+    /// `MAX_ROUTE_STEPS` steps; its `max` field carries the limit.
+    pub fn record(...) -> Result<Self, RouteError> { /* ... */ }
+}
+
+✅ Every variant documented on the operation that can return it
+✅ The doc names the code where the host renders it
+"""
+
+[best_practices]
+
+specific_over_generic = """
+✅ Specific enums:
+pub enum RouteError { Empty, TooManySteps { max }, NonContiguousStepIndex { index } }
+
+❌ Generic enums:
+pub enum DomainError { ValidationFailed(String), NotFound }
+"""
+
+include_context = """
+✅ Typed context:
+TooManySteps { max: u32 }
+
+❌ A message with no fields:
+TooManySteps { max: 0 },  // a placeholder, then error! in the mapper instead
+"""
+
+dont_expose_internals = """
+✅ Business wording:
+#[error("storage is unavailable")]
+Unavailable,
+
+❌ Technical wording in the domain:
+#[error("rusqlite: {0}")]
+Database(String),   // the adapter logs the rusqlite error and maps the variant
+"""
+
+errors_are_values = """
+✅ Derive what the fields allow:
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+
+Benefits: assert_eq! in tests, sortable in a collection, cheap to clone into an
+event, no ownership puzzle at a boundary.
+"""
+
+thiserror_is_the_mechanism = """
+✅
+// sdk/crates/catalogue/domain/Cargo.toml
+[dependencies]
+thiserror.workspace = true
+shared-kernel-domain.workspace = true
+shared-api-domain.workspace = true
+
+❌ A hand-written Display + Error impl per enum
+❌ anyhow, eyre, color-eyre or a define_error!-style macro
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+
+[anti_patterns]
+
+panic_for_business_rules = """
+❌
+if steps.is_empty() {
+    panic!("a route needs a step");     // ❌ never in domain code
+}
+
+✅
+if steps.is_empty() {
+    return Err(RouteError::Empty);
+}
+"""
+
+string_errors = """
+❌
+pub fn record(data: RouteData) -> Result<Route, String> {
+    if data.steps.is_empty() {
+        return Err("No steps".to_string());   // ❌ not type-safe, no code
+    }
+    // ...
+}
+
+✅
+pub fn record(data: RouteData) -> Result<Route, RouteError> {
+    if data.steps.is_empty() {
+        return Err(RouteError::Empty);
+    }
+    // ...
+}
+"""
+
+god_error = """
+❌
+pub enum ModuleError {
+    RouteEmpty,
+    RunBudgetExhausted,
+    ConsentMissing,
+    Database(String),        // ❌ a technical variant
+    // ... 40 more, spanning five aggregates
+}
+
+✅ One enum per aggregate plus the port error:
+pub enum RouteError { /* route rules */ }
+pub enum CirculationRunError { /* run rules */ }
+pub enum RepositoryError { NotFound, Conflict, Unavailable }
+"""
+
+option_instead_of_result = """
+❌
+pub fn find_step(&self, index: StepIndex) -> Option<&RouteStep>  // a caller cannot
+                                                                 // tell "absent" from
+                                                                 // "not permitted"
+✅ Result<&RouteStep, RouteError> where the distinction matters; Option only for
+   a lookup whose absence is not an error (e.g. an optional cache field).
+"""
+
+technical_variants = """
+❌
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    #[error("sqlite error: {0}")]
+    Database(String),
+}
+
+impl RouteRepository for SqliteRouteRepository {
+    fn save(&self, route: &Route) -> Result<(), RouteError> {   // ❌ wrong error
+        // .map_err(|e| RouteError::Database(e.to_string()))
+    }
+}
+
+✅
+impl RouteRepository for SqliteRouteRepository {
+    fn save(&self, route: &Route) -> Result<(), RepositoryError> {
+        // .map_err(map_sqlite_error)   (error-propagation.toml owns the table)
+    }
+}
+"""
+
+locally_built_code = """
+❌
+impl RouteError {
+    pub fn code(&self) -> String {
+        format!("ROUTE_{:?}", self).to_uppercase()   // ❌ a code nobody can grep
+    }
+}
+
+✅
+impl RouteError {
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Empty => ERR_VALIDATION_FAILED,
+            // one arm per variant, no catch-all
+        }
+    }
+}
+"""
+
+# ============================================================
+# QUICK CHECKLIST
+# ============================================================
+
+[quick_checklist]
+checklist = """
+When creating or reviewing domain errors:
+□ One {Aggregate}Error per aggregate, in errors/{aggregate}_error.rs?
+□ Re-exported from errors/mod.rs?
+□ #[derive(Debug, thiserror::Error)] plus Clone/PartialEq/Eq where possible?
+□ Business-only variants, no Database/Io/Serialization/String detail?
+□ Typed context in the variants (domain, std or shared_kernel_domain types)?
+□ Value object errors wrapped with #[from]?
+□ Repository traits return RepositoryError with exactly NotFound, Conflict,
+  Unavailable?
+□ ActionExecutorError has exactly the five KioskControllerError variants?
+□ GatewayError::Rejected keeps the registry code verbatim?
+□ error_code() implemented with one arm per variant and a registry ERR_*
+  constant, no catch-all, no locally built string?
+□ No DomainError, no anyhow, no String error, no panic, no unwrap?
+□ Every variant documented on the operation that returns it?
+□ A test asserting the exact variant and a test asserting the code?
+"""
+
+[agent_instructions]
+before_writing = """
+Before adding an error:
+1. Is there an aggregate? Its error enum already exists or is added in its own
+   file; a second enum for the same aggregate is a violation.
+2. Is the failure technical (a database, a socket, an image, an audio encoder)?
+   It is not a domain variant: map it to RepositoryError, GatewayError or the
+   owner's error in infrastructure.
+3. Does an existing registry code name the failure? Reuse it. Only when no code
+   fits does contracts/ gain one (error-code-registry), never sdk/.
+4. Write error_code() as a total match at the same time as the variant; a
+   variant without a code does not compile.
+5. If a value object's error is reused by two aggregates, give it its own file
+   and wrap it with #[from].
+"""
+after_writing = """
+Check: grep -rn "String>" sdk/crates/*/domain/src/errors (a String error type);
+grep -rn "anyhow" sdk/; grep -rn "pub const ERR_" sdk/ (must be empty);
+grep -rn "DomainError" sdk/ (must be empty).
+"""
+
+[examples]
+wrong = """
+❌ A domain enum that carries infrastructure detail and a locally built code
+
+// sdk/crates/catalogue/domain/src/errors/route_error.rs
+use rusqlite::Error;                                  // ❌ an external crate
+
+#[derive(Debug, thiserror::Error)]
+pub enum RouteError {
+    #[error("database error: {0}")]
+    Database(String),                                 // ❌ technical variant
+
+    #[error("route not found")]
+    NotFound,
+}
+
+impl RouteError {
+    pub fn code(&self) -> String {
+        "ROUTE_NOT_FOUND".to_string()                 // ❌ a code outside the registry
+    }
+}
+"""
+
+right = """
+✅ A business-only enum, a port error for storage, a registry code per variant
+
+// sdk/crates/catalogue/domain/src/errors/route_error.rs
+use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RouteError {
+    #[error("a route needs at least one step")]
+    Empty,
+
+    #[error("route step indices must be contiguous from zero, got {index}")]
+    NonContiguousStepIndex { index: u32 },
+}
+
+impl RouteError {
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Empty => ERR_VALIDATION_FAILED,
+            Self::NonContiguousStepIndex { .. } => ERR_VALIDATION_FAILED,
+        }
+    }
+}
+
+// Storage stays in the port error, mapped and logged by infrastructure:
+pub enum RepositoryError { NotFound, Conflict, Unavailable }
+"""
+
+[failure_modes]
+string_type = """
+`Result<Route, String>` in domain -> replace with RouteError and add the variant the failure
+names.
+"""
+technical_variant = """
+`RouteError::Database(String)` -> delete it; the repository returns RepositoryError and the
+adapter logs the rusqlite detail.
+"""
+local_code = """
+`pub const ERR_...` under sdk/ -> use the shared_api_domain constant; a missing code is added
+in contracts/ first.
+"""
+catch_all = """
+`_ => ERR_INTERNAL` in error_code() -> name every variant, so a new one fails to compile.
+"""
+missing_code = """
+`error_code()` absent on a new enum -> add it before the enum is used; the presentation and C
+mappers read it.
+"""
+
+[local_notes]
+where = """
+The sdk's addition to the source rule is error_code(). rust-backend maps an
+error to a registry code in its presentation layer; the sdk maps at the enum,
+because three seams read the code (UniFFI {Object}Error.code, the C
+last_error_detail, and the telemetry counters) and none of them may invent text.
+The other difference is the contract-error trio: DecisionError,
+ActionExecutorError and GatewayError are domain-owned in the sdk because their
+ports are, whereas the backend's equivalents sit closer to its adapters.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+# ============================================================
+# ROUTE REJECTION (device-local)
+# ============================================================
+
+[route_rejection]
+shape = """
+`RouteRejection { check: RouteCheck, route_id: RouteId }` is the one typed failure of
+`RouteVerifier`. `RouteCheck` is the eight checks of `agent-executor [route_verification]`
+(Certificate, Signature, Time, Binding, App, Entry, Limits, Revoked); a verdict is
+`RouteVerdict::Rejected`, never a user-facing reason and never a String.
+"""
+code = """
+`RouteRejection` is not an `{Aggregate}Error` and does not cross the FFI. It is logged as
+`PICKUP_ROUTE_DENIED` with the route id, key id and failed check only, and has no user effect. A
+replayed route whose `expect` no longer matches is `RouteVerdict::Diverged { diverged_at }`, not a
+`RouteRejection`.
+"""

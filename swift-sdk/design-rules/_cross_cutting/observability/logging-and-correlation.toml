@@ -1,0 +1,313 @@
+# ============================================================
+# CROSS-CUTTING RULE: LOGGING AND CORRELATION
+# ============================================================
+# Applies to: `SdkLog`, `Redactor`, `RingBuffer`, every log site and the `Diagnostics` surface.
+# swift-sdk.md section 3.3, section 9 observability row, section 10 decision 14; _cross_target
+# observability/observability-correlation.toml; L-26.
+
+[metadata]
+
+rule_id = "logging-and-correlation"
+
+layer = "cross_cutting"
+
+category = "observability"
+
+severity = "error"
+
+applies_to = ["application", "infrastructure", "api", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+
+]
+
+[rule]
+
+name = "One log facade, redacted text, a correlation id on every line"
+
+description = '''
+Observability splits across three strict DDD capability targets (S-68):
+`{swift_module_prefix}SharedObservabilityDomain` (Foundation-only: `LogSinkContract`, `LogRecord`,
+`LogFormatter`, `Redactor`, using `LogLevel` and `CorrelationId` from `{swift_module_prefix}Kernel`),
+`{swift_module_prefix}SharedObservabilityApplication` (Foundation-only: `SdkLog`, `LogEvent`,
+`LogKey`, `CorrelationScope` — the one logging facade consumed by `Application`, `Api` and
+`Infrastructure`, so `*Application` and `*Api` never import `SharedObservabilityDomain`), and
+`{swift_module_prefix}SharedObservabilityInfrastructure` (`RingBuffer` and `UnifiedLogSink`, both
+conforming to `LogSinkContract`; `UnifiedLogSink` is the sole `os.Logger` importer, wired into
+`SdkLog` by `ObservabilityPhase` in the composition root). No crash
+hook exists (Swift has no recoverable uncaught-error callback). `CorrelationId` is minted by the
+core, accepted optionally, returned in every state-changing result and carried by every event;
+`CorrelationScope` puts it on every line. `Redactor` runs on every text before it is written, and
+the ring buffer is user-exportable through `Diagnostics.exportRedactedLogs()`. Host log entries
+arrive only through `Diagnostics.log` with the arbiter's field set, and there is no telemetry export
+(L-26).
+
+A line is an event plus a field dictionary, never a formatted string, so the only point where a
+value becomes text is the redaction point. The buffer is bounded and in memory for the process;
+the user's export is the only persistence. No host imports any observability target, and a domain
+type never logs: it returns an outcome and the application layer logs it.
+'''
+
+[rules]
+
+facade = "only `SdkLog` writes a line; no `print`, no `os_log` at a call site, no `Logger` outside `UnifiedLogSink`"
+
+redact = "`Redactor` on every text; a key, token, phone number, message text and path are never logged"
+
+correlation = "`CorrelationScope` on every line; an id the core minted, never one Swift invents"
+
+fields = "`LogKey`/`LogField` from the arbiter's allowlist; no ad-hoc key"
+
+export = "the redacted ring buffer only, through `Diagnostics.exportRedactedLogs()`"
+
+no_crash = "no uncaught-exception hook and no crash reporting; the host owns it"
+
+buffer = "`RingBuffer` is bounded; the oldest redacted entry is evicted and a drop is counted, never logged raw"
+
+host = "a host calls `Diagnostics.log` and nothing else; it never imports `{swift_module_prefix}SharedObservabilityDomain`, `{swift_module_prefix}SharedObservabilityApplication` or `{swift_module_prefix}SharedObservabilityInfrastructure`"
+
+[levels]
+
+debug = "a development detail, compiled out of a release by the sink's level"
+
+info = "a state change the SDK makes"
+
+warning = "a refusal the SDK handled"
+
+error = "a failure the SDK reported to its surface"
+
+[sdk_log]
+
+home = "`{swift_module_prefix}SharedObservabilityApplication`, the Foundation-only application facade target of the layer table (S-68)"
+
+api = "`SdkLog.debug/info/warning/error(_ event: LogEvent, fields: [LogKey: String] = [:], correlation: CorrelationId?)`; one call, one dictionary"
+
+event = "a `LogEvent` case, a constant in the same target; never a string literal at the call site"
+
+field = "`LogKey`, the Swift projection of the arbiter's allow-list; no key outside it"
+
+level = "the call's level; the sink decides whether it is kept, and a release sink drops debug"
+
+sinks = ["`UnifiedLogSink` (`os.Logger`)", "`RingBuffer`, redacted, always on", "`LogSinkContract`, implemented by the UniFFI adapter for core tracing output"]
+
+never = ["`print`", "`os_log` at a call site", "a formatted message", "a third-party logging facade"]
+
+domain = "a domain type does not log: it returns a result or throws, and the application layer logs the outcome"
+
+[allow_list]
+
+fields = "the product's [log_field_allowlist] fields (product/contracts/observability.toml), each mapped mechanically from snake_case to lowerCamelCase (`task_id` -> `taskId`, `correlation_id` -> `correlationId`); this table lists no names of its own"
+
+amount = "money appears only as `amountBucket`, one of the product's `amount_bucket_values` (`lt_100`, `100_to_500`, `500_to_2000`, `2000_to_10000`, `gte_10000`), never an amount"
+
+never = ["screen text", "document or message text", "person names", "phone numbers", "payment handles", "card numbers", "one-time codes", "a device token", "a prompt"]
+
+new_field = "a new field joins the product's [log_field_allowlist] fields first, then `LogKey` with its mechanical camelCase mapping, then the call site; one test asserts every `LogKey` maps to a product field and every product field has a key"
+
+[redactor]
+
+home = "`{swift_module_prefix}SharedObservabilityDomain` (Foundation-only, S-68); `Redactor` is a value type of pure functions"
+
+rule = "every free text a line carries passes through `Redactor`; the output is a placeholder, never the value"
+
+classes = "phone, one-time code, card, payment handle, account id, device token"
+
+never = "a raw value in a field whose name looks safe; the class, not the field name, decides"
+
+[correlation]
+
+minted_by = "the core, when an operation starts; a host may pass one it already holds and the core uses it unchanged"
+
+carried = "every request, every retry, every log line, every event, every state-changing result"
+
+scope = "`CorrelationScope` puts the id on every line the task emits; the adapter sets it from the event it is handling"
+
+surface = "every state-changing result returns `correlationId`; the app shows it as the reference id in the problem report screen"
+
+never = "a second id minted in Swift, an id derived from a phone number or a document text, or an id inside an error body"
+
+[ring_buffer]
+
+home = "`{swift_module_prefix}SharedObservabilityInfrastructure` (S-68); a `final class: LogSinkContract, @unchecked Sendable` guarded by `NSLock` (S-4) with a fixed capacity"
+
+bound = "a fixed-size ring of redacted entries; the oldest is evicted and the drop count is kept"
+
+export = "`Diagnostics.exportRedactedLogs()` returns the core's bundle plus the Swift buffer"
+
+privacy = "the export is user-triggered and redacted; Swift never uploads it"
+
+retention = "in memory for the process; the user's export is the only persistence"
+
+[diagnostics]
+
+surface = "`Diagnostics`, the one public logging surface of the boundary target"
+
+members = ["`exportRedactedLogs() -> RedactedLogBundle`", "`log(_ entry: HostLogEntry)`"]
+
+host_entry = "`HostLogEntry(level:event:fields:)` with allow-listed keys only, each value redacted before it is stored"
+
+[uncaught]
+
+no_hook = "Swift installs no uncaught-exception hook, exposes no `CrashReport` type and exposes no `lastCrash()` API (consistent with `no_crash` above); the host owns crash reporting"
+
+handled_failures = "a recoverable SDK failure is logged at the failure site via `SdkLog.error(...)` with its registry `ErrorCode` and `CorrelationId`, flowing into `UnifiedLogSink` and `RingBuffer`"
+
+never = "a crash hook, a `CrashReport` public type, a crash upload, or a core telemetry path (L-26)"
+
+note = "Kotlin's `CoroutineExceptionHandler`, `UncaughtExceptionReporter`, `object`, `companion object` and Hilt module have no Swift twin; handled failures are logged via `SdkLog` at the failure site"
+
+[telemetry]
+
+rule = "there is no telemetry export from Swift; device telemetry belongs to the core's sync path under the telemetry consent purpose (L-26)"
+
+never = ["a batch of events from Swift", "an analytics call", "a crash upload", "a remote-config fetch"]
+
+[decision_flow]
+
+step_1 = "a value is about to be logged: is it free text or an identifier?"
+
+step_2 = "free text: run `Redactor`; if the class is unknown, log the placeholder, not the value"
+
+step_3 = "identifier: is it a `LogKey` in the allow-list? if not, add the field to the arbiter first, or do not log it"
+
+step_4 = "money: convert to `amountBucket` before the call; an amount never reaches a field"
+
+step_5 = "correlation: take the core's id from the result or the event; if none exists, pass nil, never mint one"
+
+step_6 = "write one `SdkLog` call, then check the export path: the line sits in the buffer, redacted, and goes nowhere else"
+
+[cases]
+
+domain = "a domain type returns a result; the application layer logs it, so one outcome is logged once"
+
+host_entry = "a host calls `Diagnostics.log`; the entry is checked against `LogKey` and redacted, and a rejected key is dropped"
+
+core_trace = "core tracing arrives through the adapter's `LogSinkContract`, is mapped to a `LogEvent`, and is redacted like any other text"
+
+cancelled = "a cancelled task logs at debug with the correlation id and no error code; cancellation is not a failure"
+
+retry = "each retry keeps the correlation id and adds `status`, never a second id and never the payload"
+
+[constant_locations]
+
+events = "`LogEvent`, a `String`-backed `enum` of cases in `LogEvent.swift` in `{swift_module_prefix}SharedObservabilityApplication`"
+
+fields = "`LogKey`, a `String`-backed `enum` in `{swift_module_prefix}SharedObservabilityApplication`, generated from the arbiter's allow-list"
+
+facade = "`SdkLog` is a caseless `enum` of static functions in `SdkLog.swift` in `{swift_module_prefix}SharedObservabilityApplication`; it dispatches to installed `LogSinkContract` sinks without importing `os` (S-68)"
+
+capacity = "`RingBuffer.capacity`, a `static let` on `RingBuffer`, below the members it serves"
+
+correlation = "`CorrelationId`, a value type minted only by the core and carried in the result and the event"
+
+[[scan_greps]]
+
+id = "no-print"
+pattern = 'print\(|os_log|Logger\('
+scope = "ios/swift-sdk/**/Sources/**"
+command = "grep -rnE 'print\\(|os_log|Logger\\(' ios/swift-sdk --include='*.swift'"
+expectation = "the only hits are UnifiedLogSink.swift and its tests"
+
+[[scan_greps]]
+
+id = "no-raw-keys"
+pattern = 'SdkLog\.(debug|info|warning|error)\("'
+scope = "ios/swift-sdk/**"
+command = "grep -rnE 'SdkLog\\.(debug|info|warning|error)\\(\"' ios/swift-sdk --include='*.swift'"
+expectation = "no hit: the first argument is a `LogEvent` case"
+
+[[scan_greps]]
+
+id = "correlation-on-events"
+pattern = 'correlationId'
+scope = "ios/swift-sdk/**/Sources/**"
+command = "grep -rn 'correlationId' ios/swift-sdk --include='*.swift'"
+expectation = "every event and every state-changing result carries it"
+
+[quick_check]
+
+check = '''
+✅ Does only `SdkLog` write a line?
+✅ Is every text redacted before it is written?
+✅ Does every line carry a core-minted correlation id?
+✅ Are the fields from the arbiter's allowlist?
+✅ Is the only export the redacted ring buffer?
+✅ Is money only an `amountBucket`?
+✅ Is the buffer bounded, and is a drop counted rather than logged raw?
+'''
+
+[examples.bad]
+code = '''
+❌ print("settling fine for \(phone.rawValue)")   // unredacted, unstructured
+❌ os_log("run started for %@", runId.rawValue)            // a call-site Logger
+❌ SdkLog.info("run started for \(entryId.rawValue)")      // a formatted message, not an event
+❌ SdkLog.info(.runStarted, fields: [.amount: "12.50"])     // an amount, not a bucket
+❌ let id = CorrelationId(rawValue: UUID().uuidString)      // an id Swift invented
+'''
+[examples.good]
+code = '''
+✅ SdkLog.info(.fineCharged, fields: [.loanRef: loanId.rawValue], correlation: correlationId)
+✅ SdkLog.info(
+✅     .fineCharged,
+✅     fields: [.loanRef: loanId.rawValue, .amountBucket: amountBucket],
+✅     correlation: correlationId
+✅ )
+✅ // a host writes only through the public surface
+✅ diagnostics.log(HostLogEntry(level: .info, event: "checkoutOpened", fields: [LogField(
+✅     "task_id"): id]))
+✅ // the user's export: redacted, bounded, never uploaded
+✅ let bundle = diagnostics.exportRedactedLogs()
+'''
+[examples.correlation]
+code = '''
+// One operation, one id, on every line (S-1: a fine is settled on loan LN-1042):
+let receipt = try await core.settleFine(
+    fineId: fineId, amount: amount, receiptId: nil, correlationId: nil
+).get()
+let correlationId = receipt.correlationId
+CorrelationScope.$current.withValue(correlationId) {
+    SdkLog.info(
+        .fineCharged, fields: [.loanRef: receipt.loan.rawValue], correlation: correlationId
+    )
+}
+// The app shows the id as the reference id; the export keeps it, the network never sees it.
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

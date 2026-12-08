@@ -1,0 +1,191 @@
+# ============================================================
+# CROSS-CUTTING RULE: Threading, Send and Sync
+# ============================================================
+# Applies to: every port, service, adapter, actor and exported object.
+# One runtime, one lock discipline, two native thread-locals and the single-threaded Web Worker redactor.
+
+[metadata]
+rule_id = "threading-send-sync"
+category = "ffi"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Everything that crosses a seam is Send + Sync, with a stated ownership model"
+description = """
+The host calls any exported method from any thread, the runtime moves futures between worker
+threads, and two of the three callbacks arrive on sdk threads. Every port, service, adapter,
+actor and UniFFI object is therefore `Send + Sync`; shared ownership is `Arc`, never `Rc` or
+`RefCell`; interior mutability is a tokio `Mutex` when a guard may cross an `.await` and a
+`std::sync::Mutex` only for a short, non-async section such as the SQLite connection. Exactly
+two native thread-locals exist (`IN_CALLBACK` and the C `last_error_detail` slot), plus the
+single-threaded Web Worker `REDACTOR` in `shared-wasm-presentation` (not part of the native core,
+S1), each named here with its reason. Lock ordering is fixed in `core_state.rs`, so no two tasks
+can deadlock on the store and the event bus.
+"""
+
+# ============================================================
+# OWNERSHIP
+# ============================================================
+
+[ownership]
+arc = "Shared ownership is `Arc<T>`; `Arc<dyn {Resource}Facade>`, `Arc<dyn Port>` and `Arc<CoreState>` are the only shared forms"
+no_rc = "No `Rc`, `Weak` (other than a deliberate cycle break in an event subscription), `RefCell`, `Cell` outside a test, or `static mut`"
+foreign = "A host object crosses as `Arc<dyn KioskController>`, `Arc<dyn AgentEventSink>` or `Arc<dyn LogSink>`; presentation never stores a raw pointer"
+clone_cost = "A clone of an `Arc` is the only clone on a hot path; an aggregate is cloned only when a query returns it, never per step"
+send_sync = "Every public trait declares `Send + Sync` (or `Send` plus a `Sync` supertrait where the port is read-only); a `!Send` future is never spawned"
+handles = "`{c_prefix}_core_t` is `Send + Sync` internally: the C handle is the address of an `Arc<CoreState>` published in the crate's live-handle slot, from which every verb acquires its own `Arc` before it touches the state, and whose `CallbackState` is an `Arc` holding the callback table, the admission state and the in-flight count behind one `Mutex` with a `Condvar`, so a callback guard keeps the registration alive even after the box is released"
+
+# ============================================================
+# INTERIOR MUTABILITY
+# ============================================================
+
+[mutability]
+across_await = "`shared_async_infrastructure::tokio::sync::Mutex` (in infrastructure adapters/actors and the composition root only; never in domain, application, or presentation) when the guard is held across an `.await` (the offline queue's flush state, the event-bus subscriber list)"
+short_section = "`std::sync::Mutex` only for a short, non-async section: the SQLite connection inside `blocking_access`, a counter snapshot, the `LogSink` swap inside the observability owner, and, in `shared-cabi-presentation`, the callback registration (the table, the admission state and the in-flight count behind one lock), the live-handle slot `LIVE_HANDLES` (held only to look a handle up, add it or take it out) and the per-member lock of each request/response callback adapter (held from before admission through the copy of the reply; it is always taken before the registration lock, never while that lock is held)"
+condvar = "`std::sync::Condvar` only in `shared-cabi-presentation`'s `CallbackState`: `_free`, `_set_callbacks` and an adapter that arrives during a drain wait on it in the synchronous C seam, never inside async code. The registration lock is given back before every host call and before the handle is dropped, so no wait holds a lock a callback needs"
+atomics = "`AtomicU64`, `AtomicBool` and `AtomicUsize` for counters, health flags and sequence numbers; no lock for a counter"
+rwlock = "`std::sync::RwLock` only in an owner that documents it (`shared-observability-infrastructure`'s sink slot); a reader never holds it across an `.await`"
+no_lock_across_await = "A `std::sync::MutexGuard` held across an `.await` is a bug and clippy's `await_holding_lock` is denied; a tokio `Mutex` is used instead"
+lock_order = "Documented once in `src/wiring/core_state.rs`, in this order: state → store → queue → bus → observability. A task takes locks in that order and releases before taking the next; no path takes two locks of the same kind"
+no_lock_in_callback = "A foreign callback is never invoked while a lock is held (the product's callback-interfaces override under `product/overrides/<target>/` [threading] no_lock, see `stack/STACK.md`)"
+
+# ============================================================
+# THREAD-LOCALS (two native + one single-threaded WASM Worker)
+# ============================================================
+
+[thread_locals]
+exactly = ["IN_CALLBACK", "{c_prefix}_last_error_detail", "REDACTOR (shared-wasm-presentation only, single-threaded Web Worker)"]
+IN_CALLBACK = { home = "shared-common-presentation", type = "Cell<bool> or AtomicBool-backed", reason = "Lets every exported method refuse a re-entrant call (`Reentrant` / `CONFLICT`) instead of deadlocking on the runtime that is executing the callback", set_by = "KioskControllerAdapter around every foreign call", read_by = "every exported UniFFI method and every C export, before doing work" }
+last_error_detail = { home = "shared-cabi-presentation", type = "RefCell<ErrorDetail> behind a thread_local!", reason = "The C ABI has no per-handle last error that would be race-free across threads; the detail is per calling thread, like `errno` (`c-abi-contract.toml [error_detail]`)", set_by = "set_last_error_detail in the failing call (status_cabi.rs, its only writer)", read_by = "{c_prefix}_last_error_detail, called by the host on the same thread right after a failing status" }
+REDACTOR = { home = "shared-wasm-presentation", type = "RefCell<RedactOutboundApplicationService> behind a thread_local!", reason = "Built only for single-threaded wasm32-unknown-unknown Web Workers (no SharedArrayBuffer / threads, S1; not linked into {project}-core)", set_by = "redact / detokenise / clear WASM exports", read_by = "redact / detokenise / clear WASM exports" }
+third_rule = "No other production thread-local is permitted; tokio task-local state or an explicit parameter is used instead"
+test = "A `#[cfg(test)]` thread-local is allowed in a test module and is not a production thread-local"
+
+# ============================================================
+# THREADS
+# ============================================================
+
+[threads]
+runtime = "Worker threads come only from the one owned runtime (`ffi-async-runtime.toml`); the pool has `RUNTIME_WORKER_THREADS` = 2 and `RUNTIME_MAX_BLOCKING_THREADS` = 4"
+spawn_blocking = "SQLite, a foreign callback and a codec call run on `spawn_blocking`, each with the 1 MiB stack of `RUNTIME_THREAD_STACK_BYTES`"
+os_threads = "`std::thread::spawn` is allowed only inside `shared-async-infrastructure` (and `sdk/xtask`, a dev tool); any other occurrence is a violation"
+no_thread_per_call = "A method never starts a thread per call or per frame; work is a future on the pool or a message to an actor"
+actors = "Actors are tasks with an mpsc channel and a `CancellationToken`, not OS threads (`infrastructure/actors.toml`)"
+main_thread = "No sdk code runs on the host's main thread after `create` returns, and `KioskController` is called on a `spawn_blocking` thread"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every new port, service, adapter and exported object `Send + Sync`?
+✅ Is shared ownership `Arc`, with no `Rc`, `RefCell` or `static mut`?
+✅ Is a guard held across an `.await` a tokio `Mutex`, and a `std::sync::Mutex` used only for a short non-async section?
+✅ Are the two native slots `IN_CALLBACK` and `{c_prefix}_last_error_detail`, with `REDACTOR` confined to the Web Worker?
+✅ Is the lock order still state → store → queue → bus → observability, and no callback invoked under a lock?
+✅ Is `std::thread::spawn` absent outside `shared-async-infrastructure`?
+✅ Does a new `!Send` future fail to compile before it reaches a spawn?
+"""
+
+[scan_greps]
+command = "Run from the repo root; `sdk/crates` and `sdk/src` are the scan roots."
+must_not_match = [
+    "grep -rnE '\\bRc<|static mut' sdk/crates sdk/src --include='*.rs'",
+    "grep -rn 'RefCell<' sdk/crates sdk/src --include='*.rs' | grep -vE 'crates/shared/(cabi|wasm)/presentation'",
+    "grep -rn 'std::thread::spawn' sdk/crates sdk/src --include='*.rs' | grep -v 'crates/shared/async/infrastructure'",
+    "grep -rn 'thread_local!' sdk/crates sdk/src --include='*.rs' | grep -vE 'crates/shared/(common|cabi|wasm)/presentation'",
+    "grep -rn 'await_holding_lock' sdk/ | grep -v 'deny'",
+]
+must_match = [
+    "grep -rn 'thread_local!' sdk/crates/shared/common/presentation/src/",
+    "grep -rn 'thread_local!' sdk/crates/shared/cabi/presentation/src/",
+    "grep -rn 'thread_local!' sdk/crates/shared/wasm/presentation/src/",
+    "grep -rn 'lock_order' sdk/src/wiring/core_state.rs",
+    "grep -rn 'Send + Sync' sdk/crates/*/domain/src/interfaces/",
+]
+counts = "Two native production `thread_local!` declarations (`IN_CALLBACK` and `{c_prefix}_last_error_detail`) plus `REDACTOR` in single-threaded `shared-wasm-presentation`; zero `Rc`/`static mut`; zero `RefCell` outside `shared-{cabi,wasm}-presentation`; one documented lock order"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad_shared = """
+```rust
+// ❌ Not Send: the runtime cannot move this future between workers.
+pub struct RouteCache {
+    entries: Rc<RefCell<HashMap<RouteKey, RouteStep>>>,
+}
+```
+"""
+good_shared = """
+```rust
+// ✅ Shared, lockable, and the guard never crosses an await in this read path.
+pub struct RouteCache {
+    entries: Arc<std::sync::Mutex<HashMap<RouteKey, RouteStep>>>,
+}
+
+impl RouteCache {
+    pub fn get(&self, key: &RouteKey) -> Option<RouteStep> {
+        self.entries.lock().ok()?.get(key).cloned()
+    }
+}
+```
+"""
+bad_await_lock = """
+```rust
+// ❌ A std guard across an await: another task can deadlock the same runtime.
+fn flush(&self) -> impl Future<Output = Result<(), QueueError>> + Send {
+    let guard = self.state.lock().expect("poisoned");
+    async move { self.gateway.report_step(guard.next()).await }
+}
+```
+"""
+good_await_lock = """
+```rust
+// ✅ The tokio mutex may be held across the await; the lock order is respected.
+async fn flush(&self) -> Result<(), QueueError> {
+    let mut state = self.state.lock().await;
+    let next = state.next()?;
+    let result = self.gateway.report_step(next).await;
+    state.record(result.is_ok());
+    result
+}
+```
+"""
+
+# ============================================================
+# CITATIONS AND AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before sharing state between two tasks or two threads:
+1. Choose the ownership: `Arc` for shared, a message for exclusive. No `Rc`/`RefCell`.
+2. Choose the lock: a tokio `Mutex` if any guard crosses an `.await`, a `std Mutex` only for
+   a short non-async section, an atomic for a counter.
+3. Check the lock order in `core_state.rs`; if the new path needs a new order, change that
+   document first.
+4. Never invoke a foreign callback while a lock is held.
+5. If a value must be per thread, use only the sanctioned thread-locals (`IN_CALLBACK`,
+   `{c_prefix}_last_error_detail`, or `REDACTOR` in single-threaded `shared-wasm-presentation`);
+   any other needs a rule change, not a local decision.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[local_notes]
+where = """
+`IN_CALLBACK` is declared in `shared-common-presentation`; the C slot is declared in
+`shared-cabi-presentation`; `REDACTOR` is declared in `shared-wasm-presentation` (single-threaded
+Web Worker only); the lock order is documented in `src/wiring/core_state.rs`;
+`shared-async-infrastructure` is the only crate that may spawn an OS thread.
+"""

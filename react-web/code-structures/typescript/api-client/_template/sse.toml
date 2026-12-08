@@ -1,0 +1,678 @@
+# ============================================================
+# SSE Reader Code Structure
+# ============================================================
+# The one text/event-stream reader: the chunk-boundary parser, its event union and its abort path.
+# Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
+# _cross_target design-rules and the comment structures of this folder.
+
+[metadata]
+category = "sse"
+layer = "api-client"
+description = '''
+The one text/event-stream reader: the chunk-boundary parser, its event union and its abort path.
+'''
+typescript_type = "async generator over a response body"
+file_pattern = "readEventStream.ts, SseEvent.ts"
+primary_export = "readEventStream"
+owner = "web/packages/api-client/src/sse"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+indent_style = "spaces"
+indent_size = 2
+quote_style = "double"
+semicolons = true
+trailing_comma = "all"
+print_width = 100
+max_line_length = 100
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+named_exports_only = true
+default_exports = "none outside a tool file (vite, playwright or CSF meta)"
+jsx_quote_style = "double"
+arrow_parens = "always"
+bracket_spacing = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+body = '''
+import { ApiError } from "../errors/ApiError";
+import type { SseEvent } from "./SseEvent";
+
+const MAX_SSE_FRAME_BYTES = 1_048_576;
+const LINE_BREAK = /\r\n|\r|\n/g;
+const CARRIAGE_RETURN = "\r";
+const LINE_FEED = "\n";
+const COMMENT_PREFIX = ":";
+const DECIMAL_DIGITS = /^[0-9]+$/;
+
+export async function* readEventStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): AsyncGenerator<SseEvent> {
+  const reader = body
+    .pipeThrough(new TextDecoderStream() as TransformStream<Uint8Array, string>)
+    .getReader();
+  const cancelRead = (): void => {
+    reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", cancelRead, { once: true });
+  const encoder = new TextEncoder();
+  let fields: string[] = [];
+  let frameBytes = 0;
+  let pending = "";
+  let pendingBytes = 0;
+  let inComment = false;
+  let skipLineFeed = false;
+  try {
+    while (!signal.aborted) {
+      const chunk = await readChunk(reader, signal);
+      if (chunk === undefined || signal.aborted) {
+        return;
+      }
+      if (chunk === "") {
+        continue;
+      }
+      const text: string = skipLineFeed && chunk.startsWith(LINE_FEED) ? chunk.slice(1) : chunk;
+      skipLineFeed = text.endsWith(CARRIAGE_RETURN);
+      let start = 0;
+      for (const match of text.matchAll(LINE_BREAK)) {
+        const piece = text.slice(start, match.index);
+        start = match.index + match[0].length;
+        if (inComment || (pending === "" && piece.startsWith(COMMENT_PREFIX))) {
+          inComment = false;
+          continue;
+        }
+        const line = pending + piece;
+        const lineBytes = pendingBytes + encoder.encode(piece).byteLength;
+        pending = "";
+        pendingBytes = 0;
+        if (line !== "") {
+          frameBytes += lineBytes + 1;
+          if (frameBytes > MAX_SSE_FRAME_BYTES) {
+            throw ApiError.parse();
+          }
+          fields.push(line);
+          continue;
+        }
+        const event = parseFrame(fields);
+        fields = [];
+        frameBytes = 0;
+        if (event !== undefined) {
+          if (signal.aborted) {
+            return;
+          }
+          yield event;
+        }
+      }
+      const rest = text.slice(start);
+      if (inComment || (pending === "" && rest.startsWith(COMMENT_PREFIX))) {
+        inComment = true;
+        continue;
+      }
+      pending += rest;
+      pendingBytes += encoder.encode(rest).byteLength;
+      if (frameBytes + pendingBytes > MAX_SSE_FRAME_BYTES) {
+        throw ApiError.parse();
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", cancelRead);
+    try {
+      await reader.cancel();
+    } catch {
+      // The reader's failure must never replace the error or the caller's abort.
+    }
+  }
+}
+
+/** Reads one decoded chunk: undefined at the end or after an abort, `network` if the body fails. */
+async function readChunk(
+  reader: ReadableStreamDefaultReader<string>,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const result = await reader.read();
+    return result.done ? undefined : result.value;
+  } catch {
+    if (signal.aborted) {
+      return undefined;
+    }
+    throw ApiError.network();
+  }
+}
+
+function parseFrame(lines: readonly string[]): SseEvent | undefined {
+  let event = "message";
+  let id: string | undefined;
+  let retryMs: number | undefined;
+  const data: string[] = [];
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const raw = colon === -1 ? "" : line.slice(colon + 1);
+    const value = raw.startsWith(" ") ? raw.slice(1) : raw;
+    switch (field) {
+      case "event":
+        event = value;
+        break;
+      case "data":
+        data.push(value);
+        break;
+      case "id":
+        id = value;
+        break;
+      case "retry": {
+        if (DECIMAL_DIGITS.test(value)) {
+          const parsed = Number(value);
+          if (Number.isSafeInteger(parsed)) {
+            retryMs = parsed;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (data.length === 0) {
+    return retryMs === undefined ? undefined : { kind: "retry", retryMs };
+  }
+  return {
+    kind: "message",
+    event,
+    data: data.join(LINE_FEED),
+    ...(id === undefined ? {} : { id }),
+    ...(retryMs === undefined ? {} : { retryMs }),
+  };
+}
+'''
+
+# ============================================================
+# EXPORTS (L-148: one primary export per file)
+# ============================================================
+[exports]
+one_primary = true
+style = "named"
+allowed_secondary = []
+barrel = '''
+export { readEventStream } from "./sse/readEventStream";
+export type { SseEvent } from "./sse/SseEvent";
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+order = ["relative", "types"]
+blank_line_between_groups = true
+sort_within_group = true
+type_imports = "separate (verbatimModuleSyntax)"
+
+relative = "./SseEvent and ../errors/ApiError only"
+
+[imports.forbidden]
+paths = [
+  "EventSource",
+  "a token in the query string",
+  "a library parser (eventsource, fetch-event-source)",
+]
+reason = '''
+The layer, package and owner rules of this target forbid the entry.
+'''
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/api-client/_template/sse/"
+use_comment_structure = true
+elements = [
+  "file",
+  "function",
+  "union",
+]
+sections = [
+  "Title",
+  "Purpose",
+  "Provides",
+  "Architecture Layer",
+  "Bounded Context",
+  "Team",
+  "Parameters",
+  "Returns",
+  "Errors",
+  "Side Effects",
+  "Type Parameters",
+  "Execution Context",
+  "Variants",
+  "Unknown Handling",
+  "Rendering",
+]
+
+# ============================================================
+# REFERENCES
+# ============================================================
+[references]
+blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
+design_rules = [
+  ".code-generation-config/stack/react-web/design-rules/api-client/sse.toml",
+  ".code-generation-config/stack/react-web/design-rules/api-client/retries.toml",
+]
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = '''
+/*
+# Read Event Stream
+Reads a fetch-streamed `text/event-stream` body through `TextDecoderStream` and yields one
+SseEvent per dispatched message. It ends a line at LF, CRLF or a lone CR the moment the
+terminator arrives, and a CR that ends one chunk suppresses an LF that starts the next. It holds a
+frame split across chunks, joins a multi-line data field and discards a comment keep-alive until
+its line ends, never buffering or counting it; each unfinished frame is bounded at
+MAX_SSE_FRAME_BYTES on its own, so neither the bound nor a long comment depends on how the network
+split the bytes. The caller's signal cancels a pending read at once and is checked again before
+every yield, so an abort never leaves `next()` waiting and no buffered event is delivered after
+it; a failed body transfer surfaces as `ApiError.network()` so the stream hook reconnects.
+
+## Provides
+- `readEventStream`: the async generator over the body, one SseEvent per dispatched frame.
+
+## Architecture Layer: API Client (package)
+## Bounded Context: api-client
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { ApiError } from "../errors/ApiError";
+import type { SseEvent } from "./SseEvent";
+
+/**
+ * The bound on one unfinished frame, 1_048_576 bytes (1 MiB) - a runaway frame fails.
+ * Used by: readEventStream, which throws ApiError.parse() past it
+ */
+const MAX_SSE_FRAME_BYTES = 1_048_576;
+
+/**
+ * An SSE line terminator, CRLF, a lone CR or LF - the three endings the spec allows.
+ * Used by: readEventStream, which ends a line the moment one arrives
+ */
+const LINE_BREAK = /\r\n|\r|\n/g;
+
+/**
+ * The carriage return, CR - one that ends a chunk swallows the next chunk's leading LF.
+ * Used by: readEventStream, which tracks a CR split from its LF across chunks
+ */
+const CARRIAGE_RETURN = "\r";
+
+/**
+ * The line feed, LF - it ends a line and joins the lines of a multi-line data field.
+ * Used by: readEventStream for a split CRLF, and parseFrame to join data lines
+ */
+const LINE_FEED = "\n";
+
+/**
+ * The comment prefix, a colon - a line that starts with it is a keep-alive, not data.
+ * Used by: readEventStream, which discards a comment until its line ends
+ */
+const COMMENT_PREFIX = ":";
+
+/**
+ * ASCII decimal digits only, [0-9]+ - the spec ignores a retry field with any other.
+ * Used by: parseFrame, which reads a retry hint only when it matches
+ */
+const DECIMAL_DIGITS = /^[0-9]+$/;
+
+/**
+ * Purpose:
+ * Parses the stream's fields (`event`, `data`, `id`, `retry`) line by line as each terminator
+ * arrives, dispatches on the blank line that ends a frame and yields each message; a comment line
+ * is a keep-alive, discarded as it arrives until its line ends, so it is never buffered, counted
+ * or yielded. The caller's abort ends the generator without one more event.
+ *
+ * Parameters:
+ * - `body`: the response body, a byte stream that the reader decodes as UTF-8 and consumes once,
+ * - `signal`: the abort signal the caller owns; its abort cancels the pending read.
+ *
+ * Returns:
+ * An async generator of SseEvent values that completes at the end of the body or on abort.
+ *
+ * Errors:
+ * An abort completes the generator instead of throwing; a failed body transfer throws
+ * `ApiError.network()`; an unfinished frame over MAX_SSE_FRAME_BYTES throws `ApiError.parse()`
+ * and the stream reconnects, while a comment of any length never does; a malformed frame is
+ * skipped, never thrown.
+ *
+ * Side Effects:
+ * Consumes and locks the response body; cancels it on abort and when the generator returns or
+ * throws, and a cancel failure never masks the original error.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread; the stream's chunks are read asynchronously.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function* readEventStream(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): AsyncGenerator<SseEvent> {
+  const reader = body
+    .pipeThrough(new TextDecoderStream() as TransformStream<Uint8Array, string>)
+    .getReader();
+  const cancelRead = (): void => {
+    reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", cancelRead, { once: true });
+  const encoder = new TextEncoder();
+  let fields: string[] = [];
+  let frameBytes = 0;
+  let pending = "";
+  let pendingBytes = 0;
+  let inComment = false;
+  let skipLineFeed = false;
+  try {
+    while (!signal.aborted) {
+      const chunk = await readChunk(reader, signal);
+      if (chunk === undefined || signal.aborted) {
+        return;
+      }
+      if (chunk === "") {
+        continue;
+      }
+      const text: string = skipLineFeed && chunk.startsWith(LINE_FEED) ? chunk.slice(1) : chunk;
+      skipLineFeed = text.endsWith(CARRIAGE_RETURN);
+      let start = 0;
+      for (const match of text.matchAll(LINE_BREAK)) {
+        const piece = text.slice(start, match.index);
+        start = match.index + match[0].length;
+        if (inComment || (pending === "" && piece.startsWith(COMMENT_PREFIX))) {
+          inComment = false;
+          continue;
+        }
+        const line = pending + piece;
+        const lineBytes = pendingBytes + encoder.encode(piece).byteLength;
+        pending = "";
+        pendingBytes = 0;
+        if (line !== "") {
+          frameBytes += lineBytes + 1;
+          if (frameBytes > MAX_SSE_FRAME_BYTES) {
+            throw ApiError.parse();
+          }
+          fields.push(line);
+          continue;
+        }
+        const event = parseFrame(fields);
+        fields = [];
+        frameBytes = 0;
+        if (event !== undefined) {
+          if (signal.aborted) {
+            return;
+          }
+          yield event;
+        }
+      }
+      const rest = text.slice(start);
+      if (inComment || (pending === "" && rest.startsWith(COMMENT_PREFIX))) {
+        inComment = true;
+        continue;
+      }
+      pending += rest;
+      pendingBytes += encoder.encode(rest).byteLength;
+      if (frameBytes + pendingBytes > MAX_SSE_FRAME_BYTES) {
+        throw ApiError.parse();
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", cancelRead);
+    try {
+      await reader.cancel();
+    } catch {
+      // The reader's failure must never replace the error or the caller's abort.
+    }
+  }
+}
+
+/** Reads one decoded chunk: undefined at the end or after an abort, `network` if the body fails. */
+async function readChunk(
+  reader: ReadableStreamDefaultReader<string>,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    const result = await reader.read();
+    return result.done ? undefined : result.value;
+  } catch {
+    if (signal.aborted) {
+      return undefined;
+    }
+    throw ApiError.network();
+  }
+}
+
+/** Parses one dispatched frame's field lines; a frame without data is "retry" or undefined. */
+function parseFrame(lines: readonly string[]): SseEvent | undefined {
+  let event = "message";
+  let id: string | undefined;
+  let retryMs: number | undefined;
+  const data: string[] = [];
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const raw = colon === -1 ? "" : line.slice(colon + 1);
+    const value = raw.startsWith(" ") ? raw.slice(1) : raw;
+    switch (field) {
+      case "event":
+        event = value;
+        break;
+      case "data":
+        data.push(value);
+        break;
+      case "id":
+        id = value;
+        break;
+      case "retry": {
+        if (DECIMAL_DIGITS.test(value)) {
+          const parsed = Number(value);
+          if (Number.isSafeInteger(parsed)) {
+            retryMs = parsed;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (data.length === 0) {
+    return retryMs === undefined ? undefined : { kind: "retry", retryMs };
+  }
+  return {
+    kind: "message",
+    event,
+    data: data.join(LINE_FEED),
+    ...(id === undefined ? {} : { id }),
+    ...(retryMs === undefined ? {} : { retryMs }),
+  };
+}
+'''
+
+output_example_event = '''
+/*
+# Server-Sent Event Type
+Declares the dispatched server-sent event shape emitted by `readEventStream`. Kept in its own file
+so `readEventStream.ts` and `SseEvent.ts` each hold one primary export (L-148). It holds only the
+transport-level frame, a message or a retry hint; the stream hook parses a message's data into the
+generated event union, so no wire type and no parser lives in this one file.
+
+## Provides
+- `SseEvent`: one dispatched message frame or retry hint, the reader's yield type.
+
+## Architecture Layer: API Client (package)
+## Bounded Context: api-client
+## Team: AI Developer
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+/**
+ * Purpose:
+ * One parsed server-sent event: the message's event name, its joined data and the optional id
+ * and retry hint, or a retry-only frame; the reader yields exactly these two shapes and the stream
+ * hook switches on `kind`.
+ *
+ * Variants:
+ * - `{ kind: "message"; event; data; id?; retryMs? }`: one dispatched message; a comment-only
+ *   keep-alive is consumed by the reader and is never a variant,
+ * - `{ kind: "retry"; retryMs }`: a retry-only frame with no `data:` lines that updates the
+ *   consumer's reconnect delay without dispatching a message event.
+ *
+ * Unknown Handling:
+ * No generated union is parsed here: the caller switches on `kind`, updates its reconnect delay
+ * on `"retry"`, and parses `"message"` `data` into the generated union while keeping `unknown`.
+ *
+ * Rendering:
+ * Nothing renders an SseEvent directly: the caller switches on `kind` and parses a message's data
+ * by event name.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type SseEvent =
+  /** One dispatched message frame with its event name, joined data and optional hints. */
+  | {
+      /** The discriminator of a dispatched message, which the stream hook parses by event name. */
+      readonly kind: "message";
+      /** The frame's `event:` field, `message` when the server sent no event name at all. */
+      readonly event: string;
+      /** Every `data:` line of the frame joined with a newline, still undecoded JSON text. */
+      readonly data: string;
+      /** The frame's optional `id:` field, kept as the server sent it for the consumer. */
+      readonly id?: string;
+      /** The frame's optional `retry:` hint in milliseconds, parsed only from ASCII digits. */
+      readonly retryMs?: number;
+    }
+  /** A frame without data whose `retry:` hint only updates the consumer's reconnect delay. */
+  | {
+      /** The discriminator of a retry-only frame, which dispatches no message to the handler. */
+      readonly kind: "retry";
+      /** The server's reconnect delay hint in milliseconds, parsed only from ASCII digits. */
+      readonly retryMs: number;
+    };
+'''
+
+private_helper_example = '''
+
+/**
+ * The line feed, LF - it joins the lines of a multi-line data field into one value.
+ * Used by: parseFrame, which joins a dispatched frame's data lines with it
+ */
+const LINE_FEED = "\n";
+
+/**
+ * ASCII decimal digits only, [0-9]+ - the spec ignores a retry field with any other.
+ * Used by: parseFrame, which reads a retry hint only when it matches
+ */
+const DECIMAL_DIGITS = /^[0-9]+$/;
+
+/** Parses one dispatched frame's field lines; a frame without data is "retry" or undefined. */
+function parseFrame(lines: readonly string[]): SseEvent | undefined {
+  let event = "message";
+  let id: string | undefined;
+  let retryMs: number | undefined;
+  const data: string[] = [];
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const raw = colon === -1 ? "" : line.slice(colon + 1);
+    const value = raw.startsWith(" ") ? raw.slice(1) : raw;
+    switch (field) {
+      case "event":
+        event = value;
+        break;
+      case "data":
+        data.push(value);
+        break;
+      case "id":
+        id = value;
+        break;
+      case "retry": {
+        if (DECIMAL_DIGITS.test(value)) {
+          const parsed = Number(value);
+          if (Number.isSafeInteger(parsed)) {
+            retryMs = parsed;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (data.length === 0) {
+    return retryMs === undefined ? undefined : { kind: "retry", retryMs };
+  }
+  return {
+    kind: "message",
+    event,
+    data: data.join(LINE_FEED),
+    ...(id === undefined ? {} : { id }),
+    ...(retryMs === undefined ? {} : { retryMs }),
+  };
+}
+'''
+
+[quick_check]
+check = '''
+✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
+✅ One primary export `readEventStream`, named; the barrel re-exports `SseEvent` by name?
+✅ parseFrame is defined in this file; is a line ended at LF, CRLF or a lone CR as it arrives,
+   with a CR at a chunk's end suppressing the next chunk's leading LF?
+✅ Is each unfinished frame bounded at MAX_SSE_FRAME_BYTES, whatever the chunking, and does the
+   finally never mask the original error?
+✅ Does an abort cancel a pending read, and is the signal checked before every yield?
+✅ Does a failed body transfer surface as ApiError.network() rather than a raw error?
+✅ A multi-line data field joins with a newline; a comment line is not yielded?
+✅ The TSDoc sections of the element templates present, stakeholder include last?
+✅ No inline colour, size, duration, breakpoint or user-visible string?
+'''

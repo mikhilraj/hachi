@@ -1,0 +1,157 @@
+# ============================================================
+# DESIGN RULE: Surface lifecycle and the render thread
+# ============================================================
+# Applies to: android-presentation src/window/, the Kotlin DefaultGraphicsSession and GraphicsSurface
+# (graphics.md §4.3, §11.4-§11.5). Surface create/change/destroy, pause/resume and one HandlerThread.
+# Source: graphics.md §11.4, §11.5, §2.2; design-rules/android/native-library.toml.
+
+[metadata]
+rule_id = "surface-lifecycle"
+layer = "android"
+category = "lifecycle"
+severity = "error"
+applies_to = ["binding", "kotlin"]
+version = "1.0.0"
+
+[rule]
+name = "One render thread per session, one HandlerThread, and every native on it"
+description = """
+DefaultGraphicsSession owns one HandlerThread per session, the render thread. Every native but
+nativeApiVersion is called on it; the Rust side holds no thread, no runtime and no lock beyond the
+handle table's. Frames are driven by Choreographer.postFrameCallback on that thread and stop when
+nativeFrame reports idle; applyScene or play re-arms the callback. surfaceDestroyed posts to the
+render thread and waits on a latch, because the window must be released before the callback returns.
+The Kotlin side mirrors the table's events one for one.
+"""
+
+[lifecycle]
+surface_created = "SurfaceHolder.Callback.surfaceCreated posts nativeSurfaceCreated: the window is acquired, the VkSurfaceKHR and the swapchain are created"
+surface_changed = "surfaceChanged posts nativeSurfaceChanged(width, height): the swapchain is recreated with oldSwapchain and the current transform"
+surface_destroyed = "surfaceDestroyed posts nativeSurfaceDestroyed and waits on a latch: vkDeviceWaitIdle, swapchain and surface destroyed, window released, then the callback returns"
+pause = "lifecycle ON_STOP removes the Choreographer callback; no frames run, and the device and pipelines are kept"
+resume = "lifecycle ON_START re-arms one frame; an out-of-date swapchain is recreated on the next acquire"
+memory_pressure = "onTrimMemory posts nativeTrimMemory: the session's holder forwards onTrimMemory(level) to GraphicsSession.trimMemory(level), which posts it to the render thread; staging buffers and the pipeline cache's in-memory copy are freed"
+device_lost = "a DEVICE_LOST status runs one nativeDestroy/nativeCreate; a second loss sets Unsupported(DeviceLost) (device-loss.toml)"
+attach = "attach(holder) registers one holder at a time, under the lock close() takes: the attached holder again is a no-op, another before detach() is an IllegalStateException, and each attach() registers a callback of its own, bound to its holder and a fresh registration number, which acts only while that registration is the attached one (both checked under that lock), so a late surfaceCreated, surfaceChanged or surfaceDestroyed of an earlier registration, a detached holder's or the same holder's before a detach and reattach, never takes, resizes or releases its replacement's surface"
+detach = "a permanent release (GraphicsSurface's AndroidView.onRelease) calls the session's idempotent close(), which posts nativeDestroy: everything is dropped, the render thread quits and the pipeline cache is written to cacheDir; a transient surfaceDestroyed releases only the surface"
+
+[threading]
+one_thread = "one HandlerThread per session, named {project}_graphics_render; no second render thread and no thread pool"
+handler = "the thread's Handler posts every native call; a caller on another thread posts and waits, never calls natively"
+loop = "Choreographer.postFrameCallback drives nativeFrame; the callback is re-armed only after a non-idle status"
+idle = "on an idle status the callback is not re-armed; applyScene or play re-arms it (D8)"
+latch = "surfaceDestroyed waits on a CountDownLatch, and every close() caller off the render thread (a second, concurrent one included) waits on the one teardown latch, so the caller returns only after the native call finished; on the render thread close() tears down inline and never waits on itself, and the teardown is claimed apart from the close request, so a render-thread close() runs a teardown an off-thread close() queued but has not run, returns only after nativeDestroy, and leaves the queued one a no-op"
+readiness = "a frame runs, and play() or a re-arm schedules one, only on an attached surface that nativeSurfaceChanged resized without error; any surface loss, release or device recreation clears that readiness until the surface is attached and resized again"
+generation = "each surfaceCreated starts a new surface generation and surfaceDestroyed, detach or close clears it before the release is posted; the clearing and every native acquisition's generation check plus nativeSurfaceCreated hold one lock, so a generation being torn down is never acquired, and the release is posted and waited for outside that lock; a queued surface or device recovery reattaches only the generation it was queued for, and only while it is still live"
+no_rust_thread = "The Rust side spawns no thread and starts no runtime; it asserts the calling thread in a debug build"
+
+[ordering]
+serial = "create before surfaceCreated before changed/frame; destroy after the last frame; the session rejects a call out of order with INVALID_HANDLE or a state error"
+reentrancy = "a native never calls back into Kotlin; a status is returned and the Kotlin side acts"
+close = "close() is idempotent: a second call waits for the same teardown and changes nothing more, a call after close is INVALID_HANDLE, and attach() after close began registers no callback (it and close() share one lock)"
+
+[enforcement]
+android_test = "the emulator suite runs 50 create/resize/destroy cycles, rotation, pause/resume and a detach (§15.3)"
+jvm_test = "the state machine is tested with a fake native layer, an out-of-order call, a double and a concurrent close, a late attach, play() after a failed rebuild and a recovery racing surfaceDestroyed"
+check = "cargo xtask check and Kotlin lint/tests reject a second HandlerThread per session, and a Rust debug build asserts the calling render thread on every registered native"
+
+[quick_check]
+check = """
+- Is there exactly one HandlerThread per session, with every native on it?
+- Is the Choreographer callback re-armed only after a non-idle frame?
+- Does surfaceDestroyed wait on a latch until the window is released?
+- Does a pause remove the callback and keep the device?
+- Is close() idempotent, does every off-render caller wait for the teardown, and is a call after
+  close INVALID_HANDLE?
+- Does a frame run only on an attached, resized surface, and does recovery reattach only a live one?
+- Is one holder attached at a time, with a callback per attach(), and does a late callback of an
+  earlier registration (a detached holder's, or the same holder's before a reattach) change
+  nothing?
+"""
+
+[example]
+code = '''
+private val renderThread = HandlerThread("{project}_graphics_render").apply { start() }
+private val handler = Handler(renderThread.looper)
+
+// One callback per attach(), bound to its holder and registration number: it acts only while that
+// registration is the attached one, so a late callback of an earlier registration (a detached
+// holder's, or this holder's before a detach and reattach) never reaches the surface of the
+// registration that replaced it.
+private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHolder.Callback {
+    // Called under surfaceLock: this registration is the attached one, and for its holder.
+    private fun current(holder: SurfaceHolder): Boolean =
+        holder === owner && surface === owner && registration == number
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val generation = synchronized(surfaceLock) {
+            if (!current(holder)) return
+            surfaceGenerations.incrementAndGet().also { liveSurface = it }
+        }
+        post {
+            if (handle == 0L) return@post
+            val status = acquireSurface(holder, generation) ?: return@post
+            if (handleStatus(status)) surfaceAttached = true
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val generation = synchronized(surfaceLock) {
+            if (!current(holder)) return
+            liveSurface
+        }
+        post {
+            if (generation == 0 || generation != liveSurface) return@post // a stale size
+            surfaceWidth = width
+            surfaceHeight = height
+            resizeSurface() // renderReady only once nativeSurfaceChanged succeeded; then re-armed
+        }
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        // Invalidated under the lock every acquisition holds, before the release is posted: one
+        // already holding it finishes first and the release undoes it; no later one starts.
+        synchronized(surfaceLock) {
+            if (!current(holder)) return
+            liveSurface = 0
+        }
+        postAndWait { // waited for outside the lock, so the render thread can take it meanwhile
+            frameArmed = false
+            renderReady = false
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
+            surfaceWidth = 0
+            surfaceHeight = 0
+            if (handle != 0L && surfaceAttached) {
+                surfaceAttached = false
+                handleStatus(NativeGraphics.nativeSurfaceDestroyed(handle))
+            }
+        }
+    }
+}
+
+// The one native acquisition: the generation check and nativeSurfaceCreated hold surfaceLock, so an
+// invalidated generation is never acquired; the caller handles the status outside the lock.
+private fun acquireSurface(holder: SurfaceHolder, generation: Int): Int? {
+    synchronized(surfaceLock) {
+        if (generation == 0 || generation != liveSurface || !holder.surface.isValid) return null
+        return NativeGraphics.nativeSurfaceCreated(handle, holder.surface)
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §11.4, §11.5 and §11.2",
+  "design-rules/android/session-table.toml",
+  "design-rules/android/native-library.toml",
+]
+do = [
+  "post every native call to the session's one render thread",
+  "wait on a latch in surfaceDestroyed",
+  "re-arm the Choreographer callback only after a non-idle frame",
+]
+never = [
+  "call a native from the main thread or a second thread",
+  "keep requesting frames while idle",
+  "spawn a Rust thread or store a Kotlin callback in Rust",
+]

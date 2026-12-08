@@ -1,0 +1,1199 @@
+# ============================================================
+# CODE STRUCTURE: testing / fake_core
+# ============================================================
+# The tests/support doubles: FakeCore (scripted CorePort responses, recorded calls, emit(event)),
+# FakeKeyStore, FakeNotifier, FakeStartup and FakeSingleInstance; no mocking library.
+# Source: desktop.md section 2 and section 7.3; folder-structures/workspace.toml;
+# design-rules/_cross_cutting/testing/testing-strategy.toml.
+# Depth reference: stack/rust-sdk/design-rules/_cross_cutting/testing/testing-strategy.toml (section 8).
+
+[metadata]
+category = "fake_core"
+layer = "testing"
+rust_type = "struct"
+description = """
+The one test-support package at desktop/tests/support/. FakeCore implements CorePort from a script:
+it returns a recorded outcome or a CoreError, records every call in order and can emit an event
+through the sink; its first shutdown drains every tracked pending id, emitting one SHUT_DOWN
+OperationFailed per id after releasing its lock, and every later operational call answers SHUT_DOWN.
+FakeKeyStore returns a fixed 32-byte key or KeyringUnavailable; FakeNotifier records title, body
+and route, can answer NotificationRefused and hands out queued activation routes once each, in
+order; FakeStartup starts disabled and records the three calls; FakeSingleInstance reports the
+first or second role, queues forwarded launches and records release; TempDirs claims a fresh root
+it alone created (create_dir, retried on AlreadyExists) and only then creates the data,
+cache, log and config directories and reports a creation failure. They are hand-written,
+deterministic, offline and never touch the real keyring, a notification service or an autostart
+entry.
+"""
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+line_length = 100
+comment_style = "multi_line_block"  # the fake structs and impls take /* */; fields take /// (comment-conventions/formatting.toml [usage])
+fields_before_methods = true
+private_after_public = false
+test_code = "a #[cfg(test)] module and a tests/ file open with a //! title; item comments are the written ones, not the full template"
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+file = "desktop/tests/support/{fake_core,fake_tray_port,fake_key_store,fake_notifier,fake_startup,fake_single_instance}.rs"
+name_pattern = "Fake{Port}"
+companion = "the one tests/main.rs program and its TempDirs helper"
+mutability = "scripted; a test sets the next answer before it calls"
+package = "desktop/tests: package {project}-desktop-tests, one [[test]] name = \"contract\" at main.rs"
+no_mock = "no mockall, mockito or other mocking library; the doubles are hand-written"
+
+[derives]
+standard = []
+serde = []
+custom = []
+note = "FakeCore does not derive Debug or Clone (it holds Mutex<VecDeque<Answer>> and Mutex<Option<Arc<dyn EventSink>>>); callers share one Arc<FakeCore> between the test and AppState"
+
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub(crate) accessor"
+
+[[fields.common]]
+name = "script"
+type = "Mutex<VecDeque<Answer>>"
+description = "FakeCore's queued answers; one per expected call, in order"
+
+[[fields.common]]
+name = "calls"
+type = "Mutex<Vec<Call>>"
+description = "FakeCore's recorded calls; the test asserts order and count"
+
+[[fields.common]]
+name = "sink"
+type = "Mutex<Option<Arc<dyn EventSink>>>"
+description = "The event sink the app installed; emit(event) goes through it"
+
+[[fields.common]]
+name = "pending"
+type = "Mutex<HashSet<CoreCorrelationId>>"
+description = "Unresolved correlation ids tracked by FakeCore; register_pending inserts (refused once shutdown latched, checked under this lock), emit(OperationCompleted | OperationFailed) removes and the first shutdown, latching under this lock, drains them all, each with a SHUT_DOWN OperationFailed"
+
+[[fields.common]]
+name = "shut_down"
+type = "AtomicBool"
+description = "FakeCore's shutdown latch: the first shutdown sets it and is the only one recorded; every later operational call answers SHUT_DOWN without consuming the script"
+
+[[fields.common]]
+name = "activations"
+type = "Mutex<VecDeque<String>>"
+description = "FakeNotifier's queued activation routes; on_activated pops the oldest, so each route is returned once and an empty queue answers None"
+
+[[fields.common]]
+name = "key"
+type = "[u8; 32]"
+description = "FakeKeyStore's fixed key; the test asserts the caller zeroizes and never logs it"
+
+[[fields.common]]
+name = "next"
+type = "Mutex<VecDeque<ForwardedLaunch>>"
+description = "FakeSingleInstance's queued forwarded launches; next() pops one"
+
+[[fields.common]]
+name = "first"
+type = "bool"
+description = "FakeSingleInstance's role: true for the first launch, false for a second one"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "scripted"
+constructor_pattern = "given a list of answers"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "scripted"
+visibility = "pub"
+signature = "pub fn scripted(answers: Vec<Answer>) -> Arc<Self>"
+description = "Builds the fake with one queued answer per expected call"
+
+[[methods.common]]
+name = "set_sink"
+visibility = "pub"
+signature = "pub fn set_sink(&self, sink: Arc<dyn EventSink>)"
+description = "Installs a recording or app EventSink so FakeCore::emit delivers domain CoreEvents in tests"
+
+[[methods.common]]
+name = "emit"
+visibility = "pub"
+signature = "pub fn emit(&self, event: CoreEvent)"
+description = "Sends one domain CoreEvent through the EventSink installed in tests, cloned out of its lock first so the sink may replace itself; drives a completion without a core"
+
+[[methods.common]]
+name = "calls"
+visibility = "pub"
+signature = "pub fn calls(&self) -> Vec<Call>"
+description = "Returns the recorded calls in order; the test asserts the sequence"
+
+[[methods.common]]
+name = "register_pending"
+visibility = "pub"
+signature = "pub fn register_pending(&self, id: CoreCorrelationId)"
+description = "Records an in-flight correlation id so pending_is_empty() returns false until a matching completion or failure event is emitted; after shutdown latched (read under the pending lock) the id is refused and answered with one SHUT_DOWN OperationFailed, like a verb that registers after PendingMap::close"
+
+[[methods.common]]
+name = "pending_is_empty"
+visibility = "pub"
+signature = "pub fn pending_is_empty(&self) -> bool"
+description = "Returns whether FakeCore's tracked pending correlation-id set is empty after completions, failures or the first shutdown"
+
+[[methods.common]]
+name = "queue_launch"
+visibility = "pub"
+signature = "pub fn queue_launch(&self, launch: ForwardedLaunch)"
+description = "FakeSingleInstance returns one launch from next(), simulating a second launch"
+
+[[methods.common]]
+name = "queue_activation"
+visibility = "pub"
+signature = "pub fn queue_activation(&self, route: impl Into<String>)"
+description = "FakeNotifier queues one activation route; on_activated returns each queued route once, in order, then None"
+
+[[methods.common]]
+name = "TempDirs::new"
+visibility = "pub"
+signature = "pub fn new() -> std::io::Result<TempDirs>"
+description = "Claims a fresh temp root with create_dir, retrying the next name on AlreadyExists, builds the cleanup guard only after that exclusive creation succeeds, then creates the data, cache, log and config directories, returning the first creation failure; paths() builds the Paths value and Drop removes only the root it created"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "constructed by a test and injected as Arc<dyn CorePort> into AppState"
+note = """
+Each test builds the fake it needs and passes it to AppState; no test constructs a real CabiCore,
+opens the real keyring, shows a notification or installs an autostart entry. TempDirs gives each
+test its own data, cache, log and config directory (created by TempDirs::new under a root it
+alone created, returning any creation failure) and removes that root on drop, never a directory it
+did not create.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# tests/ is outside the shipping crate; it imports shell_domain and shared_platform_domain,
+# never tauri, a real OS adapter or a network client.
+[imports]
+std = [
+    "std::collections::{HashSet, VecDeque}",
+    "std::path::{Path, PathBuf}",
+    "std::sync::atomic::{AtomicBool, AtomicU64, Ordering}",
+    "std::sync::{Arc, Mutex}",
+]
+external = [
+    "shared_platform_domain::{ForwardedLaunch, KeyStore, Notice, Notifier, Paths, PlatformError, SingleInstance, Startup}",
+    "shell_domain::port::{BoxFuture, CancelHoldInput, CancelHoldOutcome, CoreCorrelationId, CoreError, CoreEvent, CorePort, DecideApprovalInput, DecideApprovalOutcome, DrainOutcome, EventSink, FineListOutcome, GetLoanInput, HoldListInput, HoldListOutcome, LoanListInput, LoanListOutcome, LoanSummaryOutcome, LogExportOutcome, LoginInput, LoginOutcome, PayFineInput, PayFineOutcome, PlaceHoldInput, PlaceHoldOutcome, ProfileOutcome, SessionOutcome, SignOutOutcome, TrayError, TrayLabels, TrayPort, UpdateProfileInput, VerifyOtpInput}",
+]
+crate = []
+
+[imports.rules]
+scope = "the one test package {project}-desktop-tests; tests/support/ is a module of it"
+cross_layer = "shell_domain::port for domain ports and outcomes; never imports ipc::commands or tauri (S-66)"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+no_tauri = "a fake names no tauri type; the app's EventSink implementation is the only adapter"
+no_real_os = "no test imports shared_platform_infrastructure's real adapters; the fakes implement the port"
+offline = "a fake never opens a socket, never sleeps and never reads a fixture from the network"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+rule_ref = "design-rules/_cross_cutting/testing/testing-strategy.toml"
+use_comment_structure = false
+note = "the test doubles have no comment-structure template of their own; test code is exempt from the item templates but a tests/ file still opens with a //! title (comment-conventions/formatting.toml [test_code])"
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/testing/testing-strategy.toml",
+    ".code-generation-config/stack/desktop/design-rules/core/_core_layer_rules.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''
+// desktop/tests/support/fake_core.rs
+//
+// The one CorePort double. It answers from a script, records every call and can emit an event
+// through the sink the app installed. A test never builds a real CabiCore.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use shared_platform_domain::{
+    ForwardedLaunch, KeyStore, Notice, Notifier, Paths, PlatformError, SingleInstance, Startup,
+};
+use shell_domain::port::{
+    BoxFuture, CancelHoldInput, CancelHoldOutcome, CoreCorrelationId, CoreError, CoreEvent,
+    CorePort, DecideApprovalInput, DecideApprovalOutcome, DrainOutcome, EventSink,
+    FineListOutcome, GetLoanInput, HoldListInput, HoldListOutcome, LoanListInput, LoanListOutcome,
+    LoanSummaryOutcome, LogExportOutcome, LoginInput, LoginOutcome, PayFineInput, PayFineOutcome,
+    PlaceHoldInput, PlaceHoldOutcome, ProfileOutcome, SessionOutcome, SignOutOutcome, TrayError,
+    TrayLabels, TrayPort, UpdateProfileInput, VerifyOtpInput,
+};
+
+/// The registry code FakeCore answers after its shutdown latched, as the real core does.
+const SHUT_DOWN_CODE: &str = "SHUT_DOWN";
+
+/// One scripted answer; the test queues one per expected call.
+#[derive(Debug)]
+pub enum Answer {
+    /// A successful list read.
+    Loans(LoanListOutcome),
+
+    /// A successful one-row read.
+    Summary(LoanSummaryOutcome),
+
+    /// A completed approval decision.
+    DecideApproval(DecideApprovalOutcome),
+
+    /// A completed sign-in step.
+    Login(LoginOutcome),
+
+    /// A completed one-time-code check.
+    Session(SessionOutcome),
+
+    /// A completed hold request.
+    PlaceHold(PlaceHoldOutcome),
+
+    /// A completed fine payment.
+    PayFine(PayFineOutcome),
+
+    /// A completed sign-out.
+    SignOut(SignOutOutcome),
+
+    /// A successful hold page read.
+    Holds(HoldListOutcome),
+
+    /// A completed hold cancellation.
+    CancelHold(CancelHoldOutcome),
+
+    /// A successful outstanding-fines read.
+    Fines(FineListOutcome),
+
+    /// A profile read or update.
+    Profile(ProfileOutcome),
+
+    /// A successful redacted log export.
+    Logs(LogExportOutcome),
+
+    /// A typed failure the command maps.
+    Error(CoreError),
+}
+
+/// One recorded call; the test asserts the sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    /// list_loans was called with this page bound.
+    ListLoans(u16),
+
+    /// get_loan was called with this loan id.
+    GetLoan(String),
+
+    /// decide_approval was called with this approval id and decision.
+    DecideApproval(String, String),
+
+    /// login was called with this phone number.
+    Login(String),
+
+    /// verify_otp was called with this phone number and code.
+    VerifyOtp(String, String),
+
+    /// place_hold was called with this loan id.
+    PlaceHold(String),
+
+    /// pay_fine was called with this fine id.
+    PayFine(String),
+
+    /// sign_out was called.
+    SignOut,
+
+    /// list_holds was called with this page bound.
+    ListHolds(u16),
+
+    /// cancel_hold was called with this hold id.
+    CancelHold(String),
+
+    /// list_fines was called.
+    ListFines,
+
+    /// get_profile was called.
+    GetProfile,
+
+    /// update_profile was called with this display name.
+    UpdateProfile(String),
+
+    /// export_logs was called.
+    ExportLogs,
+
+    /// shutdown was called; recorded once, however often it is called.
+    Shutdown,
+}
+
+/*
+Purpose: FakeCore is the one test double for CorePort. It is scripted: the test queues one Answer
+per expected call, the fake pops the next one and records the call. emit(event) sends a completion
+through the sink the app installed, so a test can prove the pump resolves the pending oneshot
+without a real core. It never sleeps, never opens a socket and never touches the real library.
+
+Responsibilities:
+- Answer each CorePort call from the script, in order
+- Record every call for the order assertion
+- Emit a completion through the installed EventSink
+- Refuse an unexpected call with a test panic
+- Latch shutdown once, failing every tracked pending id with SHUT_DOWN, and answer every later
+  operational call with SHUT_DOWN, like the real core
+
+Collaborators:
+- AppState, which holds it as Arc<dyn CorePort>
+- The app's EventSink, installed by the test
+- The one tests/main.rs contract program
+
+Invariants:
+- The script and the call log are behind Mutexes; no test shares them across threads without one
+- An empty script is a test bug, not a silent default
+- No answer reaches the network
+
+Thread Safety: FakeCore is Send + Sync; the Mutexes serialize the script, the log and the pending
+set, and the shutdown latch is set and read under the pending lock. The sink is cloned out of its
+Mutex before emit, so no test callback runs under a FakeCore lock.
+
+Error Handling: An empty script panics with a readable message; a scripted Error answer is returned
+as CoreError, never panics.
+
+Performance Considerations: in-memory only; no I/O and no sleep.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct FakeCore {
+    /// The queued answers; one per expected call, in order.
+    script: Mutex<VecDeque<Answer>>,
+
+    /// The recorded calls; the test asserts order and count.
+    calls: Mutex<Vec<Call>>,
+
+    /// The event sink the app installed; emit goes through it.
+    sink: Mutex<Option<Arc<dyn EventSink>>>,
+
+    /// Unresolved correlation ids tracked for pending_is_empty() assertions.
+    pending: Mutex<HashSet<CoreCorrelationId>>,
+
+    /// Set by the first shutdown; later operational calls answer SHUT_DOWN.
+    shut_down: AtomicBool,
+}
+
+impl FakeCore {
+    /// Builds the fake with one queued answer per expected call.
+    pub fn scripted(answers: Vec<Answer>) -> Arc<Self> {
+        Arc::new(Self {
+            script: Mutex::new(answers.into()),
+            calls: Mutex::new(Vec::new()),
+            sink: Mutex::new(None),
+            pending: Mutex::new(HashSet::new()),
+            shut_down: AtomicBool::new(false),
+        })
+    }
+
+    /// Records the call and pops the next answer; an empty script is a test bug. After shutdown it
+    /// answers SHUT_DOWN and leaves the script untouched, as the real core refuses the call.
+    fn next(&self, call: Call) -> Answer {
+        self.calls.lock().expect("fake calls").push(call);
+        if self.shut_down.load(Ordering::SeqCst) {
+            return Answer::Error(CoreError::internal(SHUT_DOWN_CODE));
+        }
+        self.script
+            .lock()
+            .expect("fake script")
+            .pop_front()
+            .expect("FakeCore: no scripted answer")
+    }
+
+    /// True once shutdown() has latched.
+    pub fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
+    }
+
+    /// Installs the EventSink that emit() delivers domain CoreEvents through.
+    pub fn set_sink(&self, sink: Arc<dyn EventSink>) {
+        *self.sink.lock().expect("fake sink") = Some(sink);
+    }
+
+    /// Records an in-flight correlation id until a matching completion or failure event is emitted.
+    /// The shutdown latch is read under the pending lock: once shut down the id is refused and
+    /// answered with one SHUT_DOWN OperationFailed after the lock is released, like a verb that
+    /// registers after the real PendingMap::close.
+    pub fn register_pending(&self, id: CoreCorrelationId) {
+        {
+            let mut pending = self.pending.lock().expect("fake pending");
+            if !self.shut_down.load(Ordering::SeqCst) {
+                pending.insert(id);
+                return;
+            }
+        }
+        self.emit(CoreEvent::OperationFailed {
+            error: CoreError::internal(SHUT_DOWN_CODE).with_correlation(id.clone()),
+            correlation_id: id,
+        });
+    }
+
+    /// Sends one domain CoreEvent through the sink the app installed, resolving any tracked
+    /// pending id. The sink is cloned out of its lock first, so it runs with no FakeCore lock held
+    /// and may replace itself.
+    pub fn emit(&self, event: CoreEvent) {
+        match &event {
+            CoreEvent::OperationCompleted { correlation_id, .. }
+            | CoreEvent::OperationFailed { correlation_id, .. } => {
+                self.pending
+                    .lock()
+                    .expect("fake pending")
+                    .remove(correlation_id);
+            }
+            _ => {}
+        }
+        let sink = self.sink.lock().expect("fake sink").clone();
+        if let Some(sink) = sink {
+            sink.emit(event);
+        }
+    }
+
+    /// Returns the recorded calls in order.
+    pub fn calls(&self) -> Vec<Call> {
+        self.calls.lock().expect("fake calls").clone()
+    }
+
+    /// True when every tracked correlation id has resolved through emit().
+    pub fn pending_is_empty(&self) -> bool {
+        self.pending.lock().expect("fake pending").is_empty()
+    }
+}
+
+impl CorePort for FakeCore {
+    /// Returns a deterministic fake ABI version for tests.
+    fn expected_abi_version(&self) -> u32 {
+        1
+    }
+
+    /// The fake stands for a live, compatible core; IncompatibleCore covers the refusal.
+    fn compatibility(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Answers list_loans from the script; the command converts the outcome.
+    fn list_loans(
+        &self,
+        input: LoanListInput,
+    ) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::ListLoans(input.limit)) {
+                Answer::Loans(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers get_loan from the script; the command converts the one row.
+    fn get_loan(
+        &self,
+        input: GetLoanInput,
+    ) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::GetLoan(input.loan_id)) {
+                Answer::Summary(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers decide_approval from the script; a test can then emit the completion.
+    fn decide_approval(
+        &self,
+        input: DecideApprovalInput,
+    ) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::DecideApproval(input.approval_id, input.decision)) {
+                Answer::DecideApproval(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers login from the script; a test can then emit the completion.
+    fn login(&self, input: LoginInput) -> BoxFuture<'_, Result<LoginOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::Login(input.phone_number)) {
+                Answer::Login(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers verify_otp from the script; a test can then emit the completion.
+    fn verify_otp(
+        &self,
+        input: VerifyOtpInput,
+    ) -> BoxFuture<'_, Result<SessionOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::VerifyOtp(input.phone_number, input.otp)) {
+                Answer::Session(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers place_hold from the script; a test can then emit the completion.
+    fn place_hold(
+        &self,
+        input: PlaceHoldInput,
+    ) -> BoxFuture<'_, Result<PlaceHoldOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::PlaceHold(input.loan_id)) {
+                Answer::PlaceHold(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers pay_fine from the script; a test can then emit the completion.
+    fn pay_fine(&self, input: PayFineInput) -> BoxFuture<'_, Result<PayFineOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::PayFine(input.fine_id)) {
+                Answer::PayFine(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers sign_out from the script; a test can then emit the completion.
+    fn sign_out(&self) -> BoxFuture<'_, Result<SignOutOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::SignOut) {
+                Answer::SignOut(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers list_holds from the script; the command converts the page.
+    fn list_holds(
+        &self,
+        input: HoldListInput,
+    ) -> BoxFuture<'_, Result<HoldListOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::ListHolds(input.limit)) {
+                Answer::Holds(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers cancel_hold from the script.
+    fn cancel_hold(
+        &self,
+        input: CancelHoldInput,
+    ) -> BoxFuture<'_, Result<CancelHoldOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::CancelHold(input.hold_id)) {
+                Answer::CancelHold(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers list_fines from the script; the command converts the fines.
+    fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::ListFines) {
+                Answer::Fines(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers get_profile from the script.
+    fn get_profile(&self) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::GetProfile) {
+                Answer::Profile(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers update_profile from the script.
+    fn update_profile(
+        &self,
+        input: UpdateProfileInput,
+    ) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::UpdateProfile(input.display_name)) {
+                Answer::Profile(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Answers export_logs from the script; the command converts the records.
+    fn export_logs(&self) -> BoxFuture<'_, Result<LogExportOutcome, CoreError>> {
+        Box::pin(async move {
+            match self.next(Call::ExportLogs) {
+                Answer::Logs(outcome) => Ok(outcome),
+                Answer::Error(error) => Err(error),
+                _ => Err(CoreError::internal("INTERNAL")),
+            }
+        })
+    }
+
+    /// Latches shutdown under the pending lock, so no registration slips in after the drain: the
+    /// first call is recorded, drains every tracked pending id and, after releasing the lock,
+    /// emits one SHUT_DOWN OperationFailed per id (sorted, so the order is deterministic), like the
+    /// real adapter's PendingMap::close; every later call is a no-op and every later operational
+    /// call answers SHUT_DOWN.
+    fn shutdown(&self) -> DrainOutcome {
+        let mut drained: Vec<CoreCorrelationId> = {
+            let mut pending = self.pending.lock().expect("fake pending");
+            if self.shut_down.swap(true, Ordering::SeqCst) {
+                return DrainOutcome::Drained;
+            }
+            pending.drain().collect()
+        };
+        self.calls.lock().expect("fake calls").push(Call::Shutdown);
+        drained.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        for id in drained {
+            self.emit(CoreEvent::OperationFailed {
+                error: CoreError::internal(SHUT_DOWN_CODE).with_correlation(id.clone()),
+                correlation_id: id,
+            });
+        }
+        DrainOutcome::Drained
+    }
+}
+
+/*
+Purpose: FakeKeyStore is the one KeyStore double. It returns a fixed 32-byte key or
+KeyringUnavailable, records read, generate and delete, and never writes a file. A test asserts the
+caller zeroizes the key and never logs it.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct FakeKeyStore {
+    /// The fixed key every read returns.
+    key: [u8; 32],
+
+    /// Whether the fake reports a missing keyring.
+    unavailable: bool,
+
+    /// The recorded operations, in order.
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeKeyStore {
+    /// A working store with a fixed, obviously synthetic key.
+    pub fn with_key(key: [u8; 32]) -> Arc<Self> {
+        Arc::new(Self {
+            key,
+            unavailable: false,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A store that reports PlatformError::KeyringUnavailable.
+    pub fn unavailable() -> Arc<Self> {
+        Arc::new(Self {
+            key: [0u8; 32],
+            unavailable: true,
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Returns the recorded keyring calls in order.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("fake keyring calls").clone()
+    }
+}
+
+impl KeyStore for FakeKeyStore {
+    /// Returns the fixed key, or KeyringUnavailable when the fake was built that way.
+    fn read_or_generate(&self, _service: &str, _account: &str) -> Result<[u8; 32], PlatformError> {
+        self.calls
+            .lock()
+            .expect("fake keyring calls")
+            .push("read_or_generate".to_owned());
+        if self.unavailable {
+            return Err(PlatformError::KeyringUnavailable);
+        }
+        Ok(self.key)
+    }
+
+    /// Reads the fixed key; a missing entry is modeled by the unavailable fake.
+    fn read(&self, _service: &str, _account: &str) -> Result<Option<[u8; 32]>, PlatformError> {
+        self.calls
+            .lock()
+            .expect("fake keyring calls")
+            .push("read".to_owned());
+        if self.unavailable {
+            return Ok(None);
+        }
+        Ok(Some(self.key))
+    }
+
+    /// Generates the fixed key; no file and no OS CSPRNG is touched.
+    fn generate(&self, _service: &str, _account: &str) -> Result<[u8; 32], PlatformError> {
+        self.calls
+            .lock()
+            .expect("fake keyring calls")
+            .push("generate".to_owned());
+        if self.unavailable {
+            return Err(PlatformError::KeyringUnavailable);
+        }
+        Ok(self.key)
+    }
+
+    /// Records the delete; it never touches a real credential.
+    fn delete(&self, _service: &str, _account: &str) -> Result<(), PlatformError> {
+        self.calls
+            .lock()
+            .expect("fake keyring calls")
+            .push("delete".to_owned());
+        Ok(())
+    }
+}
+
+/*
+Purpose: FakeNotifier records title, body and route and can answer NotificationRefused. A test
+queues activation routes with queue_activation; on_activated returns each one once, oldest first,
+and None when the queue is empty, like an adapter that consumed the click. It never shows a real
+notification and never touches the OS service.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct FakeNotifier {
+    /// The recorded notifications, in order.
+    shown: Mutex<Vec<String>>,
+
+    /// Whether the fake answers NotificationRefused.
+    refused: bool,
+
+    /// The queued activation routes; on_activated pops the oldest.
+    activations: Mutex<VecDeque<String>>,
+}
+
+impl FakeNotifier {
+    /// A notifier that records every notice and never refuses.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            shown: Mutex::new(Vec::new()),
+            refused: false,
+            activations: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    /// A notifier that answers NotificationRefused on every call.
+    pub fn refusing() -> Arc<Self> {
+        Arc::new(Self {
+            shown: Mutex::new(Vec::new()),
+            refused: true,
+            activations: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    /// Queues one activation route, as a click on a shown notification would.
+    pub fn queue_activation(&self, route: impl Into<String>) {
+        self.activations
+            .lock()
+            .expect("fake activations")
+            .push_back(route.into());
+    }
+
+    /// Returns the recorded notifications (`title|body|route`) in order.
+    pub fn shown(&self) -> Vec<String> {
+        self.shown.lock().expect("fake notifications").clone()
+    }
+}
+
+impl Notifier for FakeNotifier {
+    /// Records title, body and route; a refusing fake answers NotificationRefused.
+    fn notify(&self, notice: &Notice) -> Result<(), PlatformError> {
+        if self.refused {
+            return Err(PlatformError::NotificationRefused);
+        }
+        self.shown
+            .lock()
+            .expect("fake notifications")
+            .push(format!("{}|{}|{}", notice.title, notice.body, notice.route));
+        Ok(())
+    }
+
+    /// Returns the oldest queued activation route once; None when no activation is waiting.
+    fn on_activated(&self) -> Result<Option<String>, PlatformError> {
+        Ok(self
+            .activations
+            .lock()
+            .expect("fake activations")
+            .pop_front())
+    }
+}
+
+/*
+Purpose: FakeStartup starts disabled and records enable, disable and is_enabled. It never writes a
+shortcut, a StartupTask or a .desktop entry.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct FakeStartup {
+    /// The recorded operations, in order.
+    calls: Mutex<Vec<String>>,
+
+    /// The current state; starts disabled.
+    enabled: Mutex<bool>,
+}
+
+impl FakeStartup {
+    /// A startup facade that starts disabled.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            enabled: Mutex::new(false),
+        })
+    }
+
+    /// Returns the recorded startup calls in order.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("fake startup calls").clone()
+    }
+
+    /// Returns the recorded enabled state for test assertions without recording a trait call.
+    pub fn is_enabled_snapshot(&self) -> bool {
+        *self.enabled.lock().expect("fake startup state")
+    }
+}
+
+impl Startup for FakeStartup {
+    /// Records enable and turns the fake on.
+    fn enable(&self) -> Result<(), PlatformError> {
+        self.calls
+            .lock()
+            .expect("fake startup calls")
+            .push("enable".to_owned());
+        *self.enabled.lock().expect("fake startup state") = true;
+        Ok(())
+    }
+
+    /// Records disable and turns the fake off.
+    fn disable(&self) -> Result<(), PlatformError> {
+        self.calls
+            .lock()
+            .expect("fake startup calls")
+            .push("disable".to_owned());
+        *self.enabled.lock().expect("fake startup state") = false;
+        Ok(())
+    }
+
+    /// Returns the recorded state; it creates no entry.
+    fn is_enabled(&self) -> Result<bool, PlatformError> {
+        self.calls
+            .lock()
+            .expect("fake startup calls")
+            .push("is_enabled".to_owned());
+        Ok(*self.enabled.lock().expect("fake startup state"))
+    }
+}
+
+/*
+Purpose: FakeSingleInstance reports the first or second role, queues forwarded launches and records
+release. It never creates a named mutex, a lock file or a local socket.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct FakeSingleInstance {
+    /// True for the first launch, false for a second one.
+    first: bool,
+
+    /// The queued forwarded launches; next() pops one.
+    next: Mutex<VecDeque<ForwardedLaunch>>,
+
+    /// The releases recorded by the Guard's Drop.
+    released: Mutex<bool>,
+}
+
+impl FakeSingleInstance {
+    /// A first-launch instance; the Guard may be built around it.
+    pub fn first() -> Arc<Self> {
+        Arc::new(Self {
+            first: true,
+            next: Mutex::new(VecDeque::new()),
+            released: Mutex::new(false),
+        })
+    }
+
+    /// A second-launch instance; it forwards and exits.
+    pub fn second() -> Arc<Self> {
+        Arc::new(Self {
+            first: false,
+            next: Mutex::new(VecDeque::new()),
+            released: Mutex::new(false),
+        })
+    }
+
+    /// Queues one launch for next() to return.
+    pub fn queue_launch(&self, launch: ForwardedLaunch) {
+        self.next
+            .lock()
+            .expect("fake single-instance launches")
+            .push_back(launch);
+    }
+
+    /// True once release() ran.
+    pub fn released(&self) -> bool {
+        *self.released.lock().expect("fake single-instance release")
+    }
+}
+
+impl SingleInstance for FakeSingleInstance {
+    fn next(&self) -> Result<Option<ForwardedLaunch>, PlatformError> {
+        Ok(self
+            .next
+            .lock()
+            .expect("fake single-instance launches")
+            .pop_front())
+    }
+
+    fn is_first(&self) -> Result<bool, PlatformError> {
+        Ok(self.first)
+    }
+
+    fn release(&self) -> Result<(), PlatformError> {
+        *self.released.lock().expect("fake single-instance release") = true;
+        Ok(())
+    }
+}
+
+/*
+Purpose: FakeTrayPort is the one TrayPort double so tests can construct shell_application::AppState
+and assert set_tray_labels without building a Tauri tray icon.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct FakeTrayPort {
+    /// Recorded tray labels applied in order.
+    applied: Mutex<Vec<TrayLabels>>,
+
+    /// Whether the fake reports TrayError::Unavailable.
+    unavailable: bool,
+}
+
+impl FakeTrayPort {
+    /// A working tray port that records applied labels.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            applied: Mutex::new(Vec::new()),
+            unavailable: false,
+        })
+    }
+
+    /// A tray port that reports TrayError::Unavailable.
+    pub fn unavailable() -> Arc<Self> {
+        Arc::new(Self {
+            applied: Mutex::new(Vec::new()),
+            unavailable: true,
+        })
+    }
+
+    /// Returns the labels applied so far, in order.
+    pub fn applied(&self) -> Vec<TrayLabels> {
+        self.applied.lock().expect("fake tray labels").clone()
+    }
+}
+
+impl TrayPort for FakeTrayPort {
+    fn set_labels(&self, labels: &TrayLabels) -> Result<(), TrayError> {
+        if self.unavailable {
+            return Err(TrayError::Unavailable);
+        }
+        self.applied
+            .lock()
+            .expect("fake tray labels")
+            .push(labels.clone());
+        Ok(())
+    }
+}
+
+/// A temp data, cache, log and config directory per test, removed on drop.
+pub struct TempDirs {
+    /// The one temp root the four directories live under.
+    root: PathBuf,
+}
+
+/// The four directory names TempDirs creates under its root.
+const TEMP_DIR_NAMES: [&str; 4] = ["data", "cache", "log", "config"];
+
+impl TempDirs {
+    /// Claims a fresh temp root that this call alone created (PID + atomic counter, so parallel
+    /// tests in the same process never collide): create_dir refuses a root that already exists and
+    /// the next name is tried, so Drop never removes a directory it did not create. The cleanup
+    /// guard exists only after that exclusive creation; the four directories follow, and the first
+    /// creation failure is returned, never swallowed.
+    pub fn new() -> std::io::Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let root = loop {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("desktop-test-{}-{seq}", std::process::id()));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                // The name already exists, so it is not this call's: try the next one.
+                Err(_) if candidate.symlink_metadata().is_ok() => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let dirs = Self { root };
+        for name in TEMP_DIR_NAMES {
+            std::fs::create_dir(dirs.root.join(name))?;
+        }
+        Ok(dirs)
+    }
+
+    /// The temp root the four directories live under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The data directory.
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join(TEMP_DIR_NAMES[0])
+    }
+
+    /// The cache directory.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.root.join(TEMP_DIR_NAMES[1])
+    }
+
+    /// The log directory.
+    pub fn log_dir(&self) -> PathBuf {
+        self.root.join(TEMP_DIR_NAMES[2])
+    }
+
+    /// The config directory.
+    pub fn config_dir(&self) -> PathBuf {
+        self.root.join(TEMP_DIR_NAMES[3])
+    }
+
+    /// The Paths value AppState takes, over the four created directories.
+    pub fn paths(&self) -> Paths {
+        Paths::new(
+            self.data_dir(),
+            self.cache_dir(),
+            self.log_dir(),
+            self.config_dir(),
+        )
+    }
+}
+
+impl Drop for TempDirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+- Does every test double stay deterministic, offline and hand-written?
+- Does FakeCore record every call and answer from its script in order, latch shutdown once (failing every tracked pending id with SHUT_DOWN after releasing its lock) and answer SHUT_DOWN afterwards?
+- Does FakeNotifier return each queued activation route once, in order, then None?
+- Does TempDirs::new claim its root with create_dir (retrying on AlreadyExists) before it builds the cleanup guard, create the four directories and return a creation failure?
+- Can the test emit a completion through the installed EventSink?
+- Does FakeKeyStore return a fixed key or KeyringUnavailable, with no file?
+- Does FakeStartup start disabled and record the three calls?
+- Does FakeSingleInstance report the role and record release without an OS primitive?
+- Does any test touch the real keyring, a real notification or a real autostart entry?
+"""

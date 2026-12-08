@@ -1,0 +1,819 @@
+[metadata]
+rule_id = "error-propagation"
+category = "error-handling"
+description = "How errors flow through Clean Architecture layers"
+
+[core_principles]
+errors_flow_outward = "Errors flow from inner layers to outer layers (domain → application → presentation); infrastructure feeds the domain port error back in"
+outer_wraps_inner = "Outer layers wrap inner layer errors with thiserror #[from], adding context"
+never_leak_internals = "Never leak infrastructure error details (sqlx, redis, reqwest errors or their messages) into domain or application types. Infrastructure maps them to the domain-owned port error and logs the detail via shared_observability_infrastructure."
+convert_at_boundaries = "Convert errors at layer boundaries: technical → RepositoryError in infrastructure, domain/port/validation → ApplicationError in application, ApplicationError → ApiError (HTTP) or CliError (command line) in presentation"
+chain_sources = "Wrap with #[from] (or #[source]) so source() walks the whole chain; an error's #[error] message describes its own layer and does not repeat the wrapped error's text"
+
+[error_flow_diagram]
+flow = """
+Domain crate  (crates/{module}/domain, lib {module}_domain)
+    {Aggregate}Error   - business rule violations (LoanError, HoldError, ...)
+    RepositoryError    - port error returned by repository traits: NotFound | Conflict | Unavailable
+        │                                   ▲
+        │                                   │ implements the repository trait; maps sqlx/redis/... errors
+        │                                   │ to RepositoryError and logs the detail (shared_observability_infrastructure)
+        │                         Infrastructure crate (crates/{module}/infrastructure)
+        ▼
+Application crate  (crates/{module}/application, lib {module}_application)
+    ApplicationError   - #[from] {Aggregate}Error, #[from] RepositoryError, #[from] ValidationError
+        │
+        ▼
+Presentation crate  (crates/{module}/presentation, lib {module}_presentation)
+    ApiError           - responses/errors/api_error.rs: HTTP 400 / 401 / 403 / 404 / 409 / 413 / 426 / 429 / 503 / 500, built with shared_web_presentation
+    CliError           - commands/errors/cli_error.rs: exit code 2 (usage, validation, not found, config) /
+                         1 (failed, unavailable, start-up, internal) / 130 (interrupted) / 0 (--help)
+"""
+
+[layer_by_layer]
+
+domain_to_application = """
+Domain errors propagate to the application layer:
+
+// crates/lending/domain/src/errors/loan_error.rs
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoanError {
+    #[error("item is not part of this loan")]
+    ItemNotFound,
+
+    #[error("Cannot modify loan in {status:?} status")]
+    InvalidStatus { status: LoanStatus },
+}
+
+impl Loan {
+    pub fn new(id: LoanId, account_id: UserId, items: Vec<LoanItem>, created_at: Timestamp)
+        -> Result<Self, LoanError>
+    {
+        if items.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+        // ...
+    }
+}
+
+// crates/lending/application/src/errors/application_error.rs
+use lending_domain::errors::{LoanError, RepositoryError};
+
+use crate::errors::ValidationError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("loan rule violated")]
+    Loan(#[from] LoanError),              // ← wraps the domain error
+
+    #[error("loan storage failed")]
+    Repository(#[from] RepositoryError),
+
+    #[error("invalid input")]
+    Validation(#[from] ValidationError),
+}
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    // ValidationError and LoanError auto-convert to ApplicationError::{Validation, Loan}
+    let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+    let id = LoanId::from_bytes(self.ids.new_id());
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+
+    Ok(loan.id())
+}
+
+✅ Domain error is wrapped
+✅ Application adds context
+✅ Automatic conversion with #[from]
+"""
+
+infrastructure_to_application = """
+The repository PORT and its error belong to the domain crate; infrastructure
+implements the port and maps technical failures into it.
+
+// crates/lending/domain/src/errors/repository_error.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFoundResource {
+    Loan,
+    Approval,
+    Receipt,
+    ReadingNote,
+    Plan,
+    Step,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    #[error("record not found")]
+    NotFound { resource: NotFoundResource },
+
+    #[error("record was changed or already exists")]
+    Conflict,
+
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+
+// crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+use std::future::Future;
+
+use shared_kernel_domain::UserId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::Loan;
+use crate::models::types::identifiers::LoanId;
+
+pub trait LoanRepository: Send + Sync {
+    fn save(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+    fn get_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Loan, RepositoryError>> + Send;
+}
+
+// crates/lending/infrastructure/src/repositories/loan_repository.rs
+use lending_domain::errors::{NotFoundResource, RepositoryError};
+use shared_observability_infrastructure::tracing;
+use shared_persistence_infrastructure::sqlx;
+
+use crate::constants::LOG_LOAN_REPOSITORY_FAILURE;
+
+/// The single place where sqlx errors become the port error; every call passes its operation
+/// (.map_err(|error| map_sqlx_error("save", error))).
+fn map_sqlx_error(operation: &'static str, error: sqlx::Error) -> RepositoryError {
+    let mapped = match &error {
+        sqlx::Error::RowNotFound => RepositoryError::NotFound { resource: NotFoundResource::Loan },
+        sqlx::Error::Database(db) if db.is_unique_violation() => RepositoryError::Conflict,
+        _ => RepositoryError::Unavailable,
+    };
+    // Only the operation and the mapped kind are logged: the driver's error text can carry
+    // database-provided values, so it is never a log field and never stored in the variant
+    tracing::error!(operation, error_kind = ?mapped, "{}", LOG_LOAN_REPOSITORY_FAILURE);
+    mapped
+}
+
+// Application wraps the port error with #[from] (ApplicationError::Repository above):
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+    let id = LoanId::from_bytes(self.ids.new_id());
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+
+    // RepositoryError auto-converts to ApplicationError::Repository (L-138 owner-scoped)
+    self.loans.save(cmd.owner_id, &loan).await?;
+
+    Ok(loan.id())
+}
+
+✅ Port error owned by the domain crate (one per module), free of technical text
+✅ Infrastructure maps and logs; application never sees sqlx/redis types
+✅ Automatic conversion with #[from]
+❌ No DomainError::Infrastructure(String), no DatabaseError(String) variant on RepositoryError
+"""
+
+application_to_presentation = """
+Application errors propagate to the presentation layer, which chooses the HTTP status and the
+registry code:
+
+// crates/lending/presentation/src/responses/errors/api_error.rs - e.g. the library example's
+// codes (stack/examples/library/product/contracts/error-codes.toml)
+use shared_api_application::constants::{
+    ERR_BACKEND_UNAVAILABLE, ERR_DECISION_UNAVAILABLE, ERR_INTERNAL, ERR_INVALID_LOAN_TRANSITION,
+    ERR_LOAN_PLAN_NOT_FOUND, ERR_LOAN_PLAN_STEP_NOT_FOUND, ERR_LOAN_RECORD_NOT_FOUND,
+    ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED, ERR_READING_NOTE_NOT_FOUND, ERR_RECEIPT_NOT_FOUND,
+    ERR_RENEWAL_REQUEST_NOT_FOUND, ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED,
+};
+use shared_api_application::dtos::ErrorCode;
+use shared_api_application::errors::TransitionError;
+use shared_api_presentation::responses::ApiResponse;
+use shared_web_presentation::axum::http::header::RETRY_AFTER;
+use shared_web_presentation::axum::http::{HeaderValue, StatusCode};
+use shared_web_presentation::axum::response::{IntoResponse, Response};
+use shared_web_presentation::axum::Json;
+use lending_application::errors::{
+    ApplicationError, NotFoundResource, RepositoryError, ValidationError,
+};
+
+// The one HTTP error type (responses/errors/api_error.rs); CliError (commands/errors/cli_error.rs)
+// is the one command-line error type. ErrorResponse { code, message, details } is only the JSON
+// error body inside ApiResponse, both the wire crate's (shared-api-presentation), never the error
+// type. A variant that can answer more than one code carries code: ErrorCode, an ERR_* constant of
+// the shared-api-domain registry; the backend never mints a code.
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("bad request: {message}")]
+    BadRequest { code: ErrorCode, message: String },
+
+    // VALIDATION_FAILED: one entry per rejected field (the single ValidationError { field,
+    // message })
+    #[error("validation failed")]
+    Validation(Vec<ValidationError>),
+
+    #[error("unauthorized")]
+    Unauthorized { code: ErrorCode },
+
+    #[error("forbidden")]
+    Forbidden { code: ErrorCode },
+
+    #[error("not found")]
+    NotFound { code: ErrorCode },
+
+    #[error("conflict")]
+    Conflict { code: ErrorCode },
+
+    // A body or part over its limit (the limit in bytes): PAYLOAD_TOO_LARGE
+    #[error("payload too large: the limit is {0} bytes")]
+    PayloadTooLarge(u64),
+
+    // Below HandshakeResponse's minimums: APP_UPDATE_REQUIRED / PROTOCOL_UNSUPPORTED (no version
+    // in the body)
+    #[error("upgrade required")]
+    UpgradeRequired { code: ErrorCode },
+
+    // RATE_LIMITED; into_response also sets Retry-After
+    #[error("too many requests")]
+    TooManyRequests { retry_after_s: u32 },
+
+    #[error("service unavailable")]
+    ServiceUnavailable { code: ErrorCode },
+
+    #[error("internal server error")]
+    InternalServerError,
+}
+
+impl From<ApplicationError> for ApiError {
+    fn from(err: ApplicationError) -> Self {
+        match err {
+            // Validation errors → 400 VALIDATION_FAILED with the field
+            ApplicationError::Validation(e) => ApiError::Validation(vec![e]),
+
+            // A use-case limit → 429 with the time left in the window
+            ApplicationError::RateLimited { retry_after_s } => ApiError::TooManyRequests {
+                retry_after_s,
+            },
+
+            // A wrong or spent OTP challenge → 401, never a disclosure of its state
+            ApplicationError::Unauthenticated => ApiError::Unauthorized {
+                code: ERR_UNAUTHENTICATED,
+            },
+
+            // Business rule violations → 409 for a refused status edge, 400 otherwise
+            ApplicationError::Transition(TransitionError::NotAllowed { .. }) => ApiError::Conflict {
+                code: ERR_INVALID_LOAN_TRANSITION,
+            },
+            ApplicationError::Loan(e) => ApiError::BadRequest {
+                code: ERR_VALIDATION_FAILED,
+                message: e.to_string(),
+            },
+
+            // Port errors → 404 / 409 / 503; never expose storage details. A repository
+            // conflict is a state conflict; idempotency_middleware.rs alone answers
+            // IDEMPOTENCY_CONFLICT, for the idempotency-key table.
+            ApplicationError::Repository(RepositoryError::NotFound { resource }) => {
+                ApiError::NotFound {
+                    code: match resource {
+                        NotFoundResource::Loan => ERR_LOAN_RECORD_NOT_FOUND,
+                        NotFoundResource::Approval => ERR_RENEWAL_REQUEST_NOT_FOUND,
+                        NotFoundResource::Receipt => ERR_RECEIPT_NOT_FOUND,
+                        NotFoundResource::ReadingNote => ERR_READING_NOTE_NOT_FOUND,
+                        NotFoundResource::Plan => ERR_LOAN_PLAN_NOT_FOUND,
+                        NotFoundResource::Step => ERR_LOAN_PLAN_STEP_NOT_FOUND,
+                    },
+                }
+            }
+            ApplicationError::Repository(RepositoryError::Conflict) => {
+                ApiError::Conflict { code: ERR_INVALID_LOAN_TRANSITION }
+            }
+            ApplicationError::Repository(RepositoryError::Unavailable) => {
+                ApiError::ServiceUnavailable {
+                    code: ERR_BACKEND_UNAVAILABLE,
+                }
+            }
+
+            // Every model-side failure → 503 DECISION_UNAVAILABLE, on every route
+            ApplicationError::Llm(_) => ApiError::ServiceUnavailable {
+                code: ERR_DECISION_UNAVAILABLE,
+            },
+
+            // Exhaustive: no wildcard `_ =>` arm; adding an ApplicationError variant fails
+            // compilation here until its HTTP mapping is explicitly chosen.
+            ApplicationError::LoanNotFound => ApiError::NotFound {
+                code: ERR_LOAN_RECORD_NOT_FOUND,
+            },
+        }
+    }
+}
+
+// Field errors collected by {Name}Request::into_command → one 400 listing every field
+impl From<Vec<ValidationError>> for ApiError {
+    fn from(errors: Vec<ValidationError>) -> Self {
+        ApiError::Validation(errors)
+    }
+}
+
+// A single field error (e.g. a malformed path id) → the same 400
+impl From<ValidationError> for ApiError {
+    fn from(error: ValidationError) -> Self {
+        ApiError::Validation(vec![error])
+    }
+}
+
+impl ApiError {
+    // The registry code every variant answers: the one it carries, or its fixed one
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            ApiError::BadRequest { code, .. }
+            | ApiError::Unauthorized { code }
+            | ApiError::Forbidden { code }
+            | ApiError::NotFound { code }
+            | ApiError::Conflict { code }
+            | ApiError::UpgradeRequired { code }
+            | ApiError::ServiceUnavailable { code } => *code,
+            ApiError::Validation(_) => ERR_VALIDATION_FAILED,
+            ApiError::PayloadTooLarge(_) => ERR_PAYLOAD_TOO_LARGE,
+            ApiError::TooManyRequests { .. } => ERR_RATE_LIMITED,
+            ApiError::InternalServerError => ERR_INTERNAL,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            ApiError::BadRequest { .. } | ApiError::Validation(_) => StatusCode::BAD_REQUEST,
+            ApiError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden { .. } => StatusCode::FORBIDDEN,
+            ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
+            ApiError::Conflict { .. } => StatusCode::CONFLICT,
+            ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::UpgradeRequired { .. } => StatusCode::UPGRADE_REQUIRED,
+            ApiError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+
+        // The body code is self.code(), a registry code, never the status text
+        let code = self.code().as_str().to_string();
+        let message = self.to_string();
+        let body = match &self {
+            ApiError::Validation(errors) => ApiResponse::<()>::error_with_details(
+                message,
+                code,
+                errors.iter().map(ToString::to_string).collect(),
+            ),
+            _ => ApiResponse::<()>::error(message, code),
+        };
+
+        let mut response = (status, Json(body)).into_response();
+        if let ApiError::TooManyRequests { retry_after_s } = self {
+            response.headers_mut().insert(RETRY_AFTER, HeaderValue::from(retry_after_s));
+        }
+        response
+    }
+}
+
+// crates/lending/presentation/src/endpoints/controllers/loan_controller.rs
+pub async fn create_loan(
+    State(state): State<LoanState>,
+    user: AuthenticatedUser,
+    body: Result<Json<CreateLoanRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
+    let Json(request) = body?;
+    let cmd = request.into_command(user.user_id())?;
+
+    // ApplicationError auto-converts to ApiError
+    let loan = state.create_loan.handle(cmd).await?;
+
+    Ok((StatusCode::CREATED, Json(ApiResponse::success(LoanResponse::from(loan)))))
+}
+
+✅ ApplicationError → HTTP status code and registry code, in the one From<ApplicationError> for ApiError
+✅ Validation (Vec<ValidationError> or ValidationError, incl. malformed ids) → 400 VALIDATION_FAILED
+✅ {Aggregate}Error → 400, or 409 with the app's refused-transition code for a refused status edge
+✅ NotFound → 404, a repository Conflict → 409 with the app's state-conflict code (a state conflict),
+   Unavailable → 503
+✅ IDEMPOTENCY_CONFLICT only from idempotency_middleware.rs (the idempotency-key table), never
+   an ApplicationError arm
+✅ Body over its limit → 413, below the version minimums → 426, rate limited → 429 with Retry-After
+✅ Every model-side failure → 503 DECISION_UNAVAILABLE; everything else → 500 without internal details
+✅ Every body code is code(), an ERR_* constant of the registry; no status text, no invented code
+✅ axum reached only through shared_web_presentation (owner crate); the ApiResponse/ErrorResponse body derives shared_serialization_presentation::Encode
+"""
+
+[never_flow_backward]
+
+infrastructure_cannot_see_domain_errors = """
+❌ WRONG: Infrastructure returning aggregate errors or technical errors
+
+// crates/lending/infrastructure/src/repositories/loan_repository.rs
+impl LoanRepository for PgLoanRepository {
+    // ❌ business error for a storage failure
+    async fn save(&self, loan: &Loan) -> Result<(), LoanError> {
+        // ...
+    }
+}
+
+impl PgLoanRepository {
+    pub async fn save_raw(&self, loan: &Loan) -> Result<(), sqlx::Error> {  // ❌ leaks sqlx upward
+        // ...
+    }
+}
+
+✅ CORRECT: Infrastructure returns the domain-owned port error
+
+impl LoanRepository for PgLoanRepository {
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {  // ✅ YES
+        let row = LoanRowMapper::to_row(loan);
+
+        sqlx::query("INSERT INTO loans (id, account_id, status) VALUES ($1, $2, $3)")
+            .bind(row.id)
+            .bind(shared_id_infrastructure::to_uuid(*owner.as_bytes()))
+            .bind(row.status)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+
+        Ok(())
+    }
+}
+
+// Application layer wraps both kinds:
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let loan = Loan::new(/* ... */)?;            // ← LoanError
+    self.loans.save(cmd.owner_id, &loan).await?; // ← RepositoryError (L-138)
+    Ok(loan.id())
+}
+"""
+
+domain_cannot_depend_on_application = """
+❌ WRONG: Domain depending on application errors
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+impl Loan {
+    pub fn new(/* ... */) -> Result<Self, ApplicationError> {  // ❌ NO!
+        // Domain cannot depend on application layer (lending-domain has no
+        // dependency on lending-application - this does not even compile)
+    }
+}
+
+✅ CORRECT: Domain has own errors
+
+impl Loan {
+    pub fn new(/* ... */) -> Result<Self, LoanError> {  // ✅ YES
+        // Domain uses domain errors
+    }
+}
+"""
+
+[error_conversion_patterns]
+
+using_from_trait = """
+Automatic conversion with #[from]:
+
+// The lending module's own ApplicationError (crates/lending/application/src/errors/
+// application_error.rs); the template's worked sample is the user module's enum.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("loan rule violated")]
+    Loan(#[from] LoanError),            // ← implements From<LoanError> and source()
+
+    #[error("loan storage failed")]
+    Repository(#[from] RepositoryError),  // ← implements From<RepositoryError> and source()
+}
+
+// Now ? converts automatically:
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    // ← auto-converts
+    let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;  // ← auto-converts
+    self.loans.save(cmd.owner_id, &loan).await?;               // ← auto-converts (L-138)
+    Ok(loan.id())
+}
+
+✅ Clean code with ?
+✅ Automatic conversion
+✅ Type-safe
+"""
+
+using_map_err = """
+Manual conversion with map_err when you need custom logic (NotFoundResource comes from the
+module's domain errors):
+
+pub async fn handle(&self, cmd: CancelLoanCommand) -> Result<(), ApplicationError> {
+    let mut loan = self.loans
+        .get_by_id(cmd.user_id, cmd.loan_id)
+        .await
+        .map_err(|e| match e {
+            RepositoryError::NotFound {
+                resource: NotFoundResource::Loan,
+            } => ApplicationError::LoanNotFound,
+            other => ApplicationError::Repository(other),
+        })?;
+
+    loan.cancel(None, self.clock.now())?;
+    self.loans.save(cmd.user_id, &loan).await?;
+    Ok(())
+}
+
+✅ Custom error conversion
+✅ Transform a generic port error into a specific application variant
+✅ Add context
+"""
+
+[context_preservation]
+
+preserve_error_chain = """
+Preserve the full error chain for debugging - a worked example across three layers.
+
+// 1. Domain error
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoanError {
+    #[error("loan item copies must be between 1 and 10000, got {0}")]
+    InvalidCopies(u32),
+}
+
+// 2. Application error wraps the aggregate error (#[from] = From impl + source).
+// This is the lending module's own enum (crates/lending/application/src/errors/
+// application_error.rs); the template's worked sample is the user module's.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplicationError {
+    #[error("loan rule violated")]
+    Loan(#[from] LoanError),
+}
+
+// 3. A struct error that carries context AND a source, using #[source]
+#[derive(Debug, thiserror::Error)]
+#[error("failed to import loan {line_number}")]
+pub struct ImportLineError {
+    pub line_number: usize,
+    #[source]
+    pub cause: ApplicationError,
+}
+
+// Walking the chain (e.g. when logging):
+use std::error::Error;
+
+fn chain(err: &dyn Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+// chain(&import_error) ==
+// "failed to import loan 7: loan rule violated: loan contact email is invalid: email is not in a
+// valid format"
+
+Rules:
+✅ Each #[error("...")] describes ONLY its own layer (no "{0}" of the wrapped error),
+   so the chain prints every message exactly once
+✅ #[from] when the wrapped error is the whole payload and ? should convert
+✅ #[source] when the error also carries its own context fields
+✅ #[error(transparent)] only for a pure pass-through wrapper that adds nothing
+"""
+
+adding_context = """
+Add context while propagating; in application handlers log through the injected
+shared_observability_domain::StructuredLogger port (implemented on tracing in
+shared_observability_infrastructure and wired by the composition root — application never
+imports shared_observability_infrastructure):
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())
+        .map_err(|e| {
+            self.logger.info("loan_rejected", &e.to_string());
+            ApplicationError::Loan(e)
+        })?;
+
+    self.loans.save(cmd.owner_id, &loan).await
+        .map_err(|e| {
+            self.logger.warn("loan_save_failed", &e.to_string());
+            ApplicationError::Repository(e)
+        })?;
+
+    Ok(loan.id())
+}
+
+✅ Logging at error site through shared_observability_domain::StructuredLogger
+✅ Additional context preserved
+✅ Original error wrapped
+"""
+
+[handling_multiple_error_sources]
+
+collecting_errors = """
+When every invalid field must be reported at once, collect Vec<ValidationError>
+(the single ValidationError shape) at the presentation boundary:
+
+// crates/lending/presentation/src/requests/create_loan_request.rs
+// (the wire body is book_id plus an optional note; presentation/requests.toml [example])
+use lending_application::errors::ValidationError;
+
+use crate::constants::{
+    FIELD_BOOK_ID, FIELD_NOTE, MAX_NOTE_LENGTH, MSG_INVALID_ID, MSG_NOTE_TOO_LONG,
+};
+
+// CreateLoanRequest is the transparent wrapper over the wire struct: its fields are self.0's
+impl CreateLoanRequest {
+    pub fn validation_errors(&self) -> Vec<ValidationError> {
+        let mut errors = Vec::new();
+        let wire = &self.0;
+
+        if shared_id_application::parse(&wire.book_id).is_err() {
+            errors.push(ValidationError::new(FIELD_BOOK_ID, MSG_INVALID_ID));
+        }
+
+        if wire
+            .note
+            .as_deref()
+            .is_some_and(|note| note.chars().count() > MAX_NOTE_LENGTH)
+        {
+            errors.push(ValidationError::new(FIELD_NOTE, MSG_NOTE_TOO_LONG));
+        }
+
+        errors
+    }
+}
+
+// ApiError turns the list into one 400 response (CliError: one error line per field, exit 2).
+// Application validators stay fail-fast and return a single ValidationError.
+
+✅ Collect all field errors
+✅ Return them together
+✅ Better user experience (see all errors at once)
+"""
+
+[recovery_strategies]
+
+retry_on_transient_errors = """
+Retry only port errors that are transient (RepositoryError::Unavailable). Backoff sleeps using
+tokio::time::sleep belong in an infrastructure adapter (or behind an injected shared_async_domain
+port); application code never imports shared_async_infrastructure or shared_observability_infrastructure:
+
+// crates/lending/infrastructure/src/adapters/retrying_loan_adapter.rs
+use shared_async_infrastructure::tokio;
+use shared_observability_infrastructure::tracing;
+use std::time::Duration;
+
+use crate::constants::LOG_LOAN_STORAGE_RETRY;
+
+pub async fn save_with_retry(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+    let mut attempts: u64 = 0;
+    loop {
+        match self.inner.save(owner, loan).await {
+            Ok(()) => return Ok(()),
+            Err(RepositoryError::Unavailable) if attempts < 3 => {
+                attempts += 1;
+                tracing::warn!(attempt = attempts, "{}", LOG_LOAN_STORAGE_RETRY);
+                tokio::time::sleep(Duration::from_millis(100 * 2u64.pow(attempts as u32))).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+✅ Retry transient failures (Unavailable) inside an infrastructure adapter
+✅ Don't retry NotFound/Conflict or domain errors (they won't succeed)
+✅ Exponential backoff
+✅ tokio reached through shared_async_infrastructure and tracing through shared_observability_infrastructure in infrastructure only
+"""
+
+fallback_on_non_critical_errors = """
+Use fallback for non-critical operations (logging through the injected
+shared_observability_domain::StructuredLogger port in application handlers):
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+    self.loans.save(cmd.owner_id, &loan).await?;
+
+    // Send notification - failure is acceptable
+    match self.notifications.loan_created(loan.id()).await {
+        Ok(()) => self.logger.info("notification_sent", "loan_created"),
+        Err(e) => self.logger.warn("notification_failed", &e.to_string()),
+        // ← Don't fail the entire operation
+    }
+
+    Ok(loan.id())
+}
+
+✅ Critical path succeeds even if notification fails
+✅ Non-critical errors logged through shared_observability_domain::StructuredLogger, not propagated
+"""
+
+[testing_error_propagation]
+
+test_error_conversion = """
+#[cfg(test)]
+mod tests {
+    use lending_domain::errors::{LoanError, RepositoryError};
+    use shared_async_infrastructure::tokio;
+
+    use super::*;
+
+    #[tokio::test(crate = "shared_async_infrastructure::tokio")]
+    async fn test_domain_error_converts_to_application_error() {
+        let handler = CreateLoanHandler::test_default();
+
+        // A well-formed extra item whose fine pushes the total over the domain's limit: the
+        // validator passes it and Loan::new refuses it
+        let mut cmd = CreateLoanCommand::test_valid();
+        cmd.items.push(LoanItemDto {
+            fine_amount_minor: 100_000_001,
+            ..LoanItemDto::test_valid()
+        });
+
+        match handler.handle(cmd).await {
+            Err(ApplicationError::Loan(LoanError::TotalExceedsLimit { .. })) => { /* expected */ }
+            other => panic!("Expected Loan(TotalExceedsLimit), got {other:?}"),
+        }
+    }
+
+    #[tokio::test(crate = "shared_async_infrastructure::tokio")]
+    async fn test_repository_error_converts_to_application_error() {
+        let handler = CreateLoanHandler::with_repository(
+            FailingLoanRepository::new(RepositoryError::Unavailable),
+        );
+
+        match handler.handle(CreateLoanCommand::test_valid()).await {
+            Err(ApplicationError::Repository(RepositoryError::Unavailable)) => { /* expected */ }
+            other => panic!("Expected Repository(Unavailable), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_source_chain_is_preserved() {
+        use std::error::Error;
+
+        let err = ApplicationError::from(LoanError::ItemNotFound);
+
+        assert_eq!(err.to_string(), "loan rule violated");
+        assert_eq!(err.source().unwrap().to_string(), "item is not part of this loan");
+    }
+}
+"""
+
+[best_practices]
+
+fail_fast = """
+✅ Fail fast - return errors immediately:
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    // Validate early (ValidationError -> ApplicationError::Validation)
+    CreateLoanValidator::validate(&cmd)?;
+
+    // Create domain object (may fail)
+    let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+
+    // Save (may fail; L-138 owner-scoped)
+    self.loans.save(cmd.owner_id, &loan).await?;
+
+    Ok(loan.id())
+}
+
+✅ Don't do unnecessary work after validation fails
+✅ Return errors immediately with ?
+"""
+
+never_suppress_errors = """
+❌ Don't suppress errors silently:
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)
+        .unwrap_or_else(|_| Loan::default());  // ❌ Suppresses error!
+
+    // ...
+}
+
+✅ Propagate or explicitly handle:
+
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;  // ✅ Propagate
+    // ...
+}
+"""
+
+[quick_checklist]
+checklist = """
+When propagating errors:
+□ Errors flow outward (domain → application → presentation)?
+□ Repository traits return the domain-owned RepositoryError { NotFound, Conflict, Unavailable }?
+□ Infrastructure maps sqlx/redis/... errors in one place and logs detail via shared_observability_infrastructure?
+□ No technical text in any domain or application variant?
+□ ApplicationError wraps {Aggregate}Error, RepositoryError, ValidationError with #[from]?
+□ Presentation maps ApplicationError to HTTP status (400/404/409/413/426/429/503/500) in ApiError and to exit codes (2/1/130) in CliError?
+□ Using ? for clean propagation?
+□ Messages describe their own layer; source() chain preserved?
+□ Logging errors once, at the boundary that handles them?
+□ NOT suppressing errors silently?
+□ Testing error conversion?
+"""

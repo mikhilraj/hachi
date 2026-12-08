@@ -1,0 +1,145 @@
+# ============================================================
+# CROSS-CUTTING RULE: Thread Safety and Re-entrancy
+# ============================================================
+# Applies to: ALL LAYERS (abi now; native deferred)
+# Source: c-lib §7.2 thread-safety, §4.1 handles/callbacks, §5.3 banned list.
+# The callback re-entrancy rule is _cross_target c-abi-contract [callbacks]'s (decided, L-22);
+# this file states the C-side obligations and cites the contract.
+
+[metadata]
+rule_id = "thread-safety"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Every handle is usable from any thread; callbacks run on sdk threads; no re-entry"
+description = """
+A `{c_prefix}_{object}_t` handle is internally synchronised: any thread may call any of its
+functions, and the library serialises them. Callbacks run on sdk threads, not on the calling
+thread, and the host must not assume otherwise. A call made on the delivering thread while
+one of its callbacks is executing is re-entry and is refused with
+`{C_PREFIX}_STATUS_CONFLICT`; there is no legal-inside-a-callback list. `set_callbacks` called
+from that thread answers `CONFLICT` before admission or the table changes; `_free` called from it
+closes admission, marks the handle for release and returns at once, and the library releases the
+handle once every admitted callback has returned. From any other thread `set_callbacks` and
+`_free` close callback admission and wait for the callbacks already admitted to return: that is
+what makes the host's `user_data` safe to retire. C holds no global mutable state; the only
+per-thread state is the thread-local error detail.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+# ============================================================
+# HOLDS
+# ============================================================
+
+[handle_thread_safety]
+any_thread = "Every handle function may be called from any thread; the library's internal synchronisation makes a concurrent call safe."
+no_thread_confinement = "There is no create-thread-only rule and no thread-local handle: a host that creates the core on one thread may use it on another."
+serialised = "Calls on one handle are serialised inside the library; the host does not need its own mutex around the handle."
+shutdown = "`shutdown` can be called from any thread and is idempotent (a repeat `shutdown` answers `{C_PREFIX}_STATUS_OK`); after it returns, every other status-returning call answers `{C_PREFIX}_STATUS_SHUT_DOWN`, and `_free` remains `void`."
+free = "`_free` closes callback admission and returns once every admitted callback has returned and none will start, with no timeout, except when it is called from a callback on the delivering thread."
+
+[callback_threads]
+delivery = "Callbacks run on sdk threads owned by the library, never on the thread that called `set_callbacks`."
+documented = "Every typedef's Doxygen block carries `@note Thread-safety:` naming the delivery thread."
+host_work = "The host does its work in the callback and returns promptly; it must not block the sdk thread."
+timeout = "Every request/response member returns within `CALLBACK_TIMEOUT_MS`; a late result is discarded by the library, but the late call is still in flight until it returns (patterns/callback-registration.toml)."
+another_thread = "A host that must call the sdk in response to a callback does so from another thread; a call on the delivering thread is re-entry."
+
+[reentrancy]
+rule = "A call on a handle from the delivering thread, while one of its callbacks is executing, is re-entry."
+refused = "It is refused with `{C_PREFIX}_STATUS_CONFLICT`; the call changes nothing."
+detection = "The library detects the delivering thread with a thread-local marker (shared-cabi-presentation); the host does not need to detect it."
+set_callbacks = "`{c_prefix}_core_set_callbacks` from the delivering thread answers `CONFLICT` before admission or the table changes; from any other thread it closes admission, waits for the previous table to drain and returns `OK` once the copy is published, or `UNAVAILABLE` on a drain timeout with the previous table still installed."
+free_from_callback = "`_free` is `void`: from the delivering thread it closes admission, marks the handle for release and returns at once; the library releases the handle once that callback and all other admitted callbacks return, and the host keeps `user_data` alive through the last callback return."
+after_free = "The host must not touch the handle after `_free`, from either thread."
+handle_free_functions = "`{c_prefix}_status_message`, `{c_prefix}_last_error_detail`, `{c_prefix}_buf_free`, `{c_prefix}_abi_version` and `{c_prefix}_id_to_string` touch no handle; they are not re-entry and may be called from a callback."
+null_table = "`set_callbacks` with a NULL table clears the table; the rule above applies unchanged."
+
+[quiescence]
+admission = "`set_callbacks` and `_free` close callback admission on the handle before they drain: no new callback starts while either waits (c-abi-contract.toml [handles] drain)."
+in_flight = "A callback is in flight from its admission until the host function actually returns. An expired request/response deadline does not end it: the library has stopped waiting for the reply, not for the call."
+registration_serialised = "Changes to a handle's callback registration are serialised per handle: one `set_callbacks` or `_free` works on it at a time. Once `_free` has started closing the handle, a concurrent `set_callbacks` can neither publish a table nor reopen admission (c-abi-contract.toml [handles] drain)."
+set_callbacks = "The replacement is published only after the previous table has drained. A drain timeout answers `UNAVAILABLE`, restores admission to the previous table and never uses the proposed members or `user_data`."
+free_external = "Called outside the delivering callback, `_free` waits for every admitted callback to return, with no timeout, and only then releases the handle and returns."
+three_waits = "The per-request deadline (`CALLBACK_TIMEOUT_MS`, one reply), the drain of `set_callbacks` (the library's drain timeout, a failure status on expiry) and the drain of an external `_free` (no timeout) are three different waits; the delivering-thread deferral is not a wait at all. No rule, template or doc line gives one of them another's bound."
+user_data = "`user_data` stays valid until a successful replacement, a successful clear or a completed `_free`; `shutdown` is not a drain and retires nothing."
+
+[global_state]
+rule = "C holds no global mutable state: no non-const file-scope variable and no function-static mutable variable."
+thread_local = "The only per-thread state is `{c_prefix}_last_error_detail`'s thread-local copy, overwritten by the next failing call on that thread."
+native = "Deferred native functions are reentrant: no static mutable state, no shared buffer, no lock."
+tests = "A test harness's per-executable failure counter is the one static in c/tests/support/, and each executable is single-threaded."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this call thread-safe and is it re-entry?"
+check = """
+✅ the handle is used from any thread; the library serialises the call
+✅ a callback runs on an sdk thread and returns promptly, before CALLBACK_TIMEOUT_MS
+✅ a call on the delivering thread is made from another thread instead
+✅ set_callbacks from the delivering thread answers CONFLICT and changes nothing
+✅ set_callbacks from another thread closes admission, drains, then publishes; a drain timeout changes nothing
+✅ _free from another thread returns only after every admitted callback has returned
+✅ _free from the delivering thread marks the handle and returns at once
+✅ the handle-free functions are called from a callback without re-entry
+✅ C has no mutable global and no mutable function-static
+❌ the host assumes the callback runs on its own thread
+❌ the host calls a handle function from inside its own callback
+❌ the host calls {c_prefix}_core_free and then touches the handle
+❌ the host retires user_data after shutdown, or after a failed set_callbacks, instead of after free
+❌ a doc line that bounds a drain by CALLBACK_TIMEOUT_MS
+❌ a native unit keeps a static buffer or a global lock (deferred)
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ any thread may start a run; the handle serialises the call. */
+static void *worker(void *arg) {
+    {c_prefix}_core_t *core = arg;
+    {c_prefix}_str_t goal = { .ptr = (const uint8_t *)text, .len = text_len };
+    {c_prefix}_id_t correlation = {0};
+    {c_prefix}_status_t status = {c_prefix}_core_start_run(core, goal, &correlation);
+    if (status != {C_PREFIX}_STATUS_OK) {
+        // report the failure; a MUST_USE status is never discarded
+        {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, status);
+    }
+    return NULL;
+}
+
+/* ✅ a callback that must call the sdk hands the work to another thread. */
+static void on_event(void *user_data, const {c_prefix}_agent_event_t *event) {
+    struct host *host = user_data;
+    if (event->kind == {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED) {
+        host->completed = event->correlation_id;   // copy, return, then work elsewhere
+    }
+}
+
+/* ✅ calling from a callback on the delivering thread is refused, not deadlocked. */
+static {c_prefix}_status_t read_screen(void *user_data, {c_prefix}_bytes_t *out_tree) {
+    struct host *host = user_data;
+    // ❌ {c_prefix}_core_run_status(host->core, &host->run_id, &status); -> CONFLICT
+    (void)host;
+    out_tree->ptr = (const uint8_t *)host->tree_json;
+    out_tree->len = host->tree_json_len;
+    return {C_PREFIX}_STATUS_OK;
+}
+
+/* ❌ a mutable global and a mutable function-static in C. */
+static int g_live_cores = 0;
+static int next_slot(void) { static int slot = 0; return slot++; }
+'''

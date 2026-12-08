@@ -1,0 +1,133 @@
+# ============================================================
+# CROSS-CUTTING RULE: Layer Dependencies
+# ============================================================
+# Applies to: ALL LAYERS
+
+[metadata]
+rule_id = "layer-dependencies"
+category = "cross-cutting"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "Layer Dependency Rule"
+description = "Dependencies must only point inward toward domain. Each layer is its own crate (crates/{module}/{layer}, package {module}-{layer}), so every allowed edge is a path dependency in that crate's Cargo.toml and every import uses the lib name (use {module}_{layer}::...)."
+
+# ============================================================
+# DEPENDENCY FLOW
+# ============================================================
+
+[dependency_flow]
+allowed = "presentation → application → domain ← infrastructure"
+forbidden = [
+    "domain → application",
+    "domain → infrastructure",
+    "domain → presentation",
+    "application → infrastructure",
+    "application → presentation",
+    "presentation → domain",
+    "presentation → infrastructure",
+    "infrastructure → presentation",
+]
+# Strict non-skipping 4-layer Hexagonal DDD (S-65):
+# - Every crate under crates/ is strictly enclosed in {domain, application, infrastructure, presentation}.
+# - Unused outer layers may be omitted ONLY in dependency order — never skip a middle layer.
+# - presentation depends strictly on application (and same-layer presentation), NEVER on domain or infrastructure.
+# - domain and application NEVER touch serde (shared-serialization-presentation / shared-serialization-infrastructure).
+# - Cross-module application → application is likewise forbidden by default
+#   (can_import_from = ["domain"] below). A tiny reviewed allowlist of sanctioned
+#   exceptions lives in the mechanical enforcer (`xtask/src/main.rs`,
+#   `SANCTIONED_APPLICATION_EDGES`). The rows are product data, in an override under
+#   `product/overrides/<target>/` (table `[sanctioned_edges]`). A new entry (illustration: fines-application → lending-application for one
+#   idempotent use case that no shared contract can serve) needs a reviewed, recorded
+#   sanction, not convenience.
+
+# ============================================================
+# RULES BY LAYER
+# ============================================================
+# Key schema (same as the per-layer rule files design-rules/{layer}/_{layer}_layer_rules.toml):
+#   allowed_external_crates  = third-party crates a layer may name directly: ["thiserror"] in EVERY layer
+#                              (third-party capabilities are gated strictly inside crates/shared/{capability}/infrastructure/,
+#                              HTTP framework inside crates/shared/web/presentation/, and serde/serde_json inside
+#                              contracts/crates/shared/serialization/{presentation,infrastructure}/; S-65)
+#   allowed_workspace_crates = first-party crates a layer may depend on (layer crates, contracts crates,
+#                              shared DDD modules and shared capability layer crates)
+# This follows the dependency firewall (dependencies/external-dependency-wrapping.toml): no raw
+# external crate other than thiserror appears outside its designated DDD capability layer crate.
+#
+# The seven contracts crates shared-kernel-domain, shared-serialization-presentation,
+# shared-serialization-infrastructure, shared-api-domain, shared-api-application,
+# shared-api-infrastructure and shared-api-presentation are path dependencies from ../contracts/,
+# declared once in the root Cargo.toml [workspace.dependencies]; member crates write
+# shared-kernel-domain.workspace = true, etc.
+# shared-api-domain is the read-only vocabulary for domain/application/infrastructure;
+# shared-api-application bridges shared-api-domain and shared-kernel-domain (and owns the pure
+# protocol constants) so presentation never skips directly to domain; shared-api-infrastructure
+# is the outbound wire codec for infrastructure adapters (crates/shared/llm/infrastructure only
+# in backend/; zero infrastructure -> presentation exceptions, S-66); shared-api-presentation is
+# the inbound wire crate for presentation crates.
+
+[domain]
+can_import_from = []  # no other layer
+cannot_import_from = ["application", "infrastructure", "presentation"]
+allowed_external_crates = ["thiserror"]  # std/core/alloc otherwise
+allowed_workspace_crates = ["shared-kernel-domain", "shared-api-domain", "shared-{module}-domain", "shared-{capability}-domain"]  # domain ports only; zero third-party crates beyond thiserror, never serde
+
+[application]
+can_import_from = ["domain"]
+cannot_import_from = ["infrastructure", "presentation"]
+allowed_external_crates = ["thiserror"]
+allowed_workspace_crates = ["{module}-domain", "shared-kernel-domain", "shared-api-domain", "shared-api-application", "shared-{module}-domain", "shared-{module}-application", "shared-{capability}-domain", "shared-{capability}-application"]  # domain ports + application bridges only; NEVER infrastructure crates, NEVER shared-web-presentation, NEVER shared-api-presentation, NEVER shared-serialization-* (domain/application never touch serde, S-65)
+
+[infrastructure]
+can_import_from = ["domain", "application"]
+cannot_import_from = ["presentation"]
+allowed_external_crates = ["thiserror"]
+allowed_workspace_crates = ["{module}-domain", "{module}-application", "shared-kernel-domain", "shared-api-domain", "shared-api-application", "shared-api-infrastructure", "shared-{module}-domain", "shared-{module}-application", "shared-{module}-infrastructure", "shared-{capability}-domain", "shared-{capability}-application", "shared-{capability}-infrastructure", "shared-serialization-infrastructure"]  # never any *-presentation crate (zero infrastructure -> presentation exceptions, S-66); shared-api-infrastructure only in crates/shared/llm/infrastructure
+
+[presentation]
+can_import_from = ["application"]
+cannot_import_from = ["domain", "infrastructure"]
+allowed_external_crates = ["thiserror"]
+allowed_workspace_crates = ["{module}-application", "shared-api-application", "shared-api-presentation", "shared-{module}-application", "shared-{module}-presentation", "shared-{capability}-application", "shared-web-presentation", "shared-serialization-presentation"]  # strict presentation -> application (+ same-layer presentation) ONLY: NEVER {module}-domain, shared-kernel-domain, shared-api-domain, shared-*-domain, shared-*-infrastructure or shared-serialization-infrastructure (S-65)
+
+# ============================================================
+# ZERO INFRASTRUCTURE -> PRESENTATION EXCEPTIONS (S-66)
+# ============================================================
+
+[named_exceptions]
+note = "NONE (S-66). Infrastructure NEVER imports shared-api-presentation or any *-presentation crate. crates/shared/llm/infrastructure validates structured LLM output against ACTION_SCHEMA_JSON by deserializing shared_api_infrastructure::dtos::ActionDto (same-layer infrastructure -> infrastructure, via shared_serialization_infrastructure) and converting via TryFrom<ActionDto> for shared_api_application::dtos::Action. shared/realtime keeps its identifiers in shared-realtime-domain (imported by infrastructure actors) and its WebSocket/SSE handlers in shared-realtime-presentation (no shared-realtime-infrastructure crate and zero infrastructure -> presentation edges)."
+
+# ============================================================
+# SANCTIONED MODULE EDGES — the agent split
+# ============================================================
+# Module-to-module edges outside the per-layer lists, one reviewed row each, mirrored by an entry
+# in the mechanical enforcer's SANCTIONED_APPLICATION_EDGES. The rows are product data, in an
+# override under `product/overrides/<target>/` (table `[sanctioned_edges]`); this table keeps the
+# mechanism and the pointer only.
+
+[sanctioned_module_edges]
+note = "A module never imports another module's domain or infrastructure. Each sanctioned row admits one crate of the target module's application layer, read-only, and only for the named use case. The agent split's rows - their crate pairs, reasons, directions and the mechanical enforcer's entries - are product data, in an override under `product/overrides/<target>/` (table `[sanctioned_edges]`). A new edge is a new row there, never a new exception here."
+
+# ============================================================
+# TEST-HARNESS [dev-dependencies] CARVEOUT
+# ============================================================
+
+[dev_dependencies_carveout]
+note = "Layer rules above govern production `[dependencies]`. In `[dev-dependencies]` ONLY (compiled solely under `#[cfg(test)]` / `tests/`), application and presentation crates may depend on `shared-async-infrastructure` (for `#[shared_async_infrastructure::tokio::test(crate = \"shared_async_infrastructure::tokio\", ...)]`), `shared-serialization-presentation` / `shared-serialization-infrastructure` (fixture codecs), and `{module}-infrastructure` with `features = [\"fakes\"]` (in-memory fakes for integration tests). No `[dev-dependencies]` crate may ever enter `[dependencies]` or production `src/` outside `#[cfg(test)]`."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Am I importing from the right layer?"
+check = """
+✅ Domain imports: std/core/alloc, thiserror, shared_kernel_domain, shared_api_domain (read-only vocabulary), shared_{module}_domain, shared_{capability}_domain ports — nothing else, never serde
+✅ Application imports: domain (use {module}_domain::...) + shared_kernel_domain, shared_api_domain, shared_api_application + shared_{module}_{domain,application} + shared_{capability}_{domain,application} ports; NEVER infrastructure crates, NEVER shared_api_presentation, NEVER serde (shared_serialization_*)
+✅ Infrastructure imports: domain + application (use {module}_domain::..., use {module}_application::...) + shared_kernel_domain, shared_api_domain, shared_api_application + shared_{capability}_{domain,application,infrastructure} + shared_serialization_infrastructure; NEVER any *_presentation crate (zero exceptions, S-66); shared_api_infrastructure in crates/shared/llm/infrastructure only
+✅ Presentation imports: application ONLY (use {module}_application::...) + shared_api_application, shared_api_presentation + shared_{module}_{application,presentation} + shared_{capability}_application + shared_web_presentation + shared_serialization_presentation — NEVER domain crates and NEVER infrastructure crates (S-65)
+✅ Across modules: only the rows of [sanctioned_module_edges] (the product's in agent-split.toml [sanctioned_edges]); any other cross-module edge is a violation, and the target of a row is read-only
+✅ Inside one crate: crate::... ; across crates: the lib name, never crate::domain::/crate::application::
+"""

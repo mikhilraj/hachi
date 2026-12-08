@@ -1,0 +1,303 @@
+# ============================================================
+# CROSS-TARGET RULE: Dependency owners across workspaces
+# ============================================================
+# Binds: every registry id; each [banned.*] group is an inner scope with its
+# own binds and excludes (_cross_target.md §5.3, §7.2.1). Safety-critical:
+# every exclusion here cites a ledger row that names the excluded id and the
+# scope ([scope_convention] safety_critical in _cross_target_rules.toml).
+# Extends rust-backend's external-dependency-wrapping.toml ("dependency
+# firewall") across the five Cargo workspaces and the client builds: who owns
+# which external library, which package names may repeat, the build-only
+# owners, the five xtasks, the two named exceptions (thiserror, uniffi), the
+# sanctioned sites of the FFI toolchain, and the five banned groups. The web builds follow §5.2 and react-web's own external-dependencies rule; the one WASM exception, wasm-bindgen, lives in rust-sdk's presentation/wasm rule (S1). graphics/ follows its own external-crates.toml and dependency-owners.toml within this rule's bans (L-154).
+
+[metadata]
+rule_id = "cross-workspace-owners"
+category = "cross-target"
+severity = "error"
+version = "1.0.0"
+binds = ["_cross_target", "rust-backend", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib", "python-worker", "react-web", "graphics", "swift-sdk", "swift-app", "browser-extension", "desktop", "macos-app", "watchos-app", "wear-app"]
+excludes = {}
+
+[rule]
+name = "One DDD capability owner per functionality per workspace; contracts/ owns serde in serialization/{presentation,infrastructure}; two named exceptions; five banned groups"
+description = """
+The dependency firewall holds in every Rust workspace, and every crate under crates/
+is strictly enclosed in {domain, application, infrastructure, presentation} with strict
+non-skipping layer edges (presentation -> application -> domain <- infrastructure; S-65):
+driven third-party capabilities live strictly in crates/shared/{capability}/infrastructure/
+behind first-party domain ports in crates/shared/{capability}/domain/, HTTP/Tauri/FFI
+presentation frameworks live in crates/shared/{web|tauri}/presentation/ (or
+{module}/presentation/), and wire/infra serialization lives in
+contracts/crates/shared/serialization/{presentation,infrastructure}/. No flat
+non-layered owner crate exists under crates/shared/. thiserror is the source's sole
+named exception; _cross_target adds exactly one more, uniffi, at the sanctioned sites
+of [named_exceptions.uniffi], and nothing else.
+
+contracts/ owns exactly one external functionality (serde + serde_json in
+shared-serialization-presentation and shared-serialization-infrastructure); backend/
+and sdk/ consume those crates where their layer permits (never in domain or
+application) and never create a second. Owners are not shared between workspaces:
+the same capability names and ports where the functionality overlaps, separate crates.
+The Kotlin, C and web builds follow §5.2 and their own blueprints for their libraries
+(react-web's rule is `stack/react-web/design-rules/_cross_cutting/external-dependencies.toml`;
+graphics' is `graphics/design-rules/_cross_cutting/external-crates.toml`); what no
+target may carry at all is listed in the five [banned.*] groups, each scanned over the
+roots of the targets it binds.
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "Each external library is named in exactly one DDD-layered owner crate of its workspace (crates/shared/{capability}/infrastructure/, crates/shared/{web|tauri}/presentation/, or a sanctioned site of [sanctioned_sites]); serde and serde_json are named only in contracts/crates/shared/serialization/{presentation,infrastructure} (and desktop/crates/shared/json/{presentation,infrastructure} in the isolated desktop workspace); no flat non-layered crate exists under crates/; no banned item of a [banned.*] group appears under the roots of a target that group binds (S-65)."
+exceptions = "thiserror (any crate, any layer: its derive expands to ::thiserror:: paths) and uniffi (the sanctioned presentation sites and sdk root only: its macros expand to ::uniffi:: paths). Nothing else is a precedent."
+not_shared = "backend/ and sdk/ never share an owner crate: different feature sets, size tuning and platforms (rust-sdk D2 confirmed)."
+
+# ============================================================
+# §5.1 OWNERS ACROSS WORKSPACES
+# ============================================================
+
+[contracts_owners]
+rule = "contracts/ owns exactly one external functionality: serde + serde_json, split cleanly by layer into shared-serialization-presentation (tier 1, presentation, plus optional ts-rs behind ts-export) and shared-serialization-infrastructure (tier 1, infrastructure) so presentation never depends on infrastructure and domain/application never touch serde (S-65). No other owner may ever live in contracts/; a contracts/ crate that needs another crate is wrong by construction (it is pure vocabulary)."
+owner = "contracts/crates/shared/serialization/presentation (shared-serialization-presentation) and contracts/crates/shared/serialization/infrastructure (shared-serialization-infrastructure) -> serde, serde_json"
+no_schemars = "There is no JSON-schema owner anywhere: action.schema.json is hand-authored and round-trip checked (D21)."
+
+[consumers_of_contracts_owners]
+rule = "backend/ and sdk/ do NOT create a second serde owner; both depend on the contracts serialization crates through [workspace.dependencies] (presentation -> shared-serialization-presentation, infrastructure -> shared-serialization-infrastructure; domain and application never touch serde; S-65)."
+registry_entry = "Each workspace's dependency-owners.toml lists them as external_owners = [\"../contracts/crates/shared/serialization/presentation\", \"../contracts/crates/shared/serialization/infrastructure\"], so that workspace's xtask firewall check knows them."
+
+[package_names]
+rule_a = "No package name used in contracts/ (shared-kernel-domain, shared-serialization-presentation, shared-serialization-infrastructure, shared-api-domain, shared-api-application, shared-api-infrastructure, shared-api-presentation) is reused in backend/ or sdk/."
+rule_b = "A capability name reused across backend/ and sdk/ wraps the same crate(s) behind the same DDD port/adapter shape: shared-async-{domain,infrastructure} (tokio), shared-id-{domain,infrastructure} (uuid), shared-observability-{domain,infrastructure} (tracing), shared-http-{domain,infrastructure} (reqwest)."
+rule_c = "Capabilities that wrap different crates for one purpose get distinct names: backend shared-persistence-{domain,infrastructure} (sqlx) versus sdk shared-sqlite-{domain,infrastructure} (rusqlite + SQLCipher)."
+cargo_reason = "Cargo rejects two packages of one name only within one dependency graph. backend/ and sdk/ are separate graphs, but both contain the contracts crates, so a contracts name can never repeat (§2.3)."
+
+[build_only_owners]
+cc = "cc is a [build-dependencies] entry of exactly one sdk infrastructure crate, shared-native-infrastructure (sdk/crates/shared/native/infrastructure/), whose build.rs compiles c/src/** behind shared-native-domain ports (D6; deferred, L-82; S-65)."
+sdk_xtask_tools = "cbindgen and uniffi with the cli feature are normal dependencies of sdk/xtask only (D4, D5). The root package {project}-core has no cli feature and no [[bin]]."
+nowhere_else = "None of the three appears in any other Cargo.toml."
+
+[xtasks]
+rule = "Five independent xtasks by design (L-105): contracts, backend, sdk, graphics and desktop; each is a member of its own workspace and a dependency of nothing. There is no shared tools crate: it would need a cross-workspace edge the firewall forbids."
+contracts = "contracts/xtask: export-error-codes, export-feature-flags, export-ts-types, check-schemas, check-drift."
+backend = "backend/xtask: the mechanical enforcer of rust-backend rules (ported from the source project)."
+sdk = "sdk/xtask: check, export-bindings, export-header, route-keys, size-gate, build-wasm; the only sdk crate naming uniffi's cli feature or cbindgen."
+graphics = "graphics/xtask: check, build-android, build-web, build-shaders, export-kotlin, golden, bless, bench, size-gate; the only graphics crate naming naga (L-154)."
+desktop = "desktop/xtask: check, check-header, check-ipc, check-acl; the desktop workspace's one enforcer (S-18)."
+alias = "cargo xtask is the [alias] xtask = \"run -p xtask --\" of each workspace's .cargo/config.toml, owned by that workspace's target."
+scan_roots = "Every xtask is excluded from the firewall scan roots of its own workspace (a dev tool, never a dependency)."
+
+# ============================================================
+# §5.2 NAMED EXCEPTIONS AND SANCTIONED SITES
+# ============================================================
+
+[named_exceptions.thiserror]
+rule = "thiserror may be a direct dependency of any crate in any layer of any Rust workspace, contracts/ included."
+reason = "Its derive output references ::thiserror:: paths and offers no crate-path redirect (rust-backend external-dependency-wrapping.toml [thiserror_exception])."
+
+[named_exceptions.uniffi]
+rule = "uniffi may be named only at the sanctioned sites below; it is the second and last named exception."
+sites = [
+  "sdk/crates/*/presentation/ and sdk/crates/shared/common/presentation/: #[uniffi::export], #[derive(uniffi::Record|Enum|Object|Error)], uniffi::custom_type! (shared-common-presentation only, D11, S-65), each crate's own uniffi::setup_scaffolding!(\"{project}_{module}\")",
+  "the sdk root package: uniffi::setup_scaffolding!(\"{project}_core\") in src/lib.rs; the {Project}Core object and the free version functions sdk_version()/sdk_api_version() in src/core.rs",
+  "sdk/xtask: the cli feature, which runs uniffi-bindgen for cargo xtask export-bindings",
+]
+reason = "Its macros expand to ::uniffi:: paths and cannot be redirected through a facade (the thiserror reason); the cli half is a tool dependency of the xtask, not a library of the product."
+
+[sanctioned_sites]
+# The boundary libraries of the FFI toolchain, with purpose; versions live in
+# the workspaces' manifests and folder-structures/generated/artefacts.toml [android].
+uniffi = { sites = "[named_exceptions.uniffi] sites", purpose = "the Kotlin and Swift seam", why_not_an_owner = "macros expand to ::uniffi:: paths" }
+cbindgen = { sites = "sdk/xtask (cargo xtask export-header)", purpose = "generates c/include/{project}_core.h", why_not_an_owner = "a tool, not a library of the product" }
+cc = { sites = "shared-native-infrastructure [build-dependencies]", purpose = "compiles hand-written C hot paths (deferred, L-82; S-65)", why_not_an_owner = "a build-only infrastructure owner ([build_only_owners])" }
+jna = { sites = ":sdk:shared:ffi:infrastructure (net.java.dev.jna:jna:<v>@aar)", purpose = "the loader the generated Kotlin bindings require", why_not_an_owner = "kotlin-sdk's one runtime third-party library" }
+kotlinx_coroutines_core = { sites = "every :sdk:* project that compiles generated suspend functions or exposes Flow (:sdk:shared:ffi:infrastructure included); -android in Android projects", purpose = "structured concurrency", why_not_an_owner = "kotlin-sdk's named exception (its blueprint §3.1)" }
+webpki_roots = { sites = "sdk infrastructure crates shared-http-infrastructure and shared-websocket-infrastructure (reqwest and tokio-tungstenite with rustls-tls-webpki-roots)", purpose = "TLS trust for the device transport without the platform store (D25, S-65)", why_not_an_owner = "owned by those two infrastructure crates" }
+
+# ============================================================
+# §5.3 BANNED: five groups, each an inner scope (§7.2.1)
+# ============================================================
+
+[banned]
+note = "Each group is scanned over the registry roots of the targets it binds (repo.toml [targets.{id}] roots); a target added later meets exactly the groups that name it. The compliance row cross-workspace-owners runs one scan per group."
+
+[banned.rust_workspaces]
+binds = ["_cross_target", "rust-backend", "rust-sdk", "react-web", "graphics", "browser-extension", "desktop"]  # react-web: web/ holds no Cargo manifest; a Cargo.toml under web/ is what this group forbids. browser-extension: web/extensions/ holds no Cargo manifest. graphics: the fourth Cargo workspace (a crate naming jni/ndk is its Cargo.toml's business, not this group's sdk/ rule). desktop: the fifth Cargo workspace, whose serde crates are crates/shared/json/{presentation,infrastructure}
+items = [
+  "anyhow (source rule: errors are thiserror enums)",
+  "async-trait (source rule: async traits use RPITIT; BoxFuture from shared-kernel-domain where dyn is needed)",
+  "openssl or native-tls named outside an infrastructure capability crate",
+  "rustls-native-certs, rustls-platform-verifier (D25: bundled webpki-roots only)",
+  "schemars (D21)",
+  "a second serde owner (any crate other than contracts/crates/shared/serialization/{presentation,infrastructure} naming serde or serde_json), read per workspace: desktop/crates/shared/json/{presentation,infrastructure} are the desktop workspace's serialization crates, and sdk/ still names no serde",
+  "a second kernel (a crates/shared/kernel/ under backend/ or sdk/; D2)",
+  "any flat non-layered crate under crates/ (every crate under crates/ must live strictly inside {domain, application, infrastructure, presentation}; S-65)",
+  "jni, ndk-glue in sdk/ (UniFFI + JNA is the one bridge)",
+]
+
+[banned.rust_workspaces.excludes]
+kotlin-sdk = "L-110; §3.1: they have no Cargo manifest; their libraries follow §5.2 and their own blueprints"
+kotlin-app = "L-110; §3.1: they have no Cargo manifest; their libraries follow §5.2 and their own blueprints"
+c-lib = "L-110; §3.1: they have no Cargo manifest; their libraries follow §5.2 and their own blueprints"
+python-worker = "L-110; §11: a Python project (ruff, mypy, pytest) with no Cargo manifest"
+swift-sdk = "S-7; L-110: ios/swift-sdk/ has no Cargo.toml; it binds the core through UniFFI and its SwiftPM manifest names no Rust dependency"
+swift-app = "S-7; L-110: ios/swift-app/ has no Cargo.toml; it depends on swift-sdk by local SwiftPM package path"
+macos-app = "S-22; L-110: macos/ has no Cargo.toml; it binds the core through the SwiftPM SDK"
+watchos-app = "S-23; L-110; §3.1: no Cargo.toml under ios/watchos-app/"
+wear-app = "S-21; L-110; §3.1: android/wear/ has no Cargo manifest; its libraries follow §5.2 and its own blueprint"
+
+[banned.model_provider]
+binds = [
+  "_cross_target",
+  "rust-backend",
+  "rust-sdk",
+  "kotlin-sdk",
+  "kotlin-app",
+  "c-lib",
+  "python-worker",  # decided (L-111): the worker calls no model; model calls stay in backend/crates/shared/llm/infrastructure
+  "react-web",  # L-149: no model-provider SDK or call in the user web app, the staff console or a shared package
+  "graphics",  # L-154: the GPU stack has no model or provider call; its only third-party crates are the GPU, JNI and test tools
+  "swift-sdk",  # S-2: no model-provider SDK or call; the core is the only caller of the backend
+  "swift-app",  # S-3: no model-provider SDK or call; the app reaches the backend only through swift-sdk
+  "browser-extension",
+  "desktop",
+  "macos-app",
+  "watchos-app",
+  "wear-app",
+]
+excludes = {}
+items = [
+  "any model-provider SDK, in any language, outside backend/crates/shared/llm/infrastructure",
+  "any HTTP call to a model provider outside backend/crates/shared/llm/infrastructure",
+]
+provider_words = "The provider and model words are not respelled here: the scan reads product/contracts/providers.toml [grep_patterns] provider_words (referenced by contracts/model-opacity.toml [data] providers), its single product-data owner."
+python_worker_note = "The media worker is a media relay and calls no model provider itself; model calls stay in backend/crates/shared/llm/infrastructure (decided, L-111)."
+
+[banned.any_client]
+binds = ["_cross_target", "rust-sdk", "kotlin-sdk", "kotlin-app", "c-lib", "react-web", "graphics", "swift-sdk", "swift-app", "browser-extension", "desktop", "macos-app", "watchos-app", "wear-app"]
+scope_note = "_cross_target is bound for the shared Android build files and the version catalog (monorepo-layout.toml [android_build]); react-web is bound for its three apps (staff-console, web and desktop) and every package: no ads, push, analytics, crash-reporting or payment-provider SDK in the web bundle (D15, D30, D34, L-149, S-18); browser-extension is bound for the extension bundles: no analytics, push, ads, crash-reporting or payment SDK, and browser.notifications is local, not a push transport (S-17); graphics is bound because the GPU stack holds no client of any kind (L-154, graphics.md §1); desktop, macos-app, watchos-app and wear-app are bound because each holds no ads, push, analytics, crash-reporting or payment-provider SDK (S-18 to S-21)."
+items = [
+  "any ads SDK (D30: disclosed promoted titles come from the backend, promoted = true)",
+  "any push SDK, Firebase and FCM included (D34: no device push transport at launch)",
+  "any third-party analytics or crash-reporting SDK (D15: device telemetry only through rust-sdk sync)",
+  "any payment-provider SDK (§9.2.1 Checkout hand-off: checkout URLs and payment-handle intents are opened, never fetched)",
+]
+
+[banned.any_client.excludes]
+rust-backend = "L-110: the server is no client (D15, D30 and D34 ban these SDKs \"in any client\"), and its provider clients are its adapters by design"
+python-worker = "L-92, L-110: the worker is no client; its providers are in-region by §11"
+
+[banned.single_client_path]
+binds = ["_cross_target", "kotlin-sdk", "kotlin-app", "c-lib", "react-web", "graphics", "swift-sdk", "swift-app", "desktop", "macos-app", "watchos-app", "wear-app"]
+scope_note = "_cross_target is bound for the shared Android build files and the version catalog. A client-side target added later joins this group unless a ledger row decides otherwise (L-07). react-web is bound for the library bans: its user web app is the L-149 second client, with the platform fetch (no HTTP library) in web/packages/api-client and no WebSocket. browser-extension is excluded from this scan by S-17: it is the third sanctioned client, with the same api-client transport and no WebSocket. desktop, macos-app, watchos-app and wear-app are bound because each holds no HTTP, WebSocket or gRPC client (S-18 to S-21); for `desktop` the mechanism is: the desktop shell's UI calls the shell, and the shell calls the core; the webview's CSP allows no network origin."
+items = [
+  "any HTTP client library (OkHttp, Ktor client, Retrofit, Volley, libcurl and the like)",
+  "any WebSocket client library",
+  "any gRPC client library",
+  "tauri-plugin-http, tauri-plugin-updater and tauri-plugin-shell, and the shell:allow-execute permission",
+  "the Apple platform networking clients in any *.swift file under the bound Apple roots (ios/swift-sdk/, ios/swift-app/, ios/watchos-app/, macos/macos-app/): URLSession (URLSessionWebSocketTask included), URLRequest, URLProtocol, NWConnection, NWListener and NWBrowser; swift-sdk's ConnectivityAdapter may import Network for NWPathMonitor only",
+]
+reason = "Single client path (D3, L-07): rust-sdk is the one client of the client wire contract on every device target (/api/v1 outside the staff tree /api/v1/staff/**, D37), wire-contract.toml [clients]. L-149 amends it: react-web's user web app is the second, browser client, its one HTTP client is web/packages/api-client (the platform fetch, no library), and it opens no WebSocket; the staff console is the staff tree's client under D37 and likewise uses fetch. S-17 adds browser-extension as the third sanctioned client, with web/packages/api-client as its one transport and no WebSocket; it is excluded from the scan."
+
+[banned.single_client_path.excludes]
+rust-backend = "L-110: the server, whose outbound provider clients are adapters"
+rust-sdk = "L-07, L-110: the one client of the client wire contract (`/api/v1` outside the staff tree `/api/v1/staff/**`, D37), through its infrastructure crates `shared-http-infrastructure` and `shared-websocket-infrastructure` (§5.2, S-65)"
+python-worker = "L-92, L-110: the worker speaks the backend's internal worker contract over HTTP"
+browser-extension = "S-17: browser-extension is the third sanctioned client of the client wire contract, with web/packages/api-client as its one transport and no WebSocket"
+
+[banned.android_manifests]
+binds = ["kotlin-sdk", "kotlin-app", "react-web", "graphics", "browser-extension", "wear-app"]  # react-web: web/ has no Android manifest; browser-extension: web/extensions/ has no Android manifest; graphics: :graphics declares no manifest file (graphics.md §2.2); wear-app: android/wear/ has manifests and no banned permission
+scope_note = "Play policy (§1.3); scanned in every AndroidManifest.xml under android/sdk/, android/{app,feature,core}, android/graphics/ and android/wear/. web/, browser-extension and :graphics declare no manifest, so those bindings find nothing; wear-app's manifests hold none of the banned permissions."
+items = [
+  "android.permission.READ_SMS",
+  "android.permission.RECEIVE_SMS",
+  "android.permission.SEND_SMS",
+  "android.permission.RECEIVE_MMS",
+  "android.permission.READ_CALL_LOG",
+  "android.permission.WRITE_CALL_LOG",
+  "android.permission.PROCESS_OUTGOING_CALLS",
+  "android.permission.READ_MEDIA_IMAGES (at launch: photos use the system photo picker)",
+  "android.permission.READ_MEDIA_VIDEO (at launch)",
+  "android.permission.READ_EXTERNAL_STORAGE (at launch)",
+]
+why = "SMS content arrives only through notification access (the product's SMS-reading features read the SMS app's notifications); SMS replies leave only through the notification's reply action (the product's send-notice action); the call-screening feature uses ROLE_CALL_SCREENING (security-privacy.toml [play_policy])."
+
+[banned.android_manifests.excludes]
+_cross_target = "L-110; §1.3: Android manifests exist only in `android/sdk/`, `android/{app,feature,core}` and `android/wear/`"
+rust-backend = "L-110; §1.3: Android manifests exist only in `android/sdk/`, `android/{app,feature,core}` and `android/wear/`"
+rust-sdk = "L-110; §1.3: Android manifests exist only in `android/sdk/`, `android/{app,feature,core}` and `android/wear/`"
+c-lib = "L-110; §1.3: Android manifests exist only in `android/sdk/`, `android/{app,feature,core}` and `android/wear/`"
+python-worker = "L-110; §1.3: Android manifests exist only in `android/sdk/`, `android/{app,feature,core}` and `android/wear/`"
+swift-sdk = "S-7; L-110: ios/swift-sdk/ has no AndroidManifest.xml; iOS has no Android manifest"
+swift-app = "S-7; L-110: ios/swift-app/ has no AndroidManifest.xml; iOS has no Android manifest"
+desktop = "S-18; §1.3: desktop/ has no AndroidManifest.xml"
+macos-app = "S-22; L-110: macos/ has no AndroidManifest.xml"
+watchos-app = "S-23; L-110; §1.3: no AndroidManifest.xml under ios/watchos-app/"
+
+# ============================================================
+# WORKED EXAMPLES
+# ============================================================
+
+[worked_examples]
+serde_in_sdk = "rust-sdk's shared-gateway-infrastructure encodes a PrintBook loan request: it depends on shared-serialization-infrastructure from ../contracts/ and writes use shared_serialization_infrastructure::Encode; a serde = \"1\" line in any sdk Cargo.toml is a second serde owner and fails [banned.rust_workspaces]; domain and application crates never touch serde (S-65)."
+http_in_app = "kotlin-app wants to fetch a print-book loan's receipt image: it asks kotlin-sdk's public API, which asks rust-sdk; adding an HTTP client to :feature:lending fails [banned.single_client_path]."
+analytics_in_sdk = "Counting fine classifications goes through rust-sdk sync telemetry (PATH_TELEMETRY); adding a crash-reporting SDK to the catalog fails [banned.any_client]."
+call_screening_manifest = "The call-screening feature declares the CallScreeningService and requests ROLE_CALL_SCREENING; adding READ_CALL_LOG to read missed calls fails [banned.android_manifests]."
+uniffi_in_domain = "A fines-domain crate deriving uniffi::Record fails: records live in fines-presentation only ([named_exceptions.uniffi], S-65)."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+strict_requires_scan = "Each workspace's xtask firewall check (backend/xtask, sdk/xtask check) and the compliance row cross-workspace-owners, which scans each [banned.*] group over the roots of the targets it binds."
+compliance_scan = '''
+Rust workspaces (registry roots for the targets in [banned.rust_workspaces] binds): grep -rnwE 'anyhow|async-trait|async_trait|schemars|rustls-native-certs|rustls-platform-verifier|ndk-glue' --include='Cargo.toml' --include='*.rs'; grep -rnE '^[[:space:]]*jni(\.workspace)?[[:space:]]*=|^\[[^]]*dependencies\.jni\]' sdk --include='Cargo.toml'.
+graphics owners: read graphics/dependency-owners.toml. The root graphics/Cargo.toml is a virtual manifest whose [workspace.dependencies] pins every version (naga included) and is not a consumer, so it is excluded; over the member manifests, grep -rnE '^[[:space:]]*(ash|jni|ndk|wasm-bindgen|web-sys|naga|glam|bytemuck)(\.workspace)?[[:space:]]*=|^\[[^]]*dependencies\.(ash|jni|ndk|wasm-bindgen|web-sys|naga|glam|bytemuck)\]' graphics --include='Cargo.toml' | grep -v '^graphics/Cargo.toml:' and check every hit's crate against the owner that table names for that crate (naga only in graphics/xtask; jni and ndk only in graphics/crates/android/presentation); no wgpu, gfx-hal, glow, glutin, winit, raw-window-handle or vulkano anywhere, the root pins included.
+serde owner: grep -rnE '^[[:space:]]*(serde|serde_json)(\.workspace)?[[:space:]]*=|^\[[^]]*dependencies\.(serde|serde_json)\]' backend sdk contracts --include='Cargo.toml' (only contracts/crates/shared/serialization/{presentation,infrastructure} and the contracts [workspace.dependencies] may hit).
+extern "C": grep -rn 'extern "C" fn' sdk/ --include='*.rs' (exports only in sdk/crates/shared/cabi/presentation/); grep -rn 'unsafe extern "C" {' sdk/ (only in sdk/crates/shared/native/infrastructure/).
+uniffi: grep -rn 'uniffi' sdk --include='*.rs' --include='Cargo.toml' (only the [named_exceptions.uniffi] sites); sdk/Cargo.toml has no cli feature and no [[bin]].
+cc / cbindgen: grep -rnE '^[[:space:]]*(cc|cbindgen)(\.workspace)?[[:space:]]*=|^\[[^]]*dependencies\.(cc|cbindgen)\]' --include='Cargo.toml' (cc only in shared-native-infrastructure [build-dependencies], cbindgen only in sdk/xtask).
+Model provider (registry roots for the targets in [banned.model_provider] binds): grep -rniw over product/contracts/providers.toml [grep_patterns] provider_words (via contracts/model-opacity.toml [data] providers) outside backend/crates/shared/llm/infrastructure (and outside the backend adapters rust-backend's backend-model-opacity allows).
+Error codes: grep -rn 'MODEL_' --include='error_code_constants.rs' --include='error_codes.json' --include='ErrorCodes.kt' --include='ErrorCodes.swift' (no MODEL_* code may exist, D36); grep -rn 'ErrorCode::new(' --include='*.rs' (only allowed in error_code_constants.rs; a code minted anywhere else is a violation, D13).
+Any client / single client path: the version catalog android/gradle/libs.versions.toml, every build.gradle.kts (including android/wear/), c/CMakeLists.txt, sdk/, graphics/ and desktop/ Cargo.toml files, desktop/src-tauri/capabilities/*.json (`tauri-plugin-http`, `tauri-plugin-updater`, `tauri-plugin-shell`, `shell:allow-execute`), ios/**/Package.swift, ios/**/*.pbxproj, macos/**/Package.swift, macos/**/*.pbxproj, and web/package.json plus web/**/package.json for the [banned.any_client] and [banned.single_client_path] items over their bound roots (web/ may name only workspace: dependencies on @{project}/* cross-package). Swift sources: over the bound Apple roots (ios/swift-sdk/, ios/swift-app/, ios/watchos-app/, macos/macos-app/, those that exist), grep -rnwE 'URLSession|URLSessionWebSocketTask|URLRequest|URLProtocol|NWConnection|NWListener|NWBrowser' --include='*.swift' prints nothing (NWPathMonitor in swift-sdk's ConnectivityAdapter is the one Network.framework use).
+Manifests: grep -rnE 'READ_SMS|RECEIVE_SMS|SEND_SMS|RECEIVE_MMS|READ_CALL_LOG|WRITE_CALL_LOG|PROCESS_OUTGOING_CALLS|READ_MEDIA_IMAGES|READ_MEDIA_VIDEO|READ_EXTERNAL_STORAGE' android/ --include='AndroidManifest.xml'.
+'''
+
+[quick_checklist]
+checklist = """
+□ New external library in a Rust workspace? Gate it strictly inside crates/shared/{capability}/infrastructure/ behind domain ports in crates/shared/{capability}/domain/ (or crates/shared/{web|tauri}/presentation/ for driving frameworks); never in contracts/ (serde only, in serialization/{presentation,infrastructure}; S-65).
+□ Is it thiserror? OK anywhere. Is it uniffi? Only at the [named_exceptions.uniffi] sites.
+□ Same capability name in backend/ and sdk/? Only if both wrap the same crate behind the same port/adapter core.
+□ cc, cbindgen, uniffi cli: only shared-native-infrastructure (build) and sdk/xtask?
+□ No anyhow, async-trait, schemars, native cert verifiers or second serde owner, and no jni under sdk/ (graphics/ names jni only in its owner, graphics/crates/android/presentation)?
+□ No ads, push, analytics, crash-reporting or payment SDK in any client build, the catalog or graphics/?
+□ No HTTP/WebSocket/gRPC client outside rust-sdk on the device side, and only web/packages/api-client on the web side (L-149)?
+□ No SMS, call-log or (at launch) media permission in any AndroidManifest.xml?
+"""
+
+[agent_instructions]
+before_adding_a_library = """
+1. Identify the workspace or build (monorepo-layout.toml; repo.toml [targets]).
+2. Check every [banned.*] group that binds that target: a banned item is never added, whatever the reason.
+3. Rust: route the crate through its DDD capability infrastructure/presentation crate in that
+   workspace (rust-backend's external-dependency-wrapping.toml, S-65). In backend/ and sdk/,
+   serde/serde_json come from ../contracts/crates/shared/serialization/ only; desktop/ has no
+   contracts/ dependency and takes them only from its own
+   desktop/crates/shared/json/{presentation,infrastructure} ([invariant]).
+4. Kotlin and C: follow §5.2 and the target's own dependency_owner rules; JNA and kotlinx-coroutines
+   are kotlin-sdk's named exceptions.
+5. A model-provider call belongs in backend/crates/shared/llm/infrastructure and nowhere else.
+6. A new named exception needs a ledger row and a change to this file first.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+]

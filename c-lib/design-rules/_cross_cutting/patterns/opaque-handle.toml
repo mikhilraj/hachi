@@ -1,0 +1,140 @@
+# ============================================================
+# CROSS-CUTTING RULE: Opaque Handle
+# ============================================================
+# Applies to: abi (the one handle and its lifecycle)
+# Source: c-lib §4.1 handles, §6.2, §7.2 opaque-handle, §10 D8; _cross_target
+# c-abi-contract [handles]. This file renders the pattern and cites the contract.
+
+[metadata]
+rule_id = "opaque-handle"
+category = "patterns"
+severity = "error"
+applies_to = ["abi", "verification", "examples"]
+version = "1.0.0"
+
+[rule]
+name = "One opaque handle with a status-returning lifecycle"
+description = """
+The host never sees the inside of `{c_prefix}_{object}_t`. The header declares
+`typedef struct {c_prefix}_core_t {c_prefix}_core_t;` only, with the struct tag equal to the
+typedef name, and every function takes the handle by pointer. `_new` takes a
+`const {c_prefix}_core_config_t *` and writes the handle into caller storage; it returns a
+status. `_shutdown` returns a status and, once it succeeds, every other status-returning call
+answers `{C_PREFIX}_STATUS_SHUT_DOWN`. `_free` is `void` and NULL-safe: called outside a callback
+it closes callback admission and returns only when every admitted callback has returned, and it is
+deferred when called from a callback on the delivering thread. A double free is undefined and
+documented. The handle parameter is named after the object, `{object}` (L-112).
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# THE TYPE
+# ============================================================
+
+[type]
+declaration = "typedef struct {c_prefix}_core_t {c_prefix}_core_t;"
+form = "a forward declaration only; the struct is defined in shared-cabi-presentation and never in the header"
+tag = "the struct tag equals the typedef name, as cbindgen's style = \"both\" renders it with no rename table (CT-10)"
+by_pointer = "every function takes {c_prefix}_core_t *{object} (the parameter is named after the object, L-112); no function takes the handle by value and no pointer typedef hides its pointer-ness"
+no_fields = "the header exposes no field, no size and no layout of the handle"
+
+# ============================================================
+# LIFECYCLE
+# ============================================================
+
+[lifecycle]
+new = "{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_new(const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out);"
+new_out = "`*out` is written only on OK; a validation failure leaves it untouched. The config is borrowed for the call; the handle copies what it keeps."
+new_failure = "a second live core answers {C_PREFIX}_STATUS_CONFLICT; a refused config answers {C_PREFIX}_STATUS_INVALID_ARGUMENT with the field in last_error_detail; a missing required pointer answers NULL_POINTER."
+shutdown = """{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_shutdown({c_prefix}_core_t *core);"""
+after_shutdown = "after `_shutdown` returns OK, a repeat `_shutdown` is idempotent and answers {C_PREFIX}_STATUS_OK, while every other status-returning call answers {C_PREFIX}_STATUS_SHUT_DOWN; the handle stays allocated until `_free`. `_shutdown` starts no new callback but is not a drain: only `_free` waits for an admitted callback to return."
+free = "{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_core_free({c_prefix}_core_t *core);"
+free_null = "`_free(NULL)` is a no-op."
+free_behaviour = "called outside the delivering callback, `_free` keeps admission closed and waits, with no timeout, for every admitted callback to return before it releases the handle and returns; called from a callback on the delivering thread it closes admission, marks the handle for release and returns at once, and the library releases it once that callback and all other admitted callbacks return."
+free_quiescence = "when an external `_free` returns, no callback is executing and none will start, so the host may retire its `user_data`; a callback whose request/response deadline has expired is still in flight until it returns, so `CALLBACK_TIMEOUT_MS` never bounds this wait."
+double_free = "a double `_free` is undefined; the doc line says so, and a host sets its pointer to NULL after the call."
+after_free = "the host must not touch the handle after `_free`, from either thread."
+any_thread = "the handle is usable from any thread; the library serialises the calls (thread-safety.toml)."
+
+[config]
+type = "{c_prefix}_{object}_config_t; for the one object core: {c_prefix}_core_config_t"
+fields = "the UniFFI CoreConfigRecord's fields, mirrored; each is a view ({c_prefix}_str_t or {c_prefix}_bytes_t), a scalar or an enumeration value"
+borrowed = "the config is borrowed for the `_new` call; the handle copies what it needs and retains no pointer into it"
+environment = "the environment kind selects which optional fields are read: `base_url` is read only for LOCAL (an `// ABI:` line says so)"
+credentials = "a credential or key field carries `@note Privacy:`, is never copied into an event, status text or log, and is zeroized by the sdk when its copy is released"
+examples = "an example reads the config from {PROJECT}_* environment variables; it never writes a literal path, endpoint or credential"
+privacy = "the config struct's credential fields carry @note Privacy: and are marked in the example's comments; no value is printed"
+
+[ownership]
+config_view = "the config's view fields are valid for the `_new` call only"
+handle = "the handle is Rust-owned; the host only holds the opaque pointer"
+destroy = "the only destroy function is {c_prefix}_core_free; there is no per-object `_destroy` synonym"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this the one opaque handle, with the contract's lifecycle?"
+check = """
+✅ the header declares typedef struct {c_prefix}_core_t {c_prefix}_core_t; and no field
+✅ every function takes {c_prefix}_core_t *core (named after the object, L-112)
+✅ _new takes const {c_prefix}_core_config_t *config and {c_prefix}_core_t **out, and returns a status
+✅ _shutdown returns a status (idempotent on repeat calls); after it, every other status-returning call answers SHUT_DOWN
+✅ _free is void and NULL-safe; outside a callback it returns only after every admitted callback has returned
+✅ _free from the delivering thread is deferred: it marks the handle and returns at once
+✅ a double free is documented as undefined; the host nulls its pointer
+✅ the config is borrowed, copied and never retained; credential fields carry @note Privacy:
+✅ an example reads {PROJECT}_* variables, never a literal credential or path
+❌ an exposed struct field, size or layout
+❌ a handle by value or a pointer typedef
+❌ a _destroy synonym, a second live core allowed, or a non-shutdown call after shutdown that answers OK
+❌ a credential printed, logged or copied into an event
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ the opaque handle and the lifecycle. */
+typedef struct {c_prefix}_core_t {c_prefix}_core_t;
+
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL {c_prefix}_core_new(
+    const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out);
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_shutdown({c_prefix}_core_t *core);
+{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_core_free({c_prefix}_core_t *core);
+
+/* ✅ the host creates, uses and frees on every path. */
+{c_prefix}_core_t *core = NULL;
+{c_prefix}_status_t status = {c_prefix}_core_new(NULL, &core);   // NULL config -> NULL_POINTER
+if (status == {C_PREFIX}_STATUS_OK) {
+    {c_prefix}_status_t shutdown_status = {c_prefix}_core_shutdown(core);
+    if (shutdown_status != {C_PREFIX}_STATUS_OK) {
+        // report shutdown_status before releasing the handle
+    }
+    {c_prefix}_core_free(core);                                  // waits for admitted callbacks
+    core = NULL;                                                 // user_data may be retired now
+}
+{c_prefix}_core_free(NULL);                                      // no-op
+
+/* ❌ an exposed struct and a handle by value. */
+typedef struct { int fd; } {c_prefix}_core_t;
+{C_PREFIX}_MUST_USE {c_prefix}_status_t {c_prefix}_core_start_run(
+    {c_prefix}_core_t core, {c_prefix}_str_t goal_json, {c_prefix}_buf_t *out);
+
+/* ❌ a second destroy synonym and a core that survives shutdown. */
+void {c_prefix}_core_destroy({c_prefix}_core_t *core);
+{C_PREFIX}_MUST_USE {c_prefix}_status_t {c_prefix}_core_run_status(...);  /* OK after shutdown */
+
+/* ❌ a credential printed or logged. */
+fprintf(stderr, "key=%s", config->database_key.ptr);
+'''

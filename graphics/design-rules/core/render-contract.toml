@@ -1,0 +1,121 @@
+# ============================================================
+# DESIGN RULE: The renderer contract
+# ============================================================
+# Applies to: graphics-domain render/ and every renderer implementing it (graphics.md §4.1, §10.3;
+# D3). Renderer, RendererCaps, SurfaceSize, PipelineKind, FrameStatus, Vertex, VertexSource,
+# ResourceDelta and FrameStats: the one boundary between the core and a GPU API.
+# Source: graphics.md §10.3, §12.3, §13.1.
+
+[metadata]
+rule_id = "render-contract"
+layer = "core"
+category = "render"
+severity = "error"
+applies_to = ["core", "renderer", "binding"]
+version = "1.0.0"
+
+[rule]
+name = "The trait names only plain data; each backend owns its pipelines, shaders and barriers"
+description = """
+Renderer is the boundary between the platform-neutral frame model and one GPU API. The core produces
+a DrawList of plain vertices, indices and pipeline kinds for each frame; a renderer uploads it and
+draws it with its own API (Vulkan on native, WebGPU on the web, Metal later). The trait names no GPU
+handle, format, queue, buffer object, bind group or shader type: a BufferId is an index the core
+assigns. Inside render, a backend runs the frame's WorkList jobs in order before the draws, with the
+barriers its API needs; the core states only which job reads and writes which buffer.
+"""
+
+[methods]
+capabilities = "capabilities() -> RendererCaps: max texture size, MSAA samples, timestamp support, max_storage_buffer_bytes, max_workgroup_invocations, max_workgroups_per_dimension"
+resize = "resize(size: SurfaceSize) -> Result<(), Error>: physical pixels and rotation, called before the first render and after every change"
+upload = "upload(delta: &ResourceDelta<'_>) -> Result<(), Error>: the resources changed since the last submitted frame; after a frame it did not submit, the same changes come first again, so a backend skips those it wrote since its last submit and writes only the ones appended"
+render = "render(frame: &FrameOutput<'_>) -> Result<FrameStatus, Error>: the frame's compute jobs, then its draws"
+compute = "compute(work: &WorkList) -> Result<(), Error>: compute only, with no surface (headless jobs and tests)"
+poll_readback = "poll_readback(id: BufferId) -> Result<Option<Vec<u8>>, Error>: never blocks"
+frame_stats = "frame_stats() -> FrameStats: cpu_ns, gpu_ns and compute_ns when supported, and dropped"
+
+[status]
+presented = "the frame reached the surface's presented state"
+skipped = "the frame did not draw: an out-of-date swapchain, an idle frame or a lost surface before submission"
+surface_lost = "the surface is gone; the binding acts on it (the Android session recreates the swapchain, the web worker degrades)"
+device_lost = "the device is gone; the Android session recreates once and then falls back; the web worker recreates once and then degrades"
+not_errors = "SurfaceLost and DeviceLost are states, not errors: the trait returns them as FrameStatus and the binding decides"
+
+[plain_data]
+pipeline_kind = "Render(RenderKind) or Compute(ComputeKind), a closed set; one WGSL source and a pipeline per variant"
+vertex = "#[repr(C)] plain-data Vertex in graphics-domain (position, colour, uv, the interleaved layout both backends read); bytemuck::Pod GPU upload adapters live strictly in shared-math-infrastructure (S-65)"
+draw_list = "Vec<Vertex>, Vec<u32> indices and DrawCommand { pipeline, source: VertexSource, clip: Option<Rect>, uniforms, texture: Option<TextureId> }; DrawList::check runs before a backend records it: a DrawList index range inside the indices whose every index names one of the vertices, a Buffer source naming a VERTEX buffer of the frame's work large enough for its count, and a texture on exactly the Composite draws"
+scissor = "Rect::scissor(width, height) is the one clip rule both backends set: both edges intersected with the target in whole pixels, the near edge rounded down and the far edge (the exact sum of origin and extent, a compensated f64 addition whose positive residual moves a sum that rounded onto a whole number one pixel out, so a narrow clip keeps its pixel) rounded up; a clip with no area (a zero, negative or NaN width or height) is the empty scissor before any edge is rounded; every draw sets its own scissor, the whole target when it has no clip"
+bindings = "PipelineKind::bindings() declares each binding's kind (Uniform, StorageRead, StorageReadWrite, SampledTexture, Sampler); the xtask check reflects a texture and a sampler apart by their naga type, and both backends write and bind a draw's or job's resources from the same declaration"
+resource_delta = "the buffers, textures and pipelines changed since the last submitted frame; a full delta on the first frame, and a skipped frame's changes again first"
+frame_stats = "cpu_ns, gpu_ns and compute_ns are Option where the backend cannot report them; dropped is a count"
+
+[thread_safety]
+not_send = "The binding calls every method from its one render thread (the Android session's HandlerThread; the web worker)"
+no_locks = "The renderer is not Sync and takes no lock; the handle table is the only shared structure, and it lives in the binding"
+panic = "The Android binding contains a panic at the native boundary; the web traps in the worker"
+
+[enforcement]
+xtask = "cargo xtask check fails a GPU API type in the core's public API, an ash type outside vulkan-infrastructure, a jni or ndk type outside android-presentation and a web-sys type outside webgpu-infrastructure (§1)"
+traits = "the trait has no default method body that implements GPU work; a backend implements every method explicitly"
+goldens = "the same DrawList renders through both backends and is compared by the cross-backend golden (§15.2)"
+
+[quick_check]
+check = """
+- Does the trait name no GPU handle, format, queue, buffer object, bind group or shader type?
+- Are SurfaceLost and DeviceLost returned as FrameStatus, not errors?
+- Does render run the frame's compute jobs before its draws?
+- Does poll_readback never block?
+- Is FrameStats optional where a backend cannot report a number?
+- Is every method called from the one render thread?
+"""
+
+[example]
+code = '''
+/*
+Purpose:
+The boundary between the platform-neutral frame model and one GPU API. graphics-domain produces a
+DrawList of plain vertices, indices and pipeline kinds for each frame; a renderer uploads it and
+draws it with its own API. The trait names no GPU type, so the borrowing heatmap of the
+borrow-and-return feature
+renders from the same DrawList on both.
+...
+*/
+/// The one boundary between the frame model and a GPU API; it names no GPU type.
+pub trait Renderer {
+    /// The backend's own failure; a lost surface or device is a FrameStatus instead.
+    type Error: std::error::Error + 'static;
+    /// The limits the core splits work against.
+    fn capabilities(&self) -> RendererCaps;
+    /// Resizes the presentation target to the host's physical pixels and rotation.
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error>;
+    /// Uploads the buffers, textures and pipelines changed since the last submitted frame; after a
+    /// frame it did not submit, the same changes come first again, then any queued since.
+    fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error>;
+    /// Encodes the frame's compute jobs, then its draws, and reports the state the frame reached.
+    fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
+    /// Runs compute jobs with no surface, for headless jobs and tests.
+    fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;
+    /// A readback's bytes once its copy has landed, None before; it never blocks.
+    fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error>;
+    /// The last frame's timings, each None where the backend cannot measure it.
+    fn frame_stats(&self) -> FrameStats;
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §10.3, §12.3 and §13.1",
+  "design-rules/core/work-description.toml",
+  "design-rules/core/frame.toml",
+]
+do = [
+  "keep the trait free of every GPU and platform type",
+  "run the compute jobs before the draws with the backend's own barriers",
+  "return SurfaceLost and DeviceLost as states",
+]
+never = [
+  "add a GPU handle, a format or a shader type to the contract",
+  "block in poll_readback or render",
+  "let the core know which backend is running",
+]

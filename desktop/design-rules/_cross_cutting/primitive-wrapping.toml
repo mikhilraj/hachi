@@ -1,0 +1,128 @@
+# ============================================================
+# CROSS-CUTTING RULE: Primitive wrapping
+# ============================================================
+# Applies to: every id, key, path, duration and name that crosses a layer or the IPC boundary.
+# Source: desktop.md section 3, section 4, section 7.2; _cross_target shared-vocabularies.toml.
+
+[metadata]
+rule_id = "primitive-wrapping"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["app", "commands", "core", "ipc", "platform"]
+version = "1.0.0"
+priority = "medium"
+related_rules = ["type-naming", "no-inline-literals"]
+
+[rule]
+name = "Wrap a primitive when its meaning, unit or validity is not in its type"
+description = """
+A bare String, u32 or bool loses the meaning the shell needs: is this string an id, a key or a
+message? is this number milliseconds or bytes? A newtype carries the meaning, validates once at
+the boundary and cannot be swapped with another value of the same primitive. The shell wraps the
+values it owns; the core's records stay the core's, and the ABI's fixed types stay the contract's.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+[wrapped]
+CorrelationId = "CoreCorrelationId(String) in shell-domain and CorrelationId(String) in ipc/commands.rs: the operation id minted by the core or the adapter"
+domain_ids = "a loan, hold, fine or member id is the declared String field of its request until a newtype is added to ipc/commands.rs"
+CoreHandle = "CoreHandle { ptr: NonNull<{c_prefix}_core_t>, shutdown, abi }: the only raw-pointer wrapper; not Clone"
+DetailKey = "DetailKey (an enum): the five allow-listed keys; not a String"
+LogField = "LogField (an enum): the allow-listed log fields; not a String"
+TrayLabels = "TrayLabels { show, hide, settings, quit }: not four positional Strings"
+CommandName = "a &'static str constant in ipc/commands.rs; a newtype only when a value is parsed from the UI"
+EventName = "a &'static str constant in ipc/events.rs"
+KeyBytes = "KeyBytes([u8; 32]) with Zeroize on Drop; never a Vec<u8> or a String"
+
+[not_wrapped]
+core_records = "a core JSON record is decoded into shell-domain outcome/CoreEvent types in core/json.rs (zero core -> ipc import; S-66); commands/ and composition_root convert once to ipc types without re-wrapping every inner field"
+abi_fixed = "the six fixed C structs keep their contract form at the extern block; the adapter converts once"
+small_private = "a private local count or index stays a usize; the rule applies when a value crosses a layer or a boundary"
+serde_types = "a serde field keeps its wire type where the contract fixes it; the newtype is at the Rust API edge"
+
+[rules]
+validate_once = "a newtype's constructor validates and returns Result; later code trusts the value"
+no_bool_param = "a public function with a bool parameter that is not a flag on a builder is a finding; use a two-variant enum"
+no_sentinel = "no empty String, 0 or -1 as absent; use Option<T> or a typed error"
+unit = "a duration carries its unit; a byte count carries _BYTES; a count carries _COUNT"
+no_raw_pointer = "no public raw pointer in the shell; CoreHandle is the one wrapper and its as_ptr is pub(crate)"
+no_public_tuple = "a public tuple struct with two fields is a finding; name the fields"
+display = "a newtype's Display is the inner value; Debug redacts a secret but never an id"
+serde = "a newtype either serializes transparently or has an explicit impl; the choice is tested"
+
+[forbidden]
+stringly_typed = "❌ fn pay(correlation_id: String, key: DetailKey) -> ✅ fn pay(correlation_id: CorrelationId, key: DetailKey)"
+unitless = "❌ timeout_ms: u64 in a second place where ms and s are both passed -> ✅ Duration"
+bool_parameter = "❌ notify(urgent: bool) -> ✅ notify(kind: NoticeKind)"
+sentinel = "❌ correlation_id: String = \"\" when absent -> ✅ Option<CorrelationId>"
+raw_handle = "❌ pub fn handle(&self) -> *mut {c_prefix}_core_t -> ✅ pub(crate) as_ptr()"
+secret_string = "❌ struct Key(String) -> ✅ KeyBytes([u8; 32]) with Zeroize"
+
+[enforcement]
+clippy = "cargo clippy --workspace --all-targets -- -D warnings; the workspace denies a public raw pointer lint where available"
+xtask = "cargo xtask check fails a public bool parameter and a raw pointer in a public signature"
+review = "a new type that wraps a primitive is reviewed for one validation point and one Display"
+
+[quick_check]
+check = """
+- Does every id crossing a layer have a newtype with one validating constructor?
+- Is every duration unit-bearing and every byte count _BYTES?
+- Is there no public bool parameter, empty-string sentinel or public raw pointer?
+- Does KeyBytes zeroize on Drop?
+- Is Debug redacting a secret but not an id?
+"""
+
+[examples]
+id = '''
+// ✅ validate once at the boundary; later code trusts the value
+let key = KeyBytes::from_slice(&bytes)?;
+'''
+duration = '''
+// ✅ the unit is in the type and the name
+let _ = timeout(COMMAND_TIMEOUT_MS, future).await;
+'''
+secret = '''
+// ✅ zeroized key bytes via shared-platform-infrastructure; no Clone, no Display, no Debug
+pub struct KeyBytes([u8; 32]);
+
+impl Drop for KeyBytes {
+    fn drop(&mut self) {
+        shared_platform_infrastructure::zeroize_bytes(&mut self.0);
+    }
+}
+'''
+bool = '''
+// ✅ a closed enum instead of a bool parameter
+pub enum NoticeKind {
+    HoldAvailable,
+    DueSoon,
+    FineRecorded,
+}
+let notice = Notice {
+    title: "Hold ready".to_owned(),
+    body: "A hold is ready to collect.".to_owned(),
+    route: "/loans".to_owned(),
+};
+notifier.notify(&notice)?;
+'''
+
+[review]
+bare = "a bare String id or u32 duration crossing a layer is the finding; the declared String fields of the request records are the exception until their newtype exists"
+sentinel = "an empty string or 0 as absence is the finding"
+bool = "a public bool parameter that is not a builder flag is the finding"
+raw = "a public raw pointer is the finding"
+secret = "a key in a String or a Vec without zeroize is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3",
+  "design-rules/_cross_cutting/naming/type-naming.toml",
+]
+do = ["wrap a value whose meaning or unit is not in its type", "validate once in the constructor", "use Option for absence"]
+never = ["pass a bare id as String across a layer", "use a bool parameter for a mode", "expose a public raw pointer"]

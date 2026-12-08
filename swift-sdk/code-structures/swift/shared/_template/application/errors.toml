@@ -1,0 +1,692 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "errors"
+layer = "application"
+description = '''
+`ApplicationError`, `ValidationError` and `{swift_module_prefix}SharedCoreApplication`'s `CoreFailure` (S-68).
+`CoreFailure` lives in `{swift_module_prefix}SharedCoreApplication` (Foundation-only) and projects
+`CoreError` (`SharedCoreDomain`) into pure Kernel/Swift value cases so `*Api` targets never import
+`SharedCoreDomain`. In every module application target, `ApplicationError` wraps `PortError`,
+`CoreFailure` (NEVER `CoreError`) and `ValidationError`, maps `{Module}Error` inside
+`ApplicationError.from(_:)` into application-owned cases using ONLY Kernel/Application types (NEVER
+exposing `{Module}Error` or `CoreError` on `ApplicationError`'s cases, S-68), and adds the lifecycle
+and gate cases; `ValidationError` names the field and the rule. Neither mints a code, and the api
+mapper is the only converter to `SdkError` (with ZERO `*Domain` imports).
+
+The type is the application boundary's single failure. Every handler and service returns
+`Result<T, ApplicationError>`, and no function in the layer throws a bare `Error` or a message. Every
+failure source stays distinguishable, so a caller can tell a business refusal from a failed adapter,
+a core failure, a command that did not validate, a lifecycle refusal and a gate refusal without
+reading text. A payload is strictly a Kernel or Application value, never a `*Domain` error type and
+never a formatted string: a log prints ids, enums and pence amounts, not member data.
+
+Two rules keep the type honest. First, a case carries only Kernel or Application types (`CoreFailure`,
+`PortError`, `ValidationError`, `GateReason`, `Capability`, `ErrorCode`, `LoanId`); a case that
+exposes `{Module}Error`, `CoreError`, an arbitrary `Error` or a `String` message is a finding (S-68),
+because `*Api` must never import `*Domain` and the api mapper must never parse text. Second, no case
+mints a code of its own: every mapped failure preserves the registry `ErrorCode` from the domain,
+core, port, validation or gate source unchanged.
+'''
+swift_type = "enum"
+file_pattern = "{Name}Error.swift"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "package"
+declaration = "enum"
+name_pattern = "{Name}Error"
+body = '''
+package enum ApplicationError: Error, Sendable {
+    case domainRefusal(code: ErrorCode)
+    case port(PortError)
+    case core(CoreFailure)
+    case validation(ValidationError)
+    case notInitialised
+    case shutDown
+    case gateRefused(reason: GateReason)
+    case capabilityUnsupported(Capability)
+}
+'''
+notes = '''
+Three files across the application layer: `Sources/{swift_module_prefix}SharedCoreApplication/Errors/CoreFailure.swift`
+(projecting `CoreError` -> `CoreFailure` once for every module, S-68), and per module
+`ApplicationError.swift` (with `GateReason` beside the enum) and `ValidationError.swift`. Swift has
+no companion object, so the `from` factories are `static func`s on `CoreFailure` and
+`ApplicationError`; there is no sealed-class hierarchy either, because one enum with associated
+values gives the api mapper and every test the same exhaustive `switch`.
+
+Every case carries strictly Kernel or Application types — NEVER `{Module}Error`, NEVER `CoreError`,
+never an arbitrary `Error` and never a `String` message (S-68). `ApplicationError.from(_ error: {Module}Error)`
+maps domain errors into application-owned cases (`domainRefusal(code:)` or Kernel-typed cases such as
+`renewalLimitReached(loanId:limit:)`), and `ApplicationError.from(_ error: CoreError)` delegates to
+`CoreFailure.from(error)`. That keeps `{Module}Api` 100% free of `{Module}Domain` and
+`SharedCoreDomain` imports. `gateRefused` takes the typed `GateReason`, not a `String`, and
+`capabilityUnsupported` takes the kernel's `Capability`.
+
+The type is deliberately not `Equatable`: requiring it here would freeze that choice in every module.
+A test matches a case with `guard case .renewalLimitReached(let id, let limit) = error` and compares
+the payload, which reads better than one large `==` expectation anyway.
+
+Adding a case is source-breaking for the api layer's exhaustive switch. That break is intended: a
+new failure must get a public error and a code, and the compiler is the reminder.
+'''
+
+# ============================================================
+# CONFORMANCES
+# ============================================================
+
+[conformances]
+required = ["Error", "Sendable"]
+conditional = []
+notes = '''
+`Error` and `Sendable` are unconditional. The enum crosses actor boundaries inside a
+`Result`, so every payload must be Sendable: `ErrorCode`, Kernel ids, `PortError`, `CoreFailure`,
+`ValidationError`, `GateReason` and `Capability` all are by their own templates (S-68).
+
+`LocalizedError` is not conformed. `errorDescription` would put user-facing wording in the
+application layer, where no translation lives and no product copy belongs; the api mapper turns
+the case into `SdkError` carrying the registry code, and the host renders user-facing copy from
+`code` through its own resources. `CustomStringConvertible` is not conformed either: the default
+reflection prints case and payload, which is exactly what a log wants, and a custom description
+would be one more wording to keep.
+
+`Equatable` is conditional in principle only when every wrapped payload is Equatable, which is not
+required and not declared. `Codable` never: neither this error, nor an application DTO, nor
+`SdkError` has a wire form or is serialised by a host. `Hashable` never: no test keys a map by an
+error, and a stable hash of a payload would invite using the error as an identity.
+'''
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+
+[properties]
+default_visibility = "internal"
+val_only = true
+constructor_properties = true
+notes = '''
+No stored property; computed `package var code: ErrorCode` reads the registry code from the wrapped
+`CoreFailure`, `PortError`, `ValidationError`, `GateReason` or application-owned case without ever
+minting a new code (S-68). A `message` or `userInfo` accessor is never declared. The associated
+values are immutable by construction, so the enum is a value and can be passed across actors without
+a copy rule.
+
+`GateReason` follows the same rule: it carries the missing purposes, the missing permission kind,
+or the conflicting desk id, and never the registry code. The api mapper owns the one table that
+turns a reason into `consentRequired`, `permissionRequired` or `conflictingHost`, so the registry
+entry is chosen once, in one place, and a test can assert the mapping without constructing an
+`ApplicationError` first.
+
+`ValidationError` names the field and the rule as values, not as prose. A field is the
+`ValidationError.Field` enum, so a test and a log print the same token, and a rule is a range, a
+bound or a compared instant, so the failing value can be shown without formatting a sentence in
+this layer.
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+notes = '''
+No instance method. The four `static func from` overloads are the module's conversion surface;
+each is a one-line wrapper that keeps the payload and never re-codes it. They are ordinary
+functions, not inline or generic, because they are called once per failure and the stack trace
+should name the conversion.
+
+`ValidationError` carries no method either. It is constructed by the command's validator with the
+field and the rule already resolved; a `localizedDescription` or a `message` on it would move copy
+into the application layer.
+
+The conversions live in an `extension ApplicationError` in the same file rather than inside the
+enum body, so the case list stays readable and the factories sit together under one doc comment.
+'''
+
+[[methods.common]]
+name = "from"
+signature = "package static func from(_ error: {Module}Error) -> ApplicationError"
+returns = "ApplicationError"
+description = "Maps the module's domain error into application-owned cases carrying strictly Kernel/Application types, keeping its code without exposing `{Module}Error` (S-68)."
+
+[[methods.common]]
+name = "from"
+signature = "package static func from(_ error: PortError) -> ApplicationError"
+returns = "ApplicationError"
+description = "Wraps the kernel's port error as `port`, keeping the code the adapter set."
+
+[[methods.common]]
+name = "from"
+signature = "package static func from(_ error: CoreError) -> ApplicationError"
+returns = "ApplicationError"
+description = "Projects `CoreError` via `CoreFailure.from(_:)` into `.core(CoreFailure)`, keeping the registry code without exposing `CoreError` to Api (S-68)."
+
+[[methods.common]]
+name = "from"
+signature = "package static func from(_ failure: CoreFailure) -> ApplicationError"
+returns = "ApplicationError"
+description = "Wraps an already-projected `CoreFailure` from `{swift_module_prefix}SharedCoreApplication` as `.core(failure)` (S-68)."
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = []
+
+[imports.rules]
+notes = '''
+The module's domain error (`{swift_module_prefix}{Module}Domain`), `{swift_module_prefix}SharedCoreDomain`
+(for `CoreError` input to `from(_:)`), `{swift_module_prefix}SharedCoreApplication` (for `CoreFailure`),
+the kernel's `PortError`/`ErrorCode`/`Capability`, and the local `ValidationError` (S-68). Nothing
+else: the application layer never imports an adapter, an `*Infrastructure` target, an `*Api` target,
+another module's application target, a generated binding, or a UI framework.
+
+A same-module file imports `{swift_module_prefix}Kernel`, `{swift_module_prefix}{Module}Domain`,
+`{swift_module_prefix}SharedCoreApplication` and `{swift_module_prefix}SharedCoreDomain` in
+alphabetical order. `CoreFailure.swift` in `{swift_module_prefix}SharedCoreApplication` imports
+strictly `{swift_module_prefix}Kernel` and `{swift_module_prefix}SharedCoreDomain` (Foundation-only).
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/application/errors.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/application/errors/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "enum", "extension", "method", "function", "case"]
+notes = '''
+`enum.toml` for `ApplicationError` with `Cases:`, `Recovery Guidance:` and `Usage Context:`;
+`case.toml` for every case, one short line per case in the enum body; `extension.toml` for the
+factory group; `method.toml` for each `from`; `function.toml` only for a free mapper, which lives in
+the api layer and not here. `GateReason` takes `enum.toml` and `case.toml` in the same file, and
+`ValidationError` takes them in its own file.
+
+The file header names the module, the layer and the owner roles. The enum doc names the four
+wrapped sources and the three refusals, because that list is the contract the api mapper relies on.
+A case doc says what the payload means and which caller recovers from it; a case with no doc, or a
+doc that repeats the case name, is a finding. The extension doc says that the factories keep the
+code, and each factory doc names the layer the failure came from.
+'''
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}SharedCoreApplication/Errors/CoreFailure.swift
+//
+// CoreFailure: pure application-layer failure projection of CoreError (S-68).
+//
+// Provides:
+// - One pure Kernel/Swift-valued case per CoreError variant, keeping ErrorCode unchanged
+// - CoreFailure.from(_: CoreError), the single projection from SharedCoreDomain so *Api
+//   targets never import SharedCoreDomain
+//
+// Architecture Layer: application (shared)
+// Module: {swift_module_prefix}SharedCoreApplication
+// Team: {team}
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreDomain
+
+/// The application-layer projection of `CoreError`, owned by `SharedCoreApplication` (S-68).
+///
+/// Purpose:
+/// Decouples every module `*Api` target from `SharedCoreDomain` (exact S-65 mirror of
+/// `contracts/`'s
+/// `shared-api-application`). Every case carries strictly Kernel or Swift value types (`ErrorCode`,
+/// `String`) and preserves the core's registry code verbatim.
+package enum CoreFailure: Error, Sendable, Equatable {
+    /// Core input validation failure.
+    case validation(code: ErrorCode, field: String)
+
+    /// Requested resource not found in the core or backend.
+    case notFound(code: ErrorCode)
+
+    /// State conflict reported by the core or backend.
+    case conflict(code: ErrorCode)
+
+    /// Session is unauthenticated or token expired.
+    case unauthenticated(code: ErrorCode)
+
+    /// Explicit registry code refusal with no closer variant.
+    case codeRefused(code: ErrorCode)
+
+    /// Core, network, or backend temporarily unavailable (retryable).
+    case unavailable(code: ErrorCode)
+
+    /// Product policy blocked the operation.
+    case policyBlocked(code: ErrorCode, reason: String)
+
+    /// Plan or rate budget exhausted.
+    case budgetExhausted(code: ErrorCode)
+
+    /// Required user consent scope is missing.
+    case consentRequired(code: ErrorCode, scope: String)
+
+    /// Host app must update to a newer minimum version.
+    case updateRequired(code: ErrorCode, minAppVersion: String)
+
+    /// Wire protocol version is unsupported; host app must update to a newer minimum version.
+    case protocolMismatch(code: ErrorCode, minAppVersion: String)
+
+    /// Registry rejection split by status group at the api boundary.
+    case rejected(code: ErrorCode)
+
+    /// Core has shut down and will not serve further calls.
+    case shutDown(code: ErrorCode)
+
+    /// Re-entrant call detected inside a core callback.
+    case reentrant(code: ErrorCode)
+
+    /// Internal core failure carrying its registry code.
+    case `internal`(code: ErrorCode)
+
+    /// Invalid configuration field rejected at core creation.
+    case invalidConfig(code: ErrorCode, field: String)
+
+    /// Encrypted store could not be unlocked with the supplied key.
+    case storeLocked(code: ErrorCode)
+
+    /// On-device store schema is newer than this SDK supports.
+    case storeSchemaTooNew(code: ErrorCode)
+
+    /// The core reported an unexpected API version before `create` (`SDK_API_MISMATCH`).
+    case incompatible(code: ErrorCode)
+
+    /// The registry code every case keeps unchanged.
+    package var code: ErrorCode {
+        switch self {
+        case .validation(let code, _), .notFound(let code), .conflict(let code),
+             .unauthenticated(let code), .codeRefused(let code), .unavailable(let code),
+             .policyBlocked(let code, _), .budgetExhausted(let code),
+             .consentRequired(let code, _), .updateRequired(let code, _),
+             .protocolMismatch(let code, _),
+             .rejected(let code), .shutDown(let code), .reentrant(let code),
+             .internal(let code), .invalidConfig(let code, _), .storeLocked(let code),
+             .storeSchemaTooNew(let code), .incompatible(let code):
+            return code
+        }
+    }
+
+    /// Projects one `CoreError` (`SharedCoreDomain`) into `CoreFailure` (`SharedCoreApplication`).
+    package static func from(_ error: CoreError) -> CoreFailure {
+        switch error {
+        case .validation(let code, let field): return .validation(code: code, field: field)
+        case .notFound(let code): return .notFound(code: code)
+        case .conflict(let code): return .conflict(code: code)
+        case .unauthenticated(let code): return .unauthenticated(code: code)
+        case .codeRefused(let code): return .codeRefused(code: code)
+        case .unavailable(let code): return .unavailable(code: code)
+        case .policyBlocked(let code, let reason): return .policyBlocked(code: code, reason: reason)
+        case .budgetExhausted(let code): return .budgetExhausted(code: code)
+        case .consentRequired(let code, let purpose):
+            return .consentRequired(code: code, scope: purpose)
+        case .updateRequired(let code, let minAppVersion):
+            return .updateRequired(code: code, minAppVersion: minAppVersion)
+        case .protocolMismatch(let code, let minAppVersion):
+            return .protocolMismatch(code: code, minAppVersion: minAppVersion)
+        case .rejected(let code): return .rejected(code: code)
+        case .shutDown(let code): return .shutDown(code: code)
+        case .reentrant(let code): return .reentrant(code: code)
+        case .internal(let code): return .internal(code: code)
+        case .invalidConfig(let code, let field): return .invalidConfig(code: code, field: field)
+        case .storeLocked(let code): return .storeLocked(code: code)
+        case .storeSchemaTooNew(let code): return .storeSchemaTooNew(code: code)
+        case .incompatible(let code): return .incompatible(code: code)
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}LendingApplication/Errors/ApplicationError.swift
+//
+// ApplicationError: the loans module's one failure type at the application boundary (S-68).
+//
+// Provides:
+// - Application-owned domain refusal cases carrying strictly Kernel/Application types
+// - Wrapped PortError, CoreFailure (from SharedCoreApplication) and ValidationError
+// - The two lifecycle refusals: not initialised and shut down
+// - The gate refusal, with a typed reason instead of a message
+// - One conversion per lower failure source; zero *Domain error types exposed to Api (S-68)
+//
+// Architecture Layer: application
+// Module: {swift_module_prefix}LendingApplication
+// Team: {team}
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}SharedCoreApplication
+import {swift_module_prefix}SharedCoreDomain
+
+/// Every failure the loans application layer can return.
+///
+/// Purpose:
+/// Gives every loan, renewal, hold and fine handler one error type to return without exposing any
+/// `*Domain` error type to `{swift_module_prefix}LendingApi` (S-68): `LendingError` is mapped inside
+/// `ApplicationError.from(_:)` into application-owned cases carrying strictly Kernel/Application
+/// payloads, `CoreError` is projected into `CoreFailure` (`SharedCoreApplication`), `PortError`
+/// carries a desk or platform call failure, and `ValidationError` carries a command validation
+/// failure. It adds the refusals only the application layer knows: the SDK was never initialised,
+/// it has shut down, a gate refused the call, or the device lacks a capability.
+///
+/// Usage Context:
+/// - every handler and service of `{swift_module_prefix}LendingApplication`
+/// - `LendingErrorMapper.toSdkError` in `{swift_module_prefix}LendingApi` (zero `*Domain` imports)
+///
+/// Since: 1.0.0
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+package enum ApplicationError: Error, Sendable {
+    /// A business refusal of the loans domain, projected to its registry code (zero `*Domain` leak,
+    /// S-68).
+    case domainRefusal(code: ErrorCode)
+
+    /// A loan has reached its renewal limit, carrying strictly Kernel/Swift payloads (S-68).
+    case renewalLimitReached(loanId: LoanId, limit: Int)
+
+    /// A failed port call.
+    ///
+    /// A `denied` port means the member or the desk refused access, and the mapper turns it into
+    /// a policy refusal rather than a retryable outage.
+    case port(PortError)
+
+    /// A rejection the core reported, projected into `CoreFailure` by `SharedCoreApplication`
+    /// (S-68).
+    ///
+    /// The core has already chosen the code; this case must not change it.
+    case core(CoreFailure)
+
+    /// A command that failed its own validation.
+    ///
+    /// Carries the field and the rule, so the api mapper builds the field error without the
+    /// application layer holding any copy.
+    case validation(ValidationError)
+
+    /// The SDK was never initialised.
+    case notInitialised
+
+    /// The SDK has shut down and will not serve another call.
+    case shutDown
+
+    /// A gate refused the call.
+    ///
+    /// The reason is typed, so the api mapper picks the public error without parsing text.
+    case gateRefused(reason: GateReason)
+
+    /// The platform lacks a capability the call needs.
+    case capabilityUnsupported(Capability)
+
+    /// The registry code of this failure, read from the underlying error without minting a code.
+    package var code: ErrorCode {
+        switch self {
+        case .domainRefusal(let code): return code
+        case .renewalLimitReached: return ErrorCodes.invalidLoanTransition
+        case .port(let error): return PortErrorCodes.of(error)
+        case .core(let failure): return failure.code
+        case .validation(let validation): return validation.code
+        case .notInitialised: return ErrorCodes.notInitialised
+        case .shutDown: return ErrorCodes.shutDown
+        case .gateRefused(let reason): return reason.code
+        case .capabilityUnsupported: return ErrorCodes.capabilityUnsupported
+        }
+    }
+}
+
+/// The factories that project lower-layer failures into Kernel/Application cases (S-68).
+///
+/// Purpose:
+/// Keeps one conversion per source, so a handler writes `mapError(ApplicationError.from)` once and
+/// the compiler picks the overload. No factory re-codes, stringifies, or leaks a `*Domain` type.
+extension ApplicationError {
+    /// Maps a loans domain error into application-owned cases carrying only Kernel/Application
+    /// types (S-68).
+    ///
+    /// Purpose:
+    /// The one conversion a handler applies after a domain call.
+    /// `renewalLimitReached(loanId:limit:)`
+    /// keeps both the loan id and the limit as Kernel/Swift values while every other domain refusal
+    /// keeps its registry `ErrorCode` without exposing `LendingError` to `LendingApi`.
+    package static func from(_ error: LendingError) -> ApplicationError {
+        switch error {
+        case .renewalLimitReached(let loanId, let limit):
+            return .renewalLimitReached(loanId: loanId, limit: limit)
+        case .unknownLoan, .itemReserved, .holdNotReady, .fineOutstanding, .deskClosed,
+             .loanNotActive, .holdQueueNotEmpty, .fineAboveCap, .loanNumberEmpty,
+             .loanNumberTooLong, .loanNumberMalformed, .negativeMoney, .moneyOverflow,
+             .unknownWireStatus, .statusNotActionable:
+            return .domainRefusal(code: error.code)
+        }
+    }
+
+    /// Wraps a port failure, keeping the code the adapter set.
+    ///
+    /// Purpose:
+    /// A desk reader that times out and a member who declines the notification permission stay
+    /// different failures: the first is retryable, the second is not.
+    package static func from(_ error: PortError) -> ApplicationError {
+        .port(error)
+    }
+
+    /// Projects a core domain error into `CoreFailure` via `SharedCoreApplication` (S-68).
+    ///
+    /// Purpose:
+    /// A rejection that crossed the bridge already carries the registry code;
+    /// `CoreFailure.from(_:)`
+    /// keeps it verbatim so `LendingApi` maps `CoreFailure` without importing `SharedCoreDomain`.
+    package static func from(_ error: CoreError) -> ApplicationError {
+        .core(CoreFailure.from(error))
+    }
+
+    /// Wraps an already-projected `CoreFailure` from `SharedCoreApplication` (S-68).
+    package static func from(_ failure: CoreFailure) -> ApplicationError {
+        .core(failure)
+    }
+}
+
+/// Why a gate refused a loan, renewal, hold or fine call.
+///
+/// Purpose:
+/// Keeps the refusal typed so the api mapper can choose the public error from the reason. Each
+/// case is something the host can act on: grant consent, grant a permission, or clear the desk
+/// conflict. The reason never carries a message.
+package enum GateReason: Sendable, Equatable {
+    /// One or more required sharing purposes are not granted.
+    case missingConsent(purposes: [SharingPurpose])
+
+    /// A required special access is not held; the kind names the settings page to open.
+    case missingPermission(kind: PermissionKind)
+
+    /// Another enabled desk holds the lending capability; the id names the terminal to close.
+    case conflictingDesk(deskId: DeskId)
+
+    /// The registry code for this gate refusal.
+    package var code: ErrorCode {
+        switch self {
+        case .missingConsent: return ErrorCodes.consentRequired
+        case .missingPermission: return ErrorCodes.permissionRequired
+        case .conflictingDesk: return ErrorCodes.conflictingHost
+        }
+    }
+}
+
+/// The one mapping from a port failure to the registry code.
+///
+/// Purpose: Keeps the code the adapter chose, so a not-found or conflict reaches the host with the
+/// same registry entry the core set. The four technical cases become the device-unavailable code,
+/// and a denied port is never retryable.
+package enum PortErrorCodes {
+    package static func of(_ error: PortError) -> ErrorCode { error.code }
+}
+
+// Sources/{swift_module_prefix}SharedCoreApplication/Errors/ValidationError.swift
+import {swift_module_prefix}Kernel
+
+/// A command that failed its own validation, before any domain call.
+///
+/// Purpose:
+/// Names the field and the rule as values, so a caller can highlight the field, a log can print
+/// the token, and the api mapper can emit `SdkError.invalidInput(code:)` for the host app to
+/// render from its own string resources. No case carries a sentence, and none carries a deposit,
+/// a fine amount or a member name.
+///
+/// Cases:
+/// - `missing(field:)`: a required field was absent.
+/// - `outOfRange(field:allowed:actual:)`: a count or a pence amount fell outside its rule.
+/// - `notPositivePence(field:actual:)`: money was zero or negative.
+/// - `dueBeforeLoanStart(field:dueAt:loanStart:)`: a due date would precede the loan start.
+///
+/// Usage Context:
+/// - `RenewLoanCommand.validate`, `PlaceHoldCommand.validate`, `CollectFineCommand.validate`
+package enum ValidationError: Error, Sendable, Equatable {
+    /// A required field was absent.
+    case missing(field: Field)
+
+    /// A field must be absent for the selected mode (for example a receipt id on a cash tender).
+    case forbidden(field: Field)
+
+    /// A field value broke a syntactic format rule (digits-only, control characters, BCP-47).
+    case invalidFormat(field: Field)
+
+    /// A count or amount fell outside the rule the command states.
+    case outOfRange(field: Field, allowed: ClosedRange<Int64>, actual: Int64)
+
+    /// Money was zero or negative; the desk collects minor units, never a negative receipt.
+    case notPositivePence(field: Field, actual: Int64)
+
+    /// A due date would precede the loan start.
+    case dueBeforeLoanStart(field: Field, dueAt: Timestamp, loanStart: Timestamp)
+
+    /// The registry code for every command validation failure.
+    package var code: ErrorCode { ErrorCodes.validationFailed }
+
+    /// The fields a command checks, named once.
+    package enum Field: String, Sendable {
+        case memberId
+        case itemId
+        case loanId
+        case amountPence
+        case dueAt
+        case deskId
+        case pageSize
+        case receiptCode
+        case receiptId
+        case fineId
+        case renewalDays
+        case fee
+        case phoneNumber
+        case otpCode
+        case note
+        case goal
+        case hostAppVersion
+        case languageTag
+    }
+}
+
+// Tests/{swift_module_prefix}LendingApplicationTests/ApplicationErrorTests.swift
+import Testing
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+@testable import {swift_module_prefix}LendingApplication
+
+@Test func renewalLimitProjectsToApplicationPayloadWithoutDomainLeak() throws {
+    let loanId = try LoanId(validating: "loan-1042")
+    let error = ApplicationError.from(LendingError.renewalLimitReached(loanId: loanId, limit: 2))
+
+    guard case .renewalLimitReached(let wrappedId, let limit) = error else {
+        Issue.record("expected renewalLimitReached, got \(error)")
+        return
+    }
+    #expect(wrappedId == loanId)
+    #expect(limit == 2)
+}
+
+@Test func aClosedDeskIsAGateRefusalNotACoreFailure() throws {
+    let error = ApplicationError.gateRefused(reason: .conflictingDesk(deskId: try DeskId(
+        validating: "desk-2")))
+
+    guard case .gateRefused(reason: .conflictingDesk(let deskId)) = error else {
+        Issue.record("expected the gate case, got \(error)")
+        return
+    }
+    #expect(deskId.rawValue == "desk-2")
+    // The public error and its code are chosen in the api layer, not here: the application
+    // error names the reason and leaves the registry entry to the one mapper.
+}
+
+@Test func aMissingMemberFailsBeforeTheDomainIsAsked() {
+    let error = ApplicationError.validation(.missing(field: .memberId))
+
+    guard case .validation(.missing(let field)) = error else {
+        Issue.record("expected the validation case, got \(error)")
+        return
+    }
+    #expect(field == .memberId)
+    // Error path: the handler returns before it calls the loan repository, so no hold is placed
+    // and no partial record reaches the desk.
+}
+'''

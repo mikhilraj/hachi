@@ -1,0 +1,237 @@
+# ============================================================
+# CROSS-CUTTING RULE: THE STATIC LIBRARY
+# ============================================================
+# Applies to: the Rust `staticlib`, the XCFramework input and the `cdylib_name`.
+# swift-sdk.md section 2.3, section 3.4, section 9 C ABI row; L-77 (Swift binds through UniFFI,
+# not the C ABI); _cross_target uniffi-contract.toml.
+# The archive is a build input, never a committed file: CI builds it, SwiftPM links it, and the
+# symbol check proves no C ABI symbol is reached from Swift.
+
+[metadata]
+
+rule_id = "static-library"
+
+layer = "cross_cutting"
+
+category = "ffi"
+
+severity = "error"
+
+applies_to = ["build", "infrastructure"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "lib{project}_core.a is the only native code; the cabi feature is never used"
+
+description = '''
+The binary target links `lib{project}_core.a`, the Rust `staticlib` built for the five
+Apple triples (three iOS plus two macOS, S-5, S-19, S-26). Swift binds through UniFFI (D19, L-77), so nothing here names a `{c_prefix}_*` symbol,
+the `cabi` feature or `{project}_core.h`; the C ABI belongs to c-lib. `sdk/uniffi.toml` keeps
+`cdylib_name = "{project}_core"` and gains the Swift binding keys. The library is built in CI and
+never committed, exactly as `jniLibs/` and `c/lib/` are built and ignored.
+
+The Rust release profile strips the archive once (the recipe never double-strips it, matching
+`xcframework_build.toml`), and SwiftPM's local `.binaryTarget(name:path:)` links the built
+XCFramework by relative path with no `checksum` and no remote URL (SwiftPM forbids `checksum` on
+local `path:` binary targets). A missing slice fails the link, not the runtime. The archive
+carries the generated namespace symbols and no `{c_prefix}_*` symbol; the symbol check is the proof.
+'''
+
+[rules]
+
+staticlib = "the Rust crate's `staticlib` artefact is the only native input"
+
+no_cabi = "the `cabi` feature and every `{c_prefix}_*` symbol are c-lib's; Swift never names them"
+
+cdylib_name = "`sdk/uniffi.toml` keeps `cdylib_name = \"{project}_core\"`"
+
+built = "built by `just build-sdk-ios` and CI; never committed"
+
+symbols = "one exported symbol set per triple; a missing symbol fails the link, not the runtime"
+
+[configuration]
+
+file = "sdk/uniffi.toml"
+
+swift_keys = "`[defaults.bindings.swift]` with the `ffi_module_name` and `module_name` of section 9a item 7"
+
+per_crate = "one `[crates.{namespace}_presentation.bindings.swift] module_name` per namespace"
+
+proof = "the first `just export-bindings-swift` proves the pinned generator accepts the keys"
+
+[build]
+
+recipe = "`just build-sdk-ios`"
+
+command = "the recipe builds the Rust `staticlib` for the five Apple triples (device arm64, simulator arm64/x86_64 and macOS arm64/x86_64), merges the simulator pair and the darwin pair with `lipo`, then `xcodebuild -create-xcframework` joins the three slices (S-5, S-19, S-26)"
+
+owner = "`sdk/` (rust-sdk) builds the archive; swift-sdk consumes it"
+
+slices = "`ios-arm64` (from `aarch64-apple-ios`), `ios-arm64_x86_64-simulator` (`lipo` of `aarch64-apple-ios-sim` and `x86_64-apple-ios`), and `macos-arm64_x86_64` (`lipo` of `aarch64-apple-darwin` and `x86_64-apple-darwin`, S-19, S-26); exactly these three XCFramework slices from the five Rust Apple triples"
+
+never = ["a committed archive", "a second native library", "the `cabi` feature", "an Android ABI list"]
+
+gitignore = "the archive is written under a build directory the repository ignores, as `c/lib/` and the Android native output are ignored"
+
+[layout]
+
+path = "`Artifacts/{Project}Core.xcframework/{ios-arm64,ios-arm64_x86_64-simulator,macos-arm64_x86_64}/lib{project}_core.a`"
+
+packaging = "the binary target in `Package.swift` points at the XCFramework; no other target carries native code"
+
+name = "`lib{project}_core.a`, from `sdk/uniffi.toml`'s `cdylib_name = \"{project}_core\"`"
+
+first_load = "`NativeCore.load()` makes the first generated call during `NativeLibraryPhase`"
+
+[checks]
+
+link = "the local `.binaryTarget(name: \"{Project}Core\", path: \"Artifacts/{Project}Core.xcframework\")` in `Package.swift` links the archive the recipe wrote (no `checksum` and no remote URL)"
+
+symbols = "`nm -gU` shows the generated namespace symbols and no `{c_prefix}_*` symbol"
+
+slices = "the three XCFramework slices (`ios-arm64`, `ios-arm64_x86_64-simulator`, `macos-arm64_x86_64`) are present; a missing slice fails the link, not the runtime"
+
+stripped = "the Rust release profile strips the archive once; `build-sdk-ios` does not re-strip it (preserving CI debug-symbol upload integrity)"
+
+not_commit = "a tracked `.a` or `.xcframework` fails the drift job"
+
+command = "`nm -gU Artifacts/{Project}Core.xcframework/ios-arm64/lib{project}_core.a | grep {c_prefix}_` gives no hit"
+
+[version]
+
+function = "`sdkApiVersion()`, a free function of the generated namespace"
+
+expected = "`NativeCore.expectedSdkApiVersion`"
+
+failure = '''
+If `sdkApiVersion() != expectedSdkApiVersion`, bootstrap reports the recoverable
+`SDK_API_MISMATCH` before `create`. A UniFFI checksum mismatch traps in generated Swift
+initialization.
+'''
+
+drift = '''
+Before build, `just check-drift` checks the generated bindings for drift and compares the Rust
+`SDK_API_VERSION` with the Swift expectation.
+'''
+
+[not_carried]
+
+kotlin = "Android's ABI list, Gradle `jniLibs` packaging and the 16 KB page check have no Swift counterpart; the five Apple triples, three XCFramework slices (`ios-arm64`, `ios-arm64_x86_64-simulator` and `macos-arm64_x86_64`, S-19, S-26) and the XCFramework binary target take their place. This is the one note."
+
+[decision_flow]
+
+step_1 = "rust-sdk changes the exported surface; `cdylib_name` stays `{project}_core`"
+
+step_2 = "`just build-sdk-ios` builds the five Rust Apple triples, merges the simulator pair and the darwin pair with `lipo`, and joins the three slices into the XCFramework"
+
+step_3 = "`swift build --target {swift_module_prefix}SharedFFIInfrastructure` links the binary target (S-68)"
+
+step_4 = "the symbol check proves no `{c_prefix}_*` symbol is referenced"
+
+step_5 = "before build, `just check-drift` checks the bindings and the API version literals"
+
+step_6 = "an API-version mismatch stops launch at `SDK_API_MISMATCH` before `create`"
+
+[constants]
+
+cdylib = "`sdk/uniffi.toml`: `cdylib_name = \"{project}_core\"`"
+
+module_names = "`sdk/uniffi.toml`: `[defaults.bindings.swift]`'s `ffi_module_name` and `module_name`"
+
+expected = "`NativeCore.expectedSdkApiVersion`"
+
+archive = "`Artifacts/{Project}Core.xcframework`, built and never committed"
+
+header = "`Sources/{Project}CoreFFI/include/`, generated and never edited"
+
+[quick_check]
+
+check = '''
+✅ Is the only native input the Rust `staticlib`?
+✅ Is the `cabi` feature absent from every Swift path?
+✅ Does `cdylib_name` stay `{project}_core`?
+✅ Are the Swift binding keys in `sdk/uniffi.toml` recorded as a change request, not applied here?
+✅ Is the archive built and never committed?
+✅ Do the three XCFramework slices (`ios-arm64`, `ios-arm64_x86_64-simulator`, `macos-arm64_x86_64`)
+  match the recipe, and does the symbol check find no `{c_prefix}_*` symbol?
+✅ Does `.binaryTarget(name:path:)` link the local XCFramework path without a `checksum` or remote URL?
+'''
+
+[examples.bad]
+code = '''
+❌ // linking the cabi feature "because it is smaller"
+❌ // a committed archive
+❌ Artifacts/{Project}Core.xcframework/ios-arm64/lib{project}_core.a
+❌ // a slice added by hand to the XCFramework
+'''
+[examples.good]
+code = '''
+✅ xcodebuild -create-xcframework \
+✅     -library ios-arm64/lib{project}_core.a \
+✅     -library ios-arm64_x86_64-simulator/lib{project}_core.a \
+✅     -library macos-arm64_x86_64/lib{project}_core.a \
+✅     -output Artifacts/{Project}Core.xcframework
+✅ // the binary target links it, and no {c_prefix}_* symbol is referenced
+✅ nm -gU Artifacts/{Project}Core.xcframework/ios-arm64/lib{project}_core.a | grep {c_prefix}_
+'''
+
+[worked_example]
+
+title = "A lending build links the archive and reads loan LN-1042"
+
+scenario = "The lending surface asks for the loans due today. The call crosses the generated bindings into the Rust core and returns LN-1042; no native type appears in the app."
+
+steps = [
+  "`just build-sdk-ios` builds the five Rust Apple triples, merges the simulator and darwin pairs, and joins the three slices into `Artifacts/{Project}Core.xcframework`",
+  "the binary target in `Package.swift` links the archive; the package vendors nothing",
+  "`core.loans.due(on: .today)` returns a domain value that includes LN-1042",
+  "the symbol check and `just check-drift` pass before the build is handed on",
+]
+
+code = '''
+✅ // Package.swift points at the built archive; nothing is vendored
+✅ .binaryTarget(name: "{Project}Core", path: "Artifacts/{Project}Core.xcframework"),
+✅ // the lending call crosses the generated namespace
+✅ let due = try core.loans.due(on: .today)   // [Loan], including "LN-1042"
+✅ // the surface keeps the domain value
+✅ let printed: String = loan.id.rawValue    // "LN-1042"
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

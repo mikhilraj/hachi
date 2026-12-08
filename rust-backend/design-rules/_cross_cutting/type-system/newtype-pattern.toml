@@ -1,0 +1,673 @@
+[metadata]
+rule_id = "newtype-pattern"
+category = "type-system"
+description = "Using newtype pattern for type safety and domain modeling"
+
+[core_principles]
+wrap_primitives = "Wrap all primitives in domain types - never use String/i64/raw [u8; 16] (or any external id type) directly in public API"
+type_safety = "Newtype provides compile-time type safety"
+domain_semantics = "Types express domain meaning, not just technical types"
+zero_cost_abstraction = "Newtype has zero runtime cost"
+std_only_in_domain = "Domain newtypes use std/core only (plus shared_kernel_domain types). No uuid, chrono, serde or rust_decimal inside a domain newtype."
+identifier_shape = "Identifiers are pub struct {Name}Id([u8; 16]) with from_bytes([u8; 16]) -> Self and as_bytes(&self) -> &[u8; 16]. New ids are minted through the shared_kernel_domain::IdFactory contract (implemented only in shared-id-infrastructure); string formatting/parsing goes through shared_id_domain in application, shared_id_application in presentation, and shared_id_infrastructure (persistence uuid seam) in infrastructure."
+
+[what_is_newtype]
+
+definition = """
+Newtype pattern = Creating a new type that wraps a single value
+
+Syntax:
+pub struct Email(String);         // Tuple struct with single field
+pub struct UserId([u8; 16]);      // Identifier: 16 raw bytes, std only
+pub struct Copies(NonZeroU32);  // Constrained number
+
+Benefits:
+✅ Type safety - cannot mix up Email and AccountName
+✅ Domain semantics - code expresses business concepts
+✅ Encapsulation - can enforce invariants
+✅ Zero runtime cost - compiles to wrapped type
+"""
+
+[when_to_use_newtype]
+
+always_wrap = """
+ALWAYS wrap these primitives:
+
+✅ IDs: UserId, LoanId, BookId (wrap [u8; 16])
+✅ Money: shared_kernel_domain::Money (integer minor units + currency code)
+✅ Email: Email (wrap String)
+✅ Phone: PhoneNumber (wrap String)
+✅ URLs: ServiceUrl (wrap String)
+✅ Codes: LoanCode, BookIsbn (wrap String)
+✅ Points in time: shared_kernel_domain::Timestamp (Unix millis i64), read from the Clock contract
+
+❌ NEVER use primitives in public API:
+❌ fn create_loan(account_id: [u8; 16])  // Which id is this?
+❌ fn total_fine() -> i64               // Minor units? Which currency?
+❌ fn email() -> String                   // Could be invalid!
+
+✅ Always use wrapped types:
+✅ fn create_loan(account_id: UserId)
+✅ fn total_fine() -> Money
+✅ fn email() -> &Email
+"""
+
+[implementing_newtype]
+
+basic_newtype = """
+Identifier newtype (std only):
+
+// crates/lending/domain/src/models/types/identifiers/loan_id.rs
+/// Identity of a Loan aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LoanId([u8; 16]);
+
+impl LoanId {
+    /// Wrap bytes produced by an IdFactory or read back from storage
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw bytes (for persistence and formatting helpers)
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+// Minting: ONE generic contract in the shared kernel
+// ../contracts/crates/shared/kernel/domain/src/interfaces/technical_factories/id_factory.rs
+// (re-exported at the kernel root: use shared_kernel_domain::IdFactory;)
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+
+// Time comes the same way (implemented in shared_time_infrastructure):
+// pub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }
+
+// Implemented ONLY in the id owner crate (the only crate that imports uuid)
+// crates/shared/id/infrastructure/src/lib.rs
+pub struct UuidIdFactory;
+
+impl shared_kernel_domain::IdFactory for UuidIdFactory {
+    fn new_id(&self) -> [u8; 16] {
+        *uuid::Uuid::new_v4().as_bytes()
+    }
+}
+
+// Application code mints ids through the contract:
+let loan_id = LoanId::from_bytes(self.ids.new_id());
+
+✅ Wraps 16 bytes - no uuid dependency in the domain
+✅ Type-safe (cannot mix with BookId)
+✅ One generic IdFactory, not one factory per id type
+❌ No generate(), new(Uuid), as_uuid() or value() -> Uuid on identifiers
+"""
+
+validated_newtype = """
+Newtype with validation:
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Email(String);
+
+impl Email {
+    pub fn new(value: &str) -> Result<Self, EmailError> {
+        let normalized = value.trim().to_lowercase();
+
+        if normalized.is_empty() {
+            return Err(EmailError::Empty);
+        }
+
+        if !normalized.contains('@') {
+            return Err(EmailError::InvalidFormat);
+        }
+
+        Ok(Self(normalized))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for Email {
+    type Err = EmailError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+✅ Validation in constructor
+✅ Impossible to create invalid Email
+✅ FromStr trait for parsing
+✅ EmailError lives in crates/{module}/domain/src/errors/email_error.rs (thiserror)
+"""
+
+money_newtype = """
+Money type (stores integer minor units to avoid floating point).
+The project's Money lives in shared_kernel_domain (integer minor units + currency code);
+this example only shows the newtype technique on the amount:
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Money(i64);
+
+impl Money {
+    /// Create Money from cents
+    pub fn from_cents(cents: i64) -> Self {
+        Self(cents)
+    }
+
+    /// Create Money from dollars
+    pub fn from_dollars(dollars: i64) -> Self {
+        Self(dollars * 100)
+    }
+
+    /// Get cents
+    pub fn cents(&self) -> i64 {
+        self.0
+    }
+
+    /// Get dollars (loses precision)
+    pub fn dollars(&self) -> i64 {
+        self.0 / 100
+    }
+
+    /// Zero money
+    pub fn zero() -> Self {
+        Self(0)
+    }
+
+    /// Check if zero
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Check if positive
+    pub fn is_positive(&self) -> bool {
+        self.0 > 0
+    }
+}
+
+impl std::ops::Add for Money {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self(self.0 + other.0)
+    }
+}
+
+impl std::ops::Sub for Money {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self(self.0 - other.0)
+    }
+}
+
+impl std::ops::Mul<u32> for Money {
+    type Output = Self;
+
+    fn mul(self, copies: u32) -> Self {
+        Self(self.0 * copies as i64)
+    }
+}
+
+✅ No floating point errors
+✅ Type-safe arithmetic
+✅ Clear cents vs dollars
+"""
+
+[deriving_traits]
+
+common_derives = """
+Common traits to derive for newtypes:
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UserId([u8; 16]);
+
+Debug     - For debugging, always derive
+Clone     - For copying, usually derive
+Copy      - For stack copy (only if inner type is Copy)
+PartialEq - For equality comparison
+Eq        - For total equality (derive with PartialEq)
+Hash      - For HashMap/HashSet keys
+PartialOrd - For ordering
+Ord       - For total ordering
+
+For value objects:
+#[derive(Debug, Clone, PartialEq, Eq)]  // Usually no Copy
+pub struct Email(String);
+
+For IDs:
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoanId([u8; 16]);
+
+❌ No Serialize/Deserialize derives on domain newtypes (domain has no serde)
+"""
+
+serialization_support = """
+Domain and application types are NOT serializable themselves (zero serde in domain or application).
+Wire serialization happens strictly in presentation types (via shared_serialization_presentation),
+and persistence/outbound JSON serialization happens strictly in infrastructure types
+(via shared_serialization_infrastructure):
+
+// crates/lending/application/src/dtos/loan_dto.rs (pure in-process DTO — zero serde; the one
+// LoanDto of application/dtos.toml [example], every field produced by LoanMapper::to_dto)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoanDto {
+    pub id: String,           // "550e8400-e29b-41d4-a716-446655440000"
+    pub user_id: String,
+    pub kind: LoanKind,       // the product vocabulary's enums, no serde
+    pub title: String,
+    pub status: LoanStatus,
+    pub items: Vec<LoanItemDto>,
+    pub total_amount_minor: i64,
+    pub currency: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+// crates/lending/presentation/src/responses/responses/loan_response.rs (wire DTO: the same
+// transparent wrapper and From<LoanDto> as presentation/responses/responses.toml [example])
+use shared_serialization_presentation::{Decode, Encode};
+
+#[derive(Debug, Clone, Encode, Decode)]
+#[serde(crate = "shared_serialization_presentation::__serde", transparent)]
+pub struct LoanResponse(pub shared_api_presentation::responses::LoanResponse);
+
+impl From<LoanDto> for LoanResponse {
+    fn from(loan: LoanDto) -> Self {
+        Self(shared_api_presentation::responses::LoanResponse {
+            loan_id: loan.id,     // the wire field names are the contract's
+            kind: loan.kind.into(),
+            status: loan.status.into(),
+            title: loan.title,
+            created_at_ms: loan.created_at_ms,
+            updated_at_ms: loan.updated_at_ms,
+        })
+    }
+}
+
+// crates/lending/application/src/transformation/mappers/loan_mapper.rs: the one producer of
+// LoanDto (application/transformation/mappers.toml), the id formatted through shared_id_domain
+impl LoanMapper {
+    pub fn to_dto(&self, loan: &Loan) -> LoanDto {
+        LoanDto {
+            id: shared_id_domain::to_hyphenated(loan.id().as_bytes()),
+            user_id: shared_id_domain::to_hyphenated(loan.user_id().as_bytes()),
+            kind: loan.kind(),
+            title: loan.title().to_string(),
+            status: loan.status(),
+            items: self.item_mapper.to_dtos(loan.items()),
+            total_amount_minor: loan.total().minor_units(),
+            currency: loan.total().currency().as_str().to_string(),
+            created_at_ms: loan.created_at().as_unix_millis(),
+            updated_at_ms: loan.updated_at().as_unix_millis(),
+        }
+    }
+}
+
+// Parsing back (presentation uses shared_id_application; application uses shared_id_domain;
+// infrastructure persistence uses shared_id_infrastructure):
+let bytes = shared_id_application::parse(&raw_id)
+    .map_err(|_| ValidationError::new(FIELD_ID, MSG_INVALID_ID))?;
+let loan_id = LoanId::from_bytes(bytes);
+
+✅ Domain and application stay serde-free
+✅ String formatting/parsing of ids goes through shared_id_domain (application), shared_id_application (presentation), and shared_id_infrastructure (persistence uuid seam in infrastructure)
+✅ serde reached only through shared_serialization_presentation (presentation) and shared_serialization_infrastructure (infrastructure)
+"""
+
+[multiple_field_newtype]
+
+single_field_only = """
+Newtype wraps SINGLE field:
+
+✅ Correct newtype:
+pub struct UserId([u8; 16]);
+pub struct Copies(NonZeroU32);
+pub struct Email(String);
+
+❌ Not a newtype (multiple fields):
+pub struct User {
+    id: UserId,
+    email: Email,
+}  // This is a struct, not newtype
+
+Newtype = One field wrapper for type safety
+Struct = Multiple fields representing complex concept
+"""
+
+[type_safety_examples]
+
+preventing_mistakes = """
+Newtype prevents mixing up similar types:
+
+❌ Without newtype:
+fn assign_loan(member: [u8; 16], loan: [u8; 16]) -> Result<(), LoanError> {
+    // Which id is the member? Which is the loan?
+}
+
+// Easy to make mistakes:
+assign_loan(loan_id_bytes, user_id_bytes)?;  // ❌ Swapped!
+
+✅ With newtype:
+fn assign_loan(
+    member: UserId,
+    loan: LoanId,
+) -> Result<(), LoanError> {
+    // ...
+}
+
+// Compile error if wrong type:
+assign_loan(loan_id, user_id)?;
+//          ^^^^^^^ ❌ Expected UserId, got LoanId
+
+✅ Type system catches errors at compile time
+✅ Impossible to swap arguments
+"""
+
+domain_clarity = """
+Newtypes express domain concepts:
+
+❌ Without newtype (unclear):
+pub struct Loan {
+    id: [u8; 16],
+    user: [u8; 16],
+    created: i64,    // Timestamp? What unit?
+    total: i64,      // Minor units? Which currency?
+}
+
+✅ With newtype (clear):
+pub struct Loan {
+    id: LoanId,
+    user: AccountId,
+    created: Timestamp,   // shared_kernel_domain::Timestamp
+    total: Money,         // shared_kernel_domain::Money
+}
+
+✅ Self-documenting
+✅ Type-safe
+✅ Domain language
+"""
+
+[implementing_domain_behavior]
+
+methods_on_newtype = """
+Add domain behavior using integer minor units and basis points (L-113: never f64 for money;
+Money comes from shared_kernel_domain with minor_units + currency):
+
+use shared_kernel_domain::{Currency, KernelError, Money};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MoneyError {
+    #[error("cannot split money by zero")]
+    CannotSplitByZero,
+    #[error("invalid money amount")]
+    Kernel(#[from] KernelError),
+}
+
+/// Apply a percentage credit expressed in integer basis points (10_000 bps = 100%).
+pub fn apply_credit_bps(amount: Money, credit_bps: u32) -> Result<Money, KernelError> {
+    let credit = amount
+        .minor_units()
+        .checked_mul(i64::from(credit_bps))
+        .map(|v| v / 10_000)
+        .ok_or(KernelError::Overflow)?;
+    Money::new(amount.minor_units() - credit, amount.currency())
+}
+
+/// Apply a percentage fee expressed in integer basis points (10_000 bps = 100%).
+pub fn apply_fee_bps(amount: Money, fee_bps: u32) -> Result<Money, KernelError> {
+    let fee = amount
+        .minor_units()
+        .checked_mul(i64::from(fee_bps))
+        .map(|v| v / 10_000)
+        .ok_or(KernelError::Overflow)?;
+    let total = amount
+        .minor_units()
+        .checked_add(fee)
+        .ok_or(KernelError::Overflow)?;
+    Money::new(total, amount.currency())
+}
+
+/// Split an amount evenly in integer minor units.
+pub fn split_money(amount: Money, ways: u32) -> Result<Money, MoneyError> {
+    if ways == 0 {
+        return Err(MoneyError::CannotSplitByZero);
+    }
+
+    Ok(Money::new(amount.minor_units() / i64::from(ways), amount.currency())?)
+}
+
+// Usage (inside a Result<_, KernelError> function):
+let fine_amount = Money::new(10_000, Currency::Usd)?;   // $100.00
+let credited = apply_credit_bps(fine_amount, 1_000)?;   // 10% credit -> $90.00
+let with_fee = apply_fee_bps(credited, 800)?;           // 8% fee -> $97.20
+
+✅ Domain behavior on type
+✅ Fluent API
+✅ Type-safe calculations
+"""
+
+[common_newtype_patterns]
+
+id_types = """
+ID types for aggregates and entities (one file each in
+crates/{module}/domain/src/models/types/identifiers/):
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoanId([u8; 16]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BookId([u8; 16]);
+
+impl LoanId {
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+// Ids shared by several modules (e.g. UserId) live in shared_kernel_domain.
+
+✅ One ID type per aggregate
+✅ Cannot mix up IDs
+✅ Minted by the generic IdFactory contract, never inside the domain
+"""
+
+constrained_strings = """
+String types with constraints:
+
+pub struct Email(String);
+pub struct PhoneNumber(String);
+pub struct BookIsbn(String);
+pub struct LoanCode(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BookIsbnError {
+    #[error("ISBN length {0} is outside allowed bounds")]
+    InvalidLength(usize),
+}
+
+impl BookIsbn {
+    const MIN_LENGTH: usize = 6;
+    const MAX_LENGTH: usize = 20;
+
+    pub fn new(value: &str) -> Result<Self, BookIsbnError> {
+        let value = value.trim().to_uppercase();
+
+        if value.len() < Self::MIN_LENGTH || value.len() > Self::MAX_LENGTH {
+            return Err(BookIsbnError::InvalidLength(value.len()));
+        }
+
+        Ok(Self(value))
+    }
+}
+
+✅ Validated strings
+✅ Type-safe
+"""
+
+copies_types = """
+Copies types with constraints:
+
+use std::num::NonZeroU32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copies(NonZeroU32);
+
+impl Copies {
+    pub fn new(value: u32) -> Result<Self, CopiesError> {
+        NonZeroU32::new(value)
+            .map(Self)
+            .ok_or(CopiesError::MustBePositive)
+    }
+
+    pub fn value(&self) -> u32 {
+        self.0.get()
+    }
+}
+
+✅ Cannot be zero
+✅ Type-safe
+"""
+
+[testing_newtypes]
+
+test_newtype = """
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_user_id_round_trips_bytes() {
+        let id1 = UserId::from_bytes([7; 16]);
+        let id2 = UserId::from_bytes(*id1.as_bytes());
+
+        assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn test_email_normalization() {
+        let email = Email::new("USER@EXAMPLE.COM").unwrap();
+
+        assert_eq!(email.as_str(), "user@example.com");
+    }
+
+    #[test]
+    fn test_money_arithmetic() {
+        let fine_amount = Money::new(10_000, Currency::Usd).unwrap();
+        let credited = apply_credit_bps(fine_amount, 1_000).unwrap();
+
+        assert_eq!(credited, Money::new(9_000, Currency::Usd).unwrap());
+    }
+}
+"""
+
+[best_practices]
+
+always_wrap_ids = """
+✅ ALWAYS wrap IDs in newtype:
+
+pub struct LoanId([u8; 16]);
+pub struct AccountId([u8; 16]);
+
+❌ NEVER use raw bytes or an external id type directly:
+pub struct Loan {
+    id: [u8; 16],       // ❌ Which entity is this?
+    user: Uuid,     // ❌ External crate type in the domain, easily confused
+}
+"""
+
+private_fields = """
+✅ Make wrapped field private:
+
+pub struct Email(String);  // ← Private field
+
+✅ Provide accessor methods:
+impl Email {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+❌ Don't make field public:
+pub struct Email(pub String);  // ❌ Bypasses validation!
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Using primitives in public API
+
+pub struct Loan {
+    pub account_id: [u8; 16],  // ❌ Primitive
+    pub total: i64,             // ❌ Primitive
+}
+
+✅ Use newtypes:
+
+pub struct Loan {
+    account_id: AccountId,    // ✅ Newtype
+    total: Money,               // ✅ Newtype
+}
+"""
+
+anti_pattern_2 = """
+❌ Not validating in newtype constructor
+
+pub struct Email(String);
+
+impl Email {
+    pub fn new(value: String) -> Self {
+        Self(value)  // ❌ No validation!
+    }
+}
+
+✅ Validate:
+
+impl Email {
+    pub fn new(value: &str) -> Result<Self, EmailError> {
+        if !value.contains('@') {
+            return Err(EmailError::InvalidFormat);
+        }
+
+        Ok(Self(value.to_string()))
+    }
+}
+"""
+
+anti_pattern_3 = """
+❌ Generating ids inside the domain
+
+pub struct LoanId(Uuid);
+
+impl LoanId {
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4())   // ❌ uuid in the domain, randomness in the domain
+    }
+}
+
+✅ Mint through the IdFactory contract (implemented in shared-id-infrastructure):
+let loan_id = LoanId::from_bytes(self.ids.new_id());
+"""
+
+[quick_checklist]
+checklist = """
+When using newtype pattern:
+□ Wrapping primitives in domain types?
+□ NOT using String/raw bytes/i64/external id types in public API?
+□ Identifiers are {Name}Id([u8; 16]) with from_bytes/as_bytes only?
+□ Ids minted via shared_kernel_domain::IdFactory (never generate()/Uuid in domain)?
+□ Field is private?
+□ Validation in constructor (if needed)?
+□ Returning Result from constructor?
+□ Deriving common traits (Debug, Clone, PartialEq) - no serde derives in domain or application?
+□ Implementing FromStr (if needed); id formatting/parsing via shared_id_domain (application), shared_id_application (presentation), or shared_id_infrastructure (persistence uuid seam)?
+□ One newtype per domain concept?
+□ Type names express domain meaning?
+"""

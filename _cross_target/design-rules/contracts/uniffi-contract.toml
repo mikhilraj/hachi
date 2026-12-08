@@ -1,0 +1,333 @@
+# ============================================================
+# CROSS-TARGET RULE: UniFFI contract (rust-sdk <-> kotlin-sdk and swift-sdk)
+# ============================================================
+# Rust side: sdk/crates/{module}/presentation/, sdk/crates/shared/{module}/presentation/,
+#            the root package {project}-core (namespace {project}_core)
+# Kotlin side: android/sdk/shared/ffi/infrastructure/ (generated bindings + NativeCore.kt),
+#              android/sdk/shared/core/infrastructure/ (the Uniffi*Adapters)
+# Swift side:  ios/swift-sdk/Sources/{Project}SdkFFI{Namespace}/ (generated .swift),
+#              Sources/{Project}CoreFFI/include/ (generated headers + module.modulemap),
+#              the Uniffi{Name}Adapters of the generated-types adapter layer
+# Source: _cross_target.md §9.2.3 (with D5, D11, D24, D26, D28, D40, L-23, L-29, L-38;
+#         L-158 for the plan records and the three new agent events)
+
+[metadata]
+rule_id = "uniffi-contract"
+category = "cross-target"
+severity = "error"
+version = "1.0.0"
+binds = ["rust-sdk", "kotlin-sdk", "swift-sdk"]
+
+[metadata.excludes]
+_cross_target = "§3.1, §5.2: no contracts crate names `uniffi`, and a UniFFI record is never a wire type"
+rust-backend = "§3.1: the backend has no FFI"
+kotlin-app = "§9.2.3: only `:sdk:shared:core:infrastructure` imports generated types, and the app sees kotlin-sdk's public API"
+swift-app = "§9.2.3, S-3: only ios/swift-sdk/ sees the generated Swift and the C module; the app depends on the {Project}Sdk product and never imports a generated type or the XCFramework"
+c-lib = "§9.2.4: C hosts bind through the C ABI, whose verbs follow rust-sdk's exports row"
+python-worker = "§11: the worker is not a client"
+react-web = "§9.2.3: a browser has no UniFFI host; the WASM seam is separate (versioning-compatibility.toml [[seams]] wasm, L-149)"
+graphics = "L-155; graphics.md §9.2: the Android boundary is JNI with RegisterNatives, not UniFFI (a Surface -> ANativeWindow needs JNI anyway), so no UniFFI record or namespace exists in graphics/"
+browser-extension = "§9.2.3: a browser has no UniFFI host; the WASM seam is separate (L-149)"
+desktop = "§9.2.3, §9.2.4: it is a C host; it has no generated bindings and no sdk_api_version() check (S-18)"
+macos-app = "S-19, §9.2.3: only ios/swift-sdk/ sees the generated Swift and the C module; the app depends on the {Project}Sdk product"
+watchos-app = "S-20; §9.2.3, D19: no generated Swift, no XCFramework and no .watchOS platform"
+wear-app = "§9.2.3: only :sdk:shared:core:infrastructure imports generated types; wear-app sees kotlin-sdk's public API, exactly as kotlin-app does"
+
+[rule]
+name = "The UniFFI surface is the one in-process contract between the Rust core and its hosts"
+description = """
+The records, enums, objects, callback interfaces and errors exported by rust-sdk's presentation
+crates ARE the contract between the core and every UniFFI host. A host wraps them behind
+its own public API, imports them in one adapter layer, checks the API version at load,
+commits and drift-checks the generated bindings, mirrors wire-projecting enums with an
+unknown entry and maps every error keeping its registry `code`. A UniFFI record is never a
+wire type, and no float, unsigned 64-bit integer, pointer or generic crosses.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+]
+
+[data]
+callbacks = ".code-generation-config/product/contracts/callback-interfaces.toml"
+required_callbacks = ["device_controller.methods", "device_controller.errors.type"]
+
+# ============================================================
+# MODE, SITES AND THE PACKAGE CHOICE (D5, L-38)
+# ============================================================
+
+[mode_and_sites]
+mode = "UniFFI proc-macro mode with library-mode generation: `uniffi-bindgen generate --library lib{project}_core.so`"
+uniffi_version = "0.32.2"  # pinned 22nd-Oct-2026 (L-107); one exact release for the presentation crates, the root package and sdk/xtask (its `cli` feature), L-38
+components = "Every crate that exports items is a UniFFI component: each `{module}-presentation` / `shared-{module}-presentation` crate calls `uniffi::setup_scaffolding!(\"{project}_{module}\")` in its `lib.rs`; the root package calls `uniffi::setup_scaffolding!(\"{project}_core\")`"
+library_mode = "Library mode discovers every component in the cdylib and resolves cross-crate types: one Kotlin file per namespace"
+kotlin_package = "the root namespace {project_package}.sdk.shared.ffi; each module namespace {project_package}.sdk.shared.ffi.{namespace}"
+package_choice = "One package per namespace, from `sdk/uniffi.toml` passed with `--config` (it merges over each crate's own `uniffi.toml`). The scaffold proved on 31st-Oct-2026 that all twelve namespace files in one package do not compile (duplicate top-level helpers), so the root namespace keeps {project_package}.sdk.shared.ffi and each module namespace is {project_package}.sdk.shared.ffi.{namespace}; the switch is recorded in _cross_target.md §9.2.3 and §9.4 (X-10). kotlin-sdk's Konsist and R8 rules use package prefixes and hold either way"
+generator_run = "`just export-bindings` -> `cargo xtask export-bindings` in `sdk/`; `uniffi` with the `cli` feature is a dependency of `sdk/xtask` alone; the root package has no `[[bin]]` and no `cli` feature (D5), so the core is never built for the host only to produce Kotlin"
+firewall = "`uniffi` is a named exception of the dependency firewall at exactly these sites: the presentation crates, the root's `src/lib.rs` scaffolding call and `src/core.rs`, and `sdk/xtask` (§5.2; cross-workspace-owners.toml [named_exceptions])"
+
+# ============================================================
+# ONE SURFACE
+# ============================================================
+
+[surface_rules]
+one_surface = "The records, enums, objects, callback interfaces and errors of the presentation crates are the contract; nothing else crosses"
+wrapped = "kotlin-sdk wraps them behind its own public API (`:sdk:runtime` and the `:sdk:{module}:api` projects) and never exposes a generated type to partners"
+one_importer = "Kotlin: generated types are imported only by `:sdk:shared:core:infrastructure`'s `Uniffi*Adapter`s, apart from the generated bindings' own cross-namespace imports inside `:sdk:shared:ffi:infrastructure`. Swift: only `{Project}SdkSharedFFIInfrastructure` imports the generated `{Project}SdkFFI*` targets, and it re-exports them with `@_exported import`; `{Project}SdkSharedCoreInfrastructure`, which writes the `Uniffi{Name}Adapter`s, imports that umbrella and never a `{Project}SdkFFI*` target or `{Project}CoreFFI`; the generated targets' own cross-namespace and `{Project}CoreFFI` imports inside `Sources/{Project}SdkFFI*/` are the one exception (S-68)"
+
+# ============================================================
+# HOST OBLIGATIONS (D40) and one [hosts.{id}] table per host target
+# ============================================================
+
+[host_obligations]
+statement = "Every UniFFI host target meets the five obligations below and names how in its own `[hosts.{id}]` table"
+"1_wrap" = "It wraps the generated types behind its own public API and imports them in one adapter layer only"
+"2_api_version" = "It compares `sdk_api_version()` at load with a hand-maintained expectation and reports a version mismatch as `SDK_API_MISMATCH`. A UniFFI checksum failure maps to that code if the binding throws a catchable exception. Swift's generated UniFFI initialization traps on checksum mismatch. `just check-drift` guards against binding drift before build."
+"3_drift" = "It commits the generated bindings and fails a drift check against a fresh generation"
+"4_unknown_mirrors" = "It mirrors every exported enum that projects a wire enum, and `AgentEventRecord`, with an unknown entry; an FFI-only enum may stay closed, and adding a variant to it bumps `sdk_api_version()` ([versioning])"
+"5_errors" = "It maps every `{Object}Error` to its own error type and keeps `code`"
+new_host = "swift-sdk joined through `_cross_target_rules.toml [onboarding]` with `[hosts.swift-sdk]` below and a verdict in every scope (S-2, D40); a later host adds its own `[hosts.{id}]` table the same way"
+swift_fallback = "Swift has no packages inside a module, so the Kotlin one-package rule does not carry over: one Swift target per UniFFI namespace plus one umbrella target, and one Clang module `{Project}CoreFFI` over every header by default; if the pinned generator's headers cannot share a module, one Clang target per namespace (S-5; swift-sdk.md §9a item 2)"
+
+[hosts.kotlin-sdk]
+"1_wrap" = "The `Uniffi*Adapter`s of `:sdk:shared:core:infrastructure`; the public API is `:sdk:runtime` and the `:sdk:{module}:api` projects"
+"2_api_version" = "`NativeCore.kt` in `:sdk:shared:ffi:infrastructure` (its one hand-written file) compares `sdkApiVersion()` with `EXPECTED_SDK_API_VERSION`. A version mismatch or a caught UniFFI checksum `RuntimeException` surfaces as `SdkState.Failed(SdkError.CoreIncompatible)` on `{Project}Sdk.state` with code `SDK_API_MISMATCH` (kotlin-sdk D33, S-68)."
+"3_drift" = "`checkBindingsDrift` (Gradle) and `just check-drift`"
+"4_unknown_mirrors" = "The `UNKNOWN` mirrors of the wire enums and `AgentEvent`'s `Unknown`; its FFI-only enums stay closed (kotlin-sdk D17)"
+"5_errors" = "`CoreError` (one variant per distinct `{Object}Error` variant, code kept) in `:sdk:shared:core:domain`, mapped to `CoreFailure` in `:sdk:shared:core:application`, then module `ApplicationError`, then the public `SdkError` through the `:sdk:{module}:api` error mappers (strict api → application → domain; S-68)"
+bindings_path = "android/sdk/shared/ffi/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/ffi/{project}_core.kt for the root namespace, and .../sdk/shared/ffi/{namespace}/{project}_{namespace}.kt for each module namespace (X-10, S-68)"
+jna = "The Kotlin bindings load the library through JNA; its pinned 16 KB-aligned release is recorded once in `folder-structures/generated/artefacts.toml [android]` (L-107)"
+
+[hosts.swift-sdk]
+"1_wrap" = "The `Uniffi{Name}Adapter`s of `ios/swift-sdk/Sources/{Project}SdkSharedCoreInfrastructure/`; the public API is the `{Project}Sdk` facade and the `{Project}Sdk{Module}Api` products, and no generated type is public"
+"2_api_version" = "`NativeCore` in `{Project}SdkSharedFFIInfrastructure` compares `sdkApiVersion()` with `expectedSdkApiVersion` at load. A version mismatch surfaces as `SdkState.failed(.coreIncompatible)` with code `SDK_API_MISMATCH`. UniFFI's generated Swift initialization traps on checksum mismatch. Before build, `just check-drift` checks binding drift and compares the Rust and Swift version literals (S-68)."
+"3_drift" = "`just check-drift`, which runs `cargo xtask export-bindings --language swift --out-dir ../ios/swift-sdk/Sources --check` and diffs the committed tree"
+"4_unknown_mirrors" = "The `unknown` entries of the `{Project}SdkKernel` wire-enum mirrors and `AgentEvent`'s `unknown`; its FFI-only enums stay closed, and adding a variant to one bumps `sdk_api_version()` ([versioning])"
+"5_errors" = "Each generated `{Object}Error` maps to `CoreError` (`{Project}SdkSharedCoreDomain`) → `CoreFailure` (`{Project}SdkSharedCoreApplication`) → module `ApplicationError` → public `SdkError` keeping `code` (strict Api → Application → Domain; S-68); the product's configured callback error type ([data] callbacks, `[device_controller.errors].type`; `KioskControllerError` in the worked library product) maps back toward Rust at the callback"
+bindings_path = "ios/swift-sdk/Sources/{Project}SdkFFI{Namespace}/{Project}SdkFFI{Namespace}.swift (one per UniFFI namespace: {project}_core -> {Project}SdkFFICore, {project}_{module} -> {Project}SdkFFI{Module})"
+c_module = "ios/swift-sdk/Sources/{Project}CoreFFI/include/{Project}CoreFFI{Namespace}.h, one per namespace, plus one generated module.modulemap whose module is {ffi_module} ({Project}CoreFFI by default); the target's one hand-written shim.c includes the headers so SwiftPM has a source file"
+namespace_targets = "One Swift target per namespace (12) plus one infrastructure umbrella `{Project}SdkSharedFFIInfrastructure` target (S-68); one Clang target `{Project}CoreFFI` over all 12 headers by default, falling back to one Clang target per namespace if the pinned generator's headers cannot share a module (S-5, swift-sdk.md §9a item 2)"
+xcframework = "The binary target {Project}Core wraps lib{project}_core.a per slice in Artifacts/{Project}Core.xcframework (ios-arm64, ios-arm64_x86_64-simulator and macos-arm64_x86_64; the first two from aarch64-apple-ios, aarch64-apple-ios-sim and x86_64-apple-ios, the third from aarch64-apple-darwin and x86_64-apple-darwin; built, never committed, S-19, S-26)"
+platforms = "iOS 17 and macOS 14; the generated Swift is platform-neutral; one {Project}Core.xcframework carries the three slices; the app is not a host"  # S-19, S-26: macOS 14 joins at the swift-sdk widening
+generator = "`just export-bindings-swift` -> `sdk/xtask export-bindings --language swift --out-dir ../ios/swift-sdk/Sources`; the pinned uniffi 0.32.2 run proves the module layout at generation time (S-5)"
+
+# ============================================================
+# ALLOWED TYPES and CUSTOM TYPES (D11)
+# ============================================================
+
+[allowed_types]
+allowed = ["String", "i64", "i32", "u32", "u16", "u8", "bool", "Vec<u8> (bytes)", "Vec<T>", "Option<T>", "HashMap<String, T>", "records", "enums (flat and with fields)", "Arc<Object>", "Duration"]
+forbidden = [
+    "f32 / f64 (money and confidence are integers)",
+    "u64 / usize in records (a contract choice, not a host limit: every 64-bit value crosses as i64, as on the wire and in the C ABI, and usize is pointer-width)",
+    "raw pointers",
+    "references",
+    "generics",
+    "trait objects other than callback interfaces",
+    "any shared-api-presentation or shared-api-infrastructure type",
+]
+c_abi_link = "The C ABI carries the same integer ranges (c-abi-contract.toml [integer_ranges]): a change here is a change there"
+
+[custom_types]
+site = "`uniffi::custom_type!` is used in exactly one crate, `shared-common-presentation` (D11, S-65)"
+Timestamp = "i64 (unix ms)"
+Id = "every `{Name}Id` and `CorrelationId` <-> String (hyphenated uuid)"
+LanguageTag = "String (BCP-47)"
+PhoneNumber = "String (E.164)"
+Confidence = "u16 (per mille; the one shared-api-domain primitive that crosses as its representation)"
+money = "`Money` crosses as a record `MoneyRecord { minor_units: i64, currency: String }`, never as a custom type"
+no_others = "No other custom types (D11)"
+
+# ============================================================
+# RECORDS VERSUS WIRE DTOs
+# ============================================================
+
+[records_vs_wire]
+never_wire = "A UniFFI record is never a wire type and never derives `Encode`/`Decode`"
+no_direct_mapping = "Mapping wire DTOs straight to records is forbidden"
+chain = "wire DTO -> sdk application DTO (`sync-application`) -> record (`{module}-presentation` mappers)"
+dependency = "Presentation crates do not depend on `shared-api-presentation` or `shared-api-infrastructure` (§3.1); NO sdk crate imports `shared-api-presentation`, and only `shared-gateway-infrastructure` imports `shared-api-infrastructure` (S-66, wire-contract.toml [who_implements])"
+suffix = "Records carry the `Record` suffix; a UniFFI enum (`Environment`) does not (naming-translation.toml)"
+
+# ============================================================
+# ERRORS
+# ============================================================
+
+[errors]
+shape = "One `#[derive(Debug, thiserror::Error, uniffi::Error)] pub enum {Object}Error` per exported object"
+objects = { "{Project}Core" = "CoreError" }
+object_source = "The root object's `{Project}Core -> CoreError` pair is the only stack-fixed pair. Every other exported `{Object} -> {Object}Error` pair derives from the product's object inventory, product/contracts/rust-sdk-modules.toml [exports.objects], and the objects rust-sdk exports for it (rust-sdk presentation/exports.toml); this contract names no product object"
+module_objects = "Each phase-1 module object of `_cross_target.md` §1.2 adds its own `{Object}Error`, named by rust-sdk"
+named_fields = "Every variant has named fields, `{ code: String }` at minimum, `code` from the registry"
+validation = "`Validation { code: String, field: String }`"
+rejected = "`Rejected { code: String }` for a backend rejection no closer variant names, the registry code kept verbatim (`IDEMPOTENCY_CONFLICT`, `RATE_LIMITED`, a product code such as `{CODE}`, ...)"
+internal = "`Internal { code: String }` only for a failure that carries no registry code (`INTERNAL`) or a caught panic (`INTERNAL_PANIC`), so no business rejection collapses into `Internal`"
+no_flat_error = "No `#[uniffi(flat_error)]` anywhere: it is type-level and discards fields"
+conversion = "`From<ApplicationError> for {Object}Error` is the one conversion per object"
+kotlin_side = "Kotlin receives `{Object}Exception.Variant` with `code` readable; only `:sdk:shared:core:infrastructure` sees it. Its `Uniffi*Adapter`s map every `{Object}Exception` to the domain `CoreError` (`:sdk:shared:core:domain`, code kept), which has one variant per distinct `{Object}Error` variant with the same named payload (every object's `Rejected { code }` and the root's `InvalidConfig { code, field }`, `StoreLocked { code }` and `StoreSchemaTooNew { code }` included); `:sdk:shared:core:application` projects `CoreError` to `CoreFailure`, each module's `ApplicationError` wraps `CoreFailure`, and the `:sdk:{module}:api` error mappers turn `ApplicationError` and `CoreFailure` into the public `SdkError`, choosing the subtype of a `Rejected` from its code (strict api → application → domain, S-68)"
+rate_limit = "A rate limit reaches Kotlin as `Rejected { code: \"RATE_LIMITED\" }` (C status `UNAVAILABLE`, error-code-registry.toml); no core error carries a retry-after"
+sdk_only_codes = "The sdk-only registry codes (`CORE_ALREADY_CREATED`, `REENTRANT_CALL`, `SHUT_DOWN`, `INVALID_CONFIG`, `RUN_NOT_FOUND`) travel through these errors and never through an `ErrorResponse`. `SDK_API_MISMATCH` is not one of them: it is host-detected before core creation (the host compares `sdk_api_version()`, a plain `u32`, with its committed expectation) and is never returned by a Rust `{Object}Error` (error-code-registry.toml [sdk_only_codes] host_detected)"
+event_codes = "These errors are the synchronous path only. A core decision taken after a call returned reaches the host on the event sink: `AgentEventRecord::PolicyBlocked { run_id, code, reason }` carries the registry code, and a plan step's code travels in `PlanStepRecord.error_code`; error-code-registry.toml [core_raised_delivery] names every delivery path"
+
+# ============================================================
+# ASYNC, THREADING AND CANCELLATION (L-29)
+# ============================================================
+
+[async]
+runtime = "Exported `async fn` on objects run on the sdk's one tokio runtime (created in `bootstrap`); Kotlin gets `suspend` functions"
+abandon_safe = "Queries and reads are abandon-safe: spawned and awaited through `AbortOnDrop`, so a cancelled coroutine loses only the reply"
+run_to_completion = ["approve_step", "deny_step", "wipe", "shutdown"]
+run_to_completion_rule = "A state-changing task runs to completion. Its handle is awaited without abort-on-drop. Dropping the caller's continuation loses only the reply while the operation finishes and reports through `AgentEventSink` (L-29). Lifecycle calls follow the exceptions in the dispatch rule."
+per_method_source = "rust-sdk/design-rules/_cross_cutting/ffi/ffi-async-runtime.toml [dispatch_classes] classifies each method. Its [dispatch_classes.run_to_completion].lifecycle_note governs create and shutdown. Cancelling create invokes BuildCancelGuard to abort startup, stop the runtime and release the one-core slot. Shutdown calls CoreState::shutdown directly so the awaiting host thread can drop the runtime."
+
+[threading]
+send_sync = "Every exported object is `Send + Sync` (interior mutability through the runtime's primitives); any Kotlin thread may call any method"
+cancellation = "When the host drops an async continuation, only an abandon-safe call's task is aborted on drop. For a dispatched run-to-completion operation, only the reply is dropped. The lifecycle exceptions for create and shutdown follow [async].per_method_source. Dropping a continuation does not cancel the run it belongs to."
+run_end = "A run ends only through `cancel_run(run_id)` or the backend's cancellation over the task stream"
+
+# ============================================================
+# CALLBACK INTERFACES (D28, L-23)
+# ============================================================
+
+[callback_interfaces]
+exactly_three = ["the product's device-control callback (product/contracts/callback-interfaces.toml [device_controller])", "AgentEventSink", "LogSink"]
+declaration = "`#[uniffi::export(with_foreign)] pub trait ...: Send + Sync`; callback interfaces are synchronous"
+report_only = "`on_event` and `emit` return promptly and never block; the foreign side marshals to its main thread itself and never calls an exported method on the callback's own stack"
+timeout = "`CALLBACK_TIMEOUT_MS` = 5 000 ms (`shared-api-domain` `limit_constants.rs`), the deadline on both seams; kotlin-sdk projects it into `CoreConstants.kt` under `just check-drift`"
+
+[callback_interfaces.AgentEventSink]
+methods = ["on_event(event: AgentEventRecord)"]
+calling_thread = "The runtime worker of the sdk's one ordered dispatch task, so events arrive in order"
+kind = "Report-only, returns immediately"
+
+[callback_interfaces.LogSink]
+methods = ["emit(record: LogRecord)"]
+calling_thread = "Synchronously on the emitting thread"
+kind = "Report-only"
+
+[callback_interfaces.pushed_not_pulled]
+rule = "Audio frames, notification snapshots, connectivity changes and consent decisions are pushed by the host into exported methods, never pulled through a callback"
+exports = "The exported methods that receive them, and the objects that own those methods, are the ones product/contracts/rust-sdk-modules.toml [exports.objects] and rust-sdk's exports (rust-sdk presentation/exports.toml) name; this contract fixes no object or method name for them"
+passive_inbox = "The product's passive features push call-screening requests and usage events the same way, into exports rust-sdk names (`_cross_target.md` §1.2)"
+banned = ["AudioSource", "NotificationSource", "ConsentPrompter", "update_consent", "a key-provider callback", "a signer callback"]
+database_key = "The host passes the 32-byte database key in `CoreConfigRecord.database_key` at `create` (D26)"
+
+# ============================================================
+# RECORDS THAT CROSS AT create AND ON EVERY EVENT
+# ============================================================
+
+[records]
+core_config = "CoreConfigRecord { environment: Environment, data_dir: String, database_key: Vec<u8>, device_token: Option<String>, language_tag: LanguageTag, host_app_version: String }"
+core_config_rule = "Nothing else: no consent, no capability flags, no model knowledge. `device_token`: a partner-embedded host may inject a backend-issued token; otherwise the backend issues one after phone-OTP login through the sdk, which stores it; the sdk never mints a token"
+environment = "Environment { Production, Staging, Local { base_url: String } }: a UniFFI enum (no `Record` suffix)"
+base_urls = "rust-sdk holds `BASE_URL_PRODUCTION` and `BASE_URL_STAGING` from the `{base_url_production}`/`{base_url_staging}` tokens set in config/project.toml before scaffold (L-03); `Environment::base_url()` returns the one for the variant; `Local` is refused by `CoreConfigValidator` in release builds"
+agent_event = "AgentEventRecord: the one event enum the sink receives; every known variant carries `correlation_id` and `account_id: Option<UserId>`, the opaque signed-in account the core stamped when it emitted the event (`None` when no session is established), while `Unknown` carries `wire_name` with `correlation_id: Option<String>` and `account_id: Option<UserId>`; Kotlin mirrors it as `AgentEvent` plus `Unknown` (kotlin-sdk's `CoreEventRecord` name is withdrawn)"
+agent_event_core_set = [
+    "StepStarted { run_id, step_index }",
+    "StepCompleted { run_id, step_index, outcome }",
+    "ApprovalRequested { approval_id, kind, amount: Option<MoneyRecord>, summary }",
+    "QuestionAsked { run_id, question_id, question }",
+    "PolicyBlocked { run_id, code, reason }",
+    "BudgetExhausted { run_id }",
+    "RunFinished { run_id, status }",
+    "TaskUpdated { task_id, status }",
+    "MessageReceived { message_id, task_id: Option<String>, author, text, at_ms }",
+    "ReceiptSegmentReady { recording_id }",
+    "ConnectivityChanged { state }",
+    "ConsentWithdrawn { purpose }",
+    "UpdateRequired { min_app_version }",
+    "PlanUpdated { task_id, progress: PlanProgressRecord }",
+    "DeviceStepStarted { task_id, step_id, label }",
+    "DeviceStepFinished { task_id, step_id, outcome }",
+]
+approval_amount = "ApprovalRequested.amount is Option<MoneyRecord>. Some with zero minor_units and a valid currency is present. In the fixed C event the all-zero currency field denotes None (shared-vocabularies.toml [values.money])."
+plan_records = "PlanProgressRecord { task_id, plan_id, revision: u16, steps: Vec<PlanStepRecord> (at most MAX_PLAN_STEPS), updated_at: Timestamp } and PlanStepRecord { step_id, seq: u16, executor: StepExecutorRecord, status: PlanStepStatusRecord, label: String, error_code: Option<String>, failure_reason: Option<String> }. `error_code` and `failure_reason` are present on failed steps only (both `None` on every other status, matching wire-contract.toml [plans] step_failure). StepExecutorRecord and PlanStepStatusRecord are FFI enums mirroring StepExecutor and PlanStepStatus, each with UNKNOWN; nothing else of the plan crosses (no instruction, route, objective or extracted value), and the label is user-facing text only (L-158; agent-split.md §5.7)"
+question_asked = "A device run's ask-user action, answered with `answer_user`; a question a server-side task step asks arrives as `MessageReceived` on its task (wire-contract.toml [messages])"
+no_agent_speech = "No agent-speech variant: the product's launch scope has no device speech playback (the agent speaks on calls, server-side; product/features/feature-scope.toml). Revision 2's `UtteranceReady` leaves the set; the name stays only with the audio module's user-speech event"
+module_variants = "The phase-1 feature modules add their variants to the core set additively; rust-sdk names them and Kotlin's `Unknown` absorbs any it does not know"
+log_record = "LogRecord { level, fields }: the level inside it and only the allow-listed fields of observability-correlation.toml"
+
+# ============================================================
+# PANICS (D24)
+# ============================================================
+
+[panics]
+wrapping = "Every exported function body is wrapped so a panic becomes `{Object}Error::Internal { code: \"INTERNAL_PANIC\" }` (UniFFI's own panic conversion plus the sdk's counter)"
+profile = "The sdk workspace keeps `panic = \"unwind\"` in every profile (D24)"
+
+# ============================================================
+# VERSIONING
+# ============================================================
+
+[versioning]
+function = "`sdk_api_version() -> u32`: a free `#[uniffi::export]` function of the root namespace `{project}_core` (a function, because proc-macro mode exports no constants; free, because the host calls it before `create` and an object exports only constructors and `&self` methods; `sdk_version()` likewise)"
+value = "Returns rust-sdk's `SDK_API_VERSION` (`shared-common-presentation` `constants/`, S-65)"
+check = "Kotlin's `NativeCore.kt` maps a version mismatch against `EXPECTED_SDK_API_VERSION` or a caught UniFFI checksum `RuntimeException` to `SDK_API_MISMATCH`. Swift compares `sdkApiVersion()` with `NativeCore.expectedSdkApiVersion` in `{Project}SdkSharedFFIInfrastructure` and maps a version mismatch to `SDK_API_MISMATCH`. The code surfaces during the asynchronous bootstrap's native-library phase, after `initialize` returns (kotlin-sdk D33, S-2, S-68). UniFFI's generated Swift initialization traps on checksum mismatch. `just check-drift` guards against binding drift before build."
+drift = "`just check-drift` compares `SDK_API_VERSION` against both `EXPECTED_SDK_API_VERSION` (`NativeCore.kt`) and `NativeCore.expectedSdkApiVersion` (`{Project}SdkSharedFFIInfrastructure`), and fails when either differs, so no unit test reads Rust"
+bump = "Bump on any removed or changed exported item, and on a variant added to an FFI-only (closed) enum"
+no_bump = "Additive changes: new optional record fields with `#[uniffi(default)]`, new methods, new enum variants where the host has an `UNKNOWN` mirror"
+seam_row = "versioning-compatibility.toml [[seams]] (uniffi)"
+
+# ============================================================
+# GENERATION AND DRIFT (D4, D5)
+# ============================================================
+
+[generation]
+command = "just export-bindings -> cargo xtask export-bindings (sdk/) = uniffi-bindgen generate --library target/<triple>/release/lib{project}_core.so --language kotlin --config sdk/uniffi.toml --out-dir android/sdk/shared/ffi/infrastructure/src/main/kotlin/"
+committed = "Yes: android/sdk/shared/ffi/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/ffi/ (generated-artefacts.toml); never edited by hand"
+drift = "`checkBindingsDrift` fails CI when the committed file differs from a fresh generation; `just check-drift` covers it too"
+
+[swift]
+rule = "Same crates, `--language swift`, `[bindings.swift]` in `sdk/uniffi.toml`; no Rust change (D19, S-2). swift-sdk hosts the seam through `[hosts.swift-sdk]` and a verdict in every scope (D40)"
+package_choice = "Swift has no packages inside a module: one Swift target per UniFFI namespace (12) plus one umbrella target, never the Kotlin one-target-per-package shape. The default is one Clang module `{Project}CoreFFI` over all 12 generated headers; if the pinned generator's headers cannot share a module, the fallback is one Clang target per namespace (S-5, swift-sdk.md §9a item 2). No Rust change either way"
+ffi_module = "{Project}CoreFFI"
+module_name = "{Project}SdkFFICore"
+per_namespace = "`[crates.{namespace}_presentation.bindings.swift] module_name = \"{Project}SdkFFI{Namespace}\"` for the 12 namespaces (swift-sdk.md §9a item 7); if the pinned generator rejects the keys, the generated `{namespace}FFI` module names are used and the Swift target names follow them"
+generator_run = "`just export-bindings-swift` -> `cd sdk && cargo xtask export-bindings --language swift --out-dir ../ios/swift-sdk/Sources`, committed and diffed by `just check-drift` (which runs the same command with `--check`)"
+status = "active since 31st-Oct-2026 (slice A): ios/swift-sdk/ exists and `just export-bindings-swift` writes the twelve generated modules and the one Clang module; the facade, module and API-baseline rows are committed and recorded in folder-structures/generated/artefacts.toml (`[[artefacts]]` entries \"Swift bindings, headers and modulemap\", \"ErrorCodes.swift and FeatureFlags.swift\" and \"Swift API baselines\"; S-2, S-5)"
+
+[quick_check]
+check = """
+✅ Every exported type is in [allowed_types]: no f32/f64, no u64/usize in records, no generics, no shared-api-presentation or shared-api-infrastructure type?
+✅ uniffi::custom_type! only in shared-common-presentation, only for the five kernel/api-domain primitives (bridged through shared-api-application)?
+✅ No record derives Encode/Decode; no wire DTO is mapped straight to a record?
+✅ One {Object}Error per object, named fields with code, no #[uniffi(flat_error)]?
+✅ Exactly three callback interfaces (the product's device-control callback, AgentEventSink, LogSink)?
+✅ Does each async method use its rust-sdk dispatch class, with abort-on-drop for abandon-safe tasks, dropped replies for run-to-completion tasks and the specified lifecycle handling for create and shutdown?
+✅ Kotlin: generated types imported only by :sdk:shared:core:infrastructure, plus the generated cross-namespace imports inside :sdk:shared:ffi:infrastructure? Swift: only {Project}SdkSharedFFIInfrastructure imports and re-exports (@_exported import) the generated {Project}SdkFFI* targets, {Project}SdkSharedCoreInfrastructure imports that umbrella and never {Project}SdkFFI* or {Project}CoreFFI, and the only other imports are the generated cross-namespace and {Project}CoreFFI imports inside Sources/{Project}SdkFFI*/ ([surface_rules] one_importer)? Bindings committed and drift-checked on both hosts?
+✅ PlanProgressRecord (with updated_at: Timestamp) and PlanStepRecord carry only progress (executor, status, seq, label, and failed-step error_code/failure_reason), never an instruction, route, objective or extracted value (L-158)?
+✅ SDK_API_VERSION equals both EXPECTED_SDK_API_VERSION (Kotlin) and NativeCore.expectedSdkApiVersion (Swift) (just check-drift)?
+"""
+
+[example]
+code = """
+// sdk/crates/lending/presentation/src/errors/loan_error.rs
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum LoanError {
+    #[error("validation failed: {field}")]
+    Validation { code: String, field: String },
+    #[error("loan not found")]
+    NotFound { code: String }, // a registry code (error-code-registry.toml)
+    #[error("rejected by the backend")]
+    Rejected { code: String }, // any registry code with an http_status
+    #[error("internal")]
+    Internal { code: String }, // "INTERNAL" or "INTERNAL_PANIC" only
+}
+
+// sdk/crates/lending/presentation/src/records/loan_record.rs
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LoanRecord {
+    // Crosses as String (custom type, shared-common-presentation).
+    pub loan_id: LoanId,
+    pub title: String,         // "Print book", localised by the backend
+    pub updated_at: Timestamp, // crosses as i64 unix ms
+    #[uniffi(default = None)]
+    pub pending_approval_id: Option<ApprovalId>,
+}
+"""

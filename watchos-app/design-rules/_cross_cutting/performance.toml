@@ -1,0 +1,123 @@
+# ============================================================
+# DESIGN RULE: Performance budgets, measured on the release reference device
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 7.2, section 8,
+# section 10; S-13, S-20; D11, D20.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "performance"
+layer = "cross_cutting"
+category = "performance"
+severity = "error"
+applies_to = ["presentation", "relay", "complications", "shell", "testing"]
+version = "1.0.0"
+
+[rule]
+name = "Performance budgets, measured on the release reference device"
+description = """
+The watch has no baseline profile and no hosted runner: watchOS launch is dominated by the
+system, and a simulator timing would not predict a device. The budgets below are measured on the
+S-13 reference device at release and recorded in artefacts.toml [watchos] release_check; CI runs
+the unit and snapshot suites only. A regression is a new ledger row or a release-gate failure,
+never a silently raised number. The one measurement a unit test can make is the snapshot's
+encoded size and decode time, and the contract test asserts both against the caps.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+]
+
+[budgets]
+launch = "first frame with content <= 1.0 s from a cold start, on the reference device"
+snapshot_decode = "one 16 KiB envelope decodes in <= 50 ms on the reference device; the unit test asserts the simulator figure against the same number"
+store_write = "one snapshot file writes in <= 20 ms; the store test measures the write"
+resident = "resident memory <= 30 MB after the four surfaces have been opened"
+envelope = "the relay envelope is <= 16 KiB; RelayContract.maxEnvelopeBytes is the cap, not a target"
+complication_reload = "a reloadTimelines call reaches the complication in <= 1 s while the widget is visible"
+reference_device = "Apple Watch SE (2nd generation) class, the S-13 reference device"
+measurement = "at release, recorded in artefacts.toml [watchos] release_check; a CI simulator number never replaces it"
+regression = "a new ledger row or a release-gate failure; a budget is never silently raised"
+
+[what_the_tests_measure]
+contract_test = "the encoded size and the decode time of the fixture on the simulator, asserted against the cap and the 50 ms budget"
+store_test = "the write time of one snapshot on the simulator, reported and asserted with a generous bound"
+snapshot_suite = "the pixel comparison only; it is not a performance test"
+not_measured = ["launch", "resident memory", "complication reload latency", "always-on frame rate"]
+why_not_ci = "a simulator timing would not predict a device, and the watchOS job runs no hosted performance runner (section 8)"
+
+[design_rules]
+decode_once = "decode a delivery once in the codec and pass the value; a second decode on the main actor is a finding"
+no_launch_io = "the launch path reads the one stored snapshot and nothing else; no directory scan, no second file and no session wait"
+small_state = "WatchAppState keeps the last snapshot, the path and the last reply; it never keeps the whole history"
+lazy_work = "the list renders at most maxPendingApprovals items; no background refresh and no timer (D17)"
+complication_read = "the timeline provider reads the store once per call and builds one entry; no network and no session"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = "RelayCodec checks Data.count against RelayContract.maxEnvelopeBytes before decoding."
+forbidden = "A second JSONDecoder in a view model decodes the same delivery again."
+budget = "A 20 MB state cache is removed before release; the resident budget is 30 MB, not a target to fill."
+
+[enforcement]
+compliance_scan = "Read the launch path, the decode path, the store path and the timeline provider. Flag a second decode, a launch-time file scan, an unbounded history, a background refresh or a timer, and a budget that is not recorded in artefacts.toml [watchos] release_check. Report file:line and the path that should change."
+
+[quick_check]
+check = """
+✅ Does the launch path read one snapshot and start no network or scan?
+✅ Is every delivery decoded once?
+✅ Is the envelope under 16 KiB and the state bounded?
+✅ Does the timeline provider read the store once per call?
+✅ Is every budget recorded on the reference device at release?
+"""
+
+[agent_instructions]
+before_writing = "Read this file and every must_read; apply the rule to the file you are about to write, not after it."
+when_reviewing = "Report the file, the line, the rule and the smallest fix; do not restate the rule in the finding."
+when_blocked = "Stop and report the missing input; never weaken the rule, and never edit _cross_target or another target's folder."
+
+[verification]
+architecture_test = "{Project}WatchArchitectureTests PlacementTests and RelayAccessTests"
+script = "ios/watchos-app/scripts/check-boundaries.sh only where the rule is an import"
+review = "the release check is the only measurement that gates the budgets; a finding without a file:line is not a finding"
+
+[example]
+code = '''
+// Sources/{Project}WatchRelay/Codec/RelayCodec.swift: decode once, refuse an oversized payload
+public func decode(_ data: Data) throws -> RelayEnvelope {
+    guard data.count <= RelayContract.maxEnvelopeBytes else {
+        throw RelayError.tooLarge(actualBytes: data.count)
+    }
+    guard let probe = try? decoder.decode(RelayVersionProbe.self, from: data) else {
+        throw RelayError.malformed(kind: .unknown)
+    }
+    guard probe.contractVersion == RelayContract.contractVersion else {
+        throw RelayError.versionMismatch(found: probe.contractVersion)
+    }
+    do {
+        return try decoder.decode(RelayEnvelope.self, from: data)
+    } catch {
+        throw RelayError.malformed(kind: probe.kind)
+    }
+}
+
+// Sources/{Project}WatchShell/WatchAppState.swift: the state is bounded
+@Observable @MainActor
+final class WatchAppState {
+    private(set) var snapshot: WatchSnapshot?
+    private(set) var lastReply: WatchReply?
+    private(set) var path: [WatchRoute] = []
+}
+
+// ❌ a launch path that scans the container and a second decode in a model
+for url in try FileManager.default.contentsOfDirectory(at: container, ...) { ... }
+let reply = try JSONDecoder().decode(WatchReply.self, from: data)
+'''

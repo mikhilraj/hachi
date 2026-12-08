@@ -1,0 +1,484 @@
+# ============================================================
+# CROSS-CUTTING RULE: External dependencies (the dependency firewall)
+# ============================================================
+# Applies to: ALL LAYERS
+
+[metadata]
+rule_id = "external-dependencies"
+category = "dependencies"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "One short allowlist, one owner module per dependency, nothing else"
+description = """
+The worker is a media relay (L-111). Its dependency surface is deliberately tiny: a control-API
+framework, an ASGI server, one HTTP client, one settings library, the media-pipeline library and —
+only when a provider has no HTTP API — that provider's SDK. Each of those is named in exactly ONE
+owner module and imported from nowhere else; every other module reaches it through the owner's
+first-party surface.
+
+Nothing on the banned list enters the worker at any point, in code, in a manifest or in a comment:
+a model-provider SDK or a call to a model provider (the worker calls no model), an ORM or database
+client (the worker has no database), a queue client (it has no queue), a JWT library (it
+authenticates nothing — the backend does), the legacy synchronous HTTP library (there is one HTTP
+client), eval/exec, and any provider or model word.
+"""
+
+# ============================================================
+# THE ALLOWLIST — and who owns each entry
+# ============================================================
+
+[allowed]
+control_api = "the ASGI control-API framework (FastAPI + Starlette) — owned by src/{worker_package}/api/routes/ and src/{worker_package}/api/dependencies.py (api/schemas/ imports only pydantic); imported in main.py for the app factory only"
+server = "the ASGI server (uvicorn) — owned by src/{worker_package}/main.py; the only place it is named, and only to serve build_app with --factory and --no-access-log"
+http_client = "the one HTTP client (httpx) — owned by src/{worker_package}/infrastructure/http/http_client.py; every outbound request (speech, telephony, backend webhooks) goes through that owner"
+idna = "the IDNA library (idna), which httpx already depends on — owned by src/{worker_package}/infrastructure/browser/playwright_renderer.py, the only module that imports it: its uts46_remap is the UTS 46 mapping table the render adapter writes a checked host with, nontransitional and without STD3 rules, exactly as WHATWG and the browser write it; the standard library's encodings.idna is IDNA 2003 and does not"
+schemas = "the validation library (pydantic) — owned by src/{worker_package}/api/schemas/ for request and response models, and used alongside pydantic-settings in src/{worker_package}/infrastructure/config/settings.py (Field, SecretStr, validators)"
+settings = "the settings library (pydantic-settings) — owned by src/{worker_package}/infrastructure/config/settings.py; the only reader of product configuration ({PROJECT}_ keys). The one other environment read is child_environment() in the same module, which copies the fixed CHILD_ENV_NAMES allow-list (no {PROJECT}_ key, no secret) for the worker's child processes"
+media_pipeline = "the media-pipeline library — owned by src/{worker_package}/infrastructure/telephony/; imported only there, and reached by the application through the media-transport port"
+provider_sdk = "a speech or telephony provider SDK — allowed only when that provider has no in-region HTTP API; then it is owned by its one module in infrastructure/speech/ or infrastructure/telephony/ and is named nowhere else"
+tool_runtimes = "the three server-tool runtimes (render, extract and OCR), each owned by its one adapter module and imported or executed only there and only lazily, so a deployment without one still boots; the chosen runtimes are product data, and an OCR executable is a system package, not a Python dependency."
+stdlib = "everything else: asyncio, json, hmac, hashlib, logging, dataclasses, enum, typing, datetime, collections, contextlib — no dependency, no owner needed"
+
+[owner_shape]
+rule = "An owner is one module (or one package) inside the layer that uses the dependency. It imports the dependency, exposes a thin first-party surface (a class, a Protocol implementation or a few functions) and is the only file that names the dependency."
+wiring = "main.py constructs the owner and injects it. Callers depend on the interface the owner exposes (usually an application port), never on the dependency itself."
+swap_seam = "Replacing the media-pipeline library or a provider SDK touches its owner module and main.py, and nothing else. That is the test of an owner."
+
+# ============================================================
+# THE BANNED LIST
+# ============================================================
+
+[banned]
+model_providers = "Any model-provider SDK, any HTTP call to a model provider, any model name, any provider host, any prompt text. The worker is a relay: transcripts leave it for the backend, whose redaction subsystem handles them before any decision (L-111)."
+persistence = "Any ORM, any database driver, any migration tool. The worker holds one live media session in memory and persists nothing."
+queues = "Any message-broker or cache client. The worker receives control calls and sends signed webhooks; it has neither a queue nor a cache."
+auth_libraries = "Any JWT or OAuth library. The worker authenticates no end user and issues no token; the backend controls the call session (L-92)."
+legacy_http = "The synchronous HTTP library (requests). One asynchronous HTTP client, through its owner, with timeouts."
+dynamic_execution = "eval, exec, compile on data, importlib on a runtime string."
+analytics = "Any third-party analytics, crash-reporting or remote-config SDK (D15)."
+duplicate_of_stdlib = "A helper package for something the stdlib does (an HTTP retry package for asyncio, a dotenv reader beside the settings library, a UUID package for hmac and hashlib)."
+
+[versioning]
+pins = "pyproject.toml declares a compatible range per dependency (a floor and an upper bound), never a wildcard and never an unpinned name."
+lock = "One committed uv lock covers the worker, in one of the two places build/tooling.toml [pyproject] lock names: workers/{worker_package}/uv.lock beside pyproject.toml, or, where the worker is a member of a uv workspace, that workspace's shared root uv.lock (the deployment's lock). CI installs from it; a dependency added without regenerating the lock is a finding. The lock holds its roots, the project's own entry (uv's local editable or virtual package, which every uv lock carries), any workspace member's entry and each requirement its [manifest.dependency-groups] lists (a workspace root's own groups), and everything those roots reach. A package only a dependency needs is locked and pinned there, never declared in pyproject.toml and never listed in [allowed]; a package the worker imports itself is declared and listed in [allowed] even when a dependency needs it too, as idna is beside httpx."
+additions = "A new dependency is a reviewed change to pyproject.toml plus its owner module plus this rule's [allowed] table. There is no ad-hoc import."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. List the direct dependencies in workers/{worker_package}/pyproject.toml's dependency groups
+   ([project] dependencies, [project.optional-dependencies] and [dependency-groups] dev). Every
+   runtime name must be one of [allowed] and every dev name one of the gates of
+   build/tooling.toml, each with a bounded range (a floor and an upper bound). The allow-list
+   applies to these manifest entries whatever else depends on them, so an [allowed] name that a
+   dependency also needs (idna beside httpx) is a valid entry; any other name is a violation,
+   including a transitive helper declared directly.
+2. Read the worker's lock where [versioning] lock puts it (workers/{worker_package}/uv.lock, or the
+   shared root uv.lock of the uv workspace that holds the worker as a member) and traverse it from
+   its roots: the project's own entry (uv's local `source = { editable = "." }` or
+   `{ virtual = "." }` package), any workspace member's entry, and each requirement the lock's
+   [manifest.dependency-groups] lists (a workspace root's own groups, which no package entry
+   carries when the root has no [project]), following each entry's dependencies, optional
+   dependencies and dev groups. Every locked package must be a root or
+   reached from one: a locked package no root reaches is a violation, and so is any locked name
+   from a banned family. A package an approved dependency pulls in (httpx's httpcore, say) is not
+   in [allowed] and is not a finding.
+3. Grep workers/{worker_package}/src/ for each allowed dependency's import name. Every hit must be inside
+   its owner module ([allowed] names it). An import elsewhere is a violation.
+4. Grep for the banned imports by name (the ORM, database, queue, JWT and legacy-HTTP families),
+   and for eval / exec / compile( .
+5. Grep for a model-provider host or SDK: read the identifier list from
+   .code-generation-config/stack/_cross_target/design-rules/contracts/model-opacity.toml
+   [grep_patterns] identifiers and the provider word list from the product file that rule's
+   [data] providers names (.code-generation-config/product/contracts/providers.toml
+   [grep_patterns] provider_words), and match both over workers/{worker_package}/ — do not retype
+   a word in the report.
+6. Report file:line for each out-of-owner import, each direct dependency outside its list, each
+   locked package outside the closure and each banned dependency.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "May this module name this dependency?"
+check = """
+✅ api/schemas/ imports the validation library — it is the schema owner
+✅ infrastructure/http/http_client.py imports the HTTP client — it is the one HTTP owner
+✅ infrastructure/config/settings.py imports the settings library — it is the environment owner
+✅ infrastructure/telephony/ imports the media-pipeline library — it is the media-transport owner
+✅ main.py imports the ASGI framework and the server to build and run the app
+✅ the AsyncClient uses httpx.AsyncHTTPTransport and the owner writes the bounded retry with backoff and jitter
+✅ post_bytes(url_or_path, *, headers, content, timeout=None) is the one call shape; a None
+  timeout keeps HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT and never disables it
+✅ post_bytes maps a timeout/rejected/unavailable answer to its typed port error
+✅ the speech long poll passes SPEECH_POLL_TIMEOUT_SECONDS, its own read timeout (L-131(2))
+✅ a 5xx, a 429, a timeout and a transport error are retried up to MAX_ATTEMPTS with the same body and delivery id, re-signing a webhook with a fresh timestamp on every attempt (L-135)
+✅ any other 4xx is refused at once and is never retried (L-126(5))
+❌ application/services/ importing httpx or the media-pipeline library
+❌ a second httpx client constructed in infrastructure/speech/
+❌ an ORM import anywhere — the worker persists nothing
+❌ a JWT library — the worker authenticates nothing
+❌ a model-provider SDK or host, or a model name in code, a constant or a comment (L-111)
+❌ requests.get(...) in a provider module
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+# infrastructure/http/http_client.py — the ONE owner of the HTTP client
+from __future__ import annotations
+
+import asyncio
+import random
+import weakref
+from collections.abc import Callable, Mapping
+from typing import Final, Never, Protocol, runtime_checkable
+
+import httpx
+
+from {worker_package}.application.errors import (
+    PortRejectedError,
+    PortTimeoutError,
+    PortUnavailableError,
+)
+from {worker_package}.infrastructure.config.constants import (
+    BASE_BACKOFF_SECONDS,
+    HTTP_MAX_RESPONSE_BYTES,
+    HTTP_TIMEOUT_SECONDS,
+    MAX_ATTEMPTS,
+    MAX_BACKOFF_SECONDS,
+)
+from {worker_package}.infrastructure.config.settings import Settings
+
+_HTTP_TOO_MANY_REQUESTS: Final[int] = 429
+_HTTP_SERVER_ERROR_MIN: Final[int] = 500
+_HTTP_MAX_CONNECTIONS: Final[int] = 64
+_HTTP_MAX_KEEPALIVE_CONNECTIONS: Final[int] = 16
+_HTTP_LIMITS: Final = httpx.Limits(
+    max_connections=_HTTP_MAX_CONNECTIONS,
+    max_keepalive_connections=_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+)
+# Every request asks for the answer unencoded, and an answer in any other content encoding is
+# refused unread: a decompressor could turn one small chunk into an unbounded one.
+_ACCEPT_ENCODING: Final[str] = "Accept-Encoding"
+_CONTENT_ENCODING: Final[str] = "Content-Encoding"
+_IDENTITY: Final[str] = "identity"
+_IDENTITY_ENCODINGS: Final[frozenset[str]] = frozenset({"", _IDENTITY})
+# httpx exposes the network stream under an answer as this response extension.
+_NETWORK_STREAM: Final[str] = "network_stream"
+# httpx hands this request extension to httpcore, which awaits it after each step of a request; the
+# two steps below return the network stream a new connection opened: its TCP stream, then for
+# https the TLS stream over it.
+_TRACE: Final[str] = "trace"
+_RETURN_VALUE: Final[str] = "return_value"
+_STREAM_OPENED: Final[frozenset[str]] = frozenset(
+    {"connection.connect_tcp.complete", "connection.start_tls.complete"}
+)
+
+
+@runtime_checkable
+class _NetworkStream(Protocol):
+    """A network stream httpcore opened for a connection; closing it aborts its socket."""
+
+    async def aclose(self) -> None:
+        """Closes the stream."""
+
+
+def _retrieve(close: asyncio.Task[None]) -> None:
+    """Reads an ended close's outcome, so a failure it ended with is never reported unretrieved."""
+    if not close.cancelled():
+        close.exception()
+
+
+async def _join_for_passes(closes: list[asyncio.Task[None]]) -> None:
+    """Waits for closes to end, for at most one event-loop pass per connection the pool can hold."""
+    for _ in range(_HTTP_MAX_CONNECTIONS):
+        if all(close.done() for close in closes):
+            return
+        await asyncio.sleep(0)
+
+
+class _AttemptStreams:
+    """The network streams one request attempt opened, held until its answer arrives.
+
+    httpcore closes a new connection's TCP stream when its TLS negotiation fails, not when it is
+    cancelled, and the pool never closes a connection that did not finish opening, so a cancelled
+    attempt closes what it opened itself. Each stream also joins the client's owned set.
+
+    Args:
+        owned: The client's set of every stream its requests opened.
+    """
+
+    def __init__(self, owned: weakref.WeakSet[_NetworkStream]) -> None:
+        self._owned = owned
+        self._opened: list[_NetworkStream] = []
+
+    async def record(self, step: str, info: Mapping[str, object]) -> None:
+        """Keeps each stream the attempt opens; httpx passes this as the trace extension.
+
+        Args:
+            step: The httpcore step that just ended, such as connection.connect_tcp.complete.
+            info: That step's details; an opening step's return_value is the new stream.
+        """
+        stream = info.get(_RETURN_VALUE)
+        if step in _STREAM_OPENED and isinstance(stream, _NetworkStream):
+            self._opened.append(stream)
+            self._owned.add(stream)
+
+    def answered(self) -> None:
+        """Hands the streams over once the answer arrived: its own close owns them from here."""
+        self._opened.clear()
+
+    async def aclose(self) -> None:
+        """Closes each stream the attempt opened and still holds, aborting its socket."""
+        for stream in self._opened:
+            await stream.aclose()
+
+
+def _raise_exhausted(
+    last_status_error: httpx.HTTPStatusError | None,
+    last_transport_error: httpx.TransportError | None,
+) -> Never:
+    """Raises the typed port error matching the final exhausted attempt."""
+    if last_status_error is not None:
+        raise PortRejectedError() from last_status_error
+    if isinstance(last_transport_error, httpx.TimeoutException):
+        raise PortTimeoutError() from last_transport_error
+    raise PortUnavailableError() from last_transport_error
+
+
+async def _bounded_body(response: httpx.Response) -> bytes:
+    """Reads a streamed answer chunk by chunk, within HTTP_MAX_RESPONSE_BYTES.
+
+    An answer in a content encoding other than identity is refused before its body is read, so
+    aiter_bytes decompresses nothing and yields each chunk as it arrived. Each chunk is checked
+    against the room left before it is kept, so the buffer never holds more than the bound. A
+    read that is cancelled, as shutdown aborts one at its deadline, closes the answer's network
+    stream before the cancellation goes on: closing it aborts the socket at once, so a close the
+    deadline cut short never leaves the connection's socket open (L-127(4)).
+
+    Raises:
+        PortRejectedError: The answer is content-encoded or longer than HTTP_MAX_RESPONSE_BYTES;
+            the rest is not read.
+    """
+    encoding = response.headers.get(_CONTENT_ENCODING, _IDENTITY).strip().lower()
+    if encoding not in _IDENTITY_ENCODINGS:
+        raise PortRejectedError()
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_bytes():
+            if len(chunk) > HTTP_MAX_RESPONSE_BYTES - len(body):
+                raise PortRejectedError()
+            body += chunk
+    except asyncio.CancelledError:
+        stream = response.extensions.get(_NETWORK_STREAM)
+        if stream is not None:
+            await stream.aclose()
+        raise
+    return bytes(body)
+
+
+class HttpClient:
+    """The worker's single outbound HTTP surface; every call carries a timeout."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._base_url = settings.backend_base_url.rstrip("/")
+        # The owner owns the retry, so the transport itself does not retry. A test passes a
+        # MockTransport, so the same retry policy is exercised without a socket.
+        self._client = httpx.AsyncClient(
+            transport=transport or httpx.AsyncHTTPTransport(retries=0, limits=_HTTP_LIMITS),
+            timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS),
+            follow_redirects=False,
+            headers={_ACCEPT_ENCODING: _IDENTITY},
+        )
+        # Every network stream a request opened, owned until the pool drops it, so a close past
+        # the shutdown deadline still reaches each one (L-127(4)).
+        self._owned_streams: weakref.WeakSet[_NetworkStream] = weakref.WeakSet()
+        # A close cut short at the deadline, kept until it ends, so its outcome is read then.
+        self._unwinding: set[asyncio.Task[None]] = set()
+
+    async def post_bytes(
+        self,
+        url_or_path: str,
+        *,
+        headers: dict[str, str] | Callable[[], dict[str, str]],
+        content: bytes,
+        timeout: float | None = None,  # noqa: ASYNC109  # per-request httpx read timeout (L-131(2))
+    ) -> bytes:
+        """POST the exact bytes and return the response body, or raise a port error.
+
+        The answer is asked for unencoded, streamed and read within HTTP_MAX_RESPONSE_BYTES, so no
+        caller ever holds more than that of one answer. An attempt cancelled before its answer
+        arrives, in a TLS negotiation say, closes the network streams it opened before the
+        cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
+
+        Args:
+            url_or_path: An absolute URL or a path relative to the configured backend base URL.
+            headers: The complete header set, or a zero-argument factory rebuilt per attempt.
+            content: The exact bytes that were signed.
+            timeout: A per-request read timeout; None keeps the client's own default.
+
+        Returns:
+            The response body; a webhook caller ignores it and a speech caller parses it.
+
+        Raises:
+            PortRejectedError: The peer answered a 4xx other than 429, a content-encoded answer,
+                an answer longer than HTTP_MAX_RESPONSE_BYTES, or exhausted its retries.
+            PortTimeoutError: The peer timed out on every attempt.
+            PortUnavailableError: The peer could not be reached on every attempt.
+        """
+        url = self._absolute(url_or_path)
+        last_transport_error: httpx.TransportError | None = None
+        last_status_error: httpx.HTTPStatusError | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            attempt_headers = headers() if callable(headers) else headers
+            opened = _AttemptStreams(self._owned_streams)
+            try:
+                async with self._client.stream(
+                    "POST",
+                    url,
+                    headers=attempt_headers,
+                    content=content,
+                    timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+                    extensions={_TRACE: opened.record},
+                ) as response:
+                    opened.answered()
+                    response.raise_for_status()
+                    body = await _bounded_body(response)
+            except asyncio.CancelledError:
+                await opened.aclose()
+                raise
+            except httpx.TimeoutException as error:
+                last_transport_error = error
+                last_status_error = None
+            except (httpx.DecodingError, httpx.InvalidURL) as error:
+                raise PortRejectedError() from error
+            except httpx.HTTPStatusError as error:
+                status_code = error.response.status_code
+                if status_code != _HTTP_TOO_MANY_REQUESTS and status_code < _HTTP_SERVER_ERROR_MIN:
+                    raise PortRejectedError() from error
+                last_status_error = error
+                last_transport_error = None
+            except httpx.TransportError as error:
+                last_transport_error = error
+                last_status_error = None
+            else:
+                return body
+            if attempt + 1 < MAX_ATTEMPTS:
+                await self._backoff(attempt)
+        _raise_exhausted(last_status_error, last_transport_error)
+
+    async def aclose(self, *, deadline: float | None = None) -> None:
+        """Closes the process-wide client on shutdown, by the shutdown deadline when one is given.
+
+        The pool closes its connections one after another, so one slow close would hold up every
+        one after it. Once the deadline has passed, every network stream the client still owns
+        is therefore closed on its own task, each close aborting its socket at once. Those closes
+        and the pool's own get one event-loop pass per connection the pool can hold; any still
+        running is then cancelled and gets as many passes again to unwind, and one that has not
+        ended by then is left to end on its own, its outcome read when it does, so the close never
+        waits past those passes (L-127(4)).
+
+        Args:
+            deadline: The absolute event-loop time the lifespan shuts down by, or None to wait.
+
+        Raises:
+            Exception: Whatever the client's own close raised by then, unchanged.
+        """
+        if deadline is None:
+            await self._client.aclose()
+            return
+        closing = asyncio.ensure_future(self._client.aclose())
+        remaining = deadline - asyncio.get_running_loop().time()
+        await asyncio.wait({closing}, timeout=max(0.0, remaining))
+        if not closing.done():
+            owned = [asyncio.ensure_future(stream.aclose()) for stream in list(self._owned_streams)]
+            closes = [closing, *owned]
+            await _join_for_passes(closes)
+            for close in closes:
+                close.cancel()
+            await _join_for_passes(closes)
+            for close in closes:
+                self._keep_until_done(close)
+        error = None if not closing.done() or closing.cancelled() else closing.exception()
+        if error is not None:
+            raise error
+
+    def _keep_until_done(self, close: asyncio.Task[None]) -> None:
+        """Holds a close that is still unwinding until it ends, and reads its outcome then."""
+        if not close.done():
+            self._unwinding.add(close)
+            close.add_done_callback(self._unwinding.discard)
+        close.add_done_callback(_retrieve)
+
+    def _absolute(self, url_or_path: str) -> str:
+        if url_or_path.lower().startswith(("http://", "https://")):
+            return url_or_path
+        return f"{self._base_url}/{url_or_path.lstrip('/')}"
+
+    async def _backoff(self, attempt: int) -> None:
+        delay = BASE_BACKOFF_SECONDS * (2**attempt)
+        # S311: the jitter only spreads retries; it protects nothing, so it needs no CSPRNG.
+        jitter = random.uniform(0, BASE_BACKOFF_SECONDS)  # noqa: S311
+        await asyncio.sleep(min(delay + jitter, MAX_BACKOFF_SECONDS))
+
+
+def build_http_client(settings: Settings) -> HttpClient:
+    """Builds the one HttpClient of the process.
+
+    Args:
+        settings: The validated settings carrying the backend base URL.
+
+    Returns:
+        The process-wide HTTP owner.
+    """
+    return HttpClient(settings)
+
+
+# Every adapter reaches the owner through this class, never through httpx directly:
+# from {worker_package}.infrastructure.http.http_client import HttpClient
+'''
+incorrect = '''
+❌ an ORM and a queue client the worker never needs
+from sqlalchemy import create_engine          # no database exists here
+from redis.asyncio import Redis              # no queue exists here
+
+❌ a JWT library, because the worker authenticates nothing
+import jwt
+
+❌ a direct second HTTP client, bypassing the owner
+import httpx
+async with httpx.AsyncClient() as client:     # no timeout, no owner, no retries
+    await client.post(url, json=payload)
+
+❌ a model provider reached from the relay (L-111: the worker calls no model)
+await client.post(model_host, json={"messages": [...]})
+'''
+
+[cross_cutting]
+inherit_from = [
+  "../layer-dependencies.toml",
+  "../configuration/env.toml",
+]
+must_read = [
+  "../organization/worker-contract.toml",
+  "../security/redaction-handoff.toml",
+  "../../../../_cross_target/design-rules/contracts/model-opacity.toml",
+  "../../../../_cross_target/design-rules/organization/cross-workspace-owners.toml",
+]

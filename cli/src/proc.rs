@@ -1,0 +1,1286 @@
+use std::env;
+use std::fs::File;
+use std::io;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+/// Maximum bytes captured per subprocess output stream (stdout and stderr independently).
+pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Default timeout in seconds for gate and git subprocesses.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Upper bound (24 hours) on configurable timeouts to prevent overflow/panic.
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/// Environment variable overriding gate subprocess timeout (seconds).
+pub const ENV_GATE_TIMEOUT_SECS: &str = "HACHI_GATE_TIMEOUT_SECS";
+
+/// Environment variable overriding git subprocess timeout (seconds).
+pub const ENV_GIT_TIMEOUT_SECS: &str = "HACHI_GIT_TIMEOUT_SECS";
+
+/// Grace window to collect drained pipe buffers after killing a timed-out process group.
+const TIMEOUT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Git repository-context environment variables a caller's git hook or worktree can export.
+///
+/// A subprocess that must act on one specific repository (the cache checkout, or the consumer
+/// repository a gate inspects) has every one of them removed, so git discovers the repository
+/// from the subprocess working directory instead of the caller's checkout or index.
+const GIT_REPO_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_SHALLOW_FILE",
+    "GIT_PREFIX",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_QUARANTINE_PATH",
+];
+
+/// Remove every caller git repository-context variable from `cmd`'s environment.
+pub fn clear_git_repo_env(cmd: &mut Command) {
+    for var in GIT_REPO_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+/// Captured subprocess result with explicit timeout and truncation indicators.
+#[derive(Debug)]
+pub struct BoundedOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    /// The stream never reached end-of-file: a process outside the killed group still holds it.
+    pub stdout_pipe_timed_out: bool,
+    pub stderr_pipe_timed_out: bool,
+    pub timed_out: bool,
+}
+
+/// Resolve a positive timeout duration in seconds from `env_var`, clamped to `MAX_TIMEOUT_SECS`.
+pub fn timeout_from_env(env_var: &str, default_secs: u64) -> Duration {
+    if let Ok(raw) = env::var(env_var)
+        && let Ok(secs) = raw.trim().parse::<u64>()
+        && secs > 0
+    {
+        return Duration::from_secs(secs.min(MAX_TIMEOUT_SECS));
+    }
+    Duration::from_secs(default_secs.min(MAX_TIMEOUT_SECS))
+}
+
+/// Spawn `cmd` with `stdin = null`, bounded stdout/stderr capture, and an upper execution deadline.
+///
+/// The run succeeds only when both output streams reach end-of-file and the direct child exits
+/// before the deadline. Otherwise `timed_out` is set and the output captured so far is returned.
+///
+/// On Unix the child leads its own process group and is not reaped while its output streams are
+/// open, so at the deadline the whole group (including descendants that outlived an early-exiting
+/// child) is killed. Once the executable has called [`install_termination_handling`], the same
+/// happens when this process receives `SIGHUP`, `SIGINT` or `SIGTERM` while the child runs: the
+/// group is killed and the child reaped before this process ends with that signal. Both streams
+/// are read on the calling thread, so nothing keeps running or reading after this function
+/// returns.
+///
+/// Other platforms have no process groups: only the direct child is killed at the deadline, and
+/// descendants it started keep running (see the `portable` fallback).
+pub fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<BoundedOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    imp::run(cmd, deadline_after(timeout), max_bytes)
+}
+
+/// Like [`run_command_bounded`], but the child reads its standard input from `input` and writes
+/// its standard output into `output`; only standard error is captured (up to `max_stderr_bytes`).
+///
+/// For output too large to hold in memory, such as `git cat-file --batch` streaming a whole tree.
+pub fn run_command_with_files(
+    cmd: &mut Command,
+    input: File,
+    output: File,
+    timeout: Duration,
+    max_stderr_bytes: usize,
+) -> io::Result<BoundedOutput> {
+    cmd.stdin(Stdio::from(input))
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::piped());
+    imp::run(cmd, deadline_after(timeout), max_stderr_bytes)
+}
+
+/// Make `SIGHUP`, `SIGINT` and `SIGTERM` kill and reap every child process group this process
+/// supervises (see [`run_command_bounded`]) before the process ends with that signal, exactly as
+/// the default action would end it.
+///
+/// This changes process-wide signal dispositions, so only an executable calls it, once, at
+/// start-up (`hachi`'s `main` does); library calls never install or replace a handler, so an
+/// application embedding this crate keeps its own. A signal the process inherited as ignored
+/// (`nohup`, a background job) stays ignored. Without process groups (off Unix) it does nothing.
+pub fn install_termination_handling() {
+    #[cfg(unix)]
+    imp::termination::install();
+}
+
+fn deadline_after(timeout: Duration) -> Instant {
+    let clamped = timeout.min(Duration::from_secs(MAX_TIMEOUT_SECS));
+    let now = Instant::now();
+    now.checked_add(clamped)
+        .unwrap_or_else(|| now + Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+}
+
+/// Bounded capture buffer for one output stream.
+#[derive(Debug, Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+impl Capture {
+    fn push(&mut self, chunk: &[u8], max_bytes: usize) {
+        let room = max_bytes.saturating_sub(self.bytes.len());
+        let take = chunk.len().min(room);
+        self.bytes.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            self.truncated = true;
+        }
+    }
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, ExitStatus};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{BoundedOutput, Capture, TIMEOUT_DRAIN_GRACE};
+
+    pub(super) fn run(
+        cmd: &mut Command,
+        deadline: Instant,
+        max_bytes: usize,
+    ) -> io::Result<BoundedOutput> {
+        cmd.process_group(0);
+        // Until the registration is released (just before the child is reaped), a termination
+        // signal kills the group and reaps the child before this process ends.
+        let (mut child, mut registration) = termination::spawn_supervised(cmd)?;
+        let pid = child.id();
+        let mut pipes = [
+            child.stdout.take().map(|p| File::from(OwnedFd::from(p))),
+            child.stderr.take().map(|p| File::from(OwnedFd::from(p))),
+        ];
+        let mut captures = [Capture::default(), Capture::default()];
+        for (capture, pipe) in captures.iter_mut().zip(&pipes) {
+            capture.eof = pipe.is_none();
+        }
+
+        // The direct child is not reaped while its output streams are open. An unreaped process
+        // group leader keeps its PID, and therefore the group ID, reserved, so the group can
+        // still be signalled safely at the deadline when the leader exited early and left
+        // descendants holding the streams.
+        let supervised =
+            drain_pipes(&mut pipes, &mut captures, max_bytes, deadline).and_then(|()| {
+                if pipes.iter().all(Option::is_none) {
+                    wait_for_exit(pid, deadline)
+                } else {
+                    Ok(false)
+                }
+            });
+
+        let supervision_error = match supervised {
+            Ok(true) => {
+                // The child has exited but is not reaped, so its group ID is still reserved. The
+                // group is released first: once reaped, the ID can name another process group.
+                registration.release();
+                let status = child.wait()?;
+                return Ok(build_output(status, captures, false));
+            }
+            Ok(false) => None,
+            Err(err) => Some(err),
+        };
+
+        // Deadline reached or supervision failed: the child has not been reaped, so `-pid` still
+        // names exactly its process group.
+        kill_process_group(pid);
+        registration.release();
+        let _ = child.kill();
+        let status = child.wait();
+        if let Some(err) = supervision_error {
+            return Err(err);
+        }
+        let status = status?;
+
+        // Every group member is dead, so the streams close at once. A descendant that left the
+        // group can keep one open: stop after the grace window and close our ends on return. The
+        // reaped group is no longer registered, so a termination signal now signals nothing.
+        let _ = drain_pipes(
+            &mut pipes,
+            &mut captures,
+            max_bytes,
+            Instant::now() + TIMEOUT_DRAIN_GRACE,
+        );
+        Ok(build_output(status, captures, true))
+    }
+
+    fn build_output(status: ExitStatus, captures: [Capture; 2], timed_out: bool) -> BoundedOutput {
+        let [stdout, stderr] = captures;
+        BoundedOutput {
+            status,
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+            stdout_pipe_timed_out: !stdout.eof,
+            stderr_pipe_timed_out: !stderr.eof,
+            timed_out,
+        }
+    }
+
+    /// Read both streams on the calling thread until each reaches end-of-file or `deadline`
+    /// passes. A stream that reached end-of-file is closed and its slot set to `None`.
+    fn drain_pipes(
+        pipes: &mut [Option<File>; 2],
+        captures: &mut [Capture; 2],
+        max_bytes: usize,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut fds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 2];
+            let mut slots = [0usize; 2];
+            let mut open = 0usize;
+            for (idx, pipe) in pipes.iter().enumerate() {
+                if let Some(file) = pipe {
+                    fds[open].fd = file.as_raw_fd();
+                    fds[open].events = libc::POLLIN;
+                    slots[open] = idx;
+                    open += 1;
+                }
+            }
+            if open == 0 {
+                return Ok(());
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let timeout_ms = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+            // SAFETY: `fds[..open]` holds initialized `pollfd` entries whose descriptors are
+            // owned by `pipes` and stay open for the duration of the call.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), open as libc::nfds_t, timeout_ms) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+
+            for (fd, &idx) in fds[..open].iter().zip(&slots[..open]) {
+                if fd.revents == 0 {
+                    continue;
+                }
+                let Some(file) = pipes[idx].as_mut() else {
+                    continue;
+                };
+                match file.read(&mut buf) {
+                    Ok(n) if n > 0 => captures[idx].push(&buf[..n], max_bytes),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    // End-of-file, or a failed stream that can deliver nothing further.
+                    Ok(_) | Err(_) => {
+                        captures[idx].eof = true;
+                        pipes[idx] = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Poll until the direct child `pid` has exited, without reaping it, or until `deadline`;
+    /// `false` means it is still running.
+    fn wait_for_exit(pid: u32, deadline: Instant) -> io::Result<bool> {
+        let mut poll_ms = 1u64;
+        loop {
+            if has_exited(pid)? {
+                return Ok(true);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
+            poll_ms = (poll_ms * 2).min(25);
+        }
+    }
+
+    /// Whether this process's child `pid` has exited. It is left unreaped (`WNOWAIT`), so its
+    /// process ID, and with it its process group ID, stays reserved.
+    fn has_exited(pid: u32) -> io::Result<bool> {
+        loop {
+            // SAFETY: `siginfo_t` is plain data that `waitid` fills in.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a valid out-pointer and `pid` is this process's own child.
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    libc::id_t::from(pid),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if waited == 0 {
+                // With `WNOHANG`, a child that has not exited leaves `info` zeroed.
+                return Ok(info.si_signo != 0);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn kill_process_group(pid: u32) {
+        if let Ok(pgid) = libc::pid_t::try_from(pid)
+            && pgid > 0
+        {
+            // SAFETY: `pid` was spawned by this process with `process_group(0)` and has not been
+            // reaped, so `-pgid` addresses exclusively that child's process group.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// Ending this process while it supervises children.
+    ///
+    /// A supervised child leads its own process group, so a terminal's interrupt never reaches it
+    /// and nothing would stop it if this process died first. Once the executable has called
+    /// [`install`] (library calls never do), `SIGHUP`, `SIGINT` and `SIGTERM` kill every
+    /// supervised group, reap each direct child and then end this process with the same signal,
+    /// exactly as the default action would. A signal this process inherited as ignored (`nohup`,
+    /// a background job) stays ignored.
+    ///
+    /// Spawning, registration, reaping and release are coordinated with the handler. A child is
+    /// registered before any termination signal can be handled ([`spawn_supervised`]), and its
+    /// registration is released before it is reaped ([`Registration::release`]), so the handler
+    /// never misses a running group and never signals a reaped, reusable process group ID.
+    pub(super) mod termination {
+        use std::io;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command};
+        use std::ptr;
+        use std::sync::Once;
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+
+        const SIGNALS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+
+        /// How many children can be supervised at once.
+        const SLOTS: usize = 64;
+
+        /// Process-group leaders being supervised: 0 marks a free slot, a negative value a group
+        /// the handler has claimed. A fixed array of atomics, so the handler reads it without
+        /// locking or allocating.
+        static SUPERVISED: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
+        /// Spawns started but not yet registered; the handler waits for them.
+        static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        /// Set by the handler: no child is spawned any more.
+        static TERMINATING: AtomicBool = AtomicBool::new(false);
+        static INSTALL: Once = Once::new();
+
+        pub(crate) fn install() {
+            INSTALL.call_once(|| {
+                for signal in SIGNALS {
+                    // SAFETY: `sigaction` is given valid pointers to initialized structs, and the
+                    // installed handler only makes async-signal-safe calls.
+                    unsafe { install_handler(signal) };
+                }
+            });
+        }
+
+        unsafe fn install_handler(signal: libc::c_int) {
+            // SAFETY (whole body): plain-old-data structs, valid pointers.
+            unsafe {
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, ptr::null(), &mut previous) != 0
+                    || previous.sa_sigaction == libc::SIG_IGN
+                {
+                    return;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction =
+                    on_termination as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                for other in SIGNALS {
+                    libc::sigaddset(&mut action.sa_mask, other);
+                }
+                libc::sigaction(signal, &action, ptr::null_mut());
+            }
+        }
+
+        /// Kill and reap every supervised group, then re-raise `signal` with its default action.
+        ///
+        /// Only async-signal-safe calls (`kill`, `waitpid`, `sigaction`, `raise`) and lock-free
+        /// atomics.
+        extern "C" fn on_termination(signal: libc::c_int) {
+            TERMINATING.store(true, Ordering::SeqCst);
+            // A spawn in progress on another thread registers its child before this goes on. (On
+            // the spawning thread itself these signals are blocked until it has registered.)
+            while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+            }
+            // Only the groups claimed here are waited for, and a claimed group's owner never
+            // reaps it, so every group signalled here is one this process has not reaped.
+            let mut claimed = [0 as libc::pid_t; SLOTS];
+            for (slot, claimed) in SUPERVISED.iter().zip(claimed.iter_mut()) {
+                let pid = slot.load(Ordering::SeqCst);
+                if pid > 0
+                    && slot
+                        .compare_exchange(pid, -pid, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    // SAFETY: `pid` leads a group this process spawned and has not reaped.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    *claimed = pid;
+                }
+            }
+            for pid in claimed.into_iter().filter(|&pid| pid > 0) {
+                let mut status = 0;
+                // SAFETY: waits for this process's own child, which was just killed.
+                while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                }
+            }
+            // SAFETY: restores the default action and re-raises; the signal stays blocked until
+            // this handler returns, and is then delivered with that default action.
+            unsafe {
+                let mut default: libc::sigaction = std::mem::zeroed();
+                default.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut default.sa_mask);
+                libc::sigaction(signal, &default, ptr::null_mut());
+                libc::raise(signal);
+            }
+        }
+
+        /// Keeps one child's process group covered by [`on_termination`] until released.
+        pub(in super::super) struct Registration {
+            slot: Option<usize>,
+            pid: i32,
+        }
+
+        impl Registration {
+            /// Stop covering the child's group; done before the child is reaped.
+            ///
+            /// If a termination handler has already claimed the group, the handler kills and
+            /// reaps the child and then ends this process: this call waits for that instead of
+            /// returning, so the child is never reaped twice and its reused ID never signalled.
+            pub(in super::super) fn release(&mut self) {
+                let Some(idx) = self.slot.take() else {
+                    return;
+                };
+                if SUPERVISED[idx]
+                    .compare_exchange(self.pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            }
+        }
+
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        /// Spawn `cmd` and register its child before any termination signal can be handled.
+        ///
+        /// The termination signals are blocked on this thread from before the spawn until the
+        /// child is registered (the child restores this thread's previous signal mask before it
+        /// runs its program), and a handler running on another thread meanwhile waits for the
+        /// registration. A signal that arrives in between is handled right after, with the child
+        /// covered. Past `SLOTS` concurrently supervised children a child is not covered.
+        pub(in super::super) fn spawn_supervised(
+            cmd: &mut Command,
+        ) -> io::Result<(Child, Registration)> {
+            let blocked = BlockedSignals::block()?;
+            let previous = blocked.previous;
+            // SAFETY: the closure runs in the forked child before `exec` and only calls
+            // `pthread_sigmask`, which is async-signal-safe.
+            unsafe {
+                cmd.pre_exec(move || {
+                    set_mask(&previous);
+                    Ok(())
+                });
+            }
+            let _in_flight = InFlight::enter();
+            if TERMINATING.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "this process is ending on a termination signal",
+                ));
+            }
+            let child = cmd.spawn()?;
+            let registration = register(child.id());
+            // `_in_flight` is left first, then `blocked` restores this thread's signal mask.
+            Ok((child, registration))
+        }
+
+        fn register(pid: u32) -> Registration {
+            let Ok(pid) = i32::try_from(pid) else {
+                return Registration { slot: None, pid: 0 };
+            };
+            let slot = SUPERVISED.iter().position(|slot| {
+                slot.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            });
+            Registration { slot, pid }
+        }
+
+        /// The termination signals blocked on this thread until dropped.
+        struct BlockedSignals {
+            previous: libc::sigset_t,
+        }
+
+        impl BlockedSignals {
+            fn block() -> io::Result<Self> {
+                // SAFETY (whole body): plain-old-data signal sets and valid pointers.
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    for signal in SIGNALS {
+                        libc::sigaddset(&mut set, signal);
+                    }
+                    let mut previous: libc::sigset_t = std::mem::zeroed();
+                    match libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut previous) {
+                        0 => Ok(Self { previous }),
+                        code => Err(io::Error::from_raw_os_error(code)),
+                    }
+                }
+            }
+        }
+
+        impl Drop for BlockedSignals {
+            fn drop(&mut self) {
+                set_mask(&self.previous);
+            }
+        }
+
+        fn set_mask(mask: &libc::sigset_t) {
+            // SAFETY: `mask` is a valid signal set.
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, mask, ptr::null_mut()) };
+        }
+
+        /// One spawn between its start and its registration.
+        struct InFlight;
+
+        impl InFlight {
+            fn enter() -> Self {
+                IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+                Self
+            }
+        }
+
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn a_released_group_is_no_longer_covered() {
+                let pid = i32::MAX - 7;
+                let mut registration = register(u32::try_from(pid).expect("positive"));
+                let idx = registration.slot.expect("a free slot");
+                assert_eq!(SUPERVISED[idx].load(Ordering::SeqCst), pid);
+                registration.release();
+                assert_eq!(SUPERVISED[idx].load(Ordering::SeqCst), 0);
+                // Releasing twice (as `Drop` does after an explicit release) is harmless.
+                registration.release();
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+use portable as imp;
+
+/// Supervision without process groups: the non-Unix implementation (also compiled for Unix tests).
+///
+/// Only the direct child can be killed at the deadline; descendants it started keep running.
+/// Each stream is read on its own thread, which hands every chunk over as soon as it is read, so
+/// all output read before the deadline is returned. After the deadline the direct child is
+/// killed and reaped, and output still arriving within the following grace window
+/// (`TIMEOUT_DRAIN_GRACE`, 200 ms), from the dying child or from a surviving descendant that
+/// shares its pipes, is collected too; anything later is not. A reader thread still blocked on a
+/// pipe that a surviving descendant holds open then stays blocked until that pipe closes or the
+/// descendant writes again: that next chunk finds this call gone, is dropped, and the reader
+/// closes its end and stops. A quiet descendant can thus keep a reader (and its pipe) alive for as
+/// long as it runs.
+#[cfg(any(not(unix), test))]
+mod portable {
+    use std::io::{self, Read};
+    use std::process::{Child, Command, ExitStatus};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{BoundedOutput, Capture, TIMEOUT_DRAIN_GRACE};
+
+    /// One read from output stream `.0`: a chunk, or `None` at end-of-file.
+    type Chunk = (usize, Option<Vec<u8>>);
+
+    /// Most chunks one `receive` takes after the first, so output that never pauses cannot keep
+    /// the caller past its deadline.
+    const MAX_CHUNKS_PER_RECEIVE: usize = 64;
+
+    pub(super) fn run(
+        cmd: &mut Command,
+        deadline: Instant,
+        max_bytes: usize,
+    ) -> io::Result<BoundedOutput> {
+        let mut child = cmd.spawn()?;
+        let mut captures = [Capture::default(), Capture::default()];
+        let (tx, rx) = mpsc::sync_channel::<Chunk>(16);
+        let started = [
+            start_reader(0, child.stdout.take(), &tx, &mut captures[0]),
+            start_reader(1, child.stderr.take(), &tx, &mut captures[1]),
+        ];
+        drop(tx);
+        for result in started {
+            if let Err(err) = result {
+                let _ = kill_and_wait(&mut child);
+                return Err(err);
+            }
+        }
+
+        let mut status = None;
+        let mut poll = Duration::from_millis(1);
+        let timed_out = loop {
+            if status.is_none() {
+                status = match child.try_wait() {
+                    Ok(status) => status,
+                    Err(err) => {
+                        let _ = kill_and_wait(&mut child);
+                        return Err(err);
+                    }
+                };
+            }
+            if status.is_some() && captures.iter().all(|c| c.eof) {
+                break false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break true;
+            }
+            let wait = (deadline - now).min(poll);
+            if captures.iter().all(|c| c.eof) {
+                // Both streams are closed and only the child's exit is awaited: sleep between
+                // checks instead of spinning on a channel that can deliver nothing more.
+                thread::sleep(wait);
+            } else {
+                receive(&rx, &mut captures, max_bytes, wait, deadline);
+            }
+            poll = (poll * 2).min(Duration::from_millis(25));
+        };
+
+        let status = match status {
+            Some(status) => status,
+            None => kill_and_wait(&mut child)?,
+        };
+        if timed_out {
+            // Collect what the readers still deliver from the killed child.
+            let grace_end = Instant::now() + TIMEOUT_DRAIN_GRACE;
+            while !captures.iter().all(|c| c.eof) {
+                let now = Instant::now();
+                if now >= grace_end {
+                    break;
+                }
+                receive(&rx, &mut captures, max_bytes, grace_end - now, grace_end);
+            }
+        }
+        let [stdout, stderr] = captures;
+        Ok(BoundedOutput {
+            status,
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+            stdout_pipe_timed_out: !stdout.eof,
+            stderr_pipe_timed_out: !stderr.eof,
+            timed_out,
+        })
+    }
+
+    fn kill_and_wait(child: &mut Child) -> io::Result<ExitStatus> {
+        let _ = child.kill();
+        child.wait()
+    }
+
+    /// Wait up to `wait` for the next chunk, then take the chunks already queued: at most
+    /// `MAX_CHUNKS_PER_RECEIVE` of them, and none once `deadline` has passed.
+    fn receive(
+        rx: &Receiver<Chunk>,
+        captures: &mut [Capture; 2],
+        max_bytes: usize,
+        wait: Duration,
+        deadline: Instant,
+    ) {
+        let mut apply = |(stream, chunk): Chunk| match chunk {
+            Some(bytes) => captures[stream].push(&bytes, max_bytes),
+            None => captures[stream].eof = true,
+        };
+        match rx.recv_timeout(wait) {
+            Ok(chunk) => apply(chunk),
+            Err(RecvTimeoutError::Timeout) => return,
+            // Every reader has finished: no stream can deliver anything more.
+            Err(RecvTimeoutError::Disconnected) => {
+                for capture in captures.iter_mut() {
+                    capture.eof = true;
+                }
+                return;
+            }
+        }
+        for _ in 0..MAX_CHUNKS_PER_RECEIVE {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match rx.try_recv() {
+                Ok(chunk) => apply(chunk),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Start reading `pipe` on its own thread; a missing pipe is already at end-of-file.
+    fn start_reader<R: Read + Send + 'static>(
+        stream: usize,
+        pipe: Option<R>,
+        tx: &SyncSender<Chunk>,
+        capture: &mut Capture,
+    ) -> io::Result<()> {
+        let Some(mut pipe) = pipe else {
+            capture.eof = true;
+            return Ok(());
+        };
+        let tx = tx.clone();
+        thread::Builder::new()
+            .name("hachi-output-reader".to_string())
+            .spawn(move || {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            // The caller has returned: stop reading and close the pipe.
+                            if tx.send((stream, Some(buf[..n].to_vec()))).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send((stream, None));
+            })
+            .map(|_| ())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::CString;
+    use std::fs::{self, OpenOptions};
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    /// What a [`Witness`] observed about the process holding it.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Liveness {
+        Running,
+        Terminated,
+    }
+
+    /// A test-owned liveness witness for a process the test cannot wait on (an orphaned
+    /// descendant), observed without running `ps`.
+    ///
+    /// The process holds the write end of a FIFO that only this test reads, and announces its PID
+    /// on it. Every descriptor is released when a process ends, even while it lingers as an
+    /// unreaped zombie, so end-of-file on the FIFO confirms termination; `kill(pid, 0)` then
+    /// cross-checks the announced PID. Anything else is an observation error, never a pass.
+    struct Witness {
+        dir: PathBuf,
+        fifo: PathBuf,
+        reader: fs::File,
+        announced: Vec<u8>,
+        /// Termination was confirmed: the announced PID may since name another process.
+        terminated: bool,
+    }
+
+    impl Witness {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "hachi-proc-witness-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).expect("witness dir");
+            let fifo = dir.join("witness");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
+            // SAFETY: a valid NUL-terminated path.
+            let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(made, 0, "mkfifo: {}", io::Error::last_os_error());
+            // Non-blocking, so opening needs no writer and reads report "no data yet".
+            let reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .expect("open witness");
+            Self {
+                dir,
+                fifo,
+                reader,
+                announced: Vec::new(),
+                terminated: false,
+            }
+        }
+
+        /// A shell command that runs `program` (no single quotes) holding the witness.
+        fn hold(&self, program: &str) -> String {
+            format!(
+                "sh -c 'printf \"%s\\n\" \"$$\" >&9; exec {program}' 9>'{}'",
+                self.fifo.display()
+            )
+        }
+
+        /// Read what is available: `Ok(true)` once every writer has closed the FIFO.
+        fn drain(&mut self) -> io::Result<bool> {
+            let mut buf = [0u8; 64];
+            loop {
+                match self.reader.read(&mut buf) {
+                    Ok(0) => return Ok(true),
+                    Ok(n) => self.announced.extend_from_slice(&buf[..n]),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        /// The PID the holder announced, once its line is complete.
+        fn pid(&self) -> Option<i32> {
+            let text = std::str::from_utf8(&self.announced).ok()?;
+            text.split_once('\n')?.0.trim().parse().ok()
+        }
+
+        /// Wait until the holder has announced itself and return its PID.
+        ///
+        /// End-of-file means nothing before a writer has connected, so only the announcement
+        /// counts here.
+        fn wait_announced(&mut self, limit: Duration) -> i32 {
+            let end = Instant::now() + limit;
+            loop {
+                self.drain().expect("read witness");
+                if let Some(pid) = self.pid() {
+                    return pid;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "witness holder never announced itself"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn observe(&mut self) -> io::Result<Liveness> {
+            let closed = self.drain()?;
+            let Some(pid) = self.pid() else {
+                return Err(io::Error::other(
+                    "the witness holder never announced itself",
+                ));
+            };
+            if closed {
+                self.terminated = true;
+                return Ok(Liveness::Terminated);
+            }
+            // SAFETY: signal 0 only checks that `pid` exists.
+            if unsafe { libc::kill(pid, 0) } == 0 {
+                return Ok(Liveness::Running);
+            }
+            let err = io::Error::last_os_error();
+            Err(io::Error::other(format!(
+                "PID {pid} cannot be observed ({err}) although its witness is still held"
+            )))
+        }
+
+        /// `Ok(true)` once termination is confirmed, `Ok(false)` if the holder still runs at the
+        /// limit, `Err` when liveness cannot be observed.
+        fn wait_terminated(&mut self, limit: Duration) -> io::Result<bool> {
+            let end = Instant::now() + limit;
+            loop {
+                if self.observe()? == Liveness::Terminated {
+                    return Ok(true);
+                }
+                if Instant::now() >= end {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Kill the holder, but only while the witness shows it alive: never once its
+        /// termination has been confirmed (the PID may have been reused since), and never when
+        /// the FIFO reports every writer gone or cannot be read.
+        fn kill_holder(&mut self) {
+            if self.terminated {
+                return;
+            }
+            match self.drain() {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.terminated = true;
+                    return;
+                }
+                Err(_) => return,
+            }
+            if let Some(pid) = self.pid() {
+                // SAFETY: `pid` announced itself on the witness, which it still holds.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.kill_holder();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn completed_command_reports_exit_status_and_both_streams() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf out; printf err >&2; exit 3"]);
+        let out = run_command_bounded(&mut cmd, Duration::from_secs(10), 1024).expect("run");
+        assert!(!out.timed_out);
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
+        assert!(!out.stdout_truncated && !out.stderr_truncated);
+        assert!(!out.stdout_pipe_timed_out && !out.stderr_pipe_timed_out);
+    }
+
+    #[test]
+    fn output_beyond_the_cap_is_truncated_without_blocking_the_child() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 300000 /dev/zero; exit 0"]);
+        let out = run_command_bounded(&mut cmd, Duration::from_secs(10), 1000).expect("run");
+        assert!(!out.timed_out);
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 1000);
+        assert!(out.stdout_truncated);
+    }
+
+    #[test]
+    fn file_redirected_streams_bypass_capture_and_stderr_is_still_captured() {
+        let witness = Witness::new("files");
+        let input_path = witness.dir.join("in");
+        let output_path = witness.dir.join("out");
+        fs::write(&input_path, "line one\nline two\n").expect("write input");
+        let input = fs::File::open(&input_path).expect("open input");
+        let output = fs::File::create(&output_path).expect("create output");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat; printf warn >&2"]);
+        let out = run_command_with_files(&mut cmd, input, output, Duration::from_secs(10), 64)
+            .expect("run");
+        assert!(out.status.success() && !out.timed_out);
+        assert_eq!(out.stderr, b"warn");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            fs::read_to_string(&output_path).expect("read output"),
+            "line one\nline two\n"
+        );
+    }
+
+    #[test]
+    fn deadline_kills_descendants_of_an_early_exiting_child() {
+        // The direct child exits at once; its background descendant keeps both streams open.
+        let mut witness = Witness::new("early-exit");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("{} & exit 0", witness.hold("sleep 30"))]);
+        let start = Instant::now();
+        let out = run_command_bounded(&mut cmd, Duration::from_millis(300), 1024).expect("run");
+        let elapsed = start.elapsed();
+
+        assert!(out.timed_out, "an open stream at the deadline is a timeout");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "returned after {elapsed:?}"
+        );
+        // The whole group was killed, so both streams reached end-of-file before returning.
+        assert!(!out.stdout_pipe_timed_out && !out.stderr_pipe_timed_out);
+        let descendant = witness.wait_announced(Duration::from_secs(5));
+        assert!(
+            witness
+                .wait_terminated(Duration::from_secs(5))
+                .expect("observe the descendant"),
+            "descendant {descendant} survived the timed-out process group"
+        );
+    }
+
+    #[test]
+    fn deadline_kills_a_running_child_and_its_descendants() {
+        let mut witness = Witness::new("running");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("{} & wait", witness.hold("sleep 30"))]);
+        let out = run_command_bounded(&mut cmd, Duration::from_millis(300), 1024).expect("run");
+        assert!(out.timed_out);
+        assert!(!out.status.success());
+        let descendant = witness.wait_announced(Duration::from_secs(5));
+        assert!(
+            witness
+                .wait_terminated(Duration::from_secs(5))
+                .expect("observe the descendant"),
+            "descendant {descendant} survived the timed-out process group"
+        );
+    }
+
+    #[test]
+    fn descendant_outside_the_group_cannot_block_the_return() {
+        // `setsid` moves the descendant out of the killed process group while it keeps the
+        // inherited streams open; the call must still return and report the open streams.
+        let mut witness = Witness::new("setsid");
+        let held = witness.hold("perl -MPOSIX -e \"POSIX::setsid(); sleep 30\"");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("{held} & exit 0")]);
+        let start = Instant::now();
+        let out = run_command_bounded(&mut cmd, Duration::from_millis(300), 1024).expect("run");
+        let elapsed = start.elapsed();
+
+        witness.wait_announced(Duration::from_secs(5));
+        let escaped = witness.observe().expect("observe the descendant") == Liveness::Running;
+        witness.kill_holder();
+        if !escaped {
+            // No usable `perl` on this machine: the descendant never detached.
+            return;
+        }
+        assert!(out.timed_out);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "returned after {elapsed:?}"
+        );
+        assert!(out.stdout_pipe_timed_out && out.stderr_pipe_timed_out);
+        assert!(
+            witness
+                .wait_terminated(Duration::from_secs(5))
+                .expect("observe the killed descendant"),
+            "the detached descendant outlived SIGKILL"
+        );
+    }
+
+    #[test]
+    fn witness_reports_a_running_holder_and_its_termination() {
+        let mut witness = Witness::new("self-check");
+        // `exec`, so the holder is this test's direct child and no shell reports its death.
+        let mut holder = Command::new("sh")
+            .args(["-c", &format!("exec {}", witness.hold("sleep 30"))])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn holder");
+        let pid = witness.wait_announced(Duration::from_secs(5));
+        assert_eq!(u32::try_from(pid).ok(), Some(holder.id()));
+        assert_eq!(witness.observe().expect("observe"), Liveness::Running);
+        // An unreaped zombie no longer holds the witness: termination is still confirmed.
+        // SAFETY: `pid` is this test's own child.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(
+            witness
+                .wait_terminated(Duration::from_secs(5))
+                .expect("observe")
+        );
+        let _ = holder.wait();
+        // Reaped, the PID may be reused at once: dropping the witness must not signal it.
+        assert!(witness.terminated, "termination was confirmed");
+        witness.kill_holder();
+    }
+
+    #[test]
+    fn portable_fallback_returns_the_output_read_before_the_deadline() {
+        // The fallback kills only the direct child, so the descendant keeps both pipes open past
+        // the deadline. The output written before then must still be returned.
+        let mut witness = Witness::new("portable");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "{} & printf 'before the deadline\\n'; exit 0",
+                witness.hold("sleep 30")
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let start = Instant::now();
+        let out = portable::run(&mut cmd, Instant::now() + Duration::from_millis(300), 1024)
+            .expect("run");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "returned after {elapsed:?}"
+        );
+        assert!(out.timed_out, "an open stream at the deadline is a timeout");
+        assert!(out.stdout_pipe_timed_out && out.stderr_pipe_timed_out);
+        assert_eq!(out.stdout, b"before the deadline\n");
+        witness.wait_announced(Duration::from_secs(5));
+        witness.kill_holder();
+        assert!(
+            witness
+                .wait_terminated(Duration::from_secs(5))
+                .expect("observe")
+        );
+    }
+
+    #[test]
+    fn portable_fallback_reports_a_completed_command() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf out; printf err >&2; exit 4"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out =
+            portable::run(&mut cmd, Instant::now() + Duration::from_secs(10), 1024).expect("run");
+        assert!(!out.timed_out);
+        assert_eq!(out.status.code(), Some(4));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
+    }
+
+    /// CPU time the calling thread has used so far.
+    fn thread_cpu_time() -> Duration {
+        // SAFETY: `timespec` is plain data that `clock_gettime` fills in.
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid clock ID and out-pointer.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) },
+            0
+        );
+        Duration::new(
+            u64::try_from(now.tv_sec).expect("seconds"),
+            u32::try_from(now.tv_nsec).expect("nanoseconds"),
+        )
+    }
+
+    #[test]
+    fn portable_fallback_sleeps_while_a_child_with_closed_streams_runs() {
+        // Both streams close at once; the child itself keeps running for half a second.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec >&- 2>&-; sleep 0.5; exit 3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cpu_before = thread_cpu_time();
+        let start = Instant::now();
+        let out =
+            portable::run(&mut cmd, Instant::now() + Duration::from_secs(10), 1024).expect("run");
+        let (elapsed, cpu) = (start.elapsed(), thread_cpu_time() - cpu_before);
+        assert!(!out.timed_out);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        assert!(
+            cpu < Duration::from_millis(250),
+            "the supervisor spun for {cpu:?} of {elapsed:?} waiting for the child"
+        );
+    }
+
+    #[test]
+    fn portable_fallback_meets_its_deadline_under_unbroken_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec yes hachi-flood"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let start = Instant::now();
+        let out = portable::run(&mut cmd, Instant::now() + Duration::from_millis(300), 4096)
+            .expect("run");
+        let elapsed = start.elapsed();
+        assert!(out.timed_out);
+        assert!(out.stdout_truncated);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "an unbroken stream held the call for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_supervised_child_starts_with_the_termination_signals_unblocked() {
+        // SAFETY: reads this thread's signal mask only.
+        let mask = || unsafe {
+            let mut current: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut current);
+            [libc::SIGHUP, libc::SIGINT, libc::SIGTERM]
+                .map(|signal| libc::sigismember(&current, signal) == 1)
+        };
+        let before = mask();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "kill -TERM $$; echo survived"]);
+        let out = run_command_bounded(&mut cmd, Duration::from_secs(10), 1024).expect("run");
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGTERM),
+            "the child ran with SIGTERM blocked: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(mask(), before, "the caller's signal mask was not restored");
+    }
+
+    #[test]
+    fn library_calls_leave_the_hosts_signal_handlers_alone() {
+        // SAFETY: reads the current disposition only.
+        let disposition = |signal| unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut action);
+            action.sa_sigaction
+        };
+        let signals = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+        let before = signals.map(disposition);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        run_command_bounded(&mut cmd, Duration::from_secs(10), 1024).expect("run");
+        assert_eq!(signals.map(disposition), before);
+    }
+}

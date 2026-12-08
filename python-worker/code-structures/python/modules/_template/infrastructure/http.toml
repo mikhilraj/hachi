@@ -1,0 +1,427 @@
+# ============================================================
+# CODE STRUCTURE — infrastructure/http
+# The worker's one HTTP owner: it builds the single httpx.AsyncClient of the process and exposes
+# one retrying post_bytes call; every other adapter receives this client through its constructor.
+# Source: python-worker.md §3 (layer model), §4 (infrastructure categories), §5 (dependency
+# firewall: httpx is the one HTTP client); folder-structures/infrastructure/http.toml;
+# design-rules/_cross_cutting/dependencies/external-dependencies.toml; L-126(5), L-135, D15.
+# ============================================================
+
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "http"
+layer = "infrastructure"
+description = "The only module that imports httpx: HttpClient owns the one httpx.AsyncClient of the process, its timeout and its bounded retry with backoff and jitter, and exposes one method, post_bytes(url_or_path, *, headers, content, timeout=None) -> bytes, which streams each answer within HTTP_MAX_RESPONSE_BYTES and maps a timeout, a refusal, an over-long answer and an unreachable peer to the application's typed port errors. build_http_client(settings) returns that one client; every speech, telephony and webhook adapter receives it through its constructor and never imports httpx."
+language = "python"
+python_kind = "class"
+
+# ============================================================
+# FORMATTING
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+indent_style = "spaces"
+indent_size = 4
+column_limit = 100
+quote_style = "double"
+docstring_style = "google"
+trailing_comma = "magic"
+line_ending = "lf"
+final_newline = true
+fields_before_methods = true
+
+# ============================================================
+# PATHS
+# ============================================================
+[paths]
+package_root = "workers/{worker_package}/src/{worker_package}"
+app_path = "workers/{worker_package}/src/{worker_package}/infrastructure/http"
+test_path = "workers/{worker_package}/tests/infrastructure/http"
+
+# ============================================================
+# FILES
+# ============================================================
+[files]
+main_file = "http_client.py"
+package_file = "__init__.py"
+test_file = "tests/infrastructure/http/test_http_client.py"
+naming = "http_client.py holds HttpClient and build_http_client; the package re-exports both"
+
+# ============================================================
+# STRUCTURE
+# ============================================================
+[structure]
+creates_directory = true
+requires_package_file = true
+re_export_public_names = true
+nesting_level = 2
+file_per_entity = false
+owner = "http_client.py is the only module that imports httpx and the only module that constructs httpx.AsyncClient"
+factory = "build_http_client(settings: Settings) -> HttpClient returns HttpClient(settings); a test passes httpx.MockTransport to the constructor instead of reaching a socket"
+retries = "post_bytes retries a 5xx, a 429, a timeout and a transport failure at most MAX_ATTEMPTS times with bounded exponential backoff and jitter, capped at MAX_BACKOFF_SECONDS; every other 4xx is refused at once and is not retried"
+timeout = "every request carries a timeout: None keeps the client's HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT, never an unbounded request"
+region = "follow_redirects is false, because a redirect could leave the in-region host"
+mapping = "a timeout becomes PortTimeoutError, a refusal PortRejectedError and an unreachable peer PortUnavailableError; no adapter catches httpx to build its own error"
+bounded_answer = "every request asks for Accept-Encoding: identity and every answer is read through client.stream(...) and is never decompressed: an answer in another content encoding is refused before its body is read, so aiter_bytes yields each chunk as it arrived, and each chunk is checked against the room left before it is kept, so an answer past HTTP_MAX_RESPONSE_BYTES is refused with PortRejectedError, without a retry, and no caller holds more of an answer than that bound (a transcript batch included)"
+
+# ============================================================
+# TEMPLATE
+# ============================================================
+[template]
+class = "HttpClient holds the base URL, the one httpx.AsyncClient and the retry policy; no global client and no second httpx import"
+constructor = "HttpClient(settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None); the transport is the one test seam, because a MockTransport exercises the same retry policy without a socket"
+post = "async def post_bytes(self, url_or_path: str, *, headers: dict[str, str] | Callable[[], dict[str, str]], content: bytes, timeout: float | None = None) -> bytes"
+headers = "a headers factory is rebuilt on every attempt, so a signed webhook carries a fresh timestamp and the same delivery id; a plain dict is sent as given"
+close = "async def aclose(self, *, deadline: float | None = None) -> None closes the process-wide client on shutdown; the lifespan passes the shutdown deadline, past which every network stream the client still owns is closed on its own task, so one slow close never holds up the rest; those closes and the pool's own get one event-loop pass per connection the pool can hold, one still running is then cancelled and gets as many passes again to unwind, and one that has not ended by then is left to end on its own, its outcome read when it does"
+streams = "each request attempt passes httpx's trace extension, so the client owns every network stream its requests open (weakly, until the pool drops it); an attempt cancelled before its answer arrives, in a TLS negotiation say, closes the streams it opened itself, because httpcore closes them only on an error and the pool never closes a connection that did not finish opening"
+private = "_absolute joins a path to the configured base URL; _backoff sleeps the bounded exponential delay with jitter"
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+http_client = '''"""The worker's one outbound HTTP owner.
+
+Created_on: 24th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 23rd-Nov-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 23rd-Nov-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-126, L-135, D15
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import weakref
+from collections.abc import Callable, Mapping
+from typing import Final, Never, Protocol, runtime_checkable
+
+import httpx
+
+from {worker_package}.application.errors import (
+    PortRejectedError,
+    PortTimeoutError,
+    PortUnavailableError,
+)
+from {worker_package}.infrastructure.config.constants import (
+    BASE_BACKOFF_SECONDS,
+    HTTP_MAX_RESPONSE_BYTES,
+    HTTP_TIMEOUT_SECONDS,
+    MAX_ATTEMPTS,
+    MAX_BACKOFF_SECONDS,
+)
+from {worker_package}.infrastructure.config.settings import Settings
+
+_HTTP_TOO_MANY_REQUESTS: Final[int] = 429
+_HTTP_SERVER_ERROR_MIN: Final[int] = 500
+_HTTP_MAX_CONNECTIONS: Final[int] = 64
+_HTTP_MAX_KEEPALIVE_CONNECTIONS: Final[int] = 16
+_HTTP_LIMITS: Final = httpx.Limits(
+    max_connections=_HTTP_MAX_CONNECTIONS,
+    max_keepalive_connections=_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+)
+# Every request asks for the answer unencoded, and an answer in any other content encoding is
+# refused unread: a decompressor could turn one small chunk into an unbounded one.
+_ACCEPT_ENCODING: Final[str] = "Accept-Encoding"
+_CONTENT_ENCODING: Final[str] = "Content-Encoding"
+_IDENTITY: Final[str] = "identity"
+_IDENTITY_ENCODINGS: Final[frozenset[str]] = frozenset({"", _IDENTITY})
+# httpx exposes the network stream under an answer as this response extension.
+_NETWORK_STREAM: Final[str] = "network_stream"
+# httpx hands this request extension to httpcore, which awaits it after each step of a request; the
+# two steps below return the network stream a new connection opened: its TCP stream, then for
+# https the TLS stream over it.
+_TRACE: Final[str] = "trace"
+_RETURN_VALUE: Final[str] = "return_value"
+_STREAM_OPENED: Final[frozenset[str]] = frozenset(
+    {"connection.connect_tcp.complete", "connection.start_tls.complete"}
+)
+
+
+@runtime_checkable
+class _NetworkStream(Protocol):
+    """A network stream httpcore opened for a connection; closing it aborts its socket."""
+
+    async def aclose(self) -> None:
+        """Closes the stream."""
+
+
+def _retrieve(close: asyncio.Task[None]) -> None:
+    """Reads an ended close's outcome, so a failure it ended with is never reported unretrieved."""
+    if not close.cancelled():
+        close.exception()
+
+
+async def _join_for_passes(closes: list[asyncio.Task[None]]) -> None:
+    """Waits for closes to end, for at most one event-loop pass per connection the pool can hold."""
+    for _ in range(_HTTP_MAX_CONNECTIONS):
+        if all(close.done() for close in closes):
+            return
+        await asyncio.sleep(0)
+
+
+class _AttemptStreams:
+    """The network streams one request attempt opened, held until its answer arrives.
+
+    httpcore closes a new connection's TCP stream when its TLS negotiation fails, not when it is
+    cancelled, and the pool never closes a connection that did not finish opening, so a cancelled
+    attempt closes what it opened itself. Each stream also joins the client's owned set.
+
+    Args:
+        owned: The client's set of every stream its requests opened.
+    """
+
+    def __init__(self, owned: weakref.WeakSet[_NetworkStream]) -> None:
+        self._owned = owned
+        self._opened: list[_NetworkStream] = []
+
+    async def record(self, step: str, info: Mapping[str, object]) -> None:
+        """Keeps each stream the attempt opens; httpx passes this as the trace extension.
+
+        Args:
+            step: The httpcore step that just ended, such as connection.connect_tcp.complete.
+            info: That step's details; an opening step's return_value is the new stream.
+        """
+        stream = info.get(_RETURN_VALUE)
+        if step in _STREAM_OPENED and isinstance(stream, _NetworkStream):
+            self._opened.append(stream)
+            self._owned.add(stream)
+
+    def answered(self) -> None:
+        """Hands the streams over once the answer arrived: its own close owns them from here."""
+        self._opened.clear()
+
+    async def aclose(self) -> None:
+        """Closes each stream the attempt opened and still holds, aborting its socket."""
+        for stream in self._opened:
+            await stream.aclose()
+
+
+def _raise_exhausted(
+    last_status_error: httpx.HTTPStatusError | None,
+    last_transport_error: httpx.TransportError | None,
+) -> Never:
+    """Raises the typed port error matching the final exhausted attempt."""
+    if last_status_error is not None:
+        raise PortRejectedError() from last_status_error
+    if isinstance(last_transport_error, httpx.TimeoutException):
+        raise PortTimeoutError() from last_transport_error
+    raise PortUnavailableError() from last_transport_error
+
+
+async def _bounded_body(response: httpx.Response) -> bytes:
+    """Reads a streamed answer chunk by chunk, within HTTP_MAX_RESPONSE_BYTES.
+
+    An answer in a content encoding other than identity is refused before its body is read, so
+    aiter_bytes decompresses nothing and yields each chunk as it arrived. Each chunk is checked
+    against the room left before it is kept, so the buffer never holds more than the bound. A
+    read that is cancelled, as shutdown aborts one at its deadline, closes the answer's network
+    stream before the cancellation goes on: closing it aborts the socket at once, so a close the
+    deadline cut short never leaves the connection's socket open (L-127(4)).
+
+    Raises:
+        PortRejectedError: The answer is content-encoded or longer than HTTP_MAX_RESPONSE_BYTES;
+            the rest is not read.
+    """
+    encoding = response.headers.get(_CONTENT_ENCODING, _IDENTITY).strip().lower()
+    if encoding not in _IDENTITY_ENCODINGS:
+        raise PortRejectedError()
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_bytes():
+            if len(chunk) > HTTP_MAX_RESPONSE_BYTES - len(body):
+                raise PortRejectedError()
+            body += chunk
+    except asyncio.CancelledError:
+        stream = response.extensions.get(_NETWORK_STREAM)
+        if stream is not None:
+            await stream.aclose()
+        raise
+    return bytes(body)
+
+
+class HttpClient:
+    """The worker's single outbound HTTP surface; every call carries a timeout."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._base_url = settings.backend_base_url.rstrip("/")
+        # The owner owns the retry, so the transport itself does not retry. A test passes a
+        # MockTransport, so the same retry policy is exercised without a socket.
+        self._client = httpx.AsyncClient(
+            transport=transport or httpx.AsyncHTTPTransport(retries=0, limits=_HTTP_LIMITS),
+            timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS),
+            follow_redirects=False,
+            headers={_ACCEPT_ENCODING: _IDENTITY},
+        )
+        # Every network stream a request opened, owned until the pool drops it, so a close past
+        # the shutdown deadline still reaches each one (L-127(4)).
+        self._owned_streams: weakref.WeakSet[_NetworkStream] = weakref.WeakSet()
+        # A close cut short at the deadline, kept until it ends, so its outcome is read then.
+        self._unwinding: set[asyncio.Task[None]] = set()
+
+    async def post_bytes(
+        self,
+        url_or_path: str,
+        *,
+        headers: dict[str, str] | Callable[[], dict[str, str]],
+        content: bytes,
+        timeout: float | None = None,  # noqa: ASYNC109  # per-request httpx read timeout (L-131(2))
+    ) -> bytes:
+        """POST the exact bytes and return the response body, or raise a port error.
+
+        The answer is asked for unencoded, streamed and read within HTTP_MAX_RESPONSE_BYTES, so no
+        caller ever holds more than that of one answer. An attempt cancelled before its answer
+        arrives, in a TLS negotiation say, closes the network streams it opened before the
+        cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
+
+        Args:
+            url_or_path: An absolute URL or a path relative to the configured backend base URL.
+            headers: The complete header set, or a zero-argument factory rebuilt per attempt.
+            content: The exact bytes that were signed.
+            timeout: A per-request read timeout; None keeps the client's own default.
+
+        Returns:
+            The response body; a webhook caller ignores it and a speech caller parses it.
+
+        Raises:
+            PortRejectedError: The peer answered a 4xx other than 429, a content-encoded answer,
+                an answer longer than HTTP_MAX_RESPONSE_BYTES, or exhausted its retries.
+            PortTimeoutError: The peer timed out on every attempt.
+            PortUnavailableError: The peer could not be reached on every attempt.
+        """
+        url = self._absolute(url_or_path)
+        last_transport_error: httpx.TransportError | None = None
+        last_status_error: httpx.HTTPStatusError | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            attempt_headers = headers() if callable(headers) else headers
+            opened = _AttemptStreams(self._owned_streams)
+            try:
+                async with self._client.stream(
+                    "POST",
+                    url,
+                    headers=attempt_headers,
+                    content=content,
+                    timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+                    extensions={_TRACE: opened.record},
+                ) as response:
+                    opened.answered()
+                    response.raise_for_status()
+                    body = await _bounded_body(response)
+            except asyncio.CancelledError:
+                await opened.aclose()
+                raise
+            except httpx.TimeoutException as error:
+                last_transport_error = error
+                last_status_error = None
+            except (httpx.DecodingError, httpx.InvalidURL) as error:
+                raise PortRejectedError() from error
+            except httpx.HTTPStatusError as error:
+                status_code = error.response.status_code
+                if status_code != _HTTP_TOO_MANY_REQUESTS and status_code < _HTTP_SERVER_ERROR_MIN:
+                    raise PortRejectedError() from error
+                last_status_error = error
+                last_transport_error = None
+            except httpx.TransportError as error:
+                last_transport_error = error
+                last_status_error = None
+            else:
+                return body
+            if attempt + 1 < MAX_ATTEMPTS:
+                await self._backoff(attempt)
+        _raise_exhausted(last_status_error, last_transport_error)
+
+    async def aclose(self, *, deadline: float | None = None) -> None:
+        """Closes the process-wide client on shutdown, by the shutdown deadline when one is given.
+
+        The pool closes its connections one after another, so one slow close would hold up every
+        one after it. Once the deadline has passed, every network stream the client still owns
+        is therefore closed on its own task, each close aborting its socket at once. Those closes
+        and the pool's own get one event-loop pass per connection the pool can hold; any still
+        running is then cancelled and gets as many passes again to unwind, and one that has not
+        ended by then is left to end on its own, its outcome read when it does, so the close never
+        waits past those passes (L-127(4)).
+
+        Args:
+            deadline: The absolute event-loop time the lifespan shuts down by, or None to wait.
+
+        Raises:
+            Exception: Whatever the client's own close raised by then, unchanged.
+        """
+        if deadline is None:
+            await self._client.aclose()
+            return
+        closing = asyncio.ensure_future(self._client.aclose())
+        remaining = deadline - asyncio.get_running_loop().time()
+        await asyncio.wait({closing}, timeout=max(0.0, remaining))
+        if not closing.done():
+            owned = [asyncio.ensure_future(stream.aclose()) for stream in list(self._owned_streams)]
+            closes = [closing, *owned]
+            await _join_for_passes(closes)
+            for close in closes:
+                close.cancel()
+            await _join_for_passes(closes)
+            for close in closes:
+                self._keep_until_done(close)
+        error = None if not closing.done() or closing.cancelled() else closing.exception()
+        if error is not None:
+            raise error
+
+    def _keep_until_done(self, close: asyncio.Task[None]) -> None:
+        """Holds a close that is still unwinding until it ends, and reads its outcome then."""
+        if not close.done():
+            self._unwinding.add(close)
+            close.add_done_callback(self._unwinding.discard)
+        close.add_done_callback(_retrieve)
+
+    def _absolute(self, url_or_path: str) -> str:
+        if url_or_path.lower().startswith(("http://", "https://")):
+            return url_or_path
+        return f"{self._base_url}/{url_or_path.lstrip('/')}"
+
+    async def _backoff(self, attempt: int) -> None:
+        delay = BASE_BACKOFF_SECONDS * (2**attempt)
+        # S311: the jitter only spreads retries; it protects nothing, so it needs no CSPRNG.
+        jitter = random.uniform(0, BASE_BACKOFF_SECONDS)  # noqa: S311
+        await asyncio.sleep(min(delay + jitter, MAX_BACKOFF_SECONDS))
+
+
+def build_http_client(settings: Settings) -> HttpClient:
+    """Builds the one HttpClient of the process.
+
+    Args:
+        settings: The validated settings carrying the backend base URL.
+
+    Returns:
+        The process-wide HTTP owner.
+    """
+    return HttpClient(settings)
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+✅ Is http_client.py the only module that imports httpx and constructs AsyncClient?
+✅ Does post_bytes retry only a 5xx, a 429, a timeout and a transport failure, with bounded backoff?
+✅ Does every request carry a timeout, with None keeping the client default?
+✅ Does a timeout/rejected/unavailable answer map to PortTimeoutError/PortRejectedError/PortUnavailableError?
+✅ Is every answer asked for unencoded, never decompressed, and refused with PortRejectedError before a chunk would pass HTTP_MAX_RESPONSE_BYTES?
+✅ Does a read that is cancelled (shutdown aborts one at its deadline) close the answer's network stream before the cancellation goes on (L-127(4))?
+✅ Does an attempt cancelled before its answer arrives, in a TLS negotiation say, close the network streams it opened before the cancellation goes on (L-127(4))?
+✅ Does aclose(deadline=...) end by the shutdown deadline the lifespan passes, closing each stream it still owns on its own task past it and joining for at most one event-loop pass per connection the pool can hold (L-127(4))?
+❌ import httpx in a speech, telephony or webhook adapter
+❌ httpx.AsyncClient() with no timeout, no owner and no retry policy
+"""

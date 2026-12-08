@@ -1,0 +1,120 @@
+# ============================================================
+# CROSS-CUTTING RULE: Separation of concerns
+# ============================================================
+# Applies to: src-tauri/src/ and crates/shell/{domain,application,infrastructure,presentation}/src/.
+# Source: desktop.md section 3, section 4, section 7.2; principle P1 and P9.
+
+[metadata]
+rule_id = "separation-of-concerns"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["app", "application", "commands", "core", "platform", "ipc"]
+version = "1.0.0"
+priority = "high"
+related_rules = ["layer-dependencies", "folder-structure-rules"]
+
+[rule]
+name = "Each layer has one job; a second job is a second layer's work"
+description = """
+ipc is data, core is the ABI, platform is the OS, commands orchestrate, app composes. A layer that
+takes on a second job hides an edge and duplicates a rule. The shell has no business logic at all:
+the core owns policy, price, permission and status. The shell's job is to validate a request's
+shape, call the core, convert the result and carry it to the webview in order.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+[responsibilities]
+ipc = "types, names (including EVENT_NAME), DESKTOP_IPC_VERSION and a validate() that checks a length or a range; no behavior and no shell-application or core imports"
+domain = "crates/shell/domain: CorePort, TrayPort, EventSink, LogSink, CoreError, CoreEvent, pure port inputs and outcomes; zero serde, zero tauri, zero OS"
+application = "crates/shell/application: encapsulated AppState (private fields), ShellError, use-case delegation and pure domain re-exports; zero serde, zero infrastructure"
+core = "crates/shell/infrastructure/src/core: CabiCore, CoreHandle, callbacks, EventPump and C ABI json codec; zero ipc, zero tauri, zero OS"
+platform = "crates/shell/infrastructure/src/platform: the six OS selectors and adapters over shared-platform-domain/infrastructure and shared-logging-domain/infrastructure; zero core, zero tauri"
+commands = "crates/shell/presentation/src/commands: one command per use case, argument validation, From<*Request> for *Input, AppState delegation, From<*Outcome> for *Response and From<ShellError> for IpcError; no policy"
+app = "src-tauri/src/app: the builder, ProcessGuards, TauriEventSink (ipc_event_from_core), TauriTrayAdapter, the handler list, the window, the tray, the lifecycle and the shutdown order; no command body"
+owners = "crates/shared/{capability}/{layer}: strict 4-layer DDD capability crates; no business meaning"
+
+[anti_patterns]
+ipc_behavior = "❌ a method on an ipc type that calls the core or decides a status -> ✅ data and validate() only"
+core_tauri = "❌ core emits through AppHandle -> ✅ core emits through EventSink; app implements it"
+platform_policy = "❌ platform decides whether a notification may be shown -> ✅ the core decides; platform shows it"
+command_policy = "❌ a command computes a fine or an approval -> ✅ the core returns the outcome; the command converts it"
+app_command_body = "❌ app/ builds a request and calls the core -> ✅ app registers the command; commands/ owns the body"
+owner_business = "❌ an owner knows a loan or a fine -> ✅ an owner wraps a crate and exposes a neutral facade"
+second_store = "❌ the shell keeps a cache or a database -> ✅ the core's encrypted SQLite is the only product store"
+second_ui = "❌ desktop/ holds a TSX page -> ✅ web/apps/desktop owns the UI and the shell hosts its dist"
+
+[data_flow]
+read = "UI invoke -> command validates & converts Request -> AppState method -> CorePort -> CabiCore spawn_blocking -> C ABI verb -> JSON -> Outcome -> ipc response -> UI"
+event = "core callback -> EventPump -> EventSink (CoreEvent) -> composition_root ipc_event_from_core -> AppHandle::emit(EVENT_NAME) -> UI listener"
+completion = "network-backed verb returns a correlation id; the pump resolves the pending oneshot on OPERATION_COMPLETED"
+error = "C status -> CoreError -> ShellError -> IpcError -> ErrorPayload -> UI code map"
+shutdown = "app shutdown -> state.shutdown_core() -> state.log().flush() when the pump drained (a drain deadline expiry goes to stderr, never through the stalled log writer) -> remove tray -> drop ProcessGuards -> clear the AppHandle slot -> _free on the last CoreHandle drop"
+
+[enforcement]
+xtask = "cargo xtask check fails a {c_prefix}_* symbol outside core/, a #[tauri::command] outside commands/, a SQL string in the shell and a tauri type in core, platform or ipc"
+clippy = "cargo clippy --workspace --all-targets -- -D warnings"
+review = "a second responsibility in a layer is the finding; the job moves to its own layer, not into a comment"
+
+[quick_check]
+check = """
+- Does ipc hold only data, names, the version and validate()?
+- Does core name no tauri type and no OS crate?
+- Does platform name no core type and no tauri type?
+- Does commands hold no policy, no SQL and no OS crate?
+- Does app hold no command body and no business rule?
+- Is the core's encrypted SQLite the only product store?
+- Is the UI still under web/apps/desktop and absent from desktop/?
+"""
+
+[examples]
+ipc = '''
+// ✅ ipc is data and a shape check; commands maps the validation error to IpcError.
+impl LoanListRequest {
+    pub fn validate(&self) -> Result<(), ValidationError> { /* length only */
+    }
+}
+'''
+core = '''
+// ✅ core is the ABI and the ports; it never names a window.
+pub trait CorePort: Send + Sync {
+    /* one method per command */
+}
+'''
+platform = '''
+// ✅ platform is the OS behind a facade.
+pub trait KeyStore {
+    fn read(&self, service: &str, account: &str) -> Result<Option<[u8; 32]>, PlatformError>;
+}
+'''
+commands = '''
+// ✅ commands delegates to AppState and maps the outcome; it never touches state.core directly.
+let loans = state.list_loans(request.into()).await?;
+Ok(LoanListResponse::from(loans))
+'''
+app = '''
+// ✅ app wires; it does not execute.
+builder
+    .manage(state)
+    .invoke_handler(shared_tauri_presentation::tauri::generate_handler![/* one per command */])
+'''
+
+[review]
+second_job = "a layer with a second job is the finding; move the job to its own layer"
+business = "any policy, price, permission or status in the shell is the finding"
+store = "a second store or cache is the finding"
+ui = "a UI file under desktop/ is the finding"
+data = "behavior in ipc/ beyond validate() is the finding"
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 and section 4",
+  "design-rules/_cross_cutting/layer-dependencies.toml",
+]
+do = ["give each layer its one job", "pass data through a port or an ipc type", "keep the shell free of business logic"]
+never = ["teach ipc a behavior", "teach core a tauri type", "teach platform a policy"]

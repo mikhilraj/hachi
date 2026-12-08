@@ -1,0 +1,171 @@
+# ============================================================
+# DESIGN RULE: Example host programs
+# ============================================================
+# Path: c/examples/{example}/main.c
+# Source: c-lib §4.4 hosts, §7.2 examples/hosts; c-abi-contract.toml [records_and_results]
+
+[metadata]
+rule_id = "example-hosts"
+layer = "examples"
+category = "hosts"
+severity = "error"
+applies_to = "examples"
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["_examples_layer_rules.toml"]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    "../_cross_cutting/memory-ownership.toml",
+    "../_cross_cutting/patterns/callback-registration.toml",
+    "../_cross_cutting/patterns/out-parameter.toml",
+]
+
+[rule]
+name = "What an example demonstrates and how main.c is shaped"
+description = "One complete, minimal host per folder. An example shows one use case of the stack's sample lending domain through declared verbs: check the version, build a config from {PROJECT}_* environment variables, create one core, install the callbacks it needs, call the verbs, wait with a deadline for a network-backed verb's one OPERATION_COMPLETED event and accept it only when its correlation id and status match, read a record result's UTF-8 JSON from its _buf_t and release it, then free everything and exit 0/1."
+
+# ============================================================
+# HOST RULES
+# ============================================================
+
+[host_rules]
+one_use_case = "An example demonstrates one use case end to end. It is not a tour of every verb and not a test suite; it shows the shape a host copies: version, config, create, one call, one cleanup path."
+vocabulary = "The use case comes from the stack's sample lending domain: a fine-payment sign-off, a book loan, a shelf listing read, an agent event, a log record. Never the source model's e-commerce example and never a second product's domain."
+synthetic_data = "Every string is synthetic and obviously fake: <PHONE_1>, <CARD_1>, {phone}, a made-up loan summary. No real phone number, member card number, payment card number, name or address is written to the file or printed."
+env_vars = "Configuration comes from {PROJECT}_* variables: {PROJECT}_DATA_DIR, {PROJECT}_DATABASE_KEY_HEX (64 synthetic hex characters for the 32-byte key), {PROJECT}_LANGUAGE_TAG, {PROJECT}_HOST_APP_VERSION and, for a LOCAL host, {PROJECT}_BASE_URL. The example never invents a second configuration source. An absent {PROJECT}_LANGUAGE_TAG falls back to the product's default locale, the text <market.default_locale> that the generator expands from product/contracts/market.toml [market] default_locale, because the core refuses an empty language tag."
+config_fill = "The example fills {c_prefix}_core_config_t field by field in the struct's largest-first order (data_dir, database_key, device_token, language_tag, host_app_version, base_url, environment), with views over the environment values, and leaves device_token as a zero-length view unless the host was given one. language_tag is never left empty, because the core refuses an empty tag: an absent {PROJECT}_LANGUAGE_TAG fills it from the product's default locale ([host_rules] env_vars). It never puts a credential in a string literal."
+callbacks = "An example installs only the members it uses: on_event for the completion event, on_log when it prints a log record, and a request/response member only when it demonstrates one. Every member it installs copies what it keeps before returning. The table's user_data is the host-owned record the callback writes; it stays valid until {c_prefix}_core_free has returned."
+completion_match = "The example runs one network-backed verb. on_event records the one {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED event in the host record under its mutex: the correlation id, event->status and event->result.len, read only for that kind. The event may arrive before the verb has returned, so the callback records it whatever main knows yet, and main compares the recorded id with the returned one afterwards. Success needs the matching id and the status OK; the result bytes are never kept or printed."
+result_buffer = "A bounded local read's record JSON comes from its {c_prefix}_buf_t out; the example prints or parses it, then calls {c_prefix}_buf_free. A callback's result view is copied before the callback returns."
+waiting = "A network-backed example waits on its own thread, on a condition variable, until the completion is recorded or a named deadline (HOST_WAIT_SECONDS) passes. A timeout exits 1. It never waits on stdin, never sleeps in a loop, never shares an unsynchronised flag and never blocks an sdk thread. Its file block says whether CI runs it or only builds it."
+synchronisation = "The host record holds a mutex and a condition variable from the platform header ([allowed.examples] host_synchronisation of external-dependencies.toml): <pthread.h> on POSIX, <threads.h> on Windows, with <time.h> for timespec_get. The example creates no thread. The record is prepared before set_callbacks and destroyed only after {c_prefix}_core_free has returned, because free waits for every admitted callback."
+print_policy = "An example prints a status name, the length (not the bytes) of a completion event's result and a short fixed message. It never prints a token, a key, a transcript, a notification text, a phone number, a member card number or a payment card number."
+cleanup = "One forward goto cleanup at most, releasing in reverse creation order: buffers, the handle (shutdown then free), then the host record, then exit. A non-OK status anywhere is a failure: a failed id_to_string goes to cleanup with the exit code still 1, and a failed shutdown is reported, sets the exit code to 1 and still lets free and the record retirement run. No resource is released twice and no path leaks."
+built_werror = "Every example is built by c/CMakeLists.txt against the imported {project}_core target with cflags.txt and cflags_werror.txt; CI builds all of them and runs the device-free ones, which c/CMakeLists.txt registers with CTest together with their synthetic fixtures (a fresh data directory and the 64-zero store key)."
+doc_block = "main.c carries the full file block: @file, @brief, the Purpose paragraph, @par Flow, @par Configuration (the environment variables), @par Output (what is really printed), @par Usage (how to run it and whether CI runs it), @note Privacy:, the Layer/Module/Team lines, @since and the stakeholder lines. main, every static helper and the host record carry blocks too."
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* c/examples/{example}/main.c (excerpt): the host record, the callback and the deadline wait.
+ * The complete file, with every block, is the examples/hosts.toml code template. */
+#include <{project}_core.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <pthread.h>                               /* <threads.h> on Windows */
+
+enum { HOST_WAIT_SECONDS = 30 };
+
+/* ✅ host-owned state, shared with the sdk thread only under its lock */
+typedef struct host_state_t {
+    pthread_mutex_t lock;
+    pthread_cond_t completed;
+    {c_prefix}_id_t completion_id;
+    size_t result_len;
+    {c_prefix}_status_t completion_status;
+    int has_completion;
+} host_state_t;
+
+/* ✅ the callback records the completion, early or not, and wakes main */
+static void on_event(void *user_data, const {c_prefix}_agent_event_t *event) {
+    host_state_t *state = user_data;
+
+    if (state == NULL || event->kind != {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED) {
+        return;                                    // ordinary events are ignored
+    }
+    (void)pthread_mutex_lock(&state->lock);
+    if (state->has_completion == 0) {
+        state->completion_id = event->correlation_id;      // copy; *event is the library's
+        state->completion_status = event->status;
+        state->result_len = event->result.len;
+        state->has_completion = 1;
+    }
+    (void)pthread_cond_signal(&state->completed);
+    (void)pthread_mutex_unlock(&state->lock);
+}
+
+/* ✅ main waits on its own thread, with a deadline, and judges the recorded event */
+static int wait_for_completion(host_state_t *state, const {c_prefix}_id_t *expected,
+                               unsigned seconds) {
+    struct timespec deadline;
+    int ok = 0;
+
+    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) {
+        return -1;
+    }
+    deadline.tv_sec += (time_t)seconds;
+    (void)pthread_mutex_lock(&state->lock);
+    while (state->has_completion == 0) {
+        if (pthread_cond_timedwait(&state->completed, &state->lock, &deadline) != 0) {
+            break;                                 // the deadline passed
+        }
+    }
+    // Success needs all three: a completion, the returned correlation id, and status OK.
+    ok = state->has_completion != 0 &&
+         memcmp(&state->completion_id, expected, sizeof *expected) == 0 &&
+         state->completion_status == {C_PREFIX}_STATUS_OK;
+    (void)pthread_mutex_unlock(&state->lock);
+    return ok ? 0 : -1;
+}
+
+/* ✅ main (excerpt): the record is user_data, and it outlives the handle */
+callbacks.user_data = &state;                      // host-owned; valid until free has returned
+callbacks.on_event = on_event;
+status = {c_prefix}_core_set_callbacks(core, &callbacks);
+if (status != {C_PREFIX}_STATUS_OK) {
+    goto cleanup;
+}
+status = {c_prefix}_core_create_task(core, request, &correlation);
+if (status != {C_PREFIX}_STATUS_OK) {
+    goto cleanup;
+}
+if (wait_for_completion(&state, &correlation, (unsigned)HOST_WAIT_SECONDS) == 0) {
+    exit_code = 0;                                 // the matching event reported OK
+}
+
+cleanup:
+    if (core != NULL) {
+        {c_prefix}_status_t shutdown_status = {c_prefix}_core_shutdown(core);
+        if (shutdown_status != {C_PREFIX}_STATUS_OK) {
+            (void)fprintf(stderr, "shutdown: %s\n", {c_prefix}_status_message(shutdown_status));
+            exit_code = 1;                         // a failed shutdown fails the run
+        }
+        {c_prefix}_core_free(core);                // returns once every admitted callback has
+    }
+    host_state_destroy(&state);                    // only now is user_data retired
+    return exit_code;
+
+/* ❌ patterns the rule forbids */
+const char *card = "CARD-REAL-00001";           /* an unmasked literal instead of <CARD_1> */
+while (1) { }                                      /* an unbounded busy loop                */
+{c_prefix}_core_create_task(core, request, &id);  /* status ignored, no event match        */
+if (getchar() != EOF) { exit_code = 0; }           /* success without the matching event    */
+static int g_done;                                 /* an unsynchronised flag across threads */
+host_state_destroy(&state); {c_prefix}_core_free(core);  /* user_data retired before free   */
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ One use case of the stack's sample lending domain, with synthetic data only?
+✅ Configuration from {PROJECT}_* variables; no literal path, host or credential?
+✅ Version checked first; every status checked, and a non-OK one (shutdown's included) exits 1; one cleanup path frees every handle?
+✅ The one OPERATION_COMPLETED recorded by on_event in the host record, under its lock?
+✅ main waits on its own thread with a deadline; exit 0 only for the matching id with status OK; an early completion is not missed?
+✅ The host record is prepared before set_callbacks and retired only after free has returned?
+✅ A record result read from a _buf_t or a callback view and released/copied correctly?
+✅ Nothing private printed; no persistence; no third-party library; exits 0/1?
+✅ The @file block names the flow, the environment, what is printed, how to run it (@par Usage), @note Privacy: and @since?
+"""

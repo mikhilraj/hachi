@@ -1,0 +1,134 @@
+# ============================================================
+# DESIGN RULE: Notifications, tray and startup
+# ============================================================
+# Applies to: app/window.rs, app/tray.rs, app/composition_root, platform/notifications.rs,
+# platform/startup.rs, platform/single_instance.rs.
+# Source: desktop.md section 1 (Presence), section 4 rows 2, 14-16, section 10 items 9, 16-17; S-18.
+
+[metadata]
+rule_id = "notifications-tray-and-startup"
+layer = "cross-cutting"
+category = "platform"
+severity = "error"
+applies_to = ["app", "platform"]
+version = "1.0.0"
+
+[rule]
+name = "A tray process plus a StartupTask; closing hides, quitting exits, startup is opt-in"
+description = """
+The app is a tray process. Closing the window hides it to the tray; Quit is the only exit. A second
+launch focuses the existing window through the single-instance channel. The startup task is an
+MSIX StartupTask on Windows and a .desktop autostart entry on Linux, and it is off until the user
+asks for it. A notification carries the event's user-facing text and the app name; the shell adds
+no localized body. Cold toast activation from a not-running app is later [confirm] (S-25).
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[presence]
+model = "a tray process plus a StartupTask; no MSIX background task, no COM activator, no Task Scheduler job and no Windows service in v1"
+close = "CloseRequested hides the window and prevents the close"
+quit = "Quit destroys the tray and runs the shutdown order"
+second_launch = "a second launch forwards its arguments, focuses and raises the existing window and exits"
+one_window = "exactly one main window; a second window is a new ledger decision"
+cold_start = "v1 handles a notification activation only in the running tray process; a cold toast activation is later [confirm] (S-25)"
+
+[tray]
+build = "the tray icon and menu are built in the setup hook from TRAY_ID and the four item ids"
+items = ["show", "hide", "settings", "quit"]
+labels = "the four labels are English constants until the UI calls set_tray_labels on mount and on locale change"
+no_second_catalog = "the shell has no second i18n catalog; the UI owns the translations"
+tooltip = "the tray tooltip expands {display_name}; it is the one native label the shell localizes from the config"
+accessibility = "every tray item has a keyboard path and a screen-reader name; the menu follows the system theme"
+
+[notifications]
+text = "the notification body is the event's user-facing text; the shell adds no localized body and no payload"
+title = "the title is the app name, {display_name}, expanded once"
+windows = "the packaged path uses AppNotification when the pinned crates expose it, WinRT ToastNotificationManager otherwise"
+linux = "org.freedesktop.Notifications; the same title and body"
+unpackaged = "the NSIS path uses the tray balloon (WindowsTrayBalloonNotifier) because it has no package identity: platform::notifications::select takes the StartupMode run() already detected, so an unpackaged launch never opens the packaged toast adapter"
+activation = "a click focuses the window and emits the notification's route as an event; it never opens a second window. The composition root's activation listener, started once the main window is ready, takes each route from Notifier::on_activated once and focuses the window on the main thread; UiChannel emits Event::NotificationActivated { route } once the current document's UI reported its listener (LISTENER_READY_NAME) and keeps the route until then, so a click during startup or a reload is never consumed unseen"
+delivery = "the composition root's TauriEventSink delivers each CoreEvent::Notice twice, tracked apart: the native copy goes to one ordered notice worker, which shows it once through AppState::notify after setup (the title is {display_name}, the body the event's text and the route its kind's: ROUTE_HOLDS, ROUTE_LOANS, ROUTE_FINES), so a slow OS notifier never holds the pump; the IPC copy reaches the UI as Event::Notice once the current document reported its listener. Each notice queue keeps the newest EVENT_QUEUE_CAPACITY notices, so an early burst loses none"
+sources = "the core supplies every notice through the C ABI v2 events: APPROVAL_REQUESTED (2) -> HoldAvailable with the SDK's redacted summary, QUESTION_ASKED (3) -> DueSoon with the SDK's redacted question, FINE_ALERT_RAISED (14) -> FineRecorded with the alert kind's wire name (0 duplicate_fine, 1 fine_due, 2 refund_failed) and, when present, \" <CURRENCY> <minor_units>\"; core/json.rs refuses blank or non-UTF-8 text, an unknown ordinal and a malformed currency with one warn line, so the shell never invents a body"
+validation = "Notice::validate refuses an empty or blank title or body with NotificationRefused before any adapter is called; AppState::notify and platform::notifications::notify both run it"
+no_network = "a notification never comes from a network call in the shell; the core supplies the text"
+no_secret = "no token, key, phone number or user text outside the already-redacted event text"
+
+[startup]
+default = "off until the user asks; enable, disable and query are explicit"
+windows = "the MSIX StartupTask in the packaged build, a Startup-folder shortcut in the unpackaged build"
+linux = "a .desktop autostart entry in the config directory"
+no_silent = "a silent enable, a second autostart entry and a Task Scheduler job are banned"
+query = "the settings page reads is_enabled and shows the actual state; the shell never assumes it"
+
+[single_instance]
+windows = "a named mutex plus a named pipe"
+linux = "a lock file plus a Unix socket"
+forward = "the second process forwards its arguments and exits; the first focuses the window"
+no_listener = "no network listener and no busy wait"
+
+[enforcement]
+xtask = "cargo xtask check asserts the one window, the tray ids and the absence of a background task or a scheduler entry"
+package = "the MSIX manifest has no backgroundTasks extension and no startupTask other than the one the user enables"
+test = "tests/main.rs drives the tray menu, the hide-on-close and the second-launch focus over the fakes"
+accessibility = "the Narrator walkthrough covers the tray and the notification activation"
+
+[quick_check]
+check = """
+- Is the app a tray process with one window and Quit as the only exit?
+- Does close hide and second launch focus, never open a second window?
+- Is startup off until the user asks, with the right Windows and Linux adapter?
+- Is a notification the event's text plus the app name, with no localized body and no payload?
+- Do APPROVAL_REQUESTED, QUESTION_ASKED and FINE_ALERT_RAISED reach the native notifier through the notice worker and the UI as Event::Notice, each once?
+- Is a click routed to the window once, through the activation listener and Event::NotificationActivated, with no second window and no network call?
+- Does the NSIS build get the tray balloon, never the packaged toast?
+- Is cold toast activation marked [confirm] (S-25)?
+"""
+
+[anti_patterns]
+exit_on_close = "❌ close exits the app -> ✅ close hides to the tray"
+silent_startup = "❌ enable startup on first run -> ✅ off until the user asks"
+second_catalog = "❌ translated tray labels in Rust -> ✅ the UI sets them"
+body = "❌ a notification body invented by the shell -> ✅ the event's text"
+second_window = "❌ a notification opens a new window -> ✅ it focuses the one window"
+scheduler = "❌ a Task Scheduler job -> ✅ StartupTask"
+
+[example]
+code = '''
+// src-tauri/src/app/tray.rs (excerpt)
+pub fn on_menu_event(app: &AppHandle, event: MenuEvent) {
+    match event.id().as_ref() {
+        TRAY_ITEM_SHOW => {
+            if let Some(window) = app.get_webview_window(crate::app::window::MAIN_WINDOW_LABEL) {
+                window::show_and_focus(&window);
+            }
+        }
+        TRAY_ITEM_HIDE => {
+            if let Some(window) = app.get_webview_window(crate::app::window::MAIN_WINDOW_LABEL) {
+                window::hide(&window);
+            }
+        }
+        TRAY_ITEM_SETTINGS => {
+            // The UI owns the settings route; the shell only brings the one window forward.
+            if let Some(window) = app.get_webview_window(crate::app::window::MAIN_WINDOW_LABEL) {
+                window::show_and_focus(&window);
+            }
+        }
+        TRAY_ITEM_QUIT => app.exit(0),
+        _ => {}
+    }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 1 (Presence) and section 10 items 9, 16-17",
+  "design-rules/_cross_cutting/platform/accessibility.toml",
+]
+do = ["hide on close and quit only from the menu", "leave startup off by default", "use the event's text and the app name"]
+never = ["add a background task or a scheduler job", "open a second window", "invent user text"]

@@ -1,0 +1,303 @@
+# ============================================================
+# DESIGN RULE: Fakes
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 3, section 5, section 7.2,
+# section 8; the rule key list of the blueprint's section 7.2 and the Kotlin sibling's file shape.
+# The scope: binds = ["swift-app"] and an exclusion with its reason for every other registry id,
+# as L-110 and _cross_target.md section 7.2.1 require.
+
+[metadata]
+rule_id = "fakes"
+layer = "testing"
+category = "testing/fakes"
+severity = "error"
+applies_to = ["testing"]
+version = "1.0.0"
+binds = ["swift-app"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: ios/swift-app/ is a SwiftUI client, not the axum server"
+rust-sdk = "S-2, section 9.2: the core library is rust-sdk's; the app binds swift-sdk's products"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code; its Swift counterpart is this folder"
+c-lib = "L-77, section 9.2.4: the app never imports the C header; Swift binds through UniFFI"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "L-149: web/ is a browser workspace, not an iOS app"
+graphics = "L-150, L-154: the GPU stack is the graphics target's; the app only hosts GraphicsHostView"
+swift-sdk = "S-3, section 9.2: ios/swift-sdk/ is the SDK package; the app imports its product and never its sources"
+
+[rule]
+name = "Fakes"
+description = """
+The app's doubles are FakePreferencesRepository, FakeAppGroupStore, FakeClock and RecordingLogger.
+Each implements one of the app's ports, is backed by an AsyncStream where it observes, and exposes
+failNextWith where a call can fail. No SDK surface fake is declared here; those are swift-sdk's
+{Project}SdkTestingSurfaces, re-exported by {Project}CoreTesting (L-50).
+"""
+
+[cross_cutting]
+inherit_from = ["_testing_rules.toml"]
+must_read = [
+  "../_cross_cutting/layer-dependencies.toml",
+  "../_cross_cutting/separation-of-concerns.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[fakes_rules]
+app_ports_only = """
+only the app's ports are faked: PreferencesRepository, the app-group store, Clock and Logger
+"""
+implements_public_protocol = """
+a fake implements the same public protocol as the live implementation
+"""
+async_stream_backing = """
+observable state is backed by an AsyncStream continuation
+"""
+fail_next_with = """
+a failable call exposes failNextWith(_:) and clears itself after one call
+"""
+no_logic = """
+no product rule, no formatting and no assertion
+"""
+sdk_testing_reexported = """
+the surface fakes are re-exported from {Project}SdkTestingSurfaces; a feature declares none
+"""
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+lending_domain = "The rule's examples use the neutral library-lending domain (S-1): loans, renewals, fines and money in pence."
+
+[enforcement]
+compliance_scan = "Scan {Project}CoreTesting/Fakes. Check app-ports-only, the public protocol, stream backing, failNextWith, no logic and the re-export boundary. Flag a surface fake, a mock, a fake without its switch and a fake importing a production implementation. Report each fake."
+
+[quick_check]
+check = """
+✅ Is the double one of the app's ports?
+✅ Does it implement the public protocol?
+✅ Is its state stream-backed?
+✅ Does it have a failNextWith switch where needed?
+✅ Is there no surface fake and no logic?
+"""
+
+[agent_instructions]
+before_writing = "Read this file and every must_read; apply the rule to the file you are about to write, not after it."
+when_reviewing = "Report the file, the line, the rule and the smallest fix; do not restate the rule in the finding."
+when_blocked = "Stop and report the missing input; never weaken the rule, and never edit _cross_target or another target's folder."
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests, or the rule's own scan"
+script = "ios/swift-app/scripts/check-manifests.sh or check-boundaries.sh where the rule is mechanical"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[test_expectations]
+files = ["Tests/{Project}CoreTestingTests/FakesTests.swift", "Tests/{Project}ArchitectureTests/PlacementTests.swift"]
+rule = "a category without its test file is incomplete; the test asserts the rule's positive and negative case"
+
+[example]
+code = '''
+@MainActor
+public final class FakePreferencesRepository: PreferencesRepository {
+    /// The model after the last successful setter.
+    public private(set) var stored: AppPreferences
+
+    /// The port's stream; the initial model is already buffered.
+    public let preferences: AsyncStream<AppPreferences>
+
+    /// The synchronous launch-time read of whether onboarding has finished.
+    public var onboardingCompleted: Bool { stored.onboardingCompleted }
+
+    /// The number of setter calls, including the ones that failed.
+    public private(set) var writeCount = 0
+
+    private var continuation: AsyncStream<AppPreferences>.Continuation
+    private var failure: Error?
+    private let initial: AppPreferences
+
+    /// Builds a fake over an optional seed model.
+    ///
+    /// Parameters:
+    /// - `stored`: the model to start from; the launch defaults otherwise.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public init(stored: AppPreferences = .init()) {
+        self.stored = stored
+        self.initial = stored
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        self.preferences = stream
+        self.continuation = continuation
+        continuation.yield(stored)
+    }
+
+    /// Arms one error for the next setter call, then clears itself.
+    ///
+    /// Parameters:
+    /// - `error`: the error the next call should arm.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func failNextWith(_ error: Error) {
+        failure = error
+    }
+
+    /// Stores the theme mode and yields the new model.
+    ///
+    /// Parameters:
+    /// - `mode`: the mode the preferences screen chose.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setThemeMode(_ mode: ThemeMode) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: mode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Stores whether onboarding completed and yields the new model.
+    ///
+    /// Parameters:
+    /// - `completed`: the value the Done screen wrote.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setOnboardingCompleted(_ completed: Bool) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: stored.themeMode,
+            onboardingCompleted: completed,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Stores the haptics preference and yields the new model.
+    ///
+    /// Parameters:
+    /// - `enabled`: the value the preferences toggle chose.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setHapticsEnabled(_ enabled: Bool) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: stored.themeMode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: enabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Stores the last top-level destination and yields the new model.
+    ///
+    /// Parameters:
+    /// - `destination`: the tab the shell was last on.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setLastTopLevelDestination(_ destination: TopLevelDestination) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: stored.themeMode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: destination
+        )
+        continuation.yield(stored)
+    }
+
+    /// Clears the records and returns the model to the value passed to `init`.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func reset() {
+        stored = initial
+        writeCount = 0
+        failure = nil
+        continuation.yield(stored)
+    }
+
+    /// Counts the call and consumes an armed failure.
+    ///
+    /// Returns: `true` when the caller should write, `false` when the armed error fired.
+    ///
+    /// Created_on: 31st-Oct-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func apply() -> Bool {
+        writeCount += 1
+        guard let failure else { return true }
+        self.failure = nil
+        return false
+    }
+}
+'''

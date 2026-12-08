@@ -1,0 +1,74 @@
+# ============================================================
+# FOLDER STRUCTURE: core / events
+# ============================================================
+# The event pump: queue owned callback records, then decode and map on the Tokio blocking pool.
+# Resolve OPERATION_COMPLETED by correlation id and emit CoreEvent through EventSink.
+# Source: desktop.md section 3 rule 5, section 4 row 9, section 7.1; S-66; c-abi-contract [records_and_results].
+
+[category]
+name = "events"
+layer = "core"
+description = """
+on_event copies {c_prefix}_agent_event_t into AgentEventRecord, and EventPump::submit enqueues the
+raw record without JSON decoding or event mapping on the callback thread. PumpQueues holds
+priority: VecDeque<AgentEventRecord>, ui: VecDeque<AgentEventRecord> and logs: VecDeque<ShellLogLine>.
+EventPump::submit_log enqueues log lines in logs, bounded by LOG_QUEUE_CAPACITY. PumpTask::run
+decodes and maps after dequeue on Tauri's Tokio blocking pool. It hands completions to
+PendingMap::complete, hands every other mapped CoreEvent, progress and notices included, to
+PendingMap::emit_in_order, so every event leaves through EventSink in the order the pump took it,
+and writes log lines via LogSink.
+The composition root maps CoreEvent to ipc::events::Event on ipc::events::EVENT_NAME (S-66).
+"""
+
+[paths]
+folder = "crates/shell/infrastructure/src/core/"
+files = ["events.rs"]
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+input = "{c_prefix}_agent_event_t from on_event; copy_agent_event copies it into AgentEventRecord"
+output = "shell_domain::port::CoreEvent through EventSink; a completion resolves the adapter's pending oneshot first and the same result is then emitted; on_log lines reach LogSink on the pump task"
+
+[files]
+main_file = "events.rs"
+struct = "pub struct EventPump { pending: PendingMap, log: Arc<dyn LogSink>, queues: Arc<(Mutex<PumpQueues>, Condvar)>, capacity: usize } (the pending map is built over the app's EventSink)"
+functions = ["EventPump::start(pending, log) -> Result<Self, CoreError>", "submit(&self, record: AgentEventRecord) -> Result<(), EventPumpError>", "submit_log(&self, line: ShellLogLine) -> Result<(), EventPumpError>", "run(self) (the single pump task)", "PendingMap::new(sink: Arc<dyn EventSink>) -> PendingMap", "PendingMap::complete(&self, record: AgentEventRecord) -> Resolution", "DispatchGuard::register(self, id, expected: CompletionKind, sender)"]
+constants = ["EVENT_QUEUE_CAPACITY (one named constant bounding the UI notice/progress VecDeque; when full, submit rejects incoming non-completion/non-failure notices with EventPumpError::Dropped while OPERATION_COMPLETED and terminal failures route onto the priority FIFO and are never dropped; EVENT_NAME lives in ipc/events.rs)", "LOG_QUEUE_CAPACITY (bounds the on_log line queue; when full, submit_log drops the incoming line)"]
+
+[structure]
+creates_directory = false
+requires_mod_file = false
+nesting_level = 0
+one_pump = "exactly one pump task per core; a second task would reorder the stream"
+order = "each queue is FIFO and the pump is single-consumer: completions and terminal failures drain first, then UI events, then log lines, so a completion or failure overtakes UI events still queued but never another completion or failure"
+bound = "the UI notice/progress queue is bounded by EVENT_QUEUE_CAPACITY; when full, submit rejects incoming non-completion/non-failure records with EventPumpError::Dropped while OPERATION_COMPLETED and terminal failure records use the priority FIFO and are never dropped"
+completion = "OPERATION_COMPLETED carries the correlation id; PendingMap decodes it once against the waiter's CompletionKind, completes the oneshot and then emits the same result; a completion that arrives during an FFI dispatch before its waiter is buffered unemitted until DispatchGuard::register and dropped if no waiter registers. The composition root's EventSink maps CoreEvent -> ipc::events::Event and emits on ipc::events::EVENT_NAME"
+no_duplicate = "a second completion for the same id finds no pending entry (or matches completed_set) and emits one debug ShellLogLine through LogSink, never emitted twice"
+unknown_event = "an unknown event kind emits one warn ShellLogLine through LogSink and is dropped; it never panics and never reaches the UI as a typed event"
+parse_error = "a malformed record emits one warn ShellLogLine through LogSink; the pump keeps running"
+emit = "the pump awaits nothing on the sink; EventSink::emit is synchronous and non-blocking; the app's implementation calls AppHandle::emit"
+
+[rules]
+no_blocking_send = "submit and submit_log never block the core's callback thread; each takes a brief Mutex lock to push onto the priority completion/failure FIFO, the bounded UI VecDeque or the bounded log VecDeque and notifies the Condvar, rejecting incoming non-completions/non-failures and log lines with EventPumpError::Dropped when full"
+no_tauri = "this file names no tauri type; the sink is the port"
+no_payload_log = "a dropped event logs its kind and correlation id, never its payload"
+correlation = "every emitted event carries the correlation id of the operation that produced it"
+ordering = "the pump never reorders within a queue and every event leaves in the order the pump took it, so queued progress and notices wait behind a completion held for its waiter; a completion resolves its waiter before the same result is emitted, so a listener that reads state sees the final value and the command and the UI agree"
+
+[tests]
+unit = "a test feeds three records and asserts emission order, one completion resolution and no duplicate; an early completion is not emitted before registration, priority events leave in dequeue order even when waiters register out of order, a verb after close_admission() makes no C call, and a malformed approval reaches the waiter and the UI as the same failure"
+bound = "a test fills the queue and asserts a log event is dropped while a completion still resolves"
+unknown = "a test feeds an unknown kind and malformed JSON and asserts the pump survives with one log line each"
+contract = "tests/main.rs runs a network-backed verb and asserts one completion, one UI event and an empty pending map"
+
+[examples]
+submit = "pump.submit(copy_agent_event(&*event));"
+resolve = '''
+if pending.complete(record) == Resolution::Unmatched {
+    // a duplicate, late or unknown completion: one debug line, never emitted
+}'''
+emit = '''
+sink.emit(CoreEvent::OperationProgress {
+    correlation_id,
+    step,
+    label,
+});'''
+rule = "design-rules/core/callbacks-and-events.toml"

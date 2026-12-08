@@ -1,0 +1,550 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "primitives"
+layer = "domain"
+description = "Primitive type aliases and newtypes for module-specific primitives (e.g. Copies). Cross-module primitives such as Timestamp (std-only epoch millis, used in place of chrono) and Money (integer minor units + currency code) come from shared_kernel_domain"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{PrimitiveName}"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+# Domain crates: std/core/alloc + thiserror + shared_kernel_domain +
+# shared_{module}_domain only. NO serde derives on domain types —
+# wire serialization lives strictly in presentation/{requests,responses}
+# (via shared_serialization_presentation) and persistence/outbound JSON
+# serialization lives strictly in infrastructure/models/persistence
+# (via shared_serialization_infrastructure), never domain or application (S-65).
+[derives]
+standard = ["Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "0"
+type = "{PrimitiveType}"
+description = "The underlying primitive value"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "validated"
+constructor_returns = "Result<Self, {Aggregate}Error>"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(value: {PrimitiveType}) -> Result<Self, {Aggregate}Error>"
+description = "Creates a new primitive with validation"
+
+[[methods.common]]
+name = "value"
+visibility = "pub"
+signature = "pub fn value(&self) -> {PrimitiveType}"
+description = "Returns the inner primitive value"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain and
+# shared_{module}_domain crates — NO serde, chrono, uuid, rust_decimal or
+# derive_more. Cross-module primitives are NOT redeclared per module:
+# Timestamp (std-only epoch millis, read from the shared_kernel_domain::Clock
+# contract) and Money (integer minor units + currency code) come from
+# shared_kernel_domain. Wire JSON lives strictly in presentation/{requests,responses}
+# (shared_serialization_presentation) and persistence JSON in infrastructure/models/persistence
+# (shared_serialization_infrastructure); domain and application never touch serde (S-65).
+[imports]
+std = []
+external = []
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/domain/models/types/primitives/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/lending/domain/src/models/types/primitives/copies.rs
+//
+// Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain and
+// shared_{module}_domain crates. No serde/chrono/rust_decimal imports here —
+// wire JSON lives strictly in presentation/{requests,responses}
+// (shared_serialization_presentation) and persistence JSON in
+// infrastructure/models/persistence (shared_serialization_infrastructure);
+// domain and application never touch serde (S-65).
+//
+// Cross-module primitives are NOT declared per module. They come from
+// shared_kernel_domain (use shared_kernel_domain::{Money, Timestamp};):
+// - Timestamp: std-only point in time (Unix epoch millis in an i64; API
+//   Timestamp::from_unix_millis(i64) / ts.as_unix_millis()); the current
+//   value is read from the shared_kernel_domain::Clock contract by the caller —
+//   the domain never reads the wall clock.
+// - Money: integer minor units + currency code (never f64 or Decimal).
+use crate::errors::LoanError;
+
+/*
+Purpose: Represents how many copies of one book a borrowed item holds, as a newtype over u32 instead
+of a bare integer. A bare integer allows zero, which would create a borrowed item that lends
+nothing, and absurd counts that no branch can issue; Copies can only hold a value between MIN and
+MAX, so every Copies value in the loan domain is one the business can fulfil. Borrowed items store
+it, the fine calculation multiplies by it, and the mapper persists its value.
+
+Validation Rules:
+- The value must lie in MIN..=MAX (1 to 10,000), checked with RangeInclusive::contains
+- A sum of two copy counts is checked again: u32::checked_add guards the addition, and the result
+  goes back through new
+
+Business Rules:
+- At least one copy per borrowed item (an item for zero copies would be issued and returned as
+  nothing)
+- At most 10,000 copies per borrowed item (larger counts are bulk loans handled at the branch desk,
+  and the cap stops typing mistakes from reserving a whole shelf)
+
+Construction: Built only through Copies::new(value: u32) -> Result<Copies, LoanError>, which
+refuses a value outside MIN..=MAX with LoanError::InvalidCopies carrying the value. checked_add
+builds its result through new as well. There is no Default and no unchecked constructor.
+
+Wrapped Type: u32. Copy counts are whole, non-negative numbers, so an unsigned integer rules out
+negative values by type, and 32 bits hold the 10,000 cap with ample room. Floating-point types would
+allow fractions and rounding errors, which a count of copies never has.
+
+Fields: A single private tuple field holding the validated count. It is private so that new is the
+only way in, and it is read through value() and Display.
+
+Methods:
+`new(value)`: Validates a count and builds the Copies value, or refuses it
+`value()`: Returns the count for fine calculation and mapping
+`checked_add(other)`: Adds two copy counts, refusing a sum above MAX
+
+Generics: None
+Lifetimes: None
+
+Implements:
+Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display
+
+Note: The first seven are derived: comparisons and ordering follow the count, and Copy fits a 4-byte
+value. Display is implemented by hand and prints the bare number. Serialize and Deserialize are
+deliberately not implemented: domain and application stay serde-free (S-65); wire JSON lives in
+presentation/{requests,responses} (shared_serialization_presentation) and persistence JSON in
+infrastructure/models/persistence (shared_serialization_infrastructure).
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Copies(u32);
+
+/*
+Purpose: The inherent impl block of Copies: the range constants, the validating constructor, the
+accessor and the checked addition. Every way of producing a Copies here ends in the same range
+check, so a value outside MIN..=MAX cannot exist, and nothing changes an existing Copies value: the
+addition returns a new value and leaves both operands untouched.
+
+Business Logic:
+- A copy count is between 1 and 10,000 (MIN and MAX)
+- Adding copies, for example when the same book is added to a loan again, is re-validated
+  against MAX
+- A refused value is reported as LoanError::InvalidCopies carrying the offending number
+
+Implementation Details: new tests the value with (MIN..=MAX).contains before wrapping it.
+checked_add adds with u32::checked_add, maps an overflow to InvalidCopies(u32::MAX) and passes the
+sum back through new, so the range check is written once. The type is Copy, so methods take self or
+&self by value without cost.
+
+Error Handling: new and checked_add return Result<Self, LoanError> and fail only with
+LoanError::InvalidCopies; value is infallible.
+
+Performance Considerations: Every method is O(1) and allocation-free.
+
+Methods Overview:
+`new()`: Range check with contains, then wraps the value
+`value()`: Returns the tuple field
+`checked_add()`: u32::checked_add, then new for the range check
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl Copies {
+    /// Minimum allowed copies
+    pub const MIN: u32 = 1;
+
+    /// Maximum allowed copies
+    pub const MAX: u32 = 10_000;
+
+    /*
+    Purpose: Creates a Copies from a count of copies, refusing counts outside MIN..=MAX. It is the
+    only way to obtain a Copies, so every Copies value in the loan domain has passed this check;
+    handlers call it with the amount a user asked for, and the mapper calls it with the amount
+    it loads.
+
+    Business Rules Applied:
+    - At least one unit (a borrowed item for zero units would lend nothing)
+    - At most 10,000 copies (larger counts go through bulk loans, and the cap catches typing
+      mistakes)
+
+    Validation Steps:
+    1. Test (Self::MIN..=Self::MAX).contains(&value); if false, return
+      Err(LoanError::InvalidCopies(value))
+    2. Otherwise wrap the value and return it
+
+    Side Effects: None
+
+    Domain Errors:
+    `LoanError::InvalidCopies`: The count is 0 or above 10,000; carries the refused count so the
+      caller can tell the user the allowed range
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: On success the Copies value holds exactly value, which lies in MIN..=MAX
+
+    Performance: O(1)
+
+    Thread Safety: Pure function; safe to call from any thread
+
+    Business Impact: Keeps unfulfillable borrowed items (zero or absurd amounts) out of loans
+
+    Domain Standards: N/A
+
+    Parameters:
+    `value`: The requested count of copies
+
+    Returns:
+    `Ok(Copies)`: The validated Copies value
+    `Err(LoanError::InvalidCopies(value))`: The count is outside MIN..=MAX
+
+    Generics: None
+    Lifetimes: None
+
+    Primitive Pattern: A smart constructor for a newtype: the bare u32 becomes a Copies only after
+    the range check, so the type itself proves the check was made and no caller has to repeat it.
+
+    Validation Philosophy: Valid by construction: the range is checked once, here, and trusted
+    afterwards. Values loaded from storage are checked again on the way in, so a corrupted row
+    cannot produce an invalid Copies value.
+
+    Usage Examples:
+    let copies = Copies::new(3)?;
+    assert_eq!(copies.value(), 3);
+    assert!(Copies::new(0).is_err());
+
+    Related Methods:
+    - `value()`: Reads the count back
+    - `checked_add()`: Builds a new Copies value from two others through this constructor
+
+    Edge Cases:
+    - 1 and 10,000 are accepted; 0 and 10,001 are refused
+
+    Tested Scenarios:
+    - A count inside the range is accepted
+    - 0 is refused with InvalidCopies(0)
+    - 10,001 is refused with InvalidCopies(10001)
+    - Both bounds are accepted
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(value: u32) -> Result<Self, LoanError> {
+        if !(Self::MIN..=Self::MAX).contains(&value) {
+            return Err(LoanError::InvalidCopies(value));
+        }
+
+        Ok(Self(value))
+    }
+
+    /*
+    Purpose: Returns the copy count as a plain u32, for fine calculation (multiplying a unit
+    fine_amount in minor units) and for the mapper that persists the copies. The value always lies
+    in MIN..=MAX, because new is the only way to build a Copies.
+
+    Business Rules Applied: None
+
+    Validation Steps: None
+
+    Side Effects: None
+
+    Domain Errors: None
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: The result lies in MIN..=MAX; the Copies value is unchanged
+
+    Performance: O(1)
+
+    Thread Safety: Read-only (&self); safe to call concurrently
+
+    Business Impact: None
+
+    Domain Standards: N/A
+
+    Parameters:
+    `&self`: The Copies value being read
+
+    Returns:
+    `u32`: The copy count, between 1 and 10,000
+
+    Generics: None
+    Lifetimes: None
+
+    Primitive Pattern: The accessor that unwraps the newtype where arithmetic or mapping needs the
+    bare number; the reverse direction always goes back through new.
+
+    Validation Philosophy: Trusts the value: it was checked at construction and cannot have changed
+    since.
+
+    Usage Examples:
+    let units = copies.value();
+
+    Related Methods:
+    - `new()`: Builds the value this method reads
+
+    Edge Cases: None
+
+    Tested Scenarios:
+    - value returns exactly the count passed to new
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn value(&self) -> u32 {
+        self.0
+    }
+
+    /*
+    Purpose: Adds two copy counts and returns the sum as a new Copies, refusing a sum above MAX.
+    The Loan aggregate uses it when a service that is already in the loan is added again, so the
+    merged borrowed item still respects the per-item cap. Both operands are Copy and stay unchanged.
+
+    Business Rules Applied:
+    - A merged borrowed item still holds at most 10,000 units (the cap applies to the item, however
+      it was built)
+
+    Validation Steps:
+    1. Add the two counts with u32::checked_add; on overflow return
+      Err(LoanError::InvalidCopies(u32::MAX))
+    2. Pass the sum to new, which returns Err(LoanError::InvalidCopies(sum)) when it exceeds MAX
+
+    Side Effects: None
+
+    Domain Errors:
+    `LoanError::InvalidCopies`: The sum exceeds MAX (carrying the sum), or the addition
+      overflowed u32 (carrying u32::MAX)
+
+    Pre/Post Conditions:
+    Pre: None
+    Post: On success the result equals the sum of the two counts and lies in MIN..=MAX
+
+    Performance: O(1)
+
+    Thread Safety: Pure function of two Copy values; safe to call from any thread
+
+    Business Impact: Stops repeated additions from growing a borrowed item past the per-item cap
+
+    Domain Standards: N/A
+
+    Parameters:
+    `self`: The first copies, copied
+    `other`: The copies to add, copied
+
+    Returns:
+    `Ok(Copies)`: The validated sum
+    `Err(LoanError::InvalidCopies(_))`: The sum is above MAX or overflowed
+
+    Generics: None
+    Lifetimes: None
+
+    Primitive Pattern: Arithmetic that stays inside the type: the result is built through new, so an
+    addition can never produce a value the type forbids.
+
+    Validation Philosophy: Re-validate on derivation: a value computed from two valid Copies values
+    is not assumed valid, it is checked by the same constructor.
+
+    Usage Examples:
+    let merged = existing.checked_add(Copies::new(2)?)?;
+    assert!(Copies::new(10_000)?.checked_add(Copies::new(1)?).is_err());
+
+    Related Methods:
+    - `new()`: The range check the sum goes through
+
+    Edge Cases:
+    - A sum of exactly 10,000 is accepted
+    - The overflow branch cannot be reached from two valid Copies values (their sum is at most
+      20,000);
+      it guards the arithmetic anyway
+
+    Tested Scenarios:
+    - Two small copies add up
+    - A sum above 10,000 is refused with InvalidCopies
+    - Both operands are unchanged after the call
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn checked_add(self, other: Self) -> Result<Self, LoanError> {
+        let sum = self
+            .0
+            .checked_add(other.0)
+            .ok_or(LoanError::InvalidCopies(u32::MAX))?;
+
+        Self::new(sum)
+    }
+}
+
+/*
+Purpose: Implements std::fmt::Display for Copies so a copy count can be written into formatted
+output, such as fine lines, return slips, log messages and to_string(), as its bare number of
+units. Keeping the output a plain integer lets every document print the same text for the same
+copies and leaves units and labels to the caller.
+
+Business Logic:
+- A copy count is displayed as its plain count, with no unit or thousands separator
+
+Implementation Details: fmt writes the tuple field to the formatter with write!.
+
+Error Handling: fmt returns std::fmt::Result and fails only when the underlying writer fails; that
+error is passed back to the caller unchanged.
+
+Methods Overview:
+`fmt()`: Writes the copy count to the formatter
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl std::fmt::Display for Copies {
+    /// Writes the count of copies as a plain number
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+"""
+
+
+primitive_wrapper_examples = """
+// The opaque bearer token and the sanitiser-built tool input the backend rules name
+// (design-rules/presentation/middleware.toml,
+// design-rules/_cross_cutting/boundaries/server-tools.toml).
+pub struct BearerToken(String);
+
+impl BearerToken {
+    pub fn new(raw: String) -> Self {
+        Self(raw)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+// Clone: SearchQuery carries it by value and a test double records copies of the query
+#[derive(Clone)]
+pub struct SanitisedToolInput(String);
+
+impl SanitisedToolInput {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+"""

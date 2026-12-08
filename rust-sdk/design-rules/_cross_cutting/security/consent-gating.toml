@@ -1,0 +1,367 @@
+# ============================================================
+# CROSS-CUTTING RULE: Consent gating
+# ============================================================
+# Applies to: every module that touches microphone, screen, notifications, contacts, calls,
+# usage, expense data or telemetry, and the module that records the decision.
+# data-protection consent is purpose-specific, versioned and withdrawable; a missing grant stops the work
+# before the side effect, not after it.
+
+[metadata]
+rule_id = "consent-gating"
+category = "security"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Every purpose-gated operation checks its consent purpose before the side effect"
+description = """
+Consent is recorded per the shared API's consent-purpose type, with the notice version the user saw, in the
+`Consent` aggregate in the encrypted store, and the decision is uploaded as a critical item
+through `MembersGateway::put_consent` as `ConsentDecisionRequest { purpose, granted,
+notice_version }`. `ConsentService::is_granted(purpose)` is a sync, infallible read over an
+in-memory snapshot taken from that store, and every gated command calls it before touching the
+microphone, the accessibility tree, a notification, a call, usage data or the telemetry path.
+A purpose that arrives unknown from the wire is ignored and never granted. Withdrawal publishes
+`ConsentWithdrawnEvent`, which cancels runs, stops capture and drops the withdrawn purpose's
+queued uploads. Nothing about consent lives in `CoreConfigRecord`: the host cannot assert a
+grant at `create`.
+"""
+
+# ============================================================
+# PRINCIPLES
+# ============================================================
+
+[principles]
+purpose_specific = """
+A grant names one purpose. A blanket "the user accepted" flag grants nothing: there is no
+`consent: bool` anywhere except as `Consent { purpose, granted, .. }`'s own field.
+"""
+versioned = """
+A grant records the notice version the user saw, from
+`HandshakeResponse.consent_notice_versions`; a later notice version makes the old grant
+re-confirmable but never retroactively widens it.
+"""
+withdrawable = """
+Withdrawal is as easy as grant, is recorded the same way and takes effect at once
+(`[withdrawal]`). The upload of the withdrawal decision itself is critical and is never dropped.
+"""
+recorded_through_core = """
+The host cannot write consent: it sends `grant_consent` or `withdraw_consent` to the core, the
+core validates the purpose and the notice version and records the `Consent` aggregate. The host
+never stores a consent flag that the core would read back.
+"""
+no_implicit_grant = """
+No default grant, no fallback to granted, no `unwrap_or(true)` and no "the previous version
+allowed it". A missing record means not granted, and the gated call returns
+`ConsentRequired { purpose }`.
+"""
+wire_unknown = """
+A wire purpose DTO's `Unknown` (or a purpose string this build does not know) is ignored: it is
+never granted, never written to the store and never echoed back as accepted
+(`_cross_target` §9.2.8, the per-enum `Unknown` rule).
+"""
+
+# ============================================================
+# PURPOSES (product data)
+# ============================================================
+
+[purposes]
+source = """
+the product's consent purposes are product data:
+`product/contracts/rust-sdk-consent.toml [purposes]`. The rule is generic: a grant names
+exactly one purpose, an unknown purpose from the wire is ignored and never granted, and a
+withdrawal drops that purpose's queued work.
+"""
+
+[purposes_rules]
+source = """
+The purpose type is the shared API's consent-purpose enum in
+`product/contracts/vocabularies.toml [vocabulary.enums]`; the wire uses its snake_case form, the
+C ABI its `{c_prefix}_...` enum, and the sdk mirrors none of it. The product's phase-1 purposes
+are in `product/contracts/rust-sdk-consent.toml [purposes_rules]`.
+"""
+feature_link = """
+The purpose a feature needs is `product/features/feature-scope.toml [[features]]
+consent_purposes`; the sdk does not invent a mapping.
+"""
+
+# ============================================================
+# RECORDING THE DECISION
+# ============================================================
+
+[recording]
+aggregate = """
+`Consent` is the consent-owning module's aggregate (natural key `purpose`): `purpose: <the consent-purpose type>`, `granted: bool`,
+`notice_version: NoticeVersion`, `recorded_at: Timestamp`, `language_tag: LanguageTag`. One row
+per purpose in the encrypted store; a re-grant updates it and keeps the newest notice version.
+"""
+commands = """
+`GrantConsentCommand { purpose, notice_version }` and `WithdrawConsentCommand { purpose }` go to
+their handlers; the handler refuses a signed-out core (no owner and no installed token) with
+`Unauthenticated` before it builds the aggregate or reads the store, validates the purpose against
+the handshake's `consent_notice_versions`, captures the session scope and the account store's
+singleton `store_epoch`, and writes the decision through one epoch-fenced
+`ConsentRepository` transaction. A usage-purpose withdrawal writes its pending usage-data erase
+marker (with the withdrawing account, nullable for an unowned session) in that same transaction.
+A stale epoch writes nothing and the command answers its session-changed error; it never deletes a
+purpose as an undo, because the row may already be the next account's. The handler applies the
+decision to the snapshot only for the session and generation it captured, and a withdrawal
+publishes `ConsentWithdrawnEvent` last.
+"""
+notice_version = """
+The notice version comes from `HandshakeResponse.consent_notice_versions` (kept in
+`HandshakeResult`), never from the host's own text: the version identifies exactly the notice
+the user read, and the backend compares it with the current one.
+"""
+snapshot = """
+`ConsentSnapshotApplicationService` implements `ConsentService` over an in-memory snapshot
+loaded at core start for every stored token (including a token with no recorded owner) and after
+every successful sign-in, and updated after every recorded decision. A sign-out and every
+local-store wipe empty it, and a host list repopulates it only for a live session and refuses a
+signed-out core with `Unauthenticated`, so a gate never answers from an ended session's grants and
+the previous account's consent values are never returned to a signed-out host. The snapshot carries
+one generation that every load, decision, clear and session boundary advances; a store load installs
+its rows only when the generation it captured before the read is still current under the snapshot's
+write lock and the account store's epoch did not move while the rows were read, so a withdrawal or
+a wipe that lands during the read is never re-armed. A decision applies only through
+`apply_if_current`, which re-checks the captured session scope and generation under the same write
+lock. `is_granted` is sync and infallible, so a gated handler never awaits a store read to learn
+whether it may proceed.
+"""
+session_gate = """
+One async `SessionGate` per core, built beside the account tag, serialises every session boundary
+against a module wipe. `MembersApplicationService::verify_otp` and `sign_out` and the full
+`VaultApi::wipe` (and the start phase's injected-token wipe) take its write side for the whole
+critical section; the usage-access withdrawal sink and the usage-limit recovery take its read side
+for the whole multi-delete wipe and re-check the captured session (and the event's owner) inside it
+before the first delete. A boundary therefore waits for an in-flight wipe, or the wipe sees the
+stale session and stops. The lock order is gate, then snapshot, then the store's connection mutex:
+the gate is never taken while the snapshot lock or the store mutex is held, and no `Wiper` closure
+takes it.
+"""
+read_back = """
+`ListConsentsQuery` reads the store for the host's consent screen; `MembersGateway::list_consents`
+reads the backend's ledger over the product's consent route
+(`product/contracts/wire-routes.toml [paths]`). The two must agree on purpose and notice
+version after a successful flush.
+"""
+
+# ============================================================
+# THE UPLOAD
+# ============================================================
+
+[upload]
+request = """
+`ConsentDecisionRequest { purpose, granted, notice_version }` through
+`MembersGateway::put_consent` over the product's consent-decision route
+(`product/contracts/wire-routes.toml [paths]`), one POST per decision, idempotency-keyed.
+"""
+priority = """
+A consent decision is a critical upload (`UploadKind::ConsentDecision`,
+`UploadPriority::Critical`): the offline queue never evicts it, and the flush actor sends it
+through `MembersGateway` (`offline-queue.toml [routing]`).
+"""
+store_first = """
+The decision is recorded locally first and enqueued second, so a crash between the two keeps the
+user's choice and the next start re-enqueues it from the store. The reverse order would lose a
+withdrawal.
+"""
+failure = """
+A rejected decision (`CONSENT_REQUIRED`, `VALIDATION_FAILED`) is surfaced to the host; the local
+record is not rolled back by a network failure, and the withdrawal keeps its local effect while
+the upload retries.
+"""
+
+# ============================================================
+# GATES
+# ============================================================
+
+[gates]
+source = """
+The product's command-to-purpose gates are product data:
+`product/contracts/rust-sdk-consent.toml [gates]`. Every gated command checks its purpose
+before its first side effect.
+"""
+rule = """
+A gated handler calls `ConsentService::is_granted(purpose)` before its first side effect and
+returns `ApplicationError::ConsentRequired { purpose }` when the answer is false. The
+`ConsentRequired` code is `CONSENT_REQUIRED` (403 on the wire, `{C_PREFIX}_STATUS_CONSENT_REQUIRED`
+in C).
+"""
+config_record = """
+`CoreConfigRecord` carries no consent field: there is no `consent`, `consents`, `opted_in` or
+`granted_purposes` field, and `create` cannot grant anything. A host that needs a granted purpose
+calls `grant_consent` after `create`.
+"""
+
+# ============================================================
+# WITHDRAWAL
+# ============================================================
+
+[withdrawal]
+event = """
+`WithdrawConsentCommand` records the decision and publishes `ConsentWithdrawnEvent { purpose }`
+on the event bus after the local write; the upload of the decision is enqueued as critical.
+"""
+cancels_runs = """
+`ConsentWithdrawnEvent` for either run purpose cancels every active run
+through `CancelRunCommand` and reports `RunFinished { status: Cancelled }`; a run never continues
+on a withdrawn purpose.
+"""
+stops_capture = """
+The capture purpose's withdrawal stops capture: the audio pipeline drops its frames, `StopRecordingCommand`
+runs for an open session and no further `UtteranceReadyEvent` is published.
+"""
+drops_uploads = """
+Queued uploads of the withdrawn purpose are dropped, not retried: audio and transcripts for
+the capture and transcript purposes, telemetry batches for the telemetry purpose,
+consent decisions for other purposes untouched. The withdrawal decision itself is not dropped.
+"""
+notification_and_usage = """
+The notification purpose's withdrawal stops the push handler's side effect (the host's listener is expected to
+stop too); the usage purpose's withdrawal stops the usage ledger; the call-screening purpose's withdrawal stops verdicts. The host is
+told through `ConsentWithdrawn` in `AgentEventRecord`.
+"""
+deletion = """
+The withdrawn purpose's stored data is deleted as the retention rules allow; the backend's copy
+is deleted within `ERASURE_SLA_DAYS` when the user asks for erasure, through `PATH_DATA_ERASURE`.
+A withdrawal of the usage purpose additionally writes a durable pending-erase marker, carrying the
+withdrawing account (NULL for an unowned session) and a generation every write advances, in the same
+fenced transaction as the denial. The usage-limit wiper reads that marker's generation before its
+first delete and clears the marker with one conditional clear only after all three tables are
+deleted and only while the marker still answers the observed generation, so a newer withdrawal set
+during the wipe keeps its retry record. The withdrawal sink wipes only when the event's owner is the
+live session's owner and re-checks the captured scope under the session gate's read side, so a
+delayed event never erases the next account's data. Core start and a verified sign-in drain an
+ownerless marker or the current owner's whatever the current grant is, so a wipe skipped by a
+session boundary, a failed wipe or a crash is retried and a re-grant cannot mask the unexecuted
+withdrawal; a different owner's marker is discarded only by the next full store wipe, which already
+removed every table. The existing rows-without-a-grant recovery remains the second net.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does every gated command call `is_granted` before its side effect, with the right purpose?
+✅ Does `StartRunCommand` check both run purposes, for a host start and
+   for a `RunRequested` start alike?
+✅ Is the notice version the one from `HandshakeResponse.consent_notice_versions`?
+✅ Is the decision recorded in the `Consent` aggregate and uploaded as a critical
+   `ConsentDecisionRequest` through `MembersGateway`?
+✅ Is an unknown purpose ignored and never granted, with no `unwrap_or(true)`?
+✅ Does `ConsentWithdrawnEvent` cancel runs, stop capture and drop that purpose's uploads?
+✅ Does `CoreConfigRecord` hold no consent field?
+"""
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[scan_greps]
+command = "Run from the repo root; scan roots sdk/crates and sdk/src."
+must_not_match = [
+    "grep -rn 'consent' sdk/crates/shared/common/presentation/src/records/core_config_record.rs",
+    "grep -rniE 'unwrap_or\\(true\\)|unwrap_or_default\\(\\)' sdk/crates/members --include='*.rs'",
+    "grep -rnE 'has_consent|granted_purposes|opted_in' sdk/crates --include='*.rs'",
+]
+must_match = [
+    "grep -rn 'fn is_granted' sdk/crates/shared/step/domain/src/interfaces/services/",
+    "grep -rn 'consent_notice_versions' sdk/crates/members/application/src/",
+    "grep -rn 'ConsentWithdrawnEvent' sdk/crates/circulation/application/src/",
+    "grep -rn 'UploadKind::ConsentDecision' sdk/crates/replication/domain/src/",
+    "grep -rn 'put_consent' sdk/crates/shared/gateway/domain/src/",
+]
+counts = """
+One `is_granted` implementation (`ConsentSnapshotApplicationService`); one `Consent` aggregate
+writer; one `ConsentDecisionRequest` builder; zero consent field in `CoreConfigRecord`; every
+gated handler calls `is_granted` exactly once, before its first side effect.
+"""
+test_code = """
+The `[test_code]` exemption of `formatting.toml` applies to `sdk/tests/`: a test may build a
+snapshot with a granted purpose directly, but it never writes a consent row outside the
+repository and never asserts that an unknown purpose is granted.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad_consent = """
+// ❌ A host-supplied flag decides whether the microphone opens, and a missing purpose defaults
+// to granted.
+if config.consent.unwrap_or(true) {
+    self.audio.start_capture();
+}
+
+// ❌ An unknown wire purpose is stored as granted.
+let purpose = PurposeDto::Unknown;
+self.repository.save(&Consent { purpose: purpose.into(), granted: true, .. })?;
+"""
+
+good_consent = """
+// ✅ The core records the decision with the notice version the user saw, then gates on it.
+let notice_version = self.handshake.notice_version_for(purpose)?;
+let consent = Consent::granted(purpose, notice_version, self.clock.now(), language);
+self.consent_repository.save(&consent).await?;
+self.snapshot.refresh(&self.consent_repository).await?;
+self.enqueue_consent_decision(&consent).await?;
+
+// ✅ Every gated path checks the snapshot before the side effect.
+if !self.consent.is_granted(SharingPurpose::LoanHistory) {
+    return Err(ApplicationError::ConsentRequired {
+        purpose: SharingPurpose::LoanHistory,
+    });
+}
+self.audio.start_capture()?;
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before adding a module that touches a protected capability:
+1. Name the consent purpose from `product/contracts/rust-sdk-consent.toml [purposes]` and the feature row that names it.
+2. Put the `is_granted` check at the top of the handler, before the first side effect.
+3. Return `ConsentRequired { purpose }`, never a generic `Unavailable`.
+4. Record a decision only through `GrantConsentCommand`/`WithdrawConsentCommand`; never write a
+   `Consent` row from a handler of another module.
+5. Enqueue the decision as critical; never let a withdrawal wait for connectivity.
+6. Subscribe the new module to `ConsentWithdrawnEvent` and stop its work when its purpose goes.
+"""
+
+when_reviewing = """
+When reviewing a gated path:
+1. Read the handler from its first line: is the check before the side effect?
+2. Read the purpose: does it match the feature's `consent_purposes`?
+3. Read the unknown-purpose path: does it grant or ignore?
+4. Read the withdrawal path: what queued work and what captured data survive it?
+"""
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+[local_notes]
+where = """
+The module whose manifest row owns the consent aggregate owns `ConsentRepository`, the two
+handlers and `ConsentSnapshotApplicationService` (`product/product.toml [[modules]]`);
+`shared-step-domain` owns the `ConsentService` contract; `shared-gateway-domain` owns `MembersGateway`
+(and `shared-gateway-infrastructure` maps `ConsentDecisionRequest`); the module that owns the upload queue owns the queue kind; the run
+module consumes `ConsentWithdrawnEvent` for run cancellation and every other module that records
+a purpose stops its own work.
+"""

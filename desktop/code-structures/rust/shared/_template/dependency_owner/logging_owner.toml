@@ -1,0 +1,610 @@
+# ============================================================
+# CODE STRUCTURE: shared / dependency_owner / logging_owner
+# ============================================================
+# The shared-logging-infrastructure owner crate: the one crate that may name tracing,
+# tracing-subscriber and tracing-appender, implementing shared-logging-domain::ShellLog and
+# exporting init_log, LoggingError, SHELL_LOG_TARGET and the tracing macros (S-65). Tier 1
+# (re-export facade).
+# Source: desktop.md section 5 and section 7.3; folder-structures/dependency_owner.toml;
+# design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml.
+# Depth reference: stack/rust-sdk/code-structures/rust/shared/_template/dependency_owner/tier1_facade.toml (section 8).
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/observability/logging-and-correlation.toml",
+]
+
+[metadata]
+category = "dependency_owner"
+layer = "shared"
+tier = 1
+tier_kind = "reexport-facade"
+rust_type = "crate"
+description = """
+The shared-logging-infrastructure capability crate (crates/shared/logging/infrastructure). It
+depends strictly on shared-logging-domain and wraps tracing, tracing-subscriber and
+tracing-appender to implement ShellLog behind init_log(path, level, max_files, max_bytes), own the
+one local rolling file, the one file layer (SHELL_LOG_TARGET only, declared fields only) and the
+redacting formatter, and re-export the tracing macros. LogField, LogLevel, ShellLogLine,
+LogFlushError and ShellLog are declared exclusively in shared-logging-domain (S-65) and
+never duplicated here. Presentation consumers reach logging ports strictly through
+shared-logging-application, never through this crate.
+"""
+
+[template]
+path = "desktop/crates/shared/logging/infrastructure"
+package = "shared-logging-infrastructure"
+lib = "shared_logging_infrastructure"
+name_pattern = "crates/shared/logging/infrastructure"
+owner_of = "tracing, tracing-subscriber and tracing-appender"
+consumers = "shell-infrastructure (platform and core), src-tauri and tests"
+
+[owner]
+wraps = ["tracing", "tracing-subscriber", "tracing-appender"]
+domain_ports = "shared-logging-domain (LogField, LogLevel, ShellLogLine, ShellLog)"
+tier = 1
+facade_kind = "reexport-facade"
+whole_crate_reexport = "the tracing macros only (trace!, debug!, info!, warn!, error!); the subscriber is not re-exported"
+no_second_subscriber = "one subscriber per process; a second tracing_subscriber::fmt init fails review"
+no_third_party_sink = "no analytics, crash-reporting or remote log sink is registered"
+no_payload = "the subscriber's formatter writes the LogField set only; no payload, token or user text"
+shell_target = "ShellFileLayer is enabled only for SHELL_LOG_TARGET events and renders only the declared fields; a dependency's event, any message, any other field and every span field never reach shell.log"
+size_cap = "the final redacted bytes of a record are bounded to max_bytes before any rotation; an oversized record becomes the short OVERSIZED marker"
+rotation_errors = "a failed rotation, reopen or write is returned and leaves no writer open; the next record reopens shell.log, and the byte count only grows by bytes written"
+
+[facade]
+init = "init_log(path: PathBuf, level: LogLevel, max_files: usize, max_bytes: u64) -> Result<Arc<dyn ShellLog>, LoggingError>"
+error = "LoggingError { Open }"
+target = "SHELL_LOG_TARGET, the one tracing target the file layer writes"
+flush = "RollingShellLog::flush returns LogFlushError after releasing the writer lock; a write holds that lock for its whole duration, so a caller that must not wait on a stalled write (the shutdown order after a drain deadline expiry) reports without this crate"
+macros = "trace!, debug!, info!, warn!, error! re-exported for infrastructure/composition-root lines"
+not_exported = "the tracing subscriber, ShellFileLayer and the other layer types, the appender guard type, a remote writer, or duplicate copies of shared-logging-domain types"
+
+[consumers]
+allowed = "shell-infrastructure (crates/shell/infrastructure/src/{platform,core}/), src-tauri and tests"
+forbidden = "shell-domain, shell-application, shell-presentation (commands/ uses shared-logging-application), another Cargo workspace, a build script outside src-tauri"
+rule = "consumers import LogField/LogLevel/ShellLogLine/ShellLog from shared_logging_domain (or shared_logging_application in presentation) and init_log from shared_logging_infrastructure; naming tracing or tracing_subscriber directly fails cargo xtask check"
+
+[structure]
+creates_directory = true
+requires_mod_file = false
+nesting_level = 0
+file_per_owner = true
+files = ["Cargo.toml", "src/lib.rs", "src/format.rs"]
+crate_root = "src/lib.rs opens with the //! header naming the wrapped crates, the tier and the consumers; the redacting formatter lives in src/format.rs"
+workspace_pin = "desktop/Cargo.toml [workspace.dependencies] pins the three tracing crates; this Cargo.toml names them with .workspace = true plus shared-logging-domain = { path = \"../domain\" }"
+
+[imports]
+std = [
+    "std::io::{self, Write}",
+    "std::path::{Path, PathBuf}",
+    "std::sync::{Arc, Mutex}",
+    "std::time::{SystemTime, UNIX_EPOCH}",
+]
+external = [
+    "shared_logging_domain::{LogFlushError, LogLevel, ShellLog, ShellLogLine}",
+    "thiserror::Error",
+    "tracing::field::{Field, Visit}",
+    "tracing::{Event, Level, Metadata, Subscriber}",
+    "tracing::{debug, error, info, trace, warn}",
+    "tracing_appender::rolling::{RollingFileAppender, Rotation}",
+    "tracing_subscriber::layer::{Context, Layer}",
+    "tracing_subscriber::prelude::*",
+]
+internal = "depends strictly on shared-logging-domain (infrastructure -> domain); never depends on shared-tauri-*, shared-json-* or shared-platform-*"
+
+[documentation]
+rule_ref = "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml"
+registry_ref = "design-rules/_cross_cutting/dependencies/external-dependencies.toml [owners]"
+
+[examples]
+output_example = '''
+// desktop/crates/shared/logging/infrastructure/src/lib.rs
+//
+// The desktop workspace's logging infrastructure gate (S-65).
+// Wraps: tracing, tracing-subscriber, tracing-appender. Tier 1.
+// Consumers: shell-infrastructure, src-tauri and tests.
+//
+// One subscriber, one file layer, one rolling file and one redacting formatter implementing
+// shared_logging_domain::ShellLog. The domain port types (LogField, LogLevel, ShellLogLine,
+// LogFlushError, ShellLog) live exclusively in shared-logging-domain and are never duplicated
+// here.
+
+//! The desktop workspace's tracing infrastructure gate.
+//!
+//! Wraps: `tracing`, `tracing-subscriber`, `tracing-appender`. Tier 1.
+//! Consumers: `shell-infrastructure`, `src-tauri` and `tests`.
+
+mod format;
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use shared_logging_domain::{LogFlushError, LogLevel, ShellLog, ShellLogLine};
+use thiserror::Error;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Metadata, Subscriber};
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::prelude::*;
+
+pub use tracing::{debug, error, info, trace, warn};
+
+/// The one tracing target of shell records; the file layer writes no event of another target.
+pub const SHELL_LOG_TARGET: &str = "shell";
+
+/// The active log file under the log directory; rotation renames it to `shell.1.log`.
+const LOG_FILE: &str = "shell.log";
+
+/// The error init_log returns; platform/logging.rs maps it to PlatformError::Internal.
+#[derive(Debug, Error)]
+pub enum LoggingError {
+    /// The log directory or file could not be opened.
+    #[error("the log file could not be opened")]
+    Open,
+}
+
+/// Size-bounded rolling writer over `shell.log` honoring both `max_bytes` and `max_files`.
+/// Uses `tracing_appender::rolling::RollingFileAppender` with `Rotation::NEVER` and drops the
+/// active handle before renaming `shell.log -> shell.1.log` so Windows rotation never fails on an
+/// open handle. A failed rotation, reopen or write is returned and leaves no writer open; the next
+/// record reopens `shell.log`, and the byte count grows only by bytes actually written.
+struct SizeRotatingFile {
+    dir: PathBuf,
+    max_files: usize,
+    max_bytes: u64,
+    written_bytes: u64,
+    appender: Option<RollingFileAppender>,
+}
+
+impl SizeRotatingFile {
+    fn open(dir: PathBuf, max_files: usize, max_bytes: u64) -> Result<Self, LoggingError> {
+        std::fs::create_dir_all(&dir).map_err(|_| LoggingError::Open)?;
+        let mut file = Self {
+            dir,
+            max_files: max_files.max(1),
+            max_bytes: max_bytes.max(1),
+            written_bytes: 0,
+            appender: None,
+        };
+        file.reopen().map_err(|_| LoggingError::Open)?;
+        Ok(file)
+    }
+
+    /// Opens `shell.log` for append; the byte count is the file's real length, so it is reset only
+    /// by a successful reopen of a fresh file.
+    fn reopen(&mut self) -> io::Result<()> {
+        let appender = RollingFileAppender::builder()
+            .rotation(Rotation::NEVER)
+            .filename_prefix(LOG_FILE)
+            .build(&self.dir)
+            .map_err(|_| io::Error::other("the log file could not be opened"))?;
+        self.written_bytes = std::fs::metadata(self.dir.join(LOG_FILE))?.len();
+        self.appender = Some(appender);
+        Ok(())
+    }
+
+    /// Flushes and drops the active handle, shifts the archives and opens a fresh `shell.log`;
+    /// every flush, remove, rename or reopen failure is returned.
+    fn rotate(&mut self) -> io::Result<()> {
+        if let Some(mut appender) = self.appender.take() {
+            appender.flush()?;
+        }
+        let max_archive = self.max_files.saturating_sub(1);
+        if max_archive > 0 {
+            remove_if_present(&self.dir.join(format!("shell.{max_archive}.log")))?;
+            for index in (1..max_archive).rev() {
+                let from = self.dir.join(format!("shell.{index}.log"));
+                if from.exists() {
+                    std::fs::rename(&from, self.dir.join(format!("shell.{}.log", index + 1)))?;
+                }
+            }
+            let current = self.dir.join(LOG_FILE);
+            if current.exists() {
+                std::fs::rename(&current, self.dir.join("shell.1.log"))?;
+            }
+        } else {
+            remove_if_present(&self.dir.join(LOG_FILE))?;
+        }
+        self.reopen()
+    }
+
+    /// Writes one record. The final redacted bytes are bounded to the size cap before any
+    /// rotation, so no single record outgrows the file; a missing writer is reopened first, and
+    /// the returned count is the bytes actually written.
+    fn write_record(&mut self, record: &[u8]) -> io::Result<usize> {
+        let bytes = format::bound_record(format::redact_bytes(record), self.max_bytes);
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.appender.is_none() {
+            self.reopen()?;
+        }
+        if self.written_bytes.saturating_add(bytes.len() as u64) > self.max_bytes {
+            self.rotate()?;
+        }
+        let Some(appender) = self.appender.as_mut() else {
+            return Err(io::Error::other("the log file is not open"));
+        };
+        if let Err(error) = appender.write_all(&bytes) {
+            self.appender = None;
+            return Err(error);
+        }
+        self.written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+
+    /// Flushes the open file; with no writer open a record was lost, so the flush fails.
+    fn flush_current(&mut self) -> io::Result<()> {
+        match self.appender.as_mut() {
+            Some(appender) => appender.flush(),
+            None => Err(io::Error::other("the log file is not open")),
+        }
+    }
+}
+
+/// Removes one file when it exists; any other removal failure is returned.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        std::fs::remove_file(path)
+    } else {
+        Ok(())
+    }
+}
+
+/// The declared fields of one shell record; the event message and every other field are ignored.
+#[derive(Default)]
+struct DeclaredFields {
+    correlation_id: Option<String>,
+    action_kind: Option<String>,
+    status: Option<String>,
+    error_code: Option<String>,
+    duration_ms: Option<u64>,
+}
+
+impl DeclaredFields {
+    /// Renders one line: the Unix-millisecond timestamp, the level, then each declared field that
+    /// is present.
+    fn render(&self, level: Level) -> Vec<u8> {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let mut line = format!("{timestamp_ms} level={level}");
+        for (name, value) in [
+            ("correlation_id", &self.correlation_id),
+            ("action_kind", &self.action_kind),
+            ("status", &self.status),
+            ("error_code", &self.error_code),
+        ] {
+            if let Some(value) = value {
+                line.push_str(&format!(" {name}={value}"));
+            }
+        }
+        if let Some(duration_ms) = self.duration_ms {
+            line.push_str(&format!(" duration_ms={duration_ms}"));
+        }
+        line.push('\n');
+        line.into_bytes()
+    }
+}
+
+impl Visit for DeclaredFields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        let slot = match field.name() {
+            "correlation_id" => &mut self.correlation_id,
+            "action_kind" => &mut self.action_kind,
+            "status" => &mut self.status,
+            "error_code" => &mut self.error_code,
+            _ => return,
+        };
+        *slot = Some(format::redact_field(value));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "duration_ms" {
+            self.duration_ms = Some(value);
+        }
+    }
+
+    /// Every other value, the event message included, is never written.
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+}
+
+/// The one file layer of the one subscriber. It is enabled only for SHELL_LOG_TARGET events at or
+/// below the configured verbosity and writes only their declared fields: a dependency's events,
+/// any message, any other field and every span field never reach `shell.log`.
+struct ShellFileLayer {
+    /// The most verbose level written.
+    level: Level,
+
+    /// The one size-bounded rolling file.
+    file: Arc<Mutex<SizeRotatingFile>>,
+}
+
+impl<S: Subscriber> Layer<S> for ShellFileLayer {
+    fn enabled(&self, metadata: &Metadata<'_>, _context: Context<'_, S>) -> bool {
+        metadata.target() == SHELL_LOG_TARGET && *metadata.level() <= self.level
+    }
+
+    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+        let mut fields = DeclaredFields::default();
+        event.record(&mut fields);
+        let line = fields.render(*event.metadata().level());
+        // The layer has no caller to return a failure to: a failed write leaves no writer open,
+        // the next record reopens shell.log, and a flush with no open writer fails. The lock is
+        // held for the whole write, so a stalled write blocks every later log() and flush().
+        let _ = self
+            .file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_record(&line);
+    }
+}
+
+/// The most verbose tracing level the file layer writes for the configured LogLevel.
+fn tracing_level(level: LogLevel) -> Level {
+    match level {
+        LogLevel::Error => Level::ERROR,
+        LogLevel::Warn => Level::WARN,
+        LogLevel::Info => Level::INFO,
+        LogLevel::Debug => Level::DEBUG,
+        LogLevel::Trace => Level::TRACE,
+    }
+}
+
+/*
+Purpose: init_log is the one initialiser. It opens the size-bounded rolling `shell.log` under the
+given directory and installs the one tracing subscriber with ShellFileLayer, the file layer that
+records only SHELL_LOG_TARGET events and writes only their declared, redacted fields. It returns the
+`Arc<dyn ShellLog>` the shell holds. The same `Arc` backs `CallbackSink`'s `LogSink` and `AppState`,
+so the process writes one file. A second init is refused by `.try_init()` and fails review.
+
+Parameters:
+- `path: PathBuf`: the log directory Paths resolved
+- `level: LogLevel`: Info at release, Debug only in a development build
+- `max_files: usize`: the number of rolling files to keep (`shell.log` plus archived `shell.N.log`)
+- `max_bytes: u64`: the byte size cap of one file; no single record exceeds it
+
+Returns: Arc<dyn ShellLog> on success; LoggingError::Open when the file cannot be opened or a
+subscriber is already installed.
+
+Side Effects: Creates the log directory and `shell.log`; no network call and no remote sink.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub fn init_log(
+    path: PathBuf,
+    level: LogLevel,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Arc<dyn ShellLog>, LoggingError> {
+    let file = Arc::new(Mutex::new(SizeRotatingFile::open(path, max_files, max_bytes)?));
+    let layer = ShellFileLayer {
+        level: tracing_level(level),
+        file: Arc::clone(&file),
+    };
+    tracing_subscriber::registry()
+        .with(layer)
+        .try_init()
+        .map_err(|_| LoggingError::Open)?;
+    Ok(Arc::new(RollingShellLog { file }))
+}
+
+/// The ShellLog implementation: each line becomes one SHELL_LOG_TARGET event of the one subscriber.
+struct RollingShellLog {
+    /// The size-bounded rolling file the file layer writes; flush() drains it at shutdown.
+    file: Arc<Mutex<SizeRotatingFile>>,
+}
+
+impl ShellLog for RollingShellLog {
+    fn log(&self, line: ShellLogLine) {
+        let correlation_id = line.correlation_id.as_deref();
+        let action_kind = line.action_kind.as_deref();
+        let status = line.status.as_deref();
+        let error_code = line.error_code.as_deref();
+        let duration_ms = line.duration_ms;
+        match line.level {
+            LogLevel::Error => error!(
+                target: SHELL_LOG_TARGET,
+                correlation_id,
+                action_kind,
+                status,
+                error_code,
+                duration_ms
+            ),
+            LogLevel::Warn => warn!(
+                target: SHELL_LOG_TARGET,
+                correlation_id,
+                action_kind,
+                status,
+                error_code,
+                duration_ms
+            ),
+            LogLevel::Info => info!(
+                target: SHELL_LOG_TARGET,
+                correlation_id,
+                action_kind,
+                status,
+                error_code,
+                duration_ms
+            ),
+            LogLevel::Debug => debug!(
+                target: SHELL_LOG_TARGET,
+                correlation_id,
+                action_kind,
+                status,
+                error_code,
+                duration_ms
+            ),
+            LogLevel::Trace => trace!(
+                target: SHELL_LOG_TARGET,
+                correlation_id,
+                action_kind,
+                status,
+                error_code,
+                duration_ms
+            ),
+        }
+    }
+
+    /// Flushes the rolling file and returns a failure once the writer lock is released, so the
+    /// shutdown caller can record it.
+    fn flush(&self) -> Result<(), LogFlushError> {
+        let flushed = self
+            .file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_current();
+        flushed.map_err(|_| LogFlushError)
+    }
+}
+
+/*
+Purpose: shared-logging-infrastructure is the dependency firewall's one logging infrastructure
+boundary. It wraps tracing, tracing-subscriber and tracing-appender to implement
+shared_logging_domain::ShellLog over one rolling file and redacting formatter.
+
+Invariants:
+- One subscriber per process, with one file layer for SHELL_LOG_TARGET
+- The formatter writes the LogField set only: no message, no other field and no span field
+- No record exceeds max_bytes, and a failed rotation or reopen is returned, never acknowledged
+- No third-party sink and no remote writer
+- Domain ports live exclusively in shared-logging-domain; presentation reaches them via
+  shared-logging-application
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+
+// desktop/dependency-owners.toml (excerpt)
+// [owners.logging-infrastructure]
+// path = "crates/shared/logging/infrastructure"
+// package = "shared-logging-infrastructure"
+// wraps = ["tracing", "tracing-subscriber", "tracing-appender"]
+// consumers = ["shell-infrastructure", "src-tauri", "tests"]
+'''
+
+[examples.format]
+example = '''
+// desktop/crates/shared/logging/infrastructure/src/format.rs
+//
+// Redacting allow-list helper for shared-logging-infrastructure. Strips control characters,
+// scrubs forbidden token/secret markers and bounds each record to the file cap before any field or
+// formatted line reaches disk.
+
+const REDACTED_MARKER: &str = "[REDACTED]";
+
+/// The line written in place of a record that alone exceeds the file cap.
+const OVERSIZED_MARKER: &[u8] = b"[OVERSIZED]\n";
+const FORBIDDEN_MARKERS: &[&str] = &[
+    "bearer ",
+    "authorization",
+    "token=",
+    "password=",
+    "phone_number",
+    "user_text",
+];
+
+/// Scrubs one allow-listed field value before tracing records it.
+pub(crate) fn redact_field(value: &str) -> String {
+    let clean: String = value.chars().filter(|ch| !ch.is_control()).collect();
+    let lower = clean.to_ascii_lowercase();
+    if FORBIDDEN_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return REDACTED_MARKER.to_owned();
+    }
+    clean
+}
+
+/// Scrubs formatted tracing bytes before SizeRotatingFile writes them to `shell.log`.
+pub(crate) fn redact_bytes(buf: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(buf);
+    let lower = text.to_ascii_lowercase();
+    if FORBIDDEN_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return format!("{REDACTED_MARKER}\n").into_bytes();
+    }
+    buf.to_vec()
+}
+
+/// Bounds one final encoded record to `max_bytes`: a record that alone would exceed the cap is
+/// replaced by OVERSIZED_MARKER, or dropped when even the marker does not fit.
+pub(crate) fn bound_record(record: Vec<u8>, max_bytes: u64) -> Vec<u8> {
+    if record.len() as u64 <= max_bytes {
+        return record;
+    }
+    if OVERSIZED_MARKER.len() as u64 <= max_bytes {
+        return OVERSIZED_MARKER.to_vec();
+    }
+    Vec::new()
+}
+'''
+
+[examples.consumer]
+example = '''
+// desktop/crates/shell/infrastructure/src/platform/logging.rs (excerpt)
+//
+// Imports domain ports from shared_logging_domain and shared_platform_domain, and calls
+// shared_logging_infrastructure::init_log; never names tracing directly (S-65).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use shared_logging_domain::{LogLevel, ShellLog};
+use shared_platform_domain::PlatformError;
+
+/// Initialises the one rolling log before any other fallible startup step and wraps it in
+/// RollingFileLog.
+pub fn init_log(
+    path: &Path,
+    level: LogLevel,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<Arc<dyn ShellLog>, PlatformError> {
+    let inner: Arc<dyn ShellLog> =
+        shared_logging_infrastructure::init_log(path.to_path_buf(), level, max_files, max_bytes)
+            .map_err(|_| PlatformError::Internal)?;
+    Ok(Arc::new(RollingFileLog {
+        inner,
+        file: path.join(LOG_FILE_NAME),
+        level,
+        max_files,
+        max_bytes,
+    }))
+}
+'''
+
+[quick_check]
+check = """
+- Is shared-logging-infrastructure the only crate in desktop/ that names tracing, tracing-subscriber or tracing-appender?
+- Do LogField, LogLevel, ShellLogLine and ShellLog live exclusively in shared-logging-domain (not duplicated here)?
+- Are consumers strictly shell-infrastructure, src-tauri and tests (never shell-presentation/commands)?
+- Is there exactly one subscriber and one rolling file per process?
+- Is the file layer enabled only for SHELL_LOG_TARGET, writing no dependency event, message or span field?
+- Does the formatter write only the LogField allow-list with zero payload, token or user text?
+- Is every record bounded to max_bytes before rotation, and is a failed rotation, reopen or write returned and retried?
+- Does flush return LogFlushError so shutdown records a failed flush once?
+- Does the owner row match dependency-owners.toml?
+"""

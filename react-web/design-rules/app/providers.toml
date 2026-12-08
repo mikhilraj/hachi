@@ -1,0 +1,186 @@
+# ============================================================
+# DESIGN RULE: App providers (composition root)
+# ============================================================
+# Path: apps/{app}/src/app/providers/ (react-web.md section 4.1). One {Name}Provider.tsx per
+# context: QueryProvider, SessionProvider, ThemeProvider, IntlProvider. A provider wires a
+# dependency; it fetches nothing and renders no screen. The one 401 and expiry path is
+# app/session's signOutNow, wired in main.tsx and the gate.
+
+[metadata]
+rule_id = "app-providers"
+layer = "app"
+category = "providers"
+severity = "error"
+applies_to = ["app"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-149: the sdk's Rust code is rust-sdk's"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "One provider per dependency, constructed once, ordered by the provider tree"
+description = """
+A provider receives a constructed value (the QueryClient, the Session) or creates it once with a
+module-level factory, then exposes it through a React context and a typed hook. The one ApiClient
+is not a provider value: main.tsx constructs it, calls configureApiClient(apiClient) once and every
+entity or feature hook reads it through getApiClient(). The tree order is Theme, Intl, Query,
+Session, Router: a provider may use the provider above it and never the one below. SessionProvider
+exposes SessionContext above RouterProvider so public routes (/sign-in and /auth/callback) can
+call useSession(), while app/session's SessionGate mounts inside the router's protected pathless
+layout route (routes/_authenticated.tsx) so an unauthenticated OIDC callback is never deadlocked.
+A provider never fetches, never mutates and never reads the URL; a 401 UNAUTHENTICATED or
+TOKEN_EXPIRED calls ApiClientOptions.onUnauthorized, wired once in main.tsx to app/session's
+signOutNow, which retires the token and then clears the OIDC values, cache, streams and worker
+before any listener runs.
+"""
+
+[cross_cutting]
+inherit_from = ["_app_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/layer-dependencies.toml",
+  "../_cross_cutting/auth.toml",
+  "../_cross_cutting/error-handling.toml",
+]
+
+[provider_rules]
+one_instance = "The QueryClient, the router and the Session are created once per app instance; the ApiClient is created once in main.tsx and configured through configureApiClient. A provider does not create a second in render."
+no_env = "import.meta.env is read in app/environment/environment.ts only; a provider takes its value through a prop or that module."
+no_fetch = "A provider never calls api-client, a query hook or a mutation; it wires."
+children = "A provider renders {children} and at most a loading shell; it renders no route and no feature."
+context_typed = "A context has a named type and a use{Name} hook that throws a clear message outside its provider; no default value that hides a missing provider."
+session_gate = "SessionProvider provides SessionContext above RouterProvider; app/session's SessionGate mounts inside the router's protected pathless layout route (routes/_authenticated.tsx) so public /sign-in and /auth/callback routes stay reachable while signed out. For protected routes, a signed-out state renders the sign-in screen, an expired-token state calls signOutNow through onExpired, a session 401 runs it through ApiClientOptions.onUnauthorized and the token is never exposed to children."
+unauthorized = "ApiClientOptions.onUnauthorized is the one 401 path, wired in main.tsx to app/session's signOutNow and called only for a UNAUTHENTICATED or TOKEN_EXPIRED code; Session.clear drops only the token, and no provider subscribes to a second session callback and no hook catches a 401 to clear state."
+background_sign_out = "onUnauthorized and the gate's onExpired have no caller that awaits the sign-out, so main.tsx wires both to one runner that calls signOutNow and attaches a rejection handler, which reports a failed cleanup step to the app's development-only logger, logDevelopment exported by app/errors/logDevelopment.ts, as sign_out_failed with allow-listed fields (actionKind, errorCode); a background sign-out never leaves an unhandled rejection."
+order = "The order is the list in folder-structures/app/providers.toml [providers] order; a new provider adds its entry in the same change."
+no_business_rule = "No provider decides whether an action is allowed; it wires the client that asks."
+
+[enforcement]
+test = "the app test asserts the tree order, the sign-in gate and that a 401 UNAUTHENTICATED or TOKEN_EXPIRED runs signOutNow while another 401 code does not."
+eslint = "boundaries: a provider imports app/ and packages only; it imports no feature, entity or route."
+review = "a provider that fetches, reads the environment or creates a second client is blocking."
+
+[quick_check]
+check = """
+- Is the provider one dependency and children?
+- Is the dependency created once, not per render?
+- Is the ApiClient configured once in main.tsx and the session 401 path onUnauthorized wired to
+  signOutNow?
+- Does the gate's onExpired call signOutNow for an expired token?
+- Do onUnauthorized and onExpired attach a rejection handler that reports a failed sign-out?
+- Does the provider read no env, fetch and URL?
+- Is the context typed with a use hook?
+- Is the provider in the tree order?
+"""
+
+[example]
+code = '''
+// apps/staff-console/src/main.tsx: one client, one session and the one 401 path.
+import { configureApiClient, createApiClient, isApiError, Session } from "@{project}/api-client";
+
+import { logDevelopment } from "./app/errors/logDevelopment";
+import { pkceStorage } from "./app/oidc/pkceStorage";
+import { signOutNow } from "./app/session/signOutNow";
+import type { SignOutDependencies } from "./app/session/signOutNow";
+
+const session = new Session();
+const queryClient = createQueryClient();
+const signOutDependencies: SignOutDependencies = {
+  session,
+  queryClient,
+  abortStreams: () => streamRegistry.abortAll(),
+  clearPendingOidcValues: () => {
+    pkceStorage.clear();
+  },
+};
+// The 401 hook and the gate's expiry have no caller to await the sign-out, so a failed cleanup
+// step goes to the app's development-only logger (app/errors/logDevelopment.ts), never to an
+// unhandled rejection.
+const signOutInBackground = (): void => {
+  signOutNow(signOutDependencies).catch((error: unknown) => {
+    if (environment.isDevelopment) {
+      logDevelopment("sign_out_failed", {
+        actionKind: "sign_out",
+        errorCode: isApiError(error) ? error.code : "UNKNOWN",
+      });
+    }
+  });
+};
+const apiClient = createApiClient({
+  baseUrl: environment.apiBaseUrl,
+  appVersion: environment.appVersion,
+  fetch: window.fetch.bind(window),
+  session,
+  onUnauthorized: signOutInBackground,
+});
+configureApiClient(apiClient);
+
+const onExpired = signOutInBackground;
+
+// apps/staff-console/src/app/providers/SessionContext.ts
+import { createContext } from "react";
+import type { Session } from "@{project}/api-client";
+
+export const SessionContext = createContext<Session | undefined>(undefined);
+
+// apps/staff-console/src/app/providers/useSession.ts
+import { useContext } from "react";
+import type { Session } from "@{project}/api-client";
+
+import { SessionContext } from "./SessionContext";
+
+export function useSession(): Session {
+  const session = useContext(SessionContext);
+  if (session === undefined) {
+    throw new Error("useSession must be used inside SessionProvider");
+  }
+  return session;
+}
+
+// apps/staff-console/src/app/providers/SessionProvider.tsx
+import type { ReactElement } from "react";
+
+import { SessionContext } from "./SessionContext";
+
+export function SessionProvider({
+  children,
+  session,
+}: SessionProviderProps): ReactElement {
+  return (
+    <SessionContext.Provider value={session}>
+      {children}
+    </SessionContext.Provider>
+  );
+}
+
+// apps/staff-console/src/routes/_authenticated.tsx mounts <SessionGate> around <Outlet />
+// so public /sign-in and /auth/callback routes remain accessible while signed out.
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 3.4 and section 10.3",
+  "_app_layer_rules.toml",
+  "../_cross_cutting/auth.toml",
+]
+do = [
+  "construct the dependency once",
+  "expose a typed context and use hook",
+  "expose SessionContext in SessionProvider and mount SessionGate in routes/_authenticated.tsx",
+  "wire onUnauthorized and the gate's onExpired to app/session's signOutNow",
+  "attach a rejection handler that reports to the development-only logger at both callers",
+]
+never = [
+  "fetch or read the URL in a provider",
+  "create a second QueryClient or Session",
+  "import a feature or an entity",
+]

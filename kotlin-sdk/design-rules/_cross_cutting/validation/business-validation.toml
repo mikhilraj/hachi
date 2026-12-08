@@ -1,0 +1,175 @@
+# ============================================================
+# CROSS-CUTTING RULE: Business validation
+# ============================================================
+# Applies to: the domain layer and the gates the application asks before a core call.
+# Authority: stack/_blueprints/kotlin-sdk.md §1, §4.1 `specifications`, §4.2, §10 D31; the source's
+# business-validation.toml. Business rules live in Rust; the three specifications below are the
+# ones Kotlin must answer itself, because they are facts about this device, this user's
+# permissions and this screen.
+
+[metadata]
+rule_id = "business-validation"
+category = "validation"
+severity = "error"
+applies_to = ["domain", "application"]
+version = "1.0.0"
+
+[rule]
+name = "Business rules are specifications, and Kotlin owns only three of them"
+description = """
+A rule that decides whether an operation may proceed in Kotlin is a specification: a class
+with `isSatisfiedBy(x): Boolean` and `whyNot(x): {Module}Error?`, in the domain layer, pure and
+testable without a platform. Kotlin owns exactly three: `RunMayStartSpec` (every required
+permission granted, no conflicting host, consent for the run's purposes),
+`RestrictedSettingsApplySpec` (API 33+ and a sideloaded install) and `TextEntryAllowedSpec`
+(the duplicated hard guard: never a password/PIN node, never a package other than the one the
+core named). Every other business rule — a blocked action, a budget, a plan limit, a
+usage-limit block, a call verdict — is the Rust core's, and Kotlin only applies its answer.
+"""
+
+# ============================================================
+# WHERE VALIDATION LIVES
+# ============================================================
+
+[where]
+specification = ":sdk:{module}:domain, specifications/{Name}Spec.kt"
+gate = ":sdk:{module}:application, RunGateService asks the specifications and the shared/gate contracts"
+command = ":sdk:{module}:application, messages/commands/{Verb}{Noun}Command.validate() (input-validation.toml)"
+value_object = "the value class's init or companion.of (constraint-validation.toml)"
+api = "none: a surface converts and calls a handler, it does not validate a business rule"
+core = "every rule about the agent's behaviour: policy, budgets, routes, classifications, verdicts"
+
+[business_vs_input]
+business = "may this operation happen at all, given permissions, consent, a host conflict or the screen"
+input = "is this command's own data complete and well-formed: a field, a length, a digit set"
+rule = "a business refusal is a GateRefused; an input refusal is a ValidationError; they never share a type"
+
+# ============================================================
+# THE THREE SPECIFICATIONS
+# ============================================================
+
+[specifications]
+shape = "class {Name}Spec { fun isSatisfiedBy(x): Boolean; fun whyNot(x): {Module}Error? }"
+purity = "no suspend, no platform object, no I/O: the inputs are domain values"
+why_not = "returns the first failing reason as a domain error with its registry code; a Boolean alone loses the cause"
+composition = "two specs compose with `and`/`or` helpers, not with nested `if`"
+test = "a table test per rule; no Android test needed"
+
+[specifications.run_may_start]
+input = "PermissionSnapshot, ConsentState, HostConflict?"
+checks = [
+  "every required permission is Granted (accessibility, notification access, microphone, post notifications; overlay fallback only when the host declared it)",
+  "no ConflictingHost: another app holds the accessibility or notification-listener role",
+  "consent for the purposes of product/contracts/kotlin-sdk-permissions.toml [gates].run_purposes",
+]
+why_not = "PermissionRequired(kind) / ConflictingHost(packageName) / ConsentRequired(purposes)"
+used_by = "RunGateService, before every startRun and before a server-requested run is surfaced"
+
+[specifications.restricted_settings_apply]
+input = "Build.VERSION.SDK_INT, the install source"
+checks = ["API 33 or later", "the app was sideloaded (not installed by a store)"]
+why_not = "a PermissionState.Restricted reason the onboarding explains"
+used_by = "the entry module's permission probe; it triggers the RestrictedSettings explanation"
+
+[specifications.text_entry_allowed]
+input = "UiNode target, the package the core named, the text"
+checks = [
+  "the target has neither isPassword nor one of the four secret Android class/variation pairs specified in text-entry-guard.toml",
+  "the target's package equals the package the core named",
+  "the text is non-empty and within the goal/text cap",
+]
+why_not = "DeviceError.PasswordFieldRefused, NodeNotEditable, PackageMismatch, EmptyTextEntry, or TextEntryTooLong; KioskControllerService maps it to PortError.Denied, the declared adapter path toward the core"
+used_by = "every text-entry strategy, before any ACTION_SET_TEXT or InputMethod call (security/text-entry-guard.toml)"
+
+[not_kotlin_rules]
+policy = "ActionPermittedSpecification and ApprovalRequiredSpecification are the core's, at its two enforcement points"
+budget = "the step budget is the core's; Kotlin surfaces BudgetExhausted"
+blocking = "the block verdict is the core's; Kotlin shows the block screen"
+call = "the call verdict is the core's; Kotlin answers with it"
+classification = "a notification's class and the digest's buckets are the core's"
+rule = "re-implementing one of these in Kotlin is the single most serious violation of §1"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // a business rule in the surface
+if (!permissions.all { it.granted }) {
+    return Outcome.Err(SdkError.PermissionRequired(ACCESSIBILITY))
+}
+❌ // a spec with I/O
+class RunMayStartSpec(private val context: Context) {
+    fun isSatisfiedBy(): Boolean = checkSelfPermission(context, ...)
+}
+❌ // a Boolean with no cause
+fun canStart(): Boolean
+❌ // Kotlin decides a budget
+if (steps > MAX_STEPS) block()
+"""
+
+good = """
+✅ /** The three device facts a run needs before the core may be asked. */
+✅ class RunMayStartSpec {
+✅     fun isSatisfiedBy(input: RunGateInput): Boolean = whyNot(input) == null
+✅     fun whyNot(input: RunGateInput): EntryError? = when {
+✅         input.hostConflict != null ->
+✅             EntryError.HostConflict(input.hostConflict.packageName)
+✅         !input.permissions.isGranted(PermissionKind.ACCESSIBILITY) ->
+✅             EntryError.PermissionMissing(PermissionKind.ACCESSIBILITY)
+✅         !input.consent.isGranted(SharingPurpose.LOAN_HISTORY) ->
+✅             EntryError.ConsentRequired(setOf(SharingPurpose.LOAN_HISTORY))
+✅         else -> null
+✅     }
+✅ }
+✅ // the application asks the domain spec, lifts EntryError -> GateReason, then calls the core once
+✅ val refusal = runMayStart.whyNot(input)
+✅ if (refusal != null) return Outcome.Err(ApplicationError.from(refusal))
+"""
+
+[examples.text_entry]
+code = """
+// TextEntryAllowedSpec guards the one duplicated hard rule.
+class TextEntryAllowedSpec {
+    fun isSatisfiedBy(candidate: TextEntryCandidate): Boolean =
+        whyNot(candidate) == null
+
+    fun whyNot(candidate: TextEntryCandidate): DeviceError? = when {
+        candidate.node.isPassword || candidate.node.isSecretInputType() ->
+            DeviceError.PasswordFieldRefused(
+                candidate.node.resourceId ?: candidate.node.id.value.toString(),
+            )
+        !candidate.node.isEditable || !candidate.node.isEnabled ->
+            DeviceError.NodeNotEditable(candidate.node.id)
+        candidate.node.packageName != candidate.expectedPackage ->
+            DeviceError.PackageMismatch(candidate.node.packageName, candidate.expectedPackage)
+        candidate.text.isEmpty() -> DeviceError.EmptyTextEntry
+        candidate.text.length > DeviceConstants.MAX_TEXT_ENTRY_CHARS ->
+            DeviceError.TextEntryTooLong(DeviceConstants.MAX_TEXT_ENTRY_CHARS)
+        else -> null
+    }
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every Kotlin business rule one of the three specifications?
+✅ Is a specification pure, in the domain layer, with isSatisfiedBy and whyNot?
+✅ Does whyNot return the first cause with its registry code?
+✅ Does RunMayStartSpec check permissions, host conflict and consent?
+✅ Does RestrictedSettingsApplySpec check API 33+ and a sideloaded install?
+✅ Does every text-entry path check TextEntryAllowedSpec before typing?
+✅ Is every other business rule left to the core?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]

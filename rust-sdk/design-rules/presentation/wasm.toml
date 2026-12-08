@@ -1,0 +1,234 @@
+# ============================================================
+# DESIGN RULE: WASM presentation (shared-wasm-presentation)
+# ============================================================
+# Path: crates/shared/wasm/presentation/src/wasm/
+# Files: redactor_wasm.rs, protocol_wasm.rs, version_wasm.rs
+# The one sdk crate that names wasm-bindgen, as shared-cabi-presentation is the one that names no
+# FFI of its own (S1, S-65; react-web.md §2.4, §10.6).
+
+[metadata]
+rule_id = "presentation-wasm"
+layer = "presentation"
+category = "wasm"
+applies_to = "presentation"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "WASM presentation: the redactor in the browser, one wasm-bindgen exception"
+description = """
+shared-wasm-presentation is the sdk's one WebAssembly presentation crate: it exports the pure
+Redactor through rules-application (strict presentation -> application, never skipping directly to
+rules-domain; S-65) to the user web app, and it names wasm-bindgen, the third and last named
+exception of the dependency firewall (with thiserror and uniffi). It is not a dependency of
+the root package {project}-core, so the .so, the .a and their size gates are unchanged. It
+names no infrastructure crate (no shared-sqlite-infrastructure, shared-async-infrastructure,
+shared-http-infrastructure, shared-websocket-infrastructure, shared-secrets-infrastructure,
+shared-native-infrastructure, uniffi, shared-serialization-*) and no DOM or network API: the
+browser side owns the Worker, the module load and any placeholder map's lifetime. sdk/xtask check
+asserts the transitive dependency closure over cargo tree for wasm32-unknown-unknown, so an
+application or domain crate that later gains an I/O dependency fails the check before it fails
+the browser.
+"""
+
+[cross_cutting]
+inherit_from = ["_presentation_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/security/log-redaction.toml",
+    "../_cross_cutting/dependencies/external-dependency-wrapping.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]
+
+# ============================================================
+# THE CRATE
+# ============================================================
+
+[wasm]
+crate = "crates/shared/wasm/presentation (package shared-wasm-presentation, lib shared_wasm_presentation)"
+target = "wasm32-unknown-unknown only"
+crate_type = "cdylib (the wasm-bindgen output is the product; no rlib consumer)"
+wasm_bindgen = "wasm-bindgen 0.2.129 is the third named exception, confined to this crate: #[wasm_bindgen] exports and the wasm_bindgen::prelude import. No other sdk crate names wasm-bindgen, wasm-bindgen-futures, js-sys or web-sys."
+not_root_dependency = "The root package {project}-core never depends on shared-wasm-presentation and never enables it; the Android .so, the .a, the C ABI and the size gate of artefacts.toml [android] are unchanged."
+closure = "Direct dependencies are rules-application, shared-api-application, thiserror and wasm-bindgen (strict presentation -> application, never skipping directly to rules-domain; S-65). Its transitive pure domain closure reaches rules-domain and the std+thiserror domain crates rules-domain already names (shared-kernel-domain, shared-api-domain, shared-common-domain, shared-step-domain, shared-screen-domain, shared-actions-domain). No infrastructure crate, no uniffi, no shared-serialization-*, no shared-api-presentation and no shared-api-infrastructure."
+closure_check = "sdk/xtask check runs cargo tree -p shared-wasm-presentation --target wasm32-unknown-unknown -e normal and judges first-party and external nodes separately. Every first-party package (a workspace member or a ../contracts path crate) must be one the closure above names. Every external package must belong to the dependency tree of an approved external dependency, read from cargo tree -p wasm-bindgen and cargo tree -p thiserror for the same target rather than copied here: for wasm-bindgen 0.2.129 that tree is cfg-if, once_cell and the proc-macro side (wasm-bindgen-macro, wasm-bindgen-macro-support, wasm-bindgen-shared, bumpalo, proc-macro2, quote, syn, unicode-ident), and for thiserror it is thiserror-impl and the same proc-macro crates. Any other external node, or a first-party crate the closure does not name, fails the check (S1, S-65)."
+no_dom = "No web-sys, js-sys, DOM, fetch, storage, timer or thread API: the crate is pure logic plus the wasm-bindgen ABI. The Worker, the module URL and any placeholder map's lifetime are web/packages/wasm-redactor's."
+no_threads = "No SharedArrayBuffer, no thread spawn, no wasm-bindgen-rayon: the module runs on the Worker's single thread (react-web.md §11.4 keeps threads off)."
+
+# ============================================================
+# THE EXPORTS
+# ============================================================
+
+[exports]
+redact = "redact(text: &str, loan_id: Option<String>) -> String: runs rules-application's Redactor facade over the text and returns the redacted form; the per-loan placeholder map stays in the module's Rust memory, keyed by loan_id."
+detokenise = "detokenise(text: &str, loan_id: Option<String>) -> String: replaces the loan's placeholders in an incoming action or message; it never logs the de-tokenised text."
+clear = "clear(loan_id: &str): drops that loan's map on loan completion or sign-out; the browser Worker calls it before it is dropped."
+version = "wasm_api_version() -> u32: the seam version of versioning-compatibility.toml [[seams]] wasm, checked by the Worker on start against the expectation committed in web/packages/wasm-redactor; a mismatch is reported as SDK_API_MISMATCH and the composer refuses to send."
+protocol = "The typed message protocol ({ request, loanId?, text }, { ok, value } | { error, code }) is declared in web/packages/wasm-redactor; the crate exposes plain functions, not a protocol enum, so the TypeScript side owns the discriminated union."
+secrets = "The generated product classifier marks public spans, secrets and identifiers. The application masks secrets irreversibly, assigns a stable numbered placeholder within the loan for each identifier, and fails closed for missing or invalid classifications."
+
+# ============================================================
+# BUILD, SIZE AND TESTS
+# ============================================================
+
+[build]
+recipe = "just build-wasm-redactor -> cd sdk && cargo xtask build-wasm"
+command = "cargo build -p shared-wasm-presentation --release --target wasm32-unknown-unknown, then wasm-bindgen --target web --out-dir web/packages/wasm-redactor/pkg/, then wasm-opt -Oz on the .wasm"
+tools = "wasm-bindgen-cli 0.2.129 (the same release as the crate) and wasm-opt 116 are build-only tools of sdk/xtask, like cbindgen and uniffi's cli; they never appear in a device crate's manifest."
+output = "web/packages/wasm-redactor/pkg/ (.wasm, the JS glue and the .d.ts), git-ignored and CI-built before the web job; never committed."
+size_gate = "the gzip of the .wasm plus the glue against react-web.md §13's wasm-redactor budget; cargo xtask build-wasm exits 1 over it."
+toolchain = "wasm32-unknown-unknown is a target of sdk/rust-toolchain.toml beside the Android, Apple and desktop host triples (S1); adding it does not change the Android build."
+drift = "the built package is not committed, so just check-drift does not diff it; the size gate and the Worker's wasm_api_version() check are its gates."
+
+[tests]
+wasm_bindgen_test = "wasm-bindgen-test in a headless browser runs the same cases as the native Redactor tests (the product's secret classes, their check digits, numbered placeholders, de-tokenisation, idempotent ordinal reuse), so both builds agree (react-web.md §12.1)."
+native = "The same cases in rules-domain's host cargo test are the reference; a divergence fails the sdk test suite."
+closure = "sdk/xtask check's cargo tree assertion (above) is a test, not a build step; its fixture is the real wasm-bindgen 0.2.129 tree, so a correctly built crate passes it."
+no_browser_test = "No Playwright test of the Rust crate: the browser-side protocol and degrade decision are web/packages/wasm-redactor's Vitest tests."
+
+# ============================================================
+# FORBIDDEN
+# ============================================================
+
+[forbidden]
+second_wasm_crate = "No second crate under sdk/ exports #[wasm_bindgen] or names wasm-bindgen; the graphics renderer is the graphics target's, not the sdk's."
+owner_crate = "No capability infrastructure crate in the closure: a wasm build of SQLCipher, tokio, reqwest or a secret store is a size and attack-surface regression."
+dom = "No web-sys, js-sys or DOM call in the crate."
+root = "No dependency from {project}-core or from a UniFFI/C ABI presentation crate on shared-wasm-presentation."
+committed_pkg = "web/packages/wasm-redactor/pkg/ is never committed."
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+// sdk/crates/shared/wasm/presentation/src/constants/wasm_version_constants.rs
+/// The WebAssembly seam version, independent of the UniFFI and C ABI versions.
+pub const WASM_API_VERSION: u32 = 1;
+
+// sdk/crates/shared/wasm/presentation/src/wasm/version_wasm.rs
+use wasm_bindgen::prelude::*;
+
+use crate::constants::wasm_version_constants::WASM_API_VERSION;
+
+/*
+Purpose: Returns the seam version the Worker checks before it accepts a request: the compiled
+WASM_API_VERSION, independent of the UniFFI and C ABI versions. It reads no other state, has no
+side effect and cannot panic.
+
+Thread Safety: Runs in the single-threaded redactor Web Worker and touches no Worker-local
+state, so a call at any point of the Worker's life answers the same number.
+
+Compatibility: Returns WASM_API_VERSION as u32. The Worker compares it with the expectation
+committed in web/packages/wasm-redactor and reports a mismatch as SDK_API_MISMATCH; the number
+is bumped only on a breaking change to the four exports.
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Mobile Platform Lead
+Related_tickets: N/A
+*/
+#[wasm_bindgen]
+pub fn wasm_api_version() -> u32 {
+    WASM_API_VERSION
+}
+
+// sdk/crates/shared/wasm/presentation/src/wasm/redactor_wasm.rs
+use std::cell::RefCell;
+
+use rules_application::orchestration::services::{
+    RedactOutboundApplicationService, classify_outbound,
+};
+use wasm_bindgen::prelude::*;
+
+// A single-threaded Worker-local service. The generated product binding classifies input for
+// this Worker.
+thread_local! {
+    static REDACTOR: RefCell<RedactOutboundApplicationService> =
+        RefCell::new(RedactOutboundApplicationService::with_classifier(classify_outbound));
+}
+
+/*
+Purpose: Classifies untrusted raw text through the generated product binding and returns text
+safe for outbound transmission. Public spans pass through, secret spans become <SECRET>
+irreversibly and identifiers receive numbered placeholders scoped to loan_id, the optional
+operation scope. An unknown or invalid classification fails closed. It retains only the
+loan-scoped mappings needed to restore identifiers, never logs the text and cannot panic.
+
+Thread Safety: Runs only in the single-threaded redactor Web Worker. REDACTOR is Worker-local
+RefCell state, so a call borrows it mutably for its own duration and no other call interleaves.
+
+Compatibility: Part of the WASM_API_VERSION seam; its signature, the loan_id scope and the
+<SECRET> and numbered placeholder renderings change only with a version bump.
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Mobile Platform Lead
+Related_tickets: N/A
+*/
+#[wasm_bindgen]
+pub fn redact(text: &str, loan_id: Option<String>) -> String {
+    REDACTOR.with(|redactor| redactor.borrow_mut().redact(text, loan_id.as_deref()))
+}
+
+/*
+Purpose: Restores identifiers in an incoming action or message only from the placeholder map of
+loan_id, the optional operation scope, and returns the application detokeniser's output. A
+secret stays masked because <SECRET> has no mapping, and the restored text is never logged. It
+has no side effect and cannot panic.
+
+Thread Safety: Runs only in the single-threaded redactor Web Worker; it borrows the Worker-local
+REDACTOR immutably for its own duration.
+
+Compatibility: Part of the WASM_API_VERSION seam; it reads the loan_id scope redact wrote, and
+its signature changes only with a version bump.
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Mobile Platform Lead
+Related_tickets: N/A
+*/
+#[wasm_bindgen]
+pub fn detokenise(text: &str, loan_id: Option<String>) -> String {
+    REDACTOR.with(|redactor| redactor.borrow().detokenise(text, loan_id.as_deref()))
+}
+
+/*
+Purpose: Drops the placeholder map of loan_id on loan completion or sign-out, clearing the
+application-owned scope state of that loan. Clearing it a second time is safe and leaves other
+loans' maps intact. It returns nothing and cannot panic.
+
+Thread Safety: Runs only in the single-threaded redactor Web Worker; the browser Worker calls it
+before it is dropped, and it borrows the Worker-local REDACTOR mutably for its own duration.
+
+Compatibility: Part of the WASM_API_VERSION seam; it uses the same loan_id scope as redact and
+detokenise, and its signature changes only with a version bump.
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Mobile Platform Lead
+Related_tickets: N/A
+*/
+#[wasm_bindgen]
+pub fn clear(loan_id: &str) {
+    REDACTOR.with(|redactor| redactor.borrow_mut().clear(loan_id));
+}
+'''

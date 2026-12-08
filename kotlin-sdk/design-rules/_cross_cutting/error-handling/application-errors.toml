@@ -1,0 +1,163 @@
+# ============================================================
+# CROSS-CUTTING RULE: Application errors
+# ============================================================
+# Applies to: the application layer of every module of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §4.2, §4.5; the source's application-errors.toml.
+# The application layer is the one place the three lower error families meet: the module's
+# business error, the port error of a technical contract and the bridge's CoreError. It wraps
+# them once, adds the three application-level refusals, and hands handlers a single type.
+
+[metadata]
+rule_id = "application-errors"
+category = "error-handling"
+severity = "error"
+applies_to = ["application"]
+version = "1.0.0"
+
+[rule]
+name = "ApplicationError normalizes every lower error onto kernel/application types and adds only application-level refusals"
+description = """
+Every handler and application service returns `Outcome<T, ApplicationError>`.
+`ApplicationError` is a sealed class carrying `code: ErrorCode`; its variants wrap
+`CoreFailure` (from `:sdk:shared:core:application`, mapped from `CoreError` via
+`CoreError.toCoreFailure()`), `PortError` (from `:sdk:kernel`) and `ValidationError`, map
+`{Module}Error` inside `companion.from(e: {Module}Error)` into application-owned variants using
+only kernel/application types (never exposing `{Module}Error`, `CoreError` or any `*:domain` type
+on `ApplicationError`'s public properties; S-68), and add exactly three application-level
+refusals: `NotInitialised`, `ShutDown` and `GateRefused(reason)`. The wrapping happens once,
+through `ApplicationError.from(...)` companion functions, so no handler re-implements a mapping
+and no code is minted. An expected failure travels as `Err`, never as a thrown exception.
+"""
+
+# ============================================================
+# SHAPE
+# ============================================================
+
+[shape]
+home = ":sdk:{module}:application, errors/ApplicationError.kt (and :sdk:shared:core:application, errors/CoreFailure.kt)"
+declaration = "sealed class ApplicationError(open val code: ErrorCode)"
+variants = [
+  "Domain(code: ErrorCode, field: String? = null)  (mapped from {Module}Error inside companion.from; never exposes {Module}Error)",
+  "Port(error: PortError)",
+  "Core(error: CoreFailure)  (from :sdk:shared:core:application, mapped from CoreError via toCoreFailure(); never exposes CoreError)",
+  "Validation(error: ValidationError)",
+  "NotInitialised",
+  "ShutDown",
+  "GateRefused(reason: GateReason)",
+]
+companion = "companion object { internal fun from(e: {Module}Error): ApplicationError; public fun from(e: PortError): ApplicationError; internal fun from(e: CoreError): ApplicationError; public fun from(e: CoreFailure): ApplicationError; public fun from(e: ValidationError): ApplicationError }"
+rule = "one `from` per family; a handler calls the one it needs and never pattern-matches a lower error by hand; `from({Module}Error)` and `from(CoreError)` are `internal` so no public API member of ApplicationError names a *:domain type (S-68)"
+
+[ValidationError]
+home = ":sdk:{module}:application, errors/ValidationError.kt"
+shape = "data class ValidationError(val field: String, val reason: ValidationReason)"
+reason = "an enum of causes (EMPTY, TOO_LONG, NOT_DIGITS, INVALID_FORMAT, OUT_OF_RANGE, MISSING_PURPOSE); the text is the host's string resource"
+code = "VALIDATION_FAILED"
+no_message = "a validator never builds a sentence: the field and the reason enum are enough"
+
+[GateReason]
+shape = "sealed class GateReason(val code: ErrorCode): MissingConsent(purposes: Set<Purpose>), MissingPermission(kind: PermissionKind), ConflictingHost(packageName: String); Purpose is the enum of product/contracts/vocabularies.toml [values.consent], when the app defines it"
+codes = "MissingConsent -> CONSENT_REQUIRED; MissingPermission -> PERMISSION_REQUIRED; ConflictingHost -> CONFLICTING_HOST"
+sources = "RunMayStartSpec's whyNot and the gate contracts of shared/gate; the device-only registry codes of _cross_target §9.2.8"
+rule = "the refusal says which gate closed, never which policy the core applied; MissingConsent carries every missing purpose, so the api mapper passes them to ConsentRequired"
+
+[application_only]
+NotInitialised = "a call before {Project}Sdk.initialize returned Ok; code NOT_INITIALISED"
+ShutDown = "a call after shutdown() or after the core shut down; code SHUT_DOWN"
+GateRefused = "the Kotlin gate refused before any core call; takes the code of the gate's cause"
+why = "these three are Kotlin-side refusals with registry entries of origin device; no other application-only code exists"
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+one_wrap = "a lower error is wrapped once, at the boundary of the handler or service that received it"
+no_relabel = "a wrapper keeps the lower error's code and payload; ApplicationError never changes a code"
+no_swallow = "a handler never replaces an error with a default value; an Err travels out"
+no_double_wrap = "a CoreError already wrapped is not wrapped again; `from` is idempotent by type"
+cancellation = "CancellationException is rethrown before any mapping; it is not an ApplicationError"
+platform = "an Android exception is caught at the adapter and becomes a PortError first (threading.toml)"
+gate_before_core = "a gate refusal happens before the core call, so it can never carry a CoreError"
+port_codes = """
+NotFound and Conflict carry the registry code the adapter set, one of the codes in
+product/contracts/error-codes.toml; the module's one PortErrorCodes mapper passes that code through
+unchanged,
+maps POLICY_BLOCKED for Denied and DEVICE_UNAVAILABLE for the four technical variants, and no
+other file maps it. The mapper never gives Denied a retryable subtype. A missing entity is the
+corresponding registry code of product/contracts/error-codes.toml, through the generated
+`ErrorCodes` name; no
+`// no registry code yet` note remains and no code is invented.
+"""
+port_codes_home = ":sdk:{module}:application, errors/PortErrorCodes.kt (a public object of pure `when` on the seven variants, callable by the module's api error mapper)"
+validation_first = "command validate() runs first; a ValidationError means no port and no core call"
+
+[error_flow]
+step_1 = "the command's validate() answers Outcome<Unit, ValidationError>"
+step_2 = "the permission and consent contracts return Outcome with PortError; the application maps their failures and any typed refusal from its run specification before calling the core"
+step_3 = "one core call answers Outcome<T, CoreError> through AgentCoreContract"
+step_4 = "the handler wraps whatever failed into ApplicationError and maps the success to a DTO"
+
+[no_anyhow]
+rule = "there is no `anyhow` equivalent: no untyped Throwable, no `Result.failure(Exception())` and no string error"
+reason = "a caller must be able to decide by type and by registry code; a string defeats both"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ sealed class ApplicationError(val message: String) : Exception()
+❌ catch (e: Exception) { return Outcome.Err(ApplicationError(e.message ?: "")) }
+❌ if (failure is CoreError) return Outcome.Err(ApplicationError.Unknown)  // the code is lost
+❌ throw ValidationException("goal is empty")   // an expected failure
+"""
+
+good = """
+✅ /** Everything a module's application layer can fail with (zero *:domain types on public
+✅  * properties; S-68). */
+✅ sealed class ApplicationError(open val code: ErrorCode) {
+✅     data class Domain(override val code: ErrorCode, val field: String? = null) :
+✅         ApplicationError(code)
+✅     data class Port(val error: PortError) : ApplicationError(PortErrorCodes.of(error))
+✅     data class Core(val error: CoreFailure) : ApplicationError(error.code)
+✅     data class Validation(val error: ValidationError) :
+✅         ApplicationError(ErrorCodes.VALIDATION_FAILED)
+✅     data object NotInitialised : ApplicationError(ErrorCodes.NOT_INITIALISED)
+✅     data object ShutDown : ApplicationError(ErrorCodes.SHUT_DOWN)
+✅     data class GateRefused(val reason: GateReason) : ApplicationError(reason.code)
+✅ }
+"""
+
+[examples.gate]
+code = """
+// The gate refusal the lending's RunGateService returns before startRun.
+fun refusalCode(reason: GateReason): ErrorCode = when (reason) {
+    is GateReason.MissingConsent -> ErrorCodes.CONSENT_REQUIRED
+    is GateReason.MissingPermission -> ErrorCodes.PERMISSION_REQUIRED
+    is GateReason.ConflictingHost -> ErrorCodes.CONFLICTING_HOST
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every handler and service result Outcome<T, ApplicationError>?
+✅ Is every lower error wrapped through ApplicationError.from, with its code unchanged?
+✅ Are NotInitialised, ShutDown and GateRefused the only application-only variants?
+✅ Does GateRefused take CONSENT_REQUIRED, PERMISSION_REQUIRED or CONFLICTING_HOST by cause?
+✅ Is CancellationException rethrown before any mapping?
+✅ Is there no message string, no Throwable and no double wrap in the type?
+✅ Is a gate refusal made before the core call?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]

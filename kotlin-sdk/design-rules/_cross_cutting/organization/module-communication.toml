@@ -1,0 +1,133 @@
+# ============================================================
+# CROSS-CUTTING RULE: Module communication
+# ============================================================
+# Applies to: the business modules of product/product.toml [[modules]] with target = "kotlin-sdk"
+# and the shared modules.
+# Authority: stack/_blueprints/kotlin-sdk.md §2.4, §3.1, §3.3, §4.1-§4.2; the source's
+# module-communication.toml. Modules never import each other; the three cross-module contracts
+# live in shared/gate/domain and the composition root wires their implementations.
+
+[metadata]
+rule_id = "module-communication"
+category = "organization"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "Modules talk through shared/gate contracts and the composition root, never directly"
+description = """
+`:sdk:{module}:*` never lists another module's project. The surface module asks
+`PermissionGateContract` and `ConsentGateContract`; a device relay asks `ConsentGateContract`
+before a passive signal reaches the core; the surface module tells `CaptureControlContract` to
+start or stop a capture. Those three interfaces live in `:sdk:shared:gate:domain`;
+`{permission_module}` and `{device_module}` implement them; `SdkGraph` receives the
+implementations from the module factories. `EventsWiring` in the composition root fans core
+events out to the surface module's relay, the device overlay and the surfaces of
+`product/contracts/kotlin-sdk-surfaces.toml [surfaces]`, so no module observes another module's
+flow.
+"""
+
+# ============================================================
+# THE ALLOWED PATTERNS
+# ============================================================
+
+[allowed_communication_patterns]
+gate_contract = "a cross-module question is an interface in :sdk:shared:gate:domain, implemented by one module and injected into the asking module's application service"
+gate_contracts = ["PermissionGateContract", "ConsentGateContract", "CaptureControlContract"]
+composition_root = "the root calls each module's one infrastructure factory and its surface factory and injects the interfaces; the runtime names no adapter or Default{Surface} and imports no module's internal type"
+events = "EventsWiring receives AgentEventSink callbacks and emits into the SDK scope; the surface module's relay, the overlay and the surfaces of product/contracts/kotlin-sdk-surfaces.toml [surfaces] subscribe to that one flow"
+kernel = "shared vocabulary, Outcome, errors and the technical contracts (Clock, KeyProvider) come from :sdk:kernel, which every module may import"
+shared_core = "the records and contracts between Kotlin and Rust come from :sdk:shared:core:domain; :sdk:shared:core:application projects CoreError -> CoreFailure for module application and api layers; :sdk:shared:core:infrastructure implements the bridge adapters (S-68)"
+observability = "every module may log through :sdk:shared:observability:application (with :domain/:infrastructure available to infrastructure and :sdk:runtime) except domain, which never logs (S-68)"
+
+[why]
+compile_time = "a module-to-module dependency is an edge checkLayerEdges fails; the contract is the only seam"
+no_cycle = "shared/gate is a leaf (it imports kernel only), so a contract can never create a cycle"
+testability = ":sdk:testing fakes the gate contracts, so each module is tested without its neighbours"
+ownership = "the module that owns the platform capability implements the gate; the module that needs the answer depends on the interface"
+
+# ============================================================
+# THE FORBIDDEN PATTERNS
+# ============================================================
+
+[forbidden_patterns]
+direct_import = "import {project_package}.sdk.{other_module}... in any source file"
+gradle_edge = "implementation(project(\":sdk:{other_module}:application\")) in any build file"
+shared_flow = "a module exposing its Flow for another module to collect; the root fans out"
+callback = "a function type passed between modules as a cross-module contract; the interface is declared in shared/gate"
+event_bus = "a third-party event bus; the SDK scope and the gate contracts are the mechanism"
+static_holder = "a module-level singleton one module reaches to call another; injection through the root is the only access"
+database = "a shared database or preferences file between modules; the core's store is the only store"
+shared_application_module = "a 'common application' module for constants: no consumer exists (shared/common/application is not created)"
+
+[module_boundaries]
+# What each business module owns is product data: see
+# product/contracts/kotlin-sdk-modules.toml [module_boundaries]. shared/gate is the stack's: it
+# owns the three gate contracts only and has no implementation.
+
+[integration_patterns]
+constructor = "every cross-module dependency is a constructor parameter typed as the gate contract"
+scoping = "the implementation outlives the SDK scope and is cancelled with it; no module holds another's scope"
+errors = "a gate answers Outcome<T, PortError>; the application handler wraps a refusal as ApplicationError.GateRefused and never re-throws"
+no_platform_leak = "a gate contract names no Android type: Intent and Context stay in the api surface (D11)"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // the surface module -> the kiosk module direct
+import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
+❌ // a module's build file reaches another module
+implementation(project(":sdk:entry:application"))
+❌ // an event bus
+EventBus.getDefault().post(PermissionChanged(...))
+"""
+
+good = """
+✅ // shared/gate/domain/interfaces/businesscontracts/PermissionGateContract.kt
+✅ interface PermissionGateContract {
+✅     suspend fun check(required: Set<PermissionKind>): Outcome<PermissionSnapshot, PortError>
+✅     fun mayStartRun(snapshot: PermissionSnapshot): Boolean
+✅ }
+✅ // the surface module's StartRunHandler takes the contracts, never the entry module
+✅ public class StartRunHandler(
+✅     private val core: CirculationCoreContract,
+✅     private val permissionGate: PermissionGateContract,
+✅     private val consentGate: ConsentGateContract,
+✅     private val mapper: RunStartedMapper,
+✅ )
+✅ // the root injects the entry module's implementation
+✅ DeviceWiring(graph).runGate(permissions = entryWiring.permissionGate)
+"""
+
+[examples.events]
+code = """
+// android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/EventsWiring.kt
+// One fan-out from the core's AgentEventSink, on the SDK scope:
+//   - the surface module's relay -> the lossless AgentEvent flow and pendingApprovals
+//   - the feature surfaces (Desk, Fines, Holds, ReadingLog)
+//   - the device overlay (OverlayService)
+//   - the SDK's local notifications (NotificationService)
+// No module collects another module's flow; the wiring owns the subscription list and cancels
+// it with the SDK scope.
+"""
+
+[quick_check]
+check = """
+✅ Does any module import another module? A hit is a violation.
+✅ Is every cross-module need an interface in :sdk:shared:gate:domain?
+✅ Does the root alone construct and inject the implementation?
+✅ Is the event fan-out in EventsWiring, not in a module?
+✅ Is no event bus, static holder or shared database used?
+✅ Does a gate contract name no Android type?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]

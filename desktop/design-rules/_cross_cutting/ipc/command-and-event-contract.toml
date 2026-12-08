@@ -1,0 +1,130 @@
+# ============================================================
+# CROSS-CUTTING RULE: Command and event contract
+# ============================================================
+# Applies to: crates/shell/presentation/src/ipc/, every command module and the UI's TauriTransport.
+# Source: desktop.md section 3, section 4 rows 10-12, section 9a item 10, section 10 items 15-16.
+
+[metadata]
+rule_id = "command-and-event-contract"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["ipc", "commands", "core", "app"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "One versioned command and event contract, shared with the UI by fixtures"
+description = """
+The webview and the shell speak one contract: DESKTOP_IPC_VERSION, one command name per use case,
+one request and one response type per command, one event name per event, the envelope { v, data },
+the error payload { code, correlation_id, details } and the hello payload. The contract is data
+only and lives in ipc/; the UI's TauriTransport reads the same names and the same fixtures. A
+mismatch is IPC_VERSION_MISMATCH and the UI shows the update-required state.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]
+
+[version]
+constant = "DESKTOP_IPC_VERSION: u32 = 1 in ipc/version.rs"
+seam = "versioning-compatibility.toml [[seams]] seam = \"desktop-ipc\"; the shell and the UI ship together and compare it on mount"
+bump = "a removal, a rename or a change of an existing field's meaning bumps the version; a new command, event or optional field is additive within 1"
+hello = "the hello command returns DESKTOP_IPC_VERSION, the app version and the core's ABI version; a mismatch shows the update-required state"
+fixtures = "desktop/fixtures/ipc/ event fixtures (*.event.json) and hello.response.json carry v (DESKTOP_IPC_VERSION); a fixture from another version fails the contract test"
+
+[commands]
+name = "one lower-snake name per command, equal to the Rust function name"
+request = "one PascalCase Request type per command; every field is serde-renamed only when the contract says so"
+response = "one PascalCase Response type per command (bare payload on operational commands; Envelope<HelloPayload> on hello), or the unit response () for a command with no data"
+error = "Result<Response, IpcError>; the serialized error is ErrorPayload"
+list = ["login", "verify_otp", "sign_out", "list_loans", "get_loan", "decide_approval", "list_holds", "place_hold", "cancel_hold", "list_fines", "pay_fine", "get_profile", "update_profile", "get_settings", "set_settings", "set_tray_labels", "hello", "core_status", "export_logs"]
+new_command = "a new command lands with its constant, its types, its CorePort method, its adapter verb, its fixture and its contract test in one change"
+surface = "ipc::commands::ALL_COMMANDS holds the nineteen names; the generate_handler! list, the fixture set and cargo xtask check-ipc are compared with it as sets, so every declared command is registered exactly once"
+unbound = "a declared command whose operation no SDK verb backs is still registered: its adapter verb answers CAPABILITY_UNSUPPORTED and calls nothing until a product binds it"
+
+[events]
+name = "one kebab-case name per event"
+envelope = "every event is Envelope<Event> { v: DESKTOP_IPC_VERSION, data: Event }"
+list = ["hello", "operation-progress", "operation-completed", "operation-failed", "notice", "tray-labels-applied", "core-status", "update-required", "notification-activated"]
+direction = "shell -> UI only for the list above; the UI -> shell direction is a command, except the one payload-free signal LISTENER_READY_NAME (\"desktop-listener-ready\"), which the UI emits once its EVENT_NAME listener is installed so the shell replays update-required and delivers the pending notification-activated routes"
+unknown_event = "the UI ignores an event name it does not know and logs it in development; the shell never emits an untyped event"
+completion = "OPERATION_COMPLETED carries the correlation id of the network-backed command; the UI matches it and never treats it as a second response"
+
+[errors]
+payload = "ErrorPayload { code, correlation_id, details } in ipc/errors.rs"
+codes = "the registry code from the core, or CORE_UNAVAILABLE, CORE_INCOMPATIBLE, IPC_VERSION_MISMATCH and PLATFORM_UNAVAILABLE"
+ui = "the UI maps code -> localized message; the shell sends no message"
+no_leak = "no message, stack, token, payload or user text in the payload"
+
+[transport]
+ui = "web/apps/desktop/src/transport/tauri.ts maps one ApiOperation to one shell command; it does not retry"
+listen = "@tauri-apps/api/event listen reads Envelope<Event>; the UI's parser validates v and data"
+ready = "onEvent awaits listen, then emits LISTENER_READY_NAME (EVENTS.listenerReady, no payload) and returns the unlisten function; if the ready emit fails it calls unlisten() and rethrows, so the shell never delivers to a listener the UI gave up"
+subscription = "the app calls onEvent once per document, at the transport's module scope, and fans events out to the mounted components, buffering what arrives while none is mounted; a component remount never unlistens, so a click cannot fall into an unsubscribe gap, and a reload or a navigation, the one gap left, is bridged by the shell, which keeps notices and routes until the new document reports"
+no_http = "no fetch, WebSocket or EventSource in the UI; the shell is the only path to the core"
+fixtures = "the same fixtures/ipc/*.json are read by the Rust contract test and by the UI's Vitest test"
+
+[enforcement]
+check_ipc = "cargo xtask check-ipc compares the command and event constants, the request/response shapes and the fixture set; a drift fails"
+header = "cargo xtask check-header covers the ABI version in hello, not the IPC version"
+ui_test = "the UI's Vitest test reads the fixtures and fails on an unknown field or a version mismatch"
+review = "a contract change edits ipc/, the fixtures and the UI parser in one change"
+
+[quick_check]
+check = """
+- Is DESKTOP_IPC_VERSION defined once and carried by Envelope<T>, event fixtures (*.event.json) and hello.response.json?
+- Does every command have one name, one request and one response type, and does the handler list equal ALL_COMMANDS as a set?
+- Does every event have one kebab-case name and the envelope?
+- Is an unknown event ignored by the UI, never typed by the shell?
+- Does onEvent await listen, emit LISTENER_READY_NAME, return unlisten and unlisten if the ready emit fails, once per document?
+- Is the error payload exactly code, correlation_id and details?
+- Do the Rust and UI contract tests read the same fixtures?
+"""
+
+[anti_patterns]
+literal = "❌ invoke(\"list_loans\") in the UI -> ✅ the shared constant"
+second_envelope = "❌ { version, payload } -> ✅ { v, data }"
+renamed = "❌ a field renamed without a version bump -> ✅ the bump and the fixture change"
+unknown = "❌ the shell invents an event name -> ✅ it emits one typed event"
+retry = "❌ TauriTransport retries -> ✅ the core owns retries"
+http = "❌ fetch in the UI -> ✅ invoke and listen"
+
+[example]
+code = '''
+// web/apps/desktop/src/transport/tauri.ts (excerpt)
+import { invoke } from "@tauri-apps/api/core";
+import { emit, listen } from "@tauri-apps/api/event";
+
+// implements react-web's ApiTransport contract; the app subscribes once per document
+export const TauriTransport = {
+  listLoans: (request) => invoke(COMMANDS.listLoans, { request }),
+  onEvent: async (handler) => {
+    const unlisten = await listen(EVENTS.any, (event) => {
+      const envelope = parseEnvelope(event.payload);
+      if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
+      handler(envelope.data);
+    });
+    try {
+      // the listener is installed: the shell may now deliver kept notices and routes
+      await emit(EVENTS.listenerReady);
+    } catch (error) {
+      unlisten();
+      throw error;
+    }
+    return unlisten;
+  },
+};
+'''
+
+[agent_instructions]
+read_first = [
+  "desktop.md section 3 and section 10 items 15-16",
+  "folder-structures/ipc/contract.toml",
+]
+do = ["share the names through the constants", "carry the version on every envelope", "read the same fixtures in the UI and the Rust tests"]
+never = ["write a command or event name literally", "add an HTTP or WebSocket path", "retry in the transport"]

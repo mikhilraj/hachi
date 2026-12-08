@@ -1,0 +1,198 @@
+# ============================================================
+# CROSS-CUTTING RULE: Domain errors
+# ============================================================
+# Applies to: domain and kernel code of every module of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.3, §4.1, §4.5; _cross_target
+# contracts/error-code-registry.toml and contracts/uniffi-contract.toml [errors].
+# One result type, one error shape per layer, one stable code per failure: Kotlin never invents
+# a code, and a domain error never names a rule the Rust core owns.
+
+[metadata]
+rule_id = "domain-errors"
+category = "error-handling"
+severity = "error"
+applies_to = ["domain", "kernel", "shared_contracts"]
+version = "1.0.0"
+
+[rule]
+name = "Domain errors are sealed, carry a registry code, and never replace Outcome"
+description = """
+Every domain failure is a variant of the module's `sealed class {Module}Error(val code: ErrorCode)`
+or an entry of the kernel's `KernelError`. Every technical contract returns
+`Outcome<T, PortError>` with the kernel's seven port variants. The bridge's `CoreError` has one
+variant per distinct rust-sdk `{Object}Error` variant, its named payload kept, and one extra
+`Incompatible` for the API-version check. `Outcome<T, E>` is the one result type: no layer
+throws for an expected failure, and no error carries a user-facing message. The `code` comes
+from the generated `ErrorCodes`; a code is never minted in Kotlin.
+"""
+
+# ============================================================
+# THE ONE RESULT TYPE
+# ============================================================
+
+[outcome]
+home = ":sdk:kernel, models/types/results (kernel-only category)"
+shape = "sealed interface Outcome<out T, out E> { data class Ok<T>(val value: T); data class Err<E>(val error: E) }"
+aliases = "SdkResult<T> = Outcome<T, SdkError> (shared/common/api); no other result type exists"
+rules = [
+  "domain: Outcome<T, {Module}Error>",
+  "technical contracts: Outcome<T, PortError>",
+  "application: Outcome<T, ApplicationError>",
+  "api: SdkResult<T> (= Outcome<T, SdkError>)",
+]
+no_exceptions = "an expected failure is an Err, never a throw; a programmer error may throw, and CancellationException is always rethrown"
+map = "top-level Outcome extensions map, mapErr, andThen, getOrElse and onErr are the five combinators; no `getOrThrow` in production code"
+
+# ============================================================
+# THE KERNEL ERRORS
+# ============================================================
+
+[kernel]
+project = ":sdk:kernel"
+KernelError = "sealed class KernelError(val code: ErrorCode): contract misuse, a missing constant projection, an invalid kernel value"
+PortError = """
+sealed class PortError(val code: ErrorCode): NotFound(code), Conflict(code), Unavailable,
+Denied, Unsupported, Interrupted, TimedOut; the adapter sets the registry code on NotFound and
+Conflict
+"""
+port_rule = "every technical contract of every module and of shared/gate returns PortError; rust-backend's RepositoryError renamed and widened for device ports (D3)"
+port_mapping = "UniffiDeviceControllerAdapter maps port failures to the host-returnable KioskControllerError variants Denied, Unsupported and Interrupted; Rust owns TimedOut and Unexpected (product/contracts/callback-interfaces.toml [device_controller.errors])"
+no_business_rule = "a PortError says the device could not do it; it never says the product forbids it"
+
+# ============================================================
+# THE BRIDGE ERROR (shared/core/domain)
+# ============================================================
+
+[core_error]
+home = ":sdk:shared:core:domain, errors/CoreError.kt"
+shape = "sealed class CoreError(val code: ErrorCode)"
+variants = [
+  "Validation(code, field)",
+  "NotFound(code)",
+  "Conflict(code)",
+  "Unauthenticated(code)",
+  "CodeRefused(code)",
+  "Unavailable(code)",
+  "PolicyBlocked(code, reason)",
+  "BudgetExhausted(code)",
+  "ConsentRequired(code, purpose)",
+  "UpdateRequired(code, minAppVersion)",
+  "ProtocolMismatch(code, minAppVersion)",
+  "Rejected(code)",
+  "ShutDown(code)",
+  "Reentrant(code)",
+  "Internal(code)",
+  "InvalidConfig(code, field)",
+  "StoreLocked(code)",
+  "StoreSchemaTooNew(code)",
+  "Incompatible(code)",
+]
+source = "one variant per distinct rust-sdk {Object}Error variant, named payload kept; the root object adds InvalidConfig, StoreLocked, StoreSchemaTooNew; Incompatible is the bridge's own SDK_API_MISMATCH"
+Rejected = "a backend rejection no closer variant names, its registry code verbatim (LOAN_LIMIT_REACHED, INVALID_LOAN_TRANSITION, IDEMPOTENCY_CONFLICT, RATE_LIMITED, ...); :sdk:shared:core:application projects CoreError -> CoreFailure via toCoreFailure(), and the api mapper splits CoreFailure.Rejected by code without importing *:domain (error-propagation.toml, S-68)"
+no_message = "no variant carries a human message: the host renders error_{code_lower}"
+new_variant = "a variant rust-sdk adds joins here before any mapper handles it, so every CoreError has a source and every SdkError subtype a landing place"
+
+# ============================================================
+# THE MODULE ERRORS
+# ============================================================
+
+[module_errors]
+shape = "sealed class {Module}Error(val code: ErrorCode): business variants only"
+examples = [
+  "kiosk: PasswordFieldRefused(field) (VALIDATION_FAILED), TargetMissing (DEVICE_UNAVAILABLE)",
+  "entry: PermissionMissing(kind) (PERMISSION_REQUIRED), HostConflict(packageName) (CONFLICTING_HOST)",
+  "lending: RunNotActive(runId) (RUN_NOT_FOUND), ApprovalNotPending(approvalId) (RENEWAL_REQUEST_ALREADY_DECIDED)",
+  "members: SignInRejected(reason) (UNAUTHENTICATED), PlanLimitReached (LOAN_LIMIT_REACHED)",
+]
+code_rule = "each variant takes its code from ErrorCodes (the registry entry of the same meaning), never a string literal"
+closed_rule = "an error hierarchy is closed within a MAJOR: a new failure variant is additive internal change unless it crosses the public API (D17)"
+no_platform = "a domain error never holds a Throwable, an Android type or another layer's error"
+
+# ============================================================
+# WHAT IS NOT A DOMAIN ERROR
+# ============================================================
+
+[not_domain_errors]
+policy = "a refusal the Rust core decided (a blocked action, a budget, a consent refusal) is a CoreError or a AgentEvent, never a Kotlin domain error"
+persistence = "there is no repository error: the core owns the store"
+network = "there is no network error: the core owns sync"
+programmer = "an IllegalStateException or IllegalArgumentException is for a broken invariant, not for a user or a device condition"
+validation = "command validation is ValidationError in the application layer (application-errors.toml)"
+cancellation = "CancellationException is never wrapped: it propagates so the coroutine machinery works"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ sealed class DeviceError(val message: String) : Exception()
+❌ return Err(DeviceError("could not read the screen"))
+❌ if (code == "PERMISSION_REQUIRED") { ... }
+❌ throw IllegalStateException("approval expired")   // an expected failure
+"""
+
+good = """
+✅ /** The kiosk module's business failures. */
+✅ sealed class DeviceError(val code: ErrorCode) {
+✅     /** The core named a password/PIN node; the guard refuses. */
+✅     data class PasswordFieldRefused(val field: String) : DeviceError(ErrorCodes.VALIDATION_FAILED)
+✅     /** The target node is not editable or enabled. */
+✅     data class NodeNotEditable(val nodeId: NodeId) : DeviceError(ErrorCodes.VALIDATION_FAILED)
+✅ }
+
+✅ fun readScreen(): Outcome<ScreenTree, PortError> =
+✅     runCatching { Outcome.Ok(reader.read()) }.getOrElse { e ->
+✅         if (e is CancellationException) throw e
+✅         Outcome.Err(PortError.Interrupted)
+✅     }
+"""
+
+[examples.error_shape]
+code = """
+// android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/
+//   errors/DeviceError.kt
+/*
+# DeviceError
+Business failures of the kiosk module.
+
+## Provides
+The closed error hierarchy of the device domain, each variant carrying its registry code.
+
+## Architecture Layer: domain
+## Bounded Context: kiosk
+## Gradle Project: :sdk:kiosk:domain
+*/
+package {project_package}.sdk.kiosk.domain.errors
+
+sealed class DeviceError(val code: ErrorCode) {
+    /** The core named a password, PIN or OTP field; the text-entry guard refuses. */
+    data class PasswordFieldRefused(val field: String) : DeviceError(ErrorCodes.VALIDATION_FAILED)
+
+    /** The target node is not editable or enabled. */
+    data class NodeNotEditable(val nodeId: NodeId) : DeviceError(ErrorCodes.VALIDATION_FAILED)
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every domain failure a variant of a sealed class carrying a registry code?
+✅ Do technical contracts return Outcome<T, PortError> and nothing else?
+✅ Does CoreError have one variant per rust-sdk {Object}Error variant, with its payload?
+✅ Is every code read from ErrorCodes, never typed as a string?
+✅ Is there no message, Throwable or Android type in a domain error?
+✅ Is an expected failure an Err, with CancellationException rethrown?
+✅ Is a policy, budget or consent refusal left to the core, not re-implemented in Kotlin?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]

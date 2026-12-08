@@ -1,0 +1,395 @@
+# ============================================================
+# TYPE SYSTEM: NEWTYPE
+# ============================================================
+# Wrap every primitive a public API would otherwise expose. The rule is the
+# source model's unchanged in substance, adapted to the sdk's ids, measured
+# quantities and secret types.
+
+[metadata]
+rule_id = "newtype-pattern"
+category = "type-system"
+severity = "error"
+applies_to = "sdk/crates/**/domain/ (every public type, id and measured quantity)"
+version = "1.0.0"
+description = "Using the newtype pattern for type safety and device-domain modelling"
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+]
+
+[rule]
+name = "Newtype Pattern"
+description = """
+Wrap all primitives in domain types: never put a bare String, i64, u32, [u8; 16] or an
+external id type in a public API. A newtype gives compile-time safety, expresses domain
+meaning and costs nothing at run time. Domain newtypes use std/core only, plus shared_kernel_domain
+types; the [api] newtypes (ElementId, Confidence, ScreenFingerprint, Redacted) are imported and
+never mirrored. Identifier newtypes are {Name}Id([u8; 16]) with from_bytes/as_bytes and are
+minted through the kernel IdFactory; formatting and parsing go through shared_id_application in
+presentation, shared_id_domain in application, and shared_id_infrastructure ONLY in infrastructure
+and the composition root.
+"""
+
+[core_principles]
+wrap_primitives = """
+Wrap every primitive; the only exception is an [api] or kernel type, which is imported.
+"""
+type_safety = "The newtype makes two same-shaped values impossible to swap at compile time"
+domain_semantics = "The name states the domain concept, not the storage representation"
+zero_cost_abstraction = "A newtype over [u8; 16] or u32 has the same layout and no allocation"
+std_only_in_domain = """
+A domain newtype uses std/core only, plus shared_kernel_domain types. No uuid, chrono, serde,
+rust_decimal or owner crate inside a domain newtype: error handling takes thiserror, nothing
+else.
+"""
+identifier_shape = """
+Identifiers are pub struct {Name}Id([u8; 16]) with from_bytes([u8; 16]) -> Self and
+as_bytes(&self) -> &[u8; 16]. New ids come from shared_kernel_domain::IdFactory; string
+formatting/parsing goes through shared_id_application (presentation), shared_id_domain (application),
+and shared_id_infrastructure ONLY in infrastructure and the composition root.
+"""
+
+# ============================================================
+# WHAT A NEWTYPE IS
+# ============================================================
+[what_is_newtype]
+definition = """
+Newtype pattern = a new type wrapping a single value.
+
+pub struct GoalText(String);            // a bounded string
+pub struct RouteId([u8; 16]);           // an identifier: 16 raw bytes, std only
+pub struct DurationMillis(u32);         // a measured quantity
+pub struct SampleRate(u32);             // a measured rate
+
+Benefits:
+✅ Type safety - GoalText and UntrustedText cannot be mixed up
+✅ Domain semantics - the code states the concept
+✅ Encapsulation - the constructor can enforce a bound
+✅ Zero runtime cost - it compiles to the wrapped type
+"""
+
+single_field_only = """
+A newtype wraps exactly ONE field. More than one field is a struct, not a newtype:
+
+✅ pub struct RunId([u8; 16]);
+✅ pub struct GoalText(String);
+❌ pub struct CirculationRun { id: RunId, goal: GoalText }   // a struct: fine, but not a newtype
+"""
+
+# ============================================================
+# WHAT TO WRAP
+# ============================================================
+[when_to_use_newtype]
+always_wrap = """
+ALWAYS wrap these primitives:
+
+✅ ids: RunId, StepId, RouteId, UploadId, LendingItemId, TransactionId (wrap [u8; 16])
+✅ money: shared_kernel_domain::Money (integer minor units + currency)
+✅ time: shared_kernel_domain::Timestamp (unix millis), read from Clock
+✅ bounded text: GoalText, OutlineLine, UntrustedText ([api]), NoticeVersion
+✅ measured quantities: DurationMillis, ByteSize, SampleRate
+✅ device keys and credentials: NotificationKey, DeviceToken (secret-bearing)
+✅ enums for finite sets: RunStatus, PolicyVerdict, ConnectivityState
+
+❌ NEVER use a primitive in a public API:
+❌ fn start_run(loan_id: [u8; 16])        // which id is this?
+❌ fn budget_ms() -> u32                  // millis of what?
+❌ fn notification_key() -> String         // may carry the sender's number
+"""
+
+# ============================================================
+# IDENTIFIERS
+# ============================================================
+[identifiers]
+shape = """
+// crates/catalogue/domain/src/models/types/identifiers/route_id.rs
+/// Identity of a Route aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RouteId([u8; 16]);
+
+impl RouteId {
+    /// Wraps bytes produced by an IdFactory or read back from storage.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrows the raw bytes for persistence and formatting helpers.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+"""
+
+minting = """
+// Minting: ONE generic contract in the kernel, one implementation in the sdk.
+// ../contracts/crates/shared/kernel/domain/src/interfaces/technical_factories/id_factory.rs
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+
+// crates/shared/id/infrastructure/src/lib.rs: the only crate that owns uuid
+pub struct UuidIdFactory;
+
+impl shared_kernel_domain::IdFactory for UuidIdFactory {
+    fn new_id(&self) -> [u8; 16] {
+        *uuid::Uuid::new_v4().as_bytes()
+    }
+}
+
+// Application code mints through the contract; the newtype never generates:
+let route_id = RouteId::from_bytes(self.ids.new_id());
+
+❌ No generate(), no new(uuid), no as_uuid(), no value() -> Uuid on an identifier.
+"""
+
+no_deref = """
+❌ Never implement Deref/DerefMut on an identifier:
+
+impl std::ops::Deref for RouteId {
+    type Target = [u8; 16];
+    fn deref(&self) -> &Self::Target { &self.0 }    // ❌ erases the type at every call site
+}
+
+✅ from_bytes/as_bytes, plus the specific accessor the caller needs. A Deref lets a RouteId
+flow into a function that takes raw bytes, which defeats the whole point of the newtype.
+"""
+
+formatting = """
+String format and parse happen OUTSIDE the domain: through shared_id_application in presentation,
+shared_id_domain in application, and shared_id_infrastructure ONLY in infrastructure and the
+composition root:
+
+// application or presentation
+let text = shared_id_domain::to_hyphenated(route_id.as_bytes());   // "550e8400-..." (application)
+let bytes = shared_id_application::parse(&raw).map_err(|_| ValidationError::new("route_id", "invalid id"))?;
+let route_id = RouteId::from_bytes(bytes);
+
+A UniFFI record carries an sdk-owned id as a hyphenated String field, parsed in into_dto and
+formatted on the way out; no sdk-owned id is a UniFFI custom type (only the kernel ids are).
+"""
+
+# ============================================================
+# MEASURED QUANTITIES
+# ============================================================
+[measured_quantities]
+rule = """
+A number with a unit is a newtype whose name states the unit. The three the sdk adds:
+
+| Type            | Wraps | Bound / meaning                                       |
+|-----------------|-------|-------------------------------------------------------|
+| DurationMillis  | u32   | a duration in milliseconds; 0 means "no wait" only where stated |
+| ByteSize        | usize | a byte count used for caps (bounded before it is stored) |
+| SampleRate      | u32   | audio samples per second; 16_000 for captured PCM      |
+"""
+
+example = """
+// crates/receipts/domain/src/models/types/primitives/sample_rate.rs
+/// Audio samples per second. The sdk captures 16 kHz mono PCM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SampleRate(u32);
+
+impl SampleRate {
+    /// The one capture rate of the sdk.
+    pub const CAPTURE_16K: Self = Self(16_000);
+
+    /// Wraps a rate; rejects zero.
+    pub fn new(hz: u32) -> Result<Self, SampleRateError> {
+        if hz == 0 {
+            return Err(SampleRateError::ZeroSampleRate);
+        }
+        Ok(Self(hz))
+    }
+
+    /// The rate in hertz.
+    pub fn hz(&self) -> u32 { self.0 }
+}
+
+// DurationMillis and ByteSize follow the same shape; ByteSize::new rejects a value that
+// would overflow the i64 the store uses.
+"""
+
+not_money = """
+❌ A local Money newtype: Money is the kernel's (integer minor units + Currency), imported.
+❌ A local Confidence: Confidence(u16) per mille is [api], imported.
+❌ A local Bounds: Bounds (integer px) is [api], imported.
+"""
+
+# ============================================================
+# SECRET AND REDACTED
+# ============================================================
+[secret_and_redacted]
+secret = """
+Secret<T> is the shared-secrets-infrastructure owner type (tier 3, zeroize wrapper), used only in
+infrastructure where a credential or key is held: DatabaseConfig.key: Secret<[u8; 32]>,
+SqliteDeviceTokenRepository's token as Secret<String>, and the HTTPS client (the WebSocket client
+delegates to it).
+It zeroizes on drop and exposes the value only through Secret::expose. The `T: Zeroize` bound is
+on the struct, the inherent impl and the `Drop` impl (E0367), and a hand-written `Clone` exists only
+for `T: Zeroize + Clone` so a cloned credential is zeroized in its turn.
+
+pub struct Secret<T: Zeroize>(T);
+
+❌ Never put Secret<T> in a domain type: domain may not import the owner.
+✅ Domain's DeviceToken is a plain newtype with a hand-written redacting Debug and no Display;
+   infrastructure wraps it in Secret<String> built from its as_str() accessor; String: Zeroize,
+   so no foreign Zeroize impl is needed.
+"""
+
+redacted = """
+Redacted<T> is [api] (shared-api-domain): a log-facing wrapper that prints <redacted> and never
+the value. It is used for screen text, typed text, phone numbers, names and amounts wherever a
+log line or an event field would otherwise carry one.
+
+❌ tracing::info!(text = %screen_text, "read screen");        // leaks user text
+✅ tracing::info!(text = %Redacted::new(screen_text), "read screen");
+"""
+
+redacting_debug = """
+A PII-bearing newtype writes its own Debug by hand:
+
+impl std::fmt::Debug for DeviceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceToken(<redacted>)")
+    }
+}
+
+The same pattern applies to NotificationKey (an Android key embeds the posting app's tag,
+which may carry a sender's number) and to PhoneNumber where it is not already [api].
+"""
+
+# ============================================================
+# PARSING AND DERIVES
+# ============================================================
+[from_str]
+rule = """
+FromStr is implemented in the domain ONLY where parsing is total: every input either produces
+a valid value or is rejected by the type's own constructor, with no external format helper.
+
+✅ GoalText: trim, bound the length, reject empty - total, std only.
+✅ OutlineLine: the same shape.
+❌ RouteId: parsing needs the uuid format from shared_id_application (presentation),
+   shared_id_domain (application) or shared_id_infrastructure (infrastructure), never in domain.
+❌ LanguageTag: BCP-47 syntax is checked in the kernel's constructor; the domain imports it.
+"""
+
+example = """
+impl std::str::FromStr for GoalText {
+    type Err = GoalTextError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+"""
+
+derives = """
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]     // ids, measured quantities
+#[derive(Debug, Clone, PartialEq, Eq)]                  // owned strings, value objects
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]  // ordered quantities
+
+Debug     - always (hand-written where the value is PII)
+Clone     - usually
+Copy      - only if the inner type is Copy
+PartialEq/Eq, Hash, PartialOrd/Ord - as the type needs, no more
+❌ No Serialize/Deserialize on a domain newtype: serialization happens ONLY in infrastructure (shared_serialization_infrastructure) or shared-cabi-presentation (shared_serialization_presentation) — never domain or application (S-65).
+"""
+
+# ============================================================
+# ANTI-PATTERNS
+# ============================================================
+[anti_patterns]
+primitives_in_api = """
+❌ pub struct CirculationRun { pub loan_id: [u8; 16], pub budget_ms: u32 }
+✅ pub struct CirculationRun { loan_id: LoanId, budget: StepBudget }
+"""
+
+public_field = """
+❌ pub struct GoalText(pub String);     // a caller can bypass the bound
+✅ pub struct GoalText(String);          // private field, constructor enforces the bound
+"""
+
+generating_in_domain = """
+❌ impl RouteId { pub fn generate() -> Self { Self(Uuid::new_v4().into_bytes()) } }
+✅ RouteId::from_bytes(self.ids.new_id()) in the handler, through the kernel IdFactory.
+"""
+
+deref = """
+❌ impl std::ops::Deref for RunId { type Target = [u8; 16]; /* ... */ }
+✅ from_bytes / as_bytes; a caller that needs bytes says so.
+"""
+
+mirrored_api_type = """
+❌ pub struct Confidence(u16);           // [api] type duplicated
+✅ use shared_api_domain::Confidence;
+"""
+
+# ============================================================
+# CHECK AND EXAMPLES
+# ============================================================
+[quick_check]
+check = """
+✅ Is every primitive in a public API wrapped (or an imported [api]/kernel type)?
+✅ Is each identifier {Name}Id([u8; 16]) with from_bytes/as_bytes only?
+✅ Are ids minted through shared_kernel_domain::IdFactory (no generate(), no uuid in domain)?
+✅ Is the wrapped field private, with a constructor that enforces the bound?
+✅ Are DurationMillis, ByteSize and SampleRate used instead of bare numbers?
+✅ Is Secret<T> confined to infrastructure, and Redacted<T> used on log-facing values?
+✅ Is Deref absent from every identifier?
+✅ Is FromStr implemented only where parsing is total and std-only?
+✅ Is the domain still std/core + thiserror + shared_kernel_domain, with no serde and no owner crate?
+"""
+
+[examples]
+correct = """
+✅ crates/catalogue/domain/src/models/types/identifiers/route_id.rs
+   pub struct RouteId([u8; 16]);
+   impl RouteId {
+       pub fn from_bytes(bytes: [u8; 16]) -> Self { Self(bytes) }
+       pub fn as_bytes(&self) -> &[u8; 16] { &self.0 }
+   }
+
+✅ Minted through the kernel in the handler:
+   let route_id = RouteId::from_bytes(self.ids.new_id());
+
+✅ Formatted in the presentation record:
+   route_id: shared_id_application::to_hyphenated(route.id().as_bytes()),
+
+✅ A measured quantity with a bound:
+   pub struct ByteSize(usize);
+   impl ByteSize {
+       pub fn new(bytes: usize) -> Result<Self, StorageError> {
+           if bytes > i64::MAX as usize { return Err(StorageError::SizeOverflow); }
+           Ok(Self(bytes))
+       }
+       pub fn bytes(&self) -> usize { self.0 }
+   }
+
+✅ A secret in infrastructure only:
+   pub struct DatabaseConfig { pub path: PathBuf, pub key: Secret<[u8; 32]> }
+"""
+
+wrong = """
+❌ fn start_run(loan_id: [u8; 16], goal: String)          // primitives in a public API
+❌ pub struct GoalText(pub String);                        // public field, no bound
+❌ impl RouteId { pub fn generate() -> Self { .. } }        // minting inside the type
+❌ pub struct CirculationRun { id: uuid::Uuid }                   // external id type in domain
+❌ impl std::ops::Deref for RouteId { .. }                  // type erasure
+❌ pub struct Confidence(u16);                              // [api] type mirrored
+❌ pub struct ApiKey(String);                               // a credential in a domain type
+❌ impl FromStr for RouteId { fn from_str(..) { uuid::Uuid::parse_str(..) } }  // not total
+"""
+
+[local_notes]
+sdk_use = """
+The source model's newtype rule is unchanged in substance. The sdk adds the three measured
+quantities (DurationMillis, ByteSize, SampleRate), the two special wrappers (Secret<T> confined
+to infrastructure, Redacted<T> from shared-api-domain), and the no-Deref rule for identifiers.
+Ids are minted through the kernel IdFactory; formatting and parsing stay outside domain — through
+shared_id_application in presentation, shared_id_domain in application, and shared_id_infrastructure
+ONLY in infrastructure and the composition root — so the domain keeps std/core + thiserror + shared_kernel_domain only. The
+[api] primitives (ElementId, Confidence, ScreenFingerprint, UntrustedText, Bounds) are imported
+and never mirrored.
+"""

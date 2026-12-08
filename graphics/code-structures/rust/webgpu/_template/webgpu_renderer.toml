@@ -1,0 +1,1187 @@
+# ============================================================
+# WebGpuRenderer Code Structure
+# ============================================================
+# WebGpuRenderer: the Renderer impl, the device and canvas configuration and the pipeline table.
+# Source: stack/_blueprints/graphics.md section 13.1;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "webgpu"
+layer = "renderer"
+description = """
+WebGpuRenderer: the Renderer impl, the device and canvas configuration and the pipeline table.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "struct"
+file_pattern = "crates/webgpu/infrastructure/src/render/{mod,webgpu_renderer,device,canvas,pipelines,passes}.rs"
+primary_export = "WebGpuRenderer"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/renderer/_template/webgpu/"
+use_comment_structure = true
+elements = ["module", "struct", "impl"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §13.1"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/web/webgpu-renderer.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/render-contract.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/webgpu/infrastructure/src/render/webgpu_renderer.rs
+/// The WebGPU implementation of the Renderer port: one device in the dedicated worker, its optional
+/// presentation canvas, the per-kind pipelines, the frame's buffers, the readback staging buffers
+/// and the device's watched loss.
+pub struct WebGpuRenderer {
+    device: web_sys::GpuDevice,
+    canvas: Option<Canvas>,
+    caps: RendererCaps,
+    pipelines: Pipelines,
+    buffers: FrameBuffers,
+    readbacks: Readbacks,
+    stats: FrameStats,
+    lost: DeviceLoss,
+}
+
+impl WebGpuRenderer {
+    /// Requests the worker's adapter and device, watches device.lost before anything else uses the
+    /// device (DeviceLoss::watch, with the worker's `on_device_lost` callback), and configures the
+    /// transferred canvas only when the worker presents: headless compute passes None and needs no
+    /// OffscreenCanvas. Each pipeline is created when a ResourceDelta first names its kind.
+    pub async fn new(
+        canvas: Option<web_sys::OffscreenCanvas>,
+        on_device_lost: Option<js_sys::Function>,
+    ) -> Result<Self, WebGpuError> {
+        // Uses web_sys::wasm_bindgen::JsCast::dyn_into (never direct wasm-bindgen) and
+        // wasm_bindgen_futures::JsFuture (via Into) on typed web-sys >= 0.3.97 / 0.3.106 promises.
+        let gpu = worker_gpu()?;
+        let adapter = Into::<wasm_bindgen_futures::JsFuture<_>>::into(gpu.request_adapter())
+            .await
+            .map_err(|_| WebGpuError::Adapter)?
+            .into_option()
+            .ok_or(WebGpuError::Adapter)?;
+        let device = Into::<wasm_bindgen_futures::JsFuture<_>>::into(adapter.request_device())
+            .await
+            .map_err(|_| WebGpuError::Device)?;
+        let lost = DeviceLoss::watch(&device, on_device_lost);
+        let canvas = match canvas {
+            Some(canvas) => Some(Canvas::configure(&gpu, &device, canvas)?),
+            None => None,
+        };
+        let caps = device_caps(&device);
+        Ok(Self {
+            device,
+            canvas,
+            caps,
+            pipelines: Pipelines::default(),
+            buffers: FrameBuffers::default(),
+            readbacks: Readbacks::default(),
+            stats: FrameStats::default(),
+            lost,
+        })
+    }
+
+    /// The one encoding entry of render and compute: checks the work against the device's caps
+    /// (WorkList::check), the draws against the work (DrawList::check) and every declared buffer
+    /// against the one held for it (FrameBuffers::check_declared) before anything is written or
+    /// recorded, writes the frame's buffers, then records into one encoder the copies the uploads
+    /// staged, every compute pass (each job's zero-fills first), the render pass when there is a
+    /// target, and the readback copies; submits once, and only then retires the staged copies'
+    /// sources and the changes the uploads since the last submit wrote, publishes the readbacks and
+    /// starts their maps.
+    fn encode(
+        &mut self,
+        work: &WorkList,
+        draw: Option<(&DrawList, &RenderTarget)>,
+    ) -> Result<(), WebGpuError> {
+        work.check(self.caps).map_err(|_| WebGpuError::Work)?;
+        if let Some((list, _)) = draw {
+            list.check(work).map_err(|_| WebGpuError::Work)?;
+        }
+        self.buffers.check_declared(work)?;
+        self.buffers.write_frame(&self.device, work, draw.map(|(list, _)| list))?;
+        let encoder = self.device.create_command_encoder();
+        // A replaced buffer's kept bytes, then the writes after it, before any pass reads it.
+        self.buffers.record_staged(&encoder)?;
+        self.pipelines.encode_compute(&self.device, &encoder, work, &self.buffers)?;
+        if let Some((list, target)) = draw {
+            let first_slot = work.jobs.len();
+            let (device, buffers) = (&self.device, &self.buffers);
+            self.pipelines.encode_render(device, &encoder, list, target, buffers, first_slot)?;
+        }
+        // Staged, not published: an error before the submit destroys them, so a readback whose
+        // copy never ran is never mapped.
+        let staged = self.readbacks.copy(&self.device, &encoder, work, &self.buffers)?;
+        self.device.queue().submit(&[encoder.finish()]);
+        self.buffers.retire_staged();
+        self.readbacks.publish(staged);
+        Ok(())
+    }
+}
+
+impl Renderer for WebGpuRenderer {
+    type Error = WebGpuError;
+
+    fn capabilities(&self) -> RendererCaps { self.caps }
+
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error> {
+        let canvas = self.canvas.as_mut().ok_or(WebGpuError::Canvas)?;
+        canvas.resize(&self.device, size)
+    }
+
+    fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error> {
+        let format = self.canvas.as_ref().map(Canvas::format);
+        for kind in delta.pipelines {
+            self.pipelines.create(&self.device, *kind, format)?;
+        }
+        self.buffers.upload(&self.device, delta.buffers)?;
+        for change in delta.textures {
+            self.buffers.write_texture(&self.device, change)?;
+        }
+        Ok(())
+    }
+
+    fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
+        // A loss is terminal: every frame after it reports it, idle or not.
+        if self.lost.happened() { return Ok(FrameStatus::DeviceLost); }
+        if frame.idle { return Ok(FrameStatus::Skipped); }
+        let canvas = self.canvas.as_ref().ok_or(WebGpuError::Canvas)?;
+        let Some(target) = canvas.target()? else { return Ok(FrameStatus::Skipped) };
+        // Presented only once the frame's compute passes and draws are encoded and submitted.
+        self.encode(frame.work, Some((frame.draw_list, &target)))?;
+        Ok(FrameStatus::Presented)
+    }
+
+    fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error> {
+        if self.lost.happened() { return Err(WebGpuError::DeviceLost); }
+        self.encode(work, None)
+    }
+
+    fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.readbacks.poll(id)
+    }
+
+    fn frame_stats(&self) -> FrameStats { self.stats }
+}
+'''
+
+supporting_types_example = '''
+/*
+# WebGPU renderer support types
+The owners WebGpuRenderer delegates to beside its device: Canvas, the optional transferred
+OffscreenCanvas with its context and MSAA target; Pipelines, the per-kind pipeline table and its
+encode steps; FrameBuffers, the delta's buffers (with the usage each was created with) and textures
+and the frame's vertex, index and uniform buffers; Readbacks, the MAP_READ staging buffers polled
+without blocking; DeviceLoss, the device.lost watch; and WebGpuError, the renderer's own failure
+enum. They stay in the webgpu crate; no web-sys handle appears outside it.
+
+Architecture Layer: infrastructure
+Bounded Context: webgpu
+
+Properties:
+- `Canvas`: the canvas, its context, the sRGB view format and the 4x MSAA texture sized to it; only
+  a presenting renderer has one
+- `RenderTarget`: one frame's MSAA texture, the canvas view it resolves into and their size
+- `Pipelines`: one render or compute pipeline per PipelineKind, created from a delta
+- `FrameBuffers`: every BufferId's buffer with its size and the logical usage its upload declared,
+  the texture table with each texture's view, the Composite sampler, the frame's draw and uniform
+  data, the copies the uploads staged for the next frame's encoder and the buffer changes written
+  since the last submit
+- `Readbacks`: the published staging buffer of each outstanding readback, oldest first
+- `DeviceLoss`: the device.lost watch registered at device creation and its terminal state
+- `WebGpuError`: an adapter, device, canvas, pipeline, buffer, readback, rejected work or
+  device-loss failure kind
+
+Invariants:
+One encoder and one submit per frame; the compute passes come before the render pass; a frame is
+Presented only after its draws are encoded; a work or draw list that fails its check, or declares a
+buffer the held one does not match in size or logical usage, writes and records nothing; a missing
+pipeline or buffer is an error, never a silent skip; a buffer is reused only when its size equals
+the declaration and its logical usage covers it, and a replacement starts from the old bytes the
+new size covers, copied in the next frame's encoder before its passes with the writes after it, its
+old buffer kept until that submit; a delta delivered again after a skipped frame writes only the
+changes appended since the last submit; a job of no workgroups records only its zero-fills; a
+readback is
+published only after its encoder was submitted, returns None until its map resolves, never blocks,
+and a failed map is reported once, its staging buffer destroyed; a lost device stays lost.
+
+Thread Safety:
+Not Send: the renderer runs only in the dedicated worker's one thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+// graphics/crates/webgpu/infrastructure/src/render/canvas.rs
+// The web-sys texture types this file names.
+type GpuTextureDescriptor = web_sys::GpuTextureDescriptor;
+type GpuTextureViewDescriptor = web_sys::GpuTextureViewDescriptor;
+type GpuTextureFormat = web_sys::GpuTextureFormat;
+
+/// The colour attachment's sample count: 4x MSAA, resolved in the render pass.
+pub(crate) const MSAA_SAMPLES: u32 = 4;
+
+/// The transferred OffscreenCanvas, its WebGPU context, the sRGB view format the pipelines target
+/// and the MSAA texture sized to the canvas.
+pub struct Canvas {
+    canvas: web_sys::OffscreenCanvas,
+    context: web_sys::GpuCanvasContext,
+    format: web_sys::GpuTextureFormat,
+    msaa: Option<web_sys::GpuTexture>,
+}
+
+/// One frame's colour target: the MSAA texture drawn into, the canvas view it resolves into, and
+/// their size in physical pixels, the bounds every draw's scissor is set within.
+pub struct RenderTarget {
+    pub(crate) samples: web_sys::GpuTexture,
+    pub(crate) resolve: web_sys::GpuTextureView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl Canvas {
+    /// Configures the canvas with the preferred format, an sRGB view format and premultiplied
+    /// alpha, at its current size.
+    pub fn configure(
+        gpu: &web_sys::Gpu,
+        device: &web_sys::GpuDevice,
+        canvas: web_sys::OffscreenCanvas,
+    ) -> Result<Self, WebGpuError> {
+        let raw_context = canvas
+            .get_context("webgpu")
+            .map_err(|_| WebGpuError::Canvas)?
+            .ok_or(WebGpuError::Canvas)?;
+        let context = raw_context
+            .dyn_into::<web_sys::GpuCanvasContext>()
+            .map_err(|_| WebGpuError::Canvas)?;
+        let preferred = gpu.get_preferred_canvas_format();
+        let (format, name) = if preferred == GpuTextureFormat::Bgra8unorm {
+            (GpuTextureFormat::Bgra8unormSrgb, "bgra8unorm-srgb")
+        } else {
+            (GpuTextureFormat::Rgba8unormSrgb, "rgba8unorm-srgb")
+        };
+        let srgb_view: js_sys::JsString = name.into();
+        let config = web_sys::GpuCanvasConfiguration::new(device, preferred);
+        config.set_alpha_mode(web_sys::GpuCanvasAlphaMode::Premultiplied);
+        config.set_view_formats(&[srgb_view]);
+        context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
+        let size = SurfaceSize { width: canvas.width(), height: canvas.height(), rotation: 0 };
+        let mut configured = Self { canvas, context, format, msaa: None };
+        configured.resize(device, size)?;
+        Ok(configured)
+    }
+
+    /// The sRGB format the colour attachment and every render pipeline use.
+    pub fn format(&self) -> web_sys::GpuTextureFormat {
+        self.format
+    }
+
+    /// Resizes the canvas's drawing buffer to the host's physical pixels and recreates the MSAA
+    /// texture at that size; a zero-sized surface keeps no MSAA texture.
+    pub fn resize(
+        &mut self,
+        device: &web_sys::GpuDevice,
+        size: SurfaceSize,
+    ) -> Result<(), WebGpuError> {
+        self.canvas.set_width(size.width);
+        self.canvas.set_height(size.height);
+        if let Some(previous) = self.msaa.take() {
+            previous.destroy();
+        }
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+        let extent: [js_sys::Number; 2] = [size.width.into(), size.height.into()];
+        let usage = web_sys::gpu_texture_usage::RENDER_ATTACHMENT;
+        let descriptor = GpuTextureDescriptor::new(self.format, &extent, usage);
+        descriptor.set_sample_count(MSAA_SAMPLES);
+        self.msaa = Some(device.create_texture(&descriptor).map_err(|_| WebGpuError::Canvas)?);
+        Ok(())
+    }
+
+    /// This frame's target, or None while the canvas has no pixels.
+    pub fn target(&self) -> Result<Option<RenderTarget>, WebGpuError> {
+        let Some(samples) = &self.msaa else { return Ok(None) };
+        let texture = self.context.get_current_texture().map_err(|_| WebGpuError::Canvas)?;
+        let view = GpuTextureViewDescriptor::new();
+        view.set_format(self.format);
+        let resolve = texture.create_view_with_descriptor(&view).map_err(|_| WebGpuError::Canvas)?;
+        let (width, height) = (self.canvas.width(), self.canvas.height());
+        Ok(Some(RenderTarget { samples: samples.clone(), resolve, width, height }))
+    }
+}
+
+// graphics/crates/webgpu/infrastructure/src/render/pipelines.rs
+// The web-sys pipeline and pass types this file names.
+type GpuShaderModuleDescriptor = web_sys::GpuShaderModuleDescriptor;
+type GpuVertexAttribute = web_sys::GpuVertexAttribute;
+type GpuVertexFormat = web_sys::GpuVertexFormat;
+type GpuVertexBufferLayout = web_sys::GpuVertexBufferLayout;
+type GpuVertexState = web_sys::GpuVertexState;
+type GpuBlendComponent = web_sys::GpuBlendComponent;
+type GpuBlendFactor = web_sys::GpuBlendFactor;
+type GpuBlendState = web_sys::GpuBlendState;
+type GpuColorTargetState = web_sys::GpuColorTargetState;
+type GpuFragmentState = web_sys::GpuFragmentState;
+type GpuMultisampleState = web_sys::GpuMultisampleState;
+type GpuRenderPipelineDescriptor = web_sys::GpuRenderPipelineDescriptor;
+type GpuProgrammableStage = web_sys::GpuProgrammableStage;
+type GpuComputePipelineDescriptor = web_sys::GpuComputePipelineDescriptor;
+type GpuAutoLayoutMode = web_sys::GpuAutoLayoutMode;
+type GpuBindGroupEntry = web_sys::GpuBindGroupEntry;
+type GpuBindGroupDescriptor = web_sys::GpuBindGroupDescriptor;
+type GpuRenderPassColorAttachment = web_sys::GpuRenderPassColorAttachment;
+type GpuRenderPassDescriptor = web_sys::GpuRenderPassDescriptor;
+type GpuLoadOp = web_sys::GpuLoadOp;
+type GpuStoreOp = web_sys::GpuStoreOp;
+type GpuIndexFormat = web_sys::GpuIndexFormat;
+type JsNullable<T> = js_sys::JsNullable<T>;
+
+/// One render or compute pipeline per PipelineKind, created from the kind's naga-normalised WGSL
+/// with WebGPU's automatic layout, which holds only the bindings its entry points use: cargo xtask
+/// check proved those equal the kind's declared bindings (an unused declared binding fails it) and
+/// every uniform fits the UNIFORM_BLOCK_BYTES slot uniform_slot binds.
+#[derive(Default)]
+pub struct Pipelines {
+    render: Vec<(RenderKind, web_sys::GpuRenderPipeline)>,
+    compute: Vec<(ComputeKind, web_sys::GpuComputePipeline)>,
+}
+
+impl Pipelines {
+    /// Creates the kind's pipeline once; a kind already created is left as it is. A render kind
+    /// needs the canvas's `format`, so a headless renderer (no canvas) creates compute kinds only.
+    pub fn create(
+        &mut self,
+        device: &web_sys::GpuDevice,
+        kind: PipelineKind,
+        format: Option<web_sys::GpuTextureFormat>,
+    ) -> Result<(), WebGpuError> {
+        let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(wgsl_for(kind)));
+        match kind {
+            PipelineKind::Render(render) => {
+                if self.render.iter().any(|(entry, _)| *entry == render) {
+                    return Ok(());
+                }
+                let format = format.ok_or(WebGpuError::Canvas)?;
+                let attributes = vertex_attributes()?;
+                let stride = u32::try_from(std::mem::size_of::<Vertex>())
+                    .map_err(|_| WebGpuError::Pipeline)?;
+                let vertex = GpuVertexState::new(&module);
+                vertex.set_entry_point("vs_main");
+                let buffers = [JsNullable::wrap(GpuVertexBufferLayout::new(stride, &attributes))];
+                vertex.set_buffers(&buffers);
+                let blend = GpuBlendComponent::new();
+                blend.set_src_factor(GpuBlendFactor::One);
+                blend.set_dst_factor(GpuBlendFactor::OneMinusSrcAlpha);
+                let target = GpuColorTargetState::new(format);
+                target.set_blend(&GpuBlendState::new(&blend, &blend));
+                let fragment = GpuFragmentState::new(&module, &[JsNullable::wrap(target)]);
+                fragment.set_entry_point("fs_main");
+                let multisample = GpuMultisampleState::new();
+                multisample.set_count(MSAA_SAMPLES);
+                let descriptor = GpuRenderPipelineDescriptor::new_with_gpu_auto_layout_mode(
+                    GpuAutoLayoutMode::Auto,
+                    &vertex,
+                );
+                descriptor.set_fragment(&fragment);
+                descriptor.set_multisample(&multisample);
+                let pipeline =
+                    device.create_render_pipeline(&descriptor).map_err(|_| WebGpuError::Pipeline)?;
+                self.render.push((render, pipeline));
+            }
+            PipelineKind::Compute(compute) => {
+                if self.compute.iter().any(|(entry, _)| *entry == compute) {
+                    return Ok(());
+                }
+                let stage = GpuProgrammableStage::new(&module);
+                stage.set_entry_point("cs_main");
+                let descriptor = GpuComputePipelineDescriptor::new_with_gpu_auto_layout_mode(
+                    GpuAutoLayoutMode::Auto,
+                    &stage,
+                );
+                self.compute.push((compute, device.create_compute_pipeline(&descriptor)));
+            }
+        }
+        Ok(())
+    }
+
+    /// One compute pass per job, in WorkList order: the job's zero-fills (clearBuffer, outside any
+    /// pass, so WebGPU orders them before the pass's shader access), then its pipeline, a bind
+    /// group of its own reads, writes and uniform slot, and its dispatch. A job of no workgroups
+    /// (an empty Bin2d split, [0, 1, 1]) runs no invocation: it records its zero-fills only.
+    pub fn encode_compute(
+        &self,
+        device: &web_sys::GpuDevice,
+        encoder: &web_sys::GpuCommandEncoder,
+        work: &WorkList,
+        buffers: &FrameBuffers,
+    ) -> Result<(), WebGpuError> {
+        for (slot, job) in work.jobs.iter().enumerate() {
+            let pipeline = self
+                .compute
+                .iter()
+                .find(|(entry, _)| *entry == job.kind)
+                .map(|(_, pipeline)| pipeline)
+                .ok_or(WebGpuError::Pipeline)?;
+            for id in &job.clears {
+                encoder.clear_buffer(buffers.buffer(*id)?);
+            }
+            // No bind group and no pass for a job that runs nothing (ComputeJob::runs): its empty
+            // input is never bound below its shader's minimum binding size (12 bytes for one
+            // BinInput), which WorkList::check requires of every binding of a job that runs.
+            if !job.runs() {
+                continue;
+            }
+            let mut entries = Vec::with_capacity(job.reads.len() + job.writes.len() + 1);
+            for (binding, id) in job.reads.iter().chain(&job.writes).enumerate() {
+                let binding = u32::try_from(binding).map_err(|_| WebGpuError::Pipeline)?;
+                entries.push(GpuBindGroupEntry::new_with_gpu_buffer(binding, buffers.buffer(*id)?));
+            }
+            let uniform = u32::try_from(entries.len()).map_err(|_| WebGpuError::Pipeline)?;
+            let params = buffers.uniform_slot(slot)?;
+            entries.push(GpuBindGroupEntry::new_with_gpu_buffer_binding(uniform, &params));
+            let layout = pipeline.get_bind_group_layout(0);
+            let group = device.create_bind_group(&GpuBindGroupDescriptor::new(&entries, &layout));
+            let pass = encoder.begin_compute_pass();
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, Some(&group));
+            let [x, y, z] = job.workgroups;
+            pass.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(x, y, z);
+            pass.end();
+        }
+        Ok(())
+    }
+
+    /// The one render pass: it clears the MSAA texture, resolves it into the canvas, and draws
+    /// every command with its pipeline, scissor, bind group and vertex source. A compute kind or a
+    /// kind with no pipeline is an error after the pass is ended.
+    pub fn encode_render(
+        &self,
+        device: &web_sys::GpuDevice,
+        encoder: &web_sys::GpuCommandEncoder,
+        draw: &DrawList,
+        target: &RenderTarget,
+        buffers: &FrameBuffers,
+        first_slot: usize,
+    ) -> Result<(), WebGpuError> {
+        let (load, store) = (GpuLoadOp::Clear, GpuStoreOp::Discard);
+        let attachment = GpuRenderPassColorAttachment::new(load, store, &target.samples);
+        attachment.set_resolve_target_gpu_texture_view(&target.resolve);
+        let attachments = [JsNullable::wrap(attachment)];
+        let pass = encoder
+            .begin_render_pass(&GpuRenderPassDescriptor::new(&attachments))
+            .map_err(|_| WebGpuError::Pipeline)?;
+        let drawn = self.encode_draws(device, &pass, draw, target, buffers, first_slot);
+        pass.end();
+        drawn
+    }
+
+    fn encode_draws(
+        &self,
+        device: &web_sys::GpuDevice,
+        pass: &web_sys::GpuRenderPassEncoder,
+        draw: &DrawList,
+        target: &RenderTarget,
+        buffers: &FrameBuffers,
+        first_slot: usize,
+    ) -> Result<(), WebGpuError> {
+        for (index, command) in draw.commands.iter().enumerate() {
+            let PipelineKind::Render(kind) = command.pipeline else {
+                return Err(WebGpuError::Pipeline);
+            };
+            let pipeline = self
+                .render
+                .iter()
+                .find(|(entry, _)| *entry == kind)
+                .map(|(_, pipeline)| pipeline)
+                .ok_or(WebGpuError::Pipeline)?;
+            let params = buffers.uniform_slot(first_slot + index)?;
+            let entries = draw_entries(command, &params, buffers)?;
+            let layout = pipeline.get_bind_group_layout(0);
+            let group = device.create_bind_group(&GpuBindGroupDescriptor::new(&entries, &layout));
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, Some(&group));
+            // Every draw sets its own scissor, the clip intersected with the target (Rect::scissor,
+            // the rule Vulkan shares) or the whole target, so no draw inherits an earlier clip.
+            let (width, height) = (target.width, target.height);
+            let whole = [0, 0, width, height];
+            let [x, y, w, h] = command.clip.map_or(whole, |clip| clip.scissor(width, height));
+            pass.set_scissor_rect(x, y, w, h);
+            match &command.source {
+                VertexSource::DrawList(range) => {
+                    let count = range.end.checked_sub(range.start).ok_or(WebGpuError::Pipeline)?;
+                    pass.set_vertex_buffer(0, buffers.vertices.as_ref());
+                    let indices = buffers.indices.as_ref().ok_or(WebGpuError::Buffer)?;
+                    pass.set_index_buffer(indices, GpuIndexFormat::Uint32);
+                    pass.draw_indexed_with_instance_count_and_first_index(count, 1, range.start);
+                }
+                VertexSource::Buffer { id, count } => {
+                    pass.set_vertex_buffer(0, Some(buffers.buffer(*id)?));
+                    pass.draw(*count);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A draw's bind group entries, one per binding its kind declares: the uniform slot, and for a
+/// Composite draw its own texture's view and the sampler.
+fn draw_entries(
+    command: &DrawCommand,
+    params: &web_sys::GpuBufferBinding,
+    buffers: &FrameBuffers,
+) -> Result<Vec<web_sys::GpuBindGroupEntry>, WebGpuError> {
+    command
+        .pipeline
+        .bindings()
+        .iter()
+        .map(|binding| match binding.kind {
+            BindingKind::Uniform => {
+                Ok(GpuBindGroupEntry::new_with_gpu_buffer_binding(binding.binding, params))
+            }
+            BindingKind::SampledTexture => {
+                let view = buffers.texture_view(command.texture.ok_or(WebGpuError::Pipeline)?)?;
+                Ok(GpuBindGroupEntry::new_with_gpu_texture_view(binding.binding, view))
+            }
+            BindingKind::Sampler => {
+                let sampler = buffers.sampler.as_ref().ok_or(WebGpuError::Buffer)?;
+                Ok(GpuBindGroupEntry::new(binding.binding, sampler))
+            }
+            BindingKind::StorageRead | BindingKind::StorageReadWrite => Err(WebGpuError::Pipeline),
+        })
+        .collect()
+}
+
+/// Vertex's position, colour and uv at shader locations 0, 1 and 2.
+fn vertex_attributes() -> Result<[web_sys::GpuVertexAttribute; 3], WebGpuError> {
+    let offset = |bytes: usize| u32::try_from(bytes).map_err(|_| WebGpuError::Pipeline);
+    let position = offset(std::mem::offset_of!(Vertex, position))?;
+    let colour = offset(std::mem::offset_of!(Vertex, colour))?;
+    let uv = offset(std::mem::offset_of!(Vertex, uv))?;
+    Ok([
+        GpuVertexAttribute::new(GpuVertexFormat::Float32x2, position, 0),
+        GpuVertexAttribute::new(GpuVertexFormat::Float32x4, colour, 1),
+        GpuVertexAttribute::new(GpuVertexFormat::Float32x2, uv, 2),
+    ])
+}
+
+// graphics/crates/webgpu/infrastructure/src/render/device.rs
+// The web-sys buffer, texture and copy types this file names.
+type GpuBufferDescriptor = web_sys::GpuBufferDescriptor;
+type GpuTextureDescriptor = web_sys::GpuTextureDescriptor;
+type GpuTextureFormat = web_sys::GpuTextureFormat;
+type GpuBufferBinding = web_sys::GpuBufferBinding;
+type GpuBufferMapState = web_sys::GpuBufferMapState;
+type GpuTexelCopyTextureInfo = web_sys::GpuTexelCopyTextureInfo;
+type GpuTexelCopyBufferLayout = web_sys::GpuTexelCopyBufferLayout;
+type GpuDeviceLostReason = web_sys::GpuDeviceLostReason;
+type Uint8Array = js_sys::Uint8Array;
+type JsValue = web_sys::wasm_bindgen::JsValue;
+
+/// The stride of one UniformBlock slot in the uniform ring (minUniformBufferOffsetAlignment); one
+/// UniformBlock (UNIFORM_BLOCK_BYTES) fills it.
+const UNIFORM_SLOT_BYTES: usize = 256;
+
+/// The frame's GPU data: each BufferId's buffer with its size and logical usage, the texture table
+/// with each texture's view, the Composite sampler, the draw list's vertex and index buffers, the
+/// uniform ring holding each job's then each draw's UniformBlock, the copies the uploads staged for
+/// the next frame's encoder, and the buffer changes written since the last submit.
+#[derive(Default)]
+pub struct FrameBuffers {
+    by_id: Vec<Allocated>,
+    textures: Vec<(TextureId, web_sys::GpuTexture, web_sys::GpuTextureView)>,
+    pub(crate) sampler: Option<web_sys::GpuSampler>,
+    pub(crate) vertices: Option<web_sys::GpuBuffer>,
+    pub(crate) indices: Option<web_sys::GpuBuffer>,
+    uniforms: Option<web_sys::GpuBuffer>,
+    staged: Vec<StagedCopy>,
+    uploaded: Vec<BufferChange>,
+}
+
+/// One BufferId's GPU buffer with the size and the logical usage it was created with, both fixed
+/// for its life: the size is the declaration's, so every copy, binding and readback of the buffer
+/// reaches exactly it, and the usage is the declared BufferUsage, READBACK included, which no GPU
+/// flag of its own carries (gpu_usage). It is staged from its replacement of an older buffer until
+/// the frame that copies the old bytes in is submitted, and every write into it until then is
+/// staged after that copy.
+struct Allocated {
+    id: BufferId,
+    buffer: web_sys::GpuBuffer,
+    size: u32,
+    usage: BufferUsage,
+    staged: bool,
+}
+
+impl Allocated {
+    /// A new, zero-filled GPU buffer of exactly `size` bytes for `id`, created with the GPU usage
+    /// its declared `usage` maps to.
+    fn created(
+        device: &web_sys::GpuDevice,
+        id: BufferId,
+        size: u32,
+        usage: BufferUsage,
+    ) -> Result<Self, WebGpuError> {
+        let buffer = device
+            .create_buffer(&GpuBufferDescriptor::new(size, gpu_usage(usage)))
+            .map_err(|_| WebGpuError::Buffer)?;
+        Ok(Self { id, buffer, size, usage, staged: false })
+    }
+}
+
+/// One copy the next frame's encoder records before its passes, in staging order: the bytes a
+/// replacement keeps from the buffer it replaced, or a write into a buffer replaced since the last
+/// submit, from that write's own staging buffer (`write`). Its source stays alive until the
+/// encoder recording it is submitted, so a replaced buffer outlives every copy that reads it.
+struct StagedCopy {
+    source: web_sys::GpuBuffer,
+    target: web_sys::GpuBuffer,
+    offset: u32,
+    size: u32,
+    write: bool,
+}
+
+impl FrameBuffers {
+    /// Writes a delta's buffer changes in order (write). Engine delivers every change queued since
+    /// the last submitted frame, so a frame the renderer did not submit is delivered again with the
+    /// same changes first: the changes written since the last submit are skipped and only those
+    /// appended since are written, so a replayed resize or write is never staged twice and never
+    /// keeps another buffer alive; retire_staged forgets them once a submit carried them. A delta
+    /// that does not start with them is written whole.
+    pub fn upload(
+        &mut self,
+        device: &web_sys::GpuDevice,
+        changes: &[BufferChange],
+    ) -> Result<(), WebGpuError> {
+        let fresh = match changes.strip_prefix(self.uploaded.as_slice()) {
+            Some(appended) => appended,
+            None => {
+                self.uploaded.clear();
+                changes
+            }
+        };
+        for change in fresh {
+            self.write(device, change)?;
+            self.uploaded.push(change.clone());
+        }
+        Ok(())
+    }
+
+    /// Creates a delta's buffer with the usage its flags declare, and replaces it whenever the held
+    /// one's size differs from the declaration or its logical usage lacks a declared flag: a
+    /// GPUBuffer's size and usage never change, so a UNIFORM buffer is never reused for a STORAGE
+    /// binding and a shrunk declaration never leaves an old tail for a copy, a binding or a
+    /// readback to reach. Then it writes the bytes at their offset through the queue, or, into a
+    /// buffer replaced since the last submit, as a staged copy after the replacement's
+    /// (stage_write); WebGPU writes, copies and clears whole words, so a declaration or a write of
+    /// a partial word is an error.
+    fn write(
+        &mut self,
+        device: &web_sys::GpuDevice,
+        change: &BufferChange,
+    ) -> Result<(), WebGpuError> {
+        let size = u32::try_from(change.desc.size).map_err(|_| WebGpuError::Buffer)?;
+        let offset = u32::try_from(change.offset).map_err(|_| WebGpuError::Buffer)?;
+        let length = u64::try_from(change.bytes.len()).map_err(|_| WebGpuError::Buffer)?;
+        let end = u64::from(offset) + length;
+        let whole_words = size.is_multiple_of(4)
+            && offset.is_multiple_of(4)
+            && change.bytes.len().is_multiple_of(4);
+        if end > change.desc.size || !whole_words {
+            return Err(WebGpuError::Buffer);
+        }
+        let (id, usage) = (change.desc.id, change.desc.usage);
+        let held = self.by_id.iter().position(|held| held.id == id);
+        let reusable = held.filter(|&index| {
+            let held = &self.by_id[index];
+            held.size == size && held.usage.contains(usage)
+        });
+        let index = match reusable {
+            Some(index) => index,
+            None => self.replace(held, Allocated::created(device, id, size, usage)?),
+        };
+        if self.by_id[index].staged {
+            return self.stage_write(device, index, offset, &change.bytes);
+        }
+        device
+            .queue()
+            .write_buffer_with_u32_and_u8_slice(&self.by_id[index].buffer, offset, &change.bytes)
+            .map_err(|_| WebGpuError::Buffer)
+    }
+
+    /// Installs `next` in place of the held buffer at `held`, if any, and returns its index. The
+    /// old bytes the new size still covers are copied in by the next frame's encoder, the frame's
+    /// one submission, before its passes (record_staged), so a partial update of a resized or
+    /// re-usaged buffer keeps its unchanged bytes and a replacement never submits on its own; the
+    /// old buffer is that copy's source, destroyed only once the copy was submitted.
+    fn replace(&mut self, held: Option<usize>, mut next: Allocated) -> usize {
+        if let Some(stale) = held {
+            let old = self.by_id.swap_remove(stale);
+            let (size, target) = (old.size.min(next.size), next.buffer.clone());
+            let kept = StagedCopy { source: old.buffer, target, offset: 0, size, write: false };
+            self.staged.push(kept);
+            next.staged = true;
+        }
+        self.by_id.push(next);
+        self.by_id.len() - 1
+    }
+
+    /// Stages a write into the replaced buffer at `index` as a copy from a staging buffer holding
+    /// its bytes, after the replacement's copy: a queue write would land before that copy and be
+    /// overwritten by the old bytes. A later staged write over the same bytes or more supersedes an
+    /// earlier one and destroys its staging buffer (only a replacement reads a buffer, and the one
+    /// it reads is no longer current), so a delta delivered again after a skipped frame never piles
+    /// up staging buffers.
+    fn stage_write(
+        &mut self,
+        device: &web_sys::GpuDevice,
+        index: usize,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), WebGpuError> {
+        let size = u32::try_from(bytes.len()).map_err(|_| WebGpuError::Buffer)?;
+        if size == 0 {
+            return Ok(());
+        }
+        let usage = web_sys::gpu_buffer_usage::COPY_SRC | web_sys::gpu_buffer_usage::COPY_DST;
+        let source = device
+            .create_buffer(&GpuBufferDescriptor::new(size, usage))
+            .map_err(|_| WebGpuError::Buffer)?;
+        if device.queue().write_buffer_with_u32_and_u8_slice(&source, 0, bytes).is_err() {
+            source.destroy();
+            return Err(WebGpuError::Buffer);
+        }
+        let target = self.by_id[index].buffer.clone();
+        // write() proved offset + size fits the u32 buffer size.
+        let end = offset + size;
+        self.staged.retain(|copy| {
+            let covered = copy.offset >= offset && copy.offset + copy.size <= end;
+            let superseded = copy.write && copy.target == target && covered;
+            if superseded {
+                copy.source.destroy();
+            }
+            !superseded
+        });
+        self.staged.push(StagedCopy { source, target, offset, size, write: true });
+        Ok(())
+    }
+
+    /// Records every staged copy into the frame's encoder, in staging order and before its passes.
+    /// They stay staged until retire_staged runs after the submit, so an encoder abandoned before
+    /// its submit leaves them for the next frame's.
+    pub(crate) fn record_staged(
+        &self,
+        encoder: &web_sys::GpuCommandEncoder,
+    ) -> Result<(), WebGpuError> {
+        for copy in self.staged.iter().filter(|copy| copy.size > 0) {
+            encoder
+                .copy_buffer_to_buffer_with_u32_and_u32_and_u32(
+                    &copy.source,
+                    0,
+                    &copy.target,
+                    copy.offset,
+                    copy.size,
+                )
+                .map_err(|_| WebGpuError::Buffer)?;
+        }
+        Ok(())
+    }
+
+    /// Runs once the encoder holding the staged copies was submitted: destroys each copy's source
+    /// (a replaced buffer or a write's staging buffer), lets later writes use the queue, and
+    /// forgets the changes written since the last submit, which this submit carried.
+    pub(crate) fn retire_staged(&mut self) {
+        for copy in self.staged.drain(..) {
+            copy.source.destroy();
+        }
+        for held in &mut self.by_id {
+            held.staged = false;
+        }
+        self.uploaded.clear();
+    }
+
+    /// Checks every buffer the work declares against the one held for its id before the frame
+    /// writes or records anything: a missing one is a Buffer error, and one whose size is not the
+    /// declared size or whose logical usage lacks a declared flag is rejected work. WorkList::check
+    /// judged the declarations while every binding, zero-fill, copy and readback reaches the held
+    /// buffer, so a 16-byte buffer declared as 4 would be read back whole, a retained UNIFORM
+    /// buffer declared STORAGE would be bound as storage, and a buffer uploaded as STORAGE alone
+    /// would be read back as READBACK (every buffer is a copy source, so only the logical usage
+    /// tells the two apart).
+    pub fn check_declared(&self, work: &WorkList) -> Result<(), WebGpuError> {
+        for desc in &work.buffers {
+            let held =
+                self.by_id.iter().find(|held| held.id == desc.id).ok_or(WebGpuError::Buffer)?;
+            if u64::from(held.size) != desc.size || !held.usage.contains(desc.usage) {
+                return Err(WebGpuError::Work);
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a delta's texture and its view, writes its RGBA8 pixels, and creates the one
+    /// sampler a Composite draw samples with when none exists yet.
+    pub fn write_texture(
+        &mut self,
+        device: &web_sys::GpuDevice,
+        change: &TextureChange,
+    ) -> Result<(), WebGpuError> {
+        let extent: [js_sys::Number; 2] = [change.width.into(), change.height.into()];
+        let usage =
+            web_sys::gpu_texture_usage::TEXTURE_BINDING | web_sys::gpu_texture_usage::COPY_DST;
+        let descriptor = GpuTextureDescriptor::new(GpuTextureFormat::Rgba8unorm, &extent, usage);
+        let texture = device.create_texture(&descriptor).map_err(|_| WebGpuError::Buffer)?;
+        let layout = GpuTexelCopyBufferLayout::new();
+        layout.set_bytes_per_row(change.width.checked_mul(4).ok_or(WebGpuError::Buffer)?);
+        device
+            .queue()
+            .write_texture_with_u8_slice_and_u32_sequence(
+                &GpuTexelCopyTextureInfo::new(&texture),
+                &change.rgba,
+                &layout,
+                &extent,
+            )
+            .map_err(|_| WebGpuError::Buffer)?;
+        let view = texture.create_view().map_err(|_| WebGpuError::Buffer)?;
+        if let Some(stale) = self.textures.iter().position(|(id, _, _)| *id == change.id) {
+            self.textures.swap_remove(stale).1.destroy();
+        }
+        self.textures.push((change.id, texture, view));
+        if self.sampler.is_none() {
+            self.sampler = Some(device.create_sampler());
+        }
+        Ok(())
+    }
+
+    /// The view of an uploaded texture; a TextureId no delta uploaded is an error.
+    pub fn texture_view(&self, id: TextureId) -> Result<&web_sys::GpuTextureView, WebGpuError> {
+        self.textures
+            .iter()
+            .find(|(entry, _, _)| *entry == id)
+            .map(|(_, _, view)| view)
+            .ok_or(WebGpuError::Buffer)
+    }
+
+    /// Writes the frame's vertices and indices and every job's and draw's uniform block.
+    pub fn write_frame(
+        &mut self,
+        device: &web_sys::GpuDevice,
+        work: &WorkList,
+        draw: Option<&DrawList>,
+    ) -> Result<(), WebGpuError> {
+        let mut uniforms: Vec<u8> = Vec::new();
+        let blocks = work.jobs.iter().map(|job| &job.params);
+        let draws = draw
+            .into_iter()
+            .flat_map(|list| list.commands.iter().map(|command| &command.uniforms));
+        for block in blocks.chain(draws) {
+            uniforms.extend(block.data.iter().flat_map(|word| word.to_le_bytes()));
+            uniforms.resize(uniforms.len().next_multiple_of(UNIFORM_SLOT_BYTES), 0);
+        }
+        let usage = web_sys::gpu_buffer_usage::UNIFORM | web_sys::gpu_buffer_usage::COPY_DST;
+        refill(device, &mut self.uniforms, usage, &uniforms)?;
+        if let Some(list) = draw {
+            let vertices: Vec<u8> = list
+                .vertices
+                .iter()
+                .flat_map(|vertex| vertex.position.iter().chain(&vertex.colour).chain(&vertex.uv))
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let indices: Vec<u8> =
+                list.indices.iter().flat_map(|index| index.to_le_bytes()).collect();
+            let usage = web_sys::gpu_buffer_usage::VERTEX | web_sys::gpu_buffer_usage::COPY_DST;
+            refill(device, &mut self.vertices, usage, &vertices)?;
+            let usage = web_sys::gpu_buffer_usage::INDEX | web_sys::gpu_buffer_usage::COPY_DST;
+            refill(device, &mut self.indices, usage, &indices)?;
+        }
+        Ok(())
+    }
+
+    /// The buffer a BufferId names; an id no delta declared is an error.
+    pub fn buffer(&self, id: BufferId) -> Result<&web_sys::GpuBuffer, WebGpuError> {
+        self.sized(id).map(|(buffer, _)| buffer)
+    }
+
+    fn sized(&self, id: BufferId) -> Result<(&web_sys::GpuBuffer, u32), WebGpuError> {
+        self.by_id
+            .iter()
+            .find(|held| held.id == id)
+            .map(|held| (&held.buffer, held.size))
+            .ok_or(WebGpuError::Buffer)
+    }
+
+    /// The binding of uniform-ring slot `slot`: its offset and one UniformBlock of
+    /// UNIFORM_BLOCK_BYTES, which cargo xtask check proved every kind's uniform fits.
+    pub fn uniform_slot(&self, slot: usize) -> Result<web_sys::GpuBufferBinding, WebGpuError> {
+        let uniforms = self.uniforms.as_ref().ok_or(WebGpuError::Buffer)?;
+        let offset = slot
+            .checked_mul(UNIFORM_SLOT_BYTES)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .ok_or(WebGpuError::Buffer)?;
+        let binding = GpuBufferBinding::new(uniforms);
+        binding.set_offset(offset);
+        binding.set_size(UNIFORM_BLOCK_BYTES);
+        Ok(binding)
+    }
+}
+
+/// Writes `bytes` into the buffer, first replacing it with a large enough one of `usage`.
+fn refill(
+    device: &web_sys::GpuDevice,
+    slot: &mut Option<web_sys::GpuBuffer>,
+    usage: u32,
+    bytes: &[u8],
+) -> Result<(), WebGpuError> {
+    let needed = u32::try_from(bytes.len().next_multiple_of(4)).map_err(|_| WebGpuError::Buffer)?;
+    let fits = slot.as_ref().is_some_and(|buffer| buffer.size() >= f64::from(needed));
+    if !fits {
+        if let Some(stale) = slot.take() {
+            stale.destroy();
+        }
+        let descriptor = GpuBufferDescriptor::new(needed.max(4), usage);
+        *slot = Some(device.create_buffer(&descriptor).map_err(|_| WebGpuError::Buffer)?);
+    }
+    let buffer = slot.as_ref().ok_or(WebGpuError::Buffer)?;
+    device
+        .queue()
+        .write_buffer_with_u32_and_u8_slice(buffer, 0, bytes)
+        .map_err(|_| WebGpuError::Buffer)
+}
+
+/// The WebGPU usage of a declared BufferUsage, writable by the queue and a copy source, so a
+/// readback can copy it out and a replacement can carry its bytes over; READBACK needs no flag of
+/// its own, so the held buffer keeps its logical usage to tell a readback buffer apart.
+fn gpu_usage(usage: BufferUsage) -> u32 {
+    let mapped = [
+        (BufferUsage::STORAGE, web_sys::gpu_buffer_usage::STORAGE),
+        (BufferUsage::UNIFORM, web_sys::gpu_buffer_usage::UNIFORM),
+        (BufferUsage::VERTEX, web_sys::gpu_buffer_usage::VERTEX),
+        (BufferUsage::INDEX, web_sys::gpu_buffer_usage::INDEX),
+    ];
+    let copies = web_sys::gpu_buffer_usage::COPY_DST | web_sys::gpu_buffer_usage::COPY_SRC;
+    mapped.iter().filter(|(flag, _)| usage.contains(*flag)).fold(copies, |all, (_, gpu)| all | gpu)
+}
+
+/// The MAP_READ staging buffers of outstanding readbacks, published in submission order after the
+/// encoder holding their copies was submitted; poll reads GPUBuffer.mapState and never awaits.
+#[derive(Default)]
+pub struct Readbacks {
+    pending: Vec<Readback>,
+}
+
+/// One readback's buffer id and the staging buffer its copy lands in.
+pub(crate) struct Readback {
+    id: BufferId,
+    staging: web_sys::GpuBuffer,
+}
+
+impl Readbacks {
+    /// Records a copy of each readback buffer into a fresh MAP_READ staging buffer and returns them
+    /// staged, not published: the caller publishes them once their encoder is submitted. A failure
+    /// destroys every staging buffer staged so far, so an abandoned encoder leaves nothing behind.
+    pub(crate) fn copy(
+        &self,
+        device: &web_sys::GpuDevice,
+        encoder: &web_sys::GpuCommandEncoder,
+        work: &WorkList,
+        buffers: &FrameBuffers,
+    ) -> Result<Vec<Readback>, WebGpuError> {
+        let mut staged: Vec<Readback> = Vec::with_capacity(work.readbacks.len());
+        for id in &work.readbacks {
+            match stage(device, encoder, buffers, *id) {
+                Ok(readback) => staged.push(readback),
+                Err(error) => {
+                    staged.iter().for_each(|readback| readback.staging.destroy());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Publishes the readbacks of a submitted encoder and starts their maps. Each map's promise is
+    /// awaited by its own task, so a rejected map is a handled failure that poll reports once,
+    /// never an unhandled rejection; the frame path still never waits for a map.
+    pub(crate) fn publish(&mut self, staged: Vec<Readback>) {
+        for readback in staged {
+            let mapped = readback.staging.map_async(web_sys::gpu_map_mode::READ);
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = Into::<wasm_bindgen_futures::JsFuture<_>>::into(mapped).await;
+            });
+            self.pending.push(readback);
+        }
+    }
+
+    /// The oldest readback of `id`: its bytes once its map resolved and None while it is pending.
+    /// An id with no readback is an error; so is a map that failed back to unmapped and a mapped
+    /// range that cannot be read, and that entry is removed and its staging buffer destroyed, so
+    /// the next readback of the same id is the one polled next.
+    pub fn poll(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, WebGpuError> {
+        let index = self
+            .pending
+            .iter()
+            .position(|readback| readback.id == id)
+            .ok_or(WebGpuError::Readback)?;
+        let state = self.pending[index].staging.map_state();
+        if state == GpuBufferMapState::Pending {
+            return Ok(None);
+        }
+        // Mapped or failed, the entry is done: it leaves the queue and its staging buffer is freed.
+        let readback = self.pending.remove(index);
+        let bytes = match state {
+            GpuBufferMapState::Mapped => readback.staging.get_mapped_range().ok(),
+            _ => None,
+        };
+        let bytes = bytes.map(|range| Uint8Array::new(&range).to_vec());
+        readback.staging.destroy();
+        bytes.map(Some).ok_or(WebGpuError::Readback)
+    }
+}
+
+/// One readback's staging buffer and the copy into it; a failed copy destroys the buffer.
+fn stage(
+    device: &web_sys::GpuDevice,
+    encoder: &web_sys::GpuCommandEncoder,
+    buffers: &FrameBuffers,
+    id: BufferId,
+) -> Result<Readback, WebGpuError> {
+    let (source, size) = buffers.sized(id)?;
+    let usage = web_sys::gpu_buffer_usage::MAP_READ | web_sys::gpu_buffer_usage::COPY_DST;
+    let staging = device
+        .create_buffer(&GpuBufferDescriptor::new(size, usage))
+        .map_err(|_| WebGpuError::Readback)?;
+    if encoder.copy_buffer_to_buffer_with_u32_and_u32_and_u32(source, 0, &staging, 0, size).is_err()
+    {
+        staging.destroy();
+        return Err(WebGpuError::Readback);
+    }
+    Ok(Readback { id, staging })
+}
+
+/// The device's loss, watched from the device's creation. device.lost resolves once, on a loss or
+/// a destroy, and the state stays lost for the renderer's life, so every later render reports
+/// FrameStatus::DeviceLost; the worker's callback runs as the promise resolves (unless the device
+/// was destroyed on purpose), so an idle worker that requests no frame still learns of the loss
+/// and starts its one recreation.
+#[derive(Clone)]
+pub struct DeviceLoss(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl DeviceLoss {
+    /// Registers the device.lost handler and returns the state it sets.
+    pub fn watch(device: &web_sys::GpuDevice, on_lost: Option<js_sys::Function>) -> Self {
+        let watched = Self(std::rc::Rc::default());
+        let state = watched.clone();
+        let lost = device.lost();
+        wasm_bindgen_futures::spawn_local(async move {
+            let info = Into::<wasm_bindgen_futures::JsFuture<_>>::into(lost).await;
+            state.0.set(true);
+            let destroyed = info.is_ok_and(|info| info.reason() == GpuDeviceLostReason::Destroyed);
+            if let (false, Some(callback)) = (destroyed, on_lost) {
+                // The worker's handler only schedules its recreation; a throw there is its own.
+                let _ = callback.call0(&JsValue::NULL);
+            }
+        });
+        watched
+    }
+
+    /// Whether the device has been lost.
+    pub fn happened(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// The WebGPU renderer's own failure: the adapter, device, canvas, a pipeline, a buffer, a
+/// readback, a rejected work or draw list, or a lost device.
+#[derive(Debug, thiserror::Error)]
+pub enum WebGpuError {
+    /// No adapter in the worker.
+    #[error("WebGPU adapter unavailable")]
+    Adapter,
+    /// requestDevice failed.
+    #[error("WebGPU device creation failed")]
+    Device,
+    /// The device was lost; the worker recreates once and then degrades.
+    #[error("WebGPU device lost")]
+    DeviceLost,
+    /// No canvas to present into, or one that could not be configured, resized or drawn into.
+    #[error("WebGPU canvas configuration failed")]
+    Canvas,
+    /// A missing or failed pipeline, or a draw of a compute kind.
+    #[error("WebGPU pipeline failure")]
+    Pipeline,
+    /// A buffer or texture that could not be created, written or found.
+    #[error("WebGPU buffer failure")]
+    Buffer,
+    /// A readback that was never requested or whose map failed.
+    #[error("WebGPU readback failure")]
+    Readback,
+    /// A work list or draw list that failed its check (WorkList::check against the device's caps,
+    /// DrawList::check), or declared a buffer the held one does not match in size or usage
+    /// (FrameBuffers::check_declared), before anything was written or recorded.
+    #[error("WebGPU work or draw list rejected")]
+    Work,
+}
+'''
+
+[quick_check]
+check = """
+Does the renderer run only in the worker, presenting on an OffscreenCanvas only when it has one?
+Is the view sRGB with premultiplied alpha?
+Is there one encoder and one submit per frame, with compute passes before the encoded draws?
+Does every draw set its own scissor, vertex source and declared bindings?
+Are the work, the draws and each declared buffer's held size and logical usage (READBACK
+included) checked before any write, on the compute path too?
+Is a buffer recreated when its size or usage differs from the declaration, keeping the old bytes
+the new size covers through copies the next frame's encoder records first, with no submit of its
+own and the old buffer kept until that submit?
+Does a delta delivered again after a skipped frame write only the changes appended since the last
+submit?
+Does a job of no workgroups record its zero-fills and no bind group or dispatch?
+Are readbacks published only after the submit, and is a failed map removed and destroyed?
+Is device.lost watched from device creation and reported even while idle?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §13.1",
+  "design-rules/web/webgpu-renderer.toml",
+  "comment-structures/renderer/_template/webgpu/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

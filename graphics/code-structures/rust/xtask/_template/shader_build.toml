@@ -1,0 +1,548 @@
+# ============================================================
+# build_shaders Code Structure
+# ============================================================
+# build-shaders: one naga run that parses, validates and writes SPIR-V and normalised WGSL.
+# Source: stack/_blueprints/graphics.md section 2.4 and section 12.6;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "xtask"
+layer = "xtask"
+description = """
+build-shaders: one naga run that parses, validates and writes SPIR-V and normalised WGSL.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "function"
+file_pattern = "xtask/src/commands/{build_shaders,check}.rs"
+primary_export = "build_shaders"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["module", "struct", "enum", "trait", "impl", "trait_impl", "method", "function", "inline-field", "inline-constant"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §2.4 and §12.6"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/shaders/naga-translation.toml",
+  ".code-generation-config/stack/graphics/design-rules/shaders/wgsl-source.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/xtask/src/commands/build_shaders.rs
+/// The source tree under graphics/, where cargo xtask runs.
+const SHADER_SOURCES: &str = "shaders";
+/// The committed SPIR-V tree.
+const SPIRV_OUTPUTS: &str = "crates/vulkan/infrastructure/shaders/spirv";
+/// The committed normalised WGSL tree.
+const WGSL_OUTPUTS: &str = "crates/webgpu/infrastructure/shaders/wgsl";
+/// SPIR-V 1.3, what Vulkan 1.1 reads (artefacts.toml [graphics] spirv_version).
+const SPIRV_VERSION: (u8, u8) = (1, 3);
+
+// naga's per-stage option, writer and reflection types this command names.
+type SpirvOptions<'a> = naga::back::spv::Options<'a>;
+type PipelineOptions = naga::back::spv::PipelineOptions;
+type WriterFlags = naga::back::wgsl::WriterFlags;
+type AddressSpace = naga::AddressSpace;
+type StorageAccess = naga::StorageAccess;
+type ShaderStage = naga::ShaderStage;
+type TypeInner = naga::TypeInner;
+type ImageClass = naga::ImageClass;
+type ImageDimension = naga::ImageDimension;
+type ScalarKind = naga::ScalarKind;
+type Scalar = naga::Scalar;
+type ArraySize = naga::ArraySize;
+type ModuleInfo = naga::valid::ModuleInfo;
+
+/// Translates every kind's WGSL source into the committed trees; see ShaderTree::build.
+pub fn run() -> Result<(), XtaskError> {
+    ShaderTree::under(Path::new(".")).build()
+}
+
+/// The one WGSL source tree and the two committed output trees.
+pub struct ShaderTree {
+    /// graphics/shaders/, holding render/ and compute/.
+    pub sources: PathBuf,
+    /// The committed SPIR-V tree of vulkan-infrastructure.
+    pub spirv: PathBuf,
+    /// The committed normalised WGSL tree of webgpu-infrastructure.
+    pub wgsl: PathBuf,
+}
+
+impl ShaderTree {
+    /// The trees under `root`: graphics/ itself, or check-drift's temporary copy.
+    pub fn under(root: &Path) -> Self {
+        Self {
+            sources: root.join(SHADER_SOURCES),
+            spirv: root.join(SPIRV_OUTPUTS),
+            wgsl: root.join(WGSL_OUTPUTS),
+        }
+    }
+
+    /// Validates and translates every kind's source in memory and writes the outputs only after
+    /// the last source validated, so a validation failure writes nothing
+    /// (naga-translation.toml [tool] validation); each output is renamed into place. A source
+    /// whose entry points are not exactly its kind's (name, stage) pairs writes nothing, and each
+    /// stage file is written for the stage its suffix prescribes.
+    pub fn build(&self) -> Result<(), XtaskError> {
+        self.check_sources()?;
+        let mut staged: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for kind in PipelineKind::ALL {
+            let source = self.source(kind);
+            let (module, info) = validate(&source)?;
+            check_entry_points(kind, &module)?;
+            for (entry_point, suffix) in kind.stages() {
+                let shader_stage = stage_of(suffix).ok_or(XtaskError::Layout {
+                    kind,
+                    detail: "entry points",
+                })?;
+                let pipeline = PipelineOptions { shader_stage, entry_point: (*entry_point).into() };
+                let options = SpirvOptions { lang_version: SPIRV_VERSION, ..Default::default() };
+                let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline))
+                    .map_err(|error| shader_error(&source, error.to_string()))?;
+                let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                staged.push((self.spirv_output(kind, suffix), bytes));
+            }
+            let text = naga::back::wgsl::write_string(&module, &info, WriterFlags::empty())
+                .map_err(|error| shader_error(&source, error.to_string()))?;
+            let wgsl = format!("{}{text}", banner(kind)).into_bytes();
+            staged.push((self.wgsl_output(kind), wgsl));
+        }
+        for (path, bytes) in &staged {
+            publish(path, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Fails a missing or an extra source or output, and a source whose reflected entry points
+    /// (exact name and stage pairs), bindings (every one of which an entry point must use, a
+    /// sampled texture and a sampler told apart by type), Bin2d storage elements or workgroup size
+    /// differ from its kind's declaration in graphics-domain, or whose uniform block is larger
+    /// than the UNIFORM_BLOCK_BYTES slot.
+    pub fn check(&self) -> Result<(), XtaskError> {
+        self.check_sources()?;
+        let spirv: Vec<(PipelineKind, PathBuf)> = PipelineKind::ALL
+            .iter()
+            .flat_map(|&kind| {
+                kind.stages().iter().map(move |(_, suffix)| (kind, self.spirv_output(kind, suffix)))
+            })
+            .collect();
+        same_files(&self.spirv, &spirv)?;
+        let wgsl: Vec<(PipelineKind, PathBuf)> =
+            PipelineKind::ALL.iter().map(|&kind| (kind, self.wgsl_output(kind))).collect();
+        same_files(&self.wgsl, &wgsl)?;
+        for kind in PipelineKind::ALL {
+            let (module, info) = validate(&self.source(kind))?;
+            check_entry_points(kind, &module)?;
+            if reflected_bindings(kind, &module, &info)? != kind.bindings() {
+                return Err(XtaskError::Layout { kind, detail: "bindings" });
+            }
+            check_elements(kind, &module)?;
+            let sizes: Vec<[u32; 3]> = module
+                .entry_points
+                .iter()
+                .filter(|entry| entry.name == "cs_main")
+                .map(|entry| entry.workgroup_size)
+                .collect();
+            if sizes != kind.workgroup_size().into_iter().collect::<Vec<_>>() {
+                return Err(XtaskError::Layout { kind, detail: "workgroup size" });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_sources(&self) -> Result<(), XtaskError> {
+        let sources: Vec<(PipelineKind, PathBuf)> =
+            PipelineKind::ALL.iter().map(|&kind| (kind, self.source(kind))).collect();
+        same_files(&self.sources, &sources)
+    }
+
+    fn source(&self, kind: PipelineKind) -> PathBuf {
+        self.sources.join(family(kind)).join(format!("{}.wgsl", kind.file_stem()))
+    }
+
+    fn spirv_output(&self, kind: PipelineKind, suffix: &str) -> PathBuf {
+        self.spirv.join(format!("{}.{suffix}.spv", kind.file_stem()))
+    }
+
+    fn wgsl_output(&self, kind: PipelineKind) -> PathBuf {
+        self.wgsl.join(format!("{}.wgsl", kind.file_stem()))
+    }
+}
+
+/// Parses and validates one source; a failure carries naga's message and writes nothing.
+fn validate(source: &Path) -> Result<(naga::Module, ModuleInfo), XtaskError> {
+    let text = std::fs::read_to_string(source)?;
+    let module = naga::front::wgsl::parse_str(&text)
+        .map_err(|error| shader_error(source, error.emit_to_string(&text)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty()
+    )
+        .validate(&module)
+        .map_err(|error| shader_error(source, error.emit_to_string(&text)))?;
+    Ok((module, info))
+}
+
+/// The source family folder of a kind under graphics/shaders/.
+fn family(kind: PipelineKind) -> &'static str {
+    match kind {
+        PipelineKind::Render(_) => "render",
+        PipelineKind::Compute(_) => "compute",
+    }
+}
+
+/// The generated-file banner of a textual output: its canonical source,
+/// shaders/{family}/{stem}.wgsl (the same under graphics/ and under check-drift's temporary copy,
+/// so equal sources give equal bytes), its generator, command and do-not-edit.
+fn banner(kind: PipelineKind) -> String {
+    format!(
+        "// GENERATED from {SHADER_SOURCES}/{}/{}.wgsl by naga through cargo xtask \
+         build-shaders. Do not edit.\n// Regenerate with: just build-graphics-shaders\n",
+        family(kind),
+        kind.file_stem()
+    )
+}
+
+/// The naga stage a SPIR-V stage suffix prescribes: vert, frag or comp.
+fn stage_of(suffix: &str) -> Option<ShaderStage> {
+    match suffix {
+        "vert" => Some(ShaderStage::Vertex),
+        "frag" => Some(ShaderStage::Fragment),
+        "comp" => Some(ShaderStage::Compute),
+        _ => None,
+    }
+}
+
+/// Fails a module whose entry points are not exactly its kind's (name, stage) pairs: a missing,
+/// an extra, a renamed or a swapped entry point (vs_main declared @fragment) is a layout error.
+fn check_entry_points(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
+    let mut declared: Vec<(String, ShaderStage)> = kind
+        .stages()
+        .iter()
+        .map(|(name, suffix)| stage_of(suffix).map(|stage| ((*name).to_owned(), stage)))
+        .collect::<Option<_>>()
+        .ok_or(XtaskError::Layout { kind, detail: "entry points" })?;
+    let mut reflected: Vec<(String, ShaderStage)> =
+        module.entry_points.iter().map(|entry| (entry.name.clone(), entry.stage)).collect();
+    declared.sort_by(|a, b| a.0.cmp(&b.0));
+    reflected.sort_by(|a, b| a.0.cmp(&b.0));
+    if declared != reflected {
+        return Err(XtaskError::Layout { kind, detail: "entry points" });
+    }
+    Ok(())
+}
+
+/// Writes one output to a temporary sibling and renames it into place.
+fn publish(path: &Path, bytes: &[u8]) -> Result<(), XtaskError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".tmp");
+    std::fs::write(&staging, bytes)?;
+    std::fs::rename(&staging, path)?;
+    Ok(())
+}
+
+fn shader_error(source: &Path, message: String) -> XtaskError {
+    XtaskError::Shader { path: source.to_path_buf(), message }
+}
+
+/// Every bound global of the module, as the domain's Binding, in binding order; each must be used
+/// by an entry point (naga's ModuleInfo of each one, whose entry points check_entry_points proved
+/// are the kind's). WebGPU's automatic layout holds only the bindings a pipeline's entry points
+/// statically use, so a bound global no entry point uses fails here as a layout error, whether
+/// the kind declares it (the renderer's bind group entry for it would find no slot) or not (a
+/// surplus binding no declaration covers). A uniform whose type needs more than
+/// UNIFORM_BLOCK_BYTES, the slot both backends bind, fails. A handle is classified by its naga
+/// type: a sampled 2D float texture is SampledTexture and a filtering sampler is Sampler, so a
+/// texture and a sampler swapped between two slots no longer match; any other handle (a storage
+/// or depth texture, a comparison sampler) declares no BindingKind and fails.
+fn reflected_bindings(
+    kind: PipelineKind,
+    module: &naga::Module,
+    info: &ModuleInfo,
+) -> Result<Vec<Binding>, XtaskError> {
+    let mut bindings = Vec::new();
+    for (handle, global) in module.global_variables.iter() {
+        let Some(slot) = global.binding.as_ref() else { continue };
+        let used = (0..module.entry_points.len())
+            .any(|entry| !info.get_entry_point(entry)[handle].is_empty());
+        if !used {
+            return Err(XtaskError::Layout { kind, detail: "bindings" });
+        }
+        let reached = match global.space {
+            AddressSpace::Uniform => {
+                if module.types[global.ty].inner.size(module.to_ctx()) > UNIFORM_BLOCK_BYTES {
+                    return Err(XtaskError::Layout { kind, detail: "uniform size" });
+                }
+                BindingKind::Uniform
+            }
+            AddressSpace::Storage { access } if access.contains(StorageAccess::STORE) => {
+                BindingKind::StorageReadWrite
+            }
+            AddressSpace::Storage { .. } => BindingKind::StorageRead,
+            AddressSpace::Handle => match module.types[global.ty].inner {
+                TypeInner::Image {
+                    dim: ImageDimension::D2,
+                    arrayed: false,
+                    class: ImageClass::Sampled { kind: ScalarKind::Float, multi: false },
+                } => BindingKind::SampledTexture,
+                TypeInner::Sampler { comparison: false } => BindingKind::Sampler,
+                _ => return Err(XtaskError::Layout { kind, detail: "bindings" }),
+            },
+            _ => continue,
+        };
+        bindings.push(Binding { group: slot.group, binding: slot.binding, kind: reached });
+    }
+    bindings.sort();
+    Ok(bindings)
+}
+
+/// Fails a Bin2d source whose storage elements differ from the host's, the layout WorkList::check
+/// sizes its buffers by and compute::prepare packs: binding 0 a runtime-sized array of
+/// BIN_2D_RECORD_BYTES records, each that many bytes of u32 members at consecutive word offsets
+/// (BinInput's day, hour and value), and binding 1 one of atomic u32 bins of WORD_BYTES. naga
+/// validates any layout the kernel reads consistently, so a fourth record member would read
+/// 16-byte strides over the host's 12-byte records. Every other kind fixes no element: its kernel
+/// bounds each array by arrayLength.
+fn check_elements(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
+    if kind != PipelineKind::Compute(ComputeKind::Bin2d) {
+        return Ok(());
+    }
+    // The element type and stride of the runtime-sized array bound at group 0, `binding`.
+    let element = |binding: u32| {
+        module.global_variables.iter().find_map(|(_, global)| {
+            let slot = global.binding.as_ref()?;
+            if slot.group != 0 || slot.binding != binding {
+                return None;
+            }
+            match module.types[global.ty].inner {
+                TypeInner::Array { base, size: ArraySize::Dynamic, stride } => {
+                    Some((&module.types[base].inner, u64::from(stride)))
+                }
+                _ => None,
+            }
+        })
+    };
+    let words: Vec<u64> = (0..BIN_2D_RECORD_BYTES / WORD_BYTES).map(|w| w * WORD_BYTES).collect();
+    let record = element(0).is_some_and(|(inner, stride)| match inner {
+        TypeInner::Struct { members, span } => {
+            let offsets: Vec<u64> = members.iter().map(|member| u64::from(member.offset)).collect();
+            let all_u32 = members
+                .iter()
+                .all(|member| module.types[member.ty].inner == TypeInner::Scalar(Scalar::U32));
+            stride == BIN_2D_RECORD_BYTES
+                && u64::from(*span) == BIN_2D_RECORD_BYTES
+                && offsets == words
+                && all_u32
+        }
+        _ => false,
+    });
+    let bins = element(1).is_some_and(|(inner, stride)| {
+        stride == WORD_BYTES && *inner == TypeInner::Atomic(Scalar::U32)
+    });
+    if record && bins {
+        Ok(())
+    } else {
+        Err(XtaskError::Layout { kind, detail: "storage elements" })
+    }
+}
+
+/// Fails the first expected file that is missing and the first file under `dir` no kind expects.
+fn same_files(dir: &Path, expected: &[(PipelineKind, PathBuf)]) -> Result<(), XtaskError> {
+    let found = files_under(dir)?;
+    if let Some((kind, _)) = expected.iter().find(|(_, path)| !found.contains(path)) {
+        return Err(XtaskError::MissingShader { kind: *kind });
+    }
+    let unexpected = found.iter().find(|path| expected.iter().all(|(_, wanted)| wanted != *path));
+    if let Some(path) = unexpected {
+        return Err(XtaskError::ExtraShader { path: path.clone() });
+    }
+    Ok(())
+}
+
+/// Every file under `dir`, recursively and sorted; a missing directory holds none.
+fn files_under(dir: &Path) -> Result<Vec<PathBuf>, XtaskError> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        if !next.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&next)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+// graphics/xtask/src/commands/check.rs
+/// The check command main.rs dispatches (commands::check::run), here its shader part: the
+/// committed shader trees against PipelineKind::ALL. ShaderTree::check and the private helpers it
+/// reads live with ShaderTree in build_shaders.rs, so this command calls only its public API.
+pub fn run() -> Result<(), XtaskError> {
+    ShaderTree::under(Path::new(".")).check()
+}
+
+'''
+
+supporting_types_example = '''
+/*
+# xtask error
+One enum for every xtask command: XtaskError carries the shader source and the naga message, the
+PipelineKind with a missing output, the path of an extra output or unregistered source, a kind
+whose reflected entry points or layout drifted, an artefact file that is not TOML, a missing budget
+key and the size-gate path with the measured and budgeted bytes. It stays in xtask; the build tool
+never ships in a crate.
+
+Architecture Layer: xtask
+Bounded Context: build
+
+Properties:
+- `Io`: a filesystem or process I/O error
+- `Shader`: the source path and the naga message that failed
+- `MissingShader`: the PipelineKind with no source or committed output
+- `ExtraShader`: a source or output no PipelineKind owns
+- `Layout`: the PipelineKind whose reflected entry points, bindings (an unused one included),
+  uniform size, Bin2d storage elements or workgroup size differ from its declaration
+- `Toml`: the artefact file that is not valid TOML and the parser's message
+- `Budget`: the artefact file and the key it lacks or holds with another type
+- `Size`: the artefact path, its measured bytes and its budget
+
+Invariants:
+A command returns the error instead of panicking; a validation failure writes nothing; a missing
+budget is an error, never a zero.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: xtask runs as one process on one thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// One xtask failure: I/O, shader validation, shader-tree drift, a budget key or a size breach.
+#[derive(Debug, thiserror::Error)]
+pub enum XtaskError {
+    /// A filesystem or process I/O error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// A source naga could not parse, validate or translate.
+    #[error("shader validation failed for {path:?}: {message}")]
+    Shader {
+        /// The WGSL source.
+        path: PathBuf,
+        /// naga's message.
+        message: String,
+    },
+    /// A kind with no source or no committed output.
+    #[error("missing shader source or committed output for {kind:?}")]
+    MissingShader {
+        /// The kind.
+        kind: PipelineKind,
+    },
+    /// A source or output no PipelineKind owns.
+    #[error("unregistered shader file {path:?}")]
+    ExtraShader {
+        /// The file.
+        path: PathBuf,
+    },
+    /// A source whose reflected layout differs from its kind's declaration.
+    #[error("{kind:?} shader {detail} differ from the declared layout")]
+    Layout {
+        /// The kind.
+        kind: PipelineKind,
+        /// What differs: its entry points, bindings, uniform size, storage elements or workgroup
+        /// size.
+        detail: &'static str,
+    },
+    /// An artefact file that is not valid TOML.
+    #[error("{path:?} is not valid TOML: {message}")]
+    Toml {
+        /// The artefact file.
+        path: PathBuf,
+        /// The TOML parser's message.
+        message: String,
+    },
+    /// An artefact file that lacks a budget key or holds one of another type.
+    #[error("{path:?} has no valid {key}")]
+    Budget {
+        /// The artefact file.
+        path: PathBuf,
+        /// The table and key, such as "[graphics] wasm_gzip_budget_bytes".
+        key: String,
+    },
+    /// A built artefact over its budget.
+    #[error("size gate exceeded for {path:?}: {measured} > {budget} bytes")]
+    Size {
+        /// The measured artefact.
+        path: PathBuf,
+        /// Its measured bytes.
+        measured: u64,
+        /// Its budget.
+        budget: u64,
+    },
+}
+'''
+
+[quick_check]
+check = """
+Is naga named only by xtask?
+Does the command write SPIR-V 1.3 and the normalised WGSL only after every source validates?
+Does each stage file carry the stage its suffix prescribes, from exactly the declared entry points?
+Is the WGSL banner the canonical shaders/{family}/{stem}.wgsl path, whatever the build root?
+Does check fail a missing or extra output, an unregistered source, a swapped entry point, a
+swapped texture and sampler, a bound binding no entry point uses (declared or surplus), a uniform
+over UNIFORM_BLOCK_BYTES, a Bin2d record or bin unlike the host's and a drifted layout?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §2.4 and §12.6",
+  "design-rules/shaders/naga-translation.toml",
+  "comment-structures/composition_root/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

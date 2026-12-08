@@ -1,0 +1,166 @@
+# ============================================================
+# CROSS-CUTTING RULE: The UniFFI bridge
+# ============================================================
+# Applies to: :sdk:shared:ffi:infrastructure (the generated bindings and NativeCore) and
+# :sdk:shared:core:infrastructure (the Uniffi*Adapters).
+# Authority: stack/_blueprints/kotlin-sdk.md §2.2, §3.3-§3.4, §5.2, §6.4 `Foreign Side`, §9;
+# _cross_target contracts/uniffi-contract.toml [hosts.kotlin-sdk]. The bridge is an
+# anti-corruption layer: generated types exist in one project, records cross as mapped Kotlin
+# values, and every callback obeys the core's three obligations.
+
+[metadata]
+rule_id = "uniffi-bridge"
+category = "ffi"
+severity = "error"
+applies_to = ["infrastructure"]
+version = "1.0.0"
+
+[rule]
+name = "One bridge, three callbacks, records never leave the adapter layer"
+description = """
+`:sdk:shared:core:infrastructure` is the only project that imports
+`{project_package}.sdk.shared.ffi.*` or `com.sun.jna.*` from outside the FFI owner; its `Uniffi*Adapter`s implement
+`AgentCoreContract` over the exported objects and implement the generated callback
+interfaces of `_cross_target` `uniffi-contract.toml [callback_interfaces].exactly_three` (the product's device-control methods: `product/contracts/callback-interfaces.toml [device_controller].methods`) over the Kotlin
+contracts. Every callback obeys `_cross_target` `uniffi-contract.toml [host_obligations]`. The
+one sanctioned `runBlocking` is `UniffiDeviceControllerAdapter`'s. A generated record is mapped to
+a domain record before it leaves the project; no other project sees a generated type.
+"""
+
+# ============================================================
+# THE FILES AND THEIR HOMES
+# ============================================================
+
+[files]
+generated = "android/sdk/shared/ffi/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/ffi/{project}_core.kt for the root namespace and .../sdk/shared/ffi/{namespace}/{project}_{namespace}.kt for each module namespace"
+hand_written = "android/sdk/shared/ffi/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/ffi/NativeCore.kt"
+adapters = "android/sdk/shared/core/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/core/infrastructure/adapters/"
+adapter_files = [
+  "Uniffi{Export}Adapter: implements AgentCoreContract over the exported objects",
+  "UniffiDeviceControllerAdapter: implements the generated device-control callback",
+  "UniffiAgentEventSinkAdapter: implements the generated AgentEventSink",
+  "UniffiLogSinkAdapter: implements the generated LogSink",
+  "UniffiErrorMapper: every generated {Object}Exception -> CoreError",
+  "UniffiRecordMapper: generated record -> domain record, PlanProgressRecord included",
+  "UniffiCoreFactory: load(), create(...), the one construction site",
+]
+package = "{project_package}.sdk.shared.ffi (root namespace) and {project_package}.sdk.shared.ffi.{namespace} (per module namespace, X-10; L-38), from sdk/uniffi.toml"
+committed = "the generated bindings are committed and drift-checked by checkBindingsDrift and just check-drift; never hand-edited"
+never = ["a generated type in a domain, application or api signature", "a com.sun.jna import outside the FFI owner and core infrastructure bridge", "a hand edit to a generated file"]
+
+# ============================================================
+# THE LOCAL MAPPING (the contract itself is cited, never restated)
+# ============================================================
+
+[contract_citations]
+callbacks = "the contract's three callback interfaces, their obligations and the report-only rule: `_cross_target` `uniffi-contract.toml [callback_interfaces]` and `[host_obligations]`; this target adds only the `Uniffi*Adapter` names in [files]."
+device_controller = "the `KioskControllerContract` protocol and its error mapping: `uniffi-contract.toml [callback_interfaces]` and `[errors]`; this file names the Kotlin adapter that implements it."
+records = "records versus wire DTOs, the Option/empty-list and `#[uniffi(default)]` mapping: `uniffi-contract.toml [records]`; `UniffiRecordMapper` is the one local mapper."
+errors = "one generated exception class per exported object and the exhaustive `when`: `uniffi-contract.toml [errors]`; `UniffiErrorMapper` is the one local match."
+versioning = "the expected SDK API version, the mismatch code and the load order: `uniffi-contract.toml [versioning]` and `[hosts.kotlin-sdk]`; `NativeCore.EXPECTED_SDK_API_VERSION` is the one local literal."
+generation = "which generator writes which file and that the output is committed and drift-checked: `uniffi-contract.toml [generation]` and `folder-structures/generated/artefacts.toml [[artefacts]]`."
+
+[device_controller]
+contract = "KioskControllerContract { readScreen(); takeScreenshot(maxLongEdge); perform(action, notificationKey?) }"
+reply = "the notification-reply action kind of product/contracts/vocabularies.toml [vocabulary.enums] ActionKind carries the notification_key; the adapter splits it into the notification-reply action plus the NotificationKey, never a fourth callback"
+screenshot = "raw pixels (width, height, stride, format, pixels), already downscaled; Kotlin encodes nothing"
+run_blocking = "The adapter runs each synchronous device request on dispatchers.callback within CALLBACK_TIMEOUT_MS minus its margin. A local timeout becomes KioskControllerException.Interrupted; Rust owns the outer TimedOut result."
+
+[pushed_not_pulled]
+rule = "audio frames, notification snapshots, connectivity, consent, call-screening requests and usage events are pushed by Kotlin into exported methods"
+exports = ["AudioApi.pushFrames", "AgentApi.pushNotification", "SyncApi.setConnectivity", "AccountApi.grantConsent", "AccountApi.withdrawConsent", "CallScreeningApi.screenCall", "ReadingLogApi.pushUsageEvent"]
+never = ["a fourth callback", "an AudioSource", "a NotificationSource", "a ConsentPrompter", "updateConsent", "a key-provider callback"]
+
+[kdoc]
+foreign_side = "every Uniffi*Adapter carries a `Foreign Side:` section: the rust-sdk trait/record it mirrors, the UniFFI namespace and the timeout obligation"
+threading = "every adapter carries a Threading: section"
+implements = "every adapter carries an Implements: section with the guarantees it honours"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // a generated type in the public API
+suspend fun startRun(goal: String): RunStartedRecord
+❌ // a callback that blocks the Rust thread and throws its own exception
+override fun onEvent(event: AgentEventRecord) { Thread.sleep(10_000); throw IOException("busy") }
+❌ // a second importer of JNA
+import com.sun.jna.Pointer   // in :sdk:kiosk:infrastructure
+❌ // the bindings edited by hand
+data class FixedRecord(...)  // in {project}_core.kt
+"""
+
+good = """
+✅ /** Maps every generated exception onto the domain error, keeping its code. */
+✅ internal object UniffiErrorMapper {
+✅     fun map(e: CirculationException): CoreError = when (e) {
+✅         is CirculationException.Validation -> CoreError.Validation(ErrorCode(e.code), e.field)
+✅         is CirculationException.NotFound -> CoreError.NotFound(ErrorCode(e.code))
+✅         is CirculationException.Conflict -> CoreError.Conflict(ErrorCode(e.code))
+✅         is CirculationException.Unauthenticated -> CoreError.Unauthenticated(ErrorCode(e.code))
+✅         is CirculationException.Unavailable -> CoreError.Unavailable(ErrorCode(e.code))
+✅         is CirculationException.PolicyBlocked ->
+✅             CoreError.PolicyBlocked(ErrorCode(e.code), e.reason)
+✅         is CirculationException.BudgetExhausted -> CoreError.BudgetExhausted(ErrorCode(e.code))
+✅         is CirculationException.ConsentRequired ->
+✅             CoreError.ConsentRequired(ErrorCode(e.code), SharingPurpose.fromWire(e.purpose))
+✅         is CirculationException.UpdateRequired ->
+✅             CoreError.UpdateRequired(ErrorCode(e.code), e.minAppVersion)
+✅         is CirculationException.ShutDown -> CoreError.ShutDown(ErrorCode(e.code))
+✅         is CirculationException.Reentrant -> CoreError.Reentrant(ErrorCode(e.code))
+✅         is CirculationException.CodeRefused -> CoreError.CodeRefused(ErrorCode(e.code))
+✅         is CirculationException.Rejected -> CoreError.Rejected(ErrorCode(e.code))
+✅         is CirculationException.ProtocolMismatch ->
+✅             CoreError.ProtocolMismatch(ErrorCode(e.code), e.minAppVersion)
+✅         is CirculationException.Internal -> CoreError.Internal(ErrorCode(e.code))
+✅     }
+✅ }
+✅ // UniffiDeviceControllerAdapter implements the generated KioskController. Its perform member:
+✅     override fun perform(action: ActionRecord): ActionOutcomeRecord =
+✅         runBlocking(dispatchers.callback) {
+✅             withTimeoutOrNull(CoreConstants.CALLBACK_TIMEOUT_MS - CALLBACK_MARGIN_MS) {
+✅                 val outcome = controller.perform(action.toAction(), action.notificationKey())
+✅                 when (outcome) {
+✅                     is Outcome.Ok -> outcome.value.toRecord()
+✅                     is Outcome.Err -> when (outcome.error) {
+✅                         is PortError.NotFound -> ActionOutcome.TargetMissing.toRecord()
+✅                         else -> throw outcome.error.toKioskControllerException()
+✅                     }
+✅                 }
+✅             } ?: throw KioskControllerException.Interrupted()
+✅         }
+"""
+
+[examples.drift]
+code = """
+// just check-drift greps both literals and fails when they differ:
+//   sdk/crates/shared/common/presentation/src/constants/api_version_constants.rs : SDK_API_VERSION
+// android/sdk/shared/ffi/infrastructure/src/main/kotlin/.../NativeCore.kt :
+// EXPECTED_SDK_API_VERSION The Kotlin bindings and ErrorCodes.kt are generated; checkBindingsDrift
+// fails a stale copy.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Do only :sdk:shared:ffi:infrastructure and :sdk:shared:core:infrastructure name the bindings or JNA?
+✅ Is there exactly one adapter per callback and per export?
+✅ Does every callback return inside CALLBACK_TIMEOUT_MS and raise only KioskControllerException?
+✅ Is the one runBlocking in UniffiDeviceControllerAdapter?
+✅ Does a generated record leave the bridge only as a mapped domain record?
+✅ Does every Uniffi*Adapter carry Foreign Side:, Threading: and Implements:?
+✅ Is the version check the one EXPECTED_SDK_API_VERSION mechanism, drift-checked?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]

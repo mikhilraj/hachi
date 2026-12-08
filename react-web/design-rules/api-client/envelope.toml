@@ -1,0 +1,188 @@
+# ============================================================
+# DESIGN RULE: The request envelope
+# ============================================================
+# Path: packages/api-client/src/client/ and src/headers/ (react-web.md section 10.2, 10.5). One
+# request builder: base URL, generated path, the fixed headers, the JSON envelope, the limits and
+# the status mapping. Every network call in web/ passes through it.
+
+[metadata]
+rule_id = "api-envelope"
+layer = "packages"
+category = "api-client"
+severity = "error"
+applies_to = ["packages"]
+version = "1.0.0"
+binds = ["react-web"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder; the wire rule is cited by path"
+rust-backend = "section 9.3: web/ is a browser client; the backend serves the envelope"
+rust-sdk = "L-149: the sdk's client is the device's; the browser has its own"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+
+[rule]
+name = "One envelope, the fixed headers, one base URL, checked limits"
+description = """
+The client builds every request in one place: the base URL from app/environment/environment.ts, the
+generated PATH_* route (a parameterised one through buildPath), the fixed headers from the Session
+(X-Device-Id always after beginLogin, Authorization only when signed in and only after the target
+origin is checked), X-Correlation-Id, X-Protocol-Version, X-App-Version ({project}-web/<version>)
+and, on a POST, an Idempotency-Key minted once if the caller supplied none. A JSON body sets
+Content-Type: application/json; a multipart upload sets no Content-Type by hand: the browser writes
+the boundary into the one Request snapshot every attempt clones. The client reads a Deprecation
+response header and calls the injected onDeprecated(route) hook, which the app logs by route only
+in a development build. It unwraps the ApiResponse envelope {status, data, metadata}: request
+returns data and requestPage returns {data, nextCursor} from ResponseMetadata.next_cursor. It
+checks the encoded JSON against MAX_JSON_BODY_BYTES, every audio part of a multipart body against
+MAX_AUDIO_CHUNK_BYTES and page_size against MAX_PAGE_SIZE before the first send, and maps every
+status to the ApiError class. A 401 whose decoded code is UNAUTHENTICATED or TOKEN_EXPIRED calls
+the injected onUnauthorized() once before the error is thrown; any other 401 code does not. It
+imports no React, no query cache and no render.
+"""
+
+[cross_cutting]
+inherit_from = ["../_cross_cutting/layer-dependencies.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  "../_cross_cutting/observability.toml",
+  "../_cross_cutting/auth.toml",
+  "errors.toml",
+]
+
+[envelope_rules]
+base_url = "The one ApiClient receives the build-time base URL and a fetch implementation; no method reads import.meta.env."
+path = "Every method uses a generated PATH_* constant; a parameterised path is filled through buildPath with encodeURIComponent, and a hand-written path or a local .replace is a finding."
+headers = "X-Device-Id and, when signed in, Authorization (both from Session.authorize); X-Correlation-Id, X-Protocol-Version, X-App-Version; Idempotency-Key on every POST, minted once if absent."
+origin = "The target URL's origin is compared with the base URL's origin before buildHeaders calls authorize; a path on another origin is refused and no bearer is sent."
+app_version = "X-App-Version is '{project}-web/<version>' from the build; the browser cannot set User-Agent (X5)."
+body = "JSON with snake_case keys through the generated DTO and Content-Type: application/json; the encoded body is measured with TextEncoder and a body over MAX_JSON_BODY_BYTES throws a RangeError before send."
+audio = "A FormData body is snapshotted once into a Request before the first attempt, so the browser writes the multipart boundary and Content-Type and the client never sets one by hand; every attempt sends a clone of that snapshot, so each retry under one Idempotency-Key carries the same boundary and body bytes, and the caller's FormData is not kept. Every audio/* Blob part is checked against MAX_AUDIO_CHUNK_BYTES and an over-limit part throws a RangeError before send."
+pagination = "The page query uses the generated PageQueryDto field names and DEFAULT_PAGE_SIZE; requestPage returns {data, nextCursor} from the envelope metadata, and page_size outside 1..MAX_PAGE_SIZE throws a RangeError before send."
+deprecation = "Every response's Deprecation header, a request's or a stream's, is read before the status is branched on and passed to the injected onDeprecated(route); the app logs the route in a development build only, never a body or a header value."
+status = "The response status maps through the wire contract's status_mapping; a successful envelope's data is returned and its error becomes an ApiError instance. A success body whose status is not success, or whose JSON cannot be parsed, is ApiError.parse(); an error body that cannot be parsed still maps by its status. A body read that the signal cancels is ApiError.aborted() and one whose transfer fails is ApiError.network(), for success and error bodies alike, so a dropped GET body is retried."
+no_react = "No React, no hook, no TanStack Query import; the app wraps a method in a query or a mutation."
+unauthorized = "A 401 from a request or a stream whose decoded code is UNAUTHENTICATED or TOKEN_EXPIRED calls the injected onUnauthorized() once, before the ApiError is thrown; any other 401 code does not. main.tsx wires it to app/session's signOutNow, which clears the cache, streams, worker, OIDC values and token, and the hook receives no response, token or correlation id."
+holder = "main.tsx constructs the one ApiClient, calls configureApiClient(apiClient) once before render and never passes the instance through a feature; a hook or a query-option caller reads it through getApiClient()."
+one_fetch = "No second fetch call in an app; the platform fetch is named only here, and openStream uses it for the one SSE route. The staff OIDC callback's token-endpoint exchange is the one named exception: it sends no API bearer and never reaches the backend origin."
+idempotency = "A POST without a caller key mints one with crypto.randomUUID() before the first attempt and reuses it across every retry; the retry policy never mints or replaces it."
+
+[enforcement]
+test = "the test covers the success envelope, the error envelope, a paged next_cursor, a missing next_cursor, an over-limit JSON body, an over-limit audio part, an over-limit page_size, a FormData body with no hand-set Content-Type whose retry resends the same boundary and body hash, an aborted and a failed body read on a success and an error answer, a deprecated stream, a 401 UNAUTHENTICATED or TOKEN_EXPIRED that calls onUnauthorized and a 401 with another code that does not, every header, an origin mismatch and a POST that mints its key once."
+eslint = "boundaries: only this package may call fetch and import the wire types; an app import of fetch is a finding."
+review = "a hand-written path, a missing header, a literal base URL or a second fetch is blocking."
+
+[quick_check]
+check = """
+- Is the base URL injected once and read nowhere else?
+- Does every method use a generated PATH_* constant?
+- Are X-Device-Id and the signed-in Authorization present, with Idempotency-Key on every POST?
+- Does a JSON body set Content-Type and does a FormData body leave it to the browser's one
+  snapshot, cloned unchanged for every retry?
+- Is the encoded JSON, every audio part and page_size checked before send?
+- Is a Deprecation response logged by route in development only?
+- Is a parameterised path filled through buildPath, never a local replace?
+- Is the origin checked before the bearer is attached?
+- Does request unwrap the envelope and requestPage return {data, nextCursor}?
+- Is the body checked against the generated limit before send?
+- Does only a 401 UNAUTHENTICATED or TOKEN_EXPIRED call onUnauthorized before the throw?
+- Does the status map to an ApiError instance?
+"""
+
+[example]
+code = '''
+// packages/api-client/src/client/ApiClient.ts (the request path, condensed from the class)
+const CONTENT_TYPE_HEADER = "Content-Type";
+const JSON_CONTENT_TYPE = "application/json";
+
+type PreparedBody =
+  | { readonly kind: "none" }
+  | { readonly kind: "json"; readonly value: string }
+  | { readonly kind: "form"; readonly snapshot: Request };
+
+async function request<T>(input: ApiRequest): Promise<T> {
+  const method = input.method ?? "GET";
+  const url = new URL(input.path, baseUrl);
+  if (url.origin !== new URL(baseUrl).origin) {
+    throw new TypeError("Refusing a request to another origin");
+  }
+  const correlationId = input.correlationId ?? crypto.randomUUID();
+  const idempotencyKey =
+    method === "POST" ? (input.idempotencyKey ?? crypto.randomUUID()) : undefined;
+  const body = prepareBody(url, method, input.body);
+  const attempt = async (): Promise<T> => {
+    const headers = session.authorize(new Headers({ Accept: JSON_CONTENT_TYPE }));
+    headers.set(HEADER_CORRELATION_ID, correlationId);
+    headers.set(HEADER_PROTOCOL_VERSION, String(PROTOCOL_VERSION));
+    headers.set(HEADER_APP_VERSION, `{project}-web/${APP_VERSION}`);
+    if (idempotencyKey !== undefined) {
+      headers.set(HEADER_IDEMPOTENCY_KEY, idempotencyKey);
+    }
+    const response = await dispatch(url, method, body, headers);
+    if (!response.ok) {
+      throw toApiError(response, await readJson(response), correlationId);
+    }
+    return unwrapSuccess<T>(await readJson(response));
+  };
+  return withRetry(attempt, { method, hasIdempotencyKey: idempotencyKey !== undefined });
+}
+
+/** Encodes JSON once, or snapshots a FormData body once into a Request the browser frames. */
+function prepareBody(url: URL, method: string, body: unknown): PreparedBody {
+  if (body === undefined) {
+    return { kind: "none" };
+  }
+  if (body instanceof FormData) {
+    checkAudioParts(body);
+    return { kind: "form", snapshot: new Request(url, { method, body }) };
+  }
+  const encoded = JSON.stringify(body);
+  if (new TextEncoder().encode(encoded).byteLength > MAX_JSON_BODY_BYTES) {
+    throw new RangeError("The encoded body exceeds MAX_JSON_BODY_BYTES");
+  }
+  return { kind: "json", value: encoded };
+}
+
+/** Sends one attempt: a clone of the multipart snapshot, or the JSON or bodiless call. */
+function dispatch(
+  url: URL,
+  method: string,
+  body: PreparedBody,
+  headers: Headers,
+): Promise<Response> {
+  if (body.kind === "form") {
+    const attempt = body.snapshot.clone();
+    headers.forEach((value, name) => {
+      attempt.headers.set(name, value);
+    });
+    return fetch(attempt);
+  }
+  if (body.kind === "json") {
+    headers.set(CONTENT_TYPE_HEADER, JSON_CONTENT_TYPE);
+  }
+  return fetch(url, { method, headers, ...(body.kind === "json" ? { body: body.value } : {}) });
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 10.2 and section 10.5",
+  "_cross_target design-rules/contracts/wire-contract.toml",
+  "errors.toml",
+]
+do = [
+  "use a generated path",
+  "send the fixed headers, with Content-Type on a JSON body",
+  "check a limit before send",
+]
+never = [
+  "hand-write a path or a header name",
+  "read the base URL in a method",
+  "call fetch outside this package",
+]

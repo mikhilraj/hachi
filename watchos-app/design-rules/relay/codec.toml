@@ -1,0 +1,176 @@
+# ============================================================
+# DESIGN RULE: Relay codec: check the cap, refuse the version, never throw on unknown
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/watchos-app.md section 4.2, section 7.2,
+# section 8; D18; .code-generation-config/stack/_cross_target/design-rules/contracts/
+# versioning-compatibility.toml.
+# One target, so the rule lives in this folder and binds watchos-app only (L-110).
+
+[metadata]
+rule_id = "relay-codec"
+layer = "relay"
+category = "relay/codec"
+severity = "error"
+applies_to = ["relay"]
+version = "1.0.0"
+
+[rule]
+name = "Relay codec: check the cap, refuse the version, never throw on unknown"
+description = """
+RelayCodec encodes and decodes Data. It refuses a payload larger than the 16 KiB envelope cap
+before decoding, refuses a contract_version it does not know without decoding the body, decodes
+an unknown enum raw value to .unknown, and reports a structurally malformed envelope as
+RelayError.malformed(kind:). It is a pure function over Data: no file, no session and no clock.
+"""
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/watchos-app/design-rules/relay/_relay_layer_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/relay-contract.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/error-handling.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/type-system/exhaustive-enums.toml",
+  ".code-generation-config/stack/watchos-app/design-rules/_cross_cutting/performance.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+]
+
+[codec_rules]
+cap_first = "decode checks data.count against RelayContract.maxEnvelopeBytes before any JSON work"
+version_first = "decode reads contract_version first and throws versionMismatch without decoding the body"
+malformed = "a missing or malformed kind or body is RelayError.malformed(kind:), with .unknown when the envelope declared none"
+unknown = "an unrecognised enum raw value becomes .unknown; the codec never throws for it"
+one_decoder = "one JSONDecoder and one JSONEncoder are configured once; a second decoder in the shell is a finding"
+no_polymorphism = "the envelope switches on kind and decodes the one body; a decode attempt of every body is a finding"
+date = "the codec uses one ISO-8601 date strategy recorded here; a per-call date formatter is a finding"
+pure = "the codec touches no file, no session, no clock and no logger"
+error_codes = "a transport or SDK failure keeps its registry ErrorCode; the codec invents no code"
+
+[stability_rules]
+deterministic = "the same Data decodes to an equal value and the same value encodes to equal Data"
+stable_order = "encode uses sortedKeys so two equal values produce byte-equal Data for the fixture test"
+no_floating = "no Double for a count, a minor unit or a timestamp; counts are Int and dates are ISO-8601"
+no_optional_body = "the body is never optional: a kind without its body is malformed"
+
+[isolation_rules]
+none = "the codec is a Sendable struct with no isolation"
+no_ui = "the codec returns values and RelayError; a LocalizedStringResource is the mapper's"
+no_store = "the codec returns Data; the store writes it and the shell decides when"
+
+[unknown_rules]
+enums = "every enum decodes an unknown raw value to .unknown"
+kind = "an unknown kind decodes to .unknown and is ignored after the version check"
+body = "an unknown body is not decoded; the envelope is malformed for a known kind"
+test = "RelayCodecTests asserts the unknown path for every enum"
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+allowed = "decode(data) throws .tooLarge(actualBytes:) before the envelope decodes."
+forbidden = "A decoder that reads the body and then compares the version."
+
+[enforcement]
+compliance_scan = "Read RelayCodec and RelayError. Flag a decode without the cap, a version check after the body decode, a throw on an unknown raw value, a second decoder, a non-ISO date strategy and a file or session call. Report file:line and the check that must move first."
+
+[quick_check]
+check = """
+✅ Is the cap checked before decoding?
+✅ Is the version refused before the body decodes?
+✅ Does every unknown raw value decode to .unknown?
+✅ Is a malformed envelope RelayError.malformed(kind:)?
+✅ Is the codec pure and deterministic?
+✅ Is there exactly one decoder?
+"""
+
+[test_expectations]
+files = ["Tests/{Project}WatchRelayTests/Contract/RelayCodecTests.swift", "Tests/{Project}WatchRelayTests/Contract/RelayVersionTests.swift"]
+rule = "the suite asserts the cap, the version refusal, every unknown path, the malformed cases and byte-equal re-encoding"
+
+[example]
+code = '''
+// Sources/{Project}WatchRelay/Codec/RelayCodec.swift
+public struct RelayCodec: Sendable {
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    private struct RelayVersionProbe: Decodable {
+        let contractVersion: UInt32
+        let kind: RelayKind
+
+        private enum CodingKeys: String, CodingKey {
+            case contractVersion = "contract_version"
+            case kind
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            contractVersion = try fields.decode(UInt32.self, forKey: .contractVersion)
+            kind = (try? fields.decode(RelayKind.self, forKey: .kind)) ?? .unknown
+        }
+    }
+
+    public init() {
+        decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+    }
+
+    public func decode(_ data: Data) throws -> RelayEnvelope {
+        guard data.count <= RelayContract.maxEnvelopeBytes else {
+            throw RelayError.tooLarge(actualBytes: data.count)
+        }
+        guard let probe = try? decoder.decode(RelayVersionProbe.self, from: data) else {
+            throw RelayError.malformed(kind: .unknown)
+        }
+        guard probe.contractVersion == RelayContract.contractVersion else {
+            throw RelayError.versionMismatch(found: probe.contractVersion)
+        }
+        do {
+            return try decoder.decode(RelayEnvelope.self, from: data)
+        } catch {
+            throw RelayError.malformed(kind: probe.kind)
+        }
+    }
+
+    public func encode(_ envelope: RelayEnvelope) throws -> Data {
+        let data = try encoder.encode(envelope)
+        guard data.count <= RelayContract.maxEnvelopeBytes else {
+            throw RelayError.tooLarge(actualBytes: data.count)
+        }
+        return data
+    }
+}
+
+public enum RelayError: Error, Sendable, Equatable {
+    case malformed(kind: RelayKind)
+    case tooLarge(actualBytes: Int)
+    case versionMismatch(found: UInt32)
+    case unsupportedKind(RelayKind)
+    case unreachable
+
+    public var code: String {
+        switch self {
+        case .malformed, .versionMismatch, .unsupportedKind: "PROTOCOL_UNSUPPORTED"
+        case .tooLarge: "PAYLOAD_TOO_LARGE"
+        case .unreachable: "OFFLINE"
+        }
+    }
+
+    public var isRetryable: Bool {
+        switch self {
+        case .unreachable: true
+        case .malformed, .tooLarge, .versionMismatch, .unsupportedKind: false
+        }
+    }
+}
+
+public extension Error {
+    var code: String { (self as? RelayError)?.code ?? "INTERNAL" }
+    var isRetryable: Bool { (self as? RelayError)?.isRetryable ?? false }
+}
+'''

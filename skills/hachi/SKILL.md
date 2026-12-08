@@ -1,0 +1,52 @@
+---
+name: hachi
+description: Query pinned hachi architecture rules, folder structures, templates and compliance checklists through the scoped `hachi mcp` server, and run the mechanical gates through `hachi mcp` or the `hachi` CLI. Use whenever working in a repository configured with `.code-generation-config/hachi.toml` or `.code-generation-config/stack/`.
+---
+
+# Working with a `hachi`-governed repository
+
+Repositories governed by `hachi` pin a stack version in `.code-generation-config/hachi.toml` (or, in legacy mode, vendor a subtree at `.code-generation-config/stack/`) and list their active targets in `.code-generation-config/product/product.toml [targets] active`.
+
+Always query stack rules through the `hachi` MCP tools rather than guessing or scanning inactive targets. The `hachi` CLI has no query commands: it manages the pin (`init`, `fetch`, `upgrade`) and runs the gates. Every MCP query is strictly scoped to the repository's active targets (plus `_cross_target`) and reads the stack that `hachi_project_context` reports as the resolution mode:
+
+- `cached-pin`: the exact version pinned in `hachi.toml`, read from the shared cache (`~/.cache/hachi/<version>-<hash>/stack/`), whose tree digest is verified again on every call and which stays locked until the call is done; an entry holding anything the export never wrote is refused.
+- `local-override`: the checkout named by `HACHI_LOCAL_PATH`, as it is on disk.
+- `legacy-subtree`: the vendored `.code-generation-config/stack/`, as it is on disk.
+
+## Required workflow
+
+1. **Discover project scope first**
+   Call `hachi_project_context(repo_path)` at the start of any architecture, scaffolding, or code-generation task, passing the repository's absolute path (every tool rejects a relative `repo_path`). This returns:
+   - the pinned stack version and resolution mode (`cached-pin`, `local-override`, or `legacy-subtree`),
+   - the authoritative `active_targets` list,
+   - the required reading order,
+   - the module manifest from `product/product.toml` (each row's name, target, phase, layers, exports, features and roles).
+
+2. **Query rules strictly within active targets**
+   - Call `hachi_list_rules(repo_path, target?, category?)` to discover rule IDs for active targets.
+   - Call `hachi_get_rule(repo_path, target, rule_id)` before writing or modifying code governed by that rule. Always honor both `binding_cross_target_rules` (`_cross_target` wins on conflict, L-110) and any returned `product_override`.
+   - Inactive targets are intentionally rejected so unrelated platform rules never pollute context.
+
+3. **Check exact folder structures and templates on demand**
+   - Call `hachi_get_folder_structure(repo_path, target, category?)` before creating new files, crates, or modules; enforce L-148 module-file rules (`mod.rs`, `lib.rs`, `__init__.py`, `.kt`).
+   - Call `hachi_get_template(repo_path, target, path?)` (omit `path` or pass `path = ""` to list available templates for that target) to fetch canonical code and comment templates rather than inventing shapes.
+   - One tool result carries at most 8 MiB of file text. If a call is refused as too large, narrow it (a `category`, one `rule_id` or one template `path`).
+
+4. **Run mechanical gates before compliance review**
+   Run deterministic gates through `hachi_run_gates(repo_path, gate)` (or the equivalent CLI commands). Unlike the six query tools, which only read, this tool executes the resolved stack's gate scripts as subprocesses, so an MCP client may ask for approval before it runs:
+   - `check` (`hachi check`) — all 19 checks of `check_config.py`.
+   - `todo` (`hachi check --todo`) — ordered onboarding fill checklist plus all 19 checks.
+   - `boundaries` (`hachi boundaries`) — cross-target and 4-layer DDD boundary checks.
+   - `module-files` (`hachi module-files`) — L-148 module-file enforcement.
+   - `rename-check` (`hachi rename --check`) — project-identity token compliance.
+
+   The three shell gates (`boundaries`, `module-files`, `rename-check`) scan every tracked file of the git work tree, so they run only when git names the project root as its work tree's top level; a project configured inside a larger repository, or outside any git work tree, gets a gate scope error instead of a scan.
+
+5. **Run target compliance checklists**
+   After mechanical gates pass, call `hachi_get_compliance_checklist(repo_path, target)` and verify the generated or edited code against every stack prompt and any `product/compliance/<target>.md` row.
+
+## Local stack development & offline mode
+
+- To test uncommitted local edits to `hachi` without pushing a tag, set `HACHI_LOCAL_PATH=/path/to/hachi` in the shell or MCP server environment.
+- On air-gapped or CI build boxes, pre-populate the shared cache once with `hachi fetch` and run subsequent gates with `--offline` or `HACHI_OFFLINE=1` so cache misses fail closed.
+- See [`./mcp-setup.md`](./mcp-setup.md), installed next to this file, for installation and MCP client registration commands.

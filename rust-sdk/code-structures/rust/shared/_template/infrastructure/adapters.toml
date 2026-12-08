@@ -1,0 +1,913 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "adapters"
+layer = "infrastructure"
+description = "Adapters over the dependency owners: EncryptedDatabaseAdapter (SQLCipher open, PRAGMA order, migrations), SystemClockAdapter, HttpsGatewayAdapter (the one backend client, wire mapping, headers) and OpusEncoderAdapter (Opus in Ogg)"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One adapter per file: adapters/{adapter_name}_adapter.rs ->
+# {Name}Adapter, re-exported from adapters/mod.rs.
+name_pattern = "{Name}Adapter"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# An adapter holds its owner facade and configuration; Clone lets the wiring
+# share the database and gateway handles. The streaming Opus adapter uniquely owns
+# the encoder state and must never derive Clone.
+standard = []
+conditional = ["Clone for adapters sharing an Arc-backed handle"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({config}) -> Self"
+description = "Creates the adapter from the configuration bootstrap built; it performs no I/O except where the type's open method says so"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: an external crate is reached only through its owner
+# (shared_http_infrastructure for reqwest, shared_sqlite_infrastructure for rusqlite, shared_codec_infrastructure for
+# audiopus/ogg, shared_observability_infrastructure for tracing, shared_secrets_infrastructure for
+# Secret<T>). The adapter implements a domain contract and maps technical
+# failures onto the contract's error, logging the detail; no technical String
+# enters a variant.
+[imports]
+std = ["std::sync::Arc"]
+external = ["shared_http_infrastructure::reqwest", "shared_observability_infrastructure::tracing", "shared_secrets_infrastructure::Secret"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use shared_gateway_infrastructure::..., use shared_gateway_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/infrastructure/adapters/"
+use_comment_structure = true
+
+# ============================================================
+# PERFORMANCE
+# ============================================================
+[performance]
+budgets = "Every adapter states its CPU, memory and I/O cost against performance-budgets and names the constant that caps it; the Performance Considerations section replaces a separate Device Budget section."
+database_open = "EncryptedDatabaseAdapter::open <= 50 ms with a raw key (no KDF); six PRAGMAs, then the first read."
+vision = "The image adapter runs under spawn_blocking and <= 60 ms for one 768 px grid."
+network = """
+The HTTPS adapter makes one client call per operation; the client retries an idempotency-keyed
+call under MAX_ATTEMPTS with jittered backoff, and the whole call, retries included, is bounded
+by HTTP_TIMEOUT_MS or by DECISION_TIMEOUT_MS for the three decision calls.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/common/infrastructure/src/adapters/encrypted_database_adapter.rs
+//
+// One adapter per file, re-exported from adapters/mod.rs:
+//     pub mod encrypted_database_adapter;
+//     pub use encrypted_database_adapter::EncryptedDatabaseAdapter;
+//
+// The adapter owns the one SQLCipher connection. It never lets a rusqlite
+// type cross its public seam.
+
+use std::sync::{Arc, Mutex};
+
+use shared_sqlite_infrastructure::rusqlite::Connection;
+
+use crate::models::config::DatabaseConfig;
+
+/*
+Purpose: EncryptedDatabaseAdapter opens the one encrypted SQLCipher database and owns the one
+connection behind Arc<Mutex<Connection>>. It opens with the raw 32-byte key (no KDF), applies the
+six PRAGMAs in a fixed order before the first read, runs every module's migrations in order and
+hands out the connection only through with_connection, which runs the closure on a blocking
+thread. Every repository in every module goes through this adapter, so the store is encrypted as
+a whole and no second persistence path exists.
+
+Open Order:
+1. Apply PRAGMA_KEY_NAME to the secret raw-key value x'<64 hex>'; zeroize the hex buffer after use.
+2. `PRAGMA cipher_page_size = 4096`
+3. `PRAGMA cipher_memory_security = ON`
+4. `PRAGMA journal_mode = WAL`
+5. `PRAGMA cache_size = -2000`
+6. `PRAGMA foreign_keys = ON`
+Then read `schema_version`; apply pending migrations; fail with STORE_SCHEMA_TOO_NEW if the
+recorded version is newer than the code's.
+
+Business Implications:
+- The database file is unreadable without the host's key
+- A wrong key fails as STORE_LOCKED, never as a corrupt store
+- A newer schema is refused instead of being read with older code
+
+Usage Context:
+- bootstrap/storage.rs, once at create
+- Every Sqlite*Repository, through with_connection
+
+Methods Overview:
+`open()`: opens and migrates the database
+`with_connection()`: runs a closure on a blocking thread
+`close()`: drops the connection at shutdown
+
+Generics: None
+Lifetimes: The closure borrows the connection only inside the blocking call.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+/// The adapter's own store error: open keeps `NotADatabase` distinct and migrate keeps
+/// `SchemaTooNew` distinct, so bootstrap can answer STORE_LOCKED and STORE_SCHEMA_TOO_NEW.
+#[derive(Debug, thiserror::Error)]
+pub enum SqliteError {
+    /// The key did not open the store: SQLite reported SQLITE_NOTADB (extended code 26)
+    #[error("the store key did not open the database")]
+    NotADatabase,
+
+    /// A recorded schema version is newer than this build
+    #[error("the store schema is newer than this build")]
+    SchemaTooNew,
+
+    /// Any other engine failure
+    #[error("the store engine failed")]
+    Engine(#[from] shared_sqlite_infrastructure::SqliteError),
+}
+
+/// `shared_sqlite_infrastructure` surfaces the engine's `SQLITE_NOTADB` extended code when the key
+/// does not
+/// open the file; this is the one place that turns it into the adapter's spelling, so every
+/// other layer says `SqliteError::NotADatabase` and names no rusqlite type.
+fn classify_open_error(error: shared_sqlite_infrastructure::SqliteError) -> SqliteError {
+    match &error {
+        shared_sqlite_infrastructure::SqliteError::SqliteFailure(code, _)
+            if code.extended_code == shared_sqlite_infrastructure::rusqlite::ffi::SQLITE_NOTADB =>
+        {
+            SqliteError::NotADatabase
+        }
+        _ => SqliteError::Engine(error),
+    }
+}
+
+#[derive(Clone)]
+pub struct EncryptedDatabaseAdapter {
+    /// The one connection, behind a mutex because rusqlite is not Sync
+    connection: Arc<Mutex<Connection>>,
+}
+
+impl EncryptedDatabaseAdapter {
+    /*
+    Purpose: Opens the encrypted database with the raw key and applies the six PRAGMAs in the
+    documented order, then runs migrations. It runs at create, before any repository exists; a
+    wrong key is classified from SQLite's SQLITE_NOTADB extended code and stays
+    SqliteError::NotADatabase, which bootstrap turns into STORE_LOCKED, and a newer recorded schema
+    stays SqliteError::SchemaTooNew, which becomes STORE_SCHEMA_TOO_NEW.
+
+    Parameters:
+    - `config: &DatabaseConfig`: the path and the Secret<[u8; 32]> key
+
+    Returns:
+    Ok(Self) with an open, migrated connection, or Err(SqliteError) with the distinct open or
+    schema failure bootstrap needs.
+
+    Side Effects: Opens the file, sets PRAGMAs and may write the schema.
+
+    Performance: <= 50 ms; no KDF runs because the key is raw.
+
+    Thread Safety: The returned adapter is Send + Sync; the mutex serializes access.
+
+    Testing Support: An in-memory path with a fixed key opens and migrates; a wrong key asserts
+    SqliteError::NotADatabase and a newer schema asserts SqliteError::SchemaTooNew.
+
+    Visibility: pub - bootstrap/storage.rs builds it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn open(config: &DatabaseConfig) -> Result<Self, SqliteError> {
+        let connection = shared_sqlite_infrastructure::open_encrypted(config.path(), config.key())
+            .map_err(classify_open_error)?;
+        let adapter = Self {
+            connection: Arc::new(Mutex::new(connection)),
+        };
+        adapter.migrate()?;
+        Ok(adapter)
+    }
+
+    /*
+    Purpose: Runs one closure with the connection on a blocking thread. Every repository method
+    calls this, so the guard is never held across an await and a long query never blocks a runtime
+    worker. The closure returns a value; the mutex is released when it returns.
+
+    Parameters:
+    - `work: F`: the closure that uses the connection
+    - `map_error: M`: converts the adapter's SqliteError into the caller's own port error
+
+    Returns:
+    Ok(T) with the closure's value, or Err(E) when the mutex is poisoned or the blocking task is
+    cancelled. The mapper owns that conversion; there is no `From<SqliteError>` impl, so the orphan
+    rule never applies to a foreign repository error.
+
+    Side Effects: Those of the closure; one transaction per aggregate save.
+
+    Performance: One spawn_blocking hop; bounded by the query and RUNTIME_MAX_BLOCKING_THREADS.
+
+    Thread Safety: Any thread may call it; the mutex serializes the connection.
+
+    Testing Support: Tests run a SELECT 1 closure and assert the value.
+
+    Visibility: pub - every repository calls it.
+
+    Panics: None
+
+    Generics: F: FnOnce(&Connection) -> Result<T, E> + Send,
+    M: Fn(SqliteError) -> E + Send + Sync, T: Send, E: Send
+
+    Lifetimes: The closure's borrow ends before the awaiting caller resumes.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub async fn with_connection<F, T, E, M>(&self, work: F, map_error: M) -> Result<T, E>
+    where
+        F: FnOnce(&Connection) -> Result<T, E> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        M: Fn(SqliteError) -> E + Send + Sync + 'static,
+    {
+        let connection = Arc::clone(&self.connection);
+        let map_error = Arc::new(map_error);
+        let mapper = Arc::clone(&map_error);
+        shared_async_infrastructure::tokio::task::spawn_blocking(move || {
+            let guard = connection
+                .lock()
+                .map_err(|_| {
+                    SqliteError::Engine(shared_sqlite_infrastructure::SqliteError::InvalidQuery)
+                })
+                .map_err(|error| (*mapper)(error))?;
+            work(&guard)
+        })
+        .await
+        .map_err(|_| SqliteError::Engine(shared_sqlite_infrastructure::SqliteError::InvalidQuery))
+        .map_err(|error| (*map_error)(error))?
+    }
+
+    /// Checks each recorded module independently before applying pending migrations; an unknown
+    /// module, at any recorded version and 0 included, or a version newer than that module's
+    /// migration set is refused before any change.
+    fn migrate(&self) -> Result<(), SqliteError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| {
+                SqliteError::Engine(shared_sqlite_infrastructure::SqliteError::InvalidQuery)
+            })?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_version (
+                     module TEXT PRIMARY KEY NOT NULL,
+                     version INTEGER NOT NULL CHECK (version >= 0)
+                 )",
+            )
+            .map_err(SqliteError::Engine)?;
+        let mut statement = connection
+            .prepare("SELECT module, version FROM schema_version")
+            .map_err(SqliteError::Engine)?;
+        let recorded = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)))
+            .map_err(SqliteError::Engine)?;
+        for row in recorded {
+            let (module, version) = row.map_err(SqliteError::Engine)?;
+            // A module this build has no migration for is newer than this build, whatever
+            // version it recorded: an unknown module at version 0 is refused too.
+            let code_version = crate::constants::MIGRATIONS
+                .iter()
+                .filter(|migration| migration.module == module)
+                .map(|migration| migration.version)
+                .max()
+                .ok_or(SqliteError::SchemaTooNew)?;
+            if version > code_version {
+                return Err(SqliteError::SchemaTooNew);
+            }
+        }
+        drop(statement);
+        drop(connection);
+        shared_sqlite_infrastructure::migrate(&self.connection, crate::constants::MIGRATIONS)
+            .map_err(SqliteError::Engine)
+    }
+}
+
+// crates/receipts/infrastructure/src/adapters/opus_encoder_adapter.rs
+
+use shared_codec_infrastructure::{CodecError, OpusEncoder};
+
+use receipts_domain::errors::UtteranceError;
+use receipts_domain::interfaces::technical_contracts::AudioEncoder;
+use receipts_domain::models::value_objects::AudioFrame;
+
+/// Maps the codec owner's error onto the audio domain's UtteranceError; CodecError never crosses
+/// the domain seam.
+fn map_codec_error(error: CodecError) -> UtteranceError {
+    match error {
+        CodecError::InvalidSampleRate => UtteranceError::UnsupportedRate,
+        CodecError::EncodeFailed => UtteranceError::EncodingFailed,
+    }
+}
+
+/*
+Purpose: OpusEncoderAdapter implements the audio module's AudioEncoder contract over the
+shared-codec-infrastructure owner's OpusEncoder, which retains the libopus encoder and the Ogg
+writer of the current stream: it turns 16 kHz mono PCM frames into Opus packets and packages
+them in the app's audio format (for example Opus in an Ogg container). Opus runs at 48 kHz
+internally, the OpusHead page records the 16 kHz input rate and the pre-skip, the last page is
+flagged end of stream, and the encoder state is reset when a recording session ends. The
+audiopus and ogg types never cross this seam.
+
+Business Implications:
+- The upload is one Ogg stream the backend forwards untranscoded
+- The input rate is recorded, so the backend can tell the provider what it received
+- Encoding runs under spawn_blocking, so the UI never waits on the codec
+
+Usage Context:
+- IngestAudioApplicationService, after voice activity detects an utterance
+- StopRecordingCommand, which finishes the Ogg stream
+
+Methods Overview:
+`new()`: builds the encoder at the session's bitrate
+`encode()`: encodes one 20 ms frame and returns the Ogg pages it completed, headers first
+`finish()`: writes the final, end-of-stream page and returns the remaining bytes
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct OpusEncoderAdapter {
+    /// The owner facade struct; its audiopus types stay inside shared-codec-infrastructure
+    encoder: OpusEncoder,
+}
+
+impl OpusEncoderAdapter {
+    /// Builds the encoder for a 16 kHz mono session; maps codec errors to UtteranceError.
+    pub fn new(bitrate_bps: u32) -> Result<Self, UtteranceError> {
+        Ok(Self {
+            encoder: OpusEncoder::new(16_000, bitrate_bps).map_err(map_codec_error)?,
+        })
+    }
+}
+
+impl AudioEncoder for OpusEncoderAdapter {
+    /// Encodes one PCM frame and returns the Ogg bytes it completed: the two header pages with
+    /// the first frame, then each audio page once it fills, so a call may return no bytes. The
+    /// caller runs it under spawn_blocking and appends every returned byte to the upload.
+    fn encode(&mut self, frame: &AudioFrame) -> Result<Vec<u8>, UtteranceError> {
+        self.encoder.encode(frame.samples()).map_err(map_codec_error)
+    }
+
+    /// Finishes the Ogg stream with its end-of-stream page; the caller runs it under
+    /// spawn_blocking.
+    fn finish(&mut self) -> Result<Vec<u8>, UtteranceError> {
+        self.encoder.finish().map_err(map_codec_error)
+    }
+}
+
+// crates/shared/gateway/infrastructure/src/adapters/https_gateway_adapter.rs
+
+use std::sync::Arc;
+
+use shared_api_application::constants::{MAX_GRID_IMAGE_BYTES, PATH_STEPS_DECIDE};
+use shared_api_domain::{Action, Confidence};
+use shared_api_infrastructure::errors::ConversionError;
+use shared_api_infrastructure::requests::DecideStepRequest;
+use shared_api_infrastructure::responses::{ApiResponse, DecisionResponse, ResponseStatus};
+use shared_common_domain::models::types::primitives::IdempotencyKey;
+use shared_gateway_domain::errors::GatewayError;
+use shared_gateway_domain::interfaces::technical_contracts::DecisionGateway;
+use shared_kernel_domain::CorrelationId;
+use shared_step_domain::models::types::enums::DecisionSource;
+use shared_step_domain::models::value_objects::{Decision, DecisionRequest};
+
+use crate::services::clients::https_backend_client::{HttpsBackendClient, RequestBody};
+
+/// Maps the domain `DecisionRequest` to the outbound wire `DecideStepRequest` DTO inside the
+/// gateway adapter so domain never names `shared-api-infrastructure`.
+fn to_wire_request(request: &DecisionRequest) -> DecideStepRequest {
+    DecideStepRequest {
+        task_id: request.loan_id().to_hyphenated(),
+        step_index: request.step_index().get(),
+        outline: request.outline().clone().into(),
+        recent_actions: request.recent_actions().iter().cloned().map(Into::into).collect(),
+        budget_remaining: request.budget_remaining(),
+        // This unbound decision request carries no protocol-2 plan binding.
+        plan_id: None,
+        step_id: None,
+        attempt: None,
+    }
+}
+
+/// Maps the wire `DecisionResponse` DTO to the domain `Decision` locally inside
+/// `shared-gateway-infrastructure` (never `impl TryFrom<DecisionResponse> for Decision`, which
+/// violates Rust's orphan rule because both types are foreign to this crate).
+fn decode_decision(bytes: &[u8]) -> Result<Decision, GatewayError> {
+    let envelope: ApiResponse<DecisionResponse> =
+        shared_serialization_infrastructure::from_json_slice(bytes)
+            .map_err(|_| GatewayError::MalformedResponse)?;
+    let (ResponseStatus::Success, Some(response), None) =
+        (envelope.status, envelope.data, envelope.error)
+    else {
+        return Err(GatewayError::MalformedResponse);
+    };
+    let confidence = Confidence::new(response.confidence)
+        .map_err(|_| GatewayError::MalformedResponse)?;
+    let action = match Action::try_from(response.action) {
+        Ok(action) => Some(action),
+        // The cascade treats an unknown action as no decision, so it cannot execute it.
+        Err(ConversionError::Unknown { .. }) => None,
+        Err(ConversionError::InvalidField { .. }) => return Err(GatewayError::MalformedResponse),
+    };
+    Ok(Decision::new(action, DecisionSource::Backend, confidence))
+}
+
+/*
+Purpose: HttpsGatewayAdapter implements SessionGateway, DecisionGateway, ReportGateway,
+LoanGateway and MembersGateway over the one HttpsBackendClient. It maps domain values to
+shared-api-infrastructure DTOs and back at this edge, validates the checkout hand-off, and maps
+the client's GatewayError without re-deciding it. It never builds a request with reqwest: the
+client owns the URL, the headers, the bearer token, the timeouts, the bounded retry and every
+status mapping, so the wire contract's `retries` rule applies in one place.
+
+Request Rules:
+- The client owns the base URL, the headers and the retry; this adapter passes the path constant,
+  the correlation id, the handler's idempotency key and the DTO body
+- The bearer token is the client's Secret<String>; this adapter never holds, reads or clears it
+- The three decision calls run under DECISION_TIMEOUT_MS, selected by the client's path
+- The device id and app version come from the client's config, never from the token
+- A 401, 426, 429, 5xx or transport failure reaches this adapter already as GatewayError; a
+  401 outside PATH_SESSION_VERIFY was cleared by the client, a 401 on PATH_SESSION_VERIFY is
+  CodeRefused, and a 426 is UpdateRequired or ProtocolMismatch by the client's one fallthrough
+- A non-2xx 4xx body is Rejected with the body's registry code; a device-only code in a body is
+  MalformedResponse, never a device error
+
+Business Implications:
+- One network path, one TLS stack, one place to redact a log line and one token owner
+- This adapter adds no retry of its own: the client retries a keyed call under MAX_ATTEMPTS and the
+  queue schedules its own retry across flushes, honouring retry_after_s
+- A checkout hand-off is validated at this edge, never trusted blindly
+
+Usage Context:
+- src/wiring/gateway_wiring.rs builds the client once and hands it here
+- The decision tier of the cascade calls decide_step
+
+Methods Overview:
+`new()`: takes the one shared client the wiring built; it never wraps a new Arc
+`decide_step()`: sends one decision request through the client and maps its response
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: 26th-Oct-2026
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct HttpsGatewayAdapter {
+    /// The one HTTP client, shared so the adapter stays cloneable; it owns the token, the retry
+    /// and every status mapping
+    client: Arc<HttpsBackendClient>,
+}
+
+impl HttpsGatewayAdapter {
+    /// Builds the adapter over the one shared client the wiring built.
+    pub fn new(client: Arc<HttpsBackendClient>) -> Self {
+        Self { client }
+    }
+
+    /*
+    Purpose: Sends one DecideStepRequest to PATH_STEPS_DECIDE through the client and maps the
+    success body to the domain's Decision. The path substitutes the request's task id; the body
+    is JSON unless a grid image is present, when the client builds the multipart form with the
+    request JSON part and the image/jpeg grid_image part.
+
+    Parameters:
+    - `request: &DecisionRequest`: the domain request, including an optional gridded JPEG capped
+      by MAX_GRID_IMAGE_BYTES; wire conversion stays inside this adapter
+    - `correlation_id: &CorrelationId`: the operation's one id
+    - `idempotency_key: &IdempotencyKey`: the handler's key, unchanged across queue and client
+      retries
+
+    Returns:
+    Ok(Decision) with its source and confidence, or Err(GatewayError): Unauthenticated,
+    CodeRefused (only on PATH_SESSION_VERIFY), UpdateRequired, ProtocolMismatch,
+    Rejected { code, retry_after_s }, MalformedResponse or Unavailable.
+
+    Error Handling: The client retries the keyed call under MAX_ATTEMPTS on 429, 503 and
+    connection loss; it clears the token on a 401 outside PATH_SESSION_VERIFY; it maps a 426
+    with APP_UPDATE_REQUIRED to UpdateRequired and anything else to ProtocolMismatch; a final
+    429 keeps Retry-After; a body code that is not a registered wire code is MalformedResponse
+    (BACKEND_UNAVAILABLE at the application edge); this adapter only decodes the 2xx body.
+
+    Side Effects: One client call (up to MAX_ATTEMPTS wire requests on a retryable failure); no
+    local write of its own, because the HTTP client owns the token clear on 401.
+
+    Performance: Bounded by DECISION_TIMEOUT_MS, retries included; the JPEG is at most
+    MAX_GRID_IMAGE_BYTES.
+
+    Thread Safety: Takes &self; the client is Send + Sync.
+
+    Testing Support: A wiremock server asserts the headers, the multipart shape and Retry-After.
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: 26th-Oct-2026
+    Updated_by: Rusty
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub async fn decide_step(
+        &self,
+        request: &DecisionRequest,
+        correlation_id: &CorrelationId,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<Decision, GatewayError> {
+        let wire_request = to_wire_request(request);
+        let path = PATH_STEPS_DECIDE.replace("{task_id}", &wire_request.task_id);
+        let request_json = shared_serialization_infrastructure::to_json(&wire_request)
+            .map_err(|_| GatewayError::MalformedResponse)?;
+        let grid_image = request.grid_image().map(|image| image.bytes());
+        let body = match grid_image {
+            Some(jpeg) if jpeg.len() <= MAX_GRID_IMAGE_BYTES as usize => RequestBody::Multipart {
+                request_json,
+                grid_image: jpeg,
+            },
+            Some(_) => {
+                return Err(GatewayError::Rejected {
+                    code: shared_api_domain::ERR_VALIDATION_FAILED,
+                    retry_after_s: None,
+                });
+            }
+            None => RequestBody::Json(request_json.as_bytes()),
+        };
+        let bytes = self
+            .client
+            .post(PATH_STEPS_DECIDE, &path, correlation_id, idempotency_key, body)
+            .await?;
+        decode_decision(&bytes)
+    }
+}
+
+impl DecisionGateway for HttpsGatewayAdapter {
+    /// Forwards one decision call; the client and then the upload queue own every retry.
+    async fn decide_step(
+        &self,
+        request: &DecisionRequest,
+        correlation_id: &CorrelationId,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<Decision, GatewayError> {
+        HttpsGatewayAdapter::decide_step(self, request, correlation_id, idempotency_key).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_200_decision_uses_the_success_data() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = br#"{"status":"success","data":{"action":{"kind":"tap","target":3},
+            "confidence":95},"metadata":{}}"#;
+        let decision = decode_decision(bytes)?;
+        assert_eq!(
+            decision.action().and_then(Action::target), Some(shared_api_domain::ElementId::new(3)),
+        );
+        assert_eq!(decision.confidence(), Confidence::new(95)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_200_requires_success_data_and_no_error() {
+        for body in [
+            br#"{"status":"success","metadata":{}}"#.as_slice(),
+            br#"{"status":"error","data":{"action":{"kind":"tap","target":3},"confidence":95}}"#,
+            br#"{"status":"success","data":{"action":{"kind":"tap","target":3},"confidence":95},
+                "error":{"code":"INTERNAL","message":"failed","details":[]}}"#,
+        ] {
+            assert!(matches!(decode_decision(body), Err(GatewayError::MalformedResponse)));
+        }
+    }
+}
+"""
+
+[route_verifier_adapter]
+note = """
+The one adapter that must be exactly right. It receives the SignedRoute the gateway mapper built
+and the executor's RouteVerificationContext, so routes' domain never sees a wire DTO and the
+verifier never reads a clock or a store of its own. Every check below runs before a route is
+stored or used, and the limits run first: the two counts before the body is encoded, then the
+size of the one encoding the signature covers, so an over-limit route is refused before any
+encoding or Ed25519 work; a failure names its RouteCheck and the step continues on the decide
+path. The route id is the one inside the signed body (format 1), so revocation and
+every rejection name the authenticated id.
+"""
+example = """
+// crates/catalogue/infrastructure/src/adapters/signed_route_verifier_adapter.rs
+use shared_api_domain::RouteBody;
+use shared_signature_infrastructure::{verify_ed25519, ROUTE_ROOT_KEYS};
+use shared_step_domain::errors::RouteRejection;
+use shared_step_domain::models::types::enums::RouteCheck;
+use shared_step_domain::models::value_objects::{
+    RouteKeyCert, RouteKeyCertificates, RouteVerificationContext, SignedRoute,
+};
+
+use crate::constants::{ROUTE_CERT_SIGNATURE_PREFIX, ROUTE_SIGNATURE_PREFIX};
+use catalogue_domain::interfaces::technical_contracts::RouteVerifier;
+use catalogue_domain::specifications::{
+    RouteAppMatchesSpecification, RouteBindingMatchesSpecification,
+    RouteEntryMatchesScreenSpecification, RouteNotExpiredSpecification,
+    RouteNotRevokedSpecification, RouteWithinLimitsSpecification,
+};
+
+pub struct SignedRouteVerifierAdapter {
+    certificates: std::sync::Arc<RouteKeyCertificates>,
+}
+
+impl SignedRouteVerifierAdapter {
+    /// Uses the key certificates installed by the last accepted handshake.
+    pub fn new(certificates: std::sync::Arc<RouteKeyCertificates>) -> Self {
+        Self { certificates }
+    }
+}
+
+/// Encodes the certificate fields in the contract's signed order, excluding its signature.
+fn certificate_message(cert: &RouteKeyCert) -> Option<Vec<u8>> {
+    let key_id = cert.key_id().as_str().as_bytes();
+    let key_id_len = u32::try_from(key_id.len()).ok()?;
+    let mut message = ROUTE_CERT_SIGNATURE_PREFIX.to_vec();
+    message.extend_from_slice(&key_id_len.to_le_bytes());
+    message.extend_from_slice(key_id);
+    message.extend_from_slice(cert.public_key());
+    message.extend_from_slice(&cert.not_before().as_unix_millis().to_le_bytes());
+    message.extend_from_slice(&cert.not_after().as_unix_millis().to_le_bytes());
+    message.push(cert.root_slot());
+    Some(message)
+}
+
+impl RouteVerifier for SignedRouteVerifierAdapter {
+    fn verify(
+        &self,
+        offered: &SignedRoute,
+        context: &RouteVerificationContext,
+    ) -> Result<RouteBody, RouteRejection> {
+        // The route id is the one inside the signed body: a rejection names the
+        // id the signature covers, never an unauthenticated envelope field.
+        let reject = |check: RouteCheck| RouteRejection::new(check, offered.body().route_id());
+
+        // 1. Limits, before any encoding or Ed25519 work: the step and entry-fingerprint counts
+        //    first, so an oversized vector is never encoded; then the one canonical encoding,
+        //    whose size is checked and whose bytes are the ones the signature covers.
+        if !RouteWithinLimitsSpecification.counts_satisfied_by(offered.body()) {
+            return Err(reject(RouteCheck::Limits));
+        }
+        let canonical = offered.body().canonical_bytes();
+        if !RouteWithinLimitsSpecification.payload_satisfied_by(&canonical) {
+            return Err(reject(RouteCheck::Limits));
+        }
+
+        // 2. Certificate: known key id, root signature over the certificate message (with the
+        //    certificate prefix) and the half-open validity window at the supplied instant.
+        let cert = self
+            .certificates
+            .certificate(offered.key_id())
+            .ok_or_else(|| reject(RouteCheck::Certificate))?;
+        let root = ROUTE_ROOT_KEYS.get(usize::from(cert.root_slot()))
+            .ok_or_else(|| reject(RouteCheck::Certificate))?;
+        let now = context.now().as_unix_millis();
+        let message = certificate_message(cert).ok_or_else(|| reject(RouteCheck::Certificate))?;
+        if now < cert.not_before().as_unix_millis() || now >= cert.not_after().as_unix_millis()
+            || !verify_ed25519(root, &message, cert.signature()) {
+            return Err(reject(RouteCheck::Certificate));
+        }
+
+        // 3. Signature over prefix || RouteBody::canonical_bytes(): the {project}-route-v1
+        //    prefix, then the canonical bytes the limits were judged on, encoded once above.
+        let mut message = ROUTE_SIGNATURE_PREFIX.to_vec();
+        message.extend_from_slice(&canonical);
+        if !verify_ed25519(cert.public_key(), &message, offered.signature()) {
+            return Err(reject(RouteCheck::Signature));
+        }
+
+        // 4. Expiry and clock skew, against the same `now`.
+        if !RouteNotExpiredSpecification.is_satisfied_by(offered.body(), context.now()) {
+            return Err(reject(RouteCheck::Time));
+        }
+
+        // 5. Binding to this task, this step and this device.
+        if !RouteBindingMatchesSpecification.is_satisfied_by(
+            offered.body(),
+            context.scope(),
+            context.device_id(),
+        ) {
+            return Err(reject(RouteCheck::Binding));
+        }
+
+        // 6. The foreground app and its exact version code.
+        if !RouteAppMatchesSpecification.is_satisfied_by(
+            offered.body(),
+            context.observed_app(),
+            context.observed_app_version(),
+        ) {
+            return Err(reject(RouteCheck::App));
+        }
+
+        // 7. The first observed fingerprint is one of the route's entry screens.
+        if !RouteEntryMatchesScreenSpecification.is_satisfied_by(
+            offered.body(),
+            context.first_fingerprint(),
+        ) {
+            return Err(reject(RouteCheck::Entry));
+        }
+
+        // 8. The route is not in the locally known revoked set, matched on the authenticated
+        //    body.route_id, the id RouteRevoked names.
+        if !RouteNotRevokedSpecification.is_satisfied_by(
+            offered.body().route_id(),
+            context.revoked(),
+        ) {
+            return Err(reject(RouteCheck::Revoked));
+        }
+
+        Ok(offered.body().clone())
+    }
+}
+"""
+# ============================================================
+# EXAMPLES: THE IN-MEMORY ROUTE CACHE
+# ============================================================
+[examples.route_cache]
+example = """
+// crates/catalogue/infrastructure/src/adapters/route_cache.rs
+use shared_common_domain::models::value_objects::RouteKey;
+use shared_step_domain::models::entities::RouteStep;
+
+/*
+Purpose: RouteCache is the routes module's in-memory read cache: the route key to the verified
+route step, shared behind one lock. It is Send and Sync and its guard never crosses an await, so
+the cache can be read from any runtime worker.
+
+Fields:
+- entries: the shared map behind one std Mutex
+
+Business Implications:
+- A repeated recall reads memory instead of SQLite
+- The lock is never held across an await
+
+Usage Context:
+- ReplayRouteApplicationService's recall path
+- The routes wiring, which holds one Arc<RouteCache>
+
+Methods Overview:
+`get()`: reads one step from the cache
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct RouteCache {
+    /// The shared map behind one std Mutex
+    entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<RouteKey, RouteStep>>>,
+}
+
+impl RouteCache {
+    /// Reads one step from the cache, or None.
+    pub fn get(&self, key: &RouteKey) -> Option<RouteStep> {
+        self.entries.lock().ok()?.get(key).cloned()
+    }
+}
+"""
+
+[examples.route_storage_codec]
+example = """
+// crates/catalogue/infrastructure/src/adapters/route_storage_codec.rs
+use catalogue_domain::errors::RepositoryError;
+use shared_api_domain::{Bounds, ElementId, ElementRole, FieldClass, RouteBody, RouteVerdict};
+
+/// Local storage codec for product-owned enum spellings and contract leaf constructors. Wiring
+/// supplies one checked implementation from the actual vocabulary; there is no permissive default.
+/// This is not a domain port and imports no wire DTO or serde implementation into domain.
+pub trait RouteStorageCodec: Send + Sync {
+    fn encode_element_id(&self, id: ElementId) -> u16;
+    fn decode_element_id(&self, value: u16) -> Result<ElementId, RepositoryError>;
+    fn encode_role(&self, role: ElementRole) -> String;
+    fn decode_role(&self, value: &str) -> Result<ElementRole, RepositoryError>;
+    fn encode_field_class(&self, class: FieldClass) -> String;
+    fn decode_field_class(&self, value: &str) -> Result<FieldClass, RepositoryError>;
+    fn encode_bounds(&self, bounds: Bounds) -> String;
+    fn decode_bounds(&self, value: &str) -> Result<Bounds, RepositoryError>;
+    /// Decodes the authoritative canonical route bytes; there is no second encoder.
+    fn decode_route_body(&self, bytes: &[u8]) -> Result<RouteBody, RepositoryError>;
+    fn encode_route_verdict(&self, verdict: &RouteVerdict) -> String;
+    fn decode_route_verdict(&self, value: &str) -> Result<RouteVerdict, RepositoryError>;
+}
+
+"""

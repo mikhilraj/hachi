@@ -1,0 +1,216 @@
+# Shared DDD capability crate — TIER 1 (re-export facade + domain ports). The DEFAULT (S-65).
+# Every crate under crates/ is strictly enclosed in {domain, application, infrastructure, presentation}
+# with strict non-skipping layer edges (presentation -> application -> domain <- infrastructure).
+# See design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml
+#
+# Shape:
+# - Driven capabilities: crates/shared/{capability}/domain/ (first-party ports, std + thiserror only)
+#   + crates/shared/{capability}/infrastructure/ (the ONLY crate naming the wrapped external crate(s))
+#   + optional crates/shared/{capability}/application/ when presentation consumes that capability.
+# - HTTP presentation framework: crates/shared/web/presentation/ (axum, tower, tower-http).
+# - Wire / infra serialization: contracts/crates/shared/serialization/presentation/ and
+#   contracts/crates/shared/serialization/infrastructure/ (domain and application NEVER touch serde).
+# Single named exception: thiserror has NO owner — any crate in any layer may depend on it directly.
+# anyhow and async-trait are not used anywhere.
+
+[metadata]
+category = "dependency_owner"
+layer = "shared"
+tier = 1
+tier_kind = "reexport-facade"
+rust_type = "crate"
+description = "Tier 1 capability crate: gate a third-party crate strictly inside crates/shared/{capability}/infrastructure/ behind first-party domain ports in crates/shared/{capability}/domain/ (or inside presentation/ for web/wire serialization). Cheapest, foolproof (uses the crate's own battle-tested derive). Gives first-party NAMES + strict layer enclosure."
+
+[template]
+name_pattern = "crates/shared/{capability}/{layer}"    # e.g. ../contracts/crates/shared/serialization/presentation (shared-serialization-presentation), crates/shared/time/{domain,infrastructure}, crates/shared/id/{domain,infrastructure}, crates/shared/web/presentation
+owner_of = "the external crate(s) this capability's infrastructure/ or presentation/ crate wraps; never thiserror, which has no owner"
+
+# FACADE SURFACE: each capability's exported names are declared ONCE in
+# [owner_facades] of design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml;
+#   presentation frameworks & wire serde: shared_web_presentation::{axum, tower, tower_http},
+#     shared_serialization_presentation::{Encode, Decode, to_json, to_json_pretty,
+#       to_json_writer, to_json_value, from_json, from_json_slice, from_json_value,
+#       JsonValue, JsonError, json!, ts_rs (optional feature = "ts-export")}
+#   infra serde & driven capabilities: shared_serialization_infrastructure::{Encode, Decode, ...},
+#     shared_async_infrastructure::tokio, shared_persistence_infrastructure::sqlx,
+#     shared_http_infrastructure::reqwest, shared_cache_infrastructure::redis,
+#     shared_observability_infrastructure::tracing, shared_regex_infrastructure::regex,
+#     shared_supervision_infrastructure::ractor,
+#     shared_id_domain::{parse, to_hyphenated, IdParseError} (re-exported via shared_id_application for presentation),
+#     shared_id_infrastructure::{new_random_bytes, to_uuid, from_uuid, Uuid, UuidIdFactory},
+#     shared_time_infrastructure::{to_datetime, from_datetime, to_rfc3339, DateTime, Utc, SystemClock}
+
+[when_to_use]
+use_when = "Default. A stable, heavily-used crate you will not realistically swap, gated inside its DDD capability layer crate behind first-party domain ports."
+examples = [
+    "serde/serde_json -> ../contracts/crates/shared/serialization/{presentation,infrastructure} (shared_serialization_presentation / shared_serialization_infrastructure)",
+    "chrono -> crates/shared/time/{domain,application,infrastructure} (shared_time_domain / shared_time_infrastructure)",
+    "uuid -> crates/shared/id/{domain,application,infrastructure} (shared_id_domain / shared_id_infrastructure)",
+    "axum/tower/tower-http -> crates/shared/web/presentation (shared_web_presentation)",
+    "sqlx -> crates/shared/persistence/{domain,infrastructure} (shared_persistence_domain / shared_persistence_infrastructure)",
+    "tokio -> crates/shared/async/{domain,application,infrastructure} (shared_async_domain / shared_async_infrastructure)",
+]
+
+[imports]
+# The ONLY place the wrapped crate is named is inside this capability's infrastructure/ or presentation/ crate.
+external = ["the wrapped crate (e.g. serde, serde_json) — here (Cargo.toml [dependencies] + src/lib.rs) and nowhere else"]
+
+[examples.owner_module]
+example = '''
+# contracts/crates/shared/serialization/presentation/Cargo.toml
+[package]
+name = "shared-serialization-presentation"      # lib name: shared_serialization_presentation
+
+[features]
+default = []
+ts-export = ["dep:ts-rs"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ts-rs = { version = "10", optional = true }
+
+// contracts/crates/shared/serialization/presentation/src/lib.rs  — presentation serde gate
+pub use serde::{Deserialize as Decode, Serialize as Encode}; // trait + derive, renamed
+#[cfg(feature = "ts-export")]
+pub use ts_rs; // staff TS export gate (X6)
+
+// Full seal (REQUIRED, not optional): presentation consumers have no direct serde
+// dependency, so every deriving wire type carries
+//     #[serde(crate = "shared_serialization_presentation::__serde")]
+// and serde's derive expands against this hidden re-export.
+#[doc(hidden)]
+pub use serde as __serde;
+
+// first-party wire codec surface (serde_json stays hidden in here).
+pub use serde_json::{Error as JsonError, Value as JsonValue, json};
+
+pub fn to_json<T: Encode + ?Sized>(value: &T) -> Result<String, JsonError> {
+    serde_json::to_string(value)
+}
+
+pub fn to_json_pretty<T: Encode + ?Sized>(value: &T) -> Result<String, JsonError> {
+    serde_json::to_string_pretty(value)
+}
+
+pub fn to_json_writer<W: std::io::Write, T: Encode + ?Sized>(
+    writer: W,
+    value: &T,
+) -> Result<(), JsonError> {
+    serde_json::to_writer(writer, value)
+}
+
+pub fn to_json_value<T: Encode>(value: T) -> Result<JsonValue, JsonError> {
+    serde_json::to_value(value)
+}
+
+pub fn from_json<T: for<'de> Decode<'de>>(text: &str) -> Result<T, JsonError> {
+    serde_json::from_str(text)
+}
+
+pub fn from_json_slice<T: for<'de> Decode<'de>>(bytes: &[u8]) -> Result<T, JsonError> {
+    serde_json::from_slice(bytes)
+}
+
+pub fn from_json_value<T: for<'de> Decode<'de>>(value: JsonValue) -> Result<T, JsonError> {
+    serde_json::from_value(value)
+}
+'''
+
+[examples.consumer]
+example = '''
+# crates/lending/presentation/Cargo.toml (excerpt) — wire DTOs use
+# shared-serialization-presentation; domain and application never touch serde
+[dependencies]
+shared-serialization-presentation = { workspace = true }
+
+// crates/lending/presentation/src/responses/responses/loan_response.rs (test module) — never
+// names serde: the derive runs through the facade, and the test constructs and round-trips it
+#[cfg(test)]
+mod tests {
+    use shared_serialization_presentation::{Decode, Encode, from_json, to_json};
+
+    // our names; really serde's derive, renamed
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    // full seal: resolves through the presentation gate
+    #[serde(crate = "shared_serialization_presentation::__serde")]
+    struct LoanWireDto {
+        id: String,
+        total_minor: i64,
+    }
+
+    #[test]
+    fn the_facade_derives_serialize_and_decode_the_wire_dto() {
+        let dto = LoanWireDto {
+            id: "abc".to_owned(),
+            total_minor: 4200,
+        };
+        let json = to_json(&dto).expect("a plain struct encodes");
+        assert_eq!(json, r#"{"id":"abc","total_minor":4200}"#);
+        assert_eq!(
+            from_json::<LoanWireDto>(&json).expect("its own JSON decodes"),
+            dto
+        );
+    }
+}
+'''
+
+[examples.capability_ports]
+example = '''
+// First-party capability domain ports (crates/shared/{capability}/domain/src/lib.rs),
+// re-exported through crates/shared/{capability}/application/ for presentation callers
+// and implemented inside crates/shared/{capability}/infrastructure/ (S-65).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid identifier syntax")]
+pub struct IdParseError;
+
+pub trait StructuredLogger: Send + Sync {
+    fn info_request(&self, correlation_id: Option<&str>, status: u16, duration_ms: u64);
+    fn error_rate_limit(&self, reason: &str);
+    fn info(&self, event: &str, detail: &str);
+    fn warn(&self, event: &str, detail: &str);
+    fn error(&self, event: &str, detail: &str);
+}
+
+pub trait PatternMatcher: Send + Sync {
+    fn is_match(&self, input: &str) -> bool;
+}
+
+pub trait AsyncTimeout: Send + Sync {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+pub trait AsyncLineReader: Send {
+    fn next_line(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>>;
+    fn read_to_end(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>>;
+}
+
+pub trait IntervalTicker: Send {
+    fn tick(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+pub trait TickerFactory: Send + Sync {
+    fn every(&self, interval: Duration) -> Box<dyn IntervalTicker>;
+}
+
+pub enum RaceOutcome<A, B> {
+    First(A),
+    Second(B),
+}
+
+pub trait Hasher: Send + Sync {
+    fn sha256_hex(&self, input: &[u8]) -> String;
+}
+
+pub trait MacVerifier: Send + Sync {
+    fn verify_hmac_sha256(&self, secret: &[u8], message: &[u8], signature_hex: &str) -> bool;
+}
+'''
+
+[documentation]
+rule_ref = "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml"

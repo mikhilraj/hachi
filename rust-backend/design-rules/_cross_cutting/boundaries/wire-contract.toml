@@ -1,0 +1,400 @@
+# ============================================================
+# CROSS-CUTTING RULE: Wire contract, the backend's obligations
+# ============================================================
+# Applies to: PRESENTATION, APPLICATION, INFRASTRUCTURE
+# _cross_target's `wire-contract` rule (cited in [cross_cutting] must_read, never restated
+# here) defines the client wire contract in the contracts/ crate shared-api-presentation.
+# This file holds only what the backend owes a crate it does not own: how its crates consume
+# it, where they place the shared vocabulary, how they stay compatible, which ApiError
+# answers which registry code ([code_mapping]), idempotency, the limits, and the scan. The
+# rule_id carries the prefix `backend-` because `wire-contract` is _cross_target's id.
+
+[metadata]
+rule_id = "backend-wire-contract"
+category = "boundaries"
+severity = "error"
+applies_to = ["presentation", "application", "infrastructure"]
+version = "1.0.0"
+
+[rule]
+name = "One wire contract, owned by contracts/, served by the backend"
+description = """
+The client wire contract (every route under API_V1_PREFIX outside the staff tree, and the
+task stream `WS_PATH_*`) is defined once, in the contracts/ crate
+shared-api-presentation, with its vocabulary and the error-code registry in
+shared-api-domain (_cross_target wire-contract.toml). The backend serves it: its
+presentation crates wrap the wire types, its ApiError answers registry codes, its
+middleware enforces the headers, idempotency and limits. It never defines a second wire
+shape, never adds a backend type to the wire crate, and never spells a path, header, field
+or code of its own.
+"""
+
+# ============================================================
+# THE INVARIANT
+# ============================================================
+
+[invariant]
+statement = "Every value that crosses the client wire is a type or constant of shared-api-presentation, shared-api-application or shared-api-domain, consumed through [workspace.dependencies]; no backend crate declares a second shape, a second constant or a second code for it."
+backend_dtos = "A backend DTO (a staff-tree type, a hooks request) lives in a backend presentation crate and never enters contracts/. A staff-tree DTO's JSON still follows the client wire's conventions — snake_case keys, *_at_ms unix-millisecond times, the shared MoneyDto (integer minor units), no floating-point numbers (L-113) — so the backend keeps one JSON dialect."
+
+# ============================================================
+# THE WIRE CRATE — obligations towards a crate the backend does not own
+# ============================================================
+
+[crate]
+home = "The wire crate is shared-api-presentation (lib shared_api_presentation) at contracts/crates/shared/api/presentation/ (_cross_target §2.3, §3.2, §4.3): types and constants only."
+holds = [
+  "every client request and response DTO",
+  "the shared DTOs and DTO enums of its dtos/ category",
+  "ApiResponse<T>, ErrorResponse and ResponseMetadata",
+  "the ClientMessage and ServerMessage frame enums",
+  "ConversionError (its errors/ category)",
+  "PATH_*, HEADER_*, the transport limits, PROTOCOL_VERSION and MIN_SUPPORTED_PROTOCOL_VERSION (single source of truth in shared-api-application, re-exported here without duplication)",
+  "WS_PING_INTERVAL_MS and WS_IDLE_TIMEOUT_MS (re-exported from shared-api-application)",
+  "the user SSE route constant (the product's `PATH_*` row of product/contracts/wire-routes.toml [paths]) and the UserEventDto frames of the user SSE route (L-153, B5)",
+  "the FEATURE_* names (re-exported from shared-api-application)",
+  "the From and TryFrom conversions to and from shared-api-application",
+]
+dependencies = "It depends on shared-api-application, shared-serialization-presentation and thiserror only (strict presentation -> application, never skipping directly to shared-api-domain or shared-kernel-domain; S-65; no shared-web-presentation, no shared-async-infrastructure), compiles for Android targets, and holds no ApiError, no IntoResponse, no extractor and no middleware."
+consumption = "The backend consumes it through the [workspace.dependencies] path entry shared-api-presentation = { path = \"../contracts/crates/shared/api/presentation\" }; member crates write shared-api-presentation.workspace = true. It defines no second wire shape and never adds a backend-only type to it: a backend DTO lives in a backend presentation crate."
+importers = "Every presentation crate imports shared-api-presentation; NO infrastructure, application or domain crate ever imports shared-api-presentation (crates/shared/llm/infrastructure imports shared-api-infrastructure for the outbound ActionDto schema codec; zero infrastructure -> presentation exceptions, S-66)."
+registry = "The error-code registry (ERR_*: ErrorCode, ALL_ERROR_CODES) is shared-api-domain's: the backend constructs no ErrorCode and defines no ERR_{CODE} constant. Its only ERR_ names of its own are the module-level ERR_CODE_* names a domain error returns from error_code() for logs and for choosing the ApiError arm, never a wire code; a message text takes MSG_* (constants-placement.toml [error_messages])."
+
+# ============================================================
+# CONSUMERS — how backend crates use the wire types
+# ============================================================
+
+[consumers]
+requests = "Wire request bodies are plain types deriving Encode and Decode (rust-sdk encodes/decodes via shared-api-infrastructure, which is wire-equivalent to shared-api-presentation and parity-checked by contracts/xtask check-schemas; the backend decodes via shared-api-presentation) with no into_command. Each module keeps requests/{name}_request.rs as a #[serde(transparent)] newtype over the wire type whose into_command validates: pub struct {Action}Request(pub shared_api_presentation::{Action}Request) (source-project precedent, stated in presentation/requests.toml conversion; contracts-workspace.toml [request_wrapper]). A POST whose path carries everything has no request DTO."
+responses = "Module responses/responses/ holds only wrappers and the From<{Name}Dto> impls for wire response types (no second shape); handlers return Json<ApiResponse<WireType>> (the source envelope, _cross_target D7) built from those wrappers."
+printers = "commands/printers JSON lines are wire types (the unchanged rule jsonl_is_the_wire_shape of presentation/commands/printers.toml)."
+websocket = "websocket/messages.rs re-exports ClientMessage and ServerMessage and declares no frame of its own; heartbeat and idle close use the re-exported WS_PING_INTERVAL_MS and WS_IDLE_TIMEOUT_MS."
+routes = "Every client route of _cross_target §9.2.1 has its handler in the module that wire-contract.toml [paths] names under serves, the shelf-classify, notices and user-SSE routes included (every route is one `PATH_*` row of product/contracts/wire-routes.toml [paths])."
+shared_dtos = "The shared DTOs of the wire crate's dtos/ category (ActionDto, MoneyDto, FinePaymentHandoffDto, PromotedTitleDto, ConsentNoticeDto, the DTO enums such as MessageAuthorDto) are used as they are inside the wrapped responses, never given a second backend shape."
+conversion_error = "A ConversionError::InvalidField (an id that is not uuid text, a value its domain constructor refuses) is a 400 ERR_VALIDATION_FAILED at the edge; a DTO enum's Unknown follows the per-enum rule of [compatibility]."
+multipart = "Two routes are multipart and decode through shared_web_presentation::axum::extract::Multipart: the covers route (the metadata and audio parts) and the decide route when the grid_image part travels with its request JSON part. Both are `PATH_*` rows of product/contracts/wire-routes.toml [paths]."
+staff_sse = "The staff SSE StaffEvent enum is a backend DTO (realtime-presentation's responses/responses/staff_event_response.rs), not a wire type; its route is a backend-only staff constant (never a client `PATH_*`) under SCOPE_STAFF_REALTIME (B2). The staff console consumes it with fetch + ReadableStream and the bearer header (_cross_target D37). Its JSON follows the client wire's conventions (snake_case, *_at_ms, MoneyDto, no floats, L-113)."
+user_sse = "The user SSE route (/api/v1/events, the product's `PATH_*` row of product/contracts/wire-routes.toml [paths]) is part of this client wire contract (L-153, B5): its UserEventDto frames live in shared-api-presentation, so the generated TypeScript covers them. The backend filters by the caller's Principal before writing a frame (L-138); the route carries Authorization: Bearer, no cookie and no ticket parameter, and it is not a second WebSocket (the device keeps the WebSocket stream route)."
+cors = "The CORS layer wraps the whole /api/v1 tree, the client tree included (L-149) and the staff tree; origins come from configuration per environment, and it allows Idempotency-Key, X-Device-Id, X-Protocol-Version and X-App-Version in addition to Content-Type, Authorization and X-Correlation-Id, and exposes X-Correlation-Id, Retry-After, Deprecation and X-Protocol-Version (B3). The two web apps and the browser-extension background (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) are the callers that send an Origin header; a host permission never bypasses the preflight (L-149, S-17)."
+non_json = "The one non-JSON response is a messaging provider's GET verification handshake (a plain-text hub.challenge echo) on a hooks route."
+decode_failures = "A body, query or multipart part that does not decode never leaves as axum's own plain-text rejection: handlers take Result<Json<T>, JsonRejection>, Result<Query<T>, QueryRejection> and Result<Multipart, MultipartRejection> and apply ?, and each presentation crate's ApiError implements From for the three rejections: status 413 (the route's DefaultBodyLimit) becomes PayloadTooLarge with the route's limit, any other rejection Validation with one details entry on body, query or the part (400 ERR_VALIDATION_FAILED). The rejection's own text can echo client input, so it is neither sent nor logged."
+
+# ============================================================
+# THE AGENT SPLIT ON THE WIRE (L-158, L-159) — names only, owned by _cross_target
+# ============================================================
+# The other half of this slice writes these rows into _cross_target's wire-contract.toml [paths],
+# [websocket_frames] and [limits], shared-vocabularies.toml and error-code-registry.toml. This table
+# records only where the backend consumes them, so a worker never invents a second spelling.
+
+[agent_split]
+paths = "Three stack-owned client routes, rows of _cross_target wire-contract.toml [paths] whose PATH_* constants live in the wire crate's path_constants.rs and are served by orchestrator-presentation: PATH_TASK_PLAN (GET /api/v1/plans/{task_id} -> PlanProgressDto), PATH_DEVICE_STEPS_PENDING (GET /api/v1/device-steps/pending -> Vec<DeviceStepRequestDto>) and PATH_DEVICE_STEP_RESULT (POST /api/v1/device-steps/{step_id}/result, DeviceStepResultRequest -> an envelope with no data). Only the optional memory route is a `PATH_*` row of product/contracts/wire-routes.toml [paths], present when the product declares a memory feature (a later product phase; no handler now, `product/features/feature-scope.toml`). Each is owner-scoped (L-138) and answers within HTTP_TIMEOUT_MS."
+frames = "ServerMessage::DeviceStepRequested { correlation_id, task_id, plan_id, step_id, attempt, instruction, route, budget }, DeviceStepCancelled { correlation_id, task_id, step_id, attempt }, RouteRevoked { correlation_id, route_id } and PlanUpdated { correlation_id, task_id, progress }; RunRequested's owner note gains 'protocol 1 only' (L-163). Frames have no acknowledgement and no redelivery, so the pending pull is the source of truth (the product override under `product/overrides/<target>/`, table `[offline]`)."
+web_client = "The web client (L-149) never receives DeviceStepRequested, DeviceStepCancelled or RouteRevoked: the user SSE route (L-153) carries the user event kinds loan_status_changed, approval_requested, approval_decided, message_received and plan_updated only, owner-scoped (L-138). plan_updated carries the task id only and the client refetches the plan-progress route; the user SSE route never carries the websocket PlanUpdated frame's progress body. The web is a viewer and approver, never an executor."
+limits = "MAX_PLAN_STEPS, MAX_DEVICE_STEP_ACTIONS, MAX_EXTRACTED_VALUES, MAX_STEP_OBJECTIVE_CHARS, MAX_ROUTE_STEPS, MAX_ROUTE_PAYLOAD_BYTES and MAX_STEP_LABEL_CHARS are the wire crate's limit_constants (the plan and step budgets are L-162); a backend copy of any of them is a violation (constants-placement.toml). A DeviceStepRequested frame with its route stays under MAX_WS_FRAME_BYTES because the route is capped at MAX_ROUTE_PAYLOAD_BYTES."
+codes = "the plan's not-found code (404), the step's not-found code (404), the app's superseded-step code (409) are HTTP codes of these routes; the app's step-deadline plan code, the app's replan-limit plan code and the app's refused-route code have no HTTP status (a device and plan code, a plan code, and a device-local code). No code names a tool, a provider or a model (backend-model-opacity [invariant])."
+handshake = "HandshakeResponse.route_keys: Vec<RouteKeyCertDto> carries the live route signing certificates (L-159); it is not a route of its own, and its DTO is the wire crate's (the product override under `product/overrides/<target>/`, table `[signing]`)."
+
+# ============================================================
+# VOCABULARY — reference only; the spellings are _cross_target's
+# ============================================================
+
+[vocabulary]
+owners = "Reference only: _cross_target's shared-vocabularies.toml, wire-contract.toml and error-code-registry.toml own the time, money, id, language, enum-casing and error-code spellings ([values.time], [values.money], [values.ids], [values.language], [values.enum_casing], [values.error_codes]); every DTO enum carries #[serde(other)] Unknown ([unknown_rule]). This file records only where the backend consumes them."
+kernel = "Timestamp, Money, LanguageTag, PhoneNumber and CorrelationId come from shared-kernel-domain (../contracts/crates/shared/kernel/domain)."
+ids = "Ids cross the wire as text formatted through shared_id_application::to_hyphenated (or shared_id_domain::to_hyphenated in application) and parsed through shared_id_application::parse."
+error_codes = "ApiError::code() returns an ErrorCode of the shared-api-domain registry imported in presentation via shared_api_application::constants::ERR_*."
+actions = "The action vocabulary is shared_api_domain::Action (re-exported in shared_api_application::dtos::Action), with ActionDto paired with contracts/schemas/action.schema.json (round-trip tested in contracts/); shared-llm-infrastructure consumes the schema as ACTION_SCHEMA_JSON and checks a model's action by typed deserialisation into shared_api_infrastructure::dtos::ActionDto (same-layer infrastructure -> infrastructure via shared_serialization_infrastructure, zero exceptions, S-66) followed by TryFrom<ActionDto> for shared_api_application::dtos::Action."
+no_values = "No proposed values: the spellings are _cross_target's, and the scan compares against the cited files, never against a list in this file."
+
+# ============================================================
+# COMPATIBILITY
+# ============================================================
+
+[compatibility]
+additive_only = "Additive changes only within a protocol version: new optional fields, and new DTO enum variants (legal because every DTO enum has #[serde(other)] Unknown). Requests do not set deny_unknown_fields; a field or variant is never removed or renamed within a protocol version (versioning-compatibility.toml [additive_only])."
+path_prefix = "The path prefix API_V1_PREFIX is fixed for the service's life (_cross_target D31): a breaking change bumps PROTOCOL_VERSION, sent in HEADER_PROTOCOL_VERSION both ways. The revision-2 sentence 'removal or renaming = a new route prefix' is withdrawn (_cross_target §9.4)."
+support_window = "The backend accepts protocol N and N-1 for at least the minimum_days of versioning-compatibility.toml [support_window], answers 426 UpgradeRequired (ERR_APP_UPDATE_REQUIRED / ERR_PROTOCOL_UNSUPPORTED) below the min_app_version / min_protocol_version of HandshakeResponse, and announces deprecated routes with HEADER_DEPRECATION."
+unknown_never_fails = "A DTO enum value arriving as Unknown never fails the call and never yields ERR_PROTOCOL_UNSUPPORTED, which is only ever the 426 code."
+unknown_handling = "What the backend does with each DTO enum value arriving as Unknown is the side = backend rows of _cross_target's shared-vocabularies.toml [[unknown_handling]] (cited in [cross_cutting] must_read, never restated here, _cross_target §7.2)."
+unknown_placement = [
+  "ElementRoleDto, FieldClassDto (screen outlines): decision-presentation, in the outline request wrappers' into_command",
+  "StepOutcomeDto (ReportStepRequest): lending-presentation",
+  "SharingPurposeDto (the preferences route): account-presentation",
+  "AudioFormatDto, RecordingKindDto (the covers route metadata): recording-presentation",
+  "LoanKindDto (CreateLoanRequest.kind): lending-presentation",
+  "ApprovalDecisionDto (ApprovalDecisionRequest): lending-presentation",
+  "ActionKindDto, ScrollDirectionDto, ApprovalKindDto inside an ActionDto: decision-presentation (DecideStepRequest.recent_actions) and lending-presentation (ReportStepRequest.action)",
+]
+
+# ============================================================
+# ERRORS AND IDEMPOTENCY
+# ============================================================
+
+[errors]
+error_response = "ErrorResponse { code: String, message: String, details: Vec<String> } (the wire crate's) travels inside ApiResponse: code stable (a registry code), message user-safe English (clients localise from code, _cross_target D13), details non-empty only for ERR_VALIDATION_FAILED (\"<field>: <message>\" strings). The correlation id is a response header (HEADER_CORRELATION_ID), never a body field (D27)."
+api_error = "ApiError is one per presentation crate (responses/errors/api_error.rs, presentation/responses/errors.toml); IntoResponse builds ErrorResponse from self.code(), and no ApiError lives in the wire crate."
+idempotency = "Idempotency on every POST (D14): idempotency_middleware.rs of shared-identity-presentation keeps (device_id, the HEADER_IDEMPOTENCY_KEY value, body_hash) for the window of wire-contract.toml [idempotency] in the Postgres idempotency_keys table, through the IdempotencyStore port re-exported in shared-common-application::ports (defined in shared-common-domain; object-safe companion form, D23; Postgres adapter in shared-common-infrastructure). Same key + same body replays the stored response; same key + different body → 409 ERR_IDEMPOTENCY_CONFLICT; body_hash is computed through an injected shared_crypto_application::Hasher port (re-exported from shared_crypto_domain::Hasher, implemented by shared-crypto-infrastructure)."
+money_moving = "For the approvals route with a payment or purchase approval (product/contracts/vocabularies.toml [values.approval_kind], when the app defines it) and for the fine-payments route the key is additionally written into that ledger entry: the ApprovalRecord of the approval, or the TopUpLedgerRecord of the top-up, its own record type (shared-ledger-domain)."
+
+# ============================================================
+# CODE MAPPING — use case → ApiError variant → registry code
+# ============================================================
+
+[code_mapping]
+rule = "The one table every presentation crate's From<ApplicationError> for ApiError follows (_cross_target §9.2.1 Status mapping, §9.2.8; wire-contract.toml [status_mapping]). Codes are defined in shared-api-domain (error-code-registry.toml is their one home) and imported in presentation via shared_api_application::constants::ERR_{CODE}. The rows below spell the worked library example's codes (stack/examples/library/product/contracts/error-codes.toml), one row per code role; a real app substitutes its own registry rows."
+multi_code_variant = "A variant that can answer more than one code carries code: ErrorCode, a shared_api_application::constants::ERR_* constant (re-exported from shared-api-domain). Every variant answers its code through fn code(&self) -> ErrorCode, which IntoResponse writes into ErrorResponse.code."
+device_only_codes = "The device-only codes (http_status = None in the registry) never appear here and never in an ErrorResponse."
+
+[[code_mapping.rows]]
+use_case = "a request or part fails edge validation, a ConversionError::InvalidField, an unknown AudioFormatDto, ApprovalDecisionDto or RecordingKindDto, an unknown ActionKindDto, ScrollDirectionDto or ApprovalKindDto inside an ActionDto ([compatibility])"
+api_error = "Validation(Vec<ValidationError>)"
+status = 400
+codes = ["ERR_VALIDATION_FAILED"]
+note = "details = \"<field>: <message>\" strings"
+
+[[code_mapping.rows]]
+use_case = "a domain rule refuses the command and no other row names it (an {Aggregate}Error that is not a state conflict; presentation/responses/errors.toml map_port_errors)"
+api_error = "BadRequest { code, message }"
+status = 400
+codes = ["ERR_VALIDATION_FAILED"]
+note = "message is user-safe English (D13); details is empty"
+
+[[code_mapping.rows]]
+use_case = "no or unknown bearer token (identity middleware, through SessionVerifier)"
+api_error = "Unauthorized { code }"
+status = 401
+codes = ["ERR_UNAUTHENTICATED"]
+
+[[code_mapping.rows]]
+use_case = "revoked or expired token"
+api_error = "Unauthorized { code }"
+status = 401
+codes = ["ERR_TOKEN_EXPIRED"]
+
+[[code_mapping.rows]]
+use_case = "the purpose a call needs is not granted (account; e.g. PATH_TELEMETRY without the app's telemetry purpose, the covers route without the app's storage purpose)"
+api_error = "Forbidden { code }"
+status = 403
+codes = ["ERR_CONSENT_REQUIRED"]
+
+[[code_mapping.rows]]
+use_case = "the plan's quota is used up (QuotaService, read by task and llm)"
+api_error = "Forbidden { code }"
+status = 403
+codes = ["ERR_LOAN_LIMIT_REACHED"]
+
+[[code_mapping.rows]]
+use_case = "a non-staff principal on a staff route (identity staff extractor)"
+api_error = "Unauthorized { code }"
+status = 401
+codes = ["ERR_UNAUTHENTICATED"]
+note = "the staff tree accepts staff principals only, and the registry, the one home of codes, holds no staff code"
+
+[[code_mapping.rows]]
+use_case = "unknown loan, approval, receipt or reading note (task, approval, receipt, recording)"
+api_error = "NotFound { code }"
+status = 404
+codes = ["ERR_LOAN_RECORD_NOT_FOUND", "ERR_RENEWAL_REQUEST_NOT_FOUND", "ERR_RECEIPT_NOT_FOUND", "ERR_READING_NOTE_NOT_FOUND"]
+
+[[code_mapping.rows]]
+use_case = "unknown plan, or a plan or step the caller does not own (circulation; L-138: another user's row is 404, never 403)"
+api_error = "NotFound { code }"
+status = 404
+codes = ["ERR_LOAN_PLAN_NOT_FOUND", "ERR_LOAN_PLAN_STEP_NOT_FOUND"]
+note = "the registry names are the loan plan's not-found code and its step's not-found code; a missing plan before the first plan exists answers the plan's not-found code too, and the sdk renders it as an empty progress view"
+
+[[code_mapping.rows]]
+use_case = "a device result for an attempt the circulation module already superseded (circulation)"
+api_error = "Conflict { code }"
+status = 409
+codes = ["ERR_LOAN_PLAN_STEP_SUPERSEDED"]
+note = "the result is still recorded as a late result and passed to the next advance (the product override under `product/overrides/<target>/`, table `[budgets]`, key `idempotency`); the app's step-deadline plan code and the app's replan-limit plan code are plan codes and the app's refused-route code is device-local, so none of the three has an HTTP status and none appears in this table"
+
+[[code_mapping.rows]]
+use_case = "a decision after APPROVAL_TTL_MS (approval)"
+api_error = "Conflict { code }"
+status = 409
+codes = ["ERR_RENEWAL_TIME_BOX_ENDED"]
+
+[[code_mapping.rows]]
+use_case = "a second decision on one approval (approval)"
+api_error = "Conflict { code }"
+status = 409
+codes = ["ERR_RENEWAL_REQUEST_ALREADY_DECIDED"]
+
+[[code_mapping.rows]]
+use_case = "TransitionAllowedSpecification refuses the edge (task)"
+api_error = "Conflict { code }"
+status = 409
+codes = ["ERR_INVALID_LOAN_TRANSITION"]
+
+[[code_mapping.rows]]
+use_case = "a concurrent write won (RepositoryError::Conflict: a stale aggregate version or a unique violation; task)"
+api_error = "Conflict { code }"
+status = 409
+codes = ["ERR_INVALID_LOAN_TRANSITION", "ERR_RENEWAL_REQUEST_ALREADY_DECIDED"]
+note = "the use case's own conflict code: the loan's invalid-transition code when a loan changed state under the command, the approval's already-decided code when another decision on the approval was stored first; never a code minted for the race"
+
+[[code_mapping.rows]]
+use_case = "same HEADER_IDEMPOTENCY_KEY value, different body (identity middleware)"
+api_error = "Conflict { code }"
+status = 409
+codes = ["ERR_IDEMPOTENCY_CONFLICT"]
+
+[[code_mapping.rows]]
+use_case = "a body or part over its limit"
+api_error = "PayloadTooLarge(u64)"
+status = 413
+codes = ["ERR_PAYLOAD_TOO_LARGE"]
+
+[[code_mapping.rows]]
+use_case = "below min_app_version / below min_protocol_version"
+api_error = "UpgradeRequired { code }"
+status = 426
+codes = ["ERR_APP_UPDATE_REQUIRED", "ERR_PROTOCOL_UNSUPPORTED"]
+note = "the minimum versions live in HandshakeResponse, never in the 426 body"
+
+[[code_mapping.rows]]
+use_case = "OTP throttle or request rate exceeded (account, identity)"
+api_error = "TooManyRequests { retry_after_s }"
+status = 429
+codes = ["ERR_RATE_LIMITED"]
+note = "sets Retry-After from retry_after_s"
+
+[[code_mapping.rows]]
+use_case = "every model-side failure, on any route (shared-llm through each caller)"
+api_error = "ServiceUnavailable { code }"
+status = 503
+codes = ["ERR_DECISION_UNAVAILABLE"]
+note = "D36; a decision route not answered within DECISION_TIMEOUT_MS takes this row too ([budgets])"
+
+[[code_mapping.rows]]
+use_case = "any other backend dependency down (RepositoryError::Unavailable, object store, a channel provider)"
+api_error = "ServiceUnavailable { code }"
+status = 503
+codes = ["ERR_BACKEND_UNAVAILABLE"]
+
+[[code_mapping.rows]]
+use_case = "anything else"
+api_error = "InternalServerError"
+status = 500
+codes = ["ERR_INTERNAL"]
+note = "opaque: no detail"
+
+# ============================================================
+# BUDGETS — the wire limits, read and never redefined
+# ============================================================
+
+[budgets]
+layers = "The backend enforces the wire limits with values read from shared_api_application::constants and never redefined, and every limit or deadline answers through ApiError, so the client always receives the envelope with a registry code: a body limit is axum's DefaultBodyLimit::max(..) on the route (MAX_JSON_BODY_BYTES; MAX_AUDIO_CHUNK_BYTES on the covers route), whose overflow surfaces as the extractor's rejection and leaves as PayloadTooLarge (decode_failures), never tower_http's RequestBodyLimitLayer, which answers a bare 413 itself; a deadline runs in the use case through shared_async_domain's AsyncTimeout port (backed by shared_async_infrastructure at the composition root; 503 ERR_DECISION_UNAVAILABLE on the three decision routes, 503 ERR_BACKEND_UNAVAILABLE elsewhere), never tower_http's TimeoutLayer, whose bare 408 is no wire status."
+limits = [
+  "MAX_JSON_BODY_BYTES",
+  "MAX_AUDIO_CHUNK_BYTES, on the covers route only",
+  "MAX_GRID_IMAGE_BYTES (512 KiB, decided, L-20), on the grid_image part of the decide route only",
+  "MAX_WS_FRAME_BYTES",
+  "MAX_PAGE_SIZE and DEFAULT_PAGE_SIZE, for cursor pages",
+  "DECISION_TIMEOUT_MS, on the three decision routes",
+  "the outline limits MAX_OUTLINE_ENTRIES, MAX_OUTLINE_BYTES and MAX_OUTLINE_TEXT_CHARS, re-exported from shared-api-domain",
+]
+decision_timeout = "DECISION_TIMEOUT_MS bounds the decide, shelf-classify and shelf-match routes: a decision not ready in time answers 503 ERR_DECISION_UNAVAILABLE (both ends enforce it, _cross_target §9.2.1 Limits)."
+limit_responses = "PayloadTooLarge(u64) 413 (ERR_PAYLOAD_TOO_LARGE) and TooManyRequests { retry_after_s } 429 (ERR_RATE_LIMITED) with Retry-After are the limit responses."
+
+# ============================================================
+# WORKED EXAMPLES
+# ============================================================
+
+[worked_examples]
+frame_enum = 'crates/shared/realtime/presentation/src/websocket/messages.rs is only pub use shared_api_presentation::{ClientMessage, ServerMessage}; the enum it re-exports is defined in the wire crate as #[derive(Encode, Decode)] #[serde(crate = "shared_serialization_presentation::__serde", tag = "type", rename_all = "snake_case")] pub enum ServerMessage { Pong { correlation_id }, LoanStatusChanged { correlation_id, task_id, status, at_ms }, .., #[serde(other)] Unknown }, the full variant list being wire-contract.toml [websocket_frames] and Unknown a unit variant with no field. The backend declares no frame enum of its own: task_stream_ws.rs maps shared_events_application events to these variants.'
+module_wrapper = 'crates/lending/presentation/src/requests/approval_decision_request.rs: #[derive(Decode)] #[serde(crate = "shared_serialization_presentation::__serde", transparent)] pub struct ApprovalDecisionRequest(pub shared_api_presentation::ApprovalDecisionRequest); with impl ApprovalDecisionRequest { pub fn into_command(self, approval_id: &str) -> Result<DecideApprovalCommand, Vec<ValidationError>> }, which parses approval_id through shared_id_application::parse into ApprovalId::from_bytes and refuses an ApprovalDecisionDto::Unknown with a ValidationError on the decision field (400 ERR_VALIDATION_FAILED; the approval stays undecided). The approvals-route handler decodes it with shared_web_presentation::axum::Json, delegates, and returns Json<ApiResponse<ApprovalResponse>> built from the module wrapper in responses/responses/ (From<ApprovalDto>).'
+error_response = 'A loan id that names no loan (e.g. the worked library example LOAN_RECORD_NOT_FOUND): RepositoryError::NotFound { resource: NotFoundResource::Loan } → ApplicationError::Repository(..) → ApiError::NotFound { code: ERR_LOAN_RECORD_NOT_FOUND } → 404 with the ApiResponse error envelope {"status":"error","error":{"code":"LOAN_RECORD_NOT_FOUND","message":"…","details":[]}}. IntoResponse writes the code from self.code(), the message is user-safe English, details is empty, and the correlation id travels in the HEADER_CORRELATION_ID response header that correlation_id_middleware.rs sets, never in the body.'
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+strict_requires_scan = "A design-rule alone is guidance. This rule becomes strict through the compliance scan below and through each crate's Cargo.toml (a crate that does not declare the wire crate cannot import it)."
+compliance_scan = '''
+Over backend/ (the contracts/ crates themselves are _cross_target's own scans):
+1. Every Json<T> returned from crates/*/presentation/src/endpoints/** under the client tree is
+   Json<ApiResponse<W>>, with W a wire type of shared-api-presentation or a module wrapper over one.
+2. Every frame in crates/shared/realtime/presentation/src/websocket/messages.rs is a re-export.
+3. No backend crate other than the presentation crates names shared-api-presentation in its
+   Cargo.toml (crates/shared/llm/infrastructure uses shared-api-infrastructure instead — zero
+   infrastructure -> presentation exceptions, S-66; the contracts manifests are _cross_target's
+   contracts-workspace scan).
+4. No f64 money, no RFC3339 time string and no Uuid type in any type a client-facing handler returns.
+5. Every route literal is a PATH_* constant (constants-placement.toml [api_paths]) registered in axum
+   0.8 {name} syntax; only the staff and hooks trees have module route constants.
+6. Every ApiError arm answers the code [code_mapping] gives, through code(), with a
+   shared_api_application::constants::ERR_* constant.
+7. The spellings match the cited _cross_target files (shared-vocabularies.toml, wire-contract.toml,
+   error-code-registry.toml), never a value list in this file.
+See compliance-test-prompts-for-llm-agent/design-rules-compliance-prompts.md, rule backend-wire-contract.
+'''
+
+[quick_checklist]
+checklist = """
+□ Is the type I am about to declare a client request, response, DTO or frame? -> It belongs in shared-api-presentation (contracts/), never here; the module declares a #[serde(transparent)] wrapper.
+□ Does the module request wrap the wire request and carry into_command? Does the handler return Json<ApiResponse<W>> through a wrapper?
+□ Does every ApiError arm answer the registry code [code_mapping] gives, through code()? Does a multi-code variant carry { code }?
+□ Does every POST pass idempotency_middleware.rs, and does a money POST write its key into its ledger record?
+□ Are the limits read from shared_api_application::constants (never redefined), MAX_GRID_IMAGE_BYTES on the grid_image part only, DECISION_TIMEOUT_MS on the decision routes?
+□ Is every route a PATH_* constant in {name} syntax (staff and hooks routes: module constants)?
+□ Does an Unknown DTO enum value get the backend handling of [compatibility], never a failed stream and never ERR_PROTOCOL_UNSUPPORTED?
+□ No f64 money, no RFC3339 string, no Uuid in anything a client route returns?
+"""
+
+[agent_instructions]
+before_writing_code = """
+Before serving or changing a client route:
+1. Find the route's PATH_* constant in shared-api-application and its request and response types in
+   shared-api-presentation (_cross_target wire-contract.toml [paths]). A missing route or type is
+   added there first, by a _cross_target change, never here.
+2. In the module the route's serves column names, add requests/{name}_request.rs as a
+   #[serde(transparent)] wrapper over the wire request carrying into_command, and a
+   responses/responses/ wrapper with From<{Name}Dto>.
+3. The handler decodes through shared_web_presentation::axum (Json, Query, Multipart), delegates, and returns
+   Json<ApiResponse<W>>; errors are the crate's one ApiError.
+4. Map every ApplicationError arm by [code_mapping], with a shared_api_application::constants::ERR_*
+   constant; never a new code (the backend cannot mint one, D13).
+5. A POST goes behind idempotency_middleware.rs; a money POST also writes its key into its ledger record.
+6. Read every limit and timeout from shared_api_application::constants; apply the backend handling of
+   [compatibility] to Unknown DTO enum values.
+7. A staff or hooks type is a backend DTO in its presentation crate; it never enters contracts/.
+"""
+
+[cross_cutting]
+# Citation form (every design-rules file): inherit_from and must_read name .toml paths only,
+# never a bare rule_id. A path into this config is relative and resolves from the declaring
+# file's directory (here design-rules/_cross_cutting/boundaries/); a _cross_target file is
+# cited root-anchored (".code-generation-config/stack/_cross_target/design-rules/..."). feature-scope.toml
+# is read for the LoanKind vocabulary and the FEATURE_* flags the handshake serves.
+inherit_from = [
+  "../constants-placement.toml",
+  "../no-inline-literals.toml",
+  "../../presentation/requests.toml",
+  "../../presentation/responses/responses.toml",
+  "../../presentation/responses/errors.toml",
+]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+]
+
+# ============================================================
+# LOCAL NOTES — where backend code places the cited concepts
+# ============================================================
+
+[local_notes]
+workspace_dependencies = "contracts-workspace.toml [consumers.workspace_dependencies_block]: backend/Cargo.toml [workspace.dependencies] carries the seven ../contracts/crates/shared/* path entries (shared-kernel-domain, shared-serialization-presentation, shared-serialization-infrastructure, shared-api-domain, shared-api-application, shared-api-infrastructure, shared-api-presentation; S-65, S-66), and a member crate names each one it uses as shared-kernel-domain.workspace = true does."
+llm_action_codec = "Zero infrastructure -> presentation exceptions (S-66): crates/shared/llm/infrastructure imports shared-api-infrastructure (same-layer infrastructure -> infrastructure via shared-serialization-infrastructure, parity-checked by contracts/xtask check-schemas) for ActionDto and its constrained-decoding schema ACTION_SCHEMA_JSON (constants/action_schema_constants.rs)."
+correlation = "observability-correlation.toml [correlation_id_rules]: crates/shared/identity/presentation/src/middleware/correlation_id_middleware.rs reads or mints the HEADER_CORRELATION_ID value, puts it in the request span and extensions, and sets it on every response, success or error."
+handshake = "versioning-compatibility.toml and feature-scope.toml: shared-identity-presentation's endpoints/handlers/handshake_handler.rs serves PATH_HANDSHAKE with PROTOCOL_VERSION, the minimum versions, the switched-on FEATURE_* names of shared-api-application's feature_constants.rs, supported_languages from {PROJECT}_SUPPORTED_LANGUAGES (through AppState) and server_time_ms from shared_time_application::Clock; CreateLoanRequest.kind uses the LoanKind vocabulary of shared-api-domain (bridged via shared-api-application)."
+domain_error_codes = "error-code-registry.toml [registry_rules] one_home: a module's domain errors keep error_code(&self) -> &'static str for logs and for choosing the ApiError arm, never a wire code; the code a client receives is the registry code [code_mapping] picks."

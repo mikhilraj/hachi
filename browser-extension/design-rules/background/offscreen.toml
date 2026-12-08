@@ -1,0 +1,154 @@
+# ============================================================
+# DESIGN RULE: the Chromium offscreen client
+# ============================================================
+# Applies to src/background/offscreen/ and the offscreen document's message (browser-extension.md
+# section 3.5; D12). The background creates the document on demand, sends text for redaction and
+# receives redacted text; it never holds the map.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_blueprints/browser-extension.md section 3.5, section 9.5;
+# .code-generation-config/stack/_cross_target/design-rules/security/redaction.toml
+# [redaction_points]; .code-generation-config/stack/_cross_target/design-rules/contracts/
+# versioning-compatibility.toml [[seams]] wasm.
+
+[metadata]
+rule_id = "offscreen"
+layer = "background"
+category = "offscreen"
+severity = "error"
+applies_to = ["background_offscreen"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "Create the offscreen document on demand, reuse it, close it after 30 s idle"
+description = """
+On Chromium the redactor runs in an offscreen document created with
+offscreen.createDocument({ url: {Project}ExtensionApi.runtime.getURL(OFFSCREEN_DOCUMENT_PATH),
+reasons: ["WORKERS"], justification }). The background's offscreenClient
+creates it on the first redaction request, reuses it across requests (checking existence via
+runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [offscreenUrl] })), sends
+the typed redaction or detokenisation message and closes the document when the host reports its
+30 s idle deadline. The placeholder map lives only in that document. On Firefox and Safari the
+same host runs in the background page's document instead, and redactText picks the host.
+"""
+
+[document]
+api = "{Project}ExtensionApi.offscreen.createDocument"
+reasons = ["WORKERS"]
+justification = "a written sentence naming the redactor Worker"
+created = "on the first redaction request, never at install"
+reused = "one document across requests; one shared acquisition (discovery, then create) is installed before discovery runs and every teardown is queued behind it, so two requests never create twice and sign-out never misses a document being created"
+closed = "the host tracks 30 s of idle after the last request settles, including rejection or abort, drops its map and sends hostIdle, which wakes the worker to close the document when no exchange is in flight; and on sign-out. A suspended worker therefore never strands the document or its map"
+selection = "runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [offscreenUrl] }) decides create or reuse (offscreen.hasDocument is removed in MV3); a native create rejection is OFFSCREEN_UNAVAILABLE unless a re-check finds the document another wake created"
+other_browsers = "Firefox and Safari run the host in the background page's document through backgroundRedactor's one RedactorClient; offscreenClient is Chromium-only and redactText chooses between the two before it redacts"
+
+[message]
+request = "RedactRequest: redact { requestId, text, loanId? }, detokenise { requestId, text, loanId } or dropMap { requestId }"
+response = "RedactResponse: ok { requestId, redactedText, placeholderCount }, detokenised { requestId, text }, dropped { requestId } or failed { requestId, code }; isRedactResponse validates the shape and the client accepts only the success kind it asked for with its own request id, else REDACTION_FAILED"
+no_token = "the message carries no token, no base URL and no route"
+no_ui = "the document sends no UI message and renders nothing"
+timeout = "the caller's AbortSignal bounds discovery, creation and the send together; an abort rejects that caller with REDACTOR_TIMEOUT while the shared acquisition settles for the others, and no message is sent after the abort"
+
+[redactor]
+version = "the RedactorClient handshake compares the worker's ready apiVersion with expectedApiVersion; a mismatch is SDK_API_MISMATCH"
+fail_closed = "a load, a version or a Worker error refuses the send; the composer never sends unredacted text"
+map = "the placeholder map lives only in the document's memory and is lost on teardown; older text keeps its placeholders (accepted)"
+secrets = "a secret becomes <SECRET> and a loan identifier a numbered placeholder"
+teardown = "the map is dropped on sign-out and on the idle close"
+no_second = "one worker and one wasm instance per document"
+
+[rules]
+on_demand = "A document created at install or on page load is a finding."
+guarded_create = "A concurrent create is prevented by one shared acquisition installed before the existence query, and teardown is queued with it; a duplicate document is a finding."
+close_idle = "An idle document is closed after 30 s on the host's hostIdle notice; a worker timer that suspension can cancel is not the close."
+no_token = "The document never receives the token and holds no ApiClient."
+no_unredacted = "A redaction failure refuses the send; a fallback to raw text is a finding."
+map_memory = "A map written to storage, a log or a URL is a finding."
+version = "The expected wasm API version is passed as RedactorClientOptions.expectedApiVersion from the wrapper package's committed expectation, which its barrel exports as EXPECTED_WASM_API_VERSION; never hard-coded here."
+
+[enforcement]
+test = "a test asserts create-on-demand, reuse, the idle close, the version mismatch and the fail-closed path"
+manifest = "the offscreen permission is present only in the Chromium overlays"
+budget = "the redactor .wasm meets its budget (performance-budgets rule)"
+review = "an eager document, a second instance, a persisted map, a token in the document or a raw fallback is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+]
+
+[quick_check]
+check = """
+- Is the document created on demand with reasons WORKERS?
+- Is it reused and closed after 30 s idle?
+- Does the document hold the only placeholder map?
+- Does a failure or a version mismatch refuse the send?
+- Does the document hold no token and no UI?
+"""
+
+[example]
+code = '''
+// src/background/offscreen/redactText.ts: the file is its primary export (L-148).
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { CLOSE_TIMEOUT_MS } from "../../shared/constants/offscreenConstants";
+import { newRequestId } from "../../shared/protocol/newRequestId";
+import { backgroundRedactor } from "./backgroundRedactor";
+import { offscreenClient } from "./offscreenClient";
+
+import type { LoanId } from "../../shared/protocol/types";
+
+export async function redactText(text: string, loanId?: LoanId): Promise<string> {
+  if ({Project}ExtensionApi.offscreen === undefined) {
+    // Firefox and Safari: the background page's RedactorClient, version-checked on start.
+    return backgroundRedactor.redact(text, loanId);
+  }
+  // Chromium: offscreenClient accepts only the validated `ok` reply carrying this request id.
+  const reply = await offscreenClient.redact(
+    {
+      kind: "redact",
+      requestId: newRequestId(),
+      text,
+      ...(loanId === undefined ? {} : { loanId }),
+    },
+    AbortSignal.timeout(CLOSE_TIMEOUT_MS),
+  );
+  return reply.redactedText;
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 3.5",
+  "design-rules/wasm/redactor-host.toml",
+  "folder-structures/offscreen.toml",
+]
+do = [
+  "create the document on the first request",
+  "reuse it and close it after 30 s idle",
+  "refuse the send on a failure or a version mismatch",
+]
+never = [
+  "create the document at install",
+  "persist the placeholder map",
+  "send unredacted text on a fallback",
+]

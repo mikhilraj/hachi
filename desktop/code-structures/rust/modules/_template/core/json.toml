@@ -1,0 +1,841 @@
+# ============================================================
+# CODE STRUCTURE: core / json
+# ============================================================
+# The core layer's one record codec: the local AgentEventRecord projection, the two callback
+# copies and the bounded local-read decoders, all over shared-json-infrastructure.
+# Source: desktop.md section 3 rule 5, section 4 rows 6 and 9, section 7.3;
+# folder-structures/core/adapter.toml (json.rs); design-rules/core/port-and-adapter.toml;
+# design-rules/core/callbacks-and-events.toml.
+# Depth reference: stack/c-lib/code-structures/c/modules/_template/abi/vocabulary.toml.
+
+[metadata]
+category = "json"
+layer = "core"
+description = """
+The one record codec of the core layer. json.rs copies the borrowed C callback payloads into owned
+Rust values and decodes the UTF-8 JSON the C ABI returns for a bounded local read. It names
+shared_json_infrastructure, never serde_json directly, and it maps every malformed value to a typed CoreError,
+never a panic. AgentEventRecord is the shell's local projection of the C event struct: it reads
+only the fields the C contract makes meaningful for the event's kind, keeps the ones the pump maps
+and sets the rest locally. decode_completion decodes an OPERATION_COMPLETED once, against the
+CompletionKind its verb registered, into the verb's declared return record (SessionRecord for
+verify_otp, nothing for sign_out), so the waiter and the UI event share one result and a shape
+mismatch is INTERNAL for both. Every decode is strict: the result bytes are copied unchanged and
+must be UTF-8, every SDK record position must hold a JSON object (serde's derive alone also reads a
+positional array), the SDK's LoginRecord needs its string correlation_id, and an
+ApprovalDecisionRecord or LogLevelRecord value is one exact lowercase string, never a variant
+object. The C ABI v2 notice events map to CoreEvent::Notice: APPROVAL_REQUESTED (HoldAvailable,
+the SDK's redacted summary), QUESTION_ASKED (DueSoon, the redacted question) and FINE_ALERT_RAISED
+(FineRecorded, the alert kind's wire name plus the currency and minor units when present).
+"""
+rust_type = "function"
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+file = "crates/shell/infrastructure/src/core/json.rs"
+name_pattern = "AgentEventRecord"
+companion = "CompletionKind, copy_agent_event, decode_completion, copy_log_line, decode_loan_list, decode_loan_summary, decode_fine_list, decode_log_export and the private copy helpers"
+mutability = "not applicable"
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+mod_rule = "mod.rs declares json with the other core modules; json.rs declares no module"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Debug", "Clone", "PartialEq"]
+serde = []
+custom = []
+note = "AgentEventRecord and AgentEventKind are local values, not wire DTOs; private #[derive(Deserialize)] wire mirrors decode C-ABI JSON into pure shell_domain::port outcomes (S-66)"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+shape = "one copy function per callback payload and one decoder per bounded local read"
+
+[[methods.common]]
+name = "copy_agent_event"
+visibility = "pub"
+signature = "pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRecord"
+description = "Matches on event.kind first and copies only the fields the C contract makes meaningful for that kind (vocabulary.toml {c_prefix}_agent_event_t): min_app_version for UPDATE_REQUIRED, the result bytes unchanged for OPERATION_COMPLETED, the summary for APPROVAL_REQUESTED, the question for QUESTION_ASKED and alert_kind plus the amount for FINE_ALERT_RAISED; every other record field is set locally, never read, and nothing is decoded on the callback thread"
+
+[[methods.common]]
+name = "decode_completion"
+visibility = "pub"
+signature = "pub fn decode_completion(&self, expected: CompletionKind) -> Result<CoreOutcome, CoreError>"
+description = "Decodes an OPERATION_COMPLETED once against the record its verb registered (SessionRecord for verify_otp, LoginRecord with its required string correlation_id for login, ApprovalRecord with a decision that is one exact lowercase name for approve_step and deny_step, an empty result for sign_out); a non-OK status keeps the registry code, and a result that is not UTF-8, holds a positional array where a record is due or is not the expected record is INTERNAL for the waiting command and the completion event alike, never a generic success"
+
+[[methods.common]]
+name = "into_core_event"
+visibility = "pub"
+signature = "pub fn into_core_event(self) -> Result<CoreEvent, String>"
+description = "Maps a progress, terminal-failure, UPDATE_REQUIRED or notice record to CoreEvent after dequeue; a notice becomes CoreEvent::Notice { kind, text } only when its text is UTF-8 and not blank, or, for FINE_ALERT_RAISED, when alert_kind is a FineAlertKindRecord ordinal (0 duplicate_fine, 1 fine_due, 2 refund_failed) and the currency is absent or three upper-case letters and a NUL; anything else is the reason string the pump logs as one warn line"
+
+[[methods.common]]
+name = "copy_log_line"
+visibility = "pub"
+signature = "pub unsafe fn copy_log_line(record: &{c_prefix}_log_record_t) -> ShellLogLine"
+description = "Copies the allow-listed log fields into the shared-logging-infrastructure line; never the payload"
+
+[[methods.common]]
+name = "decode_loan_list"
+visibility = "pub"
+signature = "pub fn decode_loan_list(bytes: &[u8]) -> Result<Vec<LoanSummaryOutcome>, CoreError>"
+description = "Decodes the list_tasks JSON as rows; the adapter mints the read's correlation id and wraps them"
+
+[[methods.common]]
+name = "decode_loan_summary"
+visibility = "pub"
+signature = "pub fn decode_loan_summary(bytes: &[u8]) -> Result<LoanSummaryOutcome, CoreError>"
+description = "Decodes the get_task JSON as the one row; the local read carries no core correlation id"
+
+[[methods.common]]
+name = "decode_fine_list"
+visibility = "pub"
+signature = "pub fn decode_fine_list(bytes: &[u8]) -> Result<Vec<FineSummaryOutcome>, CoreError>"
+description = "Decodes the list_fine_alerts JSON (FineAlertRecord rows) as the outstanding fines; the adapter mints the read's correlation id"
+
+[[methods.common]]
+name = "decode_log_export"
+visibility = "pub"
+signature = "pub fn decode_log_export(bytes: &[u8]) -> Result<Vec<ExportedLogRecord>, CoreError>"
+description = "Decodes the export_redacted_logs JSON (LogRecord rows of level and key/value fields, every row and field a JSON object), the level one exact lowercase LogLevelRecord name (any other value makes the read INTERNAL); the adapter mints the read's correlation id"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# json.rs names shared_json_infrastructure, the C views it copies and the shell_domain::port outcome/event types it builds. It never
+# names tauri, an OS crate, a second JSON crate or a C verb.
+[imports]
+std = []
+external = [
+    "shared_json_infrastructure::{Deserialize, Value, from_slice}",
+    "shared_logging_domain::{LogLevel, ShellLogLine}",
+    "{project}_core::cabi::{c_prefix}_agent_event_t",
+    "{project}_core::cabi::{c_prefix}_log_record_t",
+    "{project}_core::cabi::{c_prefix}_status_t",
+    "{project}_core::cabi::{c_prefix}_str_t",
+    "{project}_core::cabi::{C_PREFIX}_LOG_LEVEL_TRACE",
+    "{project}_core::cabi::{C_PREFIX}_LOG_LEVEL_DEBUG",
+    "{project}_core::cabi::{C_PREFIX}_LOG_LEVEL_INFO",
+    "{project}_core::cabi::{C_PREFIX}_LOG_LEVEL_WARN",
+    "{project}_core::cabi::{C_PREFIX}_LOG_LEVEL_ERROR",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_POLICY_BLOCKED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_BUDGET_EXHAUSTED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_STEP_STARTED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_STEP_COMPLETED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_UPDATE_REQUIRED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_APPROVAL_REQUESTED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_QUESTION_ASKED",
+    "{project}_core::cabi::{C_PREFIX}_AGENT_EVENT_KIND_FINE_ALERT_RAISED",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_CONFLICT",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_INVALID_ARGUMENT",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_OK",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_UNAVAILABLE",
+    "shell_domain::port::{CoreApprovalHandoff, CoreCorrelationId, CoreError, CoreEvent, CoreMoneyAmount, CoreNoticeKind, CoreOutcome, DecideApprovalOutcome, ExportedLogRecord, FineSummaryOutcome, LoanSummaryOutcome, LoginOutcome, SessionOutcome, SignOutOutcome}",
+]
+crate = []
+
+[imports.rules]
+scope = "crates/shell/infrastructure/src/core/json.rs (package shell-infrastructure); ZERO ipc imports (S-66)"
+cross_layer = "shell_domain::port only; never shell_presentation or ipc"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+no_tauri = "no tauri type; the pump and the callbacks own delivery"
+no_os = "no OS crate and no std::fs; the bytes are borrowed views"
+no_verb = "no {c_prefix}_* function call; json.rs only names the borrowed view types"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/core/events/"
+use_comment_structure = true
+rule_ref = "design-rules/core/port-and-adapter.toml"
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/desktop/design-rules/core/_core_layer_rules.toml",
+    ".code-generation-config/stack/desktop/design-rules/core/port-and-adapter.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''
+// crates/shell/infrastructure/src/core/json.rs
+//
+// The one record codec of shell-infrastructure. Decodes C-ABI JSON via private
+// shared_json_infrastructure structs into shell_domain::port outcomes and CoreEvent;
+// NEVER imports ipc or shell-presentation (S-66).
+
+use shared_json_infrastructure::{Deserialize, Value, from_slice};
+use shared_logging_domain::{LogLevel, ShellLogLine};
+
+use {project}_core::cabi::{
+    {C_PREFIX}_AGENT_EVENT_KIND_APPROVAL_REQUESTED, {C_PREFIX}_AGENT_EVENT_KIND_BUDGET_EXHAUSTED,
+    {C_PREFIX}_AGENT_EVENT_KIND_FINE_ALERT_RAISED, {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED,
+    {C_PREFIX}_AGENT_EVENT_KIND_POLICY_BLOCKED, {C_PREFIX}_AGENT_EVENT_KIND_QUESTION_ASKED,
+    {C_PREFIX}_AGENT_EVENT_KIND_STEP_COMPLETED, {C_PREFIX}_AGENT_EVENT_KIND_STEP_STARTED,
+    {C_PREFIX}_AGENT_EVENT_KIND_UPDATE_REQUIRED, {C_PREFIX}_LOG_LEVEL_DEBUG,
+    {C_PREFIX}_LOG_LEVEL_ERROR, {C_PREFIX}_LOG_LEVEL_INFO, {C_PREFIX}_LOG_LEVEL_TRACE,
+    {C_PREFIX}_LOG_LEVEL_WARN,
+    {C_PREFIX}_STATUS_CONFLICT, {C_PREFIX}_STATUS_INVALID_ARGUMENT, {C_PREFIX}_STATUS_OK,
+    {C_PREFIX}_STATUS_UNAVAILABLE, {c_prefix}_agent_event_t, {c_prefix}_log_record_t,
+    {c_prefix}_status_t, {c_prefix}_str_t,
+};
+
+use shell_domain::port::{
+    CoreApprovalHandoff, CoreCorrelationId, CoreError, CoreEvent, CoreMoneyAmount, CoreNoticeKind,
+    CoreOutcome, DecideApprovalOutcome, ExportedLogRecord, FineSummaryOutcome, LoanSummaryOutcome,
+    LoginOutcome, SessionOutcome, SignOutOutcome,
+};
+
+/// The progress label key of a STEP_STARTED event; the C step events carry no label, so the kind
+/// names the step and the UI localizes the key.
+const PROGRESS_LABEL_STEP_STARTED: &str = "step_started";
+
+/// The progress label key of a STEP_COMPLETED event.
+const PROGRESS_LABEL_STEP_COMPLETED: &str = "step_completed";
+
+/// The event kinds the shell maps; every other kind is dropped with one log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentEventKind {
+    /// A step of a longer operation.
+    Progress,
+
+    /// The one completion of a network-backed verb.
+    Completed,
+
+    /// A terminal failure.
+    Failed,
+
+    /// UPDATE_REQUIRED: the host app must update; never dropped by UI queue pressure.
+    UpdateRequired,
+
+    /// APPROVAL_REQUESTED (HoldAvailable), QUESTION_ASKED (DueSoon) or FINE_ALERT_RAISED
+    /// (FineRecorded): one notice the shell shows natively and emits to the UI.
+    Notice(CoreNoticeKind),
+
+    /// Every other kind; the pump drops it with one log line.
+    Other,
+}
+
+/// The result a network-backed verb's OPERATION_COMPLETED decodes to; the adapter registers it
+/// with the waiter, so PendingMap decodes each completion once, against this type only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    /// decide_approval: the approval record JSON.
+    DecideApproval,
+
+    /// login: the one-time-code record JSON.
+    Login,
+
+    /// verify_otp: the SDK's SessionRecord JSON, `{"account_id": ...}`.
+    Session,
+
+    /// sign_out: the SDK method returns nothing, so the result must be empty.
+    SignOut,
+}
+
+/// The shell's local projection of the C event struct; only the fields the pump maps are kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentEventRecord {
+    /// The one event kind the shell maps.
+    pub kind: AgentEventKind,
+
+    /// The operation this event belongs to.
+    pub correlation_id: CoreCorrelationId,
+
+    /// The C status of a completion; OK for every other kind, which carries no status.
+    pub status: {c_prefix}_status_t,
+
+    /// The registry code of a failure or a failed completion; empty otherwise.
+    pub code: String,
+
+    /// The completion result's bytes, copied unchanged so the decoder refuses a byte that is not
+    /// UTF-8 instead of replacing it; empty otherwise.
+    pub result: Vec<u8>,
+
+    /// The progress label key the UI localizes; empty for every other kind.
+    pub label: &'static str,
+
+    /// The zero-based step index a progress event carries; zero otherwise.
+    pub step_index: u16,
+
+    /// The lowest host app version an UPDATE_REQUIRED event carries; empty otherwise.
+    pub min_app_version: String,
+
+    /// The SDK's redacted notice text, copied unchanged: APPROVAL_REQUESTED's summary or
+    /// QUESTION_ASKED's question; empty otherwise.
+    pub text: Vec<u8>,
+
+    /// FINE_ALERT_RAISED's alert_kind, one of FineAlertKindRecord's ordinals; zero otherwise.
+    pub alert_kind: i32,
+
+    /// FINE_ALERT_RAISED's amount in minor units; zero otherwise.
+    pub amount_minor_units: i64,
+
+    /// FINE_ALERT_RAISED's four currency bytes; four zero bytes mark an absent amount.
+    pub amount_currency: [u8; 4],
+}
+
+/// Copies the borrowed C event before the callback returns; no view outlives the call. The C
+/// struct is flat, not a union, so the kind is matched first and only the fields the contract makes
+/// meaningful for it are read; every other record field is set here. Nothing is decoded here: the
+/// pump validates the copied bytes after dequeue.
+///
+/// # Safety
+///
+/// The `code` and `result` views of an OPERATION_COMPLETED event, the `code` view of a
+/// POLICY_BLOCKED event, the `summary` view of an APPROVAL_REQUESTED event, the `question` view of
+/// a QUESTION_ASKED event and the `min_app_version` view of an UPDATE_REQUIRED event must be null
+/// or point to valid readable memory of `len` bytes for the duration of this call; no other view
+/// is read.
+pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRecord {
+    let mut record = AgentEventRecord {
+        kind: AgentEventKind::Other,
+        correlation_id: CoreCorrelationId::from_ffi(event.correlation_id.bytes),
+        status: {C_PREFIX}_STATUS_OK,
+        code: String::new(),
+        result: Vec::new(),
+        label: "",
+        step_index: 0,
+        min_app_version: String::new(),
+        text: Vec::new(),
+        alert_kind: 0,
+        amount_minor_units: 0,
+        amount_currency: [0; 4],
+    };
+    match event.kind {
+        {C_PREFIX}_AGENT_EVENT_KIND_STEP_STARTED => {
+            record.kind = AgentEventKind::Progress;
+            record.label = PROGRESS_LABEL_STEP_STARTED;
+            record.step_index = event.step_index;
+        }
+        {C_PREFIX}_AGENT_EVENT_KIND_STEP_COMPLETED => {
+            record.kind = AgentEventKind::Progress;
+            record.label = PROGRESS_LABEL_STEP_COMPLETED;
+            record.step_index = event.step_index;
+        }
+        {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED => {
+            record.kind = AgentEventKind::Completed;
+            record.status = event.status;
+            record.code = copy_str_view(&event.code);
+            record.result = view_bytes(&event.result).to_vec();
+        }
+        {C_PREFIX}_AGENT_EVENT_KIND_POLICY_BLOCKED => {
+            record.kind = AgentEventKind::Failed;
+            record.code = copy_str_view(&event.code);
+            if record.code.is_empty() {
+                record.code = "POLICY_BLOCKED".to_owned();
+            }
+        }
+        // BUDGET_EXHAUSTED carries no code view; the kind is its registry code.
+        {C_PREFIX}_AGENT_EVENT_KIND_BUDGET_EXHAUSTED => {
+            record.kind = AgentEventKind::Failed;
+            record.code = "BUDGET_EXHAUSTED".to_owned();
+        }
+        {C_PREFIX}_AGENT_EVENT_KIND_UPDATE_REQUIRED => {
+            record.kind = AgentEventKind::UpdateRequired;
+            record.min_app_version = copy_str_view(&event.min_app_version);
+        }
+        {C_PREFIX}_AGENT_EVENT_KIND_APPROVAL_REQUESTED => {
+            record.kind = AgentEventKind::Notice(CoreNoticeKind::HoldAvailable);
+            record.text = view_bytes(&event.summary).to_vec();
+        }
+        {C_PREFIX}_AGENT_EVENT_KIND_QUESTION_ASKED => {
+            record.kind = AgentEventKind::Notice(CoreNoticeKind::DueSoon);
+            record.text = view_bytes(&event.question).to_vec();
+        }
+        {C_PREFIX}_AGENT_EVENT_KIND_FINE_ALERT_RAISED => {
+            record.kind = AgentEventKind::Notice(CoreNoticeKind::FineRecorded);
+            record.alert_kind = event.alert_kind;
+            record.amount_minor_units = event.amount.minor_units;
+            // char is i8 or u8 by target; to_ne_bytes reads the same byte either way.
+            record.amount_currency = event
+                .amount
+                .currency
+                .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()));
+        }
+        _ => {}
+    }
+    record
+}
+
+/// Borrows one C view's bytes for the duration of the callback; a null or empty view is empty.
+fn view_bytes(view: &{c_prefix}_str_t) -> &[u8] {
+    if view.ptr.is_null() || view.len == 0 {
+        return &[];
+    }
+    // SAFETY: the view is library-owned for the duration of the callback.
+    unsafe { std::slice::from_raw_parts(view.ptr, view.len) }
+}
+
+/// Copies one borrowed C string view into an owned String for a registry code, a version or a
+/// log field; a null or empty view is empty.
+fn copy_str_view(view: &{c_prefix}_str_t) -> String {
+    String::from_utf8_lossy(view_bytes(view)).into_owned()
+}
+
+/// Where one SDK JSON value must hold JSON objects. serde's derive also reads a struct from a
+/// positional array, which no SDK record is, so every record position is checked before the typed
+/// decode.
+enum Shape {
+    /// A record: a JSON object whose listed optional fields, when present and not null, have
+    /// their own shapes.
+    Record(&'static [(&'static str, Shape)]),
+
+    /// A list whose every item has the shape.
+    List(&'static Shape),
+}
+
+/// A record with no nested record: LoginRecord, SessionRecord, a loan row or a fine alert.
+const RECORD: Shape = Shape::Record(&[]);
+
+/// The SDK's ApprovalRecord: its optional amount and handoff are records too.
+const APPROVAL_RECORD: Shape = Shape::Record(&[("amount", RECORD), ("handoff", RECORD)]);
+
+/// A list read's rows: every row is a record.
+const RECORD_ROWS: Shape = Shape::List(&RECORD);
+
+/// export_redacted_logs: every LogRecord is a record whose fields are a list of records.
+const LOG_RECORD_ROWS: Shape = Shape::List(&Shape::Record(&[("fields", Shape::List(&RECORD))]));
+
+impl Shape {
+    /// True when `value` holds a JSON object at every record position of this shape.
+    fn admits(&self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::Record(fields), Value::Object(object)) => fields.iter().all(|(key, shape)| {
+                object
+                    .get(*key)
+                    .is_none_or(|field| field.is_null() || shape.admits(field))
+            }),
+            (Self::List(item), Value::Array(items)) => items.iter().all(|entry| item.admits(entry)),
+            _ => false,
+        }
+    }
+}
+
+/// Decodes one SDK JSON value into its private wire mirror: the bytes must be UTF-8 JSON that
+/// holds an object at every record position of `shape`, and the typed pass then reads the same
+/// bytes with serde's field, type and duplicate-key checks. Any failure is None, which the caller
+/// maps to INTERNAL.
+fn decode<T>(bytes: &[u8], shape: &Shape) -> Option<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let value: Value = from_slice(bytes).ok()?;
+    if !shape.admits(&value) {
+        return None;
+    }
+    from_slice(bytes).ok()
+}
+
+/// The SDK's ApprovalDecisionRecord in its JSON form, one exact lowercase string; any other value,
+/// a variant object such as {"approved":null} included, is malformed.
+const APPROVAL_DECISIONS: [&str; 2] = ["approved", "denied"];
+
+/// The SDK's LogLevelRecord in its JSON form, one exact lowercase string; any other value, a
+/// variant object such as {"info":null} included, is malformed.
+const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
+
+/// The one name in `names` equal to `value`; None for anything else.
+fn exact_name(names: &[&'static str], value: &str) -> Option<&'static str> {
+    names.iter().copied().find(|name| *name == value)
+}
+
+/// Private C-ABI wire mirrors for network-backed completion results (S-66). The SDK's LoginRecord
+/// carries its operation's correlation id as a string; a record without it is malformed.
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct LoginWire {
+    otp_expires_at_ms: i64,
+    resend_after_ms: u32,
+    /// Required, so a LoginRecord without its string id is malformed; the outcome keeps the
+    /// completion's id, the one the waiter registered.
+    #[serde(rename = "correlation_id")]
+    _correlation_id: String,
+}
+
+/// The SDK's SessionRecord: the opaque account id of the new session; never a token.
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct SessionWire {
+    account_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct MoneyAmountWire {
+    minor_units: i64,
+    currency: String,
+}
+
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct ApprovalHandoffWire {
+    url: Option<String>,
+    payment_uri: Option<String>,
+    expected_origin: Option<String>,
+    expected_package: Option<String>,
+    task_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct DecideApprovalWire {
+    approval_id: String,
+    task_id: String,
+    kind: String,
+    amount: Option<MoneyAmountWire>,
+    summary: String,
+    expires_at_ms: i64,
+    /// One of APPROVAL_DECISIONS when present; decoded as a string, never as a serde enum.
+    decision: Option<String>,
+    handoff: Option<ApprovalHandoffWire>,
+}
+
+impl From<MoneyAmountWire> for CoreMoneyAmount {
+    fn from(wire: MoneyAmountWire) -> Self {
+        Self {
+            minor_units: wire.minor_units,
+            currency: wire.currency,
+        }
+    }
+}
+
+impl From<ApprovalHandoffWire> for CoreApprovalHandoff {
+    fn from(wire: ApprovalHandoffWire) -> Self {
+        Self {
+            url: wire.url,
+            payment_uri: wire.payment_uri,
+            expected_origin: wire.expected_origin,
+            expected_package: wire.expected_package,
+            task_id: wire.task_id,
+        }
+    }
+}
+
+impl DecideApprovalWire {
+    /// The outcome, or None when a present decision is not one of the SDK's exact names.
+    fn into_outcome(self) -> Option<DecideApprovalOutcome> {
+        let decision = match self.decision {
+            Some(name) => Some(exact_name(&APPROVAL_DECISIONS, &name)?.to_owned()),
+            None => None,
+        };
+        Some(DecideApprovalOutcome {
+            approval_id: self.approval_id,
+            task_id: self.task_id,
+            kind: self.kind,
+            amount: self.amount.map(CoreMoneyAmount::from),
+            summary: self.summary,
+            expires_at_ms: self.expires_at_ms,
+            decision,
+            handoff: self.handoff.map(CoreApprovalHandoff::from),
+        })
+    }
+}
+
+/// FineAlertKindRecord's variants in declaration order, the ordinals FINE_ALERT_RAISED's
+/// alert_kind carries: 0 DuplicateFine, 1 FineDue, 2 RefundFailed.
+const FINE_ALERT_KINDS: [&str; 3] = ["duplicate_fine", "fine_due", "refund_failed"];
+
+/// The SDK's redacted notice text: UTF-8 and not blank, or the record is malformed.
+fn notice_text(bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| "malformed notice text".to_owned())
+}
+
+/// The notice text of one fine alert: its kind's wire name, then the currency and the minor units
+/// when the amount is present ("fine_due EUR 1250"), a key the UI localizes, never invented prose.
+/// An unknown ordinal, or currency bytes that are neither four zeros nor three upper-case letters
+/// and a NUL, make the record malformed.
+fn fine_alert_text(alert_kind: i32, minor_units: i64, currency: [u8; 4]) -> Result<String, String> {
+    let name = usize::try_from(alert_kind)
+        .ok()
+        .and_then(|ordinal| FINE_ALERT_KINDS.get(ordinal))
+        .ok_or_else(|| "unknown fine alert kind".to_owned())?;
+    match currency {
+        [0, 0, 0, 0] => Ok((*name).to_owned()),
+        [a, b, c, 0] if [a, b, c].iter().all(u8::is_ascii_uppercase) => {
+            let code: String = [a, b, c].into_iter().map(char::from).collect();
+            Ok(format!("{name} {code} {minor_units}"))
+        }
+        _ => Err("malformed fine alert amount".to_owned()),
+    }
+}
+
+impl AgentEventRecord {
+    /// Maps a progress, terminal-failure, update or notice record to a pure
+    /// shell_domain::CoreEvent; composition_root maps CoreEvent -> ipc::Event (S-66). A notice's
+    /// text must pass Notice::validate (UTF-8, not blank) or the record is malformed. A completion
+    /// is never mapped here: PendingMap decodes it once and emits the event its waiter's result
+    /// produced.
+    pub fn into_core_event(self) -> Result<CoreEvent, String> {
+        match self.kind {
+            AgentEventKind::Progress => Ok(CoreEvent::OperationProgress {
+                correlation_id: self.correlation_id,
+                step: self.step_index.min(u8::MAX as u16) as u8,
+                label: self.label.to_owned(),
+            }),
+            AgentEventKind::Failed => {
+                let code = if self.code.is_empty() {
+                    "INTERNAL".to_owned()
+                } else {
+                    self.code
+                };
+                Ok(CoreEvent::OperationFailed {
+                    error: CoreError::internal(code).with_correlation(self.correlation_id.clone()),
+                    correlation_id: self.correlation_id,
+                })
+            }
+            AgentEventKind::UpdateRequired => Ok(CoreEvent::UpdateRequired {
+                min_app_version: Some(self.min_app_version).filter(|version| !version.is_empty()),
+            }),
+            AgentEventKind::Notice(kind) => {
+                let text = match kind {
+                    CoreNoticeKind::FineRecorded => fine_alert_text(
+                        self.alert_kind,
+                        self.amount_minor_units,
+                        self.amount_currency,
+                    )?,
+                    CoreNoticeKind::HoldAvailable | CoreNoticeKind::DueSoon => {
+                        notice_text(self.text)?
+                    }
+                };
+                Ok(CoreEvent::Notice { kind, text })
+            }
+            AgentEventKind::Completed => Err("completion outside the pending map".to_owned()),
+            AgentEventKind::Other => Err("unknown event kind".to_owned()),
+        }
+    }
+
+    /// Decodes a completion once, against the record its verb registered: a non-OK status keeps
+    /// the registry code (the status is the fallback), and a result that is not the expected record
+    /// (bytes that are not UTF-8, a positional array where a record is due, an empty result where
+    /// SessionRecord is due, a LoginRecord without its string correlation_id, a decision outside
+    /// the SDK's exact names, a record where sign_out returns nothing) is INTERNAL, never a generic
+    /// success. The waiter and the UI event both receive this value.
+    pub fn decode_completion(&self, expected: CompletionKind) -> Result<CoreOutcome, CoreError> {
+        let id = self.correlation_id.clone();
+        if self.status != {C_PREFIX}_STATUS_OK {
+            let error = if !self.code.is_empty() {
+                CoreError::internal(self.code.clone())
+            } else {
+                match self.status {
+                    {C_PREFIX}_STATUS_CONFLICT => CoreError::conflict(),
+                    {C_PREFIX}_STATUS_UNAVAILABLE => CoreError::unavailable(),
+                    {C_PREFIX}_STATUS_INVALID_ARGUMENT => CoreError::internal("VALIDATION_FAILED"),
+                    _ => CoreError::internal("INTERNAL"),
+                }
+            };
+            return Err(error.with_correlation(id));
+        }
+        let bytes = self.result.as_slice();
+        let outcome = match expected {
+            CompletionKind::DecideApproval => decode::<DecideApprovalWire>(bytes, &APPROVAL_RECORD)
+                .and_then(DecideApprovalWire::into_outcome)
+                .map(|outcome| CoreOutcome::DecideApproval(Box::new(outcome))),
+            CompletionKind::Login => decode::<LoginWire>(bytes, &RECORD).map(|wire| {
+                CoreOutcome::Login(LoginOutcome {
+                    correlation_id: id.clone(),
+                    otp_expires_at_ms: wire.otp_expires_at_ms,
+                    resend_after_ms: wire.resend_after_ms,
+                })
+            }),
+            CompletionKind::Session => decode::<SessionWire>(bytes, &RECORD).map(|wire| {
+                CoreOutcome::Session(SessionOutcome {
+                    correlation_id: id.clone(),
+                    account_id: wire.account_id,
+                })
+            }),
+            // sign_out returns nothing: any result bytes, even `null` or `{}`, is a shape mismatch.
+            CompletionKind::SignOut => bytes.is_empty().then(|| {
+                CoreOutcome::SignOut(SignOutOutcome {
+                    correlation_id: id.clone(),
+                })
+            }),
+        };
+        outcome.ok_or_else(|| CoreError::internal("INTERNAL").with_correlation(id))
+    }
+}
+
+/// Copies the allow-listed log fields; the payload and user text are never read.
+///
+/// # Safety
+///
+/// Every non-null `{c_prefix}_str_t` view inside `record` must point to valid readable memory of
+/// `len` bytes for the duration of this call.
+pub unsafe fn copy_log_line(record: &{c_prefix}_log_record_t) -> ShellLogLine {
+    ShellLogLine {
+        correlation_id: optional_id(record.correlation_id.bytes),
+        action_kind: optional_str(&record.action_kind),
+        status: optional_str(&record.status),
+        error_code: optional_str(&record.error_code),
+        duration_ms: u64::try_from(record.duration_ms).ok(),
+        level: map_level(record.level),
+    }
+}
+
+/// Renders the zero id as absent and every other id as its hyphenated text.
+fn optional_id(bytes: [u8; 16]) -> Option<String> {
+    if bytes == [0u8; 16] {
+        None
+    } else {
+        Some(CoreCorrelationId::from_ffi(bytes).into_string())
+    }
+}
+
+/// Copies one optional log view; a null or empty view is None.
+fn optional_str(view: &{c_prefix}_str_t) -> Option<String> {
+    let value = copy_str_view(view);
+    if value.is_empty() { None } else { Some(value) }
+}
+
+/// Maps the C level number to the owner's LogLevel; an unknown value is Info.
+fn map_level(level: i32) -> LogLevel {
+    match level {
+        {C_PREFIX}_LOG_LEVEL_TRACE => LogLevel::Trace,
+        {C_PREFIX}_LOG_LEVEL_DEBUG => LogLevel::Debug,
+        {C_PREFIX}_LOG_LEVEL_INFO => LogLevel::Info,
+        {C_PREFIX}_LOG_LEVEL_WARN => LogLevel::Warn,
+        {C_PREFIX}_LOG_LEVEL_ERROR => LogLevel::Error,
+        _ => LogLevel::Info,
+    }
+}
+
+/// Private C-ABI wire mirror decoded by shared_json_infrastructure before mapping to shell_domain
+/// (S-66).
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct LoanSummaryWire {
+    id: String,
+    kind: String,
+    due_on: String,
+    status: String,
+}
+
+impl From<LoanSummaryWire> for LoanSummaryOutcome {
+    fn from(wire: LoanSummaryWire) -> Self {
+        Self {
+            id: wire.id,
+            kind: wire.kind,
+            due_on: wire.due_on,
+            status: wire.status,
+        }
+    }
+}
+
+/// Decodes list_tasks JSON as rows via private wire structs, every row a JSON object; the adapter
+/// mints the read's id and wraps them.
+pub fn decode_loan_list(bytes: &[u8]) -> Result<Vec<LoanSummaryOutcome>, CoreError> {
+    let rows: Vec<LoanSummaryWire> =
+        decode(bytes, &RECORD_ROWS).ok_or_else(|| CoreError::internal("INTERNAL"))?;
+    Ok(rows.into_iter().map(LoanSummaryOutcome::from).collect())
+}
+
+/// Decodes get_task JSON as one row via private wire struct, a JSON object; the local read carries
+/// no correlation id.
+pub fn decode_loan_summary(bytes: &[u8]) -> Result<LoanSummaryOutcome, CoreError> {
+    let row: LoanSummaryWire =
+        decode(bytes, &RECORD).ok_or_else(|| CoreError::internal("INTERNAL"))?;
+    Ok(LoanSummaryOutcome::from(row))
+}
+
+/// The SDK's FineAlertRecord: one outstanding fine with its amount and due instant.
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct FineAlertWire {
+    alert_id: String,
+    amount_minor_units: i64,
+    currency: String,
+    due_at_millis: i64,
+}
+
+/// Decodes list_fine_alerts JSON as the outstanding fines, every row a JSON object; the adapter
+/// mints the read's id.
+pub fn decode_fine_list(bytes: &[u8]) -> Result<Vec<FineSummaryOutcome>, CoreError> {
+    let rows: Vec<FineAlertWire> =
+        decode(bytes, &RECORD_ROWS).ok_or_else(|| CoreError::internal("INTERNAL"))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| FineSummaryOutcome {
+            fine_id: row.alert_id,
+            amount: CoreMoneyAmount {
+                minor_units: row.amount_minor_units,
+                currency: row.currency,
+            },
+            due_at_ms: row.due_at_millis,
+        })
+        .collect())
+}
+
+/// One allow-listed field of the SDK's LogRecord.
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct LogFieldWire {
+    key: String,
+    value: String,
+}
+
+/// The SDK's LogRecord: its level and the fields the core's redaction kept.
+#[derive(Deserialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct LogRecordWire {
+    /// One of LOG_LEVELS; decoded as a string, never as a serde enum.
+    level: String,
+    fields: Vec<LogFieldWire>,
+}
+
+/// Decodes export_redacted_logs JSON as the core's redacted records, every record and field a JSON
+/// object; the adapter mints the read's id. The values are already redacted by the core; the shell
+/// copies them and adds nothing. A level outside the SDK's exact names makes the whole read
+/// INTERNAL.
+pub fn decode_log_export(bytes: &[u8]) -> Result<Vec<ExportedLogRecord>, CoreError> {
+    let rows: Vec<LogRecordWire> =
+        decode(bytes, &LOG_RECORD_ROWS).ok_or_else(|| CoreError::internal("INTERNAL"))?;
+    rows.into_iter()
+        .map(|row| {
+            Some(ExportedLogRecord {
+                level: exact_name(&LOG_LEVELS, &row.level)?.to_owned(),
+                fields: row
+                    .fields
+                    .into_iter()
+                    .map(|field| (field.key, field.value))
+                    .collect(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| CoreError::internal("INTERNAL"))
+}
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+- Does every decoder map a malformed value to a CoreError, never a panic?
+- Does copy_agent_event match on event.kind first and read only the fields that kind makes meaningful?
+- Is a completion decoded once, into its verb's declared record (SessionRecord, or an empty result for sign_out), with no fallback to a generic success?
+- Does LoginRecord require its string correlation_id, and do ApprovalDecisionRecord and LogLevelRecord accept only one exact lowercase string each, with a variant object or anything else INTERNAL?
+- Is every record position a JSON object (a positional array is INTERNAL), and are completion result bytes copied unchanged, so a byte that is not UTF-8 is INTERNAL, never replaced?
+- Do APPROVAL_REQUESTED, QUESTION_ASKED and FINE_ALERT_RAISED map to CoreEvent::Notice (HoldAvailable, DueSoon, FineRecorded) with the core's text, and is a blank text, an unknown alert ordinal or a malformed currency one warn line?
+- Does UPDATE_REQUIRED copy min_app_version into a typed CoreEvent::UpdateRequired?
+- Is every field of AgentEventRecord one the pump actually maps?
+- Does copy_log_line read only the allow-listed fields and never the payload?
+- Does json.rs name shared_json_infrastructure and never serde_json or a C verb?
+"""

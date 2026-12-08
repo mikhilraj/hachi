@@ -1,0 +1,277 @@
+# ============================================================
+# CODE STRUCTURE: shared / dependency_owner / platform_domain_owner
+# ============================================================
+# The shared-platform-domain capability crate: pure first-party OS port traits, value types and
+# PlatformError (std + thiserror only; zero OS crates, zero serde, zero tauri; S-65).
+# Concrete Windows and Linux implementations live strictly in shared-platform-infrastructure.
+# Source: desktop.md section 5 and section 7.3; folder-structures/dependency_owner.toml;
+# design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml.
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/organization/cross-workspace-owners.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/security/secrets-and-keyring.toml",
+]
+
+[metadata]
+category = "dependency_owner"
+layer = "shared"
+tier = 0
+tier_kind = "domain-ports"
+rust_type = "crate"
+description = """
+The shared-platform-domain capability crate (crates/shared/platform/domain). It depends strictly
+on std and thiserror (zero external OS crates, zero serde, zero tauri) and declares the desktop
+shell's first-party OS ports and value types: PlatformError, KeyStore, Notifier, Notice, Startup,
+SingleInstance, ForwardedLaunch and the concrete sized Paths struct (holding resolved PathBuf
+directories and exposing data_dir, cache_dir, log_dir and config_dir -> &Path). Concrete Windows
+and Linux adapters live strictly in shared-platform-infrastructure (S-65).
+"""
+
+[template]
+path = "desktop/crates/shared/platform/domain"
+package = "shared-platform-domain"
+lib = "shared_platform_domain"
+name_pattern = "crates/shared/platform/domain"
+owner_of = "first-party OS port traits and value types (std + thiserror only)"
+consumers = "shell-domain, shell-application, shell-infrastructure, shared-platform-infrastructure, src-tauri and tests"
+
+[owner]
+wraps = []
+tier = 0
+facade_kind = "domain-ports"
+no_os_crates = "zero windows, zbus, keyring, zeroize, getrandom, serde or tauri dependencies"
+sized_paths = "Paths is a concrete sized struct holding the four resolved PathBufs so AppState stores Paths by value without trait-object indirection"
+
+[facade]
+error = "PlatformError { KeyringUnavailable, NotificationRefused, StartupRefused, SingleInstanceUnavailable, PathUnavailable, Internal }"
+key_store = "pub trait KeyStore: Send + Sync { read_or_generate, read, generate, delete }"
+notifier = "pub trait Notifier: Send + Sync { notify, on_activated } + pub struct Notice { title, body, route } with Notice::validate (an empty or blank title or body is NotificationRefused), the one check every notify path runs"
+startup = "pub trait Startup: Send + Sync { enable, disable, is_enabled }"
+single_instance = "pub trait SingleInstance: Send + Sync { is_first, next, release } + pub struct ForwardedLaunch { arguments: Vec<OsString>, working_directory: PathBuf } (lossless: a non-Unicode argument is forwarded as it is)"
+paths = "pub struct Paths { data_dir, cache_dir, log_dir, config_dir } with new(...) and data_dir/cache_dir/log_dir/config_dir(&self) -> &Path"
+
+[consumers]
+allowed = "shell-domain, shell-application, shell-infrastructure, shared-platform-infrastructure, src-tauri and tests"
+forbidden = "shell-presentation (commands/ and ipc/ never skip to *-domain; S-66), another Cargo workspace"
+rule = "domain, application and infrastructure crates import OS ports strictly from shared_platform_domain; OS adapters live only in shared_platform_infrastructure"
+
+[structure]
+creates_directory = true
+requires_mod_file = false
+nesting_level = 0
+file_per_owner = true
+files = ["Cargo.toml", "src/lib.rs"]
+crate_root = "src/lib.rs declares the pure OS port traits, Notice, ForwardedLaunch, concrete Paths and PlatformError; depends only on thiserror = { workspace = true }"
+
+[imports]
+std = [
+    "std::ffi::OsString",
+    "std::path::{Path, PathBuf}",
+]
+external = [
+    "thiserror::Error",
+]
+internal = "no dependency on any other workspace crate; pure domain leaf (S-65)"
+
+[documentation]
+rule_ref = "design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml"
+registry_ref = "design-rules/_cross_cutting/dependencies/external-dependencies.toml [owners]"
+
+[examples]
+output_example = '''
+// desktop/crates/shared/platform/domain/src/lib.rs
+//
+// First-party OS ports and value types (S-65). Dependencies: std + thiserror only.
+// Zero windows, zero zbus, zero keyring, zero zeroize, zero getrandom, zero serde and zero tauri.
+// Consumers: shell-domain, shell-application, shell-infrastructure, shared-platform-infrastructure,
+// src-tauri and tests.
+
+//! First-party OS ports and value types for the desktop shell.
+//!
+//! Dependencies: `std`, `thiserror` only.
+//! Consumers: `shell-domain`, `shell-application`, `shell-infrastructure`,
+//! `shared-platform-infrastructure`, `src-tauri` and `tests`.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// The one typed OS error across the platform ports; mapped to ShellError ->
+/// IpcError::PlatformUnavailable.
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    /// The OS keyring is missing or locked.
+    #[error("the keyring is unavailable")]
+    KeyringUnavailable,
+
+    /// The notification service refused the toast.
+    #[error("the notification was refused")]
+    NotificationRefused,
+
+    /// The autostart entry could not be created.
+    #[error("the startup entry was refused")]
+    StartupRefused,
+
+    /// The named mutex, pipe, lock file or socket is missing.
+    #[error("the single-instance primitive is unavailable")]
+    SingleInstanceUnavailable,
+
+    /// A base directory could not be resolved or created.
+    #[error("the app directory is unavailable")]
+    PathUnavailable,
+
+    /// Any other OS failure; logged by kind, never with a path or a key.
+    #[error("the platform reported an internal error")]
+    Internal,
+}
+
+/// The shell's database-key port: read or generate, read, generate and delete one 32-byte key.
+pub trait KeyStore: Send + Sync {
+    /// Reads the stored key or generates and stores one on first run.
+    fn read_or_generate(&self, service: &str, account: &str) -> Result<[u8; 32], PlatformError>;
+
+    /// Reads the key if present; a missing entry is `None`.
+    fn read(&self, service: &str, account: &str) -> Result<Option<[u8; 32]>, PlatformError>;
+
+    /// Generates 32 random bytes and stores them; the only writer.
+    fn generate(&self, service: &str, account: &str) -> Result<[u8; 32], PlatformError>;
+
+    /// Deletes the stored key on sign-out or reset; a missing entry is `Ok(())`.
+    fn delete(&self, service: &str, account: &str) -> Result<(), PlatformError>;
+}
+
+/// The one notification value: the event's title and body and the route a click opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// The notification title; the app name, never invented text.
+    pub title: String,
+
+    /// The user-facing body from the core event.
+    pub body: String,
+
+    /// The UI route an activation opens.
+    pub route: String,
+}
+
+impl Notice {
+    /// Refuses a notice the shell would have to fill in: an empty or blank title or body is
+    /// NotificationRefused, because the shell never invents notification text. AppState::notify and
+    /// the platform helper both run it before any adapter sees the notice.
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        if self.title.trim().is_empty() || self.body.trim().is_empty() {
+            return Err(PlatformError::NotificationRefused);
+        }
+        Ok(())
+    }
+}
+
+/// The notification port: show one notice and read back one activation route.
+pub trait Notifier: Send + Sync {
+    /// Shows one notification with the notice's title, body and route.
+    fn notify(&self, notice: &Notice) -> Result<(), PlatformError>;
+
+    /// Returns the route of the oldest waiting activation and consumes it, or `None` when no
+    /// activation is waiting; each route is returned once.
+    fn on_activated(&self) -> Result<Option<String>, PlatformError>;
+}
+
+/// The autostart port: enable, disable and query the one per-user entry.
+pub trait Startup: Send + Sync {
+    /// Creates the one entry; it stays off until the user asks.
+    fn enable(&self) -> Result<(), PlatformError>;
+
+    /// Removes the one entry; a missing entry is `Ok(())`.
+    fn disable(&self) -> Result<(), PlatformError>;
+
+    /// Reads the state the OS reports without changing it.
+    fn is_enabled(&self) -> Result<bool, PlatformError>;
+}
+
+/// The one message a second launch sends to the first; it carries no command and no token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedLaunch {
+    /// The second launch's argv after the program name, for a future deep-link route. OS strings,
+    /// so an argument that is not valid Unicode is forwarded as it is, never rewritten or a panic.
+    pub arguments: Vec<OsString>,
+
+    /// The second launch's working directory, for diagnostics only.
+    pub working_directory: PathBuf,
+}
+
+/// The single-instance port: try the primitive, read one forward and release once.
+pub trait SingleInstance: Send + Sync {
+    /// Tries the mutex or lock file: true for the first launch and false for a second.
+    fn is_first(&self) -> Result<bool, PlatformError>;
+
+    /// Reads one forwarded launch without blocking the event loop.
+    fn next(&self) -> Result<Option<ForwardedLaunch>, PlatformError>;
+
+    /// Releases the mutex or lock file once; only the guard's Drop calls it.
+    fn release(&self) -> Result<(), PlatformError>;
+}
+
+/// The four resolved app directories, held by value in AppState; immutable after startup
+/// resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    /// The one app data directory; the core's encrypted SQLite lives here.
+    data_dir: PathBuf,
+
+    /// The cache directory.
+    cache_dir: PathBuf,
+
+    /// The one log directory; the rolling file lives here.
+    log_dir: PathBuf,
+
+    /// The config directory; no secret is written here.
+    config_dir: PathBuf,
+}
+
+impl Paths {
+    /// Builds the resolved Paths value once from the OS path resolver or a test TempDirs.
+    pub fn new(
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+        log_dir: PathBuf,
+        config_dir: PathBuf,
+    ) -> Self {
+        Self {
+            data_dir,
+            cache_dir,
+            log_dir,
+            config_dir,
+        }
+    }
+
+    /// The one app data directory; the core's encrypted SQLite lives here.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// The cache directory.
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// The one log directory; the rolling file lives here.
+    pub fn log_dir(&self) -> &Path {
+        &self.log_dir
+    }
+
+    /// The config directory; no secret is written here.
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+}
+'''
+
+[quick_check]
+check = """
+- Does shared-platform-domain depend strictly on std and thiserror (zero OS crates, zero serde, zero tauri)?
+- Are PlatformError, KeyStore, Notifier, Notice, Startup, SingleInstance, ForwardedLaunch and concrete sized Paths all defined here and nowhere else?
+- Does Notice::validate refuse an empty or blank title or body, and does ForwardedLaunch carry OsString arguments and a PathBuf so no argument is lost?
+- Does Paths expose data_dir(), cache_dir(), log_dir() and config_dir() returning &Path?
+- Are concrete OS adapters kept strictly out of this crate (in shared-platform-infrastructure)?
+- Are shell-presentation crates kept from importing this crate directly?
+"""

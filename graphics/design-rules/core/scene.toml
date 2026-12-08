@@ -1,0 +1,100 @@
+# ============================================================
+# DESIGN RULE: The retained scene
+# ============================================================
+# Applies to: graphics-domain scene/ (graphics.md §4.1, §10.1). Scene, SceneBuilder, NodeId, Node,
+# NodeKind, Paint and Transform2d: the plain data every renderer draws.
+# Source: graphics.md §4.1, §10.1; design-rules/core/render-contract.toml.
+
+[metadata]
+rule_id = "scene"
+layer = "core"
+category = "scene"
+severity = "error"
+applies_to = ["core"]
+version = "1.0.0"
+
+[rule]
+name = "A retained scene of plain nodes, patched through a checked builder"
+description = """
+The scene is built once and patched: SceneBuilder::new(limits) -> add(parent, NodeKind, Paint,
+Transform2d) -> NodeId, with set_paint, set_transform, set_points, remove and build -> Scene. NodeId
+is a generation-checked arena index, so a stale id is CoreError::StaleNode, never the wrong node.
+MAX_NODES is checked at each insertion (SceneBuilder::add, Scene::insert); MAX_VERTICES_PER_FRAME
+is a whole-scene total after tessellation and stroking, checked by build() for a builder, once on
+the finished staged scene for an atomic update (Engine::apply, which judges MAX_NODES there too)
+and per call by Scene::set_points. A breach returns CoreError::LimitExceeded and changes nothing. A
+scene holds no GPU type, no string and no colour token: Paint carries premultiplied linear RGBA f32
+values the host resolved.
+"""
+
+# ============================================================
+# THE MODEL
+# ============================================================
+
+[node_kind]
+group = "a container with its own Transform2d; children inherit it"
+rect = "an axis-aligned rounded rect: size, corner radius; the heatmap cell and the fine strip's bar"
+path = "a filled or stroked path of points; tessellated by geometry/"
+points = "an interleaved x, y list drawn as points; a scatter overlay"
+lines = "a Polyline: interleaved x, y points and the stroke width and join the host chose, drawn as a stroke_polyline strip; the vertex cap counts that strip, joins included; the fine comparison"
+mesh = "an indexed triangle mesh produced by a compute job (VertexSource::Buffer) or by tessellation; add_mesh admits a mesh only once Mesh::check passed (in-range, non-degenerate triangles and a finite position, colour and uv on every vertex)"
+
+[paint]
+solid = "premultiplied linear RGBA f32"
+linear_gradient = "two to MAX_GRADIENT_STOPS premultiplied stops (each of red, green and blue within 0..=alpha) with positions along two distinct start and end points, lowered with GradientShape::Linear into the Gradient kind's uniform block and each vertex's gradient-frame uv (Gradient::project), and placed per fragment by uv.x"
+radial_gradient = "the same checked stops around the start point (the centre) out to the end point (one radius away), lowered with GradientShape::Radial into the same uniform block and uv, and placed per fragment by length(uv), the distance from the centre in radii, so every pixel at one radius has one colour"
+rule = "Paint is premultiplied linear RGBA; the backend encodes sRGB at the attachment, so blending matches across platforms (§10.3)"
+no_named_colour = "No colour name, hex string or token id exists in Paint; the host resolves its token before the call (no-inline-literals.toml)"
+
+[transform]
+kind = "Transform2d: translation, uniform or non-uniform scale, rotation; a 3x2 affine"
+determinism = "The same transform values produce the same world-space vertices, with the multiplication order fixed once"
+
+[builder]
+signature = "new(limits) -> add(parent: Option<NodeId>, kind, paint, transform) -> Result<NodeId, CoreError>; set_paint, set_transform, set_points(&[f32]), remove(NodeId), build() -> Result<Scene, CoreError>"
+stale = "Every accessor checks the id's generation and returns CoreError::StaleNode"
+limits = "add checks MAX_NODES before it writes; set_points checks the replacement's own geometry before it commits, and Scene::set_points also checks the scene's MAX_VERTICES_PER_FRAME with it; SceneBuilder::set_points and an Engine::apply update stage their operations and leave the whole-scene caps to build() and to the end of the update (check_caps), so a builder or an update is judged by the scene it finishes with, never by an intermediate state; an over-limit call, build or update changes nothing"
+atomic = "A failed call (limit, stale id) leaves the scene exactly as it was"
+
+[enforcement]
+tests = "scene unit tests cover an add/patch/remove sequence, a stale id, both caps and a determinism snapshot (§15.1)"
+xtask = "cargo xtask check fails a GPU type or a colour literal in the crate"
+review = "A new NodeKind is a new WGSL source, a new layout or geometry path and a golden in the same change (§4.4)"
+
+[quick_check]
+check = """
+- Is every id a generation-checked index, with StaleNode on a stale one?
+- Is MAX_NODES checked at insertion, and MAX_VERTICES_PER_FRAME on the finished scene (build, the
+  end of an update) after tessellation and stroking?
+- Is a failed builder call a no-op?
+- Is Paint premultiplied linear RGBA, with no colour name or token?
+- Does a new NodeKind come with its shader, geometry and golden?
+"""
+
+[example]
+code = '''
+let mut builder = SceneBuilder::new(Caps::default());
+let root = builder.add(None, NodeKind::Group, Paint::None, Transform2d::IDENTITY)?;
+for cell in &cells {
+    let rect = NodeKind::Rect { size: cell.size, radius: 2.0 };
+    builder.add(Some(root), rect, Paint::solid(cell.colour), cell.transform)?;
+}
+let scene = builder.build()?;   // CoreError::LimitExceeded if a cap is passed
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1 and §10.1",
+  "design-rules/core/render-contract.toml",
+  "design-rules/core/geometry.toml",
+]
+do = [
+  "patch through the builder and check the generation on every id",
+  "keep Paint as plain numbers the host supplied",
+  "write the snapshot test for a new node shape",
+]
+never = [
+  "store a GPU handle, a string or a token id in a node",
+  "make a failed call partially mutate the scene",
+  "tessellate outside geometry/",
+]

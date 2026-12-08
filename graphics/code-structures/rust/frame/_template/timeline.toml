@@ -1,0 +1,235 @@
+# ============================================================
+# Timeline Code Structure
+# ============================================================
+# Timeline, Track<P>, Keyframe, Easing and MotionPreference: motion tokens resolved to numbers.
+# Source: stack/_blueprints/graphics.md section 4.1, section 6 and section 10.2;
+# the design rules and comment structures of .code-generation-config/stack/graphics/.
+
+[metadata]
+category = "frame"
+layer = "core"
+description = """
+Timeline, Track<P>, Keyframe, Easing and MotionPreference: motion tokens resolved to numbers.
+"""
+language = "rust"
+
+[formatting]
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_sections = true
+comment_style = "multi_line_block"  # /// for fields, variants and constants
+max_line_length = 100
+
+[template]
+rust_type = "struct"
+file_pattern = "crates/graphics/domain/src/timeline/{mod,timeline,track,keyframe,easing,motion}.rs"
+primary_export = "Timeline"
+
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/frame/"
+use_comment_structure = true
+elements = ["module", "struct", "impl", "method"]
+
+
+[references]
+blueprint = "stack/_blueprints/graphics.md §4.1, §6 and §10.2"
+design_rules = [
+  ".code-generation-config/stack/graphics/design-rules/core/timeline.toml",
+  ".code-generation-config/stack/graphics/design-rules/core/frame.toml",
+]
+folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
+cross_target = [
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml",
+]
+
+[examples]
+output_example = '''
+// graphics/crates/graphics/domain/src/timeline/keyframe.rs
+/// One keyframe: its offset from the timeline's start, its value and the easing toward the next.
+pub struct Keyframe<P> {
+    /// The host-supplied offset in milliseconds.
+    pub at_ms: u32,
+    /// The property value at that offset.
+    pub value: P,
+    /// The easing from this keyframe to the next.
+    pub easing: Easing,
+}
+
+/// The host's motion token resolved to numbers; no motion literal lives in the core.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Easing {
+    /// Constant speed.
+    Linear,
+    /// A cubic bezier through (0, 0), (x1, y1), (x2, y2) and (1, 1).
+    CubicBezier {
+        /// The first control point's x.
+        x1: f32,
+        /// The first control point's y.
+        y1: f32,
+        /// The second control point's x.
+        x2: f32,
+        /// The second control point's y.
+        y2: f32,
+    },
+    /// A damped spring.
+    Spring {
+        /// The spring stiffness.
+        stiffness: f32,
+        /// The damping.
+        damping: f32,
+    },
+}
+
+/// Whether motion plays or jumps to its end state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionPreference {
+    /// Every track plays.
+    Full,
+    /// Every timeline jumps to its end state at the first step.
+    Reduced,
+}
+
+// graphics/crates/graphics/domain/src/timeline/timeline.rs
+/// The checked tracks one timeline plays together.
+pub struct Timeline {
+    /// The tracks, each validated by its constructor.
+    pub tracks: Vec<Track<SweepFraction>>,
+}
+
+impl Timeline {
+    /// A timeline over already-checked tracks.
+    pub fn new(tracks: Vec<Track<SweepFraction>>) -> Self {
+        Self { tracks }
+    }
+
+    /// One sweep from `from` to `to` over the host's `duration_ms`; a zero duration would put two
+    /// keyframes at 0 and is CoreError::Timeline.
+    pub fn sweep(from: f32, to: f32, duration_ms: u32, easing: Easing) -> Result<Self, CoreError> {
+        let track = Track::sweep_fraction(vec![
+            Keyframe { at_ms: 0, value: SweepFraction(from), easing },
+            Keyframe { at_ms: duration_ms, value: SweepFraction(to), easing: Easing::Linear },
+        ])?;
+        Ok(Self { tracks: vec![track] })
+    }
+}
+
+impl Engine {
+    /// Starts a timeline at the host's `start`; under Reduced it jumps to its end state, which the
+    /// next step redraws.
+    pub fn play(&mut self, timeline: Timeline, start: FrameTime) {
+        if self.motion == MotionPreference::Reduced {
+            self.jump_to_end(&timeline);
+            self.pending = DirtyRegion::full();
+            return;
+        }
+        self.timeline = Some(Running { timeline, start });
+    }
+}
+'''
+
+supporting_types_example = '''
+/*
+# Timeline support types
+The three names a Timeline needs beside Keyframe, Easing and MotionPreference: Track, the checked
+keyframes of one animatable property; SweepFraction, the one property the usage-ring timeline
+animates; and Running, the timeline and start time Engine holds while it plays. Every duration
+and easing parameter comes from the host, so no motion literal lives here.
+
+Architecture Layer: domain
+Bounded Context: frame
+
+Properties:
+- `Track<P>`: the private, strictly increasing keyframes of one property, built only through
+  its checked constructor
+- `SweepFraction`: the ring's 0 to 1 sweep value
+- `Running`: a playing timeline and its host start time
+
+Invariants:
+A track has at least one keyframe and its keyframes are strictly increasing in at_ms (an equal or
+earlier at_ms is CoreError::Timeline); a reduced timeline jumps to its end state; the core reads
+no clock.
+
+Thread Safety:
+Send (plain owned data), not shared across threads: the engine steps the timeline on the binding's
+one render thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The ordered keyframes of one animatable property; only a checked constructor builds one.
+pub struct Track<P> {
+    keyframes: Vec<Keyframe<P>>,
+}
+
+impl<P> Track<P> {
+    /// Checks the keyframes: at least one, each at_ms strictly after the one before; anything else
+    /// is CoreError::Timeline.
+    pub fn new(keyframes: Vec<Keyframe<P>>) -> Result<Self, CoreError> {
+        let increasing = keyframes.windows(2).all(|pair| pair[0].at_ms < pair[1].at_ms);
+        if keyframes.is_empty() || !increasing {
+            return Err(CoreError::Timeline);
+        }
+        Ok(Self { keyframes })
+    }
+
+    /// The checked keyframes in time order.
+    pub fn keyframes(&self) -> &[Keyframe<P>] {
+        &self.keyframes
+    }
+}
+
+impl Track<SweepFraction> {
+    /// A checked sweep-fraction track.
+    pub fn sweep_fraction(keyframes: Vec<Keyframe<SweepFraction>>) -> Result<Self, CoreError> {
+        Self::new(keyframes)
+    }
+}
+
+/// The ring's sweep value, in 0..=1, supplied by the host.
+pub struct SweepFraction(pub f32);
+
+/// A playing timeline and the host frame time it started at.
+pub struct Running {
+    /// The timeline.
+    pub timeline: Timeline,
+    /// The host frame time it started at.
+    pub start: FrameTime,
+}
+'''
+
+[quick_check]
+check = """
+Is every duration and easing parameter the host's, with no literal?
+Are keyframes strictly increasing with a defined start and end, checked by Track::new?
+Does Reduced jump to the end state?
+"""
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.1, §6 and §10.2",
+  "design-rules/core/timeline.toml",
+  "comment-structures/core/_template/frame/"
+]
+do = [
+  "keep the primary export and the file pattern",
+  "take every section from the referenced comment structure",
+  "cite the design rule instead of restating it",
+]
+never = [
+  "invent a section the comment structure lacks",
+  "copy the eight stakeholder lines instead of including them",
+  "add a second primary type to the file",
+]

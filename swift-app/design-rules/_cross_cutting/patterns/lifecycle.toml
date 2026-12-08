@@ -1,0 +1,180 @@
+# ============================================================
+# DESIGN RULE: scenePhase, SecureScreen and work that can always be cancelled
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 3, section 5, section 7.2,
+# section 8; the rule key list of the blueprint's section 7.2 and the Kotlin sibling's file shape.
+# The scope: binds = ["swift-app"] and an exclusion with its reason for every other registry id,
+# as L-110 and _cross_target.md section 7.2.1 require.
+
+[metadata]
+rule_id = "lifecycle"
+layer = "cross_cutting"
+category = "patterns"
+severity = "error"
+applies_to = ["composition_root", "feature_presentation", "core"]
+version = "1.0.0"
+binds = ["swift-app"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: ios/swift-app/ is a SwiftUI client, not the axum server"
+rust-sdk = "S-2, section 9.2: the core library is rust-sdk's; the app binds swift-sdk's products"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code; its Swift counterpart is this folder"
+c-lib = "L-77, section 9.2.4: the app never imports the C header; Swift binds through UniFFI"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "L-149: web/ is a browser workspace, not an iOS app"
+graphics = "L-150, L-154: the GPU stack is the graphics target's; the app only hosts GraphicsHostView"
+swift-sdk = "S-3, section 9.2: ios/swift-sdk/ is the SDK package; the app imports its product and never its sources"
+
+[rule]
+name = "scenePhase, SecureScreen and work that can always be cancelled"
+description = """
+scenePhase drives refresh and release: the app refreshes on .active and releases on .background.
+SecureScreen blurs the app-switcher snapshot on .inactive and blocks capture on the screens D19
+lists. A memory warning drops previews and image caches only. The app starts no work it cannot
+cancel, and a task that outlives its screen is a defect.
+"""
+
+[cross_cutting]
+must_read = [
+  "../layer-dependencies.toml",
+  "../separation-of-concerns.toml",
+  "../security-and-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[rules]
+scene_phase = """
+RootScene observes scenePhase; .active refreshes the state and .background releases the transient values
+"""
+secure_screen = """
+on .inactive the secure screens blur their content for the app-switcher snapshot and block capture while visible
+"""
+memory = """
+a memory warning drops previews and image caches only; it never drops a pending decision
+"""
+cancellable = """
+every task is owned by a .task or a model lifetime and dies with it
+"""
+no_background = """
+no background mode and no work after .background beyond releasing memory
+"""
+
+[forbidden]
+items = ["a task started in a view body", "an observer that outlives its screen", "a timer that survives .background", "a notification observer in a feature"]
+
+[phases]
+launch = "the delegate starts one task to await SDK initialization; RootScene reads the gate; no screen loads before the gate is ready"
+active = "a stale screen refreshes once; the gate rechecks; an in-flight task resumes only through a new user intent"
+inactive = "SecureScreen covers the snapshot; a timer stops; no state is written"
+background = "transient values are released, the render loop stops and a task that cannot finish is cancelled"
+termination = "nothing is flushed to disk by the app; the SDK's store owns durability"
+
+[memory]
+warning = "release the renderer, the image cache and every transient buffer; keep the last state value"
+test = "a UI test simulates a memory warning and asserts the screen recovers"
+cache = "a cache has a size and an eviction policy; an unbounded cache is a finding"
+
+[secure_screen]
+rule = "the screens the product companion lists are wrapped in SecureScreen for their whole lifetime"
+snapshot = "the cover appears on .inactive, not only on .background; the app switcher captures .inactive"
+restore = "the cover leaves on .active; the content is not rebuilt"
+
+[cancellation]
+rule = "the app starts no work it cannot cancel: a .task is tied to the view, a Task is stored and cancelled"
+abandon = "an abandoned SDK read loses only the reply; a state-changing call runs to completion and its outcome arrives as an event"
+error = "CancellationError is rethrown, never shown to the user"
+
+[scene]
+single = "one WindowGroup and one scene; no multi-window scene delegate"
+state = "the tab and route are restored from preferences, not from a saved scene"
+handoff = "a notification tap is delivered after the gate is ready, once"
+
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+background = "On .background the app releases the loaded loan list but keeps no agent data at all."
+secure = "A sign-off screen blurs on .inactive; the app switcher shows no amount."
+
+[enforcement]
+compliance_scan = "Scan every scenePhase use, .task, observer and SecureScreen site. Check refresh/release, the app-switcher blur, the memory-warning behaviour and that every task is cancellable. Flag a task started in a view body, an observer that outlives its screen, a timer across .background and a screen missing SecureScreen. Report each site."
+
+[quick_check]
+check = """
+✅ Does scenePhase drive refresh and release?
+✅ Does SecureScreen blur the app-switcher snapshot?
+✅ Does a memory warning drop only caches?
+✅ Can every task be cancelled?
+"""
+
+[agent_instructions]
+before_writing = "Read this file and every must_read; apply the rule to the file you are about to write, not after it."
+when_reviewing = "Report the file, the line, the rule and the smallest fix; do not restate the rule in the finding."
+when_blocked = "Stop and report the missing input; never weaken the rule, and never edit _cross_target or another target's folder."
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests, or the rule's own scan"
+script = "ios/swift-app/scripts/check-manifests.sh or check-boundaries.sh where the rule is mechanical"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// Sources/{Project}AppShell/RootScene.swift
+struct RootScene: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var state: AppState
+    @State private var dependencies: AppDependencies
+
+    var body: some View {
+        // The seven-case gate switch is root_scene.toml's; this example shows only the lifecycle.
+        content
+            .modifier({Project}Theme())
+        .task(id: scenePhase) {
+            switch scenePhase {
+            case .active:
+                // one refresh per activation, never a poll
+                await state.recheck()
+            case .inactive:
+                break
+            case .background:
+                state.releaseTransientValues()
+                state.stopRendering()
+            @unknown default:
+                break
+            }
+        }
+        .task {
+            for await event in state.events {
+                // explicit AppState mutator; gate/isOffline stay private(set)
+                state.apply(event: event)
+            }
+        }
+    }
+}
+
+// Sources/{Project}FeatureReceipts/Screens/ReceiptDetailRoute.swift
+struct ReceiptDetailRoute: View {
+    let id: ReceiptId
+    @State private var model: ReceiptDetailViewModel
+    var body: some View {
+        SecureScreen {
+            ReceiptDetailScreen(
+                state: model.state,
+                onEvent: { event in Task { try? await model.onEvent(event) } }
+            )
+        }
+        // cancelled when the Route leaves
+        .task(id: id) { try? await model.load() }
+    }
+}
+
+// ❌ Refused: a timer that polls the SDK, a Task.detached, work that survives the screen.
+'''

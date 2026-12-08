@@ -1,0 +1,115 @@
+# ============================================================
+# FOLDER STRUCTURE: the two WASM seams
+# ============================================================
+# Where the two WASM modules are built and how their output reaches web/ (react-web.md section
+# 2.4, 7, 10.6, 11.4; L-149, L-150, L-154, S1). web/ holds no Rust source: the redactor crate
+# lives in sdk/, the renderer crates (webgpu-presentation, webgpu-infrastructure and webgpu-cdylib)
+# live beside graphics-domain / graphics-application in graphics/; each build copies its pkg/ into
+# the package that loads it. shared-wasm-presentation is not a dependency of {project}-core, and the
+# graphics workspace is completely independent of sdk/.
+
+name = "wasm"
+description = """
+Two independent seams, one pattern: a Rust crate exposed with wasm-bindgen, built for
+wasm32-unknown-unknown, optimised with wasm-opt -Oz, version-checked on start, loaded lazily in a
+module Worker and gated by a size budget. The redactor is rust-sdk's one #[wasm_bindgen] home and
+must not pull an owner crate; the renderer is the graphics target's thin WebGPU crate and must not
+name wgpu. Neither output is committed.
+"""
+
+# ============================================================
+# THE REDACTOR (L-149, S1)
+# ============================================================
+
+[redactor]
+crate = "sdk/crates/shared/wasm/presentation/"
+package = "shared-wasm-presentation"
+owner = "rust-sdk"
+exports = "wasm_api_version() -> u32; redact(text, loan_id?) -> String (the TS worker wraps it in RedactResult); detokenise(text, loan_id) -> String; clear(loan_id)"
+dependencies = "Direct dependencies: rules-application, shared-api-application, thiserror and wasm-bindgen ONLY (strict presentation -> application); transitive domain closure: rules-domain (holding Redactor) plus shared-kernel-domain, shared-api-domain, shared-common-domain, shared-step-domain, shared-screen-domain and shared-actions-domain"
+forbidden = "shared-serialization-*, shared-api-presentation, shared-api-infrastructure, shared-sqlite-infrastructure, shared-async-infrastructure, shared-http-infrastructure, shared-websocket-infrastructure, shared-secrets-infrastructure, shared-native-infrastructure, uniffi, tokio, reqwest"
+closure_check = "sdk/xtask check asserts the closure over `cargo tree -p shared-wasm-presentation --target wasm32-unknown-unknown -e normal`; a domain crate that gains an owner dependency fails before it fails the browser"
+not_in_core = "Not a dependency of the root package {project}-core; the .so, the .a and their size gates are unchanged"
+build = "just build-wasm-redactor = cd sdk && cargo xtask build-wasm: build, wasm-bindgen --target web, wasm-opt -Oz, the size gate, copy into web/packages/wasm-redactor/pkg/"
+tools = "wasm-bindgen-cli and wasm-opt are build-only tools; their pins are recorded in the step that adds them (L-107 approach)"
+version = "wasm_api_version() is the seam's number; the page passes the committed EXPECTED_WASM_API_VERSION as RedactorClientOptions.expectedApiVersion and a mismatch is SDK_API_MISMATCH (X7)"
+
+# ============================================================
+# THE RENDERER (L-150, L-154, Q14)
+# ============================================================
+
+[renderer]
+workspace = "graphics/ (the graphics target's Cargo workspace, L-154)"
+crates = ["crates/graphics/{domain,application}/ (package graphics-domain / graphics-application: scene model, layout, animation timelines, geometry, compute; no GPU API, no owner crate)", "crates/webgpu/{infrastructure,presentation} + graphics/webgpu-cdylib/ (package webgpu-cdylib (webgpu-presentation + webgpu-infrastructure): the thin web renderer)"]
+owner = "the graphics target (L-154); react-web consumes only the built package"
+renderer_dependencies = "webgpu-presentation -> graphics-application, thiserror, wasm-bindgen, wasm-bindgen-futures ONLY (strict presentation -> application; S-65); webgpu-infrastructure -> graphics-domain, graphics-application, shared-math-domain, shared-math-infrastructure, thiserror, wasm-bindgen-futures, js-sys, web-sys (WebGPU, OffscreenCanvas, worker and console features only; bytemuck lives strictly in shared-math-infrastructure); webgpu-cdylib wires webgpu-presentation + webgpu-infrastructure + graphics-application"
+renderer_forbidden = "wgpu, a cross-platform GPU layer, a WebGL renderer, a network or async runtime crate"
+shaders = "One WGSL source per kind lives in graphics/shaders/ and naga translates it to SPIR-V and normalised WGSL at build time (L-154, graphics.md §2.4 and §12.6); the outputs are committed and drift-checked, and no per-backend shader source exists. The graphics-domain / graphics-application test scenes are the cross-backend parity check."
+compute = "graphics-domain / graphics-application describes each ComputeKind as a plain-data WorkList; webgpu-cdylib (webgpu-presentation + webgpu-infrastructure) dispatches it as GPU compute and returns the readback, so the heavy compute of react-web.md §11.4 runs on the GPU (L-154, graphics.md §10.3 and §13.1)."
+scene = "The worker builds each scene through the scene() -> WebSceneBuilder export with the typed-array setters; the web encodes no scene bytes and has no codec (W2, graphics.md §13.2)."
+not_in_sdk = "Nothing of it belongs to the device core's lock file, audit, xtask check or .so budget"
+not_in_web = "web/ cannot path-depend on graphics-domain / graphics-application; the renderer lives beside its core and the web side consumes the built pkg/"
+child = "Created only when a feature meets the adoption rule of design-rules/wasm/graphics-adoption.toml; until then none of it exists and web/ stays TypeScript-only"
+build = "just build-graphics-web = cd graphics && cargo xtask build-web (deferred, L-150); CI builds it in the web job once the package exists"
+
+# ============================================================
+# THE SHARED WORKER PATTERN
+# ============================================================
+
+[worker_pattern]
+entry = "src/worker/{name}.worker.ts, created via the document's single wasm-worker Trusted Types createWorkerScriptUrl callback (owned by @{project}/wasm-redactor and injected by apps/web into @{project}/audio and @{project}/wasm-graphics so trustedTypes.createPolicy('wasm-worker', ...) runs at most once per document)"
+protocol = "A typed discriminated union of request and response messages; no worker-RPC library"
+lifecycle = "Lazy on first use, one per tab, terminated on sign-out; the page never imports the wasm directly"
+version = "The client sends expectedApiVersion in the init request; the worker checks the seam version before accepting work — wasm_api_version() for the redactor (mismatch rejects with SDK_API_MISMATCH and fails closed) and graphics_api_version() for the renderer (mismatch returns a typed error and the adopting feature degrades to its TypeScript Canvas 2D or SVG path)"
+size = "Each pkg/ has its own gzip budget in performance-budgets.toml; the build script gates it"
+test = "wasm-bindgen-test in the crate, Vitest for the TS protocol, the version check and the fail-closed path; the §15.2 compute golden is graphics' wasm-bindgen-test suite, not a react-web test"
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[examples]
+path_examples = "sdk/crates/shared/wasm/presentation/ and graphics/crates/webgpu/{infrastructure,presentation} + graphics/webgpu-cdylib/"
+
+[enforcement]
+check_boundaries = "a path dependency, tsconfig path or import from web/ into sdk/ or graphics/ fails (X10); the pkg/ copy is an artefact, not a source edge"
+closure = "sdk/xtask check fails a redactor closure that names an owner crate"
+build_gate = "the size gate fails the CI job before the web test job consumes the package"
+review = "a second #[wasm_bindgen] home, a wgpu dependency, a committed pkg/ or an eager import is a blocking finding"
+
+[quick_check]
+check = """
+- Is the redactor still the only #[wasm_bindgen] home in sdk/?
+- Does its closure name no owner crate?
+- Is the renderer's crate in graphics/ and free of wgpu?
+- Is each pkg/ built, ignored, version-checked and size-gated?
+- Does the redactor worker fail closed on a version mismatch, and does the graphics worker degrade
+  to its TypeScript path?
+"""
+
+[example]
+code = '''
+# The redactor build, one recipe line.
+just build-wasm-redactor
+
+# The check that keeps the browser bundle free of an owner crate.
+cd sdk && cargo xtask check
+'''
+
+[agent_instructions]
+read_first = [
+  "react-web.md section 2.4, section 10.6 and section 11.4",
+  "_cross_target design-rules/contracts/versioning-compatibility.toml",
+  "_cross_target design-rules/security/redaction.toml",
+  "design-rules/wasm/redactor.toml",
+]
+do = [
+  "keep shared-wasm-presentation's direct dependencies strictly to rules-application, shared-api-application, thiserror and wasm-bindgen (transitive domain closure only)",
+  "build through the recipe and copy pkg/",
+  "check the wasm API version before work",
+]
+never = [
+  "add an owner crate to shared-wasm-presentation",
+  "add wgpu anywhere",
+  "commit a pkg/ directory",
+]

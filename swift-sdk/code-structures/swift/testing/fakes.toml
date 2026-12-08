@@ -1,0 +1,1178 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "fakes"
+layer = "testing"
+description = '''
+The testing targets' two fake families, no mocking library: `Fake{Name}` in
+`{swift_module_prefix}Testing` implements one shared contract (its `Contract` suffix dropped:
+`LoansCoreContract` -> `FakeLoansCore`), and `Fake{Surface}` in
+`{swift_module_prefix}TestingSurfaces` implements one public surface (`FakeLoans`, `FakeApprovals`,
+`FakeHolds`, `FakeFines`, `FakeDesk`, `FakeReceipts`, `FakeNotices`, `FakeReadingLog`,
+`FakeEntry`, `FakeMembers`, `FakeOverlay`, `FakeDiagnostics`). Both are actor-backed, answer
+scripted responses, record every call and offer `failNext(with:)`. `FakeLoans` also offers
+`failNextWithConflict(code:)` and `failNextWithNotFound(code:)`, and `FakeMembers` offers
+`failNextVerifyWithCodeRefused()`; each helper builds the error inside the testing target. A test
+asserts on the recorded calls, never on a verification DSL.
+
+A fake is a real implementation, not a stub library: it implements the contract or surface,
+answers from a scripted queue, records the calls it received and can fail the next call with the
+interface's error type. A contract fake returns its contract's own error: the kernel's `PortError`
+for a port, `CoreError` for `AgentCoreContract`, which is a shared/core/domain type. A surface fake
+returns the public `SdkError`. State a test observes is an `AsyncStream` the fake yields to, so a test
+collects it with `for await` in a `Task`; there is no `StateFlow` and no Turbine. The call log is a
+copy a test reads, so a test cannot mutate the fake's history.
+
+The S-1 cases the fakes are shaped by. `FakeLoans` scripts a renewal of `LN-1042` to
+31st-Oct-2026 and a 4,500-pence fine receipt, and records the loan reference and the money.
+`FakeDesk` scripts a hold shelf and an `HLD-3302` collection, so a screen test can show a hold
+ready before the borrower arrives. `FakeReceipts` scripts a transcript for the 4,500-pence fine
+and records the one receipt command it sent. An unscripted call answers the documented default,
+never a crash: an empty queue is `.unavailable` for a contract fake and `.notFound` for a surface
+fake with a row-specific code, or `.unavailable(code: ErrorCodes.backendUnavailable)` for a
+surface the core has no not-found code for.
+
+Edge cases the fakes own. `failNext(with:)` affects exactly one call and then clears, so a test
+can assert one failure path without poisoning the rest. Scripted replies are consumed in order,
+first in first out; a second call after the queue empties gets the default. A helper that builds
+an `SdkError` from a registry code keeps the code visible to the test, so a host test names
+`ErrorCodes.renewalTimeBoxEnded` and never constructs an error itself. A fake never delays: a test
+that needs timing uses the scripted clock in `Support/`, not a sleep in the fake.
+'''
+swift_type = "actor"
+file_pattern = "Fake{Name}.swift, Fake{Surface}.swift"
+
+# ============================================================
+# THE SURFACE FAKES
+# ============================================================
+
+[surface_fakes]
+names = [
+  "FakeLoans",
+  "FakeApprovals",
+  "FakeHolds",
+  "FakeFines",
+  "FakeDesk",
+  "FakeReceipts",
+  "FakeNotices",
+  "FakeReadingLog",
+  "FakeEntry",
+  "FakeMembers",
+  "FakeOverlay",
+  "FakeDiagnostics",
+]
+loans = '''
+FakeLoans implements Loans: desk is a scripted SdkStateStream of the loan shelf, renew(_:days:)
+records the loan id and the requested days and answers the scripted Renewal, and events is a
+scripted event stream. A test scripts LN-1042 due 31st-Oct-2026, renews it for 14 days, and
+asserts the one renew call and the new date. An unread loan throws .notFound(code: ErrorCodes.loanRecordNotFound)
+'''
+renewals = '''
+FakeApprovals implements Approvals: pendingApprovals() yields scripted PendingApproval values and records each subscription in pendingApprovalsCalls, and
+approveStep(approvalId) and denyStep(approvalId) record the id in approveCalls and denyCalls as well as in
+calls. scriptDecision selects the decision the next answer carries; failNextWithConflict and
+failNextWithNotFound arm a typed error by registry code. A test scripts RNW-7706 for LN-1042,
+approves it, and asserts the approval log and the emitted decision
+'''
+holds = '''
+FakeHolds implements Holds: holds() answers the scripted hold shelf, collect(holdId) records the
+id and answers the scripted HoldReceipt, and cancel(holdId) records the cancellation. A test
+scripts HLD-3302 ready for collection, collects it, and asserts the desk saw one collect and no
+cancel. An empty shelf answers an empty array, never nil
+'''
+fines = '''
+FakeFines implements Fines: outstanding(for:) answers the scripted Money balance, `.zero` when the
+ledger is clear, and settle(fineID:) records the fine id and answers the scripted Receipt. A test
+scripts a 4,500-pence balance, settles FN-1042, and asserts the id and the returned receipt. A
+settlement of a zero balance is recorded and answered like any other, so a test can prove the view
+model refused it before the call
+'''
+desk = '''
+FakeDesk implements Desk: digest() returns an SdkEventStream<DeskDigest> a test collects, emit(digest) yields a
+fresh DeskDigest to that stream, and draftNotice(itemId) and dismiss(itemId) record the desk item
+and answer from the scripted queue. A test emits a digest with a hold ready and a 4,500-pence
+fine, dismisses DSK-5504, and asserts the dismissed id
+'''
+receipts = '''
+FakeReceipts implements Receipts: list() answers the scripted receipts, transcript(receiptId)
+answers the scripted lines, and start() and stop() record the one capture command the test sent.
+A test scripts the transcript of RCPT-4403 and asserts that start was called once and stop once.
+stop() with no start is recorded, not rejected, so a test can assert the view model's pairing
+'''
+notices = '''
+FakeNotices implements Notices: messages() yields scripted Notice values, send(text:loanId:)
+records both arguments, and the two voice-note members record their note and duration. A test
+scripts a notice, sends text with and without a task id, and asserts the recorded calls and the
+notice text. An empty stream completes only when the test cancels it; it is never finished by the
+fake
+'''
+account = '''
+FakeMembers implements Members: signIn(phone) returns a scripted OtpChallenge (async throws),
+verifyOtp(challenge, code) records both and returns normally or throws the armed SdkError, and
+failNextVerifyWithCodeRefused() arms SdkError.codeRefused(code: ErrorCodes.unauthenticated) for
+the next verifyOtp. setLanguage(tag) records the tag and updates the value language() returns. A
+test enters a wrong code and asserts the refusal, not a new challenge
+'''
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+
+[template]
+visibility = "public"
+declaration = "actor"
+name_pattern = "Fake{Name}"
+body = '''
+public actor Fake{Name}: {Contract} {
+    public enum Call: Sendable, Equatable {
+        case {member}({argument}: {Type})
+    }
+
+    public private(set) var calls: [Call] = []
+    private var nextFailure: {Error}?
+    private var scripted: [Response] = []
+
+    public init() {}
+
+    public func failNext(with error: {Error}) {
+        nextFailure = error
+    }
+
+    public func script(_ response: Response) {
+        scripted.append(response)
+    }
+
+    public func {member}(_ {argument}: {Type}) async -> Result<{Return}, {Error}> {
+        calls.append(.{member}({argument}: {argument}))
+        if let error = nextFailure {
+            nextFailure = nil
+            return .failure(error)
+        }
+        guard !scripted.isEmpty else { return .failure(.unavailable) }
+        return .success(scripted.removeFirst())
+    }
+}
+'''
+notes = '''
+One file per contract in `Fakes/` and per surface in `Surfaces/`. The type is `public` because a
+host's test target names it; it ships in the test-time artefact at the SDK's version and has no ABI
+dump. A fake is a real implementation: it conforms to the contract or surface, answers from a
+scripted queue, records each call and can fail the next call with the interface's error type.
+
+A contract protocol in this package is `package`, and most of its models are `package` too, so the
+conformance members are `package` as well: a `public` method may not name a `package` type in its
+signature. The fake itself, its `init()` and the members whose types are public stay `public`; a
+`Call` enum that carries a package model is `package`. The surface protocols are `public`, so a
+`Fake{Surface}` and every one of its members is `public`.
+
+A contract with a synchronous requirement cannot be an actor: `Clock.now()`,
+`KeyProvider.databaseKey()`, `AgentEventSinkContract.onEvent` and the two gate predicates must answer
+without suspending, and an actor cannot read its isolated state from a synchronous member. That fake
+is a `final class: Sendable` over one `NSLock`, every read and write of its state under the lock, and
+the file carries the one-line audit comment the `@unchecked Sendable` rule requires.
+
+The actor owns four mutable things and exposes two of them read-only. `calls` is the ordered log,
+`nextFailure` is the one-shot error slot, `scripted` is a first-in-first-out queue per answering
+member, and a stream continuation is kept only by a surface that publishes updates. A fake with no
+mutable state after `init` may be a `final class: Sendable` instead; an actor is the default
+because most fakes hold a queue. A fake is never `@MainActor`: a view-model test may call it from
+any task, and the actor's own isolation orders the calls.
+
+The member records before it awaits. `calls.append` happens first, then the failure slot is read
+and cleared, then the queue is popped. That order matters: a test that arms `failNext` still sees
+the failed call in `calls`, and two tasks that call the fake at once get an order the actor chose,
+not the order the test's `Task` happened to start. A member has no suspension point between the
+record and the answer, so it cannot interleave with another call in the middle.
+
+An unscripted call answers the documented default, never a crash or a trap. A contract fake answers
+`.failure(.unavailable)`; a surface fake answers `.failure(.notFound(...))` with the surface's own
+registry code, such as `.deskItemNotFound` or `.loanNotFound`, or `.failure(.unavailable(...))` with
+`ErrorCodes.backendUnavailable` for a surface with no row-specific code. A test that needs a specific value
+scripts it; a test that only checks a screen's empty state leaves the queue empty.
+
+`failNext(with:)` is one-shot. The slot is read once and set to nil before the answer is built, so a
+second call in the same test answers from the script or the default. `FakeLoans` adds
+`failNextWithConflict(code:)` and `failNextWithNotFound(code:)`; both construct `SdkError` inside
+the testing target, and a host test passes `ErrorCodes.renewalTimeBoxEnded` rather than building the
+error. `FakeMembers.failNextVerifyWithCodeRefused()` arms the one refused-code error; it does not
+change `signIn`.
+
+Two Kotlin constructs have no Swift twin, noted once here: a `companion object` (a caseless enum or
+a static member replaces it) and a sealed interface (an enum with associated values replaces it).
+The `Call` enum in the template is the second case: it is `Sendable` and `Equatable` so a test can
+compare the whole log with `==` and print a readable failure.
+'''
+
+# ============================================================
+# CONFORMANCES
+# ============================================================
+
+[conformances]
+required = ["Sendable"]
+notes = '''
+A fake is an `actor`, which is `Sendable` by construction, or a `final class: Sendable` when it has
+no mutable state after `init`. A class that keeps a queue behind an `NSLock` is
+`@unchecked Sendable` only when every access is under that lock; the actor is preferred because the
+compiler checks the isolation. A fake conforms to exactly one contract or one surface and to
+nothing else. It does not subclass a real adapter, add a second protocol for a convenience method,
+or inherit from a shared base fake.
+
+A fake's stored `Call` enum and its model values are `Sendable` too, because a test reads them
+across the actor boundary. `Equatable` is not required by the protocol, but every `Call` enum adds
+it so `#expect(await fake.calls == [...])` compiles; a model that is not `Equatable` is compared
+field by field in the test instead.
+
+The Kotlin module-wide opt-in compiler flag has no Swift twin: Swift has no module-level opt-in for
+building an error, so the surface fake constructs `SdkError` directly and no call site needs an
+attribute. A fake carries no availability attribute and no `@available`; it is test-time API at the
+package's minimum platform. A fake is not `@MainActor`, not `@Observable`, and not a `View`; it has
+no UI dependency and no main-thread requirement.
+'''
+
+# ============================================================
+# FAMILIES AND RULES
+# ============================================================
+
+[families]
+contract_fakes = "`Fakes/Fake{Name}.swift`, one per shared contract; the file keeps the contract's name with the `Contract` suffix dropped, and the type is `Fake` plus that name"
+surface_fakes = "`Surfaces/Fake{Surface}.swift`, one per public surface (12); the file and type are `Fake` plus the surface name"
+support = "`Support/` for a scripted clock, a fixed `Timestamp` and shared helpers; it holds no fake of a contract and conforms to no product protocol"
+
+[rules]
+implements = "a fake implements the protocol it replaces and nothing else; it does not subclass a real adapter or add a second protocol"
+script = "a scripted response is a stored value in a first-in-first-out queue; a test fills it before the call and the fake consumes one reply per call"
+record = "every call is appended to `calls` with its arguments before the fake answers, so a failed call is still recorded"
+fail = "`failNext(with:)` arms exactly one failure, then clears; a second call answers from the script or the default"
+defaults = "an empty queue answers the documented default: `.unavailable` for a contract fake, `.notFound` for a surface fake"
+typed_logs = "a surface with two commands keeps two typed logs, `approveCalls` and `denyCalls`, as well as the ordered `calls`"
+errors = "a fake builds `SdkError` only inside the testing target through a helper such as `failNextWithConflict(code:)`; a host test names a registry code, never an error initialiser"
+no_mock = "no mocking library is added to the package; there is no runtime introspection and no recorded expectation object"
+no_delay = "a fake never sleeps and never delays; a test that needs time uses the scripted clock in `Support/`"
+isolation = "a fake is an actor, so a test awaits every call; it is never `@MainActor`, so a view-model test can call it from any task"
+copy = "the call log a test reads is a copy; mutating the returned array cannot change the fake's history"
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+
+[properties]
+default_visibility = "public"
+val_only = "true"
+calls = "`public private(set) var calls`"
+constructor_properties = false
+mutable_state = [
+    "the scripted reply queue, one per member that answers a value",
+    "the next-failure slot, cleared when it is consumed",
+    "the call log and the typed logs of a surface with two commands",
+    "the stream continuation a surface fake yields through",
+]
+notes = '''
+The public properties are read-only views: `calls`, the typed logs and a stream the fake returns.
+The mutable backing fields are `private`. A fake has no constructor dependencies and no
+dispatcher: `init()` takes nothing and the fake answers from its queue on the actor's executor.
+
+`calls` is `public private(set)`, so a test reads it from outside the module but only the fake
+appends. A surface with two commands adds `approveCalls` and `denyCalls`, each a separate array of
+the id type, because a screen test usually asserts one command and should not filter the full log
+for it. `FakeMembers` adds `signInCalls`, `verifyOtpCalls` and `setLanguageCalls` for the same
+reason; `verifyOtpCalls` is an array of a small `Verify` value rather than a tuple, so the array is
+`Equatable`.
+
+A fake that publishes state keeps a continuation, not a `StateFlow`. `digest()` and the approval
+stream `pendingApprovals()` return an `AsyncStream`; the fake stores the continuation and yields
+every scripted value to it. A second call to the stream method replaces the continuation, which is
+deliberate: one screen test collects one stream. A test that never calls the stream method leaves
+the continuation nil and the fake still records calls.
+'''
+
+# ============================================================
+# METHODS
+# ============================================================
+
+[methods]
+notes = '''
+Every protocol member is the fake's own `async` function; the harness methods are `script`,
+`failNext(with:)` and the read-only `calls`. A member records its call synchronously before its
+first `await`, so the log order is the test's call order even when two tasks call the fake at once.
+`failNext(with:)` fails exactly the next call and then clears itself, so a test can assert one
+failure path without poisoning the rest. `FakeLoans` adds `failNextWithConflict(code:)` and
+`failNextWithNotFound(code:)` so a host test names a registry code without constructing an
+`SdkError`; both helpers build the error inside `{swift_module_prefix}TestingSurfaces`, the one
+target that may. `FakeMembers` names its typed logs `signInCalls` and `verifyOtpCalls` instead of
+`calls` alone and adds `failNextVerifyWithCodeRefused()`, which arms
+`SdkError.codeRefused(code: ErrorCodes.unauthenticated)`.
+
+A helper that takes a code takes the typed `ErrorCode`; there is no `String` overload because a
+Swift string literal is not an `ErrorCode`, and a test writes `ErrorCodes.renewalTimeBoxEnded`. A
+surface fake with a stream exposes `func renewals() async -> AsyncStream<...>`; the fake keeps the
+continuation and yields every scripted value, so a test collects with `for await`. No member
+delays: an `async` member returns the scripted value or error immediately, because a test that
+needs timing uses the scripted clock in `Support/`.
+
+A test never calls a verification method such as `verify()` or `expectCalled`. It reads `calls`,
+`approveCalls` or `dismissed` and asserts on the values. That is why no such method exists here and
+why no mocking library is a package dependency.
+'''
+
+[[methods.common]]
+name = "failNext"
+signature = "public func failNext(with error: {Error})"
+returns = "Void"
+description = '''
+Arms the next override call to answer this error instead of the scripted response. One-shot: the
+slot clears after it is consumed, so a second call answers from the queue or the default. The call
+that fails is still appended to `calls`, in order, before the error is returned.
+'''
+
+[[methods.common]]
+name = "script"
+signature = "public func script(_ response: Response)"
+returns = "Void"
+description = '''
+Queues one response for the next matching call. A member with several answering members has one
+queue each and a named setter, such as `scriptRenewal` or `scriptFinePayment`, so a queued renewal
+cannot be consumed by a fine payment. An unscripted call answers the fake's documented default,
+never a crash.
+'''
+
+[[methods.common]]
+name = "record"
+signature = "private func record(_ call: Call)"
+returns = "Void"
+description = '''
+Appends a call with its arguments to the private log. Called at the top of every member, before
+the failure slot is read and before the queue is popped, so a failed call is recorded and the log
+order matches the call order. A surface with typed logs appends to those as well.
+'''
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
+[imports]
+foundation = ["Foundation"]
+first_party = ["{swift_module_prefix}Kernel", "the contract's target"]
+
+[imports.rules]
+notes = '''
+A `Fake{Name}` imports the contract it implements and `{swift_module_prefix}Kernel` for the
+identifiers and the error type; it does not import an adapter, the composition root or a mocking
+library. A `Fake{Surface}` imports the surface protocol and the public models it returns; it
+imports `{swift_module_prefix}Kernel` for `ErrorCode`, `ApprovalId` and `Money`. `Foundation` is
+imported for the Foundation collections used by the fakes; time values use `Timestamp` or `CalendarDay`. A fake with no Foundation types does not import
+it, and `import Foundation` is never added for a type the standard library already has.
+
+`Testing` is imported by the test, never by the fake: a fake has no `#expect`, no `#require` and no
+test case. A fake also imports no third-party package; the package's dependency list has no
+mocking library and no assertion library, and the test target's only test framework is `Testing`.
+'''
+first_party_root = "{swift_module_prefix}"
+cross_layer = "{swift_module_prefix}Kernel"
+same_layer_sibling = "none"
+no_wildcards = true
+no_third_party = true
+
+[imports.ordering]
+groups = ["foundation", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/adapters/"
+use_comment_structure = true
+file_header_role = "the role table of comment-structures/composition_root/file.toml"
+elements = ["file", "class", "extension", "method", "property"]
+notes = '''
+A fake uses the `infrastructure/adapters` element templates, because it implements a contract or a
+surface exactly as an adapter does, with an `Implements:` section. There is no separate testing
+element set. The file header uses bare `//` lines before the first `import` with the stakeholder
+lines (never `/* */` or `/** */`); the type and every public member carry a `///` DocC comment. The type comment states purpose, `Implements:`,
+guarantees and `Since:`; a member comment states what it records and what it answers.
+
+The `class` element is the actor or final class itself; `extension` covers a fake split across
+files by family, such as the plan members in a separate file; `property` covers `calls` and each
+typed log; `method` covers every member, including the script setters and the error helpers. A
+`@discardableResult` member still gets the method comment. Kotlin's `companion` element has no
+Swift twin: a caseless enum or a static member replaces it, and a fake adds no companion.
+
+The stakeholder lines use the configured identities, not a name invented here. `Created_on` is
+31st-Oct-2026 and `Related_tickets` stays `N/A`; `Updated_on`, `Updated_by` and `Review_date` are
+`N/A` until a change lands. A fake's DocC never restates the product name, a provider name or a
+registry citation; it names the protocol and the domain values it records.
+'''
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}Testing/Fakes/FakeLoansCore.swift
+// FakeLoansCore: the contract fake a unit test uses instead of the Rust core.
+//
+// Provides:
+// - A scripted renewal and fine-payment reply, a recorded call log and failNext
+// - A current loan snapshot a test can read after each call
+// - No native library: a test needs no Rust toolchain and no device
+//
+// Architecture Layer: testing
+// Bounded Context: testing
+// Swift Target: {swift_module_prefix}Testing
+// Team: {team}
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+import Foundation
+
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// A scriptable in-memory implementation of `LoansCoreContract` for unit tests.
+///
+/// Purpose: Lets a test drive a lending view model without the Rust core, a device or a native
+/// library. It answers from queues a test fills with `scriptRenewal` and `scriptFinePayment`,
+/// records every call in order, and can fail exactly the next call with `failNext`. A test reads
+/// `calls` and asserts on the values it needs; the fake never asserts.
+///
+/// Implements: `LoansCoreContract`
+///
+/// Guarantees:
+/// - An unscripted call answers `.unavailable`, never a crash
+/// - `failNext` affects exactly one call
+/// - `calls` is a copy; a test cannot mutate the log
+///
+/// Since: 1.0.0
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+public actor FakeLoansCore: LoansCoreContract {
+    /// One recorded call, as a value a test can match.
+    package enum Call: Sendable, Equatable {
+        case renew(reference: LoanReference)
+        case payFine(fineId: FineId, amount: Money)
+    }
+
+    /// Every call this fake received, in order.
+    package private(set) var calls: [Call] = []
+
+    private var nextFailure: PortError?
+    private var renewalReplies: [RenewalOutcome] = []
+    private var fineReplies: [Receipt] = []
+
+    package init() {}
+
+    /// Arms the next call to answer this error instead of a scripted reply.
+    package func failNext(with error: PortError) {
+        nextFailure = error
+    }
+
+    /// Queues one renewal reply for the next `renew` call.
+    package func scriptRenewal(_ outcome: RenewalOutcome) {
+        renewalReplies.append(outcome)
+    }
+
+    /// Queues one receipt for the next `payFine` call.
+    package func scriptFinePayment(_ receipt: Receipt) {
+        fineReplies.append(receipt)
+    }
+
+    /// Renews the loan and records the reference before it answers.
+    package func renew(_ reference: LoanReference) async -> Result<RenewalOutcome, PortError> {
+        calls.append(.renew(reference: reference))
+        if let error = nextFailure {
+            nextFailure = nil
+            return .failure(error)
+        }
+        guard !renewalReplies.isEmpty else { return .failure(.unavailable) }
+        return .success(renewalReplies.removeFirst())
+    }
+
+    /// Pays the fine in pence and records the id and the amount.
+    package func payFine(fineId: FineId, amount: Money) async -> Result<Receipt, PortError> {
+        calls.append(.payFine(fineId: fineId, amount: amount))
+        if let error = nextFailure {
+            nextFailure = nil
+            return .failure(error)
+        }
+        guard !fineReplies.isEmpty else { return .failure(.unavailable) }
+        return .success(fineReplies.removeFirst())
+    }
+
+    package func settleFine(
+        fineId: FineId, amount: Money, receiptId: ReceiptId?, correlationId: CorrelationId?
+    ) async -> Result<Receipt, PortError> {
+        await payFine(fineId: fineId, amount: amount)
+    }
+
+    package func renewLoan(_ id: LoanId, days: Int) async -> Result<RenewalOutcome, PortError> {
+        return await renew(LoanReference(id.rawValue))
+    }
+
+    package func overdueLoans(on day: CalendarDay, limit: Int) async
+        -> Result<[OverdueLoan], PortError> {
+        return .failure(.unavailable)
+    }
+
+    package func renewalEligibility(_ id: LoanId, on day: CalendarDay) async
+        -> Result<CalendarDay, PortError> {
+        return .failure(.unavailable)
+    }
+
+    package func renewLoan(_ id: LoanId, until day: CalendarDay) async
+        -> Result<ReceiptNumber, PortError> {
+        return await renew(LoanReference(id.rawValue)).map { $0.receipt }
+    }
+
+    package func fine(_ id: FineId) async -> Result<(loanId: LoanId, amount: Money), PortError> {
+        return .failure(.unavailable)
+    }
+}
+
+// Tests/{swift_module_prefix}TestingTests/FakeLoansCoreTests.swift
+import {swift_module_prefix}LendingDomain
+import {swift_module_prefix}Kernel
+import Foundation
+import Testing
+import {swift_module_prefix}SharedCoreDomain
+@testable import {swift_module_prefix}Testing
+
+@Test("A renewal of LN-1042 records the one call the host would make")
+func renewingLN1042RecordsTheCall() async throws {
+    let fake = FakeLoansCore()
+    let dueOn = CalendarDay(2026, 10, 31)
+    let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+    await fake.scriptRenewal(RenewalOutcome(
+        reference: LoanReference("LN-1042"), dueOn: dueOn,
+        receipt: ReceiptNumber(rawValue: "R-88"), fee: Money(minorUnits: 0, currency: gbp)
+    ))
+
+    let result = try await fake.renew(LoanReference("LN-1042")).get()
+
+    #expect(result.dueOn == dueOn)
+    #expect(await fake.calls == [.renew(reference: LoanReference("LN-1042"))])
+}
+
+@Test("A refused renewal answers the error and records one call")
+func refusedRenewalAnswersTheError() async {
+    let fake = FakeLoansCore()
+    await fake.failNext(with: .conflict(code: ErrorCodes.idempotencyConflict))
+
+    let result = await fake.renew(LoanReference("LN-1042"))
+
+    #expect(result == .failure(.conflict(code: ErrorCodes.idempotencyConflict)))
+    #expect(await fake.calls.count == 1)
+}
+'''
+
+agent_surface_example = '''
+// Sources/{swift_module_prefix}TestingSurfaces/Surfaces/FakeApprovals.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}LendingApi
+
+/// A fake of the public `Approvals` surface.
+///
+/// Purpose: Lets a host test a renewals screen without an SDK instance. It holds the pending
+/// approvals, records every approveStep and denyStep in typed logs, and can fail exactly the next
+/// decision with `failNext`, `failNextWithConflict` or `failNextWithNotFound`. The two
+/// code-taking helpers build the `SdkError` here, so a host test names
+/// `ErrorCodes.renewalTimeBoxEnded` and never constructs an SDK error itself.
+///
+/// Implements: `Approvals`
+public actor FakeApprovals: Approvals {
+    /// One recorded call, as a value a test can match.
+    public enum Call: Sendable, Equatable {
+        case approveStep(approvalId: ApprovalId)
+        case denyStep(approvalId: ApprovalId)
+        case listApprovals
+    }
+
+    /// Every call this fake received, in order.
+    public private(set) var calls: [Call] = []
+
+    /// Every approve call this fake received, in order.
+    public private(set) var approveCalls: [ApprovalId] = []
+
+    /// Every deny call this fake received, in order.
+    public private(set) var denyCalls: [ApprovalId] = []
+
+    /// Every `pendingApprovals()` subscription this fake served.
+    public private(set) var pendingApprovalsCalls = 0
+
+    private var nextFailure: SdkError?
+    private var nextDecision: ApprovalDecision?
+    private nonisolated let pending = SdkStateSource<Loadable<[PendingApproval]>>(.loaded([]))
+
+    public init() {}
+
+    /// Arms the next decision to answer this error instead of a scripted outcome.
+    public func failNext(with error: SdkError) {
+        nextFailure = error
+    }
+
+    /// Arms the next decision to answer `SdkError.conflict` with a registry code.
+    public func failNextWithConflict(code: ErrorCode) {
+        nextFailure = .conflict(code: code)
+    }
+
+    /// Arms the next decision to answer `SdkError.notFound` with a registry code.
+    public func failNextWithNotFound(code: ErrorCode) {
+        nextFailure = .notFound(code: code)
+    }
+
+    /// Publishes one pending approval to every `pendingApprovals()` collector.
+    public func emitApproval(_ approval: PendingApproval) {
+        pending.send(.loaded((pending.value.value ?? []) + [approval]))
+    }
+
+    /// The pending approvals, emitted on every change; records each subscription.
+    public nonisolated func pendingApprovals() -> SdkStateStream<Loadable<[PendingApproval]>> {
+        let stream = pending.stream
+        return SdkStateStream(value: { stream.value }, changes: SdkEventStream {
+            await self.recordSubscription()
+            return await stream.changes().subscribe()
+        })
+    }
+
+    private func recordSubscription() { pendingApprovalsCalls += 1 }
+
+    /// Selects the decision the next approveStep or denyStep returns.
+    public func scriptDecision(_ decision: ApprovalDecision) {
+        nextDecision = decision
+    }
+
+    /// Answers the approvals this fake has emitted and records that it was called.
+    public func listApprovals() async throws -> [PendingApproval] {
+        calls.append(.listApprovals)
+        if let error = nextFailure {
+            nextFailure = nil
+            throw error
+        }
+        return pending.value.value ?? []
+    }
+
+    /// Approves the supplied approval id and records it before answering.
+    public func approveStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome {
+        calls.append(.approveStep(approvalId: approvalId))
+        approveCalls.append(approvalId)
+        return try decide(approvalId, default: .approved)
+    }
+
+    /// Denies an approval and records the id before it answers.
+    public func denyStep(_ approvalId: ApprovalId) async throws -> ApprovalOutcome {
+        calls.append(.denyStep(approvalId: approvalId))
+        denyCalls.append(approvalId)
+        return try decide(approvalId, default: .denied)
+    }
+
+    private func decide(_ approvalId: ApprovalId, default decision: ApprovalDecision) throws
+        -> ApprovalOutcome {
+        if let error = nextFailure {
+            nextFailure = nil
+            throw error
+        }
+        defer { nextDecision = nil }
+        return ApprovalOutcome(
+            approvalId: approvalId,
+            decision: nextDecision ?? decision,
+            handoff: nil,
+            correlationId: try CorrelationId(validating: "00000000-0000-4000-8000-000000000020"),
+        )
+    }
+}
+'''
+
+account_fake_example = '''
+// Sources/{swift_module_prefix}TestingSurfaces/Surfaces/FakeMembers.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}MembersApi
+
+/// A fake of the public `Members` surface's sign-in members.
+///
+/// Purpose: Lets a host test sign-in and OTP entry without an SDK instance. `signIn` answers a
+/// scripted `OtpChallenge` and records the phone; `verifyOtp` records the challenge and the code;
+/// `setLanguage` records the tag and updates the value `language()` returns, seeded with the
+/// configured first-run tag (`en` here) until a setter succeeds. Every throwing member returns
+/// normally or throws the armed `SdkError`.
+/// `failNextVerifyWithCodeRefused()` builds the one refused-code error here, so a view-model test
+/// asserts that a wrong code is `SdkError.codeRefused` and not a new sign-in prompt.
+///
+/// Implements: `Members`
+public actor FakeMembers: Members {
+    /// One recorded verify call, as a value a test can compare.
+    public struct Verify: Sendable, Equatable {
+        public let challenge: OtpChallenge
+        public let code: OtpCode
+    }
+
+    /// One recorded call, as a value a test can match.
+    public enum Call: Sendable, Equatable {
+        case signIn(phone: PhoneNumber)
+        case verifyOtp(challenge: OtpChallenge, code: OtpCode)
+        case setLanguage(tag: LanguageTag)
+    }
+
+    /// Every call this fake received, in order.
+    public private(set) var calls: [Call] = []
+
+    /// Every signIn call this fake received, in order.
+    public private(set) var signInCalls: [PhoneNumber] = []
+
+    /// Every verifyOtp call this fake received, in order.
+    public private(set) var verifyOtpCalls: [Verify] = []
+
+    /// Every setLanguage call this fake received, in order.
+    public private(set) var setLanguageCalls: [LanguageTag] = []
+
+    /// The tag the sign-in screen shows; `en` until a setter succeeds.
+    private var currentLanguage: LanguageTag
+    private var nextFailure: SdkError?
+    private var nextChallenge: OtpChallenge?
+
+    public init() {
+        guard let english = try? LanguageTag(validating: "en") else {
+            preconditionFailure("Invalid English fixture tag")
+        }
+        currentLanguage = english
+    }
+
+    /// Returns the tag the picker shows; `en` until a setter succeeds.
+    public func language() async -> LanguageTag {
+        currentLanguage
+    }
+
+    /// Arms the next member to answer this error instead of the scripted result.
+    public func failNext(with error: SdkError) {
+        nextFailure = error
+    }
+
+    /// Arms the next verifyOtp to throw the refused-code error.
+    public func failNextVerifyWithCodeRefused() {
+        nextFailure = .codeRefused(code: ErrorCodes.unauthenticated)
+    }
+
+    /// Sets the challenge the next signIn returns.
+    public func scriptChallenge(_ challenge: OtpChallenge) {
+        nextChallenge = challenge
+    }
+
+    /// Records the phone and returns the scripted challenge, or throws the armed `SdkError`.
+    public func signIn(phone: PhoneNumber) async throws -> OtpChallenge {
+        calls.append(.signIn(phone: phone))
+        signInCalls.append(phone)
+        if let error = nextFailure {
+            nextFailure = nil
+            throw error
+        }
+        if let nextChallenge { return nextChallenge }
+        return try OtpChallenge(
+            phone: phone,
+            correlationId: CorrelationId(validating: "00000000-0000-4000-8000-000000000020"),
+            expiresAt: Timestamp(unixMillis: 1_793_491_200_000)
+        )
+    }
+
+    /// Records the challenge and code, then returns or throws the armed `SdkError`.
+    public func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws {
+        calls.append(.verifyOtp(challenge: challenge, code: code))
+        verifyOtpCalls.append(Verify(challenge: challenge, code: code))
+        if let error = nextFailure {
+            nextFailure = nil
+            throw error
+        }
+    }
+
+    /// Records the tag and updates the value `language()` returns, or throws the armed `SdkError`.
+    public func setLanguage(tag: LanguageTag) async throws {
+        calls.append(.setLanguage(tag: tag))
+        setLanguageCalls.append(tag)
+        if let error = nextFailure {
+            nextFailure = nil
+            throw error
+        }
+        currentLanguage = tag
+    }
+}
+'''
+
+fakes_and_test_doubles_example = '''
+// Sources/{swift_module_prefix}Testing/Fakes/FakeLendingCore.swift
+import {swift_module_prefix}LendingDomain
+
+import {swift_module_prefix}Kernel
+
+/// The lending contract fake: records every call and answers the scripted eligibility.
+public actor FakeLendingCore: LoansCoreContract {
+    /// The two answers one test can script for the eligibility read.
+    public private(set) var calls: [String] = []
+    public private(set) var renewalWrites: Int = 0
+
+    private let renewal: Result<RenewalOutcome, PortError>
+    private let payment: Result<Receipt, PortError>
+    private let eligibility: Result<CalendarDay, PortError>
+
+    package init(
+        renewal: Result<RenewalOutcome, PortError> = .failure(.unavailable),
+        eligibility: Result<CalendarDay, PortError> = .failure(.unavailable),
+        payment: Result<Receipt, PortError> = .failure(.unavailable)
+    ) {
+        self.renewal = renewal
+        self.eligibility = eligibility
+        self.payment = payment
+    }
+
+    package func renew(_ reference: LoanReference) async -> Result<RenewalOutcome, PortError> {
+        renewal
+    }
+
+    /// Answers the scripted receipt and records the call.
+    package func payFine(fineId: FineId, amount: Money) async -> Result<Receipt, PortError> {
+        payment
+    }
+
+    package func settleFine(
+        fineId: FineId, amount: Money, receiptId: ReceiptId?, correlationId: CorrelationId?
+    ) async -> Result<Receipt, PortError> {
+        await payFine(fineId: fineId, amount: amount)
+    }
+
+    package func renewLoan(_ id: LoanId, days: Int) async -> Result<RenewalOutcome, PortError> {
+        calls.append("renewLoan")
+        return renewal
+    }
+
+    package func overdueLoans(on day: CalendarDay, limit: Int) async
+        -> Result<[OverdueLoan], PortError> {
+        return .failure(.unavailable)
+    }
+
+    package func renewalEligibility(_ id: LoanId, on day: CalendarDay) async
+        -> Result<CalendarDay, PortError> {
+        return eligibility
+    }
+
+    package func renewLoan(_ id: LoanId, until day: CalendarDay) async
+        -> Result<ReceiptNumber, PortError> {
+        renewalWrites += 1
+        return renewal.map { $0.receipt }
+    }
+
+    package func fine(_ id: FineId) async -> Result<(loanId: LoanId, amount: Money), PortError> {
+        return .failure(.unavailable)
+    }
+}
+
+// Sources/{swift_module_prefix}Testing/Fakes/FakeReceiptPrinter.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// The receipt-printer fake: answers the scripted result and keeps what it printed.
+public actor FakeReceiptPrinter: ReceiptPrinterContract {
+    /// Every receipt the subject asked to print.
+    package private(set) var printed: [Receipt] = []
+
+    /// Creates the fake with the answer `print` returns.
+    private let result: Result<ReceiptId, PortError>
+
+    package init(result: Result<ReceiptId, PortError>) {
+        self.result = result
+    }
+
+    /// Answers the scripted result and records the receipt.
+    package func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
+        printed.append(receipt)
+        return result
+    }
+}
+
+// Sources/{swift_module_prefix}Testing/Fakes/FakeConsentGate.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedGateDomain
+
+/// The consent-gate fake: answers one scripted decision for every purpose.
+public struct FakeConsentGate: ConsentGateContract {
+    /// The one answer every consent question receives.
+    public enum Answer: Sendable { case granted, refused }
+
+    private let answer: Answer
+
+    /// Creates the fake with the one answer it returns.
+    public init(_ answer: Answer) {
+        self.answer = answer
+    }
+
+    /// Answers the scripted decision.
+    package func check(_ purpose: SharingPurpose) async -> Result<Bool, PortError> {
+        .success(answer == .granted)
+    }
+
+    /// Answers the scripted decision.
+    package func maySend(_ purpose: SharingPurpose) -> Result<Bool, PortError> {
+        .success(answer == .granted)
+    }
+
+    /// Answers the notice version the scripted grant was made against.
+    package func noticeVersion(for purpose: SharingPurpose) -> Result<NoticeVersion, PortError> {
+        .failure(.unavailable)
+    }
+}
+
+// Sources/{swift_module_prefix}Testing/Fakes/FakeDeskQueue.swift
+import {swift_module_prefix}LendingDomain
+
+/// The desk-queue fake: answers the one hold a test scripts.
+public struct FakeDeskQueue: DeskQueueContract {
+    /// The hold the desk answers with; nil means no hold waits.
+    package let hold: Hold?
+
+    package init(hold: Hold?) { self.hold = hold }
+}
+
+// Sources/{swift_module_prefix}Testing/Fakes/FakeAgentCore.swift
+import {swift_module_prefix}SharedCoreDomain
+
+/// The root-contract fake: records the calls a test asserts and answers one scripted error.
+public actor FakeAgentCore: AgentCoreContract {
+    /// Every member name the subject called, in order.
+    public private(set) var calls: [String] = []
+
+    private var nextFailure: CoreError?
+
+    public init() {}
+
+    /// Arms the next call to answer this error.
+    package func failNext(with error: CoreError) {
+        nextFailure = error
+    }
+
+    /// Closes the shared core and answers the scripted result (zero feature imports, S-68).
+    package func shutdown() async -> Result<Void, CoreError> {
+        calls.append("shutdown")
+        if let error = nextFailure {
+            nextFailure = nil
+            return .failure(error)
+        }
+        return .success(())
+    }
+}
+
+// Sources/{swift_module_prefix}Testing/Fakes/StubLendingGate.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedGateDomain
+
+/// The gate stub: answers one scripted decision without reading any state.
+public struct StubLendingGate: LendingGateContract {
+    /// The answer every question receives.
+    package let answer: Result<RenewalDecision, PortError>
+    private let fine: Result<Money, PortError>
+
+    package init(
+        answer: Result<RenewalDecision, PortError>,
+        fine: Result<Money, PortError> = .failure(.unavailable)
+    ) {
+        self.answer = answer
+        self.fine = fine
+    }
+
+    package func mayRenew(_ loanID: LoanId, at instant: Timestamp) async
+        -> Result<RenewalDecision, PortError> { answer }
+
+    package func fineOwed(for member: MemberId) async -> Result<Money, PortError> { fine }
+}
+
+// Tests/{swift_module_prefix}LendingInfrastructureTests/RecordingNotificationCenter.swift
+import UserNotifications
+@testable import {swift_module_prefix}LendingInfrastructure
+
+/// Test-target-only notification-centre double (`Testing` stays strictly Foundation-only, S-68).
+actor RecordingNotificationCenter: NotificationCenterClient {
+    let outcome: Result<Void, Error>
+    private(set) var requests: [ReminderNotification] = []
+
+    init(outcome: Result<Void, Error>) {
+        self.outcome = outcome
+    }
+
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        try outcome.get()
+        return true
+    }
+
+    func add(_ request: ReminderNotification) async throws {
+        requests.append(request)
+        try outcome.get()
+    }
+}
+
+// Sources/{swift_module_prefix}Testing/Fakes/RecordingReceiptPrinter.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// The receipt-printer double the strategy example injects.
+public actor RecordingReceiptPrinter: ReceiptPrinterContract {
+    package private(set) var printed: [Receipt] = []
+
+    /// Creates the printer with no result recorded yet.
+    public init() {}
+
+    /// Records the receipt and answers the job id.
+    package func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
+        guard let id = ReceiptId(rawValue: receipt.number.rawValue) else {
+            return .failure(.unavailable)
+        }
+        printed.append(receipt)
+        return .success(id)
+    }
+}
+'''
+
+fines_stub_example = '''// Sources/{swift_module_prefix}TestingSurfaces/Surfaces/FinesStub.swift
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApi
+
+/// The graph test's fines surface: answers one fixed outstanding total (`TestingSurfaces`, never
+/// `Testing`, S-68).
+public struct FinesStub: Fines {
+    /// The total every `outstanding` read answers.
+    public let total: Money
+
+    /// Creates the stub with the one total a graph test needs.
+    public init(outstanding: Money) {
+        self.total = outstanding
+    }
+
+    /// Answers the fixed total.
+    public func outstanding(for member: MemberId) async throws -> Money {
+        total
+    }
+
+    /// This balance-only stub has no scripted settlement.
+    public func settle(fineID: FineId) async throws -> Receipt {
+        throw SdkError.unavailable(code: ErrorCodes.deviceUnavailable)
+    }
+}
+'''
+
+fake_loan_store_example = '''// Sources/{swift_module_prefix}Testing/Fakes/FakeLoanStore.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// A loan store with a fixed loan and a scripted renewal result.
+public struct FakeLoanStore: LoanStore {
+    private let storedLoan: Loan?
+    private let renewal: Result<Receipt, PortError>
+
+    package init(loan: Loan?, renewal: Result<Receipt, PortError> = .failure(.unavailable)) {
+        self.storedLoan = loan
+        self.renewal = renewal
+    }
+
+    /// Reads one scripted loan.
+    package func loan(_ id: LoanId) -> Result<Loan?, PortError> {
+        return .success(storedLoan?.id == id ? storedLoan : nil)
+    }
+
+    /// Answers a scripted receipt.
+    package func renew(_ id: LoanId, day: Timestamp) -> Result<Receipt, PortError> {
+        renewal
+    }
+
+    /// Answers a scripted page.
+    package func fetch(limit: Int) async -> Result<[Loan], PortError> {
+        return .success([])
+    }
+}
+'''
+
+[examples.surface_fake_loans]
+example = """
+// Sources/{swift_module_prefix}TestingSurfaces/Surfaces/FakeLoans.swift
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApi
+
+/// A host can observe the desk, script a renewal reply and inspect the arguments it received.
+public actor FakeLoans: Loans {
+    public struct Call: Equatable, Sendable {
+        public let loanId: LoanId
+        public let days: Int
+    }
+
+    public private(set) var calls: [Call] = []
+    private var replies: [Renewal] = []
+    private var nextFailure: SdkError?
+    private nonisolated let deskState = SdkStateSource<Loadable<[LoanSummary]>>(.loading)
+    private nonisolated let channel = BroadcastChannel<LoanEvent>(
+        buffer: LendingApiConstants.defaultEventBuffer
+    )
+
+    public init() {}
+
+    public nonisolated var desk: SdkStateStream<Loadable<[LoanSummary]>> { deskState.stream }
+    public nonisolated var events: SdkEventStream<LoanEvent> {
+        SdkEventStream { await self.channel.stream().subscribe() }
+    }
+
+    public func setDesk(_ snapshot: Loadable<[LoanSummary]>) { deskState.send(snapshot) }
+    public func emit(_ event: LoanEvent) async { await channel.send(event) }
+    public func scriptRenewal(_ reply: Renewal) { replies.append(reply) }
+    public func failNext(with error: SdkError) { nextFailure = error }
+    public func failNextWithConflict(code: ErrorCode) { failNext(with: .conflict(code: code)) }
+    public func failNextWithNotFound(code: ErrorCode) { failNext(with: .notFound(code: code)) }
+
+    public func renew(_ loanId: LoanId, days: Int) async throws -> Renewal {
+        calls.append(Call(loanId: loanId, days: days))
+        if let error = nextFailure {
+            nextFailure = nil
+            throw error
+        }
+        guard !replies.isEmpty else { throw SdkError.unavailable(code: ErrorCodes.notInitialised) }
+        return replies.removeFirst()
+    }
+}
+"""

@@ -1,0 +1,198 @@
+# ============================================================
+# CROSS-CUTTING RULE: Type hints and data shapes
+# ============================================================
+# Applies to: ALL LAYERS
+
+[metadata]
+rule_id = "type-hints"
+category = "type-system"
+severity = "error"
+applies_to = "all_layers"
+version = "1.0.0"
+
+[rule]
+name = "mypy strict: every public name is annotated, a port is a Protocol, an id is a NewType"
+description = """
+The worker's boundary is a stream of audio and events crossing between two processes, where a wrong
+shape costs a dropped call. Annotations are therefore not decoration: mypy runs in strict mode over
+the whole package and over the tests, every public function and method is fully annotated (including
+`-> None`), and the shapes the layers exchange are named types rather than raw dictionaries.
+
+Structural typing is the tool: a port is a `typing.Protocol`, so the application depends on a
+capability and the adapter satisfies it without inheritance or registration. Identity is a NewType,
+so a media-session id cannot be passed where a call-session id is expected.
+"""
+
+# ============================================================
+# ANNOTATION RULES
+# ============================================================
+
+[annotations]
+strict_mode = "pyproject.toml sets mypy `strict = true` plus `warn_unused_ignores`, `warn_unreachable` and the pydantic plugin; mypy runs over src/ and tests/ in the `workers` fan-out. A clean run is the gate."
+public_surface = "Every module-level function, method, class attribute and module constant is annotated. `-> None` is written, not implied."
+no_bare_any = "`Any` is used only where a value genuinely crosses an untyped seam (a provider's JSON body before validation) and each use carries a comment naming the seam. `disallow_any_explicit` is on, so an `Any` needs an explicit ignore and a reason."
+collections = "Parameters take `Sequence[T]`, `Mapping[str, T]` or `Iterable[T]`; a return takes `list[T]` or `dict[str, T]`. A mutable default argument does not exist: `= None` then build, or `field(default_factory=list)`."
+optional = "`X | None` means the value may be absent. A sentinel, an empty string or a zero standing in for absence is a defect."
+unions = "A closed set of values is an `enum.StrEnum` (MediaSessionState), not a `str` with a convention and not a bare `Literal` repeated in three modules. A `Literal` is fine for a one-place parameter."
+forward_refs = "Every module starts with `from __future__ import annotations`; a self-referential model annotates the name directly."
+casts = "`typing.cast` appears only at a JSON boundary after validation, never to silence a real mismatch. `# type: ignore` carries the error code and one line of why (`# type: ignore[arg-type]  # pydantic widens the field`); a bare ignore is a finding."
+overloads = "An `@overload` set exists only where the return type genuinely depends on an argument's literal type; otherwise one annotated signature."
+
+# ============================================================
+# THE SHAPES
+# ============================================================
+
+[shapes]
+ports = "A port in application/ports/ is a `Protocol` (not an abstract base class: no inheritance, no registration). `@runtime_checkable` only where an `isinstance` check is genuinely needed — normally it is not."
+models = "An application model is `@dataclass(frozen=True, slots=True)`: immutable, comparable, cheap. It holds NewTypes, enums and other frozen dataclasses, never a live client, a lock or a buffer."
+ids = "Every identifier is a NewType over its wire type: `MediaSessionId = NewType(\"MediaSessionId\", str)`, `CallSessionId`, `CorrelationId`. A bare `str` in a signature where an id belongs is a finding."
+schemas = "A pydantic model in api/schemas/ is frozen where it leaves the process (`model_config = ConfigDict(frozen=True, extra=\"forbid\")`), and a field the worker does not understand is rejected rather than ignored."
+results = "A port returns a value or raises a typed error (error-handling/errors.toml). It does not return `None` to mean failure, and it does not return a `tuple[bool, str]`."
+async_types = "An async port method is `async def ... -> T`; a helper that returns a coroutine is annotated `Coroutine[object, object, T]` only where it must be. No `Awaitable` in a public signature where a plain `async def` says it better."
+
+# ============================================================
+# ENFORCEMENT
+# ============================================================
+
+[enforcement]
+scan = """
+1. Run mypy in strict mode over workers/{worker_package}/src and workers/{worker_package}/tests (the fan-out recipe
+   does this). Every reported error is a finding; a suppressed error without a code and a reason is
+   a finding of its own.
+2. Grep for a function or method definition without a return annotation, and for a parameter without
+   one, outside a lambda.
+3. Grep for `Any`, `cast(`, `# type: ignore` and count them; each must sit at a declared seam with a
+   comment.
+4. Grep for an id passed as a bare `str`, a dict passed across a layer boundary, and a mutable
+   default argument.
+5. Grep for an abstract base class used as a port (`ABC`, `abstractmethod`) — a Protocol is the
+   shape here.
+6. Report file:line for each finding.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Could mypy strict prove this module's shapes without a suppression?"
+check = """
+✅ def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]: ...
+✅ class MediaTransportPort(Protocol): — the application's dependency shape
+✅ @dataclass(frozen=True, slots=True) class MediaSession: ...
+✅ MediaSessionId = NewType("MediaSessionId", str)
+✅ def sessions(self) -> Mapping[MediaSessionId, MediaSession]: ...
+✅ class MediaSessionState(StrEnum): LIVE = "live"
+❌ def start(self, request): — no annotations
+❌ def segments(self) -> list: — an unparameterised container
+❌ a raw dict[str, object] passed from the api schema to the service
+❌ def stop(self, session_id: str) -> None: — a bare str where MediaSessionId belongs
+❌ class MediaTransportPort(ABC): ... — an ABC where a Protocol is the shape
+❌ `# type: ignore` with no code and no reason
+❌ return None on failure instead of raising the typed error
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+correct = '''
+# application/sessions/media_session.py — a frozen shape, named ids
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Final, NewType, Protocol
+
+MediaSessionId = NewType("MediaSessionId", str)
+CallSessionId = NewType("CallSessionId", str)
+CorrelationId = NewType("CorrelationId", str)
+
+MAX_CONCURRENT_SEGMENTS: Final[int] = 64
+
+
+class MediaSessionState(StrEnum):
+    """The closed set of media-session states."""
+
+    STARTING = "starting"
+    LIVE = "live"
+    STOPPING = "stopping"
+    CLOSED = "closed"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptSegment:
+    """One transcript segment, ordered by its step index."""
+
+    step_index: int
+    text: str
+    is_final: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MediaSession:
+    """One live media session for one call session."""
+
+    media_session_id: MediaSessionId
+    call_id: CallSessionId
+    correlation_id: CorrelationId
+    language: str
+    state: MediaSessionState
+    started_at_ms: int
+    ended_at_ms: int | None = None
+
+
+# application/ports/media_transport_port.py — structural, not inherited; this is the one shape
+class MediaTransportPort(Protocol):
+    """The media-transport capability the session service needs."""
+
+    async def attach(self, *, session_id: MediaSessionId, stream_url: str) -> None:
+        """Attach one media leg for a session."""
+        ...
+
+    async def detach(self, *, session_id: MediaSessionId) -> None:
+        """Detach the media leg attached for a session."""
+        ...
+
+
+# a declared JSON boundary: narrow from object instead of explicit Any
+def _decode_provider_body(raw: bytes) -> dict[str, object]:
+    payload: object = json.loads(raw)
+    if not isinstance(payload, dict):
+        msg = "the provider body is not an object"
+        raise ValueError(msg)
+    return {str(key): value for key, value in payload.items()}
+'''
+incorrect = '''
+❌ unannotated, unparameterised, mutable defaults and a string where an id belongs
+def start(request, retries=[]):
+    ...
+
+def segments(self) -> list:
+    return list(self._segments)
+
+def stop(self, session_id: str) -> None:      # MediaSessionId lost, and the two ids can be swapped
+    ...
+
+❌ an ABC port and a suppressed mismatch with no reason
+class MediaTransportPort(ABC):
+    @abstractmethod
+    async def attach(self, session_id, stream_url): ...
+
+result = cast(TranscriptSegment, raw)  # type: ignore
+'''
+
+[cross_cutting]
+inherit_from = [
+  "../naming/naming.toml",
+  "../layer-dependencies.toml",
+  "../error-handling/errors.toml",
+]
+must_read = [
+  "../build/tooling.toml",
+  "../../api/_api_layer_rules.toml",
+  "../../../../_cross_target/design-rules/contracts/shared-vocabularies.toml",
+]

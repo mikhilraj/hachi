@@ -1,0 +1,985 @@
+[metadata]
+rule_id = "repository-pattern"
+category = "patterns"
+description = "Repository pattern implementation in Clean Architecture with DDD"
+
+[core_principles]
+one_repo_per_aggregate = "One repository per AGGREGATE ROOT only, not per entity or value object"
+interface_in_domain = "Repository trait defined in domain layer: crates/{module}/domain/src/interfaces/repositories/{aggregate}_repository.rs"
+implementation_in_infrastructure = "Repository implementation in infrastructure layer: crates/{module}/infrastructure/src/repositories/"
+collection_metaphor = "Repository acts like an in-memory collection of aggregates"
+port_error = "Every repository method returns Result<T, RepositoryError>; RepositoryError { NotFound { resource }, Conflict, Unavailable } is domain-owned and technical-free (crates/{module}/domain/src/errors/repository_error.rs). NotFound carries the NotFoundResource (Loan, Approval, Receipt) whose registry not-found code presentation answers"
+save_by_reference = "save takes the aggregate by reference: fn save(&self, owner: UserId, loan: &Loan)"
+ownership = "L-138: every repository read or write of a user-owned row (a loan, an approval, a recording, any row a user owns) takes the principal's UserId and filters by it in the repository query. A row the caller does not own matches no row and is RepositoryError::NotFound { resource: NotFoundResource::Loan }, never Forbidden, so presentation answers that resource's not-found code (404). Only an unauthenticated lookup (a login by phone hash) has no principal"
+rpitit_async = "Async methods use RPITIT: fn m(&self, ..) -> impl Future<Output = Result<T, RepositoryError>> + Send. No async-trait crate."
+
+[repository_responsibilities]
+
+what_repository_does = """
+✅ Save aggregate to persistence (save(&Aggregate): insert or update)
+✅ Load aggregate from persistence
+✅ Find aggregates by ID
+✅ Find aggregates by criteria
+✅ Delete aggregates
+✅ Manage aggregate lifecycle (add, update, remove)
+✅ Map storage failures to RepositoryError (NotFound, Conflict, Unavailable)
+"""
+
+what_repository_does_not = """
+❌ Enforce business rules (that's aggregate's job)
+❌ Create aggregates (use factory or aggregate constructor)
+❌ Validate aggregates (aggregate validates itself)
+❌ Publish domain events (aggregate raises events, handler publishes)
+❌ Join across aggregates (load each aggregate separately)
+❌ Return partial aggregates (always load full aggregate)
+❌ Return technical errors (sqlx::Error, redis errors) or technical text
+"""
+
+[repository_error]
+
+domain_port_error = """
+// crates/lending/domain/src/errors/repository_error.rs
+/// Why a repository call failed, in terms the domain and application understand.
+/// The kind of resource the lookup did not find; presentation maps it to that resource's code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFoundResource {
+    /// A loan.
+    Loan,
+    /// An approval.
+    Approval,
+    /// A receipt.
+    Receipt,
+    /// A reading note.
+    ReadingNote,
+    /// A circulation plan.
+    Plan,
+    /// A step inside a circulation plan.
+    Step,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    /// The requested aggregate does not exist
+    #[error("record not found")]
+    NotFound { resource: NotFoundResource },
+
+    /// Optimistic-concurrency or uniqueness conflict
+    #[error("record was changed or already exists")]
+    Conflict,
+
+    /// Storage could not be reached or failed; detail was logged by infrastructure
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+
+// crates/lending/domain/src/errors/mod.rs
+pub mod repository_error;
+pub use repository_error::{NotFoundResource, RepositoryError};
+
+✅ One RepositoryError per module, owned by the module's domain crate
+✅ No String payloads, no technical variants
+✅ Application wraps it: #[error("loan storage failed")] Repository(#[from] RepositoryError)
+"""
+
+[repository_interface]
+
+domain_layer_trait = """
+// crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+use std::future::Future;
+
+use shared_kernel_domain::UserId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::Loan;
+use crate::models::types::enums::LoanStatus;
+use crate::models::types::identifiers::LoanId;
+
+pub trait LoanRepository: Send + Sync {
+    /// Save a new loan or update an existing one owned by `owner` (L-138)
+    fn save(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Find one owner's loan by ID
+    fn find_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+
+    /// Get one owner's loan by ID (RepositoryError::NotFound { resource: NotFoundResource::Loan }
+    /// if absent or not owned)
+    fn get_by_id(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<Loan, RepositoryError>> + Send;
+
+    /// Find one owner's loans
+    fn find_by_account(
+        &self,
+        owner: UserId,
+    ) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+    /// Find one owner's loans by status
+    fn find_by_status(
+        &self,
+        owner: UserId,
+        status: LoanStatus,
+    ) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+    /// One keyset page of the owner's loans in id order, after the previous page's last id
+    fn list(
+        &self,
+        owner: UserId,
+        after: Option<LoanId>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+    /// Delete one owner's loan
+    fn delete(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Check whether one owner's loan exists
+    fn exists(
+        &self,
+        owner: UserId,
+        id: LoanId,
+    ) -> impl Future<Output = Result<bool, RepositoryError>> + Send;
+}
+
+✅ Trait in crates/{module}/domain/src/interfaces/repositories/
+✅ RPITIT async methods (+ Send), no async-trait
+✅ Returns Result<T, RepositoryError>
+✅ Works with domain types only (LoanId, not Uuid)
+✅ Every read or write takes the principal's UserId and filters by it (L-138)
+✅ A row the caller does not own is NotFound, never Forbidden
+✅ save(&Loan) - repository never takes ownership of the aggregate
+✅ Send + Sync for thread safety
+"""
+
+append_only = "A ledger repository (an append-only record such as ApprovalRecord or TopUpLedgerRecord) persists with append(&{Record}) beside its reads, declares no update or delete and need not offer save(&{Aggregate}); its rows carry opaque ids, Money, kinds, decisions (ApprovalDecision) and timestamps only (never personal text), its table has a BEFORE UPDATE OR DELETE trigger that raises, and the runtime role has INSERT/SELECT only (the migrate role owns the schema); no hash chain (domain/interfaces/repositories.toml and infrastructure/repositories.toml append_only)"
+
+[repository_implementation]
+
+infrastructure_layer_impl = """
+// crates/lending/infrastructure/src/models/persistence/loan_persistence_model.rs
+// The loans row (the root) and the loan_lines rows (its items, in order); money in integer minor
+// units beside its ISO 4217 currency code, time in unix milliseconds. FromRow is written by hand
+// (the derive names ::sqlx::).
+use shared_id_infrastructure::Uuid;
+use shared_persistence_infrastructure::sqlx::{self, FromRow, Row, postgres::PgRow};
+
+pub struct LoanPersistenceModel {
+    pub id: Uuid,
+    pub account_id: Uuid,
+    pub kind: String,
+    pub title: String,
+    pub note: Option<String>,
+    pub status: String,
+    pub cancellation_reason: Option<String>,
+    pub version: i64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl<'r> FromRow<'r, PgRow> for LoanPersistenceModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            account_id: row.try_get("account_id")?,
+            kind: row.try_get("kind")?,
+            title: row.try_get("title")?,
+            note: row.try_get("note")?,
+            status: row.try_get("status")?,
+            cancellation_reason: row.try_get("cancellation_reason")?,
+            version: row.try_get("version")?,
+            created_at_ms: row.try_get("created_at_ms")?,
+            updated_at_ms: row.try_get("updated_at_ms")?,
+        })
+    }
+}
+
+pub struct LoanLineModel {
+    pub id: Uuid,
+    pub book_id: Uuid,
+    pub copies: i64,
+    pub fine_amount_minor: i64,
+    pub fine_currency: String,
+}
+
+impl<'r> FromRow<'r, PgRow> for LoanLineModel {
+    fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            book_id: row.try_get("book_id")?,
+            copies: row.try_get("copies")?,
+            fine_amount_minor: row.try_get("fine_amount_minor")?,
+            fine_currency: row.try_get("fine_currency")?,
+        })
+    }
+}
+
+// crates/lending/infrastructure/src/repositories/postgres_loan_repository.rs
+use lending_domain::errors::{NotFoundResource, RepositoryError};
+use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::entities::LoanItem;
+use lending_domain::models::types::enums::LoanStatus;
+use lending_domain::models::types::identifiers::LoanId;
+use shared_id_infrastructure::Uuid;
+use shared_kernel_domain::UserId;
+use shared_observability_infrastructure::tracing;
+use shared_persistence_infrastructure::sqlx::{self, PgPool, Postgres, Transaction};
+
+use crate::constants::LOG_LOAN_REPOSITORY_FAILURE;
+use crate::models::persistence::{LoanLineModel, LoanPersistenceModel};
+use crate::services::factories::LoanPersistenceFactory;
+
+pub struct PostgresLoanRepository {
+    pool: PgPool,
+}
+
+impl PostgresLoanRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// The single place where sqlx errors become the port error. Only the operation and the mapped
+/// kind are logged (infrastructure/repositories.toml converts_errors): the driver's error text,
+/// which can carry database-provided values, is never a log field and never stored.
+fn map_sqlx_error(operation: &'static str, error: sqlx::Error) -> RepositoryError {
+    let mapped = match &error {
+        sqlx::Error::RowNotFound => RepositoryError::NotFound {
+            resource: NotFoundResource::Loan,
+        },
+        sqlx::Error::Database(db) if db.is_unique_violation() => RepositoryError::Conflict,
+        _ => RepositoryError::Unavailable,
+    };
+    tracing::error!(operation, error_kind = ?mapped, "{}", LOG_LOAN_REPOSITORY_FAILURE);
+    mapped
+}
+
+fn db_id(bytes: &[u8; 16]) -> Uuid {
+    shared_id_infrastructure::to_uuid(*bytes)
+}
+
+impl LoanRepository for PostgresLoanRepository {
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+        let model = LoanPersistenceFactory::to_persistence(owner, loan)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| map_sqlx_error("save_begin", error))?;
+
+        if model.version == 0 {
+            // A new aggregate is inserted, and only a new one: an id that exists already is a
+            // unique violation, mapped to Conflict
+            sqlx::query(
+                "INSERT INTO loans (id, account_id, kind, title, note, status, cancellation_reason,
+                                    version, created_at_ms, updated_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            )
+            .bind(model.id)
+            .bind(model.account_id)
+            .bind(&model.kind)
+            .bind(&model.title)
+            .bind(&model.note)
+            .bind(&model.status)
+            .bind(&model.cancellation_reason)
+            .bind(model.version)
+            .bind(model.created_at_ms)
+            .bind(model.updated_at_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_sqlx_error("save_insert", error))?;
+        } else {
+            // An existing aggregate is only updated, where the owner holds it at the version the
+            // caller loaded (L-138): a deleted, foreign or stale row matches no row, so a stale
+            // save never recreates a deleted loan
+            let rows = sqlx::query(
+                "UPDATE loans SET title = $3, note = $4, status = $5, cancellation_reason = $6,
+                                  version = $7, updated_at_ms = $8
+                 WHERE id = $1 AND account_id = $2 AND version = $9",
+            )
+            .bind(model.id)
+            .bind(model.account_id)
+            .bind(&model.title)
+            .bind(&model.note)
+            .bind(&model.status)
+            .bind(&model.cancellation_reason)
+            .bind(model.version)
+            .bind(model.updated_at_ms)
+            .bind(model.version - 1) // version > 0 on this branch, so no overflow
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_sqlx_error("save_update", error))?
+            .rows_affected();
+
+            if rows == 0 {
+                // Nothing was written: answer before any child row is touched (the dropped
+                // transaction rolls back); absent and not-owned are the same 404 (L-138)
+                let owned: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM loans WHERE id = $1 AND account_id = $2)",
+                )
+                .bind(model.id)
+                .bind(model.account_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| map_sqlx_error("save_owner_check", error))?;
+                return Err(if owned {
+                    RepositoryError::Conflict
+                } else {
+                    RepositoryError::NotFound {
+                        resource: NotFoundResource::Loan,
+                    }
+                });
+            }
+        }
+
+        // The children are written only once the root row was inserted or updated
+        Self::save_loan_lines(&mut tx, model.id, loan.items()).await?;
+
+        tx.commit()
+            .await
+            .map_err(|error| map_sqlx_error("save_commit", error))?;
+        Ok(())
+    }
+
+    async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError> {
+        // The root and its lines come from one snapshot, never from two committed versions
+        let mut tx = Self::read_snapshot(&self.pool, "find_by_id").await?;
+        let row: Option<LoanPersistenceModel> = sqlx::query_as(
+            "SELECT id, account_id, kind, title, note, status, cancellation_reason, version,
+                    created_at_ms, updated_at_ms
+             FROM loans WHERE id = $1 AND account_id = $2",
+        )
+        .bind(db_id(id.as_bytes()))
+        .bind(db_id(owner.as_bytes()))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| map_sqlx_error("find_by_id", error))?;
+
+        let loan = match row {
+            None => None,
+            Some(model) => Some(Self::reconstitute(&mut tx, model).await?),
+        };
+        Self::end_snapshot(tx, "find_by_id").await?;
+        Ok(loan)
+    }
+
+    async fn get_by_id(&self, owner: UserId, id: LoanId) -> Result<Loan, RepositoryError> {
+        self.find_by_id(owner, id)
+            .await?
+            .ok_or(RepositoryError::NotFound {
+                resource: NotFoundResource::Loan,
+            })
+    }
+
+    async fn find_by_account(&self, owner: UserId) -> Result<Vec<Loan>, RepositoryError> {
+        let mut tx = Self::read_snapshot(&self.pool, "find_by_account").await?;
+        let rows: Vec<LoanPersistenceModel> = sqlx::query_as(
+            "SELECT id, account_id, kind, title, note, status, cancellation_reason, version,
+                    created_at_ms, updated_at_ms
+             FROM loans WHERE account_id = $1 ORDER BY id",
+        )
+        .bind(db_id(owner.as_bytes()))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| map_sqlx_error("find_by_account", error))?;
+
+        let loans = Self::reconstitute_all(&mut tx, rows).await?;
+        Self::end_snapshot(tx, "find_by_account").await?;
+        Ok(loans)
+    }
+
+    async fn find_by_status(
+        &self,
+        owner: UserId,
+        status: LoanStatus,
+    ) -> Result<Vec<Loan>, RepositoryError> {
+        // Same shape as find_by_account, narrowed to one status inside the owner's rows
+        let mut tx = Self::read_snapshot(&self.pool, "find_by_status").await?;
+        let rows: Vec<LoanPersistenceModel> = sqlx::query_as(
+            "SELECT id, account_id, kind, title, note, status, cancellation_reason, version,
+                    created_at_ms, updated_at_ms
+             FROM loans WHERE account_id = $1 AND status = $2 ORDER BY id",
+        )
+        .bind(db_id(owner.as_bytes()))
+        .bind(status.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| map_sqlx_error("find_by_status", error))?;
+
+        let loans = Self::reconstitute_all(&mut tx, rows).await?;
+        Self::end_snapshot(tx, "find_by_status").await?;
+        Ok(loans)
+    }
+
+    async fn list(
+        &self,
+        owner: UserId,
+        after: Option<LoanId>,
+        limit: usize,
+    ) -> Result<Vec<Loan>, RepositoryError> {
+        // One keyset page of the owner's loans in id order, after the previous page's last id;
+        // the page and every line of it come from one snapshot
+        let mut tx = Self::read_snapshot(&self.pool, "list").await?;
+        let rows: Vec<LoanPersistenceModel> = sqlx::query_as(
+            "SELECT id, account_id, kind, title, note, status, cancellation_reason, version,
+                    created_at_ms, updated_at_ms
+             FROM loans WHERE account_id = $1 AND ($2::uuid IS NULL OR id > $2)
+             ORDER BY id LIMIT $3",
+        )
+        .bind(db_id(owner.as_bytes()))
+        .bind(after.map(|id| db_id(id.as_bytes())))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| map_sqlx_error("list", error))?;
+
+        let loans = Self::reconstitute_all(&mut tx, rows).await?;
+        Self::end_snapshot(tx, "list").await?;
+        Ok(loans)
+    }
+
+    async fn delete(&self, owner: UserId, id: LoanId) -> Result<(), RepositoryError> {
+        // loan_lines.loan_id cascades, so the items leave with their root
+        let rows_affected = sqlx::query("DELETE FROM loans WHERE id = $1 AND account_id = $2")
+            .bind(db_id(id.as_bytes()))
+            .bind(db_id(owner.as_bytes()))
+            .execute(&self.pool)
+            .await
+            .map_err(|error| map_sqlx_error("delete", error))?
+            .rows_affected();
+
+        // Absent and not-owned are the same answer: 404, never 403 (L-138)
+        if rows_affected == 0 {
+            return Err(RepositoryError::NotFound {
+                resource: NotFoundResource::Loan,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn exists(&self, owner: UserId, id: LoanId) -> Result<bool, RepositoryError> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM loans WHERE id = $1 AND account_id = $2)")
+            .bind(db_id(id.as_bytes()))
+            .bind(db_id(owner.as_bytes()))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| map_sqlx_error("exists", error))
+    }
+}
+
+impl PostgresLoanRepository {
+    /// Opens the one snapshot a read runs in: REPEATABLE READ, READ ONLY. Its first statement
+    /// fixes the snapshot, so the root rows and every line read after them see the same committed
+    /// state, and a save committed in between is seen whole or not at all.
+    async fn read_snapshot(
+        pool: &PgPool,
+        operation: &'static str,
+    ) -> Result<Transaction<'static, Postgres>, RepositoryError> {
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|error| map_sqlx_error(operation, error))?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_sqlx_error(operation, error))?;
+        Ok(tx)
+    }
+
+    /// Ends a read snapshot; it wrote nothing, so the commit only releases it.
+    async fn end_snapshot(
+        tx: Transaction<'static, Postgres>,
+        operation: &'static str,
+    ) -> Result<(), RepositoryError> {
+        tx.commit()
+            .await
+            .map_err(|error| map_sqlx_error(operation, error))
+    }
+
+    /// Replaces the loan's lines inside the save transaction, in the aggregate's order, each
+    /// fine with its own currency code.
+    async fn save_loan_lines(
+        tx: &mut Transaction<'_, Postgres>,
+        loan_id: Uuid,
+        lines: &[LoanItem],
+    ) -> Result<(), RepositoryError> {
+        sqlx::query("DELETE FROM loan_lines WHERE loan_id = $1")
+            .bind(loan_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| map_sqlx_error("save_lines_delete", error))?;
+
+        for (position, line) in lines.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO loan_lines (id, loan_id, position, book_id, copies,
+                                         fine_amount_minor, fine_currency)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(db_id(line.id().as_bytes()))
+            .bind(loan_id)
+            .bind(i64::try_from(position).unwrap_or(i64::MAX))
+            .bind(db_id(line.book_id().as_bytes()))
+            .bind(i64::from(line.copies().value()))
+            .bind(line.fine_amount().minor_units())
+            .bind(line.fine_amount().currency().as_str())
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| map_sqlx_error("save_lines_insert", error))?;
+        }
+
+        Ok(())
+    }
+
+    /// Loads the loan's lines in their stored order, inside the caller's snapshot, and rebuilds
+    /// each as a typed LoanItem.
+    async fn load_loan_lines(
+        tx: &mut Transaction<'_, Postgres>,
+        loan_id: Uuid,
+    ) -> Result<Vec<LoanItem>, RepositoryError> {
+        let rows: Vec<LoanLineModel> = sqlx::query_as(
+            "SELECT id, book_id, copies, fine_amount_minor, fine_currency
+             FROM loan_lines WHERE loan_id = $1 ORDER BY position",
+        )
+        .bind(loan_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|error| map_sqlx_error("load_loan_lines", error))?;
+
+        // A row the domain cannot read is logged by the factory and reported as Unavailable
+        rows.into_iter()
+            .map(LoanPersistenceFactory::item_from_persistence)
+            .collect()
+    }
+
+    /// One complete aggregate: the root row plus its lines from the same snapshot, never a
+    /// partial loan.
+    async fn reconstitute(
+        tx: &mut Transaction<'_, Postgres>,
+        model: LoanPersistenceModel,
+    ) -> Result<Loan, RepositoryError> {
+        let lines = Self::load_loan_lines(tx, model.id).await?;
+        LoanPersistenceFactory::from_persistence(model, lines)
+    }
+
+    async fn reconstitute_all(
+        tx: &mut Transaction<'_, Postgres>,
+        rows: Vec<LoanPersistenceModel>,
+    ) -> Result<Vec<Loan>, RepositoryError> {
+        let mut loans = Vec::with_capacity(rows.len());
+        for model in rows {
+            loans.push(Self::reconstitute(tx, model).await?);
+        }
+        Ok(loans)
+    }
+}
+
+✅ Implementation in crates/{module}/infrastructure/src/repositories/
+✅ sqlx reached only through its owner crate (shared_persistence_infrastructure), uuid through shared_id_infrastructure
+✅ One map_sqlx_error(operation, error) logging only the operation and the mapped kind
+✅ save inserts only a new aggregate (version 0); an existing one is an owner- and version-filtered UPDATE that answers NotFound or Conflict before any child row is written
+✅ Uses persistence factory for transformation, rows into typed aggregates and entities
+✅ Saves aggregate as a unit in one transaction (including entities)
+✅ Loads aggregate as a unit (including entities): every read path, find_by_status and list
+included, reads the root and its lines in one REPEATABLE READ, READ ONLY snapshot
+✅ Stores each line's fine with its own currency code and the note and cancellation reason
+"""
+
+[query_patterns]
+
+find_vs_get = """
+// find_* methods return Option; the owner is the principal's UserId (L-138)
+fn find_by_id(
+    &self,
+    owner: UserId,
+    id: LoanId,
+) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
+
+// get_* methods return RepositoryError::NotFound { resource: NotFoundResource::Loan } if absent or
+// not owned
+fn get_by_id(
+    &self,
+    owner: UserId,
+    id: LoanId,
+) -> impl Future<Output = Result<Loan, RepositoryError>> + Send;
+
+Use find_* when absence is valid
+Use get_* when absence is an error condition
+"""
+
+query_methods = """
+// Query by single criterion
+fn find_by_account(
+    &self,
+    owner: UserId,
+) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+// Query by multiple criteria (use specification pattern for complex queries)
+fn find_by_spec(
+    &self,
+    owner: UserId,
+    spec: &LoanSpecification,
+) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+// Cursor pagination: after_id is the wire PageQueryDto.cursor decoded by the application,
+// and page_size is its page_size after the MAX_PAGE_SIZE check (never OFFSET)
+fn find_all_paginated(
+    &self,
+    owner: UserId,
+    after_id: Option<LoanId>,
+    page_size: u32,
+) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
+
+// Count queries
+fn count_by_status(
+    &self,
+    owner: UserId,
+    status: LoanStatus,
+) -> impl Future<Output = Result<u64, RepositoryError>> + Send;
+"""
+
+specification_pattern = """
+// For complex queries, use specification pattern
+
+// crates/lending/domain/src/specifications/loan_specification.rs
+use shared_kernel_domain::{Money, Timestamp, UserId};
+
+use crate::models::types::enums::LoanStatus;
+
+pub struct LoanSpecification {
+    account_id: Option<UserId>,
+    status: Option<LoanStatus>,
+    min_total: Option<Money>,
+    placed_between: Option<(Timestamp, Timestamp)>,
+}
+
+impl LoanSpecification {
+    pub fn new() -> Self {
+        Self {
+            account_id: None,
+            status: None,
+            min_total: None,
+            placed_between: None,
+        }
+    }
+
+    pub fn with_account(mut self, account_id: UserId) -> Self {
+        self.account_id = Some(account_id);
+        self
+    }
+
+    pub fn with_status(mut self, status: LoanStatus) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    pub fn account_id(&self) -> Option<UserId> {
+        self.account_id
+    }
+
+    pub fn status(&self) -> Option<LoanStatus> {
+        self.status
+    }
+}
+
+// crates/lending/infrastructure/src/repositories/loan_repository.rs
+// Repository method (infrastructure) - always bind values, never format them into SQL
+use shared_persistence_infrastructure::sqlx;  // sqlx only through its owner crate
+
+async fn find_by_spec(
+    &self,
+    owner: UserId,
+    spec: &LoanSpecification,
+) -> Result<Vec<Loan>, RepositoryError> {
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id, account_id, status, version, created_at_ms FROM loans WHERE account_id = ",
+    );
+    query.push_bind(db_id(owner.as_bytes()));
+
+    if let Some(status) = spec.status() {
+        query.push(" AND status = ").push_bind(status_to_db(status));
+    }
+
+    // Execute query, map rows, .map_err(map_sqlx_error)...
+}
+"""
+
+[aggregate_consistency]
+
+saving_aggregate_as_unit = """
+When saving an aggregate:
+1. Save aggregate root
+2. Save all entities within aggregate
+3. Save all value objects within aggregate
+4. All in same transaction
+
+async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+    let mut tx = self.pool.begin().await.map_err(|error| map_sqlx_error("save_begin", error))?;
+
+    // 1. Save aggregate root (owner-scoped, L-138): insert a new one, update an existing one
+    let loan_id = Self::save_loan_root(&mut tx, owner, loan).await?;
+
+    // 2. Save entities (loan lines), only after the root was written
+    Self::save_loan_lines(&mut tx, loan_id, loan.items()).await?;
+
+    // 3. Commit transaction
+    tx.commit().await.map_err(|error| map_sqlx_error("save_commit", error))?;
+
+    Ok(())
+}
+
+✅ Aggregate consistency maintained
+✅ All-or-nothing save
+"""
+
+loading_aggregate_as_unit = """
+When loading an aggregate:
+1. Load aggregate root
+2. Load all entities within aggregate
+3. Reconstitute complete aggregate
+4. Return fully-formed aggregate (never partial)
+
+async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError> {
+    // 1. Load root (filtered by owner in the query, L-138)
+    let Some(loan_row) = self.load_loan_root(owner, id).await? else {
+        return Ok(None);
+    };
+
+    // 2. Load entities
+    let lines = self.load_loan_lines(loan_row.id).await?;
+
+    // 3. Reconstitute aggregate
+    let loan = LoanPersistenceFactory::from_persistence(loan_row, lines)?;
+
+    Ok(Some(loan))
+}
+
+✅ Always return complete aggregate
+❌ Never return aggregate without its entities
+"""
+
+[cross_aggregate_references]
+
+reference_by_id_only = """
+Aggregates reference other aggregates by ID only, not by object reference
+
+❌ WRONG:
+pub struct Loan {
+    user: Account,  // ❌ Don't embed aggregate
+}
+
+✅ CORRECT:
+pub struct Loan {
+    account_id: UserId,  // ✅ Reference by ID
+}
+
+// If you need two aggregates from the SAME module (L-138 owner-scoped reads):
+let loan = loan_repo.get_by_id(owner, loan_id).await?;
+let hold = hold_repo.get_by_id(owner, loan.hold_id()).await?;
+
+✅ Load aggregates separately
+✅ Each aggregate maintains its own consistency
+"""
+
+no_joins_across_aggregates = """
+❌ Don't join across aggregates in repository
+
+async fn get_loan_with_hold(
+    &self,
+    owner: UserId,
+    id: LoanId,
+) -> Result<(Loan, Hold), RepositoryError> {
+    // ❌ Don't do this
+    sqlx::query("SELECT o.*, h.* FROM loans o JOIN holds h ON o.hold_id = h.id WHERE o.id = $1 AND o.account_id = $2")
+        .bind(db_id(id.as_bytes()))
+        .bind(db_id(owner.as_bytes()))
+    // ...
+}
+
+✅ Load same-module aggregates separately in application layer (or query a shared read model across bounded contexts)
+
+// crates/lending/application/src/orchestration/handlers/get_loan_handler.rs
+let loan = self.loan_repo.get_by_id(owner, loan_id).await?;
+let hold = self.hold_repo.get_by_id(owner, loan.hold_id()).await?;
+
+// Combine in DTO
+LoanDetailsDto::from_domain(&loan, &hold)
+"""
+
+[unit_of_work_pattern]
+
+transaction_management = """
+For operations spanning multiple aggregates, use a Unit of Work.
+The CONTRACT is a domain technical contract; the IMPLEMENTATION (the only code
+that sees transactions) is infrastructure. Application code never names sqlx.
+
+// crates/lending/domain/src/interfaces/technical_contracts/unit_of_work.rs
+use std::future::Future;
+
+use shared_kernel_domain::UserId;
+
+use crate::errors::RepositoryError;
+use crate::models::aggregates::{Loan, Hold};
+
+pub trait UnitOfWork: Send + Sync {
+    /// Persist both aggregates atomically (all or nothing, owner-scoped per L-138)
+    fn save_loan_and_hold(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+        hold: &Hold,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+}
+
+// crates/lending/infrastructure/src/repositories/pg_unit_of_work.rs
+use shared_persistence_infrastructure::sqlx::PgPool;
+
+pub struct PgUnitOfWork {
+    pool: PgPool,
+}
+
+impl UnitOfWork for PgUnitOfWork {
+    async fn save_loan_and_hold(
+        &self,
+        owner: UserId,
+        loan: &Loan,
+        hold: &Hold,
+    ) -> Result<(), RepositoryError> {
+        let mut tx = self.pool.begin().await.map_err(|error| map_sqlx_error("uow_begin", error))?;
+        PostgresLoanRepository::save_in(&mut tx, owner, loan).await?;
+        HoldRepositoryImpl::save_in(&mut tx, owner, hold).await?;
+        tx.commit().await.map_err(|error| map_sqlx_error("uow_commit", error))?;
+        Ok(())
+    }
+}
+
+// Usage in handler (generic over U: UnitOfWork):
+self.unit_of_work.save_loan_and_hold(cmd.owner_id, &loan, &hold).await?;
+"""
+
+[testing_repositories]
+
+in_memory_implementation = """
+// For testing, create an in-memory implementation (std only)
+
+use lending_domain::errors::NotFoundResource;
+
+#[cfg(test)]
+pub struct InMemoryLoanRepository {
+    loans: std::sync::Mutex<std::collections::HashMap<LoanId, Loan>>,
+}
+
+#[cfg(test)]
+impl LoanRepository for InMemoryLoanRepository {
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+        let mut loans = self.loans.lock().map_err(|_| RepositoryError::Unavailable)?;
+        if loan.user_id() != owner {
+            return Err(RepositoryError::NotFound { resource: NotFoundResource::Loan });
+        }
+        loans.insert(loan.id(), loan.clone());
+        Ok(())
+    }
+
+    async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError> {
+        let loans = self.loans.lock().map_err(|_| RepositoryError::Unavailable)?;
+        Ok(loans.get(&id).filter(|loan| loan.user_id() == owner).cloned())
+    }
+
+    // ... implement other methods
+}
+
+✅ Fast tests (no database)
+✅ Same interface as real repository
+✅ Test business logic without infrastructure
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Repository per entity (not per aggregate)
+
+pub trait LoanItemRepository { }  // ❌ NO!
+
+✅ Only repository for aggregate root:
+pub trait LoanRepository { }  // ✅ YES - Loan is aggregate root
+// LoanItem is saved/loaded via LoanRepository
+"""
+
+anti_pattern_2 = """
+❌ Repository returning DTOs instead of domain objects
+
+fn find_by_id(&self, id: LoanId) -> impl Future<Output = Result<LoanDto, RepositoryError>> + Send;  // ❌ NO!
+
+✅ Repository returns domain objects:
+fn find_by_id(&self, owner: UserId, id: LoanId) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;  // ✅ YES
+"""
+
+anti_pattern_3 = """
+❌ Repository with business logic
+
+impl LoanRepository for LoanRepositoryImpl {
+    async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
+        // ❌ Don't validate here - aggregate validates itself
+        if loan.lines().is_empty() {
+            return Err(RepositoryError::Conflict);
+        }
+
+        // ...
+    }
+}
+
+✅ Repository just persists, aggregate validates
+"""
+
+anti_pattern_4 = """
+❌ Generic repository (one size fits all)
+
+pub trait Repository<T> {
+    fn save(&self, entity: &T) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+    fn find(&self, id: [u8; 16]) -> impl Future<Output = Result<Option<T>, RepositoryError>> + Send;
+}
+
+✅ Specific repository per aggregate with domain-specific queries
+"""
+
+anti_pattern_5 = """
+❌ Technical or aggregate errors on the port
+
+pub trait LoanRepository: Send + Sync {
+    fn save(&self, loan: Loan) -> impl Future<Output = Result<(), sqlx::Error>> + Send;       // ❌ technical type, takes ownership
+    fn get(&self, id: LoanId) -> impl Future<Output = Result<Loan, LoanError>> + Send;       // ❌ business error for storage
+}
+
+.map_err(|e| DomainError::Infrastructure(e.to_string()))   // ❌ technical text in a domain error
+
+✅ RepositoryError { NotFound { resource }, Conflict, Unavailable } + save(&Loan)
+"""
+
+[quick_checklist]
+checklist = """
+When implementing a repository:
+□ One repository per aggregate root only?
+□ Trait in crates/{module}/domain/src/interfaces/repositories/?
+□ Implementation in crates/{module}/infrastructure/src/repositories/?
+□ Methods return Result<T, RepositoryError> (domain-owned, technical-free)?
+□ save(&Aggregate) takes the aggregate by reference?
+□ RPITIT async methods with + Send (no async-trait)?
+□ Storage errors mapped in one place, detail logged via shared_observability_infrastructure?
+□ sqlx/uuid reached only through shared_persistence_infrastructure/shared_id_infrastructure?
+□ Returns domain types (not DTOs or persistence models)?
+□ Saves/loads aggregate as a complete unit (transaction)?
+□ No business logic in repository?
+□ Cross-aggregate references by ID only?
+"""

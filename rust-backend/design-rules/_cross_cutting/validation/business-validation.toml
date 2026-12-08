@@ -1,0 +1,697 @@
+[metadata]
+rule_id = "business-validation"
+category = "validation"
+description = "Business rule validation in domain layer"
+
+[core_principles]
+invariants_in_domain = "Business rules and invariants enforced in domain layer"
+domain_validates_itself = "Aggregates validate their own business rules"
+fail_on_invariant_violation = "Return error if business rule violated"
+no_invalid_state = "Impossible to create aggregate in invalid state"
+
+[business_vs_input_validation]
+
+difference = """
+Input Validation (Application Layer):
+✅ Format checking (email format, string length)
+✅ Required field checking
+✅ Type validation
+✅ Range validation
+→ Ensures data is well-formed
+
+Business Validation (Domain Layer):
+✅ Business rule enforcement
+✅ Invariant checking
+✅ State transition validation
+✅ Domain constraints
+→ Ensures business logic is correct
+
+Example:
+Input validation: "Email must contain @"
+Business validation: "Account cannot create loan if account is suspended"
+"""
+
+[where_business_validation_lives]
+
+in_aggregate_constructor = """
+Validate business rules in aggregate constructor:
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+use std::collections::HashSet;
+
+use shared_kernel_domain::{Timestamp, UserId};
+
+use crate::constants::{MAX_LOAN_ITEMS, PRINT_BOOK_TITLE};
+use crate::errors::LoanError;
+use crate::models::entities::LoanItem;
+use crate::models::types::enums::{LoanKind, LoanStatus};
+use crate::models::types::identifiers::LoanId;
+
+impl Loan {
+    const MAX_TOTAL_MINOR: i64 = 100_000_000;
+
+    pub fn new(
+        id: LoanId,
+        user_id: UserId,
+        items: Vec<LoanItem>,
+        note: Option<String>,
+        now: Timestamp,
+    ) -> Result<Self, LoanError> {
+        // Business rule: Loan must have at least one item (the primary book comes first)
+        if items.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        // Business rule: At most MAX_LOAN_ITEMS items, the primary book included
+        if items.len() > MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
+        }
+
+        // Business rule: Total must not exceed maximum (integer minor units, one currency)
+        let total = Self::checked_total(&items)?;
+        if total.minor_units() > Self::MAX_TOTAL_MINOR {
+            return Err(LoanError::TotalExceedsLimit {
+                total_minor: total.minor_units(),
+                limit_minor: Self::MAX_TOTAL_MINOR,
+            });
+        }
+
+        // Business rule: Cannot have duplicate books
+        let mut book_ids = HashSet::new();
+        for item in &items {
+            if !book_ids.insert(item.book_id()) {
+                return Err(LoanError::DuplicateItem);
+            }
+        }
+
+        Ok(Self {
+            id,
+            user_id,
+            kind: LoanKind::PrintBook,
+            title: PRINT_BOOK_TITLE.to_string(),
+            items,
+            note,
+            status: LoanStatus::Requested,
+            cancellation_reason: None,
+            total,
+            version: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+}
+
+✅ Impossible to create invalid Loan
+✅ Time is passed in (read from the Clock contract by the caller) - no clock inside the domain
+✅ Business rules enforced at construction
+✅ Type system guarantees valid state
+"""
+
+in_aggregate_methods = """
+Validate business rules in domain methods:
+
+impl Loan {
+    pub fn confirm(&mut self, now: Timestamp) -> Result<(), LoanError> {
+        // Business rule: Can only confirm requested loans
+        if self.status != LoanStatus::Requested {
+            return Err(LoanError::InvalidStatus {
+                status: self.status,
+            });
+        }
+
+        self.status = LoanStatus::Active;
+        self.updated_at = now;
+        self.version += 1;
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, reason: Option<String>, now: Timestamp) -> Result<(), LoanError> {
+        // Business rule: only an open loan (requested, active or overdue) can be cancelled; a
+        // returned, closed or already cancelled loan cannot
+        if !matches!(
+            self.status,
+            LoanStatus::Requested | LoanStatus::Active | LoanStatus::Overdue
+        ) {
+            return Err(LoanError::InvalidStatus {
+                status: self.status,
+            });
+        }
+
+        // One timestamped transition that advances the version once, so the save updates the
+        // row the loan was loaded from and never takes the insert of a new loan
+        self.status = LoanStatus::Cancelled;
+        self.cancellation_reason = reason;
+        self.updated_at = now;
+        self.version += 1;
+        Ok(())
+    }
+
+    pub fn add_item(&mut self, item: LoanItem) -> Result<(), LoanError> {
+        // Business rule: Cannot modify active loans
+        if self.status != LoanStatus::Requested {
+            return Err(LoanError::InvalidStatus {
+                status: self.status,
+            });
+        }
+
+        // Business rule: Maximum number of items, the primary book included
+        if self.items.len() >= MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
+        }
+
+        // Business rule: No duplicate books
+        if self
+            .items
+            .iter()
+            .any(|existing| existing.book_id() == item.book_id())
+        {
+            return Err(LoanError::DuplicateItem);
+        }
+
+        self.items.push(item);
+        Ok(())
+    }
+}
+
+✅ State transitions validated
+✅ Business rules enforced on modification
+✅ Clear error when rule violated
+"""
+
+[common_business_validations]
+
+state_transition_validation = """
+Validate that state transitions are allowed:
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoanStatus {
+    Requested,
+    Active,
+    Overdue,
+    Returned,
+    Closed,
+    Cancelled,
+}
+
+impl Loan {
+    pub fn transition_to(&mut self, new_status: LoanStatus) -> Result<(), LoanError> {
+        use LoanStatus::*;
+
+        let valid_transition = matches!(
+            (self.status, new_status),
+            (Requested, Active)
+                | (Active, Overdue)
+                | (Active, Returned)
+                | (Overdue, Returned)
+                | (Returned, Closed)
+                | (Requested | Active | Overdue, Cancelled)
+        );
+
+        if !valid_transition {
+            return Err(LoanError::InvalidStatus {
+                status: self.status,
+            });
+        }
+
+        self.status = new_status;
+        Ok(())
+    }
+}
+
+✅ State machine enforced
+✅ Invalid transitions prevented
+✅ Explicit allowed paths
+"""
+
+invariant_enforcement = """
+Enforce aggregate invariants that must always hold:
+
+impl Loan {
+    pub fn new(/* ... */) -> Result<Self, LoanError> {
+        // Invariant: Loan always has non-negative total (Money::new enforces >= 0)
+        let total = Self::calculate_total(&lines)?;
+        if total.minor_units() < 0 {
+            return Err(LoanError::NegativeTotal(total.minor_units()));
+        }
+
+        // Invariant: Loan always has at least one line
+        if lines.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        // Invariant: All lines have positive copies
+        for line in &lines {
+            if line.copies() == 0 {
+                return Err(LoanError::InvalidCopies(line.copies()));
+            }
+        }
+
+        Ok(Self { /* ... */ })
+    }
+
+    // Ensure invariants maintained when modifying
+    pub fn add_line(&mut self, line: LoanItem) -> Result<(), LoanError> {
+        if line.copies() == 0 {
+            return Err(LoanError::InvalidCopies(line.copies()));
+        }
+
+        self.lines.push(line);
+
+        // Re-check total invariant before rolling back so the error carries the rejected total
+        let attempted_minor = self.calculate_current_total_minor();
+        if attempted_minor < 0 {
+            self.lines.pop();  // Rollback
+            return Err(LoanError::NegativeTotal(attempted_minor));
+        }
+
+        Ok(())
+    }
+}
+
+✅ Invariants always maintained
+✅ Impossible to violate through public API
+"""
+
+business_rule_constraints = """
+Enforce domain-specific business rules:
+
+impl Loan {
+    const MAX_LINES: usize = 100;
+    const MAX_TOTAL_MINOR: i64 = 100_000_000;            // $1M in minor units
+    const MIN_TOTAL_FOR_FREE_RETURN_MINOR: i64 = 5_000;  // $50 in minor units
+
+    pub fn new(/* ... */) -> Result<Self, LoanError> {
+        // Business rule: Loan cannot exceed maximum lines
+        if lines.len() > Self::MAX_LINES {
+            return Err(LoanError::TooManyItems(Self::MAX_LINES));
+        }
+
+        // Business rule: Loan cannot exceed the maximum total (integer minor units)
+        let total = Self::calculate_total(&lines)?;
+        if total.minor_units() > Self::MAX_TOTAL_MINOR {
+            return Err(LoanError::TotalExceedsLimit {
+                total_minor: total.minor_units(),
+                limit_minor: Self::MAX_TOTAL_MINOR,
+            });
+        }
+
+        Ok(Self { /* ... */ })
+    }
+
+    pub fn is_eligible_for_free_return(&self) -> bool {
+        self.calculate_current_total().minor_units() >= Self::MIN_TOTAL_FOR_FREE_RETURN_MINOR
+    }
+}
+
+✅ Business rules as constants
+✅ Enforced in constructor and methods
+✅ Domain logic encapsulated
+"""
+
+cross_aggregate_rules = """
+Business rules involving multiple aggregates: the RULE is pure domain logic that
+receives already-loaded data; the application handler does the loading through
+ports. The domain never returns a repository.
+
+// crates/lending/domain/src/specifications/account_can_create_loan_spec.rs
+use shared_kernel_domain::{KernelError, Money};
+
+use crate::errors::LoanError;
+use crate::models::value_objects::AccountStanding;
+
+pub struct AccountCanCreateLoanSpec;
+
+impl AccountCanCreateLoanSpec {
+    pub fn check(standing: &AccountStanding, loan_total: Money) -> Result<(), LoanError> {
+        // Business rule: Suspended users cannot place loans
+        if standing.is_suspended() {
+            return Err(LoanError::InvalidBranch);
+        }
+
+        // Business rule: Account spending cap — currencies must match both outstanding balance and
+        // limit
+        if loan_total.currency() != standing.credit_limit().currency() {
+            return Err(LoanError::CurrencyMismatch);
+        }
+        let projected = standing
+            .outstanding_balance()
+            .add(&loan_total)
+            .map_err(|err| match err {
+                KernelError::CurrencyMismatch => LoanError::CurrencyMismatch,
+                KernelError::Overflow => LoanError::TotalExceedsLimit {
+                    total_minor: i64::MAX,
+                    limit_minor: standing.credit_limit().minor_units(),
+                },
+                KernelError::NegativeAmount
+                | KernelError::InvalidLanguageTag
+                | KernelError::InvalidPhoneNumber => LoanError::NegativeTotal(0),
+            })?;
+        if projected.currency() != standing.credit_limit().currency() {
+            return Err(LoanError::CurrencyMismatch);
+        }
+        if projected.minor_units() > standing.credit_limit().minor_units() {
+            return Err(LoanError::TotalExceedsLimit {
+                total_minor: projected.minor_units(),
+                limit_minor: standing.credit_limit().minor_units(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+let standing = self.users.standing_of(cmd.owner_id).await?;  // port → RepositoryError
+AccountCanCreateLoanSpec::check(&standing, loan.total())?;          // rule → LoanError
+
+✅ Cross-aggregate rule logic in the domain (specifications/)
+✅ Rule returns the aggregate's typed error (no DomainError, no bool that hides why)
+✅ Loading happens in the application layer through repository/port traits
+"""
+
+[specification_pattern]
+
+using_specifications = """
+Use Specification pattern for complex business rules:
+
+// crates/lending/domain/src/specifications/loan_can_be_returned_spec.rs
+use crate::constants::{MSG_ITEMS_OUT_OF_AVAILABILITY, MSG_NO_BRANCH_ADDRESS};
+
+pub struct LoanCanBeReturnedSpec;
+
+impl LoanCanBeReturnedSpec {
+    pub fn is_satisfied_by(&self, loan: &Loan) -> bool {
+        loan.status() == LoanStatus::Active
+            && loan.has_member_branch()
+            && loan.all_items_in_availability()
+    }
+
+    pub fn why_not_satisfied(&self, loan: &Loan) -> Option<String> {
+        if loan.status() != LoanStatus::Active {
+            return Some(format!("Loan status is {}, not Active", loan.status()));
+        }
+
+        if !loan.has_member_branch() {
+            return Some(MSG_NO_BRANCH_ADDRESS.to_string());
+        }
+
+        if !loan.all_items_in_availability() {
+            return Some(MSG_ITEMS_OUT_OF_AVAILABILITY.to_string());
+        }
+
+        None
+    }
+}
+
+// Usage:
+impl Loan {
+    pub fn mark_returned(&mut self, now: Timestamp) -> Result<(), LoanError> {
+        let spec = LoanCanBeReturnedSpec;
+
+        if !spec.is_satisfied_by(self) {
+            return Err(LoanError::InvalidStatus { status: self.status });
+        }
+
+        self.status = LoanStatus::Returned;
+        self.handed_off_at = Some(now);
+        Ok(())
+    }
+}
+
+✅ Complex rules encapsulated
+✅ Reusable across aggregates
+✅ Testable in isolation
+✅ Clear error messages
+"""
+
+combining_specifications = """
+Callers combine specifications with &&, || and ! over their is_satisfied_by results;
+there is no Specification trait and no combinator type (domain/specifications.toml combinable).
+
+// Usage:
+let can_return = LoanActivatedSpec.is_satisfied_by(&loan)
+    && HasMemberBranchSpec.is_satisfied_by(&loan)
+    && AllItemsInAvailabilitySpec.is_satisfied_by(&loan);
+
+✅ Composable rules
+✅ No trait and no combinator type
+"""
+
+[value_object_validation]
+
+validating_value_objects = """
+Value objects validate themselves at construction:
+
+// crates/lending/domain/src/models/types/primitives/email.rs
+// (EmailError: crates/lending/domain/src/errors/email_error.rs; std-only checks, no regex)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Email(String);
+
+impl Email {
+    const MAX_LENGTH: usize = 255;
+
+    pub fn new(value: &str) -> Result<Self, EmailError> {
+        // Business rule: Email must have @ symbol
+        if !value.contains('@') {
+            return Err(EmailError::InvalidFormat);
+        }
+
+        // Business rule: Email must have domain
+        if !value.contains('.') {
+            return Err(EmailError::InvalidFormat);
+        }
+
+        // Business rule: Email cannot be too long
+        if value.len() > Self::MAX_LENGTH {
+            return Err(EmailError::TooLong { max: Self::MAX_LENGTH, actual: value.len() });
+        }
+
+        // Business rule: Email must be lowercase
+        let normalized = value.to_lowercase();
+
+        Ok(Self(normalized))
+    }
+}
+
+✅ Impossible to create invalid Email
+✅ Business rules enforced
+✅ Type-safe
+"""
+
+[testing_business_validation]
+
+test_business_rules = """
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_loan_requires_items() {
+        let result = Loan::new(
+            LoanId::from_bytes([1; 16]),
+            UserId::from_bytes([2; 16]),
+            vec![],
+            None,
+            Timestamp::from_unix_millis(0),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), LoanError::ItemNotFound);
+    }
+
+    #[test]
+    fn test_cannot_confirm_non_pending_loan() {
+        let mut loan = Loan::test_with_status(LoanStatus::Closed);
+
+        let result = loan.confirm(Timestamp::from_unix_millis(0));
+
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            LoanError::InvalidStatus { status } => {
+                assert_eq!(status, LoanStatus::Closed);
+            }
+            _ => panic!("Expected CannotConfirm error"),
+        }
+    }
+
+    #[test]
+    fn test_cannot_add_duplicate_book() {
+        let mut loan = Loan::test_default();
+        let book_id = BookId::from_bytes([3; 16]);
+
+        loan.add_item(LoanItem::test_with_book(book_id)).unwrap();
+
+        let result = loan.add_item(LoanItem::test_with_book(book_id));
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), LoanError::DuplicateItem);
+    }
+
+    #[test]
+    fn test_state_transition_validation() {
+        let mut loan = Loan::test_with_status(LoanStatus::Closed);
+
+        // Cannot transition from Closed to Active
+        let result = loan.transition_to(LoanStatus::Active);
+
+        assert!(result.is_err());
+    }
+}
+
+✅ Test each business rule
+✅ Test invalid state transitions
+✅ Test invariant violations
+"""
+
+[best_practices]
+
+fail_early = """
+✅ Validate business rules as early as possible (constructor)
+✅ Return Result for operations that can violate rules
+✅ Use type system to make invalid states unrepresentable
+
+❌ Don't allow creation of invalid aggregates
+❌ Don't check rules after the fact
+"""
+
+descriptive_errors = """
+✅ Error messages explain which business rule was violated:
+
+LoanError::TotalExceedsLimit { total_minor: actual, limit_minor: max }
+LoanError::InvalidStatus { status: current_status }
+LoanError::DuplicateItem
+
+❌ Generic errors:
+LoanError::InvalidBranch
+LoanError::InvalidStatus
+"""
+
+document_business_rules = """
+✅ Document business rules in code:
+
+impl Loan {
+    /// Maximum number of borrowed items allowed in a loan.
+    ///
+    /// Business rule: Loans are limited to 100 lines to prevent
+    /// performance issues and ensure reasonable loan sizes.
+    const MAX_LINES: usize = 100;
+
+    /// Adds a borrowed item to the loan.
+    ///
+    /// # Business Rules
+    ///
+    /// - Loan must be in Requested status
+    /// - Cannot exceed MAX_LINES (100 lines)
+    /// - Cannot add duplicate books
+    ///
+    /// # Errors
+    ///
+    /// Returns error if any business rule is violated.
+    pub fn add_line(&mut self, line: LoanItem) -> Result<(), LoanError> {
+        // ...
+    }
+}
+
+✅ Business rules documented
+✅ Developers understand constraints
+"""
+
+[anti_patterns]
+
+anti_pattern_1 = """
+❌ Validating business rules in application layer
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
+    // ❌ Business rule in application layer
+    if cmd.lines.len() > 100 {
+        return Err(ValidationError::new("lines", "too many lines").into());
+    }
+
+    // ❌ Business rule in application layer
+    if cmd.lines.iter().any(|l| l.copies == 0) {
+        return Err(ValidationError::new("lines", "copies must be positive").into());
+    }
+
+    let loan = Loan::new_unchecked(cmd.id, cmd.owner_id, cmd.lines);
+    // ...
+}
+
+✅ Business rules in domain layer:
+
+// crates/lending/domain/src/models/aggregates/loan.rs
+impl Loan {
+    pub fn new(/* ... */) -> Result<Self, LoanError> {
+        if lines.len() > Self::MAX_LINES {
+            return Err(LoanError::TooManyItems(Self::MAX_LINES));
+        }
+
+        for line in &lines {
+            if line.copies() == 0 {
+                return Err(LoanError::InvalidCopies(line.copies()));
+            }
+        }
+
+        Ok(Self { /* ... */ })
+    }
+}
+"""
+
+anti_pattern_2 = """
+❌ Allowing invalid state then validating
+
+pub struct Loan {
+    pub id: LoanId,
+    pub lines: Vec<LoanItem>,  // ← Public, can be modified
+}
+
+impl Loan {
+    pub fn is_valid(&self) -> bool {  // ❌ Checking after the fact
+        !self.lines.is_empty()
+    }
+}
+
+// Can create invalid loan:
+let mut loan = Loan {
+    id: LoanId::from_bytes([1; 16]),
+    lines: vec![],  // ← Invalid!
+};
+
+✅ Make invalid state impossible:
+
+pub struct Loan {
+    id: LoanId,
+    lines: Vec<LoanItem>,  // ← Private
+}
+
+impl Loan {
+    pub fn new(id: LoanId, lines: Vec<LoanItem>) -> Result<Self, LoanError> {
+        if lines.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        Ok(Self { id, lines })  // ← Guaranteed valid
+    }
+
+    pub fn lines(&self) -> &[LoanItem] {
+        &self.lines
+    }
+}
+
+// Cannot create invalid Loan!
+"""
+
+[quick_checklist]
+checklist = """
+When implementing business validation:
+□ Business rules in domain layer (not application)?
+□ Validated in aggregate constructor?
+□ Validated in domain methods?
+□ Impossible to create invalid state?
+□ Using Result for operations that can fail?
+□ Descriptive error types?
+□ Business rules documented?
+□ Testing all business rules?
+□ Using specifications for complex rules?
+□ State transitions validated?
+"""

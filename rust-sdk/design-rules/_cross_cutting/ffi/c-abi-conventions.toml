@@ -1,0 +1,511 @@
+# ============================================================
+# CROSS-CUTTING RULE: C ABI conventions (Rust side)
+# ============================================================
+# Applies to: sdk/crates/shared/cabi/presentation/ (shared-cabi-presentation) only,
+# compiled under the root package's `cabi` feature.
+# The C consumer's side is c-lib's; this file fixes the Rust that renders it.
+
+[metadata]
+rule_id = "c-abi-conventions"
+category = "ffi"
+severity = "error"
+applies_to = ["presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "One C ABI crate, one opaque handle, one verb per exported method"
+description = """
+Every `extern "C"` export and every `#[repr(C)]` type lives in `shared-cabi-presentation`. The ABI
+exposes one opaque object, `{c_prefix}_core_t`, with the lifecycle four and one
+`{c_prefix}_core_{method}` per exported UniFFI method, named identically. The handle parameter
+is named after the object (`{c_prefix}_{object}_t *{object}`, rendering `*core`, L-112).
+Records, payload enums and lists cross as UTF-8 JSON; inputs are borrowed views, outputs are
+Rust-owned buffers released by one zeroing function; a network-backed verb answers `OK` at
+once and reports through one `OPERATION_COMPLETED` event; every verb is rendered (L-108), no
+call blocks on network or model work, no panic crosses, and `{C_PREFIX}` symbol spelling is
+the C name on the Rust item.
+"""
+
+# ============================================================
+# ONE CRATE AND NAMING
+# ============================================================
+
+[one_crate]
+crate = "`sdk/crates/shared/cabi/presentation/` (package `shared-cabi-presentation`), compiled under the root package's `cabi` feature and re-exported by `src/lib.rs`"
+only_site = "An exported `extern \"C\"` function or a `#[repr(C)]` type anywhere else under `sdk/` is a violation; the only other `extern \"C\"` the sdk may hold is an `unsafe extern \"C\"` import block in `shared-native-infrastructure`, deferred (L-82)"
+no_uniffi = "The crate names neither `uniffi` nor `libc`: `core::ffi` provides `c_void` and the C integer types"
+allow = "The crate root carries `#![allow(non_camel_case_types, non_upper_case_globals)]` and `#![allow(rustdoc::broken_intra_doc_links)]`, each with a `// reason:` line, so Rust items ARE the C names"
+edition = "`#[unsafe(no_mangle)] pub unsafe extern \"C\" fn` (edition 2024); a bare `#[no_mangle]` is a violation"
+must_use = "`#[must_use]` on every status-returning function; cbindgen renders `{C_PREFIX}_MUST_USE` on the declaration"
+signature = "`pub unsafe extern \"C\" fn {c_prefix}_core_{verb}(core: *mut {c_prefix}_core_t, ..) -> {c_prefix}_status_t`"
+
+# ============================================================
+# THE ONE HANDLE (L-112)
+# ============================================================
+
+[handle]
+type = "`pub struct {c_prefix}_core_t;`, a zero-sized unit struct with no `#[repr(C)]`, opaque to C: `typedef struct {c_prefix}_core_t {c_prefix}_core_t;` with no body"
+parameter = "The handle parameter is named after the object: `{c_prefix}_{object}_t *{object}`. There is one object, so every function takes `{c_prefix}_core_t *core`; an unnamed `handle:` is a violation (L-112)"
+allocation = "`_new` publishes one `Arc<CoreState>` in the crate's live-handle slot (`LIVE_HANDLES`, a `Mutex<Vec<Arc<CoreState>>>`) and hands the host its address; no verb dereferences the pointer: each acquires its own `Arc` from the slot by address, and `_free` takes the state out of the slot before anything else, under the same lock. A verb that entered before `_free` keeps the state alive until it returns; one that arrives after answers `SHUT_DOWN`"
+internal = "Internally synchronised (`Arc<CoreState>` behind the handle, holding the shut-down flag and the `Arc<CallbackState>` whose one lock guards the callback table, the admission state and the in-flight count) and usable from any thread"
+lifetime = "The host must not touch the handle after `_free`, including from a callback that is still running"
+null = "A NULL `core` is `{C_PREFIX}_STATUS_NULL_POINTER` on every status-returning call; `_free(NULL)` is a no-op"
+no_second_object = "The accessors (`circulation()`, `receipts()`, ..) are flattened onto this handle; they get no separate `{c_prefix}_circulation_t`"
+
+# ============================================================
+# LIFECYCLE (exactly four)
+# ============================================================
+
+[lifecycle]
+new = "`{c_prefix}_status_t {c_prefix}_core_new(const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out)`"
+free = "`void {c_prefix}_core_free({c_prefix}_core_t *core)`"
+free_null = "`free(NULL)` is a no-op"
+set_callbacks = "`{c_prefix}_status_t {c_prefix}_core_set_callbacks({c_prefix}_core_t *core, const {c_prefix}_core_callbacks_t *callbacks)`; `{C_PREFIX}_MUST_USE`; a NULL table clears"
+shutdown = "`{c_prefix}_status_t {c_prefix}_core_shutdown({c_prefix}_core_t *core)`; fronts `{Project}Core::shutdown`. On success it closes callback admission, so no new callback starts, and every later status-returning call on the handle answers `SHUT_DOWN`, except that a repeated shutdown answers `OK`. It returns without draining the admitted callbacks, which may still be running; the handle stays allocated until `_free`"
+drain = "`_free` and `_set_callbacks` close callback admission on the handle before they drain the callbacks already admitted, so no new host call starts while either waits and a steady event stream cannot hold the drain open. A callback remains in flight until the host function actually returns, even if its request/response deadline has expired. Registration changes are serialised per handle, and once `_free` starts closing the handle a concurrent replacement cannot publish a table or reopen admission"
+replace_or_clear = "Once the previous table drains, `_set_callbacks` publishes a copy of the proposed table (or clears it for NULL), reopens admission and returns `OK`. If the drain exceeds the crate-private `SET_CALLBACKS_DRAIN_GRACE_MS`, it returns `UNAVAILABLE` with DEVICE_UNAVAILABLE in the detail, leaves the previous table installed and restores its admission; the proposed callbacks and user_data are never used. The host keeps the previous user_data valid until a successful replacement or clear, or a completed `_free`"
+free_external = "Called outside the delivering callback, `_free` keeps admission closed and waits, with no timeout, for every admitted callback to return before it releases the handle and returns to the host; a void function cannot report an expiry"
+from_callback = "Called from a callback on the delivering thread, `_set_callbacks` answers `CONFLICT` (with REENTRANT_CALL in the detail) before admission or the table changes; `_free` closes admission, marks the handle for release and returns at once, and the library releases the handle once that callback and all other admitted callbacks return. The host keeps user_data alive through the last callback return"
+three_waits = "The reply deadline `CALLBACK_TIMEOUT_MS` (one request/response reply), the drain grace `SET_CALLBACKS_DRAIN_GRACE_MS` of `_set_callbacks` (a failure status on expiry) and the drain of an external `_free` (no timeout) are three different waits. No rule, template or doc line gives one of them another's bound, and the delivering-thread deferral of `_free` is not a wait at all"
+guard = "Every callback adapter enters a `CallbackGuard` first: admission counts the host call in flight and hands it the installed table, copied in the same critical section; the adapter then sets `IN_CALLBACK` for the host call and clears it after. The table, the admission state (`Open`, `Draining`, `Closed`) and the in-flight count live in one `Arc<CallbackState>` shared through `CabiPorts` and change only under its one lock, with a `Condvar` signalled when admission changes and when the last admitted call returns. An adapter that arrives while `_set_callbacks` drains waits for the outcome; once `_shutdown` or `_free` has closed admission it is refused. A `_free` on the delivering thread parks the state it took out of the live-handle slot in the registration, and the last returning guard takes it out under the lock and drops it after the lock is given back, so exactly one holder drops the slot's reference. A request/response adapter holds its member's lock from before admission through the copy of the reply into a Rust-owned `Vec`, and ends the call only after that copy (presentation/cabi.toml [callback_adapter].request_response)"
+reentry = "Every handle-bound export checks `IN_CALLBACK` first and answers `CONFLICT` with REENTRANT_CALL in the detail; `_free` defers instead, and the handle-free functions (`status_message`, `last_error_detail`, `buf_free`, `abi_version`, `id_to_string`) are not re-entry"
+four_only = "No fifth lifecycle function; `create` is `_new` and the object accessors are the flattening itself"
+
+# ============================================================
+# VERBS (L-108: every verb is rendered)
+# ============================================================
+
+[verbs]
+rule = "One `{c_prefix}_core_{method}` per exported UniFFI method, named identically; rust-sdk's `presentation/exports` row is the one source of the list. A method added there adds its verb here and none is invented on the C side"
+every_verb = "Every verb of the exports row is rendered; none is held back, and no `[CT-11]` marker remains (L-108)"
+today = [
+    "start_run",
+    "approve_step",
+    "deny_step",
+    "answer_user",
+    "cancel_run",
+    "run_status",
+    "push_notification",
+    "push_frames",
+    "start_recording",
+    "stop_recording",
+    "export_recording",
+    "list_recordings",
+    "get_transcript",
+    "set_connectivity",
+    "flush_now",
+    "queue_status",
+    "wipe",
+    "usage",
+    "create_task",
+    "cancel_task",
+    "send_message",
+    "list_tasks",
+    "get_task",
+    "list_approvals",
+    "list_messages",
+    "login",
+    "verify_otp",
+    "sign_out",
+    "handshake",
+    "account",
+    "startup",
+    "top_up",
+    "grant_consent",
+    "withdraw_consent",
+    "list_consents",
+    "is_feature_enabled",
+    "request_data_export",
+    "request_data_erasure",
+    "set_language",
+    "language",
+    "create_companion_token",
+    "adopt_companion_token",
+    "begin_device_authorization",
+    "approve_device_authorization",
+    "describe_device_authorization",
+    "poll_device_authorization",
+    "has_session",
+    "list_lending_items",
+    "lending_digest",
+    "dismiss_lending_item",
+    "draft_reply",
+    "list_transactions",
+    "list_fine_alerts",
+    "dismiss_fine_alert",
+    "fine_summary",
+    "screen_call",
+    "list_screened_calls",
+    "block_number",
+    "allow_number",
+    "push_usage_event",
+    "set_usage_limit",
+    "set_focus_schedule",
+    "list_reading_log_rules",
+    "reading_log_summary",
+    "export_redacted_logs",
+    "task_plan",
+    "refresh_plan",
+]
+uniqueness = "Exported method names are unique across all UniFFI objects, so a verb never collides"
+stability = "A verb is never renamed or removed within an ABI version; a removal or signature change bumps `{C_PREFIX}_ABI_VERSION` (`versioning-compatibility.toml`)"
+plan_verb = "`{c_prefix}_core_task_plan` is a pure cache read: it takes the task id, returns the cached `PlanProgressRecord` as UTF-8 JSON in a `{c_prefix}_buf_t` and answers synchronously. It is `network_backed = false` and never calls the gateway. The separate `{c_prefix}_core_refresh_plan` is `network_backed = true`: it fetches `PATH_TASK_PLAN`, updates the cache and reports the refreshed record in its `OPERATION_COMPLETED` event"
+event_kinds = "The `{c_prefix}_agent_event_kind_t` enumeration follows `AgentEventRecord` plus the appended `{C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED`; the agent-split kinds `{C_PREFIX}_AGENT_EVENT_KIND_PLAN_UPDATED` (16), `{C_PREFIX}_AGENT_EVENT_KIND_DEVICE_STEP_STARTED` (17) and `{C_PREFIX}_AGENT_EVENT_KIND_DEVICE_STEP_FINISHED` (18) are appended after the existing values with no renumbering. They reuse correlation_id and task_id and carry their kind-specific payload as UTF-8 JSON in the existing `result` view, so the fixed struct does not change. c-lib's `abi/vocabulary.toml` pins the numbers and the payload rule and must be updated before the header is exported"
+
+# ============================================================
+# RECORDS AND RESULTS (D24, L-108)
+# ============================================================
+
+[records_and_results]
+typed = "Ids (`const {c_prefix}_id_t *`), scalars, money (`const {c_prefix}_money_t *`), the `{c_prefix}_str_t`/`{c_prefix}_bytes_t` views and the vocabulary's `int32_t` enumerations stay typed parameters"
+json = "A record, an enum with payload or a list crosses as UTF-8 JSON of the UniFFI record's fields, with the JSON forms of `shared-vocabularies.toml`: in a `{c_prefix}_str_t` when the host passes it, in a Rust-owned `{c_prefix}_buf_t *out` (released with `{c_prefix}_buf_free`) when the library returns it"
+absent = "An absent optional parameter is a NULL id or money pointer or a zero-length view, documented on the parameter"
+fixed_structs = ["{c_prefix}_agent_event_t", "{c_prefix}_log_record_t", "{c_prefix}_screenshot_t", "{c_prefix}_action_t", "{c_prefix}_action_outcome_t", "{c_prefix}_core_config_t"]
+fixed_rule = "The six fixed structs (the five callback payloads and the config) keep their struct form"
+network_backed = "The exports row marks each method `network_backed = true` or `false` and names its return in `[returns]`; the shape of the C verb follows from those two marks alone (`local_verbs`, `local_command`, `network_verbs`)"
+local_verbs = "A bounded local method verb (`network_backed = false` and returning a value) answers synchronously. On `OK` it writes UTF-8 JSON of the UniFFI return value into a Rust-owned `{c_prefix}_buf_t *out`, released with `{c_prefix}_buf_free`. The same signature covers scalar results, including a JSON integer for `usage`, a JSON boolean for `has_session` and a JSON string for `language`; no method verb has a fixed scalar out parameter. Ids, scalars and money passed as inputs keep the typed forms of `typed`. On failure the output stays untouched and the caller can read `last_error_detail`"
+local_command = "A local command is a `network_backed = false` verb whose UniFFI method returns nothing (`returns = \"none\"`; `grant_consent` and `set_language` show the shape): it answers its `{c_prefix}_status_t` only, with no `_buf_t` out and no `out_correlation_id`, and it sends no `OPERATION_COMPLETED` event. A later effect reaches the host as an ordinary `AgentEventRecord` event"
+other_outputs = "Lifecycle calls use their declared signatures, including the typed handle out of `_core_new`. A network-backed verb writes only `{c_prefix}_id_t *out_correlation_id` on acceptance. The handle-free helpers keep their dedicated signatures: `_abi_version` returns `uint32_t` directly, `_status_message` returns static text and `_id_to_string` writes uuid text into a Rust-owned buffer"
+network_verbs = "A network-backed verb validates its input, returns `OK` at once with the operation's correlation id in `{c_prefix}_id_t *out_correlation_id` (or a validation status), and reports its outcome in exactly one `{c_prefix}_agent_event_t` of kind `{C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED`"
+completion_fields = ["correlation_id (the out_correlation_id of the call)", "status ({c_prefix}_status_t)", "code (the registry code; empty on success)", "result (UTF-8 JSON of the method's UniFFI return value; empty on failure or for a method that returns nothing)"]
+completion_lifetime = "All library-owned views are valid until `on_event` returns, as every field of `*event` is"
+ordinary_events = "A network-backed command whose effect also shows as an ordinary event (`cancel_task` → `TaskUpdated`) still sends its one completion event; the ordinary events follow as before"
+no_twin = "`OPERATION_COMPLETED` has no `AgentEventRecord` twin: Kotlin awaits the `suspend` result instead"
+json_owner = "The encoding goes through `shared-serialization-presentation` directly inside `shared-cabi-presentation` (same-layer presentation -> presentation; domain and application never touch serde and presentation never depends on `shared-serialization-infrastructure`, S-65)"
+
+# ============================================================
+# STATUS TABLE AND ERROR DETAIL
+# ============================================================
+
+[status_table]
+shape = "`#[repr(transparent)] pub struct {c_prefix}_status_t(pub i32)` plus `pub const {C_PREFIX}_STATUS_{NAME}: {c_prefix}_status_t`; cbindgen renders `typedef int32_t {c_prefix}_status_t;` and the `#define`s"
+append_only = "Values are never reused or renumbered; a new status is appended with the next free number"
+codes = { OK = 0, INVALID_ARGUMENT = 1, NULL_POINTER = 2, INVALID_UTF8 = 3, NOT_FOUND = 4, CONFLICT = 5, UNAUTHORIZED = 6, CONSENT_REQUIRED = 7, POLICY_BLOCKED = 8, UNAVAILABLE = 9, UNSUPPORTED = 10, SHUT_DOWN = 11, PANIC = 12, INTERNAL = 13 }
+message = "`const char *{c_prefix}_status_message({c_prefix}_status_t status)` returns static English text and allocates nothing: one of the 14 sentences of `STATUS_MESSAGES` (`constants/status_constants.rs`, indexed by status value) or `UNKNOWN_STATUS_MESSAGE` (`unknown status`) for any other value; never NULL, and the same pointer for the same value. c-lib's `test_status.c` copies all 15 verbatim (`presentation/cabi.toml [status]`)"
+same_shape = "Every ABI enumeration (task kind, task status, approval kind, consent purpose, audio format, event kind) uses the same newtype-plus-consts shape, so a host-invented value is never UB"
+codes_not_statuses = "Stable registry error codes travel in `{c_prefix}_last_error_detail`, never as status values; `error-code-registry.toml` maps each code to its coarse status by name"
+
+[error_detail]
+function = "`{c_prefix}_status_t {c_prefix}_last_error_detail({c_prefix}_error_detail_t *out)`"
+struct = "`{c_prefix}_error_detail_t { {c_prefix}_buf_t code; {c_prefix}_buf_t field; }`"
+thread_local = "It fills a thread-local copy: the registry `code` and, for validation, the field; owned by the host and released with `{c_prefix}_buf_free`; overwritten by the next failing call on that thread, like `errno`. A thread where no call has failed reads two empty buffers; a NULL `out` answers `NULL_POINTER` and leaves the slot as it was"
+invalid_utf8 = "A view that is not UTF-8 answers `INVALID_UTF8` and records `VALIDATION_FAILED` with the parameter or config field name; `VALIDATION_FAILED`'s `c_status` is `INVALID_ARGUMENT`, so the view helper writes the detail itself instead of mapping the code"
+no_per_handle = "No per-handle last error: it would race across threads"
+
+# ============================================================
+# STRINGS, BUFFERS AND VOCABULARY
+# ============================================================
+
+[strings_and_buffers]
+str_t = "`{c_prefix}_str_t { const uint8_t *ptr; size_t len; }`: a borrowed UTF-8 view, valid for the call, read only through `to_str(field)`: a zero-length view is the empty text, a NULL `ptr` with `len != 0` is `{C_PREFIX}_STATUS_NULL_POINTER`, and invalid UTF-8 is `{C_PREFIX}_STATUS_INVALID_UTF8` with `VALIDATION_FAILED` and the field in the detail; an empty required view is `INVALID_ARGUMENT`"
+bytes_t = "`{c_prefix}_bytes_t`: the same layout with no UTF-8 guarantee (the database key, audio frames, pixel buffers)"
+buf_t = "`{c_prefix}_buf_t { uint8_t *ptr; size_t len; }`: Rust-allocated output, released only by the zeroing `{c_prefix}_buf_free`. `from_vec` hands out an exact-length `Box<[u8]>` (`Vec::into_boxed_slice`, then `Box::into_raw`; `{ NULL, 0 }` when empty), because the struct has no capacity field; `_buf_free` rebuilds that box with `Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len))`, zeroizes it through `shared_secrets_application::Secret`, drops it and sets `ptr` and `len` to zero. It never rebuilds a `Vec`"
+static_text = "The only `const char *` the library returns is static text (`{c_prefix}_status_message`)"
+no_nul = "No NUL assumptions and no host `strlen`; a view carries its length"
+
+[vocabulary]
+timestamp = "`typedef int64_t {c_prefix}_timestamp_t;` (unix ms)"
+money = "`{c_prefix}_money_t { int64_t minor_units; char currency[4]; }`"
+id = "`{c_prefix}_id_t { uint8_t bytes[16]; }` for every id and the correlation id; `{c_prefix}_id_to_string` renders hyphenated uuid text"
+enumerations = ["{c_prefix}_loan_status_t", "{c_prefix}_loan_kind_t", "{c_prefix}_approval_kind_t", "{c_prefix}_approval_decision_t", "{c_prefix}_consent_purpose_t", "{c_prefix}_audio_format_t"]
+enumerations_rule = "A product enumeration is rendered only when the product declares its row (product/contracts/vocabularies.toml [values.*].c); the worked library declares no audio format. A fixed-struct field typed by an undeclared row follows `dependent_fields`"
+confidence = "`uint16_t` per mille"
+language = "`{c_prefix}_str_t`, BCP-47 text"
+payload_enums = "A Rust enum with payload (`AgentEventRecord`, `ActionRecord`, `Environment`) renders as an `int32_t` kind typedef with its `#define`s plus one flat struct whose fields are read only for the kinds that carry them (an `// ABI:` line says which), never a C `union`"
+dependent_fields = "A fixed-struct field typed by a product enumeration (`agent_event_t.loan_status`, `.approval_kind`, `.purpose`; `action_t.kind`, `.approval`) takes the product row's newtype when the product declares the row, and is a plain `i32` the library always sets to 0 when it does not; its name, position and 4-byte width never change (`presentation/cabi.toml [vocabulary]`)"
+layout = "`buffers_cabi.rs` and `vocabulary_cabi.rs` assert in `const` items the sizes, alignments and offsets c-lib's `test_layout.c` asserts, for every target the library is built for: views and buffer `2 * size_of::<usize>()`, error detail `4 * size_of::<usize>()`, then the guard `align_of::<i64>() == 8`, `{c_prefix}_id_t` 16, `{c_prefix}_money_t` 16 with `currency` at 8 (`presentation/cabi.toml [vocabulary].layout`)"
+log_levels = "`{c_prefix}_log_record_t.level` is a plain `int32_t` whose five values are `pub const` `i32` in `constants/log_level_constants.rs`: `{C_PREFIX}_LOG_LEVEL_TRACE = 0`, `{C_PREFIX}_LOG_LEVEL_DEBUG = 1`, `{C_PREFIX}_LOG_LEVEL_INFO = 2`, `{C_PREFIX}_LOG_LEVEL_WARN = 3` and `{C_PREFIX}_LOG_LEVEL_ERROR = 4`, ascending and one per `LogLevelRecord` variant in its order. The field is written only through `log_level_value(LogLevelRecord)`; cbindgen renders five `#define`s and the numbers are never renumbered"
+integer_ranges = "No `u64`, `usize` or floating value crosses; `size_t` appears only as the length of a view or buffer"
+
+# ============================================================
+# CALLBACKS
+# ============================================================
+
+[callbacks]
+table = "One `{c_prefix}_core_callbacks_t` per handle: `void *user_data` first, then five `Option<unsafe extern \"C\" fn>` members in two shapes, one typedef each; it derives `Clone` and `Copy`, and the crate writes `unsafe impl Send` and `Sync` with a `// SAFETY:` note because the host guarantees `user_data` is thread-safe (the header says so on the table) and every other member is a plain function pointer"
+members = ["{c_prefix}_core_on_event_cb (report-only)", "{c_prefix}_core_on_log_cb (report-only)", "{c_prefix}_core_read_screen_cb (request/response)", "{c_prefix}_core_take_screenshot_cb (request/response)", "{c_prefix}_core_perform_cb (request/response)"]
+copied = "`_set_callbacks` copies the host's table; a replacement or a NULL clear takes effect on a successful drain (`[lifecycle]` `replace_or_clear`). A NULL member is skipped (report-only) or answers `UNSUPPORTED` (request/response)"
+no_rust_owned_out = "There is no Rust-owned `{c_prefix}_buf_t` out-parameter in any callback"
+threads = "Callbacks run on sdk threads; re-entry from the delivering thread is detected and refused with `CONFLICT`"
+timeout = "`CALLBACK_TIMEOUT_MS` (5 000 ms, imported from `shared_api_application::constants`, re-exported from `shared-api-domain` so presentation never imports domain directly; S-65) bounds the wait for each request/response reply. On expiry the library reports `TimedOut` and discards the late result. The host call may still be executing: it stays in flight, and its callback and user_data remain live under the drain rules of `[lifecycle]`"
+payloads = "The five payload types mirror the UniFFI records of the same meaning; Rust owns their fields. `{c_prefix}_action_t` carries the `SendDueNotice` kind and its `notification_key` view (the drafting feature of `product/features/feature-scope.toml`, `_cross_target` §4.2); `{c_prefix}_action_outcome_t` carries `TargetMissing` as an outcome, never an error"
+
+# ============================================================
+# CORE-FACTORY INVERSION
+# ============================================================
+
+[core_factory]
+why = "`shared-cabi-presentation` sits below the root, so `_new` cannot call the root's bootstrap directly"
+traits = "The crate declares `CoreFactory` and `CoreHandle`; the root implements them over `bootstrap` + `wiring`"
+hook = "One `unsafe extern \"Rust\" fn {c_prefix}_cabi_core_factory() -> &'static dyn CoreFactory`, defined once by the root in `src/wiring/cabi_wiring.rs`"
+symbol = "The hook is the only library symbol outside the header; c-lib's `check_exports.cmake` allows it by name"
+init = "`_new` calls the hook, builds the core, and stores the handle; nothing of the root runs before `_new`"
+feature = "The hook, the crate and the re-export exist only under `cfg(feature = \"cabi\")`; the Android `jniLibs` build leaves it off"
+
+# ============================================================
+# ABI VERSION, DOC LINES, GENERATION (L-66)
+# ============================================================
+
+[abi_version]
+define = "`#define {C_PREFIX}_ABI_VERSION n` from a `pub const`"
+function = "`uint32_t {c_prefix}_abi_version(void)`"
+host_check = "Hosts compare it at start-up, before `_new`; nothing crossing `_new` carries a version, so no status reports a mismatch"
+one_number = "One number, no major/minor pair; it bumps on any removed or changed declaration"
+since = "`@since <sdk-version>` on every declaration, from a `///` line"
+independent = "Independent of `PROTOCOL_VERSION` and of `sdk_api_version()`"
+
+[header_prose]
+rule = "The header carries no `Include guard:` and no `ABI version:` prose line (L-66)"
+guard = "The include guard is cbindgen's `include_guard = \"{C_PREFIX}_CORE_H\"` key, rendered as the `#ifndef`, not as a comment"
+version_note = "The version is `{C_PREFIX}_ABI_VERSION` and `{c_prefix}_abi_version()`, not a prose banner"
+doc_lines = "Only `///` lines reach the header: `@brief`, `@param[in|out]`, `@return`, `@retval`, `@note` and `@since`, then on every `pub unsafe extern \"C\" fn` the `# Safety` section with the caller's pointer preconditions. The stakeholder lines and every other structured section stay in the non-doc `/* */` block cbindgen drops, so no stakeholder line and no `Include guard:` line reaches the header"
+safety_doc = "clippy's `missing_safety_doc` stays enabled under `-D warnings` and is never allowed: every `pub unsafe extern \"C\" fn` documents its `# Safety` preconditions instead"
+annotations = "`// SAFETY:` above every `unsafe` block; `// reason:` above every `#[allow]`; an `// ABI:` line on the field group of a payload struct"
+
+[generation]
+cbindgen = "`0.29.4`  # pinned 22nd-Oct-2026 (L-107)"
+command = "`just export-header` → `cargo xtask export-header`: cbindgen as a normal dependency of `sdk/xtask` only, never a `[build-dependencies]`"
+config = "`c/cbindgen.toml` (c-lib owns it): `language = \"C\"`, `cpp_compat = true`, `documentation_style = \"doxy\"`, `include_guard = \"{C_PREFIX}_CORE_H\"`, `parse_deps = false`, `[parse]` over `shared-cabi-presentation` only"
+no_rename = "No `[export] prefix` and no rename table: one missed entry would leak a Rust name"
+no_enum_table = "No `[enum]` table: every enumeration is a `#[repr(transparent)]` newtype plus `pub const`s, so `rename_variants`/`prefix_with_name` have nothing to act on"
+output = "`c/include/{project}_core.h`, committed and drift-checked by `just check-drift`; c-lib owns the test that compiles it"
+
+# ============================================================
+# BLOCKING, PANIC AND QUICK CHECK
+# ============================================================
+
+[blocking]
+rule = "No ABI function blocks on network or model work: it accepts and returns"
+bounded = "Getters and bounded local reads complete in bounded time; the C host may call any of them from any thread"
+network = "A network-backed verb's result arrives through `on_event` as its one `OPERATION_COMPLETED` event, matched by correlation id"
+
+[panic]
+wrap = "Every export wraps its whole body in `catch_unwind(AssertUnwindSafe(..))`. A status-returning export maps `Err` to `{C_PREFIX}_STATUS_PANIC`; `_core_free` and `_buf_free` (`void`), `_status_message` (static text) and `_abi_version` (`uint32_t`) contain the panic without reporting it (`ffi-panic-safety.toml`)"
+profile = "Every profile that builds `lib{project}_core` keeps `panic = \"unwind\"`; Rust ≥ 1.81 aborts on an unwind escaping `extern \"C\"`, so the catch is the only way the promise holds"
+
+[quick_check]
+check = """
+✅ Does every export and `#[repr(C)]` type live in `shared-cabi-presentation`, with no exported `extern "C"` elsewhere?
+✅ Is the handle parameter `{c_prefix}_core_t *core` (named after the object, L-112) on every function?
+✅ Exactly the lifecycle four plus one `{c_prefix}_core_{method}` per exported method, none invented, none missing (L-108)?
+✅ Is `#[unsafe(no_mangle)] pub unsafe extern "C"` used, with `#[must_use]` on every status return?
+✅ Do records/payload enums/lists cross as JSON in `_str_t` in and `_buf_t` out, and network verbs return `OK` + `out_correlation_id` + one `OPERATION_COMPLETED` event?
+✅ Is the status table 0..13 unchanged, the detail thread-local, and every `_buf_t` freed by the zeroing `{c_prefix}_buf_free`?
+✅ Does `INVALID_UTF8` leave `VALIDATION_FAILED` and the field in the detail, and is every `_buf_t`
+   an exact-length boxed slice from `from_vec`?
+✅ Does every `pub unsafe extern "C" fn` carry a `/// # Safety` section, with `missing_safety_doc`
+   never allowed?
+✅ Are there exactly five callback members in two shapes, no Rust-owned out-parameter, and a NULL member rule per shape?
+✅ Do `_free` and `_set_callbacks` close admission before they drain, and does a replacement
+   publish only on a successful drain (`UNAVAILABLE` keeps the previous table)?
+✅ Does an external `_free` return only at quiescence, with no timeout?
+✅ Does a local method verb return JSON in a `_buf_t`, a scalar result included, and a local
+   command its status only?
+✅ Is `{c_prefix}_log_record_t.level` written only through the five `{C_PREFIX}_LOG_LEVEL_*`
+   constants?
+✅ No `Include guard:`/`ABI version:` prose line in the header (L-66), and `@since` on every declaration?
+"""
+
+[scan_greps]
+command = "Run from the repo root; `sdk/` is the scan root, `sdk/xtask/` excluded."
+must_not_match = [
+    "grep -rn 'extern \"C\"' sdk/crates sdk/src --include='*.rs' | grep -v 'shared/cabi/presentation' | grep -v 'shared/native/infrastructure'",
+    "grep -rn '#\\[no_mangle\\]' sdk/",
+    "grep -rn 'Include guard:' sdk/",
+    "grep -rn 'ABI version:' sdk/",
+    "grep -rn '\\[CT-11\\]' sdk/",
+    "grep -rn 'libc::' sdk/crates/shared/cabi/presentation/",
+    "grep -rn 'uniffi' sdk/crates/shared/cabi/presentation/",
+    "grep -rn 'pub const SET_CALLBACKS_DRAIN_GRACE_MS' sdk/",
+    "grep -rnE 'level: [0-9]|level as i32' sdk/src/wiring/cabi_wiring.rs sdk/crates/shared/cabi/presentation/src/",
+    "grep -rnE '(allow|expect)\\([^)]*missing_safety_doc|missing_safety_doc[[:space:]]*=[[:space:]]*(\"allow\"|\\{[^}]*\"allow\")|-A[[:space:]]*clippy::missing_safety_doc' sdk/",
+]
+must_match = [
+    "grep -rn '#\\[unsafe(no_mangle)\\]' sdk/crates/shared/cabi/presentation/src/",
+    "grep -rn 'catch_unwind' sdk/crates/shared/cabi/presentation/src/",
+    "grep -rn 'OPERATION_COMPLETED' sdk/crates/shared/cabi/presentation/src/",
+    "grep -rn 'core: \\*mut {c_prefix}_core_t' sdk/crates/shared/cabi/presentation/src/",
+    "grep -rn '{C_PREFIX}_ABI_VERSION' sdk/crates/shared/cabi/presentation/src/",
+    "grep -rn 'pub(crate) const SET_CALLBACKS_DRAIN_GRACE_MS' sdk/crates/shared/cabi/presentation/src/constants/",
+    "grep -rn 'pub const {C_PREFIX}_LOG_LEVEL_' sdk/crates/shared/cabi/presentation/src/constants/",
+    "grep -rn 'log_level_value' sdk/crates/shared/cabi/presentation/src/ sdk/src/wiring/cabi_wiring.rs",
+]
+counts = "One `{c_prefix}_status_t` newtype, 14 status constants, five `{C_PREFIX}_LOG_LEVEL_*` constants, five callback typedefs, one `_last_error_detail`, one `_buf_free`, one Rust-ABI hook, one `pub(crate) const SET_CALLBACKS_DRAIN_GRACE_MS`"
+note = "The `core: *mut {c_prefix}_core_t` count is one per handle-taking export (free, set_callbacks, shutdown and every verb); new takes config and an output pointer; an anonymous handle parameter fails the review even when the grep passes"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+```rust
+// ❌ A second extern "C" site, an untyped handle and a Rust-owning callback out.
+#[no_mangle]
+pub extern "C" fn run_status(handle: *mut c_void, out: *mut Buf) -> i32 {
+    let core = &*(handle as *mut Core);
+    core.run_status(out)
+}
+```
+"""
+good = """
+```rust
+// ✅ One crate, the C name on the Rust item, the handle named after the object.
+/// # Safety
+///
+/// `core` is NULL or a live handle; `run_id` and `out` are NULL or valid for the call.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn {c_prefix}_core_run_status(
+    core: *mut {c_prefix}_core_t,
+    run_id: *const {c_prefix}_id_t,
+    out: *mut {c_prefix}_buf_t,
+) -> {c_prefix}_status_t {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if on_delivering_thread() {
+            return reentrant_status();
+        }
+        if core.is_null() || run_id.is_null() || out.is_null() {
+            return null_pointer_status();
+        }
+        let state = match live_state(core) {
+            Ok(state) => state,
+            Err(status) => return status,
+        };
+        // SAFETY: run_id is non-NULL for this call; the id is Copy.
+        let run_id = unsafe { *run_id };
+        match state.handle.run_status_json(run_id) {
+            Ok(json) => {
+                // SAFETY: out is non-NULL host storage, written only on OK with a
+                // Rust-owned buffer the host releases with the zeroing _buf_free.
+                unsafe { *out = {c_prefix}_buf_t::from_vec(json) };
+                {C_PREFIX}_STATUS_OK
+            }
+            Err(error) => facade_status(&error),
+        }
+    }));
+    result.unwrap_or_else(panic_status)
+}
+
+// ✅ A network-backed verb returns OK with the operation id and reports later.
+/// # Safety
+///
+/// `core` is NULL or a live handle; a non-NULL `request.ptr` points to `request.len` readable
+/// bytes for the call; `out_correlation_id` is NULL or valid for one write.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn {c_prefix}_core_create_task(
+    core: *mut {c_prefix}_core_t,
+    request: {c_prefix}_str_t,
+    out_correlation_id: *mut {c_prefix}_id_t,
+) -> {c_prefix}_status_t {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if on_delivering_thread() {
+            return reentrant_status();
+        }
+        if core.is_null() || out_correlation_id.is_null() {
+            return null_pointer_status();
+        }
+        // SAFETY: a non-NULL request.ptr points to request.len bytes the host keeps for the call.
+        let request = match unsafe { request.to_str("request") } {
+            Ok(text) => text,
+            Err(status) => return status, // NULL_POINTER, or INVALID_UTF8 with its detail
+        };
+        // The handle state comes before the lengths: { NULL, 0 } after shutdown is SHUT_DOWN.
+        let state = match live_state(core) {
+            Ok(state) => state,
+            Err(status) => return status,
+        };
+        if request.is_empty() {
+            return code_status(ERR_VALIDATION_FAILED.as_str(), Some("request"));
+        }
+        match state.handle.create_task(request) {
+            Ok(correlation_id) => {
+                // SAFETY: out_correlation_id is non-NULL host storage written only on OK.
+                unsafe { *out_correlation_id = correlation_id };
+                {C_PREFIX}_STATUS_OK
+            }
+            Err(refusal) => submission_status(&refusal),
+        }
+    }));
+    result.unwrap_or_else(panic_status)
+}
+```
+"""
+header = """
+/* c/include/{project}_core.h (excerpt, generated; never edited by hand) */
+#ifndef {C_PREFIX}_CORE_H
+#define {C_PREFIX}_CORE_H
+
+typedef int32_t {c_prefix}_status_t;
+#define {C_PREFIX}_STATUS_OK 0
+#define {C_PREFIX}_STATUS_PANIC 12
+#define {C_PREFIX}_ABI_VERSION 2
+
+/**
+ * @brief Reads the status of one device run.
+ * @param[in]  core    The core handle (named after the object, L-112).
+ * @param[in]  run_id  The 16-byte device run identifier.
+ * @param[out] out     UTF-8 JSON of `RunStatusRecord`, freed with `{c_prefix}_buf_free`.
+ * @return {C_PREFIX}_STATUS_OK, or a failure status with the detail in
+ *         {c_prefix}_last_error_detail.
+ * @retval {C_PREFIX}_STATUS_OK            out holds the run status JSON
+ * @retval {C_PREFIX}_STATUS_NULL_POINTER  core, run_id or out was NULL
+ * @retval {C_PREFIX}_STATUS_NOT_FOUND     no run has this id (RUN_NOT_FOUND)
+ * @retval {C_PREFIX}_STATUS_CONFLICT      called from a callback on the delivering thread
+ * @retval {C_PREFIX}_STATUS_SHUT_DOWN     the handle was shut down
+ * @retval {C_PREFIX}_STATUS_INTERNAL      an unexpected failure
+ * @retval {C_PREFIX}_STATUS_PANIC         a panic was caught at the boundary
+ * @since 0.1.0
+ *
+ * # Safety
+ *
+ * `core` is NULL or a live handle from `{c_prefix}_core_new`; `run_id` is NULL or points to a
+ * readable `{c_prefix}_id_t`; `out` is NULL or valid for one write of a `{c_prefix}_buf_t`.
+ */
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_run_status({c_prefix}_core_t *core,
+                           const {c_prefix}_id_t *run_id,
+                           {c_prefix}_buf_t *out);
+#endif /* {C_PREFIX}_CORE_H */
+"""
+
+# ============================================================
+# CITATIONS AND AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before adding a C export:
+1. Is the method already in `presentation/exports.toml`? If not, add it there first; this crate
+   invents no verb and holds none back (L-108).
+2. Name the handle parameter `{c_prefix}_core_t *core` (L-112). In the caught body of a
+   status-returning core verb, check `on_delivering_thread()` first, then check for NULL
+   pointers and return `null_pointer_status()` on failure.
+3. Decide `network_backed`: a gateway call returns `OK` with `out_correlation_id` and one
+   `OPERATION_COMPLETED` event; a local read answers synchronously.
+4. Wrap the body in `catch_unwind`, add `#[must_use]`, and keep every `_buf_t` an exact-length
+   boxed slice from `from_vec`, released only by the zeroing `{c_prefix}_buf_free`.
+5. Put the doc lines (`@brief` .. `@since`) and the closing `# Safety` section in `///` lines;
+   put the stakeholder lines in the non-doc block, and never write an `Include guard:` or
+   `ABI version:` prose line (L-66).
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+]
+
+[local_notes]
+where = """
+The crate is `crates/shared/cabi/presentation/`; its files are `core_cabi.rs`, `callbacks_cabi.rs`,
+`status_cabi.rs`, `buffers_cabi.rs`, `vocabulary_cabi.rs`, `config_cabi.rs`, `version_cabi.rs`.
+The root's `src/wiring/cabi_wiring.rs` defines the one Rust-ABI hook. The header is
+`c/include/{project}_core.h`, generated by `cargo xtask export-header`.
+"""

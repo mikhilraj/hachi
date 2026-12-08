@@ -1,0 +1,199 @@
+# ============================================================
+# CROSS-CUTTING RULE: THREADING AND THE CALLBACK SEAM
+# ============================================================
+# Applies to: every infrastructure adapter, every UniFFI callback adapter, every platform call that can block.
+# swift-sdk.md section 3.4, section 5.4, section 6.4 `Threading`; the UniFFI contract and the
+# callback timeout in uniffi-contract.toml.
+
+[metadata]
+
+rule_id = "threading"
+
+layer = "cross_cutting"
+
+category = "concurrency"
+
+severity = "error"
+
+applies_to = ["infrastructure", "api", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "Rust threads enter only through the adapters; the main actor is never synchronously awaited"
+
+description = '''
+The three generated callback protocols are synchronous and are called on Rust threads.
+`AgentEventSink` and `LogSink` return promptly without blocking; their upstream admission protocol
+requires the cross-target decision recorded in ffi/uniffi-bridge.toml [callback_ingress]. The device
+controller answers `.unsupported` synchronously at launch, so no blocking bridge exists in
+production code. The one sanctioned blocking bridge, for a future capability, is a
+`DispatchSemaphore` wait under `callbackTimeoutMillis - callbackMarginMillis` on the adapter's own
+executor. `DispatchQueue.sync` into the main actor is banned because it deadlocks. Every
+infrastructure class carries `Threading:`: the thread the platform callback arrives on, where it
+hops and what may block.
+
+`SdkIsolation` is a kernel value built once by `ScopePhase` and injected. A literal
+`DispatchQueue.main`, a global queue or `@MainActor` is written only in `ScopePhase`,
+`SettingsOpener.swift` (UIKit settings URL), and tests.
+'''
+
+[threads]
+
+callback = "the Rust callback thread; report-only sinks return promptly and never block, while a device answer is immediate"
+
+audio = "the Core Audio render thread; writes into the ring buffer, never allocates and never awaits"
+
+platform = "the main thread for a UIKit or notification call; the adapter hops before the call and never blocks it"
+
+sdk = "the child tasks of the facade tree; every other hop lands here"
+
+bridge = "the one semaphore wait, named, bounded by the callback timeout, and absent from production code"
+
+[executors]
+
+value = "`SdkExecutors(main, default, io, screenReader, audio, callback)`, a kernel value in the shared module"
+
+built_by = "the runtime bootstrap `ScopePhase.swift`, once per process"
+
+main = "the main actor; `SettingsOpener` (UIKit `UIApplication.shared.open` under `#if canImport(UIKit)`) and host-side UI callbacks"
+
+default = "the cooperative pool; CPU work, mapping and the event relay"
+
+io = "a background executor off the main actor; the Keychain read in `KeychainPhase` and data directory creation in `ConfigPhase`"
+
+audio = "the Core Audio render thread (`AVAudioEngine` tap); it writes PCM16 frames into the bounded buffer and never allocates or awaits"
+
+callback = "the executor the one semaphore wait runs on; it exists for the device-control adapter only"
+
+rule = "a class takes `SdkIsolation` and names the executor it uses; a literal queue appears only in the bootstrap and in tests"
+
+
+[main_thread_obligations]
+
+settings = "opening the app's own settings URL in `SettingsOpener.swift`: `@MainActor` under `#if canImport(UIKit)`"
+
+service_callback = "notification callbacks arrive on the system delegate queue; each hops to the SDK tree at once"
+
+never = "no disk I/O, no network, no core call and no lock wait on the main actor"
+
+[background_obligations]
+
+audio = "the render callback runs on the audio thread, never the main actor; frames go to the core through `pushFrames`"
+
+callback = "the core's blocking thread enters the adapter, which returns `.unsupported` synchronously at launch (or hops off the callback thread inside the budget)"
+
+keychain = "the Keychain read runs off the main actor, once per process, during `KeychainPhase`"
+
+[banned]
+
+sync_main = "`DispatchQueue.main.sync` and `DispatchQueue.sync` into any actor: both deadlock under the callback"
+
+blocking_main = "no disk, network, core call or lock wait on the main thread"
+
+detached_thread = "no `Thread`, no `pthread_create`, no `OperationQueue` for business flow"
+
+sleep = "`Thread.sleep` outside a test; `Task.sleep` only in a structured child"
+
+[threading_section]
+
+required_on = "every infrastructure class and every `async` member outside the one-line rule"
+
+content = "the thread that runs the body, each hop and its direction, what may block, the callback timeout"
+
+override = "an override's thread is its class's `Threading:` section; the protocol member carries the contract"
+
+flow = "an `AsyncSequence` property's one-line comment may say `Cancellation: collector-scoped`"
+
+[decision_flow]
+
+start = "name the thread that calls the body: the callback thread, the audio thread, the main actor or a child of the facade tree"
+
+hop = "for each boundary, name the direction and the executor; a hop into the main actor is `await`, never `DispatchQueue.sync`"
+
+block = "ask what may block; only the one semaphore wait may, and it is absent from production code"
+
+record = "write the answer as the `Threading:` section; a hop the section does not name fails review even when the code runs"
+
+[constant_locations]
+
+callback_timeout = "`callbackTimeoutMillis` in `CoreConstants`; an adapter imports it and never re-declares the number"
+
+callback_margin = "`callbackMarginMillis` beside the timeout; the wait is `callbackTimeoutMillis - callbackMarginMillis`"
+
+
+[quick_check]
+
+check = '''
+✅ Do the two report-only sinks return promptly without blocking or spawning one Task per event?
+✅ Does the device controller answer `.unsupported` before any bridge exists?
+✅ Is the one semaphore wait bounded and absent from production code?
+✅ Is `DispatchQueue.sync` absent, and is nothing blocking on the main thread?
+✅ Does every adapter carry `Threading:` with the callback timeout?
+✅ Does every service callback hop to the SDK tree immediately?
+'''
+
+[examples.bad]
+code = '''
+❌ func readScreen() -> ScreenTree {
+❌     DispatchQueue.main.sync { tree.copy() }   // deadlocks on the Rust thread
+❌ }
+❌ // a literal queue on an adapter that hops to main
+❌ let queue = DispatchQueue(label: "shelf.copy", qos: .userInitiated)
+'''
+[examples.good]
+code = '''
+✅ package func readScreen() async -> Result<ScreenTree, PortError> {
+✅     // iOS has no screen-reading capability; no adapter or main-actor hop runs.
+✅     return .failure(.unsupported)
+✅ }
+'''
+
+[examples.lending]
+code = '''
+✅ // The shared bridge translates lifecycle failures before the generated core leaves this layer.
+✅ package final class UniffiAgentCoreAdapter: AgentCoreContract, Sendable {
+✅     private let close: @Sendable () async -> Result<Void, CoreError>
+✅     package init(close: @escaping @Sendable () async -> Result<Void, CoreError>) {
+✅         self.close = close
+✅     }
+✅     package func shutdown() async -> Result<Void, CoreError> { await close() }
+✅ }
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

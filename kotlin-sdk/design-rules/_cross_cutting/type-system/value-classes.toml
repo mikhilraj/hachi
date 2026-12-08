@@ -1,0 +1,138 @@
+# ============================================================
+# CROSS-CUTTING RULE: Value classes
+# ============================================================
+# Applies to: every newtype of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §3.3, §4.1, §10 D28; the source's newtype-pattern.toml,
+# renamed: Kotlin's construct is `@JvmInline value class`, and phantom generics do not survive
+# Kotlin's ABI rules. The value class is the type-safety mechanism: one property, one
+# validation point, one unit.
+
+[metadata]
+rule_id = "value-classes"
+category = "type-system"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api", "kernel"]
+version = "1.0.0"
+
+[rule]
+name = "Single-property newtypes are @JvmInline value classes with one validation point"
+description = """
+A wrapper that exists to distinguish two values of the same primitive is `@JvmInline value
+class {Type}(val value: {Primitive})`: one property, a validated constructor, and no identity
+of its own. It carries the unit (`unixMillis`, `perMille`) and the rule (`E.164`, `BCP-47`
+syntax, `0..1000`, the goal cap). A type with two properties is a data class (`Money`); a
+value that names a state is an enum or a sealed hierarchy. An id never shares a wrapper with
+another id.
+"""
+
+# ============================================================
+# WHEN A VALUE CLASS
+# ============================================================
+
+[when_to_use]
+use = [
+  "an id whose underlying value is a uuid string",
+  "a measured primitive whose unit a caller could confuse (Timestamp, DurationMillis, Pixels, Confidence)",
+  "a constrained text (PhoneNumber, LanguageTag, CurrencyCode, ErrorCode, GoalText, NoticeVersion)",
+  "a typed platform identifier (kernel NodeId and WindowId, shared/core NotificationKey)",
+]
+do_not_use = [
+  "a type with two or more properties: a data class (Money)",
+  "a type that carries behaviour with several fields",
+  "a DTO or a record: those are data classes",
+  "a wrapper that adds no rule and no unit: `value class Name(val value: String)` around a name used once is noise",
+]
+
+[implementation]
+declaration = "@JvmInline value class {Type}(val value: {Primitive})"
+one_property = "exactly one `val` in the primary constructor"
+visibility = "public in the kernel when the value crosses a module; internal for a module-local key"
+validation = "an init block for a rule the compiler can prove, or companion object { fun of(raw): Outcome<{Type}, {Module}Error> } for a fallible parse"
+no_throw = "a fallible constructor returns Outcome; a raw parse that cannot fail (a uuid already checked) may use a private constructor and a factory"
+companion = "constants that belong to the value live in its companion (PER_MILLE_MAX)"
+methods = "`toString`, `Comparable` and an operator only when they express the domain; no `plus` on an id"
+no_inheritance = "a value class is final and cannot extend; it may implement an interface (`Comparable<{Type}>`)"
+sensitive = "NotificationKey and PhoneNumber override toString to redact; no log field carries their raw value"
+
+[boxing]
+rule = "the compiler boxes a value class when it is used as a generic argument, a nullable, or an interface type"
+consequence = "a `List<LoanId>` boxes each id; acceptable for small lists, a reason to prefer a typed accessor for a hot path"
+hot_path = "a per-node loop may use the raw Int behind a Pixels parameter locally and wrap it at the boundary"
+abi = "a value class's members are mangled in the JVM signature; the public API documents it (java_interop note) and hosts are Kotlin"
+
+[newtype_patterns]
+id = "one class per id; a function takes the id type, never a String"
+unit = "Timestamp, DurationMillis, Pixels, Confidence: the name carries the unit"
+constrained_text = "PhoneNumber, LanguageTag, CurrencyCode, ErrorCode, GoalText: the constructor or `of` holds the rule"
+local_key = "NodeId and WindowId are declared in the kernel. NotificationKey belongs to shared/core/domain and stays behind the host API"
+no_collection_wrapper = "a List<T> is not wrapped unless it has a rule; use a typed parameter name"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ value class Id(val value: String)                 // one wrapper for every id
+❌ data class Timestamp(val millis: Long)            // a wrapper with no reason to be a record
+❌ value class Money(val minorUnits: Long, val currency: CurrencyCode)   // two properties
+❌ @JvmInline value class Phone(val raw: String)     // no validation, no E.164 rule
+❌ value class Task(val value: String) { fun plus(other: Task): Task = ... }   // arithmetic on an id
+"""
+
+good = """
+✅ @JvmInline value class LoanId(val value: String) {
+✅     init { require(UUID_PATTERN.matches(value)) }
+✅ }
+✅ @JvmInline value class Timestamp(val unixMillis: Long) {
+✅     init { require(unixMillis >= 0) }
+✅ }
+✅ data class Money(val minorUnits: Long, val currency: CurrencyCode)
+✅ @JvmInline value class PhoneNumber private constructor(val value: String) :
+✅     Comparable<PhoneNumber> {
+✅     val e164: String get() = value
+✅     override fun compareTo(other: PhoneNumber): Int = e164.compareTo(other.e164)
+✅     override fun toString(): String = "<redacted>"
+✅     companion object {
+✅         fun parse(raw: String): Outcome<PhoneNumber, KernelError> =
+✅             if (E164.matches(raw)) Outcome.Ok(PhoneNumber(raw))
+✅             else Outcome.Err(KernelError.InvalidInput("phone"))
+✅     }
+✅ }
+✅ @JvmInline value class Confidence(val perMille: Int) {
+✅     init { require(perMille in 0..PER_MILLE_MAX) }
+✅     companion object { const val PER_MILLE_MAX = 1000 }
+✅ }
+"""
+
+[examples.sensitive]
+code = """
+@JvmInline
+value class NotificationKey(val value: String) {
+    // The key embeds the posting app's tag, which may carry a sender's number.
+    override fun toString(): String = "<redacted>"
+}
+// No log field carries the key; KioskControllerContract.perform passes it internally only.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is the type a single-property @JvmInline value class?
+✅ Is it an id, a unit-bearing primitive or a constrained text, not a two-field record?
+✅ Does it validate in init or in companion.of, returning Outcome?
+✅ Does it carry the unit in its property name?
+✅ Is there no arithmetic on an id and no shared Id wrapper?
+✅ Is a sensitive value's toString redacted?
+✅ Is a collection wrapped only when it has a rule?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]

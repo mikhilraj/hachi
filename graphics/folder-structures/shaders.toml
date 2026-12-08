@@ -1,0 +1,156 @@
+# ============================================================
+# FOLDER STRUCTURE: the one WGSL shader source (graphics/shaders/)
+# ============================================================
+# The single shader source of every render and compute pipeline (L-154, D10; graphics.md §2.1,
+# §4.4, §12.6). One file per PipelineKind: render/{render_kind}.wgsl with vs_main and fs_main,
+# compute/{compute_kind}.wgsl with cs_main. naga translates it in xtask; no build ever compiles a
+# shader and no GLSL, HLSL, MSL or SPIR-V assembly is written by hand.
+# Depth reference: rust-backend's no-inline-literals worked examples (the ❌/✅ form of the rules).
+
+name = "shaders"
+description = """
+graphics/shaders/ is hand-authored WGSL, one file per kind, and the only shader source in the
+repository. Every PipelineKind has exactly one source file and one output per active backend;
+cargo xtask check fails a missing or extra file and a source whose bindings differ from the layout
+the kind declares in graphics-domain. A shader file carries a // header block (the wgsl-module
+comment structure), a // line above each entry point and each binding, and no stakeholder block in
+its generated outputs (naga drops comments, so xtask prepends the generated-file banner to each
+textual output; a binary .spv carries none).
+"""
+
+[layout]
+root = "graphics/shaders/"
+render = "graphics/shaders/render/{render_kind}.wgsl"
+compute = "graphics/shaders/compute/{compute_kind}.wgsl"
+render_entry_points = ["vs_main", "fs_main"]
+compute_entry_points = ["cs_main"]
+workgroup_size = "@workgroup_size from the kind's constant: every ComputeKind declares 64 in graphics-domain work/ and the WGSL repeats the literal in its attribute, kept equal by cargo xtask check"
+kinds = [
+  "render/solid_fill.wgsl (RenderKind::SolidFill)",
+  "render/gradient.wgsl (RenderKind::Gradient)",
+  "render/points.wgsl (RenderKind::Points)",
+  "render/lines.wgsl (RenderKind::Lines)",
+  "render/mesh.wgsl (RenderKind::Mesh)",
+  "render/composite.wgsl (RenderKind::Composite)",
+  "compute/bin_2d.wgsl (ComputeKind::Bin2d)",
+  "compute/min_max_decimate.wgsl (ComputeKind::MinMaxDecimate)",
+  "compute/prefix_sum.wgsl (ComputeKind::PrefixSum)",
+  "compute/force_step.wgsl (ComputeKind::ForceStep)",
+  "compute/ring_tessellate.wgsl (ComputeKind::RingTessellate)",
+]
+
+# ============================================================
+# RULES
+# ============================================================
+
+[rules]
+one_source = "One WGSL source per PipelineKind, and every backend's output comes from it; a shader per backend or a second source language is a violation (L-154)"
+no_tool = "No glslc, shaderc, spirv-val, naga in a shipped crate or a build.rs: naga is a normal dependency of graphics/xtask only (§5.3)"
+naming = "render/{render_kind}.wgsl with vs_main and fs_main; compute/{compute_kind}.wgsl with cs_main; a new kind is a new file in the same PR as the Rust variant, its CPU reference (compute) and the regenerated outputs (§4.4)"
+bindings = "A source's bind group and binding numbers equal the layout the kind declares in graphics-domain; cargo xtask check fails a mismatch (D10)"
+portability = "No float atomics, no subgroup operations and f16 only behind a capability: a back end must be able to translate the source (§6.4, §4.4)"
+header = "A // header block at the top of each file, a // line above each entry point and each binding; no /* */ block comment (a // header survives every preprocessor and minifier)"
+no_stakeholder = "The textual generated outputs (normalised .wgsl, later .metal) carry the generated-file banner, not the stakeholder block; a binary .spv carries neither"
+
+[enforcement]
+xtask = "cargo xtask build-shaders parses and validates every file with naga; cargo xtask check fails a missing or extra file, a workgroup mismatch and a binding-layout mismatch"
+drift = "just check-drift regenerates the SPIR-V and the normalised WGSL and diffs them; a source change without regenerated outputs fails"
+validation = "the debug androidTest run with validation layers and the cross-backend goldens prove naga's translation behaves as the WGSL does on WebGPU (§12.6, §15.2)"
+compliance = "the shaders/ compliance row scans the scan roots for a shader source outside graphics/shaders/ and for a second shader language"
+
+[quick_check]
+check = """
+- Is every PipelineKind represented by exactly one source file, with the right entry points?
+- Is every file WGSL, and is any GLSL, HLSL, MSL or SPIR-V assembly absent?
+- Does each file carry the // header and a // line per entry point and binding?
+- Do the bindings equal the kind's layout in graphics-domain?
+- Is naga named nowhere but xtask, with no glslc or shaderc anywhere?
+- Does a source change come with regenerated, committed outputs?
+"""
+
+[example]
+code = '''
+// graphics/shaders/render/gradient.wgsl
+// Pipeline: Render(RenderKind::Gradient)
+// Entry Points: vs_main, fs_main
+// Bindings: group 0, binding 0, uniform GradientUniforms, read
+// Inputs & Outputs: location 0, vec2<f32> position in physical pixels and location 2, vec2<f32>
+// uv (the gradient-frame displacement Gradient::project wrote: uv.x along the line, uv.y across
+// it) in; location 0, vec4<f32> colour out
+// Portability: no float atomics, no subgroups, f16 behind a capability
+// Reference: none (a render kind has no CPU reference)
+
+// Gradient::uniform_block writes this layout: the clip transform, the stops' offsets four to a
+// vector, their premultiplied linear colours, how many there are (2..=MAX_GRADIENT_STOPS) and the
+// shape (0 for GradientShape::Linear, GRADIENT_SHAPE_RADIAL for GradientShape::Radial).
+struct GradientUniforms {
+    clip: vec4<f32>,
+    offsets: array<vec4<f32>, 2>,
+    colours: array<vec4<f32>, 8>,
+    count: u32,
+    shape: u32,
+}
+
+struct VertexOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+// GradientShape::Radial's shape word; GradientShape::Linear writes 0.
+const GRADIENT_SHAPE_RADIAL: u32 = 1u;
+
+// Binding: group 0, binding 0, uniform GradientUniforms, read.
+@group(0) @binding(0) var<uniform> uniforms: GradientUniforms;
+
+// Vertex entry point: maps the physical-pixel position to clip space and passes its gradient-frame
+// uv through; uv is affine in the position, so its interpolation is exact.
+@vertex
+fn vs_main(@location(0) position: vec2<f32>, @location(2) uv: vec2<f32>) -> VertexOut {
+    var out: VertexOut;
+    out.clip_position = vec4<f32>(position * uniforms.clip.xy + uniforms.clip.zw, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+// The offset of stop `index`, four to a vector.
+fn stop_offset(index: u32) -> f32 {
+    return uniforms.offsets[index / 4u][index % 4u];
+}
+
+// Fragment entry point: the premultiplied colour of the place between the two stops around it,
+// where the place is uv.x for a linear gradient and length(uv), the distance from the centre in
+// radii, for a radial one, evaluated per fragment; before the first stop it is the first colour
+// and after the last the last.
+@fragment
+fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+    let place = select(input.uv.x, length(input.uv), uniforms.shape == GRADIENT_SHAPE_RADIAL);
+    var colour = uniforms.colours[0];
+    for (var index = 1u; index < uniforms.count; index++) {
+        let lower = stop_offset(index - 1u);
+        let span = stop_offset(index) - lower;
+        if (place >= lower) {
+            let share = select(1.0, clamp((place - lower) / span, 0.0, 1.0), span > 0.0);
+            colour = mix(uniforms.colours[index - 1u], uniforms.colours[index], share);
+        }
+    }
+    return colour;
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "graphics.md §4.4, §5.3, §6.4, §12.6 and §15.2",
+  "design-rules/shaders/wgsl-source.toml",
+  "design-rules/shaders/naga-translation.toml",
+  "comment-structures/shaders/wgsl-module.toml",
+]
+do = [
+  "add a kind's WGSL file in the same change as its Rust variant and CPU reference",
+  "keep the // header and the per-entry-point lines",
+  "regenerate and commit the outputs with the source",
+]
+never = [
+  "write a second shader language or a second shader per backend",
+  "compile a shader in a build step",
+  "hand-edit a generated .spv or .wgsl",
+]

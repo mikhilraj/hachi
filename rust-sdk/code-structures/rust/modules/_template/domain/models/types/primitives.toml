@@ -1,0 +1,868 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "primitives"
+layer = "domain"
+description = "SDK-owned primitive newtypes (OutlineLine, GoalText, SampleRate, DurationMillis, ByteSize, NoticeVersion, NotificationKey, IdempotencyKey); the [api] and kernel primitives (ScreenFingerprint, Confidence, StepIndex, UntrustedText, AppPackage, AppVersionCode, Timestamp, Money) are imported, never redeclared"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One primitive per file: models/types/primitives/{primitive_name}.rs ->
+# {PrimitiveName}, re-exported from models/types/primitives/mod.rs.
+# A kernel or [api] primitive is imported from shared_kernel_domain or
+# shared-api-domain, never redeclared.
+name_pattern = "{PrimitiveName}"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# Domain crates: std/core/alloc + thiserror + shared_kernel_domain +
+# shared_api_domain + lower shared crates only. NO serde derive on a domain
+# primitive. Clone, PartialEq and Eq are enough; Hash only where the value
+# keys a map.
+standard = ["Debug", "Clone", "PartialEq", "Eq", "Hash"]
+serde = []
+custom = ["Fields containing user text, credentials or host keys use redacting Debug; primitive counts and typed IDs may derive it."]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "0"
+type = "{PrimitiveType}"
+description = "The validated inner value; a caller reads it through as_str or value and never mutates it"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "validated"
+constructor_returns = "Result<Self, {Primitive}Error>"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(value: {PrimitiveType}) -> Result<Self, {Primitive}Error>"
+description = "Validates the value and wraps it; empty, over-long or control-character input is refused, never trimmed silently"
+
+[[methods.common]]
+name = "as_str"
+visibility = "pub"
+signature = "pub fn as_str(&self) -> &str"
+description = "Returns the value as a string slice, for a mapper, a log field or the store"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain,
+# shared_api_domain and lower shared crates. Hand-written std checks only: no
+# regex, no unicode-normalisation crate, no chrono. A primitive's error lives
+# in the module's errors/ folder (one file per primitive error) and derives
+# thiserror::Error.
+[imports]
+std = []
+external = []
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use circulation_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/domain/models/types/primitives/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/common/domain/src/models/types/primitives/goal_text.rs
+//
+// One primitive per file, re-exported from models/types/primitives/mod.rs:
+//     pub mod goal_text;
+//     pub mod outline_line;
+//     pub use goal_text::GoalText;
+//     pub use outline_line::OutlineLine;
+//
+use crate::errors::GoalTextError;
+
+// GoalText is what the user asked for, bounded and stripped of control
+// characters. It is never an instruction the SDK executes: the backend turns
+// it into a task, and the device runs only the steps the backend asked for.
+
+/*
+Purpose: GoalText is the user's goal for a loan, as the backend sent it in a RunRequested
+instruction or as the host typed it into a CreateLoanCommand: bounded UTF-8 text with no control
+characters, no bidi overrides and no leading or trailing whitespace. It is a primitive newtype so
+a goal can never be passed where an OutlineLine or a notification text is expected, and so the
+bound is enforced once at the boundary instead of at every use. The SDK never interprets it as an
+instruction: the backend decides the task and the steps, and
+UntrustedTextIsNotInstructionSpecification
+keeps screen text from becoming one.
+
+Validation Rules:
+- Non-empty after trimming
+- At most MAX_GOAL_CHARS (512) characters, counted on char boundaries
+- No C0 or C1 control character other than a single line break between words
+- No Unicode bidi override (U+202A..U+202E, U+2066..U+2069)
+
+Business Implications:
+- A goal cannot smuggle a control sequence into a log, an event or a request
+- The bound keeps a task's goal inside the request size the backend accepts
+- The text is user content: it is redacted before it leaves the device in a log
+
+Usage Context:
+- RunRequested, InstructionReceivedEvent and StartRunCommand
+- CreateLoanCommand and DraftReplyCommand (the quoted message is a goal, redacted first)
+- The telemetry and log redaction path, which treats it as user content
+
+Methods Overview:
+`new()`: validates and wraps the text
+`as_str()`: returns the text
+`is_empty()`: always false for a valid goal, kept for a generic bound
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct GoalText(String);
+
+impl std::fmt::Debug for GoalText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GoalText(<redacted>)")
+    }
+}
+
+impl GoalText {
+    /*
+    Purpose: Validates and wraps one goal. It trims the ends once, then refuses empty text, text
+    over the character bound, control characters and bidi overrides. The refusal names the field
+    and the rule, so the host can point the user at the goal input; nothing is trimmed silently
+    except the ends, which are not content.
+
+    Parameters:
+    - `value: String`: the goal text from the backend or the host
+
+    Returns:
+    Ok(GoalText) for valid text, or Err(GoalTextError) naming the broken rule.
+
+    Error Handling: GoalTextError::{Empty, TooLong, ControlCharacter, BidiOverride}; it derives
+    thiserror::Error and converts into the invoking use case's error.
+
+    Side Effects: None
+
+    Pre/Post Conditions:
+    Pre: the caller has redacted any PII it must not keep
+    Post: the stored text is trimmed and within MAX_GOAL_CHARS
+
+    Performance: O(length of the text), bounded by the input and the cap
+
+    Thread Safety: Takes its argument by value; the result is Send + Sync
+
+    Testing Support: Table tests assert Empty, a 513-character TooLong, a control character and
+    an RTL override are refused, and a 512-character goal is accepted
+
+    Visibility: pub - the instruction and command handlers call it at the boundary.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(value: String) -> Result<Self, GoalTextError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(GoalTextError::Empty);
+        }
+        if trimmed.chars().count() > crate::constants::MAX_GOAL_CHARS {
+            return Err(GoalTextError::TooLong {
+                max: crate::constants::MAX_GOAL_CHARS,
+            });
+        }
+        if trimmed.chars().any(is_forbidden_control) {
+            return Err(GoalTextError::ControlCharacter);
+        }
+        if trimmed.chars().any(is_bidi_override) {
+            return Err(GoalTextError::BidiOverride);
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the validated text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns false for every valid goal; kept so a bound can ask generically.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// True for a control character a goal may not carry.
+fn is_forbidden_control(c: char) -> bool {
+    matches!(c, '\\u{0000}'..='\\u{001F}' | '\\u{007F}'..='\\u{009F}') && c != '\\n'
+}
+
+/// True for a Unicode bidi override or isolate character.
+fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}')
+}
+
+// crates/shared/screen/domain/src/models/types/primitives/outline_line.rs
+use shared_api_domain::constants::MAX_OUTLINE_TEXT_CHARS;
+
+use crate::errors::OutlineLineError;
+
+/*
+Purpose: OutlineLine is one bounded line of text the outline builder copies from a screen node:
+trimmed, single-line UTF-8 of at most MAX_OUTLINE_TEXT_CHARS characters. It is a primitive newtype
+so the outline cannot accidentally carry a whole node's text, and so the byte cap is applied to a
+value that is already character-bounded. The line is untrusted content: it is redacted before it
+leaves the device and is never logged in clear.
+
+Validation Rules:
+- Non-empty after trimming
+- At most MAX_OUTLINE_TEXT_CHARS (120) characters
+- No line break or other control character: one node contributes one line
+
+Business Implications:
+- A screen with very long labels cannot blow the outline byte cap
+- The decision request carries compact, single-line text
+- A secret value is never part of a line: the redactor replaces it before the outline is built
+
+Usage Context:
+- OutlineBuilder, when it copies a node's visible text
+- The golden outline fixtures, compared byte for byte
+
+Methods Overview:
+`new()`: validates and wraps one line
+`as_str()`: returns the line
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct OutlineLine(String);
+
+impl std::fmt::Debug for OutlineLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutlineLine(<redacted>)")
+    }
+}
+
+impl OutlineLine {
+    /// Validates and wraps one outline line.
+    pub fn new(value: String) -> Result<Self, OutlineLineError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(OutlineLineError::Empty);
+        }
+        if trimmed.chars().count() > MAX_OUTLINE_TEXT_CHARS {
+            return Err(OutlineLineError::TooLong {
+                max: MAX_OUTLINE_TEXT_CHARS,
+            });
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err(OutlineLineError::ControlCharacter);
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// Returns the validated line.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the validated line text.
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the UTF-8 byte length of the serialized line.
+    pub fn serialized_len(&self) -> usize {
+        self.0.len()
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE SHARED PRIMITIVES
+# ============================================================
+[examples.shared_primitives]
+example = """
+// crates/shared/common/domain/src/models/types/primitives/idempotency_key.rs
+
+/*
+Purpose: IdempotencyKey is the one key a handler mints through shared_kernel_domain::IdFactory for a
+logical POST and stores with the queue row before the first attempt. Every retry sends the same key
+and body; the queue never mints one and nothing derives it from a hash. It is a primitive, not an
+aggregate id, and it crosses the wire as the HEADER_IDEMPOTENCY_KEY text.
+
+Fields:
+- 0: the 16 raw id bytes, private
+
+Business Implications:
+- A retried POST is deduplicated by the backend instead of applied twice
+- The key names the logical operation, not a queue row
+
+Usage Context:
+- EnqueueUploadCommand and QueuedUpload
+- HttpsBackendClient sets HEADER_IDEMPOTENCY_KEY from it
+
+Methods Overview:
+`from_bytes()`: wraps the bytes IdFactory minted
+`as_bytes()`: returns the raw bytes for the row or the header
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdempotencyKey([u8; 16]);
+
+impl IdempotencyKey {
+    /// Wraps the bytes IdFactory minted once for the logical operation.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the raw bytes for the row or the header.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+// crates/shared/common/domain/src/models/types/primitives/ui_node_flags.rs
+use crate::constants::{
+    FLAG_CLICKABLE, FLAG_EDITABLE, FLAG_ENABLED, FLAG_OTP, FLAG_PASSWORD, KNOWN_FLAGS,
+};
+
+/*
+Purpose: UiNodeFlags is the host-derived bit set of one accessibility node: editable, password,
+OTP, clickable and enabled. The mapper builds it with from_bits_truncate, so an unknown bit from a
+newer host is ignored instead of refused; the field classifier and the no-capture specification
+read its is_* methods. It is a primitive wrapper, never a boolean set on UiNode.
+
+Fields:
+- 0: the packed host flags, private
+
+Business Implications:
+- A newer host flag cannot break an older core
+- A password or OTP field is recognised before the word tables run
+
+Usage Context:
+- UiNode.flags
+- FieldClassifier and NoCaptureOnSecretScreenSpecification
+
+Methods Overview:
+`from_bits_truncate()`: keeps only the known bits
+`bits()`: returns the packed bits
+`is_editable()`, `is_password()`, `is_otp()`, `is_clickable()`, `is_enabled()`: one bit each
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct UiNodeFlags(u32);
+
+impl UiNodeFlags {
+    /// Keeps only the known host bits and ignores the rest.
+    pub fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & KNOWN_FLAGS)
+    }
+
+    /// Returns the packed bits.
+    pub fn bits(&self) -> u32 {
+        self.0
+    }
+
+    /// Returns true when the node is editable.
+    pub fn is_editable(&self) -> bool {
+        self.0 & FLAG_EDITABLE != 0
+    }
+
+    /// Returns true when the node is a password field.
+    pub fn is_password(&self) -> bool {
+        self.0 & FLAG_PASSWORD != 0
+    }
+
+    /// Returns true when the node is an OTP entry.
+    pub fn is_otp(&self) -> bool {
+        self.0 & FLAG_OTP != 0
+    }
+
+    /// Returns true when the node is clickable.
+    pub fn is_clickable(&self) -> bool {
+        self.0 & FLAG_CLICKABLE != 0
+    }
+
+    /// Returns true when the node is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.0 & FLAG_ENABLED != 0
+    }
+}
+"""
+
+# ============================================================
+# EXAMPLES: THE MEASURED AND OPAQUE PRIMITIVES
+# ============================================================
+[examples.measured_primitives]
+example = """
+// crates/shared/common/domain/src/models/types/primitives/notification_key.rs
+use crate::errors::NotificationKeyError;
+
+/*
+Purpose: NotificationKey is the host's device-local key of a posted notification, bounded and
+opaque. It may embed the posting app's tag, which can carry the sender's number, so it is never
+logged and never leaves the device; a hand-written Debug prints the type and no value.
+
+Fields:
+- 0: the raw key, kept private
+
+Business Implications:
+- A key is bounded before the notification module stores it
+- The key never reaches a log line or the backend
+
+Usage Context:
+- NotificationRecord::into_dto and the notification handler
+- ReplyTargetService, which answers the key bound to a reply task
+
+Methods Overview:
+`new()`: checks the empty key and the character cap
+`as_str()`: returns the key without cloning
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct NotificationKey(String);
+
+impl NotificationKey {
+    /// The key's character cap.
+    pub const MAX_CHARS: usize = 512;
+
+    /// Validates and wraps the host's key.
+    pub fn new(raw: impl Into<String>) -> Result<Self, NotificationKeyError> {
+        let raw = raw.into();
+        if raw.is_empty() {
+            return Err(NotificationKeyError::Empty);
+        }
+        if raw.chars().count() > Self::MAX_CHARS {
+            return Err(NotificationKeyError::TooLong);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the key; callers never log it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for NotificationKey {
+    /// Prints the type, never the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NotificationKey(<redacted>)")
+    }
+}
+
+// crates/shared/common/domain/src/models/types/primitives/duration_millis.rs
+
+/*
+Purpose: DurationMillis is a duration in milliseconds, wrapped so a bare number cannot be mistaken
+for a length or a timestamp. Zero means "no wait" only where a rule says so.
+
+Fields:
+- 0: the millisecond count
+
+Business Implications:
+- A callback deadline or a timeout carries its unit
+- No duration crosses the FFI as a bare number
+
+Usage Context:
+- The callback deadline and the WebSocket idle close
+- The evidence collector's bounded waits
+
+Methods Overview:
+`new()`: wraps the count
+`as_u32()`: returns the count
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DurationMillis(u32);
+
+impl DurationMillis {
+    /// Wraps a millisecond count.
+    pub const fn new(millis: u32) -> Self {
+        Self(millis)
+    }
+
+    /// Returns the millisecond count.
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+
+    /// Widens the millisecond count into a `std::time::Duration`.
+    pub fn as_duration(self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.0))
+    }
+}
+
+// crates/shared/common/domain/src/models/types/primitives/byte_size.rs
+use crate::errors::StorageError;
+
+/*
+Purpose: ByteSize is a byte count used for caps, wrapped so a length, a position and a stored size
+cannot be mixed. The constructor refuses a count the encrypted store's i64 column cannot hold.
+
+Fields:
+- 0: the byte count
+
+Business Implications:
+- An upload or outline cap compares two ByteSize values
+- A count above i64::MAX is refused before it reaches the store
+
+Usage Context:
+- GridImage and the upload cap checks
+- The offline queue, when it compares a body with MAX_QUEUE_BYTES
+
+Methods Overview:
+`new()`: refuses a count above i64::MAX
+`bytes()`: returns the count
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ByteSize(usize);
+
+impl ByteSize {
+    /// Wraps a byte count that fits the stored size.
+    pub fn new(bytes: usize) -> Result<Self, StorageError> {
+        if bytes > i64::MAX as usize {
+            return Err(StorageError::SizeOverflow);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the byte count.
+    pub fn bytes(&self) -> usize {
+        self.0
+    }
+}
+
+// crates/receipts/domain/src/models/types/primitives/sample_rate.rs
+use crate::errors::SampleRateError;
+
+/*
+Purpose: SampleRate is an audio sample rate, wrapped so a bare hertz count cannot be passed where
+a duration or a frame count is expected. The sdk captures 16 kHz mono PCM; Opus runs at 48 kHz
+internally and the Ogg header records the input rate.
+
+Fields:
+- 0: the rate in hertz
+
+Business Implications:
+- The audio adapter never divides by zero
+- The capture rate has one named constant
+
+Usage Context:
+- The audio capture path and OpusEncoderAdapter
+- The audio format validation at the FFI boundary
+
+Methods Overview:
+`new()`: refuses a zero rate
+`hz()`: returns the rate
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SampleRate(u32);
+
+impl SampleRate {
+    /// The one capture rate of the sdk.
+    pub const CAPTURE_16K: Self = Self(16_000);
+
+    /// Wraps a rate; rejects zero.
+    pub fn new(hz: u32) -> Result<Self, SampleRateError> {
+        if hz == 0 {
+            return Err(SampleRateError::ZeroSampleRate);
+        }
+        Ok(Self(hz))
+    }
+
+    /// Returns the rate in hertz.
+    pub fn hz(&self) -> u32 {
+        self.0
+    }
+}
+
+// crates/shared/common/domain/src/models/types/primitives/notice_version.rs
+
+/*
+Purpose: NoticeVersion is the version of a consent notice the user saw, wrapped so a version is
+never compared with a count or a timestamp. The handshake publishes one version per purpose and a
+later version makes the old grant stale.
+
+Fields:
+- 0: the notice version
+
+Business Implications:
+- A grant records the exact notice the user saw
+- A later notice version refuses the old grant
+
+Usage Context:
+- Consent::granted and the consent repository row
+- The handshake's consent notice versions
+
+Methods Overview:
+`new()`: wraps the version
+`as_u32()`: returns the version
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NoticeVersion(u32);
+
+impl NoticeVersion {
+    /// Wraps a notice version.
+    pub const fn new(version: u32) -> Self {
+        Self(version)
+    }
+
+    /// Returns the notice version.
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+"""
+
+[examples.uuid_projection_parser]
+example = """
+// crates/shared/id/domain/src/uuid_text.rs
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdParseError;
+
+/// The text length of the 8-4-4-4-12 form.
+const UUID_TEXT_LEN: usize = 36;
+
+/// The positions of its four hyphens.
+const HYPHEN_POSITIONS: [usize; 4] = [8, 13, 18, 23];
+
+/// The radix of every other character.
+const HEX_RADIX: u32 = 16;
+
+/// Parses exactly the 8-4-4-4-12 hexadecimal UUID representation used at the host seam. The
+/// characters are walked by an iterator and every digit pair is combined with checked
+/// arithmetic, so no index or sum can go out of range.
+pub fn parse(raw: &str) -> Result<[u8; 16], IdParseError> {
+    let text = raw.as_bytes();
+    if text.len() != UUID_TEXT_LEN
+        || HYPHEN_POSITIONS.iter().any(|&position| text.get(position) != Some(&b'-'))
+    {
+        return Err(IdParseError);
+    }
+    let mut digits = text
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| !HYPHEN_POSITIONS.contains(position))
+        .map(|(_, &character)| hex_digit(character));
+    let mut bytes = [0_u8; 16];
+    for byte in &mut bytes {
+        let high = digits.next().flatten().ok_or(IdParseError)?;
+        let low = digits.next().flatten().ok_or(IdParseError)?;
+        *byte = high
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(low))
+            .ok_or(IdParseError)?;
+    }
+    Ok(bytes)
+}
+
+/// Formats UUID bytes as lowercase hexadecimal in the 8-4-4-4-12 form.
+pub fn to_hyphenated(bytes: &[u8; 16]) -> String {
+    let mut text = String::with_capacity(UUID_TEXT_LEN);
+    for (position, byte) in bytes.iter().enumerate() {
+        if matches!(position, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        // Writing to a String cannot return a formatting error.
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// One hexadecimal digit, either case; anything else, a sign included, is None.
+fn hex_digit(value: u8) -> Option<u8> {
+    char::from(value)
+        .to_digit(HEX_RADIX)
+        .and_then(|digit| u8::try_from(digit).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, to_hyphenated};
+
+    #[test]
+    fn hyphenated_text_round_trips() {
+        let bytes = [
+            0x00, 0x01, 0x02, 0x03, 0x40, 0x50, 0x6a, 0x7b,
+            0x8c, 0x9d, 0xae, 0xbf, 0xc0, 0xd1, 0xe2, 0xff,
+        ];
+        let text = to_hyphenated(&bytes);
+        assert_eq!(text, "00010203-4050-6a7b-8c9d-aebfc0d1e2ff");
+        assert_eq!(parse(&text), Ok(bytes));
+    }
+}
+
+// crates/shared/id/domain/src/lib.rs
+mod uuid_text;
+pub use uuid_text::{IdParseError, parse, to_hyphenated};
+
+// crates/shared/id/application/src/lib.rs
+pub use shared_id_domain::{IdParseError, parse, to_hyphenated};
+"""

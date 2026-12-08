@@ -1,0 +1,1316 @@
+# ============================================================
+# CODE STRUCTURE: app / composition_root
+# ============================================================
+# The one place that builds the desktop process: run(), the Tauri builder, the managed AppState,
+# the generate_handler! list, the setup hook, the RunEvent loop and the shutdown order.
+# Source: desktop.md section 3 rule 5, section 4 row 1, section 7.3;
+# folder-structures/app/composition_root.toml; design-rules/app/composition_root.toml.
+# Depth reference: stack/c-lib/code-structures/c/modules/_template/abi/functions.toml (section 8).
+
+[metadata]
+category = "composition_root"
+layer = "app"
+description = """
+The composition root of the shell. It settles single-instance ownership before it opens the one
+rolling ShellLog (so only the first instance owns shell.log), constructs the one CabiCore over the
+C ABI (or IncompatibleCore when the ABI check refuses the library, keeping the window on the
+update-required view), the CoreHandle, KeyStore, Notifier (for the detected package mode), Startup,
+SingleInstance and Paths, registers AppState and the generate_handler! list of all nineteen
+commands, configures Tauri.toml's tray and main window in the setup hook and only then starts the
+single-instance and notification-activation listeners (each logs a failed poll and retries),
+enters the RunEvent loop and owns the shutdown order: state.shutdown_core() -> state.log().flush()
+when the pump drained (a drain deadline expiry is reported on stderr instead, never through the
+stalled writer) -> remove tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle
+slot, stop the notice worker) -> _free on the last CoreHandle drop. Its UiChannel keeps the latest
+update requirement, each notice's IPC copy and every undelivered notification route until the
+current document's UI reports its event listener installed (LISTENER_READY_NAME; a document that
+starts loading clears the report), and its TauriEventSink hands each core notice's native copy to
+one ordered notice worker, which shows it once through AppState::notify off the pump. It holds no
+command body, calls no {c_prefix}_* symbol and decides no business rule.
+"""
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+line_length = 100
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # structs, impls and free functions take /* */; fields take /// (comment-conventions/formatting.toml [usage])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+file = "src-tauri/src/app/composition_root.rs"
+name_pattern = "ProcessGuards | TauriEventSink | UiChannel"
+companion = "run(), start_core(), launch_message(), forward_second_launch(), setup(), on_run_event(), shutdown(), flush_log(), report_drain_deadline_expired(), spawn_notice_worker(), spawn_single_instance_listener(), spawn_activation_listener(), listen(), poll_of(), Poll, ipc_event_from_core(), show_notice(), notice_route(), push_bounded(), NOTIFICATION_TITLE, UI_RETAIN_CAPACITY, NOTICE_RETAIN_CAPACITY, TauriEventSink, UiChannel, PendingUi, NativeNotices, ShellLogSink, StartedCore, Listeners and ProcessGuards (AppState and ShellError live in crates/shell/application/src/state.rs)"
+mutability = "immutable after construction"
+mod_file = "src-tauri/src/app/mod.rs"
+mod_rule = "mod.rs declares composition_root, window and tray and re-exports run; no other module joins app/ without a row in folder-structures/app/composition_root.toml"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# ProcessGuards, TauriEventSink and ShellLogSink hold RAII guards, AppHandle slots and trait objects; none derives Debug, Clone or serde.
+standard = []
+serde = []
+custom = []
+note = "ProcessGuards implements Drop (waking the single-instance listener stop Condvar) and is never Clone, Debug or serialized; AppState lives in crates/shell/application/src/state.rs"
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "composition-root guards; AppState fields live in crates/shell/application/src/state.rs"
+
+[[fields.common]]
+name = "_handle"
+type = "Option<Arc<CoreHandle>>"
+description = "ProcessGuards RAII-only field: the one owning handle, shared with CabiCore so the last Arc runs _free exactly once (kept outside shell-application); None while IncompatibleCore stands in"
+
+[[fields.common]]
+name = "_single_instance"
+type = "Arc<SingleInstanceGuard>"
+description = "ProcessGuards RAII-only field: the first launch's named mutex/pipe or lock file/socket guard, held behind Arc while the listener holds a Weak reference so Drop releases once"
+
+[[fields.common]]
+name = "listener_stop"
+type = "Arc<(Mutex<bool>, Condvar)>"
+description = "ProcessGuards field: stop flag + Condvar signaled by impl Drop for ProcessGuards so the single-instance and activation listeners exit immediately on shutdown"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "run"
+constructor_pattern = "process entry"
+constructor_returns = "Result<(), Box<dyn Error>>"
+
+[[methods.common]]
+name = "run"
+visibility = "pub"
+signature = "pub fn run() -> Result<(), Box<dyn Error>>"
+description = "Settles single-instance ownership before init_log, builds every adapter once (start_core falls back to IncompatibleCore on an ABI refusal; the notifier follows the detected package mode), constructs shell_application::AppState::new(...) and ProcessGuards, registers AppState, the nineteen-command handler list and the page-load hook (a document that starts loading clears the UI's listener report), runs setup and enters the RunEvent loop"
+
+[[methods.common]]
+name = "start_core"
+visibility = "private"
+signature = "fn start_core(config: CabiConfig, log_sink: &Arc<dyn LogSink>) -> Result<StartedCore, Box<dyn Error>>"
+description = "Builds CabiCore, starts EventPump over its pending map and installs the callbacks; on CoreError::Incompatible logs the refusal and returns IncompatibleCore with no handle, so the window opens on the update-required view with every operational command disabled; any other failure is a startup error"
+
+[[methods.common]]
+name = "ipc_event_from_core"
+visibility = "private"
+signature = "fn ipc_event_from_core(event: CoreEvent) -> Option<Event>"
+description = "Exhaustively maps shell_domain::port::CoreEvent into shell_presentation::ipc::events::Event at the composition root (returning None for CoreEvent::Log; UpdateRequired keeps its min_app_version) so core/ never imports ipc/ and ipc/ stays pure; an OperationFailed error goes through the command's own From<ShellError> for IpcError, so the event code equals the code the waiting command returned"
+
+[[methods.common]]
+name = "spawn_single_instance_listener"
+visibility = "private"
+signature = "fn spawn_single_instance_listener(guard: Weak<SingleInstanceGuard>, ui: Arc<UiChannel>, stop: Arc<(Mutex<bool>, Condvar)>, log: Arc<dyn ShellLog>) -> Result<(), Box<dyn Error>>"
+description = "Spawns the blocking listener reading SingleInstanceGuard::next() through listen() and dispatching window::show_and_focus onto the main thread via run_on_main_thread until ProcessGuards drops; a failed read is one warn line per run of failures and is retried after LISTENER_POLL_INTERVAL, and only shutdown or the dropped guard ends it; setup() is its only caller, after the main window is ready"
+
+[[methods.common]]
+name = "spawn_activation_listener"
+visibility = "private"
+signature = "fn spawn_activation_listener(notifier: Arc<dyn Notifier>, ui: Arc<UiChannel>, stop: Arc<(Mutex<bool>, Condvar)>, log: Arc<dyn ShellLog>) -> Result<(), Box<dyn Error>>"
+description = "Spawns the blocking listener that takes each notification activation route from the notifier once (platform::notifications::activate) through listen(), focuses the main window on the main thread and hands the route to UiChannel, which emits Event::NotificationActivated { route } once the UI reported its listener and keeps the route until then; a failed read is logged once per run of failures and retried, and only shutdown ends it; setup() is its only caller, after the main window is ready"
+
+[[methods.common]]
+name = "launch_message"
+visibility = "private"
+signature = "fn launch_message(arguments: impl IntoIterator<Item = OsString>, cwd: PathBuf) -> ForwardedLaunch"
+description = "Builds the forwarded message from std::env::args_os() (program name skipped) and the working directory without a Unicode conversion, so a non-Unicode argument is forwarded losslessly and never panics"
+
+[[methods.common]]
+name = "forward_second_launch"
+visibility = "private"
+signature = "fn forward_second_launch() -> Result<(), Box<dyn Error>>"
+description = "The second-launch path: forwards launch_message(args_os, current_dir) and returns the forward result, so a failed forward (SingleInstanceUnavailable) is a process error, never a successful exit; it never opens shell.log, which the first instance owns alone"
+
+[[methods.common]]
+name = "setup"
+visibility = "private"
+signature = "fn setup(app: &mut App, first_event: Event, listeners: Listeners) -> Result<(), Box<dyn Error>>"
+description = "Configures Tauri.toml's tray (menu and primary click) and main window (via tray_by_id and get_webview_window), listens for the UI's LISTENER_READY_NAME report (Listener::listen_any -> UiChannel::listener_ready), emits hello on ipc::events::EVENT_NAME or hands update-required (while IncompatibleCore stands in) to UiChannel, which replays it on every report, and then starts the notice worker and the single-instance and activation listeners, so a launch forwarded or a notification clicked during startup waits until the window can take focus; performs no business call"
+
+[[methods.common]]
+name = "spawn_notice_worker"
+visibility = "private"
+signature = "fn spawn_notice_worker(ui: Arc<UiChannel>) -> Result<(), Box<dyn Error>>"
+description = "Starts the one notice worker on Tauri's blocking pool: it shows each native notice UiChannel queued, in arrival order and the ones that arrived before setup first, through AppState::notify (show_notice), so a slow OS notifier never holds EventSink::emit or the pump; detach() stops it; setup() is its only caller"
+
+[[methods.common]]
+name = "on_run_event"
+visibility = "private"
+signature = "fn on_run_event(app: &AppHandle, event: RunEvent, guards: &mut Option<ProcessGuards>, ui: &UiChannel)"
+description = "ExitRequested { code: None, .. } hides the window to the tray while explicit app.exit(0) (code: Some(_)) proceeds; Exit takes ProcessGuards once, runs shutdown and then detaches the UiChannel, clearing the AppHandle slot and stopping the notice worker"
+
+[[methods.common]]
+name = "shutdown"
+visibility = "private"
+signature = "fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards)"
+description = "Calls state.shutdown_core() (later verbs are refused before the C ABI, the pump hands on and flushes its accepted lines and outstanding waiters answer SHUT_DOWN); on Drained it flushes state.log() through flush_log, and on DeadlineExpired, when the pump may still hold the log writer's lock inside a stalled write, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
+
+[[methods.common]]
+name = "flush_log"
+visibility = "private"
+signature = "fn flush_log(log: &dyn ShellLog)"
+description = "Flushes the one log after a drained shutdown, and behind the pump's last line through ShellLogSink::flush; on LogFlushError it records one best-effort diagnostic line (the writer lock is free again by then) and flushes once more, so the pump's failed final flush is recorded even when the composition root's flush later succeeds or never runs; the process exits either way"
+
+[[methods.common]]
+name = "report_drain_deadline_expired"
+visibility = "private"
+signature = "fn report_drain_deadline_expired()"
+description = "Writes one allow-listed note (level, action_kind core_shutdown, status drain_deadline_expired) to stderr, a path that never takes the log writer's lock, so a stalled writer can never hold shutdown or the process guards"
+
+[[methods.common]]
+name = "UiChannel"
+visibility = "private"
+signature = "struct UiChannel { app: Arc<Mutex<Option<AppHandle>>>, pending: Mutex<PendingUi>, native: Mutex<NativeNotices>, native_ready: Condvar }"
+description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also stops the notice worker), show_natively() queues a notice's native copy for the worker (next_native() hands it on in order), require_update() keeps the latest update requirement and emits it, deliver_notice() and deliver_route() queue a notice's IPC copy and a notification route, listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits each queued notice and route once (each leaves its queue only after it was emitted), and document_started(), called by the page-load hook, clears the report so the next document's listener is waited for; the route queue holds at most UI_RETAIN_CAPACITY (32) routes and each notice queue NOTICE_RETAIN_CAPACITY (the pump's EVENT_QUEUE_CAPACITY) notices, dropping the oldest when full"
+
+[[methods.common]]
+name = "TauriEventSink::emit"
+visibility = "pub"
+signature = "fn emit(&self, event: CoreEvent)"
+description = "Maps the CoreEvent through ipc_event_from_core and emits it through UiChannel; a CoreEvent::Notice's native copy is queued for the notice worker, which shows it once through AppState::notify with Notice { title: NOTIFICATION_TITLE ({display_name}), body: the event's text, route: notice_route(kind) } (a refused notice is one warn line, never a body), its Event::Notice goes to UiChannel::deliver_notice, and an update requirement goes to UiChannel::require_update for replay; emit never waits on the OS notifier"
+
+[[methods.common]]
+name = "listen"
+visibility = "private"
+signature = "fn listen<T>(stop: &(Mutex<bool>, Condvar), log: &dyn ShellLog, action_kind: &str, poll: impl FnMut() -> Poll<T>, deliver: impl FnMut(T))"
+description = "The one loop both listeners run: hands each polled item on, waits LISTENER_POLL_INTERVAL on the stop Condvar after an idle or failed poll, logs a failed poll once per run of failures and retries it, and exits only on shutdown or Poll::Closed"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "manual composition root; no DI container and no service locator"
+note = """
+run() is the only constructor of CabiCore (or IncompatibleCore), TauriTrayAdapter, KeyStore,
+Notifier, Startup, SingleInstance, Paths and ShellLog. It passes the pure domain ports to
+shell_application::AppState::new(...) and hands AppState to the Tauri builder with .manage(state),
+while keeping CoreHandle and SingleInstanceGuard in composition-root ProcessGuards and handing the
+notifier to the activation listener. Commands receive State<'_, AppState> and call AppState's typed
+orchestration methods; tests build AppState::new(...) with fakes in tests/support/.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# app/ names tauri only through shared_tauri_presentation; it names no external crate directly and no
+# {c_prefix}_* symbol. The adapter is the only place the C ABI is named.
+[imports]
+std = [
+    "std::collections::VecDeque",
+    "std::error::Error",
+    "std::ffi::OsString",
+    "std::io::Write",
+    "std::path::PathBuf",
+    "std::sync::{Arc, Condvar, Mutex, Weak}",
+    "std::time::Duration",
+]
+external = [
+    "shared_logging_domain::{LogLevel, ShellLog, ShellLogLine}",
+    "shared_platform_domain::{ForwardedLaunch, Notice, Notifier, PlatformError}",
+    "shared_tauri_infrastructure::async_runtime",
+    "shared_tauri_presentation::tauri::{App, AppHandle, Emitter, Listener, Manager, RunEvent}",
+    "shell_application::{AppState, ShellError}",
+    "shell_domain::port::{CoreError, CoreEvent, CoreNoticeKind, CorePort, DrainOutcome, EventSink, LogSink, TrayPort}",
+    "shell_infrastructure::core::adapter::{CabiConfig, CabiCore, EXPECTED_ABI_VERSION, IncompatibleCore}",
+    "shell_infrastructure::core::callbacks::CallbackSink",
+    "shell_infrastructure::core::events::{EVENT_QUEUE_CAPACITY, EventPump}",
+    "shell_infrastructure::core::handle::CoreHandle",
+    "shell_infrastructure::platform",
+    "shell_infrastructure::platform::single_instance::{InstanceRole, SingleInstanceGuard}",
+    "shell_presentation::commands",
+    "shell_presentation::ipc::events::{CoreStatusPayload, EVENT_NAME, Event, LISTENER_READY_NAME, NoticeKind, OperationOutcome, ROUTE_FINES, ROUTE_HOLDS, ROUTE_LOANS}",
+]
+crate = []
+
+[imports.rules]
+scope = "src-tauri/src/app/composition_root.rs (pure composition root outside crates/); AppState and ShellError live in crates/shell/application/src/state.rs (S-66)"
+cross_layer = "shell_{layer} workspace crates (shell_domain, shell_application, shell_infrastructure, shell_presentation; S-66)"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+tauri = "tauri is named only through shared_tauri_presentation::tauri; a direct tauri import in app/ is a finding"
+external_owner = "external crates enter strictly through the layered capability crates under crates/shared/{tauri,json,platform,logging}/{domain,application,infrastructure,presentation}/"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/app/composition_root/"
+use_comment_structure = true
+rule_ref = "design-rules/app/composition_root.toml"
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/desktop/design-rules/app/_app_layer_rules.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/separation-of-concerns.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''
+// src-tauri/src/app/composition_root.rs
+//
+// Pure composition root outside crates/: constructs infrastructure adapters, wires
+// shell_application::AppState::new(...) (declared in crates/shell/application/src/state.rs),
+// registers shell_presentation::commands and owns process shutdown via ProcessGuards (S-66).
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::Duration;
+
+use shared_logging_domain::{LogLevel, ShellLog, ShellLogLine};
+use shared_platform_domain::{ForwardedLaunch, Notice, Notifier, PlatformError};
+use shared_tauri_infrastructure::async_runtime;
+use shared_tauri_presentation::tauri::{App, AppHandle, Emitter, Listener, Manager, RunEvent};
+use shell_application::{AppState, ShellError};
+use shell_domain::port::{
+    CoreError, CoreEvent, CoreNoticeKind, CorePort, DrainOutcome, EventSink, LogSink, TrayPort,
+};
+use shell_infrastructure::core::adapter::{
+    CabiConfig, CabiCore, EXPECTED_ABI_VERSION, IncompatibleCore,
+};
+use shell_infrastructure::core::callbacks::CallbackSink;
+use shell_infrastructure::core::events::{EVENT_QUEUE_CAPACITY, EventPump};
+use shell_infrastructure::core::handle::CoreHandle;
+use shell_infrastructure::platform;
+use shell_infrastructure::platform::single_instance::{InstanceRole, SingleInstanceGuard};
+use shell_presentation::commands;
+use shell_presentation::ipc::events::{
+    CoreStatusPayload, EVENT_NAME, Event, LISTENER_READY_NAME, NoticeKind, OperationOutcome,
+    ROUTE_FINES, ROUTE_HOLDS, ROUTE_LOANS,
+};
+
+/// Exhaustively translates a pure domain CoreEvent to the presentation IPC Event at the
+/// composition root so shell-infrastructure never imports ipc/ and ipc/ stays pure (S-66).
+/// Returns None for CoreEvent::Log (diagnostic lines travel through ShellLogSink, not the UI). A
+/// failure's code comes from the command's own From<ShellError> for IpcError, so the UI event and
+/// the waiting command carry the same code.
+fn ipc_event_from_core(event: CoreEvent) -> Option<Event> {
+    match event {
+        CoreEvent::OperationProgress {
+            correlation_id,
+            step,
+            label,
+        } => Some(Event::OperationProgress {
+            correlation_id: correlation_id.into_string(),
+            step,
+            label,
+        }),
+        CoreEvent::OperationCompleted {
+            correlation_id,
+            outcome: _,
+        } => Some(Event::OperationCompleted {
+            correlation_id: correlation_id.into_string(),
+            outcome: OperationOutcome { ok: true },
+        }),
+        CoreEvent::OperationFailed {
+            correlation_id,
+            error,
+        } => Some(Event::OperationFailed {
+            correlation_id: correlation_id.into_string(),
+            code: commands::IpcError::from(ShellError::from(error))
+                .code
+                .to_string(),
+        }),
+        CoreEvent::Notice { kind, text } => Some(Event::Notice {
+            kind: match kind {
+                CoreNoticeKind::HoldAvailable => NoticeKind::HoldAvailable,
+                CoreNoticeKind::DueSoon => NoticeKind::DueSoon,
+                CoreNoticeKind::FineRecorded => NoticeKind::FineRecorded,
+            },
+            text,
+        }),
+        CoreEvent::CoreStatus {
+            abi_version,
+            available,
+        } => Some(Event::CoreStatus(CoreStatusPayload {
+            abi_version,
+            available,
+        })),
+        CoreEvent::UpdateRequired { min_app_version } => {
+            Some(Event::UpdateRequired { min_app_version })
+        }
+        CoreEvent::Log { .. } => None,
+    }
+}
+
+/// The notification title: the app name, expanded once from the config; never invented text.
+const NOTIFICATION_TITLE: &str = "{display_name}";
+
+/// The UI route a click on a notice of `kind` opens; Event::NotificationActivated carries it back.
+fn notice_route(kind: CoreNoticeKind) -> &'static str {
+    match kind {
+        CoreNoticeKind::HoldAvailable => ROUTE_HOLDS,
+        CoreNoticeKind::DueSoon => ROUTE_LOANS,
+        CoreNoticeKind::FineRecorded => ROUTE_FINES,
+    }
+}
+
+/// Shows one core notice through the managed AppState::notify: the configured app title, the
+/// event's user-facing text and its kind's route. A refused or failed notice is one warn line with
+/// no body; nothing is shown when no AppState is managed. Only the notice worker calls it, so a
+/// slow OS notifier never holds the pump.
+fn show_notice(app: &AppHandle, kind: CoreNoticeKind, text: String) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let notice = Notice {
+        title: NOTIFICATION_TITLE.to_owned(),
+        body: text,
+        route: notice_route(kind).to_owned(),
+    };
+    if state.notify(&notice).is_err() {
+        state.log().log(ShellLogLine {
+            level: LogLevel::Warn,
+            action_kind: Some("notify".to_owned()),
+            status: Some("failed".to_owned()),
+            error_code: Some("PLATFORM_UNAVAILABLE".to_owned()),
+            ..ShellLogLine::empty()
+        });
+    }
+}
+
+/// The most notification routes UiChannel keeps until the current document listens; a full queue
+/// drops its oldest route, so a UI that never reports cannot grow it without bound.
+const UI_RETAIN_CAPACITY: usize = 32;
+
+/// The most notices each notice queue keeps: the pump's own bound on queued notices, so a burst the
+/// pump accepted is never cut short here; a full queue drops its oldest notice.
+const NOTICE_RETAIN_CAPACITY: usize = EVENT_QUEUE_CAPACITY;
+
+/// Appends `item`, dropping the oldest entry once the queue holds `capacity`.
+fn push_bounded<T>(queue: &mut VecDeque<T>, capacity: usize, item: T) {
+    if queue.len() == capacity {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+/// What the current document's UI must not miss before it reports its EVENT_NAME listener.
+#[derive(Default)]
+struct PendingUi {
+    /// Set by the current document's LISTENER_READY_NAME report; cleared when a document starts
+    /// loading, because the old document's listener went with it.
+    listening: bool,
+
+    /// The latest update requirement; replayed on every listener report.
+    update_required: Option<Event>,
+
+    /// IPC notices not yet emitted to a listening document, oldest first; each leaves once
+    /// emitted.
+    notices: VecDeque<Event>,
+
+    /// Notification routes not yet emitted to a listening document, oldest first; each leaves
+    /// once emitted.
+    routes: VecDeque<Event>,
+}
+
+/// The native copies of notices, in arrival order, for the one notice worker.
+#[derive(Default)]
+struct NativeNotices {
+    /// Notices not yet handed to AppState::notify, oldest first.
+    queue: VecDeque<(CoreNoticeKind, String)>,
+
+    /// Set by detach(): the worker exits and later notices are not shown.
+    stopped: bool,
+}
+
+/*
+Purpose: UiChannel is the composition root's one path to the UI. It reads the AppHandle slot the
+setup hook fills and the exit handler clears, and it tracks each notice's two deliveries apart.
+The native copy waits in an ordered queue that one notice worker drains through AppState::notify
+once setup has started it, so a slow OS notifier never holds the pump. The IPC copy, like each
+notification route and the latest update requirement, waits until the current document reports its
+EVENT_NAME listener installed (LISTENER_READY_NAME); a document that starts loading clears that
+report, so an event emitted while the next document has no listener yet is kept, not lost. Each
+retained notice and route is emitted once, oldest first; the update requirement is replayed on
+every report.
+
+Thread Safety: one lock orders the IPC state and one lock and Condvar order the native queue; the
+AppHandle is cloned out of its slot before each emit and no lock is held across AppState::notify.
+*/
+struct UiChannel {
+    /// The AppHandle slot the setup hook fills and the exit handler clears.
+    app: Arc<Mutex<Option<AppHandle>>>,
+
+    /// The current document's listener state and the IPC events it must not miss.
+    pending: Mutex<PendingUi>,
+
+    /// The native copies of notices the notice worker shows.
+    native: Mutex<NativeNotices>,
+
+    /// Wakes the notice worker for a queued notice or the stop.
+    native_ready: Condvar,
+}
+
+impl UiChannel {
+    /// Builds the one channel around the AppHandle slot.
+    fn new(app: Arc<Mutex<Option<AppHandle>>>) -> Self {
+        Self {
+            app,
+            pending: Mutex::new(PendingUi::default()),
+            native: Mutex::new(NativeNotices::default()),
+            native_ready: Condvar::new(),
+        }
+    }
+
+    /// The AppHandle while the slot holds one.
+    fn handle(&self) -> Option<AppHandle> {
+        self.app.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Emits one event while the AppHandle is set; returns whether it left.
+    fn emit(&self, event: Event) -> bool {
+        self.handle()
+            .is_some_and(|app| app.emit(EVENT_NAME, event.envelope()).is_ok())
+    }
+
+    /// Fills the slot from the setup hook; the notice worker setup starts then shows the native
+    /// notices that waited for the managed AppState.
+    fn attach(&self, app: AppHandle) {
+        *self.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+    }
+
+    /// Clears the slot on setup failure or exit and stops the notice worker; later events are
+    /// dropped.
+    fn detach(&self) {
+        self.app.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.native
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = true;
+        self.native_ready.notify_all();
+    }
+
+    /// Queues the native copy of one notice for the notice worker and returns at once.
+    fn show_natively(&self, kind: CoreNoticeKind, text: String) {
+        let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        if native.stopped {
+            return;
+        }
+        push_bounded(&mut native.queue, NOTICE_RETAIN_CAPACITY, (kind, text));
+        self.native_ready.notify_one();
+    }
+
+    /// The notice worker's next notice, oldest first; waits while none is queued and returns None
+    /// once detach() stopped the worker.
+    fn next_native(&self) -> Option<(CoreNoticeKind, String)> {
+        let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if native.stopped {
+                return None;
+            }
+            if let Some(notice) = native.queue.pop_front() {
+                return Some(notice);
+            }
+            native = self
+                .native_ready
+                .wait(native)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Records the latest update requirement and emits it now; every listener report replays it.
+    fn require_update(&self, event: Event) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.update_required = Some(event.clone());
+        self.emit(event);
+    }
+
+    /// Queues the IPC copy of one notice and emits the queue while the current document listens;
+    /// a notice leaves the queue only after it was emitted.
+    fn deliver_notice(&self, event: Event) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        push_bounded(&mut pending.notices, NOTICE_RETAIN_CAPACITY, event);
+        if pending.listening {
+            self.emit_queue(&mut pending.notices);
+        }
+    }
+
+    /// Queues one notification route and emits the queue while the current document listens; a
+    /// route leaves the queue only after it was emitted.
+    fn deliver_route(&self, route: String) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let event = Event::NotificationActivated { route };
+        push_bounded(&mut pending.routes, UI_RETAIN_CAPACITY, event);
+        if pending.listening {
+            self.emit_queue(&mut pending.routes);
+        }
+    }
+
+    /// The current document's report that its EVENT_NAME listener is installed: replays the latest
+    /// update requirement and emits every retained notice and route once, oldest first.
+    fn listener_ready(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.listening = true;
+        if let Some(event) = pending.update_required.clone() {
+            self.emit(event);
+        }
+        self.emit_queue(&mut pending.notices);
+        self.emit_queue(&mut pending.routes);
+    }
+
+    /// A document started loading (a reload or a navigation): the old document's listener is gone,
+    /// so notices and routes are kept again until the new document reports its listener.
+    fn document_started(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .listening = false;
+    }
+
+    /// Emits the queued events in order, stopping at the first one that cannot leave yet.
+    fn emit_queue(&self, queue: &mut VecDeque<Event>) {
+        while let Some(event) = queue.front().cloned() {
+            if !self.emit(event) {
+                break;
+            }
+            queue.pop_front();
+        }
+    }
+}
+
+/// Starts the one notice worker on Tauri's blocking pool: it shows each queued native notice
+/// through AppState::notify in arrival order, off the pump, until detach() stops it. setup() is
+/// its one caller, after the AppHandle is attached and AppState is managed.
+fn spawn_notice_worker(ui: Arc<UiChannel>) -> Result<(), Box<dyn Error>> {
+    async_runtime::spawn_blocking(move || {
+        while let Some((kind, text)) = ui.next_native() {
+            if let Some(app) = ui.handle() {
+                show_notice(&app, kind, text);
+            }
+        }
+    })
+    .map_err(|_| -> Box<dyn Error> { "notice worker failed to start".into() })?;
+    Ok(())
+}
+
+/*
+Purpose: TauriEventSink is the app's EventSink over the UiChannel. A CoreEvent::Notice is queued
+for the notice worker, which shows it once through AppState::notify (title, text and route), and
+its Event::Notice is kept until the current document listens; an update requirement is emitted and
+kept, so every listener report replays it; every other event is emitted while the AppHandle is set
+and dropped outside that interval. emit never waits on the OS notifier.
+
+Thread Safety: Called on the pump task and the dispatch workers; UiChannel orders its state.
+*/
+pub struct TauriEventSink {
+    /// The one path to the UI's listener and the notice worker.
+    ui: Arc<UiChannel>,
+}
+
+impl TauriEventSink {
+    /// Builds the one sink over the UI channel run() shares with the setup hook.
+    fn new(ui: Arc<UiChannel>) -> Self {
+        Self { ui }
+    }
+}
+
+impl EventSink for TauriEventSink {
+    /// Maps shell_domain::CoreEvent -> shell_presentation::ipc::events::Event at the composition
+    /// root and emits; a notice is also queued for the notice worker, and a notice and an update
+    /// requirement are kept for the current document's listener.
+    fn emit(&self, event: CoreEvent) {
+        if let CoreEvent::Notice { kind, text } = &event {
+            self.ui.show_natively(*kind, text.clone());
+        }
+        match ipc_event_from_core(event) {
+            Some(event @ Event::UpdateRequired { .. }) => self.ui.require_update(event),
+            Some(event @ Event::Notice { .. }) => self.ui.deliver_notice(event),
+            Some(event) => {
+                self.ui.emit(event);
+            }
+            None => {}
+        }
+    }
+}
+
+/*
+Purpose: ShellLogSink is the app's LogSink over the one shared-logging-domain ShellLog.
+PumpTask::run passes it allow-listed lines on Tauri's Tokio blocking pool and flushes it once after
+its last accepted line at shutdown, through flush_log, so a failed final flush is recorded at once
+even when the composition root's own flush later succeeds or never runs. CabiCore::shutdown also
+uses it for diagnostics after detaching callbacks. The logging infrastructure crate owns the local
+rolling log.
+
+Thread Safety: Both sides are Send + Sync. Appends and rotation run off the callback thread.
+*/
+struct ShellLogSink(Arc<dyn ShellLog>);
+
+impl LogSink for ShellLogSink {
+    /// Forwards one allow-listed line to the one rolling log.
+    fn log(&self, line: ShellLogLine) {
+        self.0.log(line);
+    }
+
+    /// Flushes the rolling log behind the pump's last line through flush_log, which records a
+    /// failure once and flushes again; it runs even when the drain deadline expired.
+    fn flush(&self) {
+        flush_log(self.0.as_ref());
+    }
+}
+
+/// Wait interval between non-blocking polls of the single-instance and notification-activation
+/// listeners when nothing is queued or a read failed; ProcessGuards::drop notifies the Condvar
+/// immediately so shutdown never waits for this interval.
+const LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// What one listener poll found.
+enum Poll<T> {
+    /// One item to hand on now; the listener polls again at once.
+    Item(T),
+
+    /// Nothing waiting; the listener waits LISTENER_POLL_INTERVAL.
+    Idle,
+
+    /// A failed read; recorded once per run of failures and retried after the wait.
+    Failed,
+
+    /// The adapter is gone for good; the listener exits.
+    Closed,
+}
+
+/// Reads one adapter result as a poll; a read error is Failed, never the end of the listener.
+fn poll_of<T>(result: Result<Option<T>, PlatformError>) -> Poll<T> {
+    match result {
+        Ok(Some(item)) => Poll::Item(item),
+        Ok(None) => Poll::Idle,
+        Err(_) => Poll::Failed,
+    }
+}
+
+/*
+Purpose: listen() is the one loop both listeners run on Tauri's blocking pool. It polls its
+adapter and hands each item to `deliver`. After an idle or failed poll it waits
+LISTENER_POLL_INTERVAL on the stop Condvar, so ProcessGuards::drop ends the wait at once. A failed
+poll is one warn line per run of failures (action_kind names the listener) and is retried after
+the wait; the loop ends only on shutdown or when the adapter is gone (Poll::Closed).
+*/
+fn listen<T>(
+    stop: &(Mutex<bool>, Condvar),
+    log: &dyn ShellLog,
+    action_kind: &str,
+    mut poll: impl FnMut() -> Poll<T>,
+    mut deliver: impl FnMut(T),
+) {
+    let (lock, cvar) = stop;
+    let mut failing = false;
+    loop {
+        if *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+            break;
+        }
+        match poll() {
+            Poll::Item(item) => {
+                failing = false;
+                deliver(item);
+                continue;
+            }
+            Poll::Idle => failing = false,
+            Poll::Failed => {
+                if !failing {
+                    log.log(ShellLogLine {
+                        level: LogLevel::Warn,
+                        action_kind: Some(action_kind.to_owned()),
+                        status: Some("poll_failed".to_owned()),
+                        error_code: Some("PLATFORM_UNAVAILABLE".to_owned()),
+                        ..ShellLogLine::empty()
+                    });
+                }
+                failing = true;
+            }
+            Poll::Closed => break,
+        }
+        let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped {
+            break;
+        }
+        let _ = cvar.wait_timeout(stopped, LISTENER_POLL_INTERVAL);
+    }
+}
+
+/*
+Purpose: ProcessGuards holds the composition-root-only RAII lifecycle guards (CoreHandle,
+SingleInstanceGuard and the listeners' stop signal) outside shell_application::AppState so
+shell-application keeps zero infrastructure dependencies (S-66).
+
+Responsibilities:
+- Keep the core alive while process guards are in use (no handle while IncompatibleCore stands in)
+- Hold Arc<SingleInstanceGuard> for the process lifetime so Drop releases the mutex or lock file
+  once
+- Signal and wake the single-instance and activation listeners on Drop so they stop before exit
+
+Invariants:
+- Exactly one ProcessGuards per running desktop instance
+- Never passed into shell-application or shell-presentation
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+struct ProcessGuards {
+    /// Shared RAII handle to the in-process C ABI core; dropped with ProcessGuards before App
+    /// drops. None while IncompatibleCore stands in for a refused library.
+    _handle: Option<Arc<CoreHandle>>,
+
+    /// First-launch named mutex/pipe or lock file/Unix socket guard; released once on Drop.
+    _single_instance: Arc<SingleInstanceGuard>,
+
+    /// Stop flag + Condvar shared with both listener tasks; notified on Drop.
+    listener_stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for ProcessGuards {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.listener_stop;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+}
+
+/// The core run() starts with: the port AppState holds and, for a live CabiCore, the handle
+/// ProcessGuards shares.
+struct StartedCore {
+    /// CabiCore, or IncompatibleCore when the ABI check refused the library.
+    port: Arc<dyn CorePort>,
+
+    /// The live core's shared handle; None for IncompatibleCore.
+    handle: Option<Arc<CoreHandle>>,
+}
+
+/*
+Purpose: start_core builds the one CabiCore, starts the event pump and installs the callbacks.
+When CabiCore::new refuses the linked library's ABI (CoreError::Incompatible) it logs the refusal
+and returns IncompatibleCore with no handle instead of failing, so the window still opens: hello
+answers CORE_INCOMPATIBLE, the UI shows the update-required view and every operational command is
+disabled with the same code. Any other failure is a startup error.
+
+Returns: the StartedCore; Err for any failure other than the ABI refusal.
+*/
+fn start_core(
+    config: CabiConfig,
+    log_sink: &Arc<dyn LogSink>,
+) -> Result<StartedCore, Box<dyn Error>> {
+    match CabiCore::new(config) {
+        Ok(mut core) => {
+            let pump = EventPump::start(core.pending(), Arc::clone(log_sink))?;
+            core.install_callbacks(Arc::new(CallbackSink::new(pump, Arc::clone(log_sink))))?;
+            let handle = Arc::clone(core.handle());
+            Ok(StartedCore {
+                port: Arc::new(core),
+                handle: Some(handle),
+            })
+        }
+        Err(refusal @ CoreError::Incompatible { .. }) => {
+            log_sink.log(ShellLogLine {
+                level: LogLevel::Error,
+                action_kind: Some("core_start".to_owned()),
+                status: Some("incompatible".to_owned()),
+                error_code: Some("CORE_INCOMPATIBLE".to_owned()),
+                ..ShellLogLine::empty()
+            });
+            Ok(StartedCore {
+                port: Arc::new(IncompatibleCore::new(refusal)),
+                handle: None,
+            })
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Shows, unminimizes and focuses the one main window on the UI thread; the listeners call it.
+fn focus_on_main_thread(handle: AppHandle) {
+    let focus_handle = handle.clone();
+    let _ = handle.run_on_main_thread(move || crate::app::window::focus_main_window(&focus_handle));
+}
+
+/// Spawns the blocking listener that drains ForwardedLaunch messages from SingleInstanceGuard and
+/// focuses the existing main window on the UI thread until ProcessGuards drops. setup() is the one
+/// caller, after the main window is ready, so no forwarded launch is read before it can focus. A
+/// failed read is logged and retried; only shutdown or the dropped guard ends it.
+fn spawn_single_instance_listener(
+    guard: Weak<SingleInstanceGuard>,
+    ui: Arc<UiChannel>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    log: Arc<dyn ShellLog>,
+) -> Result<(), Box<dyn Error>> {
+    async_runtime::spawn_blocking(move || {
+        listen(
+            &stop,
+            log.as_ref(),
+            "single_instance_listener",
+            || match guard.upgrade() {
+                Some(guard) => poll_of(guard.next()),
+                None => Poll::Closed,
+            },
+            |_launch| {
+                if let Some(handle) = ui.handle() {
+                    focus_on_main_thread(handle);
+                }
+            },
+        );
+    })
+    .map_err(|_| -> Box<dyn Error> { "single-instance listener failed to start".into() })?;
+    Ok(())
+}
+
+/*
+Purpose: spawn_activation_listener consumes notification activations after the main window is
+ready. Each route platform::notifications::activate returns is taken from the notifier once: the
+listener focuses the one main window on the UI thread and hands the route to UiChannel, which
+emits Event::NotificationActivated { route } on EVENT_NAME once the UI reported its listener and
+keeps it until then. A failed read is logged and retried; it stops when ProcessGuards drops.
+setup() is its one caller.
+
+Thread Safety: Runs on Tauri's blocking pool; the focus runs on the main thread.
+*/
+fn spawn_activation_listener(
+    notifier: Arc<dyn Notifier>,
+    ui: Arc<UiChannel>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    log: Arc<dyn ShellLog>,
+) -> Result<(), Box<dyn Error>> {
+    async_runtime::spawn_blocking(move || {
+        listen(
+            &stop,
+            log.as_ref(),
+            "notification_activation_listener",
+            || poll_of(platform::notifications::activate(notifier.as_ref())),
+            |route| {
+                if let Some(handle) = ui.handle() {
+                    focus_on_main_thread(handle);
+                }
+                ui.deliver_route(route);
+            },
+        );
+    })
+    .map_err(|_| -> Box<dyn Error> { "activation listener failed to start".into() })?;
+    Ok(())
+}
+
+/// Builds the one message a second launch forwards: its OS arguments after the program name and
+/// its working directory, never converted to Unicode, so a non-Unicode argument arrives as given.
+fn launch_message(arguments: impl IntoIterator<Item = OsString>, cwd: PathBuf) -> ForwardedLaunch {
+    ForwardedLaunch {
+        arguments: arguments.into_iter().skip(1).collect(),
+        working_directory: cwd,
+    }
+}
+
+/// Forwards a second launch's arguments to the first instance and returns the forward result, so a
+/// failed forward (SingleInstanceUnavailable) is a process error, never a successful exit. A second
+/// launch never opens shell.log: the first instance owns the rolling file alone.
+fn forward_second_launch() -> Result<(), Box<dyn Error>> {
+    let launch = launch_message(
+        std::env::args_os(),
+        std::env::current_dir().unwrap_or_default(),
+    );
+    platform::single_instance::forward(&launch).map_err(Into::into)
+}
+
+/// Flushes the one log at shutdown. A failed flush is recorded once as a best-effort line, after
+/// flush() has released the writer lock, and flushed once more; the process exits either way.
+fn flush_log(log: &dyn ShellLog) {
+    if log.flush().is_err() {
+        log.log(ShellLogLine {
+            level: LogLevel::Error,
+            action_kind: Some("log_flush".to_owned()),
+            status: Some("failed".to_owned()),
+            ..ShellLogLine::empty()
+        });
+        let _ = log.flush();
+    }
+}
+
+/// Reports a drain deadline expiry on stderr: the pump may still hold the log writer's lock inside
+/// a stalled write, so this note never touches ShellLog; it carries allow-listed fields only.
+fn report_drain_deadline_expired() {
+    let _ = writeln!(
+        std::io::stderr(),
+        "level=WARN action_kind=core_shutdown status=drain_deadline_expired"
+    );
+}
+
+/*
+Purpose: run() builds the process. It resolves Paths, settles single-instance ownership, and only
+in the first instance initialises ShellLog, so exactly one process ever owns the rolling
+shell.log and its size cap. It then opens the keyring and reads or generates the zeroizing
+32-byte KeyBytes, starts the core (CabiCore, or IncompatibleCore when the ABI check refuses the
+library), selects the notifier and autostart adapters for the detected package mode, constructs
+shell_application::AppState::new(...) and ProcessGuards, registers AppState and the one
+generate_handler! list, and enters the RunEvent loop. It never hides a failure: a failed facade is
+returned and the process exits with a readable message and no window; only the ABI refusal keeps
+the window, on the update-required view.
+
+Responsibilities:
+- Build every adapter exactly once, in the documented order
+- Register the handler list and the managed AppState in the same function
+- Enter the event loop and hand every event to on_run_event
+
+Collaborators:
+- shell_application::AppState, ProcessGuards, window.rs and tray.rs
+- The C ABI's {c_prefix}_abi_version() through CabiCore::new
+
+Invariants:
+- Paths and the single-instance role are settled before the log opens; ShellLog is ready before
+  the keyring, the core or any adapter is built
+- KeyBytes is consumed by CabiConfig and zeroized on drop immediately after _core_new
+- A second CabiCore in one process is refused before a window exists
+- The handler list names every command of ipc::commands::ALL_COMMANDS exactly once
+
+Thread Safety: run() executes on the main thread; every C ABI verb is dispatched by the adapter on
+spawn_blocking.
+
+Error Handling: Returns Result<(), Box<dyn Error>> only at the Tauri boundary; every inner call
+keeps its own typed error.
+
+Performance Considerations: One-time startup work; the log opens before the keyring and the core
+so a later failure is recorded.
+*/
+pub fn run() -> Result<(), Box<dyn Error>> {
+    let paths = platform::paths::select_paths()?;
+
+    // Settle single-instance ownership before the log opens: only the first instance owns the
+    // rolling shell.log (its size cap and rotation), and a second launch forwards and exits.
+    let single_instance = match platform::single_instance::acquire()? {
+        InstanceRole::First(guard) => guard,
+        InstanceRole::Second => return forward_second_launch(),
+    };
+
+    let log = platform::logging::init_log(
+        paths.log_dir(),
+        LogLevel::Info,
+        platform::logging::LOG_MAX_FILES,
+        platform::logging::LOG_MAX_BYTES,
+    )?;
+
+    let key_store = platform::keyring::select()?;
+    let key = platform::keyring::read_or_generate(key_store.as_ref(), &paths)?;
+
+    // Install Tauri's global Tokio handle before EventPump::start so synchronous startup code
+    // spawns onto Tauri's blocking pool without panicking outside an async runtime context.
+    async_runtime::install_handle(
+        shared_tauri_presentation::tauri::async_runtime::handle()
+            .inner()
+            .clone(),
+    );
+
+    let app_handle = Arc::new(Mutex::new(None));
+    let ui = Arc::new(UiChannel::new(Arc::clone(&app_handle)));
+    let event_sink = Arc::new(TauriEventSink::new(Arc::clone(&ui)));
+    let log_sink: Arc<dyn LogSink> = Arc::new(ShellLogSink(Arc::clone(&log)));
+    let core = start_core(
+        CabiConfig::new(
+            key,
+            paths.data_dir().to_path_buf(),
+            event_sink,
+            platform::keyring::random_correlation_id,
+        ),
+        &log_sink,
+    )?;
+    let first_event = match core.port.compatibility() {
+        Ok(()) => Event::Hello(shell_presentation::ipc::version::hello_payload(
+            EXPECTED_ABI_VERSION,
+        )),
+        Err(_) => Event::UpdateRequired {
+            min_app_version: None,
+        },
+    };
+
+    let startup_mode = platform::startup::detect_mode();
+    let notifier = platform::notifications::select(startup_mode)?;
+
+    let tray: Arc<dyn TrayPort> = Arc::new(crate::app::tray::TauriTrayAdapter::new(Arc::clone(
+        &app_handle,
+    )));
+    let listener_log = Arc::clone(&log);
+    let state = AppState::new(
+        core.port,
+        tray,
+        key_store,
+        Arc::clone(&notifier),
+        platform::startup::select(startup_mode)?,
+        paths,
+        log,
+    );
+    let single_instance = Arc::new(single_instance);
+    let listener_guard = Arc::downgrade(&single_instance);
+    let listener_stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let setup_stop = Arc::clone(&listener_stop);
+    let mut guards = Some(ProcessGuards {
+        _handle: core.handle,
+        _single_instance: single_instance,
+        listener_stop,
+    });
+    let page_ui = Arc::clone(&ui);
+    let exit_ui = Arc::clone(&ui);
+
+    let app = shared_tauri_presentation::tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(shared_tauri_presentation::tauri::generate_handler![
+            commands::session::login,
+            commands::session::verify_otp,
+            commands::session::sign_out,
+            commands::loans::list_loans,
+            commands::loans::get_loan,
+            commands::loans::decide_approval,
+            commands::holds::list_holds,
+            commands::holds::place_hold,
+            commands::holds::cancel_hold,
+            commands::fines::list_fines,
+            commands::fines::pay_fine,
+            commands::account::get_profile,
+            commands::account::update_profile,
+            commands::settings::get_settings,
+            commands::settings::set_settings,
+            commands::settings::set_tray_labels,
+            commands::diagnostics::hello,
+            commands::diagnostics::core_status,
+            commands::diagnostics::export_logs,
+            // one line per command, in ipc::commands::ALL_COMMANDS order; the contract test and
+            // cargo xtask check compare this list with ALL_COMMANDS as sets
+        ])
+        // A document that starts loading takes its UI listener with it: notices and routes are
+        // kept again until the new document reports LISTENER_READY_NAME.
+        .on_page_load(move |_webview, payload| {
+            if shared_tauri_presentation::document_started(payload) {
+                page_ui.document_started();
+            }
+        })
+        .setup(move |app| {
+            ui.attach(app.handle().clone());
+            let listeners = Listeners {
+                single_instance: listener_guard,
+                notifier,
+                ui: Arc::clone(&ui),
+                stop: setup_stop,
+                log: listener_log,
+            };
+            let result = setup(app, first_event, listeners);
+            if result.is_err() {
+                ui.detach();
+            }
+            result
+        })
+        .build(shared_tauri_presentation::tauri::generate_context!(
+            "Tauri.toml",
+            ::shared_tauri_presentation::tauri
+        ))?;
+
+    // Exit detaches the UiChannel: the AppHandle slot is cleared and the notice worker stops.
+    // Commands still in flight may hold the core longer.
+    let exit_code =
+        app.run_return(move |app, event| on_run_event(app, event, &mut guards, &exit_ui));
+    if exit_code != 0 {
+        return Err(format!("desktop event loop exited with status {exit_code}").into());
+    }
+    Ok(())
+}
+
+/// What the setup hook hands the two listeners once the main window is ready.
+struct Listeners {
+    /// The single-instance guard the forwarded-launch listener polls through a Weak reference.
+    single_instance: Weak<SingleInstanceGuard>,
+
+    /// The notifier whose activation routes the activation listener consumes.
+    notifier: Arc<dyn Notifier>,
+
+    /// The UI channel: the AppHandle both listeners focus through, the route queue, the
+    /// listener-ready report and the notice worker's queue.
+    ui: Arc<UiChannel>,
+
+    /// The stop signal ProcessGuards::drop raises for both listeners.
+    stop: Arc<(Mutex<bool>, Condvar)>,
+
+    /// The one rolling log a listener records a failed poll in.
+    log: Arc<dyn ShellLog>,
+}
+
+/*
+Purpose: setup() attaches handlers to the Tauri.toml-created tray icon and main window, registers
+the UI's LISTENER_READY_NAME report and hands on the first event: hello is emitted on
+ipc::events::EVENT_NAME for a live core, and update-required, while IncompatibleCore stands in,
+is retained by UiChannel and replayed on every report. The setup closure has already attached the
+AppHandle. Only then does it start the notice worker, which shows the native notices that waited
+for the managed AppState, and the single-instance and notification-activation listeners, so a
+launch forwarded or a notification clicked during startup waits until the window can take focus.
+It performs no business call and constructs no facade: run() already built every adapter and put
+the ports in AppState.
+
+Side Effects: Configures the tray menu and primary click, attaches the window close handler,
+listens for the UI's report, hands on the first event and starts the notice worker and both
+listeners.
+
+Error Handling: A missing config-created tray or window, or a worker or listener that cannot start,
+is a startup error; the process exits before the event loop.
+*/
+fn setup(app: &mut App, first_event: Event, listeners: Listeners) -> Result<(), Box<dyn Error>> {
+    let tray = crate::app::tray::build(app.handle())?;
+    let window = crate::app::window::build(app.handle())?;
+    crate::app::window::show_and_focus(&window);
+    let ready = Arc::clone(&listeners.ui);
+    app.listen_any(LISTENER_READY_NAME, move |_| ready.listener_ready());
+    if matches!(first_event, Event::UpdateRequired { .. }) {
+        listeners.ui.require_update(first_event);
+    } else {
+        app.emit(EVENT_NAME, first_event.envelope())?;
+    }
+    spawn_notice_worker(Arc::clone(&listeners.ui))?;
+    spawn_single_instance_listener(
+        listeners.single_instance,
+        Arc::clone(&listeners.ui),
+        Arc::clone(&listeners.stop),
+        Arc::clone(&listeners.log),
+    )?;
+    spawn_activation_listener(
+        listeners.notifier,
+        listeners.ui,
+        listeners.stop,
+        listeners.log,
+    )?;
+    let _ = tray;
+    Ok(())
+}
+
+/*
+Purpose: on_run_event() keeps the process alive in the tray on implicit/window-close exit requests
+(code: None), lets explicit app.exit(0) from tray Quit (code: Some(_)) proceed to RunEvent::Exit,
+and runs shutdown once with owned ProcessGuards on RunEvent::Exit, then detaches the UiChannel,
+clearing the AppHandle slot and stopping the notice worker.
+
+Thread Safety: Runs on the main thread. shutdown() is idempotent.
+*/
+fn on_run_event(
+    app: &AppHandle,
+    event: RunEvent,
+    guards: &mut Option<ProcessGuards>,
+    ui: &UiChannel,
+) {
+    match event {
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
+            api.prevent_exit();
+            if let Some(window) = app.get_webview_window(crate::app::window::MAIN_WINDOW_LABEL) {
+                let _ = window.hide();
+            }
+        }
+        RunEvent::Exit => {
+            let Some(owned_guards) = guards.take() else {
+                return;
+            };
+            if let Some(state) = app.try_state::<AppState>() {
+                shutdown(app, &state, owned_guards);
+            } else {
+                drop(owned_guards);
+            }
+            ui.detach();
+        }
+        _ => {}
+    }
+}
+
+/*
+Purpose: shutdown() runs the one shutdown order: state.shutdown_core() (refusing later verbs,
+detaching callbacks, letting the pump hand on and flush its accepted lines, resolving outstanding
+waiters with SHUT_DOWN and stopping the core through AppState), flush state.log() through
+flush_log when the pump drained (a failed flush is recorded once), remove the tray icon, then drop
+ProcessGuards. A DrainOutcome of DeadlineExpired means the pump may still be inside a stalled
+LogSink write that holds the log writer's lock: the expiry is reported on stderr, a path that
+never takes that lock, and the flush behind the last line stays with the pump, so the tray and the
+guards are released at once. The pump's own final flush goes through flush_log as well, so a
+failed flush it hit is recorded even when this flush succeeds or never runs. The exit handler then
+detaches the UiChannel. A panic during shutdown is logged once with its code and no payload.
+
+Ownership: ProcessGuards holds one Arc<CoreHandle> and SingleInstanceGuard; CabiCore inside managed
+AppState also owns the handle. The last owner to release it calls _free, even after the loop exits.
+
+Panic Safety: catch_unwind surrounds the body; a panic is logged and swallowed.
+*/
+fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match state.shutdown_core() {
+            DrainOutcome::Drained => flush_log(state.log().as_ref()),
+            DrainOutcome::DeadlineExpired => report_drain_deadline_expired(),
+        }
+        let _ = app.remove_tray_by_id(crate::app::tray::TRAY_ID);
+        drop(guards);
+    }));
+    if result.is_err() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.log().log(ShellLogLine {
+                level: LogLevel::Error,
+                action_kind: Some("shutdown".to_owned()),
+                status: Some("panic".to_owned()),
+                error_code: Some("INTERNAL_PANIC".to_owned()),
+                ..ShellLogLine::empty()
+            });
+            let _ = state.log().flush();
+        }));
+    }
+}
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+- Is run() the only constructor of CabiCore, KeyStore, Notifier, Startup, SingleInstance, Paths and ShellLog?
+- Is AppState the only managed state, with one field per facade?
+- Does the generate_handler! list name every command of ipc::commands::ALL_COMMANDS exactly once (nineteen), checked as a set?
+- Is single-instance ownership settled before init_log, so a second launch never opens shell.log?
+- Does an ABI refusal open the window on the update-required view through IncompatibleCore instead of exiting?
+- Does the activation listener start after the main window is ready and consume each route once, leaving it queued in UiChannel until the current document's LISTENER_READY_NAME report and emitted only then?
+- Is the latest update requirement retained, emitted and replayed on every LISTENER_READY_NAME report, even one that arrived before setup?
+- Does TauriEventSink hand each CoreEvent::Notice's native copy to the one notice worker, which shows it once through AppState::notify with the configured title, the event's text and its kind's route, and keep its Event::Notice until the current document listens, an early notice included?
+- Does a document that starts loading clear the listener report, so a notice or a route during a reload reaches the next document?
+- Do both listeners log a failed poll and retry it after the stop-aware wait, exiting only on shutdown or a closed adapter?
+- Is the shutdown order state.shutdown_core() -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop?
+- Is a second core refused with CORE_ALREADY_CREATED before a window exists?
+- Does a second launch forward args_os losslessly and return the forward error, never Ok(()) on a failed forward?
+- Is the single-instance listener started only by setup(), after the main window is ready?
+- Does a failed log flush at shutdown, the pump's own final flush included, produce exactly one diagnostic line, and is a drain deadline expiry reported on stderr, never through the stalled log writer, with the tray and ProcessGuards released at once and the final flush left to the pump?
+- Does composition_root name no {c_prefix}_* symbol and no business rule?
+"""

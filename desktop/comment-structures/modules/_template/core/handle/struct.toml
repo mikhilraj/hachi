@@ -1,0 +1,278 @@
+# Desktop CoreHandle Struct Comment Structure
+# Structure for the /* */ block above `pub struct CoreHandle`.
+# Source: desktop.md section 6, section 7.4 and section 4 (the handle row);
+# _cross_target comment-structures/_element_map.toml (`struct`) and _rendering.toml.
+
+[metadata]
+layer = "core"
+category = "handle"
+element_type = "struct"
+comment_format = "multi_line_block"  # /* */
+line_prefix = ""
+placement = "above_declaration"
+description = "The RAII owner of the raw core handle: one private {c_prefix}_core_t pointer, Send + Sync, a null check at construction and a Drop that runs _shutdown then _free. It exposes the pointer only through a pub(crate) accessor"
+stakeholder_block = "include"
+
+[format]
+comment_style = "/* */"
+placement = "above_declaration"
+line_prefix = ""
+wrap_column = 100
+blank_line_after = true
+blank_line_between_sections = true
+max_lines = 0
+no_asterisk_column = true
+section_heading = "## {Name}"
+
+# Section 1: Purpose
+[[sections]]
+order = 1
+name = "Purpose"
+required = true
+type = "text"
+description = "What the struct owns and why ownership is separated from CabiCore. At least 50 words."
+validation = "min_length:50"
+example = '''The sole owner of the core's raw handle. Separating it from `CabiCore` gives the pointer one
+`Drop` implementation and one null check, so no verb path can free it and no clone can double-free
+it. `CoreHandle` is the only type in the shell that stores a `{c_prefix}_core_t *`; the adapter
+borrows it for the duration of one call. The separation is what makes the shutdown order
+checkable: `_shutdown` runs explicitly, then `Drop` runs `_free`.'''
+
+# Section 2: Responsibilities
+[[sections]]
+order = 2
+name = "Responsibilities"
+required = true
+type = "heading_with_list"
+format = "## Responsibilities\n- {item}"
+validation = "min_items:3"
+example = '''## Responsibilities
+- Store the non-null pointer returned by `_new`
+- Expose `as_ptr` as the `pub(crate)` pointer accessor for the adapter only
+- Run `_shutdown` then `_free` from `Drop`, each once
+- Offer `shutdown()` so `CabiCore::shutdown()` (triggered via `composition_root::shutdown()` ->
+  `state.shutdown_core()`) can shut down before the drop
+- Keep `Send + Sync` so the adapter can be shared
+- Hold a `CallbackSink` whose NULL clear failed until `_free` returns, then release it'''
+
+# Section 3: Collaborators
+[[sections]]
+order = 3
+name = "Collaborators"
+required = true
+type = "heading_with_list"
+format = "## Collaborators\n- `{name}`: {role}"
+validation = "min_items:2"
+example = '''## Collaborators
+- `CabiCore`: owns one handle, borrows it in every verb, and calls `handle.shutdown()` inside
+  `CabiCore::shutdown()` (triggered via `composition_root::shutdown()` -> `state.shutdown_core()`)
+- `{c_prefix}_core_new`: returns the pointer this type takes ownership of
+- `{c_prefix}_core_shutdown` and `{c_prefix}_core_free`: the lifecycle calls
+- `app::composition_root::ProcessGuards`: holds a shared `Arc<CoreHandle>` for deterministic drop
+  ordering at exit
+- `CoreError`: the construction result for `CoreHandle::new`'''
+
+# Section 4: Invariants
+[[sections]]
+order = 4
+name = "Invariants"
+required = true
+type = "heading_with_list"
+format = "## Invariants\n- {rule}"
+validation = "min_items:4"
+example = '''## Invariants
+- The pointer is non-null from construction to `_free`
+- `_free` runs exactly once, and only from `Drop`
+- `_shutdown` runs at most once explicitly; `Drop` does not repeat it if `shutdown()` succeeded
+- The handle is neither `Clone` nor `Copy`
+- `as_ptr` is `pub(crate)` and is the one pointer accessor; no caller outside `core/` holds the
+  pointer
+- Between `_core_shutdown` and `_core_free` the C ABI core itself remains live and refuses any
+  post-shutdown verb with `{C_PREFIX}_STATUS_SHUT_DOWN` / `"SHUT_DOWN"` (mapped via `map_status` /
+  `last_error_detail`), never dereferencing a freed handle'''
+
+# Section 5: Thread Safety
+[[sections]]
+order = 5
+name = "Thread Safety"
+required = true
+type = "text"
+description = "Why the type is Send + Sync and where the pointer is read."
+validation = "min_length:20"
+example = '''`CoreHandle` is `Send + Sync` because the core's handle is internally synchronised and the
+wrapper holds no lock. The pointer is read on the `spawn_blocking` thread and used for that call
+only.
+`Drop` may run on any thread; it carries no thread-local state and calls only the two lifecycle
+symbols. The wrapper adds no reference count, so no thread can keep the pointer alive after the
+owner drops it.'''
+
+# Section 6: Error Handling
+[[sections]]
+order = 6
+name = "Error Handling"
+required = true
+type = "text"
+description = "Construction and shutdown results and the null rule."
+validation = "min_length:20"
+example = '''The `pub(super) unsafe` `CoreHandle::new(ptr, abi)` returns `Result<Self, CoreError>`.
+A null pointer is `CoreError::internal("INTERNAL")`.
+`shutdown()` is idempotent and returns `Option<{c_prefix}_status_t>`. It returns `Some(status)`
+on the first non-OK `_core_shutdown` so `CabiCore::shutdown` can log it via `LogSink` before
+`ShellLog::flush()`. It returns `None` on OK or subsequent calls.
+`Drop` is infallible. The type never panics on a null or a shut-down handle; those states are
+errors with codes, not assertions.'''
+
+# Section 7: Performance Considerations
+[[sections]]
+order = 7
+name = "Performance Considerations"
+required = true
+type = "text"
+description = "The size and call cost of the wrapper."
+validation = "min_length:15"
+example = '''The struct holds `ptr: NonNull<{c_prefix}_core_t>`, `shutdown: AtomicBool`, `abi: HandleAbi`
+and the `retained` list, empty unless a NULL clear failed. Construction allocates nothing; `as_ptr`
+is a field read; `shutdown` and `Drop` make one call each. The wrapper adds no per-verb cost.'''
+
+# Section 8: Drop Order
+[[sections]]
+order = 8
+name = "Drop Order"
+required = true
+type = "text"
+description = "What Drop does, in order, and what it must not do."
+validation = "min_length:20"
+example = '''`Drop` first calls `let _ = self.shutdown();` (which runs `(self.abi.shutdown)(self.ptr.as_ptr())`
+only if the `AtomicBool` was still false), then `(self.abi.free)(self.ptr.as_ptr())` on the
+`NonNull` pointer, in that order. `shutdown()` returns `Option<{c_prefix}_status_t>` so
+`CabiCore::shutdown` can log a first non-OK status via `LogSink` before `ShellLog::flush()`, while
+`Drop` discards it without logging, joining a thread or waiting for a pending completion. After
+`_free` returns, no callback can run, so `Drop` then releases any `CallbackSink` that
+`retain_until_free` kept for a failed NULL clear. A second `_free` is impossible because
+`CoreHandle` is neither `Clone` nor `Copy` and `Arc<CoreHandle>` runs `Drop` once.'''
+
+# Section 9: Examples
+[[sections]]
+order = 9
+name = "Examples"
+required = true
+type = "list"
+format = "## Examples\n- {example}"
+validation = "min_items:2"
+example = '''## Examples
+- `let handle = unsafe { CoreHandle::new(ptr, abi) }?;` once, after `_new` succeeds
+- `let non_ok = handle.shutdown();` in `CabiCore::shutdown` (logged via `LogSink` if `Some` before
+  `ShellLog::flush()`); `handle` drops at the end of `CabiCore`
+- A null from `_new` returns `CoreError::internal("INTERNAL")` and no handle exists'''
+
+# Stakeholder Metadata Sections
+[[sections]]
+order = 10
+type = "include"
+path = ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml"
+
+[examples]
+complete = '''/*
+CoreHandle: the sole owner of the core's raw handle.
+
+The sole owner of the core's raw handle. Separating it from `CabiCore` gives the pointer one
+`Drop` implementation and one null check, so no verb path can free it and no clone can double-free
+it. `CoreHandle` is the only type in the shell that stores a `{c_prefix}_core_t *`; the adapter
+borrows it for the duration of one call. The separation is what makes the shutdown order
+checkable: `_shutdown` runs explicitly, then `Drop` runs `_free`.
+
+## Responsibilities
+- Store the non-null pointer returned by `_new`
+- Expose `as_ptr` as the `pub(crate)` pointer accessor for the adapter only
+- Run `_shutdown` then `_free` from `Drop`, each once
+- Offer `shutdown()` so `CabiCore::shutdown()` (triggered via `composition_root::shutdown()` ->
+  `state.shutdown_core()`) can shut down before the drop
+- Keep `Send + Sync` so the adapter can be shared
+- Hold a `CallbackSink` whose NULL clear failed until `_free` returns, then release it
+
+## Collaborators
+- `CabiCore`: owns one handle, borrows it in every verb, and calls `handle.shutdown()` inside
+  `CabiCore::shutdown()` (triggered via `composition_root::shutdown()` -> `state.shutdown_core()`)
+- `{c_prefix}_core_new`: returns the pointer this type takes ownership of
+- `{c_prefix}_core_shutdown` and `{c_prefix}_core_free`: the lifecycle calls
+- `app::composition_root::ProcessGuards`: holds a shared `Arc<CoreHandle>` for deterministic drop
+  ordering at exit
+- `CoreError`: the construction result for `CoreHandle::new`
+
+## Invariants
+- The pointer is non-null from construction to `_free`
+- `_free` runs exactly once, and only from `Drop`
+- `_shutdown` runs at most once explicitly; `Drop` does not repeat it if `shutdown()` succeeded
+- The handle is neither `Clone` nor `Copy`
+- `as_ptr` is `pub(crate)` and is the one pointer accessor; no caller outside `core/` holds the
+  pointer
+- Between `_core_shutdown` and `_core_free` the C ABI core itself remains live and refuses any
+  post-shutdown verb with `{C_PREFIX}_STATUS_SHUT_DOWN` / `"SHUT_DOWN"` (mapped via `map_status` /
+  `last_error_detail`), never dereferencing a freed handle
+
+## Thread Safety
+`CoreHandle` is `Send + Sync` because the core's handle is internally synchronised and the
+wrapper holds no lock. The pointer is read on the `spawn_blocking` thread and used for that call
+only.
+`Drop` may run on any thread; it carries no thread-local state and calls only the two lifecycle
+symbols. The wrapper adds no reference count, so no thread can keep the pointer alive after the
+owner drops it.
+
+## Error Handling
+The `pub(super) unsafe` `CoreHandle::new(ptr, abi)` returns `Result<Self, CoreError>`.
+A null pointer is `CoreError::internal("INTERNAL")`.
+`shutdown()` is idempotent and returns `Option<{c_prefix}_status_t>`. It returns `Some(status)`
+on the first non-OK `_core_shutdown` so `CabiCore::shutdown` can log it via `LogSink` before
+`ShellLog::flush()`. It returns `None` on OK or subsequent calls.
+`Drop` is infallible. The type never panics on a null or a shut-down handle; those states are
+errors with codes, not assertions.
+
+## Performance Considerations
+The struct holds `ptr: NonNull<{c_prefix}_core_t>`, `shutdown: AtomicBool`, `abi: HandleAbi`
+and the `retained` list, empty unless a NULL clear failed. Construction allocates nothing; `as_ptr`
+is a field read; `shutdown` and `Drop` make one call each. The wrapper adds no per-verb cost.
+
+## Drop Order
+`Drop` first calls `let _ = self.shutdown();` (which runs `(self.abi.shutdown)(self.ptr.as_ptr())`
+only if the `AtomicBool` was still false), then `(self.abi.free)(self.ptr.as_ptr())` on the
+`NonNull` pointer, in that order. `shutdown()` returns `Option<{c_prefix}_status_t>` so
+`CabiCore::shutdown` can log a first non-OK status via `LogSink` before `ShellLog::flush()`, while
+`Drop` discards it without logging, joining a thread or waiting for a pending completion. After
+`_free` returns, no callback can run, so `Drop` then releases any `CallbackSink` that
+`retain_until_free` kept for a failed NULL clear. A second `_free` is impossible because
+`CoreHandle` is neither `Clone` nor `Copy` and `Arc<CoreHandle>` runs `Drop` once.
+
+## Examples
+- `let handle = unsafe { CoreHandle::new(ptr, abi) }?;` once, after `_new` succeeds
+- `let non_ok = handle.shutdown();` in `CabiCore::shutdown` (logged via `LogSink` if `Some` before
+  `ShellLog::flush()`); `handle` drops at the end of `CabiCore`
+- A null from `_new` returns `CoreError::internal("INTERNAL")` and no handle exists
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct CoreHandle {
+    ptr: NonNull<{c_prefix}_core_t>,
+    shutdown: AtomicBool,
+    abi: HandleAbi,
+}
+'''
+
+[quick_check]
+check = '''- Purpose at least 50 words and names the one-owner reason?
+- Is the _shutdown then _free order and the idempotence stated?
+- Is the no-Clone/no-public-pointer rule stated?
+- Is Drop's exact order stated?
+- Exactly one include entry, last?
+'''
+
+[guidelines]
+one_owner = "The handle is the only pointer owner; no clone and no public accessor."
+explicit_then_drop = "shutdown() is explicit; Drop repeats neither call."
+no_panic = "A null or a shut-down handle is an error with a code, not an assertion."

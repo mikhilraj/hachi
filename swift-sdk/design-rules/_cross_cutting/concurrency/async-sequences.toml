@@ -1,0 +1,308 @@
+# ============================================================
+# CROSS-CUTTING RULE: ASYNC SEQUENCES
+# ============================================================
+# Applies to: every stream a surface exposes, every relay, every gate-built stream and every
+# buffered event path.
+# swift-sdk.md section 4.5, section 5.4, section 10 decision 6; kotlin-sdk's flows rule translated
+# to AsyncSequence, with the lossless policy of D8.
+
+[metadata]
+
+rule_id = "async-sequences"
+
+layer = "cross_cutting"
+
+category = "concurrency"
+
+severity = "error"
+
+applies_to = ["application", "api", "composition_root"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "SdkEventStream is cold and lossless; SdkStateStream is hot with a current value"
+
+description = '''
+`AsyncSequence` replaces `Flow`. `SdkEventStream<Element>` is a cold, multi-subscriber
+stream: each `makeAsyncIterator` subscribes to the relay and unsubscribes when the iterator is
+dropped, so two readers see the same events from their own subscription. `SdkStateStream<Value>`
+is hot and carries a current value, with `changes()` as its iterator. The relay is a
+`BroadcastChannel` actor with a per-subscriber bounded buffer, and a full subscriber suspends the
+producer instead of dropping: an `approvalRequested` event is never lost. A dropping buffer is
+allowed only on a high-rate device stream and its name is stated in `Cancellation:`.
+
+A state stream conflates equal values, so it never carries an event. An event stream never
+replays: a late reader starts at its own subscription, not at the beginning. The two types are
+the only public stream shapes; a raw `AsyncStream` stays inside the module that builds it.
+
+A not-answered-yet read is one `Loadable<Value>` (`.loading` before the core answers,
+`.loaded(value)` after it, `.failed(SdkError)` for a failure), never an array plus a loaded Bool.
+The gate's stream property is computed per collector; its upstream task is cancelled from
+`onTermination`, no stream starts a collector on the host's behalf, and a fresh subscription after
+a shutdown and a new `initialize` sees the new graph.
+'''
+
+[streams]
+
+event_stream = "`SdkEventStream<Element>`: cold, multi-subscriber, one subscription per iterator, no replay and no history; a late reader sees events from its own subscription and never the ones it missed"
+
+state_stream = "`SdkStateStream<Value>`: hot, current value, `changes()` iterator; the state-flow analogue, whose one current value a host reads without iterating"
+
+relay = "`BroadcastChannel` actor: one bounded buffer of `eventBuffer` per subscriber, producer suspends when a subscriber is full (SUSPEND policy), subscription removed in `onTermination`"
+
+dropping = "allowed only for audio levels and screen-change ticks, named in `Cancellation:` and bounded; every drop increments a counter read by `Diagnostics`"
+
+finish = "a stream finishes when the SDK shuts down or the underlying core stream closes; `next()` returns `nil`, and it never finishes because a subscriber was slow"
+
+[state_stream]
+
+use_for = "`SdkState`, `LoanState`, `PatronState`, `desk` (`SdkStateStream<Loadable<[LoanSummary]>>`) and every other current value"
+
+shape = "private storage in an actor plus `public var state: SdkStateStream<T>`; the property is computed per collector from that one stored value"
+
+distinct = "equal values are conflated by `Equatable`: `changes()` yields a value only when it differs from the last one, so an event is never carried by a state stream"
+
+replay = "one value, the current state, never a history; a new collector gets the value at subscription time, not the values it missed"
+
+initial = "a documented initial value, typed: `.idle` before `.ready`, `.loading` for a `Loadable`; no optional state and no `nil` sentinel"
+
+[shared_stream]
+
+use_for = "`Loan.events`, `Shelf.digest`, `Conversation.messages` and the one log stream"
+
+shape = "a `BroadcastChannel` with `replay = 0` and a per-subscriber bounded buffer of `eventBuffer`; `stream()` returns `SdkEventStream`, never the channel"
+
+lossless = "a slow subscriber suspends the producer instead of losing a `loanUpdated` event; a full buffer is backpressure, not an error"
+
+emitter = "CoreEventRelayService is the one scope-owned pump and awaits Kernel BroadcastChannel.send. Generated callbacks remain synchronous and nonblocking; upstream ingress flow control is the unresolved cross-target integration documented in ffi/uniffi-bridge.toml [callback_ingress], never a per-event Task or dropping buffer"
+
+collector = "collector-scoped: a host iterates while its screen is alive; the relay removes the subscription in `onTermination`, so no subscriber is retained after the iterator drops"
+
+plan_updates = "`loanUpdates(loanID:)` is a cold, filtered view of `loans.events`: filter by loan id, map the event to `LoanProgress` and end with the collector's task. It is not a state stream (a revision is a fact, and a late reader must not replay an old one) and it never polls the core or starts a second relay subscription"
+
+[cold_stream]
+
+use_for = "a one-shot read exposed as a stream (a transcript page, a paged list) and a filtered view of the shared stream (`loanUpdates(loanID:)`)"
+
+shape = "an internal `AsyncStream` or `AsyncThrowingStream` in the module that owns the read, exposed as `SdkEventStream`; no second relay and no callback"
+
+scope = "the collector's task: the iteration is cancelled with it, and the producer checks `Task.isCancelled` between pages"
+
+no_scope = "a cold stream never captures the facade's root task: it is cancelled with its collector and never outlives one"
+
+[high_rate]
+
+use_for = "screen-change ticks and audio level meters only"
+
+shape = "an `AsyncStream` with `.bufferingNewest(1)` behind the one named `SdkEventStream` of the device adapter"
+
+rule = "the `Cancellation:` and `Isolation:` sections of the exposing type name the dropping policy and why; no domain event, approval or state change may use it, and every drop is counted"
+
+[backpressure]
+
+buffer = "every subscriber buffer is bounded by `eventBuffer`, a named constant in the application constants file, never a literal"
+
+suspend = "the default policy: a full subscriber suspends the producer, so a slow host slows the relay and loses nothing"
+
+drop = "only audio levels and screen-change ticks may drop; the policy is `.bufferingNewest(1)` and the name is in `Cancellation:`"
+
+count = "every drop increments a counter read by `Diagnostics`, so a dropping stream is visible and a silent loss is impossible"
+
+overflow = "`.bufferingOldest` is never used on a stream that carries an approval, a loan update or a state change; a dropped oldest event is a lost fact"
+
+[rules]
+
+main_safe = "the api layer's streams are main-safe: the producer runs on the relay's executor or an injected isolation, the collector chooses its own, no member requires the main actor, and no blocking call, `DispatchSemaphore` or `DispatchQueue.sync` appears in a producer; the one sanctioned callback bridge belongs to the device adapter, never to a stream"
+
+cancellation = "collector-scoped: cancelling the task that iterates unsubscribes it and stops its producer; the run itself continues (L-29), and a gate stream is declared once and only switches its upstream when the state becomes `.ready`"
+
+errors = "a read stream ends with `.failed(SdkError)` or throws before its first element; a passive event stream logs the failure and continues, because a dropped stream is worse than a logged error, and no failure is emitted as a normal event"
+
+replay = "`replay = 0` for events: a late collector must not replay a stale approval, and a state stream carries the current, conflated value instead of a history; conflation is only for a state-like value, never for an event, so a renewal, a message or a receipt is never conflated"
+
+loadable = "one `SdkStateStream<Loadable<T>>` per not-answered-yet read, never an array plus a `loaded` Bool: `.loading` is the not-yet state and `.loaded(value)` a real answer, `.loaded([])` included, which appears only after the core's first answer"
+
+buffer = "`eventBuffer` is the application constant declared once, not a literal in a channel initialiser, a surface or a test"
+
+[operator_usage]
+
+map = "a pure conversion, no suspension and no side effect; `filter` is a real predicate, never to hide an error; a side effect belongs in a `for await` body on the facade tree, never in an operator"
+
+switch = "there is no `flatMapLatest` for `AsyncSequence`: the gate's computed property observes the entry actor’s lifecycle snapshot and builds the upstream per collector, a newer request cancels the older task, and no operator replaces a state-changing call"
+
+catch = "a throwing read maps its failure to `SdkError` once, at the surface; no `do`/`catch` inside the iteration swallows one, and `unknown` is never dropped"
+
+buffer = "no operator buffers a stream: the relay's `eventBuffer` is the only buffer, and `.bufferingNewest`/`.bufferingOldest` exist only on the named high-rate stream"
+
+[decision_flow]
+
+pick = "is the value a current state or an event? a state takes `SdkStateStream`, an event takes `SdkEventStream`, and a read that can be not-answered-yet takes `SdkStateStream<Loadable<T>>`"
+
+subscribe = "each reader calls `makeAsyncIterator`; two readers get two subscriptions and see the same events, and a reader that drops its iterator is unsubscribed in `onTermination`"
+
+slow = "ask what happens when the reader is slow: the producer suspends, or the stream is a named dropping device stream with a counted drop"
+
+finish = "name the finish cause: SDK shutdown or the core stream closing; a slow reader never finishes a stream, a cancelled reader is not a finish, and a failure ends a read with `.failed(SdkError)` while a passive event stream logs and continues"
+
+[api_surface]
+
+property = "`var events: SdkEventStream<LoanEvent> { get }`, `var desk: SdkStateStream<Loadable<[LoanSummary]>> { get }`; a single current value such as `func language() async -> LanguageTag` is an async read, not a stream"
+
+gate = "`SurfaceGates` builds each surface stream as one computed property that observes the entry actor’s lifecycle snapshot: the typed idle value before `.ready`, the real upstream while `.ready`, `finish()` on `.failed` or `.shutDown`; the upstream task is cancelled from `onTermination`, so a collector that returns across a shutdown and a new `initialize` sees the new graph's values, never the old graph's replay"
+
+cancellation_doc = "the protocol's DocC says `Cancellation: collector-scoped` and names the dropping policy when there is one"
+
+no_emit = "a surface never exposes the `BroadcastChannel`, the `AsyncStream` it built or a mutable subject; the channel is `private let` in the service"
+
+test = "Swift Testing drives the surface's own iterator and a `Fake{Surface}`; the fake uses a `BroadcastChannel` or an `AsyncStream` it finishes, and no third-party test library is added"
+
+[constant_locations]
+
+buffer = "`eventBuffer` in `{Module}ApplicationConstants` (re-exported via `{Module}ApiConstants` when host-visible); the relay, the gate and their tests read it, and no literal appears in a surface or a channel initialiser"
+
+drop_policy = "the dropping policy is an enum case beside `eventBuffer` (`BufferPolicy.suspend`, `.dropNewest`), never a literal in a surface; `AsyncStream.Continuation.BufferingPolicy` is chosen from it, not written inline"
+
+finish = "the shutdown signal is the root task's cancellation from `ScopePhase`; no separate timeout constant, and `callbackTimeoutMillis` belongs to the callback bridge, not to a stream"
+
+[cancellation]
+
+collector = "cancelling a task that reads a stream unsubscribes it in `onTermination`; it never cancels the producer and never finishes the stream for another reader"
+
+producer = "the producer stops when the root task is cancelled by `shutdown()`, not when the last subscriber leaves; a relay outlives its readers"
+
+abandon = "a dropped `async` call loses only its reply (L-29); a cancelled iteration loses only its buffer, and the run continues"
+
+[forbidden]
+
+flow = "no `AnyPublisher`, no `PassthroughSubject`, no `AnyCancellable`, no `NotificationCenter` publisher, no KVO, no `@Published` and no Combine import in a library target; `SdkStateStream` is the one observation path"
+
+polling = "no `while true { try await Task.sleep }` in a surface and no timer that polls the core; a stream is the mechanism"
+
+unbounded = "no unbounded buffer: every relay buffer is bounded by `eventBuffer` and every drop is counted"
+
+[translation]
+
+not_carried = "the Kotlin reference's Gradle project, Hilt injection, companion object and sealed class have no Swift equivalent; SwiftPM targets, constructor injection, static `let`s and an enum with payloads replace them, and this rule does not carry them over"
+
+[quick_check]
+
+check = '''
+✅ Is current state a `SdkStateStream` and an event an `SdkEventStream`?
+✅ Is a not-answered-yet read one `SdkStateStream<Loadable<T>>`, with no second loaded flag?
+✅ Is the shared stream SUSPEND, with `replay = 0`, `eventBuffer` from a constant and no lost
+  approval request?
+✅ Is a dropping buffer named, bounded and used only on a high-rate device stream, with drops counted?
+✅ Does cancelling the reader leave the producer alive and unsubscribe the iterator?
+✅ Is every stream cold, collector-scoped, or the gate's declared switch over `Bootstrap.state`?
+✅ Is Combine absent from every library target, and no raw `AsyncStream` in a public type?
+✅ Does a state stream carry only a current value, with no history, and conflate equal values?
+✅ Is an error mapped or logged, never emitted as a normal event, and `unknown` passed through?
+'''
+
+[examples.bad]
+code = '''
+❌ let events = PassthroughSubject<AgentEvent, Never>()   // Combine in a surface
+❌ // a bounded buffer that drops approvalRequested
+❌ if bufferFull { buffer.removeFirst() }
+❌ let state = PassthroughSubject<LoanState, Never>()   // a state stream built from Combine
+❌ let buffer = [LoanEvent]()                            // unbounded, uncounted
+❌ let stream = AsyncStream<LoanEvent> { _ in }           // a raw AsyncStream in a public type
+❌ .bufferingNewest(1) on loans.events                    // a dropped loanUpdated
+'''
+[examples.good]
+code = '''
+✅ public var events: SdkEventStream<AgentEvent> { relay }
+✅
+✅ // BroadcastChannel, per subscriber
+✅ package func publish(_ event: AgentEvent) async {
+✅     for subscriber in subscribers { await subscriber.send(event) }   // suspends when full
+✅ }
+✅ // two readers, two subscriptions, the same events
+✅ let first = loans.events.makeAsyncIterator()
+✅ let second = loans.events.makeAsyncIterator()
+✅ // .loading, then a real answer
+✅ public var desk: SdkStateStream<Loadable<[LoanSummary]>> { deskState }
+✅ public var events: SdkEventStream<LoanEvent> {
+✅     state.gatedEventStream { $0.loans.surface.events }
+✅ }
+'''
+
+[examples.lending]
+code = '''
+✅ // LoanEvents is the one stream for a loan's state changes
+✅ public var events: SdkEventStream<LoanEvent> { relay }
+✅
+✅ // per subscriber, lossless: a slow reader suspends the relay
+✅ for await event in loans.events {
+✅     render(event)          // LN-1042 checked out
+✅     await writer.record(event)
+✅ }
+✅ // the current state is one value, never a history
+✅ // .loading, then .loaded on 31st-Oct-2026
+✅ public var state: SdkStateStream<Loadable<LoanState>> { loanState }
+'''
+
+[examples.relay]
+code = '''
+// Sources/{swift_module_prefix}SharedCoreApplication/Orchestration/Services/CoreEventRelayService.swift
+// The one emitter awaits the Kernel channel; callback ingress must preserve this backpressure.
+package actor CoreEventRelayService {
+    private let channel: BroadcastChannel<CoreEvent>
+
+    package init(channel: BroadcastChannel<CoreEvent>) { self.channel = channel }
+
+    package func publish(_ event: CoreEvent) async {
+        await channel.send(event)
+    }
+
+    package func stream() async -> SdkEventStream<CoreEventDto> {
+        let updates = await channel.stream()
+        return SdkEventStream {
+            let events = await updates.subscribe()
+            return AsyncStream(unfolding: {
+                var reader = events.makeAsyncIterator()
+                return await reader.next().map(CoreEventMapper.toDto)
+            })
+        }
+    }
+}
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

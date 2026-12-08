@@ -1,0 +1,537 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "errors"
+layer = "presentation"
+description = "The command-line error type CliError and its exit codes for command handlers and argument parsers"
+rust_type = "enum"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "CliError"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Debug"]
+serde = []
+custom = ["thiserror::Error"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "exit_code"
+visibility = "pub"
+signature = "pub fn exit_code(&self) -> u8"
+description = "Returns the process exit code for this error: 0 Help, 2 Usage/Validation/NotFound/Config, 1 Failed/Unavailable/Startup/Internal, 130 Interrupted"
+
+[[methods.common]]
+name = "into_exit_code"
+visibility = "pub"
+signature = "pub fn into_exit_code(self) -> ExitCode"
+description = "Writes the error to the terminal (the usage text to stdout for Help, an empty line to stderr for Interrupted, one error line per problem to stderr otherwise, plus the --help hint for Usage) and returns ExitCode::from(self.exit_code()). The only place a command-line error is printed"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: std only (std::process::ExitCode, std::io::Write).
+# thiserror is the one external crate every layer may use directly (used by
+# path in the derive). CliError (commands/errors/cli_error.rs) is the ONE
+# command-line error type: args parsers and command handlers return
+# Result<_, CliError>. It converts the module-level ApplicationError, the
+# args-level Vec<ValidationError> and a single ValidationError into an exit
+# code. Exit-code table: Help 0; Usage, Validation, NotFound, Config 2;
+# Failed, Unavailable, Startup, Internal 1; Interrupted 130.
+# {Aggregate}Error and RepositoryError::Conflict -> Failed (1);
+# RepositoryError::NotFound { .. } -> NotFound (2); RepositoryError::Unavailable ->
+# Unavailable (1). Interrupted is never built by a From impl: the handler
+# returns it after asking the cancellation contract. ApiError stays the one
+# HTTP error type. Messages never carry internal detail.
+[imports]
+std = ["std::io::Write", "std::process::ExitCode"]
+external = []
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::..., use shared_api_application::...), shared_api_presentation,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/presentation/commands/errors/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/presentation/src/commands/errors/cli_error.rs
+use std::io::Write;
+use std::process::ExitCode;
+
+use user_application::errors::{ApplicationError, RepositoryError, ValidationError};
+
+use crate::constants::cli_constants::{
+    ERROR_PREFIX, EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_SUCCESS, EXIT_USAGE, LABEL_USER,
+    MSG_AUTHENTICATION_REQUIRED, MSG_USER_CHANGED, USAGE_HINT,
+};
+
+/*
+Purpose: CliError is the single error every user command returns: the parse of each args type
+reports --help and syntax problems with it, and every handler's run converts rejected values
+(Vec<ValidationError>, or one ValidationError) and application failures (ApplicationError) into
+it through explicit From impls, with no blanket #[from] wrapper, so each application error gets
+the right exit code. Each variant has exactly one exit code (0, 1, 2 or 130), and into_exit_code
+is the only place the error is written to the terminal, so every binary ends the same way and no
+storage detail reaches the user. It is the command-line twin of ApiError.
+
+Exit Code Categories:
+- 0: Help - the usage text was asked for
+- 2: Usage, Validation, NotFound, Config - the user must change the command line or the
+  configuration it names
+- 1: Failed, Unavailable, Startup, Internal - the command ran or started and failed
+- 130: Interrupted - Ctrl-C or SIGTERM
+
+Terminal Output:
+- Help: the usage text on stdout
+- Validation: one 'error: <flag>: <message>' line per rejected value on stderr
+- Usage: 'error: <message> (run with --help for usage)' on stderr
+- Interrupted: an empty line on stderr
+- Every other variant: one 'error: <message>' line on stderr
+
+Recovery Guidance:
+- Usage / Validation: fix the flag named in the message (see --help)
+- NotFound: check the id or name given on the command line
+- Config: fix the configuration file or variable the message names
+- Failed: change the request; a conflict may pass when run again
+- Unavailable: run the command again later
+- Startup / Internal: report it; the logs on stderr carry the detail
+
+Usage Context:
+- Returned by the parse of every user args type in commands/args/ (Help, Usage)
+- Returned by every user CliHandler's run, produced by ? from Vec<ValidationError> and
+  ApplicationError
+- Built by the binaries under src/bin/ from start-up failures (Startup, Config), directly or
+  through a From<UserWiringError> impl in src/server/user_wiring.rs
+- Turned into the exit code by into_exit_code in the binaries
+
+Variants:
+`Help(String)`: the usage text for --help (0)
+`Usage(String)`: the command line was refused (2)
+`Validation(Vec<ValidationError>)`: values were rejected, one entry per flag (2)
+`NotFound(String)`: a reference named on the command line matched nothing (2)
+`Config(String)`: configuration the user named is missing or unusable (2)
+`Failed(String)`: the command ran and failed (1)
+`Unavailable`: a port reported Unavailable (1)
+`Startup(String)`: the process could not start (1)
+`Internal`: opaque failure (1)
+`Interrupted`: Ctrl-C or SIGTERM (130)
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    /// `--help` was given - carries the usage text (stdout, exit 0)
+    #[error("{0}")]
+    Help(String),
+
+    /// The command line was refused - unknown flag, missing value, excluded combination
+    #[error("{0}")]
+    Usage(String),
+
+    /// Values were rejected - one entry per flag, malformed ids included
+    #[error("invalid arguments")]
+    Validation(Vec<ValidationError>),
+
+    /// A reference named on the command line matched nothing
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Configuration the user named on the command line is missing or unusable
+    #[error("{0}")]
+    Config(String),
+
+    /// The command ran and failed - a business rule or a conflicting change
+    #[error("{0}")]
+    Failed(String),
+
+    /// A port reported RepositoryError::Unavailable - running again may pass
+    #[error("a service is unavailable; run the command again")]
+    Unavailable,
+
+    /// The process could not start - logging, runtime or wiring (composition root)
+    #[error("could not start: {0}")]
+    Startup(String),
+
+    /// Internal error - opaque, never carries internal detail
+    #[error("internal error")]
+    Internal,
+
+    /// Ctrl-C or SIGTERM cancelled the run
+    #[error("interrupted")]
+    Interrupted,
+}
+
+/*
+Purpose: The exit-code table and the one place a command-line error is printed: exit_code maps
+every variant to its exit code, and into_exit_code writes the error to the terminal and returns
+the ExitCode the binary's main ends with.
+
+Implementation Type: Inherent impl: exit_code() and into_exit_code()
+
+Exit Code Selection: 0 Help (EXIT_SUCCESS); 2 Usage, Validation, NotFound, Config (EXIT_USAGE:
+the user must change the command line or its configuration); 1 Failed, Unavailable, Startup,
+Internal (EXIT_FAILURE: the command ran or started and failed); 130 Interrupted
+(EXIT_INTERRUPTED, 128 + SIGINT).
+
+Error Mapping: N/A - inherent impl
+
+Terminal Rendering: The usage text on stdout for Help; an empty line on stderr for Interrupted;
+one ERROR_PREFIX line per rejected value on stderr for Validation; ERROR_PREFIX, the message and
+USAGE_HINT on stderr for Usage; ERROR_PREFIX and the message on stderr for the others. Write
+errors ignored.
+
+Message Sanitization: Only the variant's own message is written: port errors carry no storage
+text, Internal is opaque, and no stack trace, key or link reaches the terminal.
+
+Testing Support: Table tests: each variant -> expected exit_code(); into_exit_code is covered by
+the root package's binary tests.
+
+Generics: None
+
+Trait Bounds: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl CliError {
+    /*
+    Description: Maps the error to its process exit code, the one exit-code table of the crate, read
+    from the constants of cli_constants.rs: EXIT_SUCCESS (0) for Help, EXIT_USAGE (2) for Usage,
+    Validation, NotFound and Config, EXIT_FAILURE (1) for Failed, Unavailable, Startup and Internal,
+    and EXIT_INTERRUPTED (130) for Interrupted.
+
+    Parameters: None (self only)
+
+    Returns: The exit code as a u8: EXIT_SUCCESS, EXIT_USAGE, EXIT_FAILURE or EXIT_INTERRUPTED.
+
+    Errors: None - infallible
+
+    Side Effects: None - builds values only
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: API Architect
+    Related_tickets: N/A
+    */
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Help(_) => EXIT_SUCCESS,
+            Self::Usage(_) | Self::Validation(_) | Self::NotFound(_) | Self::Config(_) => {
+                EXIT_USAGE
+            }
+            Self::Failed(_) | Self::Unavailable | Self::Startup(_) | Self::Internal => EXIT_FAILURE,
+            Self::Interrupted => EXIT_INTERRUPTED,
+        }
+    }
+
+    /*
+    Description: Ends a command with this error: writes it to the terminal and returns the ExitCode
+    the binary's main ends with. Help writes the usage text to stdout, Interrupted an empty line to
+    stderr, Validation one ERROR_PREFIX line per rejected value, Usage one ERROR_PREFIX line with
+    the message and USAGE_HINT, and every other variant one ERROR_PREFIX line with its message.
+
+    Parameters: None (self only)
+
+    Returns: ExitCode::from(exit_code()), the code of the variant.
+
+    Errors: None - infallible: a failed write to stdout or stderr is ignored
+
+    Side Effects: Writes to stdout (Help) or stderr (the other variants) through a locked handle.
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: API Architect
+    Related_tickets: N/A
+    */
+    pub fn into_exit_code(self) -> ExitCode {
+        let code = self.exit_code();
+        match &self {
+            Self::Help(usage) => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{usage}");
+            }
+            Self::Interrupted => {
+                let _ = writeln!(std::io::stderr().lock());
+            }
+            Self::Validation(errors) => {
+                let mut err = std::io::stderr().lock();
+                for error in errors {
+                    let _ = writeln!(err, "{ERROR_PREFIX}{error}");
+                }
+            }
+            Self::Usage(message) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "{ERROR_PREFIX}{message}{USAGE_HINT}"
+                );
+            }
+            other => {
+                let _ = writeln!(std::io::stderr().lock(), "{ERROR_PREFIX}{other}");
+            }
+        }
+        ExitCode::from(code)
+    }
+}
+
+/*
+Purpose: Maps every ApplicationError of the user module to the CliError the terminal sees,
+choosing the exit code per variant explicitly (no blanket #[from]) so each failure ends with the
+right code and no storage detail reaches the user.
+
+Implementation Type: From<ApplicationError> for CliError
+
+Exit Code Selection: N/A - conversion impl
+
+Error Mapping: Validation(e) -> Validation(vec![e]); User(e), UserError::AlreadyExists included,
+-> Failed(e.to_string()); Transition(e) -> Failed(e.to_string()); Llm(_) and
+Repository(Unavailable) -> Unavailable; RateLimited { retry_after_s } ->
+Failed(format!("rate limited; retry after {retry_after_s}s")); Unauthenticated ->
+Failed(MSG_AUTHENTICATION_REQUIRED); UserNotFound and Repository(NotFound) ->
+NotFound(LABEL_USER); Repository(Conflict) -> Failed(MSG_USER_CHANGED); the three texts are
+cli_constants.rs constants, never inline literals. Variants that end the same way share one arm, so
+no two arms have the same body.
+
+Terminal Rendering: N/A - conversion impl
+
+Message Sanitization: Only UserError's own message and fixed texts reach the terminal:
+RepositoryError carries no storage text, and each of its variants becomes a fixed message.
+
+Testing Support: Table tests: each ApplicationError variant -> expected CliError variant and
+exit_code().
+
+Generics: None
+
+Trait Bounds: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl From<ApplicationError> for CliError {
+    fn from(error: ApplicationError) -> Self {
+        match error {
+            // Validation errors -> exit 2 with the field
+            ApplicationError::Validation(e) => Self::Validation(vec![e]),
+
+            // Business rule violations and state conflicts -> exit 1
+            ApplicationError::User(e) => Self::Failed(e.to_string()),
+            ApplicationError::Transition(e) => Self::Failed(e.to_string()),
+
+            // Model / upstream unavailability or an unreachable store -> exit 1
+            ApplicationError::Llm(_)
+            | ApplicationError::Repository(RepositoryError::Unavailable) => Self::Unavailable,
+
+            // Use-case rate limit or credential failure -> exit 1
+            ApplicationError::RateLimited { retry_after_s } => {
+                Self::Failed(format!("rate limited; retry after {retry_after_s}s"))
+            }
+            ApplicationError::Unauthenticated => {
+                Self::Failed(MSG_AUTHENTICATION_REQUIRED.to_string())
+            }
+
+            // The reference from the command line matched nothing, in the use case or at the
+            // port -> exit 2
+            ApplicationError::UserNotFound
+            | ApplicationError::Repository(RepositoryError::NotFound { .. }) => {
+                Self::NotFound(LABEL_USER.to_string())
+            }
+
+            // A concurrent change at the port -> exit 1; never expose storage details
+            ApplicationError::Repository(RepositoryError::Conflict) => {
+                Self::Failed(MSG_USER_CHANGED.to_string())
+            }
+        }
+    }
+}
+
+/*
+Purpose: Lets an args conversion's rejected values end the run: into_command()? and
+into_query()? in a CliHandler turn the Vec<ValidationError> into CliError::Validation (exit 2),
+one terminal line per rejected flag, in the order the conversion found them.
+
+Implementation Type: From<Vec<ValidationError>> for CliError
+
+Exit Code Selection: N/A - conversion impl
+
+Error Mapping: Vec<ValidationError> -> Validation(errors), unchanged and in order
+
+Terminal Rendering: N/A - conversion impl
+
+Message Sanitization: Each ValidationError names a flag and a fixed message from constants/;
+nothing beyond what the user typed reaches the terminal.
+
+Testing Support: A two-entry Vec becomes Validation with both entries and exit_code() 2.
+
+Generics: None
+
+Trait Bounds: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl From<Vec<ValidationError>> for CliError {
+    fn from(errors: Vec<ValidationError>) -> Self {
+        Self::Validation(errors)
+    }
+}
+
+/*
+Purpose: Lets a single rejected value end the run: a handler that checks one value itself (or
+receives one ValidationError) propagates it with ? and gets CliError::Validation with that one
+entry (exit 2), printed like any other rejected value.
+
+Implementation Type: From<ValidationError> for CliError
+
+Exit Code Selection: N/A - conversion impl
+
+Error Mapping: ValidationError -> Validation(vec![error])
+
+Terminal Rendering: N/A - conversion impl
+
+Message Sanitization: The ValidationError names a flag and a fixed message from constants/;
+nothing beyond what the user typed reaches the terminal.
+
+Testing Support: One ValidationError becomes Validation with one entry and exit_code() 2.
+
+Generics: None
+
+Trait Bounds: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl From<ValidationError> for CliError {
+    fn from(error: ValidationError) -> Self {
+        Self::Validation(vec![error])
+    }
+}
+
+// crates/user/presentation/src/constants/cli_constants.rs
+//     /// Exit code of a successful run (and of --help)
+//     pub const EXIT_SUCCESS: u8 = 0;
+//     /// Exit code of a command that ran or started and failed
+//     pub const EXIT_FAILURE: u8 = 1;
+//     /// Exit code of a refused command line or configuration
+//     pub const EXIT_USAGE: u8 = 2;
+//     /// Exit code after Ctrl-C or SIGTERM (128 + SIGINT)
+//     pub const EXIT_INTERRUPTED: u8 = 130;
+//     /// Prefix of every error line on stderr
+//     pub const ERROR_PREFIX: &str = "error: ";
+//     /// Appended to a usage error
+//     pub const USAGE_HINT: &str = " (run with --help for usage)";
+//     /// Failure of a command whose session is missing or no longer valid
+//     pub const MSG_AUTHENTICATION_REQUIRED: &str = "authentication required";
+//     /// The reference a user command reports when it matched nothing ("not found: user")
+//     pub const LABEL_USER: &str = "user";
+//     /// Failure of a command whose user changed concurrently
+//     pub const MSG_USER_CHANGED: &str = "user was changed; run the command again";
+"""

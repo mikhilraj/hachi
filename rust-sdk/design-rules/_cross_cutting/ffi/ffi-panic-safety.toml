@@ -1,0 +1,238 @@
+# ============================================================
+# CROSS-CUTTING RULE: FFI panic safety
+# ============================================================
+# Applies to: EVERY crate under sdk/, the FFI seams above all.
+# The host app must never die because the core hit a bug.
+
+[metadata]
+rule_id = "ffi-panic-safety"
+category = "ffi"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "presentation", "composition_root"]
+version = "1.0.0"
+
+[rule]
+name = "No panic crosses either FFI boundary"
+description = """
+An unwinding panic across UniFFI takes the host process down, and one across the C ABI is
+undefined behaviour on top of that. The sdk therefore keeps `panic = "unwind"` in every
+profile, denies the panicking constructs at compile time, bounds every traversal that walks
+device-fed data, converts a panic into `Internal { code: "INTERNAL_PANIC" }` at the UniFFI
+seam, and wraps every `extern "C"` body in `catch_unwind`, so a C caller of a status-returning
+export sees `{C_PREFIX}_STATUS_PANIC` instead of a corrupt call stack and the four exports with no
+status channel contain the panic silently. The one process-global panic hook
+records a redacted report and hands it to the `sync` module's telemetry channel; it never
+logs the payload, which may carry screen text.
+"""
+
+# ============================================================
+# PROFILES AND COMPILE-TIME DENIALS
+# ============================================================
+
+[profiles]
+rule = "`panic = \"unwind\"` in `[profile.dev]`, `[profile.release]` and any future profile"
+reason = """
+Rust 1.81 and later abort when an unwind would escape `extern \"C\"`. The C seam can only
+return `{C_PREFIX}_STATUS_PANIC` when the unwind is caught, and `catch_unwind` only works
+under `unwind`. `panic = "abort"` is a build-rule violation, not a tuning choice.
+rust-sdk decision 13 (`build-profiles.toml` keeps the profile tables).
+"""
+test_profile = "`cargo test` uses the same `unwind` setting, so a `#[should_panic]` test is meaningful"
+
+[clippy_deny]
+workspace_lints = [
+    "unwrap_used",
+    "expect_used",
+    "panic",
+    "unreachable",
+    "indexing_slicing",
+    "todo",
+    "unimplemented",
+    "dbg_macro",
+    "print_stdout",
+    "print_stderr",
+]
+arithmetic = "`arithmetic_side_effects` = warn workspace-wide; `#![deny(clippy::arithmetic_side_effects)]` in `models/types/collections` and in `shared-cabi-presentation`, where an overflow could cross the boundary"
+exceptions = "Tests are exempt through `#[cfg(test)]` allows; every `#[allow(...)]` carries a `// reason:` line directly above it (`prefixes.toml [lint_justification]`)"
+no_unwrap_in_drop = "No `unwrap`, `expect` or slice index in a `Drop` impl: a panic there aborts during unwinding. A `Drop` swallows its errors and reports nothing"
+
+# ============================================================
+# BOUNDED EXECUTION: the only panics left are impossible ones
+# ============================================================
+
+[bounds]
+tree = "`UiNodeTree` is capped at `DEVICE_MAX_TREE_NODES` = 1 500 nodes and `DEVICE_MAX_TREE_DEPTH` = 40; the mapper, the outline builder, the fingerprinter and every walker take the cap as a bound and return `TreeError::TooLarge`/`TooDeep` instead of recursing without limit"
+outline = "`DEVICE_MAX_OUTLINE_ENTRIES` = 120 and `DEVICE_MAX_OUTLINE_BYTES` = 6 KiB, both asserted ≤ the imported [api] `MAX_OUTLINE_*`"
+steps = "`DEVICE_MAX_STEPS_PER_RUN` ≤ the imported [api] `MAX_STEPS_PER_TASK`; the loop checks the budget before each step"
+collection_inputs = "No `Vec` or `HashMap` whose length is chosen by the screen, a notification, a transcript or a wire body; each has a constant cap and `try_reserve` where the cap is in bytes"
+recursion = "Recursive descent is allowed only over the bounded tree, over bytes of a bounded frame, and over the grammar of a bounded string; every other recursion is rewritten as a loop"
+integer_math = "Money in minor units uses checked arithmetic and returns `{Aggregate}Error`; time arithmetic uses `checked_add`; no `as` cast that can truncate a length"
+
+# ============================================================
+# THE UNIFFI SEAM
+# ============================================================
+
+[uniffi_seam]
+catch = "A `#[uniffi::export]` method that calls foreign or third-party code wraps that section in `std::panic::catch_unwind(AssertUnwindSafe(..))` and maps `Err` to `{Object}Error::Internal { code: \"INTERNAL_PANIC\" }`; a panic UniFFI itself converts becomes the generated `InternalException` (`{Object}Exception.Internal`), which is the same outcome under its generated name"
+join_error = "A panicked task on the owned runtime surfaces as `JoinError`; the exporting method maps it to `{Object}Error::Internal { code: \"INTERNAL_PANIC\" }` and emits no partial result"
+partial_state = "A panic never leaves a half-written aggregate: the write is one SQLite transaction and the in-memory mutation happens after the commit"
+host_view = "Kotlin receives `{Object}Exception.Internal` with `code = \"INTERNAL_PANIC\"`; the host reports it as a bug with its reference id and does not retry the same call blindly"
+no_abort_on_drop = "Dropping a call's future aborts the task only in the abandon-safe class (`ffi-async-runtime.toml`); it never cancels a run and never unwinds into the host"
+
+[panic_hook]
+install = "Exactly once, in `src/bootstrap/observability.rs`, behind a `OnceLock`; the hook is installed after `shared_observability_infrastructure::init_with_sink` and before the runtime starts"
+chaining = "It takes the previous hook, formats only `file:line` and the thread name, then calls the previous hook, so the host's own crash tooling still sees the panic"
+payload = "The panic payload is NEVER formatted or logged: it can contain screen text, a goal or a phone number"
+report = "A redacted `PanicReport { sdk_version, target_triple, profile, location, thread, code }` goes over the `sync` module's mpsc telemetry channel to `TelemetryBatchActor`, which batches it at most every `TELEMETRY_BATCH_INTERVAL_MS` under the app's telemetry consent"
+allocation = "The hook allocates a bounded record and uses no lock; a panic inside the hook aborts the process, so the hook has no `unwrap`, no `format!` of user data and no I/O"
+counter = "A process-global `AtomicU64` counts panics; the counter is a telemetry field, never a status"
+no_provider = "The report carries no prompt, model, provider or tier word (`sdk-model-opacity.toml`)"
+
+# ============================================================
+# THE C SEAM
+# ============================================================
+
+[cabi_seam]
+wrap = "Every `#[unsafe(no_mangle)] pub unsafe extern \"C\" fn` wraps its whole body in `catch_unwind(AssertUnwindSafe(|| ..))`. A status-returning export returns `{C_PREFIX}_STATUS_PANIC` on `Err`; the four exports that return no status contain the panic without reporting `PANIC`: `{c_prefix}_core_free` and `{c_prefix}_buf_free` return `void`, `{c_prefix}_status_message` returns static text and `{c_prefix}_abi_version` returns `uint32_t` (`c-abi-contract.toml [panic_boundary]`)"
+payload = "A caught payload is dropped inside a second `catch_unwind`, and forgotten if its own `Drop` panics, so even a hostile payload cannot unwind across the FFI"
+never_unwind = "An unwind never crosses `extern \"C\"`: the catch is the outermost statement of the function, before any pointer is read"
+status = "`{C_PREFIX}_STATUS_PANIC` is value 12 of the append-only status table (`c-abi-contract.toml [status_table]`)"
+detail = "On a panic caught in a status-returning export the thread-local `{c_prefix}_last_error_detail` carries `INTERNAL_PANIC`; the handle stays usable and no buffer is half-filled"
+free = "`{c_prefix}_core_free` and `{c_prefix}_buf_free` are `void`: their bodies are a catch too, so a panic in a destructor cannot abort the host; `{c_prefix}_status_message` returns its fallback text and `{c_prefix}_abi_version` its constant after a caught panic"
+callbacks = "A panic in the adapter after a foreign callback returns is caught at the export, not inside the callback; the foreign side sees the status, never an unwind"
+test = "`cargo xtask check` and the `cabi` smoke tests assert that every exported symbol's body contains a `catch_unwind` (the one mechanical guarantee)"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is `panic = "unwind"` still set in every profile, and no `panic = "abort"` anywhere?
+✅ Does every new walk over device-fed data take `DEVICE_MAX_*` as its bound and return an error instead of recursing?
+✅ Is every new exported method's fallible section inside `catch_unwind` (or covered by UniFFI's conversion) and mapped to `INTERNAL_PANIC`?
+✅ Does every new `extern "C"` function wrap its body in `catch_unwind`, a status-returning one
+   returning `{C_PREFIX}_STATUS_PANIC` and a void, pointer or `uint32_t` one containing the panic?
+✅ Is the panic hook still the single one in `bootstrap/observability.rs`, payload-free and redacted?
+✅ No `unwrap`/`expect`/`panic!`/`unreachable!`/`todo!`/slice index in non-test code, and none at all in a `Drop`?
+✅ Does a `JoinError` become `Internal { code: "INTERNAL_PANIC" }` rather than a silent success?
+"""
+
+[scan_greps]
+production_lints = "cargo clippy --manifest-path sdk/Cargo.toml --workspace --exclude xtask --lib --bins -- -D clippy::dbg_macro -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented"
+command = "Run from the repo root; `sdk/` is the scan root, `sdk/xtask/` and `sdk/fuzz/` excluded as dev/test code."
+must_not_match = [
+    "grep -rn 'panic = \"abort\"' sdk/Cargo.toml",
+    "grep -rn 'set_hook' sdk/crates sdk/src --include='*.rs' | grep -v 'sdk/src/bootstrap/observability.rs'",
+]
+must_match = [
+    "grep -rn 'catch_unwind' sdk/crates/shared/cabi/presentation/src/",
+    "grep -rn 'INTERNAL_PANIC' sdk/crates/*/presentation/src/ sdk/crates/shared/*/presentation/src/",
+    "grep -rn 'OnceLock' sdk/src/bootstrap/observability.rs",
+    "grep -rn 'DEVICE_MAX_TREE_DEPTH' sdk/crates/shared/screen/",
+]
+counts = "Exactly one `std::panic::set_hook` call, in `src/bootstrap/observability.rs`; one `catch_unwind` per `extern \"C\"` export; zero `unwrap`/`expect`/`panic!`/`dbg!` in production code outside `#[cfg(test)]` modules (the production clippy command excludes `#[cfg(test)]` sections and integration tests)"
+dbg_candidates = "rg -n '\\bdbg!\\s*[(\\[{]' sdk/crates sdk/src -g '*.rs' lists candidate debug macros, including tests; the production Clippy command decides violations."
+test_code = "The `[test_code]` exemption of `formatting.toml` applies to `sdk/tests/` and `#[cfg(test)]` modules; the production-only clippy command excludes them explicitly"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad_panic = """
+// ❌ A missing node is a device condition, not an invariant.
+let node = self.nodes.get(u16::from(index)).unwrap();
+"""
+good_panic = """
+// ✅ The error becomes a step outcome; nothing unwinds.
+let node = self
+    .nodes
+    .get(usize::from(index))
+    .ok_or(TreeError::MissingNode { index })?;
+"""
+bad_cabi = """
+// ❌ An unwind would leave the C caller in undefined behaviour.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {c_prefix}_core_run_status(
+    core: *mut {c_prefix}_core_t,
+    run_id: *const {c_prefix}_id_t,
+    out: *mut {c_prefix}_buf_t,
+) -> {c_prefix}_status_t {
+    let state = &*core.cast::<CoreState>(); // may be NULL, may panic
+    state.handle.run_status_json(*run_id)
+}
+"""
+good_cabi = """
+// ✅ The whole body is caught; a panic is a status, never an unwind.
+/// # Safety
+///
+/// `core` is NULL or a live handle; `run_id` and `out` are NULL or valid for the call.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn {c_prefix}_core_run_status(
+    core: *mut {c_prefix}_core_t,
+    run_id: *const {c_prefix}_id_t,
+    out: *mut {c_prefix}_buf_t,
+) -> {c_prefix}_status_t {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if on_delivering_thread() {
+            return reentrant_status();
+        }
+        if core.is_null() || run_id.is_null() || out.is_null() {
+            return null_pointer_status();
+        }
+        let state = match live_state(core) {
+            Ok(state) => state,
+            Err(status) => return status,
+        };
+        // SAFETY: run_id is non-NULL for this call; the id is Copy.
+        let run_id = unsafe { *run_id };
+        match state.handle.run_status_json(run_id) {
+            Ok(json) => {
+                // SAFETY: out is non-NULL host storage, written only on OK with a
+                // Rust-owned buffer the host releases with the zeroing _buf_free.
+                unsafe { *out = {c_prefix}_buf_t::from_vec(json) };
+                {C_PREFIX}_STATUS_OK
+            }
+            Err(error) => facade_status(&error),
+        }
+    }));
+    result.unwrap_or_else(panic_status)
+}
+"""
+
+# ============================================================
+# CITATIONS AND AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing = """
+Before writing a function that walks device data, asks the foreign side for anything, or is
+exported:
+1. Name its bound: which `DEVICE_MAX_*` constant stops it, and what error it returns.
+2. Put the fallible part of an exported method behind `catch_unwind`; map `Err` to
+   `{Object}Error::Internal { code: "INTERNAL_PANIC" }`.
+3. At the C seam, make `catch_unwind` the first statement; a status-returning export returns
+   `{C_PREFIX}_STATUS_PANIC` on `Err`, and `_core_free`, `_buf_free`, `_status_message` and
+   `_abi_version` contain the panic without a status.
+4. Never format a panic payload, a screen text or a goal into a log or a report.
+5. If an operation writes more than one row, make it one transaction, so a panic cannot
+   leave a half-applied aggregate.
+"""
+
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+]
+
+[local_notes]
+where = """
+`bootstrap/observability.rs` installs the hook; `sync` owns the telemetry channel and the
+batch actor; `shared-cabi-presentation` owns the `catch_unwind` of every C export; the caps live
+in `crates/shared/screen/domain/src/constants/` and are cited here with that home.
+"""

@@ -1,0 +1,147 @@
+# ============================================================
+# CROSS-CUTTING RULE: storage areas, keys and the token
+# ============================================================
+# Applies to every storage adapter and every key (browser-extension.md section 3.5, section 4.1;
+# D4, L-149 as amended by S-17). The token is in storage.session; local holds the DeviceId and
+# non-sensitive preferences; sync holds preferences only.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml
+# [invariant], [secrets]; .code-generation-config/stack/_blueprints/browser-extension.md
+# section 3.5; .code-generation-config/stack/_cross_target/design-rules/contracts/
+# wire-contract.toml [clients] no_storage.
+
+[metadata]
+rule_id = "storage"
+layer = "cross_cutting"
+category = "storage"
+severity = "error"
+applies_to = ["background", "popup", "options", "shared"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "Token in session, install id in local, preferences in sync; no server data persisted"
+description = """
+Storage.session holds the bearer, its local expiry deadline and the reconcile cursor.
+Storage.local holds the install's opaque DeviceId and non-sensitive preferences. Storage.sync
+holds locale, theme and the notification opt-in. The token never reaches
+local, sync, a cookie, a URL, localStorage, sessionStorage, IndexedDB or the Cache API. Server data
+is refetched, not persisted, in v1.
+"""
+
+[storage_areas]
+session = { holds = ["the bearer token", "the local expiry deadline", "the last route cursor"], access = "TRUSTED_CONTEXTS where the API exists (Chrome 102+, Safari 17.1+); Firefox has no setAccessLevel and the adapter is simply not exposed; Safari storage.session at 16.4+  # [confirm] (S-24)", lifetime = "until session expiry, sign-out or browser restart; a restart signs the member in again" }
+local = { holds = ["the opaque DeviceId", "non-sensitive preferences"], access = "any trusted context through its adapter, never a content script", lifetime = "until 'forget this device' or an uninstall" }
+sync = { holds = ["locale", "theme", "the notification opt-in"], access = "the trusted UI contexts", lifetime = "until the user changes it; Safari does not sync it and the backend is the real sync" }
+
+[keys]
+shape = "SCREAMING_SNAKE constants in one as const object storageKeys (shared/constants/storageKeys.ts)"
+version = "a key that changes shape is renamed, not silently reinterpreted; a migration is a reviewed change"
+groups = ["session.token", "session.expiresAtMs", "session.reconcileCursor", "local.deviceId", "local.preferences", "sync.locale", "sync.theme", "sync.notificationOptIn"]
+no_bare_key = "A storage call with a string literal instead of a storageKeys member is a no-inline-literals finding"
+
+[rules]
+token_session_only = "The bearer is written and read only through src/background/session/sessionStore.ts (the sole importer of non-barrelled src/shared/storage/sessionArea.ts, which is never re-exported from src/shared/index.ts), and sessionStore is imported only by background/session/, background/router/ and background/api/."
+trusted_contexts = "Where setAccessLevel exists it is called with TRUSTED_CONTEXTS; where it does not, the router never returns the token and the adapter is not exposed to a content script."
+no_secret_elsewhere = "A token in local, sync, a cookie, a URL, localStorage, sessionStorage, IndexedDB or the Cache API is blocking."
+no_server_data = "No loan, notice, capture or page text is persisted in v1."
+device_id = "The DeviceId is random, opaque, minted once at first launch, never derived from the user or the page and not PII; 'forget this device' mints a new one. deviceIdStore serializes getOrCreate and reset, and the transport reads it per request, so concurrent first calls share one id and a rotation reaches the next request."
+sign_out = "sign-out clears storage.session, drops the redactor map and clears the alarms as independent, all-settled cleanups that report every failure together; the DeviceId stays unless the user forgets the device."
+quota = "A quota error is an ExtensionError and never a silent drop."
+one_engine = "No second storage engine, no SQLite/WASM cache and no localforage wrapper."
+
+[enforcement]
+eslint = "the token-store import rule restricts the session adapter; no-restricted-globals rejects localStorage and sessionStorage"
+test = "an adapter test fakes each area and asserts the round-trip, the missing key, the quota error and the clear"
+scan = "security-privacy's secret scan reads every tracked file and looks for a token-shaped value in local, sync or a URL"
+review = "a token outside session, server data in local, a bare key or a second storage engine is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/redaction.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+]
+
+[quick_check]
+check = """
+- Is the token only in storage.session?
+- Is sessionStore imported only by background/session/, background/router/ and background/api/ (and sessionArea only by src/background/session/sessionStore.ts, never from shared/index.ts)?
+- Are local and sync limited to non-sensitive values?
+- Is the DeviceId opaque, per install and in local?
+- Is no server data persisted and is every key a constant?
+"""
+
+[example]
+code = '''
+// src/background/session/sessionStore.ts: imported only by background/session/, router/ and api/.
+import { storageKeys } from "../../shared/constants/storageKeys";
+import { sessionArea } from "../../shared/storage/sessionArea";
+
+export const sessionStore = {
+  async configureAccessLevel(): Promise<void> {
+    await sessionArea.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  },
+  async getToken(): Promise<string | undefined> {
+    return sessionArea.get<string>(storageKeys.SESSION_TOKEN);
+  },
+  async setToken(token: string): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_TOKEN, token);
+  },
+  async getExpiresAtMs(): Promise<number | undefined> {
+    return sessionArea.get<number>(storageKeys.SESSION_EXPIRES_AT_MS);
+  },
+  async setExpiresAtMs(expiresAtMs: number): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_EXPIRES_AT_MS, expiresAtMs);
+  },
+  async clear(): Promise<void> {
+    const alarms = {Project}ExtensionApi.alarms;
+    const outcomes = await Promise.allSettled([
+      sessionArea.clear(),
+      dropRedactorMap(),
+      alarms?.clear(alarmNames.captureReconcile),
+      alarms?.clear(alarmNames.dueDate),
+      alarms?.clear(alarmNames.sessionExpiry),
+    ]);
+    const failures = outcomes.flatMap((outcome) =>
+      outcome.status === "rejected" ? [outcome.reason] : [],
+    );
+    if (failures.length > 0) throw new AggregateError(failures, "Session teardown incomplete");
+  },
+} as const;
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 3.5",
+  "folder-structures/shared-storage.toml",
+  "design-rules/background/session.toml",
+]
+do = [
+  "put the token in storage.session through the session adapter",
+  "put the DeviceId and non-sensitive preferences in local",
+  "put locale, theme and the notification opt-in in sync",
+]
+never = [
+  "write the token to local, sync, a cookie or a URL",
+  "persist server data or page text",
+  "write a bare storage key",
+]

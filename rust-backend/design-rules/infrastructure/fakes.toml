@@ -1,0 +1,94 @@
+# ============================================================
+# DESIGN RULE: Fakes
+# ============================================================
+# Path: crates/{module}/infrastructure/src/fakes/
+# Shared path: crates/shared/{module}/infrastructure/src/fakes/
+# The category exists for the one thing every port needs and no adapter provides: a test double
+# that is the same trait, stays in memory, names no external crate and is compiled only behind the
+# `fakes` feature. The agent split leans on it (`shared-tools`' ports, the planner's eval harness
+# and the orchestrator's recorded device results), so the rule is stricter than "a mock is fine".
+
+[metadata]
+rule_id = "fakes"
+layer = "infrastructure"
+category = "fakes"
+
+[cross_cutting]
+inherit_from = ["_infrastructure_layer_rules.toml"]
+
+[fake_rules]
+purpose = "One fake per technical contract (domain/interfaces/technical_contracts/) and per repository trait that a use case tests through, so a unit test never needs the network, a database, a cache, a clock or a provider."
+one_per_port_file = "Each fake is its own file fake_{port_name}.rs holding exactly one type Fake{PortName}, one inherent constructor that takes the scripted answers, one `recorded()` accessor and one `impl {Port} for Fake{Port}`. No fake file holds two fakes."
+same_contract = "A fake implements the trait exactly as the real adapter does, with the same signature and the same error type; it may not add a method the trait does not declare, and it may not be a second trait."
+in_memory_only = "A fake holds its answers and its recordings in memory. It names no third-party crate, calls no owner facade and opens no socket, file or pool, so a test that uses one cannot pass because of an accidental I/O path."
+no_assertions = "A fake records; the test asserts. `recorded()` returns the calls in order (or a count when that is all a test needs), and a fake never panics on an unexpected call: it returns a scripted error or a documented default."
+determinism = "A fake is deterministic. No fake reads the system clock, the process id, a random source or the environment; a port that needs time is given a FakeClock the test moves by hand."
+feature_only = "The module is declared `#[cfg(feature = \"fakes\")] pub mod fakes;` in the crate's lib.rs. The `fakes` feature is not a default feature, is not enabled by a production crate and is enabled by dev-dependencies and the eval harness. A release build that contains a fake is a build failure, not a review note."
+no_business_logic = "A fake does not re-implement the port's business rule and does not validate its input beyond what the trait documents: a fake that decides is a second implementation of the rule and drifts from the real adapters."
+shared_tools = "The shared-tools ports are faked with recorded answers, so the eval harness can assert the exact query the planner asked for (`FakeWebSearch::recorded()`); a fake page, document or search hit is synthetic data, never a captured user page."
+
+[example]
+code = """
+// crates/shared/tools/infrastructure/src/fakes/fake_web_search.rs
+// Behind `#[cfg(feature = "fakes")]`; the trait, the input and the output are the domain's.
+use shared_tools_domain::errors::RepositoryError;
+use shared_tools_domain::interfaces::technical_contracts::WebSearch;
+use shared_tools_domain::models::value_objects::{SearchHit, SearchQuery};
+
+/*
+Description: Test double for the WebSearch port. Returns the hits its constructor was given, in
+order, and records every query so a test can assert what the planner asked for. It performs no
+I/O, names no provider and is compiled only behind the `fakes` feature.
+
+Technical Requirements:
+- The same trait and error type as the real adapter
+- One scripted answer per call, the last one repeated when the test asks for more
+- Every query recorded, in call order, with no mutation of the query
+
+Created_on: 27th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct FakeWebSearch {
+    answers: Vec<Result<Vec<SearchHit>, RepositoryError>>,
+    seen: std::sync::Mutex<Vec<SearchQuery>>,
+}
+
+impl FakeWebSearch {
+    /// Builds the fake over its scripted answers, one per expected call.
+    pub fn new(answers: Vec<Result<Vec<SearchHit>, RepositoryError>>) -> Self {
+        Self {
+            answers,
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every query the fake saw, in call order.
+    pub fn recorded(&self) -> Vec<SearchQuery> {
+        self.seen.lock().map(|q| q.clone()).unwrap_or_default()
+    }
+}
+
+impl WebSearch for FakeWebSearch {
+    async fn search(&self, query: SearchQuery) -> Result<Vec<SearchHit>, RepositoryError> {
+        let index = match self.seen.lock() {
+            Ok(mut seen) => {
+                let idx = seen.len();
+                seen.push(query);
+                idx
+            }
+            Err(_) => 0,
+        };
+        self.answers
+            .get(index)
+            .or_else(|| self.answers.last())
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+}
+"""

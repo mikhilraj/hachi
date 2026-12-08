@@ -1,0 +1,90 @@
+# ============================================================
+# DESIGN RULE: Preferences Contracts
+# ============================================================
+# Path: android/wear/core/preferences/.../PreferencesRepository.kt, WearPreferences.kt,
+#       WearDestination.kt, DataStorePreferencesRepository.kt, the two Hilt modules and
+#       WearPreferenceKeys.kt.
+# Source: wear-app.md §2.2, §4.3, §7.2; kotlin-app preferences/contracts.toml and datastore.toml.
+
+[metadata]
+rule_id = "preferences-contracts"
+layer = "preferences"
+category = "preferences"
+severity = "error"
+applies_to = ["preferences"]
+version = "1.0.0"
+
+[rule]
+name = "Preferences contracts"
+description = """
+The port, its model, the enum and the DataStore implementation are one contract: a typed read and
+one suspend update per preference, a model with defaults, and a key constant shared by the
+implementation and its test. The port is what a feature injects; the DataStore type never leaves
+the module.
+"""
+
+[cross_cutting]
+inherit_from = ["_preferences_rules.toml"]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  "../_cross_cutting/patterns/dependency-injection.toml",
+  "../_cross_cutting/patterns/unidirectional-data-flow.toml",
+  "../_cross_cutting/layer-dependencies.toml",
+]
+
+[contract_rules]
+port_shape = "PreferencesRepository exposes a Flow<WearPreferences> and one suspend update per preference; a caller never sees a DataStore type"
+model = "WearPreferences is a plain immutable data class (val primitives and WearDestination; Compose-free module, so no @Immutable import) with a default for every field; the default is the documented first-run value"
+updates = "An update writes only its key (DataStore.edit { it[KEY] = value }), never the whole model, so two writers cannot clobber each other"
+errors = "A DataStore read or write failure is logged through the Logger and surfaced as the previous value or a UiText; it is never swallowed into a default silently"
+implementation = "DataStorePreferencesRepository is internal; the port and the model are public; the fake is the second implementation"
+di = "PreferencesProvidesModule provides the single DataStore<Preferences>; PreferencesBindsModule binds the port; @ApplicationContext is used only for the file path"
+keys = "WearPreferenceKeys holds one Preferences.Key per key (booleanPreferencesKey or stringPreferencesKey); a key is never inlined where it is used"
+test = "DataStorePreferencesRepositoryTest drives a temporary DataStore, asserts the Flow emits after a write and that a missing key reads the default"
+
+[quick_check]
+check = """
+✅ The port exposes a typed Flow and one suspend update per preference?
+✅ WearPreferences is a plain immutable data class (no @Immutable in this Compose-free module) with a documented default per field?
+✅ An update writes its key only; two writers cannot clobber each other?
+✅ A failure is logged and surfaced, never silently defaulted?
+✅ The implementation is internal; the DataStore type never leaves the module?
+✅ Keys are Preferences.Key values used by the implementation and the test?
+❌ Never: a generic get/set, a DataStore type in a feature, a whole-model write, a silent default
+"""
+
+[example]
+code = '''
+internal class DataStorePreferencesRepository @Inject constructor(
+    private val dataStore: DataStore<Preferences>,
+    private val logger: Logger,
+    @Dispatcher({Project}WearDispatchers.IO) private val ioDispatcher: CoroutineDispatcher,
+) : PreferencesRepository {
+
+    override val preferences: Flow<WearPreferences> = dataStore.data
+        .catch { failure ->
+            if (failure !is IOException) throw failure
+            logger.warn(LogEvents.PREFERENCES_READ_FAILED)
+            emit(emptyPreferences())
+        }
+        .map { it.toWearPreferences() }
+        .flowOn(ioDispatcher)
+
+    override suspend fun setOnboardingFinished(finished: Boolean) {
+        try {
+            dataStore.edit { it[WearPreferenceKeys.ONBOARDING_FINISHED] = finished }
+        } catch (failure: IOException) {
+            logger.warn(LogEvents.PREFERENCES_WRITE_FAILED)
+        }
+    }
+}
+
+private fun Preferences.toWearPreferences(): WearPreferences = WearPreferences(
+    onboardingFinished = this[WearPreferenceKeys.ONBOARDING_FINISHED] ?: false,
+    lastSurface = this[WearPreferenceKeys.LAST_SURFACE]
+        ?.let { runCatching { WearDestination.valueOf(it) }.getOrNull() }
+        ?: WearDestination.LOANS,
+    tilePromptShown = this[WearPreferenceKeys.TILE_PROMPT_SHOWN] ?: false,
+)
+'''

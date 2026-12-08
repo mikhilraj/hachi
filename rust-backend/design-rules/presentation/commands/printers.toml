@@ -1,0 +1,131 @@
+# ============================================================
+# DESIGN RULE: Terminal Printers
+# ============================================================
+# Path: crates/{module}/presentation/src/commands/printers/
+# Shared path: crates/shared/{module}/presentation/src/commands/printers/
+# Files: {output_name}_printer.rs -> {OutputName}Printer
+
+[metadata]
+rule_id = "cli-printers"
+layer = "presentation"
+category = "commands"
+subcategory = "printers"
+
+[cross_cutting]
+inherit_from = ["../_presentation_layer_rules.toml"]
+
+[printer_rules]
+terminal_output = "A printer turns one kind of application result (a DTO, an event, a progress update) into terminal output. It is the command-line twin of responses/responses: it converts, it never decides"
+one_per_file = "One {OutputName}Printer per printed shape in commands/printers/{output_name}_printer.rs, re-exported from commands/printers/mod.rs ({output_name} names WHAT is printed: loan, loan_summary, import_progress, agent_event)"
+two_formats = "Every printer writes plain text for people and, when the command offers --jsonl, JSON lines for programs. The format is chosen once, by constructor: {OutputName}Printer::plain(out) / {OutputName}Printer::jsonl(out) (a port printer that decorates an inner port: plain(inner, out) / jsonl(inner, out)); a private enum Format inside the printer file holds the choice"
+jsonl_is_the_wire_shape = "A JSON line is one {Name}Response from responses/responses (or from the shared wire-contract crate), serialized with shared_serialization_presentation::to_json: the SAME JSON the HTTP API returns for that data. A printer defines no JSON shape of its own and never serializes a domain type or an application DTO directly; when no {Name}Response exists yet, add it to responses/responses"
+plain_text = "Plain lines are formatted from the same response/DTO with labels, prefixes and column widths from constants/ (no inline literals); ids through shared_id_application::to_hyphenated, time through shared_time_application, money as minor units + currency code"
+streams = "Data, results and progress go to the out stream (stdout). Warnings go to the err stream (stderr) of a printer that takes one. The error line of a failed command is NOT a printer's job: CliError::into_exit_code writes it. Logs never share stdout (the binary routes logging to stderr)"
+owned_writer = "A printer owns its writer W: std::io::Write (production: std::io::stdout(); tests: Vec<u8> or &mut Vec<u8>). It flushes after every record, so a program reading the pipe sees each line at once"
+closed_pipe = "Write errors are ignored (let _ = writeln!(..)): a closed pipe (| head) must not fail the command or panic"
+no_decisions = "No application calls, no business conditions, no filtering or sorting of results: the handler passes what the use case returned, in its order"
+port_printers = "When the application reports through a port while it runs (a progress sink, an event stream), the printer implements that port trait: a report-only technical contract re-exported through {module}-application::ports or shared-{module}-application::ports (strict presentation -> application only; never import *_domain directly, S-65; sync methods that return nothing, so the printer ignores write errors as every printer does). If the port must ALSO keep forwarding to an infrastructure adapter (a broadcast stream others subscribe to), the printer is a decorator generic over the port: {OutputName}Printer<S: {Port}, W> { inner: S, .. } prints, then forwards to inner (a method of the port that is not a report, such as subscribe(), is forwarded unchanged). A printer never names an infrastructure type"
+port_printer_construction = "A port printer is built by the composition root, never by a handler: {Module}Wiring::for_command receives the output format as a plain value (the binary reads it from the args), builds the printer over std::io::stdout() (decorating the adapter it supplies as S, if any) and hands it out ready-built - to the application service that reports through the port when the port is injected at construction, or to the handler (a field) when the use case takes the port per call, as it takes the cancellation contract. A result printer (the output of the use case's return value) is built by the handler over the out it was given"
+thread_safety = "A port printer used from several tasks (&self methods, Send + Sync ports) keeps its writer behind a std::sync::Mutex; a printer owned by one handler uses &mut self"
+
+[quick_check]
+check = """
+✅ Lives in commands/printers/{output_name}_printer.rs and named {OutputName}Printer?
+✅ plain(out) and jsonl(out) constructors; JSON lines are {Name}Response values via shared_serialization_presentation?
+✅ Owns W: Write, flushes per record, ignores write errors?
+✅ stdout for data, stderr for warnings, no error line and no logs on stdout?
+✅ Port printers implement a report-only port (generic decorator over an inner port), are built by the wiring, never name infrastructure?
+"""
+
+[example]
+code = """
+// crates/lending/presentation/src/commands/printers/loan_printer.rs
+use std::io::Write;
+
+use lending_application::dtos::LoanDto;
+
+use crate::constants::list_loans_command_constants::{COLUMN_SEPARATOR, LOAN_COUNT_SUFFIX};
+use crate::responses::responses::LoanResponse;
+
+enum Format {
+    Plain,
+    Jsonl,
+}
+
+pub struct LoanPrinter<W: Write> {
+    out: W,
+    format: Format,
+}
+
+impl<W: Write> LoanPrinter<W> {
+    pub fn plain(out: W) -> Self {
+        Self {
+            out,
+            format: Format::Plain,
+        }
+    }
+
+    pub fn jsonl(out: W) -> Self {
+        Self {
+            out,
+            format: Format::Jsonl,
+        }
+    }
+
+    pub fn print(&mut self, loan: &LoanDto) {
+        let line = match self.format {
+            // ✅ The same JSON the HTTP API returns: the wire LoanResponse projection
+            Format::Jsonl => {
+                let response = LoanResponse::from(loan.clone());
+                match shared_serialization_presentation::to_json(&response) {
+                    Ok(json) => json,
+                    Err(_) => return, // never an empty or partial JSON line
+                }
+            }
+            Format::Plain => {
+                [loan.id.as_str(), loan.status.as_str(), loan.title.as_str()].join(COLUMN_SEPARATOR)
+            }
+        };
+        let _ = writeln!(self.out, "{line}"); // ✅ a closed pipe is not an error
+        let _ = self.out.flush();
+    }
+
+    pub fn finish(&mut self, count: usize) {
+        if matches!(self.format, Format::Plain) {
+            let _ = writeln!(self.out, "{count}{LOAN_COUNT_SUFFIX}");
+            let _ = self.out.flush();
+        }
+    }
+}
+
+// A port printer: the application reports progress through a report-only port (re-exported by
+// lending_application::ports) while it runs. src/server/loan_wiring.rs builds it
+// (ImportProgressPrinter::plain(std::io::stdout())).
+// crates/lending/presentation/src/commands/printers/import_progress_printer.rs
+pub struct ImportProgressPrinter<W: Write + Send> {
+    out: std::sync::Mutex<W>,
+}
+
+impl<W: Write + Send> ImportProgressPrinter<W> {
+    pub fn plain(out: W) -> Self {
+        Self {
+            out: std::sync::Mutex::new(out),
+        }
+    }
+}
+
+// lending_application::ports port: sync, returns nothing
+impl<W: Write + Send> ImportProgress for ImportProgressPrinter<W> {
+    fn report(&self, update: ImportUpdate) {
+        if let Ok(mut out) = self.out.lock() {
+            let _ = writeln!(
+                out,
+                "{PROGRESS_PREFIX}{}{STAGE_SEPARATOR}{}",
+                update.stage(),
+                update.message()
+            );
+            let _ = out.flush();
+        }
+    }
+}
+"""

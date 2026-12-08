@@ -1,0 +1,591 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "mappers"
+layer = "application"
+description = "Mappers converting between domain models and application DTOs: AccessibilityTreeMapper, FingerprintMapper, ScreenshotMapper, StepReportMapper, DecisionRequestMapper, LoanViewMapper, TelemetryBatchMapper"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One mapper per file: transformation/mappers/{mapper_name}_mapper.rs ->
+# {Name}Mapper, re-exported from transformation/mappers/mod.rs.
+name_pattern = "{Name}Mapper"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# A mapper holds only its stateless dependencies (a classifier, a clock
+# facade) and no per-call state. Debug and Clone let the wiring share it.
+standard = ["Debug", "Clone", "Default"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({dependencies}) -> Self"
+description = "Creates the mapper with its stateless dependencies; no I/O and no validation"
+
+[[methods.common]]
+name = "to_domain"
+visibility = "pub"
+signature = "pub fn to_domain(&self, dto: &{SourceDto}) -> Result<{DomainType}, ApplicationError>"
+description = "Converts a DTO into the domain value; a field the domain refuses is a ValidationError, never a panic"
+
+[[methods.common]]
+name = "to_dto"
+visibility = "pub"
+signature = "pub fn to_dto(&self, value: &{DomainType}) -> {TargetDto}"
+description = "Converts a domain value into a DTO; it cannot fail because every domain value is already valid"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# A mapper is where domain <-> DTO concerns meet: ids become hyphenated
+# strings through shared_id_domain (shared_id_domain::to_hyphenated / parse), a Timestamp
+# becomes its unix milliseconds, and a wire enum is converted with the
+# _cross_target unknown rule. It never names uuid, chrono or serde directly.
+[imports]
+std = []
+external = ["shared_api_domain::{ElementId, ElementRole, Bounds, UntrustedText}", "shared_common_domain::UiNodeFlags", "{module}_domain::models::entities::UiNode"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use shared_screen_application::..., use shared_screen_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/application/transformation/mappers/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/screen/application/src/transformation/mappers/accessibility_tree_mapper.rs
+//
+// One mapper per file, re-exported from transformation/mappers/mod.rs:
+//     pub mod accessibility_tree_mapper;
+//     pub use accessibility_tree_mapper::AccessibilityTreeMapper;
+//
+// The presentation layer converts ScreenTreeRecord -> ScreenTreeDto first; this
+// mapper is the one place a DTO becomes the domain tree.
+
+use shared_api_domain::UntrustedText;
+use shared_common_domain::UiNodeFlags;
+use shared_screen_domain::constants::{DEVICE_MAX_TREE_DEPTH, DEVICE_MAX_TREE_NODES};
+use shared_screen_domain::models::entities::UiNode;
+use shared_screen_domain::models::types::collections::UiNodeTree;
+
+use crate::dtos::ScreenTreeDto;
+use crate::errors::ApplicationError;
+use crate::errors::ValidationError;
+
+/*
+Purpose: AccessibilityTreeMapper converts the host's ScreenTreeDto - the application DTO the
+presentation layer built from ScreenTreeRecord - into the domain's bounded UiNodeTree. It is the one
+place the tree is built, so the node and depth caps are enforced once, the [api] types are copied
+unchanged and a malformed node is a ValidationError instead of a panic. It reads no clock, no
+store and no network, and it keeps no state between calls.
+
+Mapping Rules:
+- A node's ElementId, ElementRole, Bounds and UntrustedText are copied, never re-derived
+- The host flags become UiNodeFlags, and an unknown flag bit is ignored
+- Children are mapped depth-first; the tree collection refuses a node or depth over the cap
+- A node whose role is missing becomes ElementRole::Unknown, never a failed tree
+
+Business Implications:
+- The outline and the fingerprint are computed from the same bounded tree
+- A host that sends a malformed tree gets a Validation error, not a crash
+- A secret field's flags survive the mapping, so policy can refuse it
+
+Usage Context:
+- KioskControllerAdapter and shared-cabi-presentation's JSON codec, after the record/JSON conversion
+- Unit tests with fixture trees
+
+Methods Overview:
+`to_domain()`: builds the bounded tree from a ScreenTreeDto
+`new()`: creates the stateless mapper
+
+Generics: None
+Lifetimes: The returned tree owns its text.
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Default)]
+pub struct AccessibilityTreeMapper;
+
+impl AccessibilityTreeMapper {
+    /// Creates the stateless mapper.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /*
+    Purpose: Converts the DTO tree into the domain tree, node by node, and enforces the device
+    caps through UiNodeTree::add_root. It is the only construction path of a UiNode, so a caller
+    cannot bypass the caps by building a UiNode directly.
+
+    Parameters:
+    - `dto: &ScreenTreeDto`: the tree the presentation adapter built from the host record
+
+    Returns:
+    Ok(UiNodeTree) within both caps, or Err(ApplicationError::Validation) for a node whose text
+    or bounds the domain refuses, or for a tree over a cap.
+
+    Error Handling: A refused field becomes one ValidationError with its path; a cap failure
+    becomes the tree's ScreenSnapshotError and then ApplicationError::Run.
+
+    Side Effects: None - pure over the DTO
+
+    Performance: O(nodes), bounded by the caps; one allocation per node
+
+    Thread Safety: Takes &self and &ScreenTreeDto; safe to call concurrently
+
+    Testing Support: Fixture DTOs assert the mapped tree and a too-deep DTO asserts the cap
+
+    Visibility: pub - the screen wiring calls it.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn to_domain(&self, dto: &ScreenTreeDto) -> Result<UiNodeTree, ApplicationError> {
+        let root = map_nodes(dto).map_err(|reason| {
+            ApplicationError::Validation(vec![ValidationError::new("nodes", reason)])
+        })?;
+        let mut tree = UiNodeTree::new();
+        tree.add_root(root).map_err(|_| {
+            ApplicationError::Validation(vec![ValidationError::new(
+                "nodes",
+                "screen tree exceeds device caps",
+            )])
+        })?;
+        Ok(tree)
+    }
+}
+
+/// Validates an indexed tree and builds nodes in postorder without recursion.
+fn map_nodes(tree: &ScreenTreeDto) -> Result<UiNode, &'static str> {
+    let nodes = &tree.nodes;
+    if nodes.is_empty() || nodes.len() > DEVICE_MAX_TREE_NODES {
+        return Err("screen node count is outside device caps");
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    if nodes.iter().any(|node| !ids.insert(node.id)) {
+        return Err("duplicate element id in screen");
+    }
+    let edge_count = nodes.iter().try_fold(0_usize, |total, node| {
+        total.checked_add(node.children.len())
+    }).ok_or("screen edge count overflows")?;
+    // A tree of n nodes has exactly n - 1 edges; nodes is non-empty, so the difference exists.
+    if Some(edge_count) != nodes.len().checked_sub(1) {
+        return Err("screen nodes must form exactly one tree");
+    }
+    let root = usize::from(tree.root);
+    let mut state = vec![0_u8; nodes.len()];
+    let mut mapped: Vec<Option<UiNode>> = vec![None; nodes.len()];
+    let mut stack = vec![(root, 1_usize, false)];
+    while let Some((index, depth, exiting)) = stack.pop() {
+        let node = nodes.get(index).ok_or("child index out of bounds")?;
+        if depth > DEVICE_MAX_TREE_DEPTH {
+            return Err("tree depth exceeds DEVICE_MAX_TREE_DEPTH");
+        }
+        let visit = state.get_mut(index).ok_or("child index out of bounds")?;
+        if !exiting {
+            if *visit != 0 {
+                return Err("cycle or repeated parent in screen node graph");
+            }
+            *visit = 1;
+            stack.push((index, depth, true));
+            let child_depth = depth.checked_add(1).ok_or("tree depth overflows")?;
+            for &child in node.children.iter().rev() {
+                stack.push((usize::from(child), child_depth, false));
+            }
+            continue;
+        }
+        let text = node.text.as_ref().map(|raw| UntrustedText::new(raw.clone()));
+        let children = node.children.iter().map(|&child| {
+            mapped.get_mut(usize::from(child))
+                .and_then(Option::take)
+                .ok_or("child was not mapped exactly once")
+        }).collect::<Result<Vec<_>, _>>()?;
+        let slot = mapped.get_mut(index).ok_or("child index out of bounds")?;
+        *slot = Some(UiNode::new(
+            node.id, node.role, text, node.bounds,
+            UiNodeFlags::from_bits_truncate(node.flags), children,
+        ));
+        *visit = 2;
+    }
+    if state.iter().any(|&state| state != 2) {
+        return Err("screen contains unreachable nodes");
+    }
+    mapped.get_mut(root)
+        .and_then(Option::take)
+        .ok_or("screen root was not mapped")
+}
+
+// crates/shared/screen/application/src/transformation/mappers/fingerprint_mapper.rs
+
+use shared_api_domain::ScreenFingerprint;
+use shared_hash_domain::ContentHasher;
+
+use shared_screen_domain::models::entities::UiNode;
+use shared_screen_domain::models::types::collections::UiNodeTree;
+
+/*
+Purpose: FingerprintMapper computes the stable ScreenFingerprint of a bounded UiNodeTree: a
+32-byte digest over each node's role, bounds, flags and child count, in tree order, so the same
+screen yields the same fingerprint. It is application work, not domain, and depends only on the
+injected pure-std shared_hash_domain::ContentHasher port (wired in the composition root to
+shared_hash_infrastructure::Blake3ContentHasher), so neither domain nor application names blake3
+or any infrastructure crate. The default projection excludes host text. A product with reviewed
+redaction may project bounded public labels or placeholders for its signed fingerprint contract.
+
+Mapping Rules:
+- The canonical byte stream covers role, bounds, flags, child counts and optional redacted labels in
+  tree order
+- The digest never covers an ElementId: the host's labels change between reads
+- The output is the [api] ScreenFingerprint([u8; 32])
+
+Business Implications:
+- The signer and verifier must use the same canonical projection and product policy
+- The fingerprint carries no text and no personal data
+- A small layout change yields a new fingerprint, so a stale route is not replayed
+
+Usage Context:
+- ScreenSnapshot::new, after the tree is mapped
+- RouteKey and the decision cache
+
+Methods Overview:
+`new()`: stores the injected ContentHasher port
+`map()`: returns the fingerprint of a bounded tree
+
+Generics: `H: ContentHasher`
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone)]
+pub struct FingerprintMapper<H: ContentHasher> {
+    /// Injected pure-std content-hashing port (wired to Blake3ContentHasher in composition root).
+    hasher: H,
+}
+
+impl<H: ContentHasher> FingerprintMapper<H> {
+    /// Creates the mapper with its injected content hasher.
+    pub fn new(hasher: H) -> Self {
+        Self { hasher }
+    }
+
+    /// Computes the digest of a bounded tree; it cannot fail.
+    pub fn map(&self, tree: &UiNodeTree) -> ScreenFingerprint {
+        self.map_with_redacted_labels(tree, |_| None)
+    }
+
+    /// Use only labels produced by the product redaction policy; never pass host text through.
+    pub fn map_with_redacted_labels(
+        &self,
+        tree: &UiNodeTree,
+        mut redacted_label: impl FnMut(&UiNode) -> Option<String>,
+    ) -> ScreenFingerprint {
+        let mut canonical = Vec::new();
+        for node in tree.iter_in_tree_order() {
+            canonical.push(node.role() as u8);
+            canonical.extend_from_slice(&node.bounds().left.to_le_bytes());
+            canonical.extend_from_slice(&node.bounds().top.to_le_bytes());
+            canonical.extend_from_slice(&node.bounds().right.to_le_bytes());
+            canonical.extend_from_slice(&node.bounds().bottom.to_le_bytes());
+            canonical.extend_from_slice(&node.flags().bits().to_le_bytes());
+            canonical.extend_from_slice(&(node.children().len() as u64).to_le_bytes());
+            if !node.has_secret_flags() && let Some(label) = redacted_label(node) {
+                for ch in label.chars().take(shared_api_domain::MAX_OUTLINE_TEXT_CHARS) {
+                    canonical.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            canonical.push(0xFF);
+        }
+        ScreenFingerprint::from_bytes(self.hasher.digest32(&canonical))
+    }
+}
+"""
+
+[device_step_mappers]
+note = """
+The executor's mappers and the three slot readers. The readers are deterministic, skip every
+secret-class field and return None when a slot is absent; the result mapper withholds final_screen
+when may_capture refused the screen.
+"""
+example = """
+// crates/circulation/application/src/transformation/mappers/price_slot_reader.rs
+use shared_api_domain::ShelfListing;
+use shared_api_domain::UntrustedText;
+use shared_kernel_domain::Money;
+
+pub struct PriceSlotReader;
+
+impl PriceSlotReader {
+    pub fn read<P>(&self, outline: &ShelfListing, parse_amount: P) -> Option<Money>
+    where P: Fn(&UntrustedText) -> Option<Money> {
+        outline
+            .entries()
+            .iter()
+            .filter(|entry| !entry.field_class().is_secret())
+            .filter_map(|entry| parse_amount(entry.text()))
+            .next()
+    }
+}
+
+// crates/circulation/application/src/transformation/mappers/device_step_result_mapper.rs
+use shared_api_domain::{DeviceStepOutcome, ERR_POLICY_BLOCKED};
+use shared_gateway_domain::models::value_objects::DeviceStepResult;
+use shared_kernel_domain::CorrelationId;
+use crate::dtos::DeviceStepResultDto;
+
+pub struct DeviceStepResultMapper;
+impl DeviceStepResultMapper {
+    /// Preserves the typed result; capture policy can remove the final screen only.
+    pub fn map(&self, result: &DeviceStepResult, correlation_id: CorrelationId,
+        capture_allowed: bool) -> DeviceStepResultDto {
+        let outcome = result.outcome();
+        let eligible = matches!(outcome, DeviceStepOutcome::Failed
+            | DeviceStepOutcome::TargetMissing | DeviceStepOutcome::Diverged);
+        let blocked = eligible && !capture_allowed;
+        let projected_outcome = if blocked { DeviceStepOutcome::PolicyBlocked } else { outcome };
+        DeviceStepResultDto {
+            outcome: projected_outcome,
+            code: if blocked { Some(ERR_POLICY_BLOCKED) } else { result.code() },
+            extracted_values: if blocked {
+                Vec::new()
+            } else {
+                result.extracted_values().to_vec()
+            },
+            final_screen: if eligible && capture_allowed {
+                result.final_screen().cloned()
+            } else {
+                None
+            },
+            action_count: result.action_count(),
+            route_use: result.route_use(),
+            finished_at: result.finished_at(),
+            correlation_id,
+        }
+    }
+}
+
+"""
+# ============================================================
+# EXAMPLES: THE STEP-REPORT MAPPER
+# ============================================================
+[examples.step_report_mapper]
+example = """
+// crates/circulation/application/src/transformation/mappers/step_report_mapper.rs
+use shared_api_domain::models::types::enums::StepOutcome;
+use shared_api_domain::models::types::primitives::StepIndex;
+use shared_common_domain::RunId;
+use shared_kernel_domain::{CorrelationId, LoanId, Timestamp};
+
+use crate::dtos::StepReportDto;
+use shared_actions_domain::models::types::enums::ActionOutcome;
+
+/*
+Purpose: StepReportMapper converts the executor's outcome into the step report DTO: it maps the
+domain outcome to the [api] outcome and copies the run, step and correlation ids. It holds no
+state, reads no clock and redacts nothing; the caller runs RedactionService before it builds the
+report.
+
+Methods: the one `to_dto` conversion.
+Fields: none; the mapper is stateless.
+
+Business Implications:
+- One conversion path from the executor outcome to the queued report
+- The mapper never repeats a PII check
+
+Usage Context:
+- The executor, after one step finishes
+- The offline queue, which stores the report
+
+Methods Overview:
+`to_dto()`: builds the report DTO
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub struct StepReportMapper;
+
+impl StepReportMapper {
+    /// Builds the report DTO from the executor's outcome.
+    pub fn to_dto(
+        loan_id: LoanId,
+        step_index: StepIndex,
+        outcome: &ActionOutcome,
+        correlation_id: CorrelationId,
+        run_id: RunId,
+        recorded_at: Timestamp,
+    ) -> StepReportDto {
+        StepReportDto {
+            correlation_id,
+            loan_id,
+            step_index,
+            outcome: to_step_outcome(outcome),
+            run_id,
+            recorded_at,
+        }
+    }
+}
+
+/// Maps the domain outcome to the [api] outcome.
+fn to_step_outcome(outcome: &ActionOutcome) -> StepOutcome {
+    match outcome {
+        ActionOutcome::Executed => StepOutcome::Executed,
+        ActionOutcome::TargetMissing => StepOutcome::TargetMissing,
+        ActionOutcome::Failed => StepOutcome::Failed,
+    }
+}
+
+// crates/shared/screen/application/src/transformation/mappers/screenshot_mapper.rs
+
+use shared_screen_domain::errors::ScannerError;
+use shared_screen_domain::models::types::collections::PixelBuffer;
+
+use crate::constants::MAX_SCREENSHOT_LONG_EDGE_PX;
+use crate::dtos::ScreenshotDto;
+
+/*
+Purpose: ScreenshotMapper converts a validated ScreenshotDto (built from ScreenshotRecord at the
+presentation edge) into the bounded domain PixelBuffer, checking MAX_SCREENSHOT_LONG_EDGE_PX and
+delegating stride and byte-length verification to PixelBuffer::new.
+
+Mapping Rules:
+- Long edge is checked against MAX_SCREENSHOT_LONG_EDGE_PX before constructing PixelBuffer
+- Stride and byte length are checked by PixelBuffer::new
+
+Business Implications:
+- An oversized or malformed host screenshot fails cleanly as ScannerError, never a panic
+- No pixel data is logged
+
+Usage Context:
+- KioskControllerAdapter::take_screenshot in sdk/src/wiring/circulation_wiring.rs
+
+Methods Overview:
+`to_domain()`: checks the long edge and builds a bounded PixelBuffer
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Default)]
+pub struct ScreenshotMapper;
+
+impl ScreenshotMapper {
+    /// Checks the long edge and constructs a bounded PixelBuffer.
+    pub fn to_domain(dto: ScreenshotDto) -> Result<PixelBuffer, ScannerError> {
+        let long_edge = dto.width.max(dto.height);
+        if long_edge > MAX_SCREENSHOT_LONG_EDGE_PX {
+            return Err(ScannerError::ImageTooLarge {
+                long_edge,
+                max: MAX_SCREENSHOT_LONG_EDGE_PX,
+            });
+        }
+        PixelBuffer::new(dto.width, dto.height, dto.stride, dto.format, dto.pixels)
+    }
+}
+"""

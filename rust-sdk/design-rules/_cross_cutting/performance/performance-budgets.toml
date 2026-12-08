@@ -1,0 +1,355 @@
+# ============================================================
+# CROSS-CUTTING RULE: Performance budgets on a phone
+# ============================================================
+# Applies to: every sdk/ crate that runs on the device, and the tests that measure it.
+# Source: rust-sdk.md section 7.2 (performance-budgets); section 10 decision 27.
+# Each budget is one number with one constant; a number without a constant is not a budget.
+
+[metadata]
+rule_id = "performance-budgets"
+category = "performance"
+severity = "warning"
+applies_to = "sdk_workspace"
+version = "1.0.0"
+
+[rule]
+name = "A budget is a number, a constant and a device that measures it"
+description = """
+The on-device core runs on 2-3 GB Android phones whose CPU is an A53-class core, next to the host
+app, an accessibility service and a notification listener. Every bounded quantity is a named
+constant with a numeric budget here: the per-step CPU cost, steady and peak memory, the
+accessibility tree, the outline, the steps of a run, the screenshot edge, the vision pipeline, the
+database open, the audio frame, the WebSocket ping and the telemetry batch.
+
+A budget is a ceiling, not a target. It is enforced at construction (a cap on device-fed data),
+by an `#[ignore]` timing test on a physical A53-class device in release, and by review against
+this table. The device caps sit beneath the `[api]` `MAX_*` constants imported from
+`shared-api-domain` and are asserted to be no larger than them.
+"""
+
+# ============================================================
+# BUDGETS
+# ============================================================
+
+[budgets.per_step_cpu]
+limit_ms = 150
+constant = "DEVICE_MAX_STEP_CPU_MS"
+scope = "compress + policy + route for one step"
+hardware = "A53-class core, release profile, warm cache"
+note = """
+The three stages are CPU-only and sync. A cache hit or a route replay must fit inside the budget;
+an overrun sends the step to the backend tier instead of blocking the run.
+"""
+
+[budgets.memory_steady]
+limit_mb = 24
+constant = "DEVICE_MEMORY_STEADY_LIMIT_MB"
+scope = "resident set of the core after bootstrap, with no run active"
+hardware = "A53-class device, release profile"
+note = """
+Steady memory counts the runtime, the encrypted store's SQLite page cache, the redacted log ring
+and the idle actors. A run adds only its peak allowance.
+"""
+
+[budgets.memory_peak]
+limit_mb = 48
+constant = "DEVICE_MEMORY_PEAK_LIMIT_MB"
+scope = "the largest transient during one step: screenshot pixels, outline, gridded JPEG"
+hardware = "A53-class device, release profile"
+note = """
+The screenshot and the gridded JPEG do not coexist: the JPEG is encoded after the grid is drawn
+over the host-downscaled pixels and the pixel buffer is released before the decision call.
+"""
+
+[budgets.tree]
+max_nodes = 1500
+max_depth = 40
+constants = ["DEVICE_MAX_TREE_NODES", "DEVICE_MAX_TREE_DEPTH"]
+enforced_at = """
+UiNodeTree construction in shared-screen-domain; the mapper rejects a larger host tree
+"""
+note = """
+Both caps apply to the flattened `ScreenTreeRecord`: `into_dto` checks the node count, the root
+index and the depth before building the tree. A tree over the cap is a validation error, never a
+truncation that would hide a target.
+"""
+
+[budgets.outline]
+max_entries = 120
+max_bytes = 6144
+constants = ["DEVICE_MAX_OUTLINE_ENTRIES", "DEVICE_MAX_OUTLINE_BYTES"]
+assertion = """
+DEVICE_MAX_OUTLINE_ENTRIES <= MAX_OUTLINE_ENTRIES and DEVICE_MAX_OUTLINE_BYTES <=
+MAX_OUTLINE_BYTES, both imported from shared-api-domain and never redefined; a unit test asserts
+both
+"""
+enforced_at = "OutlineBuilder::build in shared-screen-domain"
+note = """
+The outline is what leaves the device. The device caps are tighter than the wire caps so an app
+update of the wire limit cannot silently enlarge what a phone reads and sends.
+"""
+
+[budgets.steps_per_run]
+max_steps = 12
+constant = "DEVICE_MAX_STEPS_PER_RUN"
+assertion = """
+DEVICE_MAX_STEPS_PER_RUN <= MAX_STEPS_PER_TASK: the [api] cap is 60 and the device cap is 12,
+so the device cap is tighter, and the run loop spends it before it reports BudgetExhausted
+"""
+enforced_at = "StepBudget, built by the agent application service from the constant"
+note = """
+Once the budget is spent the run reports `BudgetExhausted` and stops; the backend decides whether
+to continue as a new run. A device run never outlives its step budget.
+"""
+
+[budgets.screenshot]
+max_long_edge_px = 768
+constant = "MAX_SCREENSHOT_LONG_EDGE_PX"
+owner = """
+the host downscales before the pixels cross; Rust never scales up and never re-encodes the raw
+frame
+"""
+note = """
+768 px is the point where the gridded JPEG stays inside `MAX_GRID_IMAGE_BYTES` at the quality the
+vision step uses. A larger screenshot would blow the request body before it helps the backend.
+"""
+
+[budgets.vision]
+limit_ms = 60
+constant = "DEVICE_MAX_VISION_MS"
+scope = "grid + crop + JPEG encode at 768 px"
+hardware = "A53-class core, release profile"
+note = """
+The vision stage runs only when the backend tier needs a `grid_image`; a rule, route or cache
+decision never pays this cost.
+"""
+
+[budgets.route_verification]
+limit_ms = 5
+constant = "DEVICE_MAX_ROUTE_VERIFY_MS"
+scope = "certificate check, canonical-bytes signature verify and the three route specifications, once per step"
+note = """
+Verification runs once per received step, before the first action, not per screen. It is pure CPU
+and bounded: two root-slot comparisons, one Ed25519 verify over at most MAX_ROUTE_PAYLOAD_BYTES and
+the binding/time/entry specifications. A route that fails any check is dropped and the step
+continues on the decide path.
+"""
+
+[budgets.database_open]
+limit_ms = 50
+constant = "DEVICE_MAX_DB_OPEN_MS"
+scope = "open + raw-key PRAGMA + schema check"
+note = """
+The host passes 32 raw key bytes; the store applies them as the raw-key PRAGMA with no KDF, so
+open cost is I/O plus the schema check, not key derivation. The hex buffer and the key are
+zeroised after the PRAGMA.
+"""
+
+[budgets.audio_frame]
+frame_ms = 20
+constant = "AUDIO_FRAME_MS"
+scope = "one PCM i16 mono 16 kHz frame crossing the callback"
+note = """
+20 ms keeps voice-activity detection responsive without a per-sample callback. A longer frame adds
+latency to the utterance boundary; a shorter one multiplies crossing cost.
+"""
+
+[budgets.websocket]
+min_ping_interval_ms = 30000
+constant = "WS_PING_INTERVAL_MS"
+source = "imported/re-exported from shared-api-application::constants, never defined under sdk/"
+note = """
+30 s is the wire contract's ping. Idle close follows at `WS_IDLE_TIMEOUT_MS` (three missed pings).
+The client never pings more often: a chatty socket costs battery for no protocol gain.
+"""
+
+[budgets.telemetry]
+min_batch_interval_ms = 300000
+constant = "TELEMETRY_BATCH_INTERVAL_MS"
+owner = "the sync module's TelemetryBatchActor"
+note = """
+Five minutes is a floor between batches, not a timer that fires a request when nothing changed. A
+batch is a non-critical upload; consent gates it and the offline queue may evict it.
+"""
+
+# ============================================================
+# IDLE AND WAKE-UP RULES
+# ============================================================
+
+[budget_rules]
+no_idle_timers = """
+With no run, no recording and no queued upload, the core schedules no timer. The only two periodic
+timers are the offline queue's flush backoff and the telemetry batch interval; both stop when
+their work is empty.
+"""
+allowed_timers = [
+  "the offline-queue flush backoff (`BackoffPolicy`, sync module)",
+  "the telemetry batch interval (`TELEMETRY_BATCH_INTERVAL_MS`, sync module)",
+]
+no_wakelocks = """
+Rust takes no wakelock and holds no foreground service. Scheduling, Doze, battery-saver
+negotiation and the foreground service are the host's; the core only answers when the host calls
+it.
+"""
+no_polling = """
+no busy loop, no `loop { sleep(1ms) }`, no polling of the filesystem or the network; an actor
+waits on its channel
+"""
+no_threads = """
+no rayon and no ad-hoc threads: the one tokio runtime and its blocking pool are the only thread
+sources
+"""
+wake_budget = """
+A flush on a connectivity or foreground signal is one wake-up, not a scan. The backoff caps at
+15 min so a failing queue does not wake the radio every minute.
+"""
+
+# ============================================================
+# MEASUREMENT
+# ============================================================
+
+[measurement]
+timing_tests = """
+`#[ignore]` timing tests in `sdk/tests/` (the root scenario program), one per budget row, each
+printing its measured value and comparing it with the constant. They are ignored by default so
+pull-request CI stays fast and deterministic.
+"""
+how_to_run = "cd sdk && cargo test --release --test scenarios -- --ignored --nocapture timing"
+device = """
+A physical A53-class Android device, the class the 2-3 GB phones in the size budget belong to. An
+emulator or a desktop host is a smoke signal only and never passes a budget.
+"""
+profile = "release, exactly the `[profile.release]` of build-profiles; a dev build measures nothing"
+repeats = "five runs per row; the median is reported and the worst run must still fit the ceiling"
+size = "`cargo bloat --release --crates -p {project}-core`, emitted by `cargo xtask size-gate`"
+memory = """
+the device's per-process memory reading at steady state and at the step peak, not an allocator
+estimate
+"""
+verdict = """
+A regression over a ceiling fails the nightly timing job, not pull-request CI. A budget change is
+a ledger-visible decision, never a quiet constant edit made to turn the job green.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this change add an unbounded loop, buffer, timer or wake-up?"
+check = """
+□ Is every device-fed collection capped by a `DEVICE_MAX_*` constant at construction?
+□ Is the new cap <= its `[api]` `MAX_*` counterpart, with a unit test asserting it?
+□ Does the step still fit 150 ms CPU, 24 MB steady and 48 MB peak on an A53-class device?
+□ Is the screenshot still downscaled to 768 px on the host, and the vision stage <= 60 ms?
+□ Does the database still open with a raw key and no KDF, inside 50 ms?
+□ Did a new timer appear? Only the flush backoff and the telemetry batch may be periodic.
+□ Did a wakelock, a foreground service or a polling loop appear in Rust? -> violation.
+"""
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing_code = """
+Before writing a loop, a collection or a timer:
+1. Find the budget row it belongs to and use its constant; never write the number twice.
+2. Cap a device-fed collection at construction; return a validation error over the cap.
+3. Ask whether the work can be avoided (cache, route, tree-only) before it is optimised.
+4. Add no timer unless it is the flush backoff or the telemetry batch; add no wakelock at all.
+5. Add an `#[ignore]` timing test for a new budget row and run it on an A53-class device.
+"""
+when_reviewing = """
+When reviewing a performance change:
+1. Diff the affected row against this file; a new literal number is a finding.
+2. Check the cap is asserted <= the [api] constant, not merely documented.
+3. Check the idle path schedules nothing and the new code holds no wakelock.
+4. Read the measurement: release profile, physical A53-class device, median of five.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+unbounded_screen_vec_wrong = """
+❌ shared-screen-application: the host's tree is collected without a cap
+let mut nodes = Vec::new();
+for child in record.nodes {          // wrong: a hostile or broken host can send 100k nodes
+    nodes.push(UiNode::from(child));
+}
+"""
+capped_tree_right = """
+✅ shared-screen-domain: the tree is capped at construction
+if record.nodes.len() > DEVICE_MAX_TREE_NODES {
+    return Err(ScreenSnapshotError::TooManyNodes { max: DEVICE_MAX_TREE_NODES });
+}
+let tree = UiNodeTree::new(nodes, root, DEVICE_MAX_TREE_DEPTH)?;
+"""
+idle_poll_wrong = """
+❌ sync: a one-second poll while the queue is empty
+loop {
+    tokio::time::sleep(Duration::from_secs(1)).await;   // wrong: a wake-up every second
+    flush_if_any().await;
+}
+"""
+idle_timer_right = """
+✅ sync: the two allowed periodic timers, and nothing else
+// the flush backoff fires only with a queued upload; the telemetry batch only with a batch
+select! {
+    _ = backoff.sleep() => flush_if_any().await,
+    _ = batch.tick() => enqueue_batch().await,
+}
+"""
+telemetry_spam_wrong = """
+❌ sync: a telemetry upload per counter change
+on_counter_change(|_| upload_telemetry_now());   // wrong: no batch, no five-minute floor
+"""
+
+# ============================================================
+# SCAN GREPS (new rule: the mechanical check behind the rule)
+# ============================================================
+
+[scan_greps]
+command = "grep -rn -E 'DEVICE_MAX_|MAX_SCREENSHOT_LONG_EDGE_PX|WS_PING_INTERVAL_MS' sdk/crates"
+must_match = [
+  "grep -rn 'DEVICE_MAX_TREE_NODES' sdk/crates/shared/screen/",
+  "grep -rn 'DEVICE_MAX_TREE_DEPTH' sdk/crates/shared/screen/",
+  "grep -rn 'DEVICE_MAX_OUTLINE_ENTRIES' sdk/crates/shared/screen/",
+  "grep -rn 'DEVICE_MAX_OUTLINE_BYTES' sdk/crates/shared/screen/",
+  "grep -rn 'DEVICE_MAX_STEPS_PER_RUN' sdk/crates/shared/screen/",
+  "grep -rn 'const MAX_SCREENSHOT_LONG_EDGE_PX' sdk/crates/shared/screen/application/src/constants/",
+  "grep -rn 'WS_PING_INTERVAL_MS' sdk/crates/shared/gateway/",
+  "grep -rn 'TELEMETRY_BATCH_INTERVAL_MS' sdk/crates/replication/",
+]
+must_not_match = [
+  "grep -rniE 'wakelock|wake_lock' sdk/",
+  "grep -rn 'rayon' sdk/",
+  "grep -rn 'std::thread::spawn' sdk/crates/ --include='*.rs' | grep -v 'shared/async/infrastructure'",
+  "grep -rn 'tokio::time::interval' sdk/crates | grep -vE '(/replication/|shared/gateway/infrastructure)'",
+  "grep -rn 'const MAX_OUTLINE_BYTES' sdk/",
+  "grep -rn 'const WS_PING_INTERVAL_MS' sdk/",
+]
+scope = "sdk/crates/**, sdk/src/** and the `#[ignore]` timing tests in sdk/tests/"
+exclusions = """
+sdk/fixtures/ holds golden outlines and trees at or under the caps; it is data, not code.
+A measurement print may name a number; it must read the constant, not restate it.
+"""
+why = """
+An unbounded `Vec` fed by the screen, or a third timer, is invisible in review and shows up as an
+out-of-memory kill on the cheapest phone. These greps make the caps and the timer set mechanical.
+"""
+
+# ============================================================
+# CROSS-CUTTING CITATIONS
+# ============================================================
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+]

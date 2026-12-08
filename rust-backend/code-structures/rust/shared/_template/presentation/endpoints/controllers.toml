@@ -1,0 +1,953 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "controllers"
+layer = "presentation"
+description = "HTTP endpoint controllers handling REST API requests"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Resource}Controller"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = ["Clone"]
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "getter"
+
+[[fields.common]]
+name = "service"
+type = "Arc<{ApplicationService}>"
+description = "Application service for business logic"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(service: Arc<{ApplicationService}>) -> Self"
+description = "Creates a new controller instance"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Dependency firewall: axum only through shared_web_presentation (use shared_web_presentation::axum::...),
+# serde/serde_json only through shared_serialization_presentation, uuid only through
+# shared_id_application (ids are parsed with shared_id_application::parse; a malformed id becomes
+# ValidationError::new(FIELD_{NAME}_ID or FIELD_ID, MSG_INVALID_ID) -> ApiError::Validation,
+# 400). HTTP input types live in presentation/src/requests/ ({Name}Request),
+# never inside controller files; bodies are converted with
+# request.into_command(..)? (Vec<ValidationError> -> ApiError).
+[imports]
+std = ["std::sync::Arc"]
+external = ["shared_web_presentation::axum::{extract, http::StatusCode, Json}"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_application::..., use shared_api_application::...), shared_api_presentation,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/presentation/endpoints/controllers/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/lending/presentation/src/endpoints/controllers/loan_controller.rs
+use std::sync::Arc;
+
+use lending_application::dtos::LoanId;
+use lending_application::errors::ValidationError;
+use lending_application::messages::commands::CancelLoanCommand;
+use lending_application::orchestration::services::LoanApplicationService;
+use shared_api_presentation::responses::{ApiResponse, ResponseMetadata};
+use shared_web_presentation::axum::extract::rejection::{JsonRejection, QueryRejection};
+use shared_web_presentation::axum::{Json, extract, http::StatusCode};
+
+use crate::constants::{FIELD_LOAN_ID, MSG_INVALID_ID};
+use crate::extractors::{AuthenticatedUser, Pagination};
+use crate::requests::{CreateLoanRequest, ListLoansRequest};
+use crate::responses::errors::ApiError;
+use crate::responses::responses::{LoanListResponse, LoanResponse};
+
+/*
+Purpose: REST controller for the loan resource of the lending module
+(endpoints/controllers/loan_controller.rs). It serves the client routes of the lending module -
+create, get, list and cancel under PATH_LOANS, PATH_LOAN and PATH_LOAN_RETURN - and only
+translates between HTTP and the application layer: it takes the decoded CreateLoanRequest body,
+path ids, the cursor page and the query values, converts them into commands and queries
+(into_command, shared_id_application::parse for ids), delegates to LoanApplicationService and wraps
+the resulting wire response type in ApiResponse. Every failure leaves as ApiError through ?, so no
+business rule and no status logic lives here beyond choosing 201 for creation and 200 for reads,
+listings and cancellations.
+
+The client route's response is never an application DTO: LoanResponse and LoanListResponse are
+the module's wrappers over the wire crate's response types (#[serde(transparent)] newtypes with
+From<LoanDto> / From<LoanListDto>), so the JSON is the contract's shape and the controller only
+converts.
+
+HTTP Endpoints:
+- `POST PATH_LOANS`: create_loan - CreateLoanRequest JSON body, 201 Created with LoanResponse
+- `GET PATH_LOAN`: get_loan - 200 OK with LoanResponse; 404 LOAN_RECORD_NOT_FOUND when the loan is
+  absent or the caller does not own it
+- `GET PATH_LOANS`: list_loans - the cursor page (Pagination) and the ListLoansRequest query
+  values, 200 OK with one LoanListResponse page and its next cursor
+- `POST PATH_LOAN_RETURN`: cancel_loan - no body, 200 OK with the cancelled LoanResponse
+
+Service Dependencies:
+- `LoanApplicationService`: held as Arc<LoanApplicationService> and injected through new() by the
+  composition root (src/server/loan_wiring.rs); provides create_loan, get_loan, list_loans and
+  cancel_loan, each returning Result<_, ApplicationError>
+
+Request Processing Flow: (1) axum runs the extractors of the handler function (Json, Path, Query,
+Pagination, AuthenticatedUser) and the handler calls the controller method; (2) the method
+converts the input: payload.into_command(user.user_id()) for bodies, parse_loan_id for path ids,
+query.into_query(user.user_id(), pagination.cursor, pagination.page_size) for the list; (3) it
+awaits the one LoanApplicationService call; (4) it
+converts the application DTO to the wire wrapper and wraps it in ApiResponse::success or
+ApiResponse::success_with_metadata.
+
+Request Validation: Three layers: a body that does not decode never reaches the method (the
+handler takes Result<Json<_>, JsonRejection> and ? sends the rejection out through ApiError's
+From<JsonRejection>: 400 VALIDATION_FAILED, or 413 PAYLOAD_TOO_LARGE over the route's
+DefaultBodyLimit); into_command() checks every field of the body at the edge and returns all
+rejected fields as Vec<ValidationError> (ApiError::Validation, 400); parse_loan_id turns a
+malformed path id into one ValidationError. Business rules are checked by the application and
+domain layers, not here.
+
+Authentication & Authorization: Every method takes AuthenticatedUser, whose Principal the bearer
+auth middleware verified before the handler ran. The principal's UserId is passed into every
+application call, and the repository filters by it (L-138). A loan the caller does not own answers
+404 LOAN_RECORD_NOT_FOUND, never 403: absence and non-ownership are the same answer, so the API
+reveals nothing about another user's loan.
+
+Error Handling: Each method returns Result<_, ApiError> and uses ? on every fallible step:
+Vec<ValidationError> and ValidationError become ApiError::Validation (400), and ApplicationError
+goes through the one From<ApplicationError> mapping (LoanError 400, TransitionError::NotAllowed
+409 INVALID_LOAN_TRANSITION, not found 404 LOAN_RECORD_NOT_FOUND, repository conflict 409,
+Unavailable 503, LlmFailure 503 DECISION_UNAVAILABLE). ApiError's IntoResponse writes the error
+body; the controller never builds one by hand.
+
+Response Formatting: Successful results are converted to the wire wrapper and wrapped in
+ApiResponse::success(dto) or ApiResponse::success_with_metadata(page, metadata) and returned as
+Json, serialized with snake_case keys through shared_serialization_presentation; create_loan returns
+(StatusCode::CREATED, Json(..)) and the others return 200 OK with Json.
+
+Content Negotiation: None
+
+Pagination & Filtering: list_loans takes the cursor and page_size of the Pagination extractor
+(the wire PageQueryDto values; DEFAULT_PAGE_SIZE when absent, refused above MAX_PAGE_SIZE before
+the method runs), passes the ListLoansRequest filters through and builds ListLoansQuery; the
+service returns one page as LoanListDto, whose next cursor the method puts in ResponseMetadata.
+
+Rate Limiting: 120 requests per minute per user (L-137), applied by rate_limit_middleware on the
+authenticated client routes; the controller itself adds no limit.
+
+Caching Strategy: N/A - no caching; every response is built per request
+
+API Versioning: create_router registers the loan routes from the wire crate's PATH_* constants
+under the fixed /api/v1 prefix (D31); a breaking change bumps PROTOCOL_VERSION, never adds an
+/api/v2 router or a second controller method.
+
+Thread Safety: LoanController is Clone and holds only Arc<LoanApplicationService>, and every
+method takes &self, so one instance serves any number of concurrent requests without locks; the
+service itself must be Send + Sync.
+
+Testing Support: Tests build the controller with LoanController::new(Arc::new(service)) over a
+service wired to in-memory repositories, call the methods directly with AuthenticatedUser, Json,
+Path and Query values and assert the status and the envelope body; router tests send requests
+through create_router.
+
+Usage Context: Built once by the composition root and held in AppState; the handler functions of
+endpoints/handlers (create_loan_handler and the others) call one method each, and any HTTP client
+reaches it under PATH_LOANS, PATH_LOAN and PATH_LOAN_RETURN.
+
+API Documentation: Each method's block lists its route, parameters and status codes, and the
+service's OpenAPI document describes the same endpoints with the ApiResponse and ErrorResponse
+schemas.
+
+Fields Overview: service: Arc<LoanApplicationService>, the application service every endpoint
+delegates to.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+#[derive(Clone)]
+pub struct LoanController {
+    /// Application service for business logic
+    service: Arc<LoanApplicationService>,
+}
+
+/*
+Purpose: Inherent impl of LoanController holding the constructor and the client endpoint methods
+of the loan resource. Every endpoint method follows one pattern: convert the extracted HTTP input
+(into_command, parse_loan_id, into_query), await the matching LoanApplicationService
+call, convert the application DTO to the wire wrapper and wrap it in ApiResponse with the success
+status; each failure leaves through ? as ApiError, whose IntoResponse builds the error body. Id
+parsing is shared through the private parse_loan_id function below the impl.
+
+Endpoint Handlers:
+- `create_loan`: POST PATH_LOANS, returns 201 Created with ApiResponse<LoanResponse>
+- `get_loan`: GET PATH_LOAN, returns 200 OK with ApiResponse<LoanResponse>
+- `list_loans`: GET PATH_LOANS, returns 200 OK with ApiResponse<LoanListResponse>
+- `cancel_loan`: POST PATH_LOAN_RETURN, returns 200 OK with ApiResponse<LoanResponse>
+
+Request Processing Pattern: Extract (axum Result/head extractors in the signature), convert
+(into_command for bodies, parse_loan_id for ids, into_query from the Pagination values and filters),
+delegate (one awaited service call), respond (ApiResponse::success or success_with_metadata in
+Json with 201 or 200).
+
+Service Integration: Each method calls one async method of self.service
+(Arc<LoanApplicationService>) and awaits it; the ApplicationError it may return converts into
+ApiError through ?. The controller never opens transactions or touches repositories.
+
+Response Construction: LoanResponse::from(dto) or LoanListResponse::from(page) inside
+ApiResponse::success or ApiResponse::success_with_metadata; the application DTO never leaves the
+controller.
+
+Error Handling Strategy: Propagation only: ? converts Vec<ValidationError>, ValidationError and
+ApplicationError into ApiError through its From impls, and axum renders the error with ApiError's
+IntoResponse; no method matches on errors itself.
+
+Helper Methods: parse_loan_id is the one private helper (shared_id_application::parse, then LoanId).
+
+Framework Integration: The methods take axum extractor types (Json, extract::Path,
+extract::Query) and return types that implement IntoResponse; the handler functions in
+endpoints/handlers take State<AppState> and forward the other extractors to these methods, and
+loan_routes maps PATH_LOANS, PATH_LOAN and PATH_LOAN_RETURN to their handlers.
+
+Async Processing: Every endpoint method is async and awaits exactly one service future; the
+controller does no blocking work and spawns no task, and request timeouts belong to the server
+configuration (REQUEST_TIMEOUT_SECONDS), not to the methods.
+
+Thread Safety: All methods take &self and only read the Arc'd service, so they run concurrently
+for any number of requests without locks.
+
+Testing Approach: The methods are tested directly: build the controller over a service wired to
+in-memory repositories, call create_loan with a valid Json body and an AuthenticatedUser and
+assert 201 and the new id, call get_loan with another user's id and assert ApiError::NotFound
+(never Forbidden), and call cancel_loan with a malformed id and assert ApiError::Validation.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl LoanController {
+    /*
+    Purpose: Creates the controller around the shared application service. The composition root
+    (src/server/loan_wiring.rs) calls it once at start-up with the Arc<LoanApplicationService> it
+    built, and the result is stored in AppState; it serves no HTTP route itself, performs no I/O
+    and cannot fail, so it returns Self rather than a Result.
+
+    HTTP Operation: No HTTP operation: new is the constructor the composition root calls before
+    the router exists.
+
+    Request Extraction: None
+
+    Request Validation: N/A - a constructor, not an endpoint; there is no request
+
+    Service Delegation: No delegation: the service is only stored in the service field for the
+    endpoint methods to call.
+
+    Response Construction: No HTTP response: it returns the controller value.
+
+    HTTP Status Codes:
+    - No status: new is not an endpoint and returns the controller
+
+    Error Handling: Nothing to handle: storing an Arc cannot fail.
+
+    Authentication Required: No: the constructor runs at start-up, outside any request.
+
+    Authorization Rules: N/A - a constructor; there is no request to authorize
+
+    Side Effects: None
+
+    Thread Safety: The returned controller is Send + Sync (it holds one Arc), so it is shared by
+    every request task.
+
+    API Versioning: Not versioned itself; the endpoint methods of this controller belong to
+    /api/v1.
+
+    Rate Limiting: N/A - not an endpoint
+
+    Caching: N/A - not an endpoint
+
+    Parameters:
+    - `service`: Arc<LoanApplicationService>, the shared application service; the Arc lets the
+      composition root keep other handles to the same service
+
+    Returns: Self, a LoanController holding the service.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Testing Support: Tests call new with an Arc of a service wired to in-memory repositories, so
+    each test builds a fresh, isolated controller.
+
+    Visibility: pub: the composition root in the root package builds the controller from another
+    crate.
+
+    Preconditions: None
+
+    Postconditions: The controller's service field holds the given Arc; nothing else is
+    initialized.
+
+    Idempotency: N/A - not an endpoint
+
+    Security Considerations: None of its own: it holds no secret and reads no input; the
+    endpoints' security lives in the methods and the middleware.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(service: Arc<LoanApplicationService>) -> Self {
+        Self { service }
+    }
+
+    /*
+    Purpose: Handles POST PATH_LOANS: creates a loan from the CreateLoanRequest JSON body. It
+    converts the body into CreateLoanCommand with into_command(user.user_id()), which checks
+    every field at the edge, calls LoanApplicationService::create_loan and answers 201 Created
+    with the new loan's LoanResponse wrapped in ApiResponse; rejected fields and an application
+    failure become ApiError.
+
+    HTTP Operation: POST PATH_LOANS with a JSON body (CreateLoanRequest); API version v1 from the
+    /api/v1 prefix.
+
+    Request Extraction:
+    - `user`: AuthenticatedUser, the Principal the bearer auth middleware verified
+    - `body`: Result<Json<CreateLoanRequest>, JsonRejection>, unwrapped with `let Json(payload) =
+      body?;` so malformed JSON or payloads exceeding DefaultBodyLimit convert through ApiError's
+      From<JsonRejection> into the JSON error envelope (400 VALIDATION_FAILED or 413
+      PAYLOAD_TOO_LARGE)
+
+    Request Validation: payload.into_command(user.user_id()) checks every field of the body at
+    the edge and returns all rejected fields at once as Vec<ValidationError>, which ? turns into
+    ApiError::Validation.
+
+    Service Delegation: self.service.create_loan(command).await with the CreateLoanCommand from
+    into_command; the result is LoanDto or ApplicationError.
+
+    Response Construction: (StatusCode::CREATED, Json(ApiResponse::success(LoanResponse::from(
+    result)))): status 201 with the wire wrapper as data.
+
+    HTTP Status Codes:
+    - `201 Created`: the loan was created
+    - `400 Bad Request`: rejected fields (VALIDATION_FAILED) or a business rule violation
+    - `503 Service Unavailable`: the loan store could not be reached
+
+    Error Handling: Both fallible steps use ?: Vec<ValidationError> becomes ApiError::Validation
+    and ApplicationError goes through From<ApplicationError>; ApiError's IntoResponse writes the
+    error body.
+
+    Authentication Required: Required - the handler takes AuthenticatedUser; the bearer auth
+    middleware verified the opaque token through the SessionVerifier before the method ran, and a
+    missing or unknown principal is 401 UNAUTHENTICATED.
+
+    Authorization Rules: The principal's UserId is the loan's owner (L-138): the command carries
+    it, and a loan created under another user's id is never reachable through this principal.
+
+    Side Effects: None of its own; the application stores the new loan.
+
+    Thread Safety: Takes &self and reads only the shared service, so concurrent creates run in
+    parallel; uniqueness and business rules are enforced by the application and the store.
+
+    API Versioning: v1: mounted under /api/v1 by create_router; the shape of CreateLoanRequest is
+    part of the v1 contract.
+
+    Rate Limiting: 120 requests per minute per user (L-137), applied by rate_limit_middleware.
+
+    Caching: N/A - no caching (POST with side effects)
+
+    Parameters:
+    - `user`: AuthenticatedUser, the authenticated principal
+    - `body`: Result<Json<CreateLoanRequest>, JsonRejection>, the request body decoded through
+      ApiError's From<JsonRejection>
+
+    Returns: Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError>: 201 with the created
+    loan on success, the ApiError otherwise.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Testing Support: Call create_loan with Ok(Json(CreateLoanRequest { .. })) and an
+    AuthenticatedUser on a controller over in-memory repositories: a valid body gives 201, an
+    invalid field gives ApiError::Validation.
+
+    Visibility: pub: create_loan_handler in endpoints/handlers calls it.
+
+    Preconditions: The auth middleware ran.
+
+    Postconditions: On 201 the service has stored the loan under the principal's UserId and the
+    response body carries it.
+
+    Idempotency: N/A - endpoint not idempotent (POST with side effects); a retried POST carries
+    the idempotency key and is replayed by idempotency_middleware.
+
+    Security Considerations: The body is decoded into a typed request and every field is checked
+    before use; error responses carry codes and client-safe messages only.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn create_loan(
+        &self,
+        user: AuthenticatedUser,
+        body: Result<Json<CreateLoanRequest>, JsonRejection>,
+    ) -> Result<(StatusCode, Json<ApiResponse<LoanResponse>>), ApiError> {
+        // Malformed JSON or oversized payload -> ApiError via From<JsonRejection>
+        let Json(payload) = body?;
+
+        // Vec<ValidationError> -> ApiError; the owner is the authenticated principal
+        let command = payload.into_command(user.user_id())?;
+
+        // ApplicationError -> ApiError
+        let result = self.service.create_loan(command).await?;
+
+        Ok((
+            StatusCode::CREATED,
+            Json(ApiResponse::success(LoanResponse::from(result))),
+        ))
+    }
+
+    /*
+    Purpose: Handles GET PATH_LOAN: returns one loan the principal owns. It parses the path id
+    through shared_id_application (parse_loan_id), so a malformed id is a 400 ValidationError before
+    any lookup, calls LoanApplicationService::get_loan with the principal's UserId and answers 200
+    OK with the LoanResponse wrapped in ApiResponse; an unknown id and another user's loan both
+    become 404 LOAN_RECORD_NOT_FOUND.
+
+    HTTP Operation: GET PATH_LOAN, no body; v1.
+
+    Request Extraction:
+    - `user`: AuthenticatedUser, the authenticated principal
+    - `extract::Path(id)`: extract::Path<String>, the {loan_id} segment as text
+
+    Request Validation: parse_loan_id(&id) reads the text through shared_id_application::parse; a
+    malformed id becomes ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID) and ends the request
+    with 400.
+
+    Service Delegation: self.service.get_loan(user.user_id(), loan_id).await; the result is
+    LoanDto or ApplicationError.
+
+    Response Construction: Json(ApiResponse::success(LoanResponse::from(result))) with the
+    default 200 status.
+
+    HTTP Status Codes:
+    - `200 OK`: the loan
+    - `400 Bad Request`: the id is malformed (VALIDATION_FAILED)
+    - `404 Not Found`: no loan has this id, or the caller does not own it (the resource's not-found
+      code)
+    - `503 Service Unavailable`: the loan store could not be reached
+
+    Error Handling: ? converts the ValidationError from parse_loan_id and the ApplicationError
+    from the service into ApiError; the application's not-found and the repository's NotFound
+    both become 404 LOAN_RECORD_NOT_FOUND.
+
+    Authentication Required: Required - the handler takes AuthenticatedUser; a missing or unknown
+    principal is 401 UNAUTHENTICATED before the method runs.
+
+    Authorization Rules: Ownership (L-138): the principal's UserId is passed into the query, and
+    a loan it does not own answers 404 LOAN_RECORD_NOT_FOUND, never 403.
+
+    Side Effects: None
+
+    Thread Safety: Read-only use of the shared service through &self; any number of concurrent
+    calls.
+
+    API Versioning: v1, under /api/v1.
+
+    Rate Limiting: 120 requests per minute per user (L-137).
+
+    Caching: N/A - no caching (each call reads the current loan)
+
+    Parameters:
+    - `user`: AuthenticatedUser, the authenticated principal
+    - `id`: extract::Path<String>, the raw id text from the path
+
+    Returns: Result<Json<ApiResponse<LoanResponse>>, ApiError>: 200 with the loan, or the ApiError.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Testing Support: Call get_loan with a path of "not-an-id" and assert ApiError::Validation;
+    with a stored loan's id and its owner, assert 200; with another user's id, assert
+    ApiError::NotFound (never Forbidden).
+
+    Visibility: pub: get_loan_handler calls it.
+
+    Preconditions: The auth middleware ran.
+
+    Postconditions: No state changes; the body is the loan as the service returned it.
+
+    Idempotency: Idempotent and safe: GET only reads.
+
+    Security Considerations: The id is parsed before use; absence and non-ownership answer the
+    same 404, so the route reveals nothing about another user's loan.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn get_loan(
+        &self,
+        user: AuthenticatedUser,
+        extract::Path(id): extract::Path<String>,
+    ) -> Result<Json<ApiResponse<LoanResponse>>, ApiError> {
+        // Text -> id bytes through shared_id_application; a malformed id is a ValidationError ->
+        // 400
+        let loan_id = parse_loan_id(&id)?;
+
+        // The repository filters by this UserId; another owner's loan is 404
+        let result = self.service.get_loan(user.user_id(), loan_id).await?;
+
+        Ok(Json(ApiResponse::success(LoanResponse::from(result))))
+    }
+
+    /*
+    Purpose: Handles GET PATH_LOANS: returns one cursor page of the principal's loans. It takes
+    the cursor and page_size of the Pagination extractor and the filters of ListLoansRequest,
+    builds ListLoansQuery with the principal's UserId, calls LoanApplicationService::list_loans
+    and answers 200 OK with the LoanListResponse page wrapped in ApiResponse, its next cursor in
+    ResponseMetadata (absent on the last page).
+
+    HTTP Operation: GET PATH_LOANS?cursor=&page_size=..., no body; v1.
+
+    Request Extraction:
+    - `user`: AuthenticatedUser, the authenticated principal
+    - `pagination`: Pagination, the cursor and page_size of the wire crate's PageQueryDto, already
+      checked against DEFAULT_PAGE_SIZE and MAX_PAGE_SIZE
+    - `query`: Result<extract::Query<ListLoansRequest>, QueryRejection>, unwrapped with
+      `let extract::Query(query) = query?;` so malformed query strings convert through ApiError's
+      From<QueryRejection> into 400 VALIDATION_FAILED in the JSON error envelope
+
+    Request Validation: Unwraps `query?` (`QueryRejection` → `ApiError::Validation`, 400
+    VALIDATION_FAILED) and validates filter ids through `query.into_query(...)`
+    (`Vec<ValidationError>`
+    → 400 VALIDATION_FAILED); the Pagination extractor refuses a page_size of 0 or above
+    MAX_PAGE_SIZE before the method runs, and the application refuses a cursor it did not mint.
+
+    Service Delegation: self.service.list_loans(query).await with the `ListLoansQuery` produced by
+    `query.into_query(user.user_id(), pagination.cursor, pagination.page_size)?`.
+
+    Response Construction: Json(ApiResponse::success_with_metadata(LoanListResponse::from(page),
+    metadata)) with 200; the wire page carries the loans and ResponseMetadata { next_cursor } the
+    position of the next page.
+
+    HTTP Status Codes:
+    - `200 OK`: the page, possibly empty
+    - `400 Bad Request`: VALIDATION_FAILED for a malformed query string, an invalid filter id, a
+      page_size out of range, or a cursor the backend did not mint
+    - `503 Service Unavailable`: BACKEND_UNAVAILABLE when the loan store could not be reached
+
+    Error Handling: `query?` converts `QueryRejection`, `into_query(..)?` converts
+    `Vec<ValidationError>`, and `self.service.list_loans(query).await?` converts `ApplicationError`
+    into `ApiError` through its `From` impls.
+
+    Authentication Required: Required - the handler takes AuthenticatedUser; a missing or unknown
+    principal is 401 UNAUTHENTICATED before the method runs.
+
+    Authorization Rules: Ownership (L-138): the query carries the principal's UserId, and the
+    repository filters by it, so the page holds only the caller's loans.
+
+    Side Effects: None
+
+    Thread Safety: Read-only through &self; concurrent listings run in parallel.
+
+    API Versioning: v1, under /api/v1; cursor and page_size are the field names of PageQueryDto,
+    the filters part of this route's contract.
+
+    Rate Limiting: 120 requests per minute per user (L-137).
+
+    Caching: N/A - no caching (each call reads the current page)
+
+    Parameters:
+    - `user`: AuthenticatedUser, the authenticated principal
+    - `pagination`: Pagination, the cursor (None for the first page) and the checked page_size
+    - `query`: Result<extract::Query<ListLoansRequest>, QueryRejection>, the optional query filters
+      decoded through ApiError's From<QueryRejection>
+
+    Returns: Result<Json<ApiResponse<LoanListResponse>>, ApiError>: 200 with the page and its next
+    cursor, or the ApiError.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Testing Support: Call list_loans with Pagination::default() and Ok(extract::Query(...)) and
+    assert the first page and a next cursor when more loans exist; pass that cursor back and assert
+    the next page; with another user's loans, assert that they never appear.
+
+    Visibility: pub: list_loans_handler calls it.
+
+    Preconditions: The auth middleware ran.
+
+    Postconditions: No state changes; at most MAX_PAGE_SIZE loans per response.
+
+    Idempotency: Idempotent and safe: GET only reads.
+
+    Security Considerations: The page size cap bounds the work one request can ask for; the owner
+    filter keeps another user's loans out of the page; the filters reach the query as values,
+    never as query text.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn list_loans(
+        &self,
+        user: AuthenticatedUser,
+        pagination: Pagination,
+        query: Result<extract::Query<ListLoansRequest>, QueryRejection>,
+    ) -> Result<Json<ApiResponse<LoanListResponse>>, ApiError> {
+        let extract::Query(query) = query?;
+        let query = query.into_query(user.user_id(), pagination.cursor, pagination.page_size)?;
+
+        let page = self.service.list_loans(query).await?;
+        let metadata = ResponseMetadata {
+            next_cursor: page.next_cursor.clone(),
+        };
+
+        Ok(Json(ApiResponse::success_with_metadata(
+            LoanListResponse::from(page),
+            metadata,
+        )))
+    }
+
+    /*
+    Purpose: Handles POST PATH_LOAN_RETURN: cancels one loan the principal owns. It parses the
+    path id through parse_loan_id, builds CancelLoanCommand with the principal's UserId, calls
+    LoanApplicationService::cancel_loan and answers 200 OK with the cancelled LoanResponse wrapped
+    in ApiResponse; an unknown id and another user's loan both become 404 LOAN_RECORD_NOT_FOUND, and
+    a refused state edge becomes 409 INVALID_LOAN_TRANSITION.
+
+    HTTP Operation: POST PATH_LOAN_RETURN, no body; v1.
+
+    Request Extraction:
+    - `user`: AuthenticatedUser, the authenticated principal
+    - `extract::Path(id)`: extract::Path<String>, the {loan_id} segment as text
+
+    Request Validation: parse_loan_id rejects a malformed id with one ValidationError (400).
+
+    Service Delegation: self.service.cancel_loan(command).await with
+    CancelLoanCommand::new(user.user_id(), loan_id); the result is LoanDto or ApplicationError.
+
+    Response Construction: Json(ApiResponse::success(LoanResponse::from(result))) with 200.
+
+    HTTP Status Codes:
+    - `200 OK`: the cancelled loan
+    - `400 Bad Request`: the id is malformed or a business rule violation
+    - `404 Not Found`: no loan has this id, or the caller does not own it (the resource's not-found
+      code)
+    - `409 Conflict`: the loan's state refuses the cancel edge (the app's refused-transition code)
+    - `503 Service Unavailable`: the loan store could not be reached
+
+    Error Handling: ? converts the id's ValidationError and the service's ApplicationError into
+    ApiError; ApplicationError::Transition(TransitionError::NotAllowed) becomes 409.
+
+    Authentication Required: Required - the handler takes AuthenticatedUser; a missing or unknown
+    principal is 401 UNAUTHENTICATED before the method runs.
+
+    Authorization Rules: Ownership (L-138): the command carries the principal's UserId and the
+    repository filters by it; another user's loan answers 404 LOAN_RECORD_NOT_FOUND, never 403.
+
+    Side Effects: The loan's status changes to Cancelled on success.
+
+    Thread Safety: &self only; two concurrent cancels of one loan are serialized by the store, and
+    the later one gets a 409 or 404 through the application/repository mapping.
+
+    API Versioning: v1, under /api/v1.
+
+    Rate Limiting: 120 requests per minute per user (L-137).
+
+    Caching: N/A - no caching (POST with side effects)
+
+    Parameters:
+    - `user`: AuthenticatedUser, the authenticated principal
+    - `id`: extract::Path<String>, the raw id text from the path
+
+    Returns: Result<Json<ApiResponse<LoanResponse>>, ApiError>: 200 with the cancelled loan, or
+    the ApiError.
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Testing Support: Cancel a stored loan and assert 200 with the Cancelled status; assert
+    ApiError::NotFound for another user's id and ApiError::Conflict for a loan whose state refuses
+    the edge.
+
+    Visibility: pub: cancel_loan_handler calls it.
+
+    Preconditions: The auth middleware ran.
+
+    Postconditions: On 200 the stored loan is Cancelled and the body shows it.
+
+    Idempotency: N/A - a POST with a state change; the idempotency key makes a retry a replay.
+
+    Security Considerations: The owner filter makes another user's loan indistinguishable from an
+    absent one; a 404 reveals nothing.
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub async fn cancel_loan(
+        &self,
+        user: AuthenticatedUser,
+        extract::Path(id): extract::Path<String>,
+    ) -> Result<Json<ApiResponse<LoanResponse>>, ApiError> {
+        let loan_id = parse_loan_id(&id)?;
+
+        let command = CancelLoanCommand::new(user.user_id(), loan_id);
+
+        let result = self.service.cancel_loan(command).await?;
+
+        Ok(Json(ApiResponse::success(LoanResponse::from(result))))
+    }
+}
+
+/// Parses a path id through shared_id_application; a malformed id is reported as the
+/// single ValidationError shape (ApiError::Validation, 400).
+fn parse_loan_id(raw: &str) -> Result<LoanId, ValidationError> {
+    shared_id_application::parse(raw)
+        .map(LoanId::from_bytes)
+        .map_err(|_| ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID))
+}
+"""
+
+
+user_controller_example = """
+// crates/user/presentation/src/endpoints/controllers/user_controller.rs
+// The user controller the user route handlers forward to
+// (design-rules/presentation/endpoints/handlers.toml [example]). It is generic over the
+// parameters of UserApplicationService<R, I, C>, whose bounds presentation names through their
+// application re-exports (user_application::ports, shared_id_application, shared_time_application;
+// never *_domain, S-65); the composition root (src/server/user_wiring.rs) specializes it with the
+// concrete adapters.
+use std::sync::Arc;
+
+use shared_api_application::dtos::UserId;
+use shared_api_presentation::responses::{ApiResponse, ResponseMetadata};
+use shared_id_application::IdFactory;
+use shared_time_application::Clock;
+use shared_web_presentation::axum::extract::{Path, Query};
+use shared_web_presentation::axum::{Json, http::StatusCode};
+use user_application::errors::ValidationError;
+use user_application::messages::commands::DeleteUserCommand;
+use user_application::orchestration::services::UserApplicationService;
+use user_application::ports::UserRepository;
+
+use crate::constants::{FIELD_ID, MSG_INVALID_ID};
+use crate::extractors::{AuthenticatedUser, Pagination};
+use crate::requests::{CreateUserRequest, ListUsersRequest, UpdateUserRequest};
+use crate::responses::errors::ApiError;
+use crate::responses::responses::{CreateUserResponse, UserListResponse, UserResponse};
+
+pub struct UserController<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    service: Arc<UserApplicationService<R, I, C>>,
+}
+
+impl<R, I, C> UserController<R, I, C>
+where
+    R: UserRepository,
+    I: IdFactory,
+    C: Clock,
+{
+    pub fn new(service: Arc<UserApplicationService<R, I, C>>) -> Self {
+        Self { service }
+    }
+
+    // POST PATH_USERS: 201 with the caller's new (or already registered) user
+    pub async fn create_user(
+        &self,
+        user: AuthenticatedUser,
+        Json(payload): Json<CreateUserRequest>,
+    ) -> Result<(StatusCode, Json<ApiResponse<CreateUserResponse>>), ApiError> {
+        let command = payload.into_command(user.user_id())?;
+        let created = self.service.create_user(command).await?;
+        let body = ApiResponse::success(CreateUserResponse::from(created));
+        Ok((StatusCode::CREATED, Json(body)))
+    }
+
+    // GET PATH_USERS: one cursor page of the caller's users, optionally in one status
+    pub async fn list_users(
+        &self,
+        user: AuthenticatedUser,
+        pagination: Pagination,
+        Query(request): Query<ListUsersRequest>,
+    ) -> Result<Json<ApiResponse<UserListResponse>>, ApiError> {
+        let query = request.into_query(user.user_id(), pagination.cursor, pagination.page_size);
+        let page = self.service.list_users(query).await?;
+        let metadata = ResponseMetadata {
+            next_cursor: page.next_cursor.clone(),
+        };
+        Ok(Json(ApiResponse::success_with_metadata(
+            UserListResponse::from(page),
+            metadata,
+        )))
+    }
+
+    // GET PATH_USER: the caller's user; another owner's id answers 404 (L-138)
+    pub async fn get_user(
+        &self,
+        user: AuthenticatedUser,
+        Path(id): Path<String>,
+    ) -> Result<Json<ApiResponse<UserResponse>>, ApiError> {
+        let user_id = parse_user_id(&id)?;
+        let found = self.service.get_user(user.user_id(), user_id).await?;
+        Ok(Json(ApiResponse::success(UserResponse::from(found))))
+    }
+
+    // PUT PATH_USER: renames the caller's user
+    pub async fn update_user(
+        &self,
+        user: AuthenticatedUser,
+        Path(id): Path<String>,
+        Json(payload): Json<UpdateUserRequest>,
+    ) -> Result<Json<ApiResponse<UserResponse>>, ApiError> {
+        let user_id = parse_user_id(&id)?;
+        let command = payload.into_command(user.user_id(), user_id)?;
+        let updated = self.service.update_user(command).await?;
+        Ok(Json(ApiResponse::success(UserResponse::from(updated))))
+    }
+
+    // DELETE PATH_USER: 204 once the caller's user is soft-deleted; the route has no body, so the
+    // command carries no reason
+    pub async fn delete_user(
+        &self,
+        user: AuthenticatedUser,
+        Path(id): Path<String>,
+    ) -> Result<StatusCode, ApiError> {
+        let user_id = parse_user_id(&id)?;
+        let command = DeleteUserCommand::new(user.user_id(), user_id, String::new());
+        self.service.delete_user(command).await?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+}
+
+/// Parses a path id through shared_id_application; a malformed id is the single ValidationError
+/// shape (ApiError::Validation, 400).
+fn parse_user_id(raw: &str) -> Result<UserId, ValidationError> {
+    shared_id_application::parse(raw)
+        .map(UserId::from_bytes)
+        .map_err(|_| ValidationError::new(FIELD_ID, MSG_INVALID_ID))
+}
+"""

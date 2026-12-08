@@ -1,0 +1,154 @@
+# ============================================================
+# CROSS-CUTTING RULE: the ephemeral background lifecycle
+# ============================================================
+# Applies to every listener, alarm, handler and state read in background/ (browser-extension.md
+# section 3.5, section 3.4; D11, D39). The worker may die after 30 s; state lives in storage, work
+# is event-driven and recurring work is an alarm.
+# Generated 5th-Nov-2026 from browser-extension.md revision 3.
+# Source: .code-generation-config/stack/_blueprints/browser-extension.md section 3.4, section 3.5,
+# section 3.6; .code-generation-config/stack/_cross_target/design-rules/contracts/
+# wire-contract.toml [clients]; .code-generation-config/stack/_cross_target/design-rules/
+# observability/observability-correlation.toml.
+
+[metadata]
+rule_id = "background-lifecycle"
+layer = "cross_cutting"
+category = "lifecycle"
+severity = "error"
+applies_to = ["background"]
+version = "1.0.0"
+binds = ["browser-extension"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: web/ is a browser client, not the axum server"
+rust-sdk = "L-07, S-17: the sdk is the device client; the extension's code is TypeScript"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "section 9.3: a browser has no C host"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "S-16, S-17: the extension shares web/packages/* by source but is its own target"
+graphics = "L-150, L-154: the GPU stack is graphics'; the extension hosts only the redactor wasm"
+swift-sdk = "S-2: the Swift SDK wraps the Rust core; a browser has no UniFFI host"
+swift-app = "S-3: ios/swift-app/ is the iOS app"
+desktop = "S-18: the desktop shell is its own target"
+macos-app = "S-19: the macOS app is its own target"
+watchos-app = "S-20: the watch app is its own target"
+wear-app = "S-21: the Wear app is its own target"
+
+[rule]
+name = "No long-lived process: state in storage, work on events, recurrence on alarms"
+description = """
+The background is ephemeral on every browser. Chrome may end the service worker after 30 s idle and
+Firefox and Safari unload the event page, so no handler relies on in-memory state across a wake.
+Listeners register synchronously at top level; a handler rebuilds what it needs from storage,
+does one bounded unit of work and returns. Recurring work is an alarm, never setTimeout or
+setInterval. A missed event costs a cursor refetch, never a lost capture.
+"""
+
+[lifecycle]
+worker_death = "Chrome ends the service worker after 30 s idle; Firefox and Safari unload the event page at any time."
+survives = "storage.session: the token, the local session expiry bound (session.expiresAtMs) and the last route cursor; storage.local: the opaque DeviceId and non-sensitive preferences; storage.sync: locale, theme and the notification opt-in."
+does_not_survive = "In-memory state, an in-flight request, a setTimeout callback and the Chromium offscreen document's placeholder map."
+wake = "An event wakes the worker: a runtime message, an alarm, a notification click or the action click; the handler rebuilds state and answers."
+listener_top_level = "registerRuntimeListeners(), registerAlarmListeners(), registerNotificationListeners() and registerActionListener() run before the first await."
+idempotent = "A listener may run twice for one event; the handler is idempotent or keyed by the request id."
+no_stream = "No long-lived SSE stream, no WebSocket and no EventSource in the background; the reconcile cursor is the recovery mechanism (D39)."
+shutdown = "The offscreen host tracks its own 30 s idle deadline in the document, which outlives a suspended worker: on expiry it drops its placeholder map and sends hostIdle, and that runtime message wakes the worker to close the document when no redaction is in flight. No worker timer is the only idle close; older text keeps its placeholders (accepted)."
+
+[state]
+token = "storage.session only; read through background/session/sessionStore.ts in background/session/, background/router/ and background/api/"
+expiry = "storage.session (session.expiresAtMs), written before the bearer on sign-in; backgroundSession.discardExpiredSession checks it before every router dispatch and on install and startup, so a cold wake past the deadline signs out before any session-dependent work"
+challenge = "not stored in the extension; the backend owns it and a wrong code spends it (L-137), so the popup starts a new login"
+cursor = "storage.session; a lost session means a full refetch on the next wake"
+device_id = "storage.local; opaque, per install, survives a worker death and a browser restart"
+preferences = "storage.local or storage.sync by sensitivity; never loan data and never page text"
+server_data = "not persisted in v1; every read is refetched"
+
+[alarm_budget]
+capture_reconcile = "every 1 minute while a capture is pending, otherwise every 15 minutes"
+due_date = "daily, only with the notification opt-in"
+session_expiry = "at the local session bound"
+max_period = "one alarm per named purpose; no unnamed alarm and no one-minute alarm beyond capture-reconcile"
+names = "the alarm names are kebab-case constants in alarmNames (shared/constants/alarmConstants.ts), never a string at a call site"
+cleanup = "sign-out clears the alarms; an orphan alarm is a finding"
+reason = "alarms wake the worker without a long-lived timer; setTimeout and setInterval are forbidden for recurring work"
+
+[rules]
+top_level = "A listener is registered synchronously at top level; a registration inside a promise callback is a finding."
+bounded = "A handler does one bounded unit of work and returns; a long loop is split across alarms."
+storage_first = "A handler reads its state from storage at the start and writes back before it returns."
+no_timers = "No setTimeout for work that must survive the worker and no setInterval anywhere."
+no_state = "A module-level mutable cache that a later wake would need is a finding."
+alarms_named = "Every alarm name is a constant and every alarm has one purpose."
+missed_event = "A missed event is recovered by a cursor refetch; a queue in memory is forbidden."
+
+[enforcement]
+test = "a lifecycle test runs the handler twice, fakes a worker restart and asserts the storage round-trip and the alarm name"
+eslint = "no-restricted-globals rejects setInterval and a timer import in background/"
+review = "a promise-callback registration, a timer, an in-memory queue or an unnamed alarm is blocking"
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+]
+
+[quick_check]
+check = """
+- Does every listener register synchronously at top level?
+- Does a handler rebuild its state from storage on every wake?
+- Is recurring work an alarm with a constant name?
+- Is there no setTimeout, setInterval or in-memory queue?
+- Does a missed event cost a cursor refetch only?
+"""
+
+[example]
+code = '''
+// src/background/alarms/ensureScheduledAlarms.ts (L-148: the file is its primary export)
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { alarmNames, alarmPeriodsMinutes } from "../../shared/constants/alarmConstants";
+import { preferenceStore } from "../../shared/storage/preferenceStore";
+
+export async function ensureScheduledAlarms(): Promise<void> {
+  const alarms = {Project}ExtensionApi.alarms;
+  if (alarms === undefined) throw new Error("Required alarms API unavailable");
+  await alarms.create(alarmNames.captureReconcile, {
+    periodInMinutes: alarmPeriodsMinutes.captureReconcileIdle,
+  });
+  if (await preferenceStore.notificationsEnabled()) {
+    await alarms.create(alarmNames.dueDate, {
+      periodInMinutes: alarmPeriodsMinutes.dueDateDaily,
+    });
+  }
+}
+
+// src/background/alarms/captureReconcileAlarm.ts (one primary export per file)
+export async function captureReconcileAlarm(): Promise<void> {
+  try {
+    const cursor = await reconcileCursorStore.getReconcileCursor();
+    await reconcileFromCursor(cursor);
+  } catch (error: unknown) {
+    logExtensionError(toExtensionError(error));
+  }
+}
+'''
+
+[agent_instructions]
+read_first = [
+  "browser-extension.md section 3.4 and section 3.5",
+  "design-rules/background/listeners.toml and design-rules/background/alarms.toml",
+  "folder-structures/background.toml",
+]
+do = [
+  "register a listener at top level",
+  "rebuild state from storage on every wake",
+  "use an alarm for recurring work",
+]
+never = [
+  "register in a promise callback",
+  "hold a queue or a cache that a later wake needs",
+  "use setTimeout or setInterval",
+]

@@ -1,0 +1,740 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "services"
+layer = "domain"
+description = "Domain service trait definitions for operations that don't belong to a single aggregate"
+rust_type = "trait"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+name_pattern = "{Operation}DomainService"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "{operation}"
+visibility = "pub"
+signature = "fn {operation}(&self, {params}) -> Result<{ReturnType}, {Aggregate}Error>"
+description = "Performs domain operation"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Business operations return Result<T, {Aggregate}Error> (the error enum of
+# the aggregate the service acts on). A domain crate imports only its own
+# crate, shared_kernel_domain and shared_{module}_domain crates - never another
+# module's domain crate.
+[imports]
+std = []
+external = ["shared_kernel_domain::UserId"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/interfaces/services/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/domain/src/interfaces/services/password_domain_service.rs
+use shared_kernel_domain::UserId;
+
+use crate::errors::UserError;
+
+/*
+Description: Domain service contract for password hashing, password verification and password reset
+tokens in the user module. These operations belong to no single aggregate: the User aggregate keeps
+only the stored hash, so the hashing scheme and the source of random tokens live behind this trait,
+which the user module's infrastructure implements.
+
+Business Rules:
+- A plaintext password is never stored, logged or returned; only its salted hash leaves the service
+- A password must meet the strength rules before it is hashed, else UserError::WeakPassword
+- A wrong password is an ordinary answer (Ok(false)), not an error; sign-in decides what to say
+- An account that is not active may not sign in or reset its password (UserError::NotActive)
+- A reset token is random, unguessable and used once
+
+Contract Guarantees:
+- A hash from hash_password is accepted by verify_password for the same password and for no other
+- A returned hash or token never contains the plaintext password
+- Every failure is a typed UserError variant; no technical string reaches the caller
+- The service keeps no state between calls, so one instance serves every thread (Send + Sync)
+
+Implementation Responsibilities:
+- Check the strength rules before hashing and return UserError::WeakPassword when they fail
+- Hash with a salted, deliberately slow hash (Argon2id or bcrypt) and compare in constant time
+- Draw reset tokens from a cryptographically secure random source
+- Keep plaintext passwords out of logs, error values and panic messages
+
+Usage Context:
+- Registration and password change, which hash the new password for the User aggregate to store
+- Sign-in use cases, which verify the submitted password against the stored hash
+- Password reset use cases, which generate the token sent to the user's email address
+
+Methods:
+- hash_password: Checks the strength rules and returns the salted hash of a plaintext password
+- verify_password: Tells whether a plaintext password matches a stored hash
+- generate_reset_token: Returns a new secure random token for a password reset
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait PasswordDomainService: Send + Sync {
+    /*
+    Description: Hash a plaintext password so the User aggregate can store it. The password is
+    checked against the strength rules first, so a weak password is refused before any hashing work
+    is done and never reaches storage in any form, not even as a hash.
+
+    Algorithm: Check first, then hash; the hash function is the implementation's choice
+    1. Check the strength rules and stop with UserError::WeakPassword if the password fails them
+    2. Draw a fresh random salt for this password
+    3. Derive the hash with a slow password hash function and the configured work factor
+    4. Encode the salt, the parameters and the hash into one string and return it
+
+    Business Rules Applied:
+    - A password breaking the strength rules (minimum length, character classes) is refused
+    - Every password gets its own random salt, so equal passwords of two users hash differently
+    - The plaintext is never stored, logged or returned
+
+    Validation Steps:
+    1. Check that the password is at least the minimum length of the strength rules
+    2. Check that the password holds every character class the strength rules require
+    3. Return UserError::WeakPassword when either check fails, before any hashing work starts
+    4. Check that the encoded hash carries its salt and parameters before returning it
+
+    Side Effects: None; the only outside input is the random salt, and nothing is stored or logged
+
+    Domain Errors:
+    - UserError::WeakPassword - The password breaks the strength rules; nothing is hashed and the
+      caller asks the user for a stronger password
+
+    Pre-conditions:
+    - password is the plaintext exactly as the user typed it, not trimmed or altered by the caller
+    - The strength rules and the work factor are configured for the user module
+
+    Post-conditions:
+    - On Ok, the hash embeds its salt and parameters, and verify_password accepts the password
+    - The service keeps no copy of the plaintext password
+
+    Performance: Deliberately slow by the work factor (tens of milliseconds per call), independent
+    of the number of users
+
+    Thread Safety: Thread-safe (stateless operation); concurrent calls share no data or locks
+
+    Business Impact: Protects user credentials at rest: a leaked user table exposes no plaintext
+    passwords, and a weak password never becomes an account credential
+
+    Domain Standards: Follows the OWASP Password Storage Cheat Sheet (salted Argon2id or bcrypt)
+
+    Parameters:
+    - self: Reference to the password service implementation, which holds the hashing parameters and
+      the work factor
+    - password: The plaintext password to hash, exactly as the user entered it
+
+    Returns: Result with Ok(hash), the encoded salted hash for the User aggregate to store, or
+    Err(UserError::WeakPassword) if the password breaks the strength rules
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn hash_password(&self, password: &str) -> Result<String, UserError>;
+
+    /*
+    Description: Verify a plaintext password against the stored hash of a User aggregate during
+    sign-in. A mismatch is an ordinary answer (Ok(false)), not an error, so the sign-in use case
+    decides how to report a failed attempt without learning anything else about the stored hash.
+
+    Algorithm: Re-derive and compare; the hash function is the implementation's choice
+    1. Decode the salt and the parameters from the stored hash
+    2. Derive the hash of the submitted password with that salt and those parameters
+    3. Compare the derived and the stored hash in constant time and return whether they are equal
+
+    Business Rules Applied:
+    - A wrong password is Ok(false), never an error: a failed sign-in is an expected outcome
+    - An account that is not active may not sign in, whatever the password (UserError::NotActive)
+    - The comparison takes the same time whether or not the password matches
+
+    Validation Steps:
+    1. Return UserError::NotActive when the account the hash belongs to may not sign in
+    2. Check that the stored hash carries a salt and parameters the implementation can read
+    3. Compare the full derived and stored hashes with no early exit on the first difference
+
+    Side Effects: None (read-only comparison); no attempt counter or lockout state is kept
+
+    Domain Errors:
+    - UserError::NotActive - The account is not active and may not sign in; the caller refuses the
+      sign-in without saying whether the password matched
+
+    Pre-conditions:
+    - hash was produced by hash_password of the same implementation, with its salt and parameters
+    - password is the plaintext the user submitted for this sign-in attempt
+
+    Post-conditions:
+    - Ok(true) is returned only when password is the password the hash was made from
+    - Nothing is changed or recorded, so the same inputs always give the same answer
+
+    Performance: Deliberately slow by the work factor, the same cost as one hash_password call
+
+    Thread Safety: Thread-safe (read-only operation); concurrent sign-ins share no data or locks
+
+    Business Impact: Gates every password sign-in: a false match lets the wrong person into an
+    account, and a false mismatch locks the owner out of it
+
+    Domain Standards: Follows the OWASP Password Storage Cheat Sheet (constant-time comparison)
+
+    Parameters:
+    - self: Reference to the password service implementation, which can read the stored hash
+    - password: The plaintext password the user submitted to sign in
+    - hash: The stored hash from the User aggregate to verify against
+
+    Returns: Result with Ok(true) if the password matches the hash, Ok(false) if it does not, or
+    Err(UserError::NotActive) if the account may not sign in
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn verify_password(&self, password: &str, hash: &str) -> Result<bool, UserError>;
+
+    /*
+    Description: Generate a random token for a password reset. The token is the secret the user
+    proves by following the reset link, so it must be unguessable and never repeat; the caller
+    stores it with its expiry and sends it to the user's email address.
+
+    Algorithm: Draw and encode; the random source is the implementation's choice
+    1. Draw at least 128 bits from a cryptographically secure random number generator
+    2. Encode the bytes as URL-safe text so the token fits in a reset link
+    3. Return the encoded token without keeping a copy
+
+    Business Rules Applied:
+    - Only an active account may reset its password (UserError::NotActive)
+    - A reset token is used once and expires; storing it with its expiry is the caller's job
+    - The token holds no timestamp, counter or user data that would make it guessable
+
+    Validation Steps:
+    1. Return UserError::NotActive when the account may not reset its password
+    2. Draw the token bytes only from a cryptographically secure random source, never a seeded one
+    3. Check that the encoded token has the expected length and only URL-safe characters
+
+    Side Effects: Consumes entropy from the random source; nothing is stored, sent or logged
+
+    Domain Errors:
+    - UserError::NotActive - The account is not active and may not reset its password; the caller
+      stops the reset flow and sends no email to the user
+
+    Pre-conditions:
+    - The caller has identified the account that asked for the reset and checked that it exists
+    - A cryptographically secure random source is available to the implementation
+
+    Post-conditions:
+    - On Ok, the token is new, unguessable and safe to put in a URL without further encoding
+    - The service keeps no copy; the caller stores the token, or its hash, with the expiry
+
+    Performance: O(1) - one fixed-size random draw and its encoding
+
+    Thread Safety: Thread-safe (can be called concurrently); each call draws its own random bytes
+
+    Business Impact: Lets users recover their accounts on their own; a guessable token would let an
+    attacker take over any account whose email address they know
+
+    Domain Standards: OWASP Forgot Password Cheat Sheet (random, single-use, expiring tokens)
+
+    Parameters:
+    - self: Reference to the password service implementation, which owns the cryptographically
+      secure random source every token is drawn from; the method takes no other input
+
+    Returns: Result with Ok(token), a new secure random token encoded as URL-safe text, or
+    Err(UserError::NotActive) if the account may not reset its password
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn generate_reset_token(&self) -> Result<String, UserError>;
+}
+
+/*
+Description: Domain service contract for moving funds between two user accounts. A transfer changes
+two User aggregates at once, so the rule that both balances change together, or neither does, lives
+in this service rather than on either aggregate. Amounts are integer minor units, so no
+floating-point rounding can create or lose money.
+
+Business Rules:
+- The amount is a positive number of integer minor units; floating-point amounts are never used
+- The source balance must cover the amount, else UserError::InsufficientFunds and nothing moves
+- The debit and the credit are one step: a transfer never creates or loses money
+- The sum of the two balances is the same before and after every transfer
+- A transfer is never split into partial transfers
+
+Contract Guarantees:
+- A transfer is all or nothing: both balances change or neither does
+- A failed transfer leaves both accounts exactly as they were
+- Every failure is a typed UserError variant, never a technical string
+- The service keeps no state between calls, so one instance serves every thread (Send + Sync)
+
+Implementation Responsibilities:
+- Check the source balance before debiting; return UserError::InsufficientFunds when it is too low
+- Apply the debit and the credit in one unit of work, so no reader sees one without the other
+- Keep amounts in i64 minor units throughout, with checked arithmetic
+- Serialize concurrent transfers that touch the same account
+
+Usage Context:
+- Application use cases that move money between two users, such as payouts, refunds and gifts
+- Called only after the caller has authorized the source user to spend from the account
+
+Methods:
+- transfer_funds: Moves an amount of minor units from one user's balance to another's as one
+  all-or-nothing step, and fails with UserError::InsufficientFunds when the source balance is too
+  low to cover it
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait TransferDomainService: Send + Sync {
+    /*
+    Description: Transfer an amount from one user's balance to another user's balance as one
+    all-or-nothing step. The source is debited and the destination credited together, so the total
+    held by the two accounts never changes and a failure leaves both accounts untouched.
+
+    Algorithm: Check, then move both balances together
+    1. Read the source and the destination balances
+    2. Check that the source balance covers amount_minor
+    3. Debit the source and credit the destination with checked i64 arithmetic
+    4. Commit both balance changes as one unit of work
+
+    Business Rules Applied:
+    - amount_minor is a positive number of integer minor units
+    - The source balance must cover the whole amount; a partial transfer is never made
+    - Both balances change together, and their sum stays the same
+
+    Validation Steps:
+    1. Read the source balance and compare it with amount_minor before anything changes
+    2. Return UserError::InsufficientFunds when the balance is lower, with both accounts untouched
+    3. Check that the sum of the two new balances equals the sum of the old ones
+    4. Commit the debit and the credit together, or roll both back
+
+    Side Effects:
+    - The source user's balance decreases by amount_minor
+    - The destination user's balance increases by amount_minor
+    - Both changes are committed together as one unit of work
+
+    Domain Errors:
+    - UserError::InsufficientFunds - The source balance is lower than amount_minor; nothing is
+      debited or credited and the caller reports the shortfall to the user
+
+    Pre-conditions:
+    - from_user_id and to_user_id identify two different existing user accounts
+    - amount_minor is greater than zero
+    - The caller has authorized the source user to spend from the account
+
+    Post-conditions:
+    - On Ok, the source balance is lower and the destination balance higher by exactly amount_minor
+    - On Err, both balances are unchanged
+    - In both cases the sum of the two balances is unchanged
+
+    Performance: O(1) - two balance reads and one two-account write
+
+    Thread Safety: Thread-safe with proper transaction isolation; concurrent transfers from one
+    account are serialized
+
+    Business Impact: Moves real value between users; a partial transfer would create or destroy
+    money, so the all-or-nothing rule is critical to trust in every balance
+
+    Domain Standards: Double-entry bookkeeping (every debit has an equal and opposite credit)
+
+    Parameters:
+    - self: Reference to the transfer service implementation
+    - from_user_id: The user whose balance is debited
+    - to_user_id: The user whose balance is credited
+    - amount_minor: The amount to move, in integer minor units, greater than zero
+
+    Returns: Result with Ok(()) when both balances changed, or Err(UserError::InsufficientFunds)
+    when the source balance is too low and neither balance was changed
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn transfer_funds(
+        &self,
+        from_user_id: UserId,
+        to_user_id: UserId,
+        amount_minor: i64,
+    ) -> Result<(), UserError>;
+}
+
+// crates/lending/domain/src/interfaces/services/fine_calculation_service.rs
+use shared_kernel_domain::UserId;
+
+use crate::errors::LoanError;
+use crate::models::aggregates::Loan;
+
+/*
+Description: Domain service contract for fine calculation across the Loan aggregate: the total
+fine, the member's waiver and the interlibrary fee. These calculations involve several loan
+entities and business rules, so they live in this service rather than on the aggregate. Amounts are
+integer minor units. The service lives in the lending module and refers to the member only through
+the cross-module shared_kernel_domain::UserId, never through the user module's domain crate.
+
+Business Rules:
+- All amounts are integer minor units; floating-point money is never used
+- The total fine is the item subtotal, less waivers, plus the processing fee
+- Waivers cannot make the total negative (LoanError::NegativeTotal)
+- Interlibrary fees depend on the loan's replacement cost and the partner branch
+- A partner branch with no fee schedule is refused (LoanError::InvalidBranch)
+
+Contract Guarantees:
+- Results are deterministic for the same loan, member and partner branch
+- No calculation changes the loan; the service has no side effects
+- A returned total, waiver or interlibrary fee is never negative
+- Every failure is a typed LoanError variant, never a technical string
+
+Implementation Responsibilities:
+- Implement the fine calculation, waiver and interlibrary fee rules of the lending module
+- Use checked i64 arithmetic on minor units throughout
+- Return LoanError::NegativeTotal and LoanError::InvalidBranch for the rule breaks they name
+- Keep no state between calls, so one instance serves every thread (Send + Sync)
+
+Usage Context:
+- Loan return and closure, to calculate the fine the member sees
+- Fine settlement, to fix the amount the member is charged
+- Application services that answer fine questions about an existing loan
+
+Methods:
+- calculate_loan_fine: The final fine of a loan, with its waivers and its processing fee
+- calculate_waiver: The waiver a member gets on a fine subtotal
+- calculate_interlibrary_fee: The interlibrary fee of a loan to a partner branch
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait FineCalculationService: Send + Sync {
+    /*
+    Description: Calculate the total fine of a loan: the sum of the item fines, less waivers,
+    plus the processing fee. This is the amount the member pays at fine settlement, in
+    integer minor units; it is recalculated whenever the loan changes, so every screen shows the
+    same total amount.
+
+    Algorithm: Sum the item fines, subtract waivers, add the processing fee
+    1. Sum each item's fine amount into the subtotal
+    2. Subtract the loan's waivers from the subtotal
+    3. Add the loan's processing fee
+    4. Refuse a total below zero with LoanError::NegativeTotal
+
+    Business Rules Applied:
+    - Waivers cannot make the total negative
+    - The processing fee is part of the total the member pays at fine settlement
+    - All arithmetic is on integer minor units, so nothing is ever rounded
+
+    Validation Steps:
+    1. Check that every item fine amount is zero or more
+    2. Check that the loan's waivers do not exceed its subtotal
+    3. Check that the final total is zero or more, else return LoanError::NegativeTotal
+
+    Side Effects: None (pure calculation); the loan is only read, never changed or stored
+
+    Domain Errors:
+    - LoanError::NegativeTotal - The waivers exceed the subtotal, so the total would be below
+      zero; the caller must not charge the member
+
+    Pre-conditions:
+    - The loan has at least one borrowed item, and every item has a fine amount in minor units
+    - The loan's waivers and processing fee are already set on the loan
+
+    Post-conditions:
+    - On Ok, the total is zero or more and equals the subtotal less waivers plus the processing fee
+    - The loan is unchanged
+
+    Performance: O(n) where n is the number of items in the loan
+
+    Thread Safety: Thread-safe (stateless operation); the loan is only borrowed, never changed
+
+    Business Impact: Determines the amount the member is charged; an error here means lost revenue
+    or an overcharge, so the calculation is critical for revenue accuracy
+
+    Domain Standards: Amounts are ISO 4217 minor units (the currency's smallest unit)
+
+    Parameters:
+    - self: Reference to the fine calculation service implementation
+    - loan: The loan to fine, with its items, waivers and processing fee, borrowed read-only
+
+    Returns: Result with Ok(total), the total fine in minor units that the member pays, or
+    Err(LoanError::NegativeTotal(_)) if the waivers exceed the subtotal
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn calculate_loan_fine(&self, loan: &Loan) -> Result<i64, LoanError>;
+
+    /*
+    Description: Calculate the waiver a member gets on a fine subtotal, from the waiver
+    rules that apply to that member. The member is named only by the cross-module
+    shared_kernel_domain::UserId, so the lending module needs nothing from the user module's domain
+    crate.
+
+    Algorithm: Find the applicable rules, then combine them
+    1. Collect the waiver rules that apply to the member
+    2. Compute each rule's waiver on subtotal_minor
+    3. Combine them into one amount and refuse one that exceeds the subtotal
+
+    Business Rules Applied:
+    - A waiver never exceeds the subtotal it applies to (LoanError::NegativeTotal)
+    - A member with no applicable waiver rules gets a waiver of zero, not an error
+    - Waivers are computed on integer minor units, so no fraction of a unit is created
+
+    Validation Steps:
+    1. Check that subtotal_minor is zero or more before any rule is applied
+    2. Check that each applicable rule gives a waiver of zero or more
+    3. Return LoanError::NegativeTotal when the combined waiver exceeds subtotal_minor
+
+    Side Effects: None (pure calculation); no waiver is granted, redeemed or recorded here
+
+    Domain Errors:
+    - LoanError::NegativeTotal - The combined waiver would exceed the subtotal and make the fine
+      negative; the caller must not apply it to the loan
+
+    Pre-conditions:
+    - account_id identifies the member who borrowed the loan
+    - subtotal_minor is the loan subtotal in minor units, before any waiver is applied
+
+    Post-conditions:
+    - On Ok, the waiver is between zero and subtotal_minor inclusive
+    - The same member and subtotal always give the same waiver
+
+    Performance: O(r) where r is the number of waiver rules that apply to the member
+
+    Thread Safety: Thread-safe (stateless operation); concurrent calls share no data or locks
+
+    Business Impact: Decides how much of the fine a member is let off; too large a waiver loses
+    revenue and too small a one breaks a promise made to the member
+
+    Domain Standards: N/A
+
+    Parameters:
+    - self: Reference to the fine calculation service implementation
+    - account_id: The member to calculate waivers for, a cross-module shared_kernel_domain::UserId
+    - subtotal_minor: The loan subtotal in minor units, before waivers
+
+    Returns: Result with Ok(waiver), the waiver amount in minor units, zero when no rule
+    applies, or Err(LoanError::NegativeTotal(_)) if the waiver would exceed the subtotal
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn calculate_waiver(&self, account_id: UserId, subtotal_minor: i64) -> Result<i64, LoanError>;
+
+    /*
+    Description: Calculate the interlibrary fee of a loan to a partner branch, from the replacement
+    cost of the loan's items and the partner branch's fee schedule. A branch the library has no
+    agreement with is refused rather than charged, so no loan reaches fine settlement with a fee
+    that means nothing.
+
+    Algorithm: Find the partner branch, then the rate
+    1. Look up the fee schedule of partner_branch
+    2. Sum the replacement costs of the loan's items and pick the matching bracket
+    3. Return the branch's rate for that bracket
+
+    Business Rules Applied:
+    - Interlibrary fees vary by replacement-cost bracket and partner branch
+    - A branch with no fee schedule cannot be served (LoanError::InvalidBranch)
+    - The cost is in integer minor units and is never negative
+
+    Validation Steps:
+    1. Return LoanError::InvalidBranch when partner_branch is not a known branch code
+    2. Check that the branch has a fee schedule, else return LoanError::InvalidBranch
+    3. Pick the replacement-cost bracket that holds the loan's total replacement cost
+
+    Side Effects: None (pure calculation); no interlibrary request is placed and the loan is not
+    changed
+
+    Domain Errors:
+    - LoanError::InvalidBranch - The partner branch is unknown or has no fee schedule; the
+      caller asks the member for another branch before fine settlement
+
+    Pre-conditions:
+    - The loan has at least one borrowed item, and every item has a known replacement cost
+    - partner_branch is the code of the branch lending the copy
+
+    Post-conditions:
+    - On Ok, the interlibrary fee is zero or more, in minor units
+    - The loan is unchanged, and the same loan and partner branch always give the same fee
+
+    Performance: O(n) where n is the number of items in the loan (summing their replacement costs)
+
+    Thread Safety: Thread-safe (stateless operation); the loan is only borrowed, never changed
+
+    Business Impact: Sets the interlibrary part of the member's charge and decides which branches
+    the library can lend to; an error loses the fee or blocks a valid loan
+
+    Domain Standards: Branch codes follow the library's branch registry
+
+    Parameters:
+    - self: Reference to the fine calculation service implementation
+    - loan: The loan to lend, borrowed read-only for its items and their replacement costs
+    - partner_branch: The code of the branch lending the copy
+
+    Returns: Result with Ok(fee), the interlibrary fee in minor units for the whole loan, or
+    Err(LoanError::InvalidBranch) if the partner branch cannot be served
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn calculate_interlibrary_fee(
+        &self,
+        loan: &Loan,
+        partner_branch: &str,
+    ) -> Result<i64, LoanError>;
+}
+"""

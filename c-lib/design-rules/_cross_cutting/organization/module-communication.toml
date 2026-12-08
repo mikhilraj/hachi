@@ -1,0 +1,229 @@
+# ============================================================
+# CROSS-CUTTING RULE: Module Communication
+# ============================================================
+# Applies to: native (c/src/, deferred behind the admission gate)
+# Source: c-lib §3.1, §3.3, §7.2 module-communication, §7.8, §10 L-82.
+# Status: the config exists NOW (L-82 amended 5th-Nov-2026). Native CODE (c/src,
+# shared-native-infrastructure,
+#         the actual .clang-tidy, the actual cflags_fuzz.txt) is still deferred to the first
+#         hot-path admission.
+# Rule: a feature talks to no other feature; the composition is Rust-side.
+
+[metadata]
+rule_id = "module-communication"
+category = "organization"
+severity = "error"
+applies_to = ["native"]
+version = "1.0.0"
+
+[rule]
+name = "Features never call each other; composition is Rust-side and shared vocabulary is common"
+description = """
+A `c/src/{feature}/` folder includes its own headers and `c/src/common/` and nothing else. It
+never includes, calls or links another feature, and there is no shared `.c` file that two
+features compile. Two features that must exchange data are composed in shared-native-infrastructure's safe
+wrappers (or in the sdk application layer above them): Rust calls the first feature, copies or
+converts the result, and calls the second. A helper, type or constant reaches
+`c/src/common/` only when a second feature needs it, and a common header carries no feature
+knowledge (no sample rate, frame size, codec constant or feature state). A feature's internal
+header is private to that feature. The dependency direction is
+`native/{feature} -> native/common -> libc subset`, and any value carried across a target
+boundary is Q0's before this rule applies.
+"""
+
+[cross_cutting]
+must_read = [
+    "../layer-dependencies.toml",
+    "../organization/shared-vs-modules.toml",
+    "../organization/folder-structure-rules.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/organization/contracts-workspace.toml",
+]
+
+[status]
+config = "exists NOW: L-82 was amended on 5th-Nov-2026, so this rule is part of the generated config"
+code = "still deferred to the first hot-path admission: c/src/, shared-native-infrastructure, the actual .clang-tidy and the actual cflags_fuzz.txt are created then (organization/hot-path-admission.toml)"
+
+# ============================================================
+# DIRECTION
+# ============================================================
+
+[direction]
+feature = "c/src/{feature}/ may include its own FFI header, its internal header and its constants header, and any c/src/common/ support header; it may include no other feature's header and no other feature's internal header"
+common = "c/src/common/ includes only allowed system headers and acyclic intra-common support headers (compiler, status and assert include no first-party header; span includes compiler; checked includes compiler and status); no feature header and no .c file"
+libc = "the libc subset is the bottom of the stack: <stdint.h>, <stddef.h>, <stdbool.h>, <limits.h>, <float.h>, <string.h> (memcpy, memmove, memset) and the two <math.h> sets; no third-party header anywhere"
+one_way = "the direction never reverses: common never knows a feature, a feature never knows a sibling, and nothing under c/src/ includes the public header"
+link = "the feature objects are linked into {c_prefix}_native and then into the one sdk library; a link-time symbol reference across features is a violation even when no header is included"
+
+# ============================================================
+# COMPOSITION
+# ============================================================
+
+[composition]
+where = "shared-native-infrastructure's safe wrappers (sdk/crates/shared/native/infrastructure/) or the sdk application layer above them; the C side has no orchestrator"
+how = "Rust calls feature A, receives its result in a caller-owned buffer, converts or copies it, then calls feature B with that input; each C call is a pure function over its own state"
+state = "the composition owns both state buffers and their lifetimes; feature A's state never becomes feature B's state and no pointer crosses between them"
+no_c_orchestration = "no C file includes two feature headers, defines a combined entry point or sequences two features; a C function with two feature names in its includes is the violation"
+sdk_layer = "a composition that is business logic belongs to the sdk application layer, above shared-native-infrastructure; only the data shuffle belongs in the wrapper"
+no_feature_flag = "a feature does not call another feature behind a compile-time flag; a build with the second feature absent must not change the first feature's code"
+example = "resample then analyse: the wrapper calls {c_prefix}_native_resample_*, then {c_prefix}_native_analyse_* with the resampled span; neither C feature sees the other"
+
+# ============================================================
+# COMMON (shared vocabulary)
+# ============================================================
+
+[common]
+contents = "the five fixed support headers and nothing else: {c_prefix}_native_status.h, _span.h, _compiler.h, _checked.h, _assert.h"
+only_when = "a helper, type or constant moves into common only when a second feature needs it, and only then; one use stays in the feature"
+header_only = "common holds headers with static inline functions and types; it holds no .c file, no mutable state and no table a feature fills"
+no_feature_knowledge = "no sample rate, frame size, channel count, codec constant, buffer bound, feature parameter struct or feature state in common"
+no_second_status = "common has one status type and one checked-arithmetic set; a feature does not add a status or a helper to common for its own convenience"
+naming = "a common header and its symbols are named {c_prefix}_native_{support}_*, with {support} in the fixed set status | span | compiler | checked | assert"
+assert = "common/{c_prefix}_native_assert.h is the one assertion macro of the layer: {C_PREFIX}_NATIVE_STATIC_ASSERT over _Static_assert, with no runtime assertion, no assert.h and no abort, and it includes no other support header"
+
+[common.private_internal]
+rule = "a feature's {c_prefix}_native_{feature}_internal.h is private to that feature: only its own units include it, and no test, fuzzer or example includes it"
+contents = "static inline helpers and private structs shared by two or more units of the same feature; a helper used by one unit stays in that unit"
+no_cross = "an internal header never includes another feature's internal header and never declares a symbol another feature links against"
+
+# ============================================================
+# THE MOVE RULE
+# ============================================================
+
+[move_rule]
+first_use = "stays in c/src/{feature}/{c_prefix}_native_{feature}_internal.h (or in the unit, when only one unit uses it)"
+second_use = "moves to c/src/common/{c_prefix}_native_{support}.h when a second feature needs it; the move is one commit that updates both callers"
+never_speculative = "a helper is never placed in common 'for later', for symmetry or because a third feature might need it; no second user means no move"
+no_feature_residue = "the moved helper is rewritten without feature knowledge: no feature name, no feature constant, no feature state type"
+check = "grep the helper's name across c/src/: one feature folder is not a move; two folders (or a feature and a test) justify common"
+return = "a helper that loses its second user is deleted from common and returns to the remaining feature; common does not accumulate dead support"
+
+# ============================================================
+# Q0 FIRST (cited, never restated)
+# ============================================================
+
+[q0_first]
+order = "before this file's questions, apply Q0: the root-anchored contracts-workspace.toml [shared_vs_modules_q0] decides whether a value belongs to contracts/ or to this target"
+citation = "the question and its answers are _cross_target's organization/contracts-workspace.toml [shared_vs_modules_q0] (the root-anchored path is in [cross_cutting] must_read); this file cites it and does not restate it"
+if_yes = "it lives in contracts/ and reaches c/ only as its rendered projection; no C copy, no common header of its own"
+if_no = "continue with the C question: a singleton support header or a per-feature module (organization/shared-vs-modules.toml)"
+never = "a value two targets need is never defined in c/src/common/ because that would be a second definition"
+
+# ============================================================
+# FORBIDDEN
+# ============================================================
+
+[forbidden]
+cross_include = "#include \"denoise/...\" in any file under c/src/vad/ (the running example): no feature path appears in another feature's folder"
+cross_symbol = "a {c_prefix}_native_denoise_* symbol called or referenced from c/src/vad/, including through a function pointer stored in common"
+shared_c = "a .c file compiled into two features or a source file included by another .c"
+feature_knowledge = "a sample rate, frame size, codec constant or feature parameter type in c/src/common/"
+public_header = "#include <{project}_core.h> or any path under c/include/ from c/src/"
+sibling_state = "a pointer to another feature's state, a cast between two feature states or a shared buffer that two features write"
+orchestrator = "a C dispatcher, pipeline, callback table or registry that sequences features"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Does this feature depend only on common, and is the composition in Rust?"
+check = """
+✅ the feature includes only its own headers, its private internal/constants headers and c/src/common/
+✅ no include of another feature, no call to another feature's symbol and no shared .c
+✅ two features that exchange data are composed in shared-native-infrastructure's wrapper (or the sdk application layer)
+✅ common holds the five fixed support headers and no .c, no mutable state and no feature knowledge
+✅ a helper moved to common only on its second user, and was rewritten without feature knowledge
+✅ a feature's internal header is included only by that feature's units
+✅ the dependency direction is native/{feature} -> native/common -> libc subset
+✅ Q0 was applied first and cited, not restated, for a value that crosses a target boundary
+❌ a combined C entry point that calls two features, or a callback table that sequences them
+❌ a sample rate, frame size or codec constant in common
+❌ a second copy of a contract value in c/src/common/
+"""
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ c/src/common/{c_prefix}_native_span.h: shared vocabulary, no feature knowledge.
+ * @note Layer: native
+ * @note Module: support
+ * @note Team: {team_name}
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+#ifndef {C_PREFIX}_NATIVE_SPAN_H
+#define {C_PREFIX}_NATIVE_SPAN_H
+
+#include "common/{c_prefix}_native_compiler.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {c_prefix}_native_span_t {
+    const uint8_t *ptr;
+    size_t len;
+} {c_prefix}_native_span_t;
+
+{C_PREFIX}_NATIVE_INLINE {c_prefix}_native_span_t {c_prefix}_native_span_make(
+    const uint8_t *ptr, size_t len) {
+    {c_prefix}_native_span_t span;
+    span.ptr = ptr;
+    span.len = len;
+    return span;
+}
+
+#endif /* {C_PREFIX}_NATIVE_SPAN_H */
+
+/* ✅ c/src/vad/{c_prefix}_native_vad_internal.h: private to one feature. */
+#ifndef {C_PREFIX}_NATIVE_VAD_INTERNAL_H
+#define {C_PREFIX}_NATIVE_VAD_INTERNAL_H
+
+#include "common/{c_prefix}_native_compiler.h"
+#include "common/{c_prefix}_native_span.h"
+
+{C_PREFIX}_NATIVE_INLINE size_t {c_prefix}_native_vad_energy(const {c_prefix}_native_span_t frame) {
+    return frame.len;
+}
+
+#endif /* {C_PREFIX}_NATIVE_VAD_INTERNAL_H */
+
+/* ✅ c/src/vad/{c_prefix}_native_vad_frame.c: own + common only. */
+#include "vad/{c_prefix}_native_vad.h"
+
+#include "vad/{c_prefix}_native_vad_internal.h"
+
+#include "common/{c_prefix}_native_span.h"
+
+/* ✅ c/src/denoise/{c_prefix}_native_denoise_frame.c: the same shape, no vad include. */
+#include "denoise/{c_prefix}_native_denoise.h"
+
+#include "common/{c_prefix}_native_span.h"
+
+/* ✅ Composition is Rust-side: shared-native-infrastructure calls one feature, converts, calls next.
+ *   let mut resampled = ...;              // feature A's caller-owned out
+ *   let mut denoised = ...;               // feature B's state and out
+ *   resample(state_a, frame, &mut resampled)?;
+ *   denoise(state_b, resampled.span(), &mut denoised)?;
+ */
+
+/* ❌ a feature includes, calls or links a sibling. */
+#include "denoise/{c_prefix}_native_denoise.h"
+{c_prefix}_native_denoise_frame(state_b, frame);
+
+/* ❌ a shared .c and a C orchestrator that sequences two features. */
+/* c/src/pipeline/{c_prefix}_native_pipeline.c includes vad and denoise */
+/* a C callback table that calls resample then denoise */
+
+/* ❌ feature knowledge in common: a sample rate and a frame bound. */
+#define {C_PREFIX}_NATIVE_AUDIO_SAMPLE_RATE_HZ 16000U
+#define {C_PREFIX}_NATIVE_AUDIO_FRAME_SAMPLES 320U
+'''

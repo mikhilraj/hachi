@@ -1,0 +1,652 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "events"
+layer = "domain"
+description = "Domain events: one immutable {EventName}Event per significant occurrence, carrying kernel and [api] types plus a CorrelationId, and never a serde derive"
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One event per file: events/{event_name}_event.rs -> {EventName}Event,
+# re-exported from events/mod.rs. The name keeps the Event suffix even when
+# the payload noun already ends in a verb (StepCompletedEvent).
+name_pattern = "{EventName}Event"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# An event is a value: Debug and Clone are required so the bus can copy it to
+# every subscriber; PartialEq lets tests compare. No serde derive: an event
+# never crosses a wire or the FFI as itself. The presentation crate builds an
+# AgentEventRecord from it, and every field it carries is already an
+# allowed record type.
+standard = ["Clone", "PartialEq"]
+serde = []
+custom = ["Implement Debug manually for any type carrying secret text, image bytes, tokens or keys; print <redacted> for that field"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# Common fields for this category: every event carries when it happened and
+# the correlation id of the operation that caused it (observability-
+# correlation.toml: one id follows the operation end to end).
+[[fields.common]]
+name = "occurred_at"
+type = "Timestamp"
+description = "shared_kernel_domain::Timestamp (unix millis) when the occurrence happened; read from the shared_kernel_domain::Clock contract by the publisher, never from a system call inside the event"
+required = true
+
+[[fields.common]]
+name = "correlation_id"
+type = "CorrelationId"
+description = "The operation's one correlation id (shared_kernel_domain::CorrelationId), minted by the use case that started the operation; every event, log line and FFI event of that operation carries it"
+required = true
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "simple"
+constructor_returns = "Self"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new({event_fields}, correlation_id: CorrelationId, occurred_at: Timestamp) -> Self"
+description = "Builds the event from values the publisher already owns; it reads no clock and mints no id"
+
+[[methods.common]]
+name = "event_type"
+visibility = "pub"
+signature = "pub fn event_type(&self) -> &'static str"
+description = "Returns the stable snake_case event name used in logs and in the presentation mapper"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Events carry only kernel, [api] and lower shared types (the shared module
+# order: common -> screen, actions -> step -> events). An event of
+# shared-events-domain therefore never names a business module type; it
+# carries ids, [api] enums and value objects, and lower shared types such as
+# RunId, StepId, NotificationKey and FineAlertKind. No serde, no chrono.
+[imports]
+std = []
+external = ["shared_kernel_domain::{CorrelationId, Timestamp}", "shared_api_domain::StepOutcome", "shared_common_domain::RunId"]
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use circulation_domain::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/domain/events/"
+use_comment_structure = true
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/shared/events/domain/src/events/step_completed_event.rs
+//
+// One file per event, re-exported from events/mod.rs:
+//     pub mod step_completed_event;
+//     pub use step_completed_event::StepCompletedEvent;
+//
+// Events are the SDK's cross-module signal. They carry kernel, [api] and lower
+// shared types only, so this shared crate never depends on a business module;
+// src/wiring/events_wiring.rs subscribes each consumer. The presentation crate's
+// AgentEventSink adapter maps the ones the host sees.
+
+use shared_api_domain::StepOutcome;
+use shared_common_domain::{RunId, StepId};
+use shared_kernel_domain::{CorrelationId, Timestamp};
+
+/*
+Purpose: StepCompletedEvent announces that one observe-decide-act iteration of a device run
+finished, with the outcome the executor reported. It is published by the lending module after a
+Step's outcome is recorded, and it is consumed by the run observer that turns it into a
+StepCompleted AgentEventRecord for the host and by the sync module when the report is enqueued.
+One event per step keeps the host's progress display and the offline queue in step without either
+of them reading CirculationRun, so the agent stays the only owner of the run and no module reaches
+into
+another's aggregate. The event carries the [api] StepOutcome rather than the device-side
+ActionOutcome, because TargetMissing and Executed are reported to the host as the wire outcome.
+
+Event Type:
+- `step_completed`: one iteration finished; not an error even when the outcome is a policy block
+  or a vanished target
+
+Business Implications:
+- Gives the host exact step progress without polling run_status
+- Lets the sync module enqueue the step report with the same correlation id the decision used
+- Keeps a vanished target an outcome on the report, never a failed run
+
+Delivery:
+- The bus copies the event to every subscriber; a slow subscriber never blocks the publisher
+  because the adapter drops and counts, it does not await
+- Ordering is guaranteed per run by the one event-bus sender the agent publishes through
+
+Usage Context:
+- Published by RunCirculationApplicationService after ExecuteStepHandler returns
+- Consumed by AgentEventSinkAdapter (run observer) and by the sync module's report enqueue
+- Tested by asserting the mapped AgentEventRecord's run id, step index and outcome
+
+Fields:
+- event_id: the step's StepId, so a consumer can de-duplicate a redelivered report
+- run_id: the run the step belongs to
+- step_index: the step's position in the run, as the [api] StepIndex
+- outcome: the [api] StepOutcome the report carries
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepCompletedEvent {
+    /// The step's identity, so a redelivered report is de-duplicated by its consumers
+    pub event_id: StepId,
+
+    /// The run the completed step belongs to
+    pub run_id: RunId,
+
+    /// The step's position in the run
+    pub step_index: shared_api_domain::StepIndex,
+
+    /// What the executor reported for this iteration
+    pub outcome: StepOutcome,
+
+    /// The operation's one correlation id, carried to every log line and FFI event
+    pub correlation_id: CorrelationId,
+
+    /// When the iteration finished, from the shared_kernel_domain Clock contract
+    pub occurred_at: Timestamp,
+}
+
+/*
+Purpose: Inherent impl of StepCompletedEvent holding its constructor and its stable event type
+name. The constructor moves values the publisher already owns: the StepId the step was created
+with, the run id, the [api] StepIndex and StepOutcome, the correlation id of the operation and the
+timestamp the agent read from its Clock. It reads no clock itself and mints no id, so a test can
+build the same event twice.
+
+Construction Rules:
+- `new` takes every field by value and returns Self; it cannot fail and validates nothing
+- The publisher passes the run's correlation id, never a fresh one: one operation, one id
+- The publisher passes a Timestamp read from its injected Clock, never SystemTime
+
+Event Naming:
+- `event_type()` returns the stable snake_case name "step_completed"; the presentation mapper and
+  the log field use it, and renaming it is a breaking change for both
+
+Methods Overview:
+`new()`: stores the six values and returns the event
+`event_type()`: returns the static name "step_completed"
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl StepCompletedEvent {
+    /*
+    Purpose: Builds one step-completion event from values the agent already owns. Taking every
+    field as an argument keeps the event a plain immutable value: the publisher decides the run,
+    the step, the outcome, the operation's correlation id and the time, and the event only groups
+    them. It is called once per finished iteration, after the outcome is known.
+
+    Parameters:
+    - `event_id: StepId`: the step's identity, for de-duplication
+    - `run_id: RunId`: the run the step belongs to
+    - `step_index: StepIndex`: the step's position in the run
+    - `outcome: StepOutcome`: the [api] outcome the report will carry
+    - `correlation_id: CorrelationId`: the operation's one id
+    - `occurred_at: Timestamp`: the time the iteration finished, from the Clock contract
+
+    Workflow: One step: move every argument into its field and return Self.
+
+    Validation: N/A - every value is typed; the run and step are already the agent's own
+
+    Side Effects: None
+
+    Returns: Self, the immutable event.
+
+    Panics: None
+
+    Thread Safety: Takes its arguments by value; the result is Send + Sync because its fields are
+
+    Testing Support: Tests pass a fixed StepId, RunId and Timestamp to compare events value for
+    value; no clock or id factory is needed.
+
+    Usage Context:
+    - RunCirculationApplicationService, after ExecuteStepHandler returns Ok
+    - Unit tests of the event-bus subscriptions
+
+    Visibility: pub - the lending module, in another crate, builds the event.
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn new(
+        event_id: StepId,
+        run_id: RunId,
+        step_index: shared_api_domain::StepIndex,
+        outcome: StepOutcome,
+        correlation_id: CorrelationId,
+        occurred_at: Timestamp,
+    ) -> Self {
+        Self {
+            event_id,
+            run_id,
+            step_index,
+            outcome,
+            correlation_id,
+            occurred_at,
+        }
+    }
+
+    /*
+    Purpose: Returns the event's stable snake_case name for the presentation mapper and the log
+    field
+    event_type. The name is a constant of this impl, not a string built at the call site, so a
+    subscriber and the host's diagnostics agree on one spelling.
+
+    Algorithm: Return the literal "step_completed"
+
+    Error Handling: Cannot fail
+
+    Side Effects: None
+
+    Returns: &'static str, "step_completed"
+
+    Panics: None
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 23rd-Oct-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn event_type(&self) -> &'static str {
+        "step_completed"
+    }
+}
+"""
+# ============================================================
+# EXAMPLES: THE NOTIFICATION, DIGEST AND RUN-STARTED EVENTS
+# ============================================================
+[examples.notification_and_run_events]
+example = """
+// crates/shared/events/domain/src/events/notification_observed_event.rs
+use std::fmt;
+
+use shared_common_domain::models::types::primitives::NotificationKey;
+use shared_kernel_domain::{CorrelationId, Timestamp};
+
+/*
+Purpose: NotificationObservedEvent is the cross-module event the host's notification produces:
+the posting app, the device-local key, the text, the operation correlation id and the time the
+host observed it. The notification module subscribes to it and classifies the item; no module calls
+another module directly. Manual fmt::Debug prints <redacted> for key and text so neither leaks to
+a log line.
+
+Fields:
+- package: the posting app's package
+- key: the host's device-local notification key
+- text: the notification text, still untrusted
+- correlation_id: the operation's correlation id
+- occurred_at: when the host observed it
+
+Business Implications:
+- The event carries no decision: the subscribing module classifies it
+- The key and text stay device-local and are never logged
+
+Usage Context:
+- The notification handler and the event bus
+- EventsWiring, which registers the notification module's subscription
+
+Methods Overview:
+`new()`: constructs the event from publisher-owned values
+`key()`, `text()`, `package()`: read-only access
+`event_type()`: returns "notification_observed"
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Clone, PartialEq)]
+pub struct NotificationObservedEvent {
+    /// The posting app's package
+    pub package: String,
+
+    /// The host's device-local notification key
+    key: NotificationKey,
+
+    /// The notification text, still untrusted
+    text: String,
+
+    /// The operation's one correlation id
+    pub correlation_id: CorrelationId,
+
+    /// When the host observed it
+    pub occurred_at: Timestamp,
+}
+
+impl fmt::Debug for NotificationObservedEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationObservedEvent")
+            .field("package", &self.package)
+            .field("key", &"<redacted>")
+            .field("text", &"<redacted>")
+            .field("correlation_id", &self.correlation_id)
+            .field("occurred_at", &self.occurred_at)
+            .finish()
+    }
+}
+
+impl NotificationObservedEvent {
+    /// Builds the event from values the publisher already owns.
+    pub fn new(
+        package: String,
+        key: NotificationKey,
+        text: String,
+        correlation_id: CorrelationId,
+        occurred_at: Timestamp,
+    ) -> Self {
+        Self {
+            package,
+            key,
+            text,
+            correlation_id,
+            occurred_at,
+        }
+    }
+
+    /// Returns the device-local key.
+    pub fn key(&self) -> &NotificationKey {
+        &self.key
+    }
+
+    /// Returns the untrusted notification text for classification.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns the stable snake_case event name.
+    pub fn event_type(&self) -> &'static str {
+        "notification_observed"
+    }
+}
+
+// crates/shared/events/domain/src/events/lending_digest_updated_event.rs
+use shared_common_domain::models::types::identifiers::LendingItemId;
+use shared_kernel_domain::{CorrelationId, Timestamp};
+
+/*
+Purpose: LendingDigestUpdatedEvent is the notification module's own event: it says one item was
+classified and the app's digest needs a refresh. It carries the item id, never the text, so a
+subscriber can re-read the bounded row.
+
+Fields:
+- item_id: the classified item
+- correlation_id: the operation's correlation id
+- occurred_at: when the item was classified
+
+Business Implications:
+- The digest refresh reads the store, not the event payload
+- No notification text crosses the event
+
+Usage Context:
+- ClassifyNotificationHandler and the event bus
+- The app's digest read, which refreshes after this event
+
+Methods Overview:
+`new()`: constructs the event from publisher-owned values
+`item_id()`: returns the classified item's id
+`event_type()`: returns "lending_digest_updated"
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct LendingDigestUpdatedEvent {
+    /// The classified item
+    pub item_id: LendingItemId,
+
+    /// The operation's one correlation id
+    pub correlation_id: CorrelationId,
+
+    /// When the item was classified
+    pub occurred_at: Timestamp,
+}
+
+impl LendingDigestUpdatedEvent {
+    /// Builds the event from values the publisher already owns.
+    pub fn new(
+        item_id: LendingItemId,
+        correlation_id: CorrelationId,
+        occurred_at: Timestamp,
+    ) -> Self {
+        Self {
+            item_id,
+            correlation_id,
+            occurred_at,
+        }
+    }
+
+    /// Returns the classified item's id.
+    pub fn item_id(&self) -> LendingItemId {
+        self.item_id
+    }
+
+    /// Returns the stable snake_case event name.
+    pub fn event_type(&self) -> &'static str {
+        "lending_digest_updated"
+    }
+}
+
+// crates/shared/events/domain/src/events/run_started_event.rs
+use shared_common_domain::models::types::identifiers::RunId;
+use shared_kernel_domain::{CorrelationId, Timestamp};
+
+/*
+Purpose: RunStartedEvent is the circulation module's event: one device run started, carrying the
+run id so a subscriber can read the run's status without the event holding the aggregate.
+
+Fields:
+- run_id: the started run
+- correlation_id: the operation's correlation id
+- occurred_at: when the run started
+
+Business Implications:
+- The event names the run, not its state
+- The graph's other modules refresh from the store
+
+Usage Context:
+- StartRunHandler, after the run is saved
+- The event bus and the graph's subscriptions
+
+Methods Overview:
+`new()`: constructs the event from publisher-owned values
+`run_id()`: returns the started run's id
+`event_type()`: returns "run_started"
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunStartedEvent {
+    /// The started run
+    pub run_id: RunId,
+
+    /// The operation's one correlation id
+    pub correlation_id: CorrelationId,
+
+    /// When the run started
+    pub occurred_at: Timestamp,
+}
+
+impl RunStartedEvent {
+    /// Builds the event from values the publisher already owns.
+    pub fn new(
+        run_id: RunId,
+        correlation_id: CorrelationId,
+        occurred_at: Timestamp,
+    ) -> Self {
+        Self {
+            run_id,
+            correlation_id,
+            occurred_at,
+        }
+    }
+
+    /// Returns the started run's id.
+    pub fn run_id(&self) -> RunId {
+        self.run_id
+    }
+
+    /// Returns the stable snake_case event name.
+    pub fn event_type(&self) -> &'static str {
+        "run_started"
+    }
+}
+"""
+
+[examples.domain_event_envelope]
+example = """
+// crates/shared/events/domain/src/events/domain_event.rs
+use super::{
+    LendingDigestUpdatedEvent, NotificationObservedEvent, RunStartedEvent, StepCompletedEvent,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DomainEvent {
+    LendingDigestUpdated(LendingDigestUpdatedEvent),
+    NotificationObserved(NotificationObservedEvent),
+    RunStarted(RunStartedEvent),
+    StepCompleted(StepCompletedEvent),
+}
+impl From<LendingDigestUpdatedEvent> for DomainEvent {
+    fn from(event: LendingDigestUpdatedEvent) -> Self { Self::LendingDigestUpdated(event) }
+}
+impl From<NotificationObservedEvent> for DomainEvent {
+    fn from(event: NotificationObservedEvent) -> Self { Self::NotificationObserved(event) }
+}
+impl From<RunStartedEvent> for DomainEvent {
+    fn from(event: RunStartedEvent) -> Self { Self::RunStarted(event) }
+}
+impl From<StepCompletedEvent> for DomainEvent {
+    fn from(event: StepCompletedEvent) -> Self { Self::StepCompleted(event) }
+}
+"""

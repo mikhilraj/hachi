@@ -1,0 +1,298 @@
+# ============================================================
+# CROSS-CUTTING RULE: No inline literals
+# ============================================================
+# Applies to: domain, application, infrastructure and api code of kotlin-sdk.
+# Authority: stack/_blueprints/kotlin-sdk.md §2.3, §4.1-§4.4, §5.3, §6; the source's
+# no-inline-literals.toml. A string, number or resource name that a reader could quote as a
+# requirement is a named constant in the constants category of its layer; a literal at a call
+# site is a defect even when it happens to be right today.
+
+[metadata]
+rule_id = "no-inline-literals"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure", "api", "composition_root"]
+version = "1.0.0"
+priority = "high"
+
+[rule]
+name = "No inline string, number, dp or resource literal with a meaning"
+description = """
+Every meaningful literal is a `const val` in the layer's constants object, a string resource,
+a generated code, or an enum entry. This holds for error fields, channel ids, intent actions,
+extra keys, timeouts, dp/sp/px sizes, log keys, resource names, query keys and any message.
+The rule exists because the SDK is a library: a duplicated channel id breaks a host's
+notification, a hard-coded dp breaks a 2-3 GB phone's overlay, and a literal error code breaks
+the host's `error_{code_lower}` string lookup.
+"""
+
+# ============================================================
+# FORBIDDEN PATTERNS
+# ============================================================
+
+[forbidden]
+inline_empty_string = """
+❌ FORBIDDEN:
+if (text == "") return Outcome.Err(ValidationError("goal", ValidationReason.EMPTY))
+val default = ""
+
+✅ REQUIRED:
+// a named empty constant in the layer's constants, or String() for a mutable builder
+if (text == DeviceConstants.EMPTY_TEXT) { ... }
+"""
+
+inline_error_message = """
+❌ FORBIDDEN:
+return Outcome.Err(ValidationError("goal", "Goal cannot be empty"))
+
+✅ REQUIRED:
+// the reason is an enum; the host renders error_{code_lower}, so no message exists in Kotlin
+return Outcome.Err(ValidationError(FIELD_GOAL, ValidationReason.EMPTY))
+"""
+
+inline_api_path = """
+❌ FORBIDDEN:
+Environment.Local(baseUrl = "https://api.example.invalid")
+
+✅ REQUIRED:
+// base URLs are the core's constants from the {base_url_production}/{base_url_staging} tokens;
+// Kotlin never writes a host, and Environment.Local takes the caller's value
+Environment.Local(baseUrl = callerSuppliedBaseUrl)
+"""
+
+inline_json_key = """
+❌ FORBIDDEN:
+mapOf("app_package" to snapshot.packageName)
+
+✅ REQUIRED:
+// no JSON is built in Kotlin: records cross through the bridge. A map key that must exist is a
+// kernel LogField; the notification key itself is never logged (observability allow-list)
+mapOf(LogField.APP_PACKAGE to snapshot.packageName)
+"""
+
+inline_log_message = """
+❌ FORBIDDEN:
+SdkLog.info("Starting recording")
+
+✅ REQUIRED:
+SdkLog.info(LogEvent.VOICE_NOTE_START, mapOf(LogField.LANGUAGE to language.value))
+"""
+
+inline_timeout = """
+❌ FORBIDDEN:
+withTimeout(5_000L) { dispatchGesture(stroke) }
+
+✅ REQUIRED:
+withTimeout(DeviceInfrastructureConstants.GESTURE_TIMEOUT_MS) { dispatchGesture(stroke) }
+"""
+
+inline_dp = """
+❌ FORBIDDEN:
+layoutParams.width = 320
+view.setPadding(16, 16, 16, 16)
+
+✅ REQUIRED:
+layoutParams.width = OverlayLayoutParamsFactory.WIDTH_DP.dp(metrics)
+val paddingPx = DeviceInfrastructureConstants.OVERLAY_PADDING_DP.dp(metrics)
+view.setPadding(paddingPx, paddingPx, paddingPx, paddingPx)
+"""
+
+inline_notification = """
+❌ FORBIDDEN:
+manager.createNotificationChannel("run_status", name, IMPORTANCE_LOW)
+intent.action = "sdk.ACTION_APPROVE"
+
+✅ REQUIRED:
+manager.createNotificationChannel(CHANNEL_RUN_STATUS, name, IMPORTANCE_LOW)
+intent.action = ACTION_APPROVE   // a const val of the module's infrastructure constants
+"""
+
+inline_resource = """
+❌ FORBIDDEN:
+getString(R.string.valueOf("sdk_overlay_stop"))
+
+✅ REQUIRED:
+getString(R.string.{project}_sdk_overlay_stop)   // a generated R reference, never a built name
+"""
+
+inline_when = """
+❌ FORBIDDEN:
+when (state) { "granted" -> ...; "denied" -> ... }
+
+✅ REQUIRED:
+when (state) { PermissionState.Granted -> ...; PermissionState.Denied -> ...; ... }
+"""
+
+inline_code = """
+❌ FORBIDDEN:
+if (error.code == "PERMISSION_REQUIRED") { ... }
+
+✅ REQUIRED:
+if (error.code == ErrorCodes.PERMISSION_REQUIRED) { ... }
+"""
+
+[allowed]
+items = [
+  "0 and 1 as a start index or a loop bound",
+  "true and false",
+  "a test fixture under src/test or src/androidTest",
+  "an annotation argument (a string key of a generated binding, a @Suppress name)",
+  "the empty string only behind a named constant",
+]
+
+[string_templates]
+rule = "a template is built from constants: \"$PREFIX/$module\" with PREFIX a constant, never \"sdk/\" + name"
+log = "SdkLog takes a LogEvent constant and a Map<LogField, String>; the message is not a template at the call site"
+error = "SdkError carries a code and optional field, never a message string; the host renders error_{code_lower}"
+resource = "getString(R.string.{project}_sdk_...) with format arguments, never a literal fallback"
+kotlin = "a string template with a bare number or word in it is a literal: name the interpolated value"
+
+# ============================================================
+# DECISION FLOWCHART
+# ============================================================
+
+[decision_flowchart]
+q1 = "Is the value a platform identifier (a permission, a flag, an Intent.ACTION_*)? -> use the android.* constant"
+q2 = "Is it a registry error code? -> ErrorCodes (generated)"
+q3 = "Is it a log field or a log event? -> LogField / LogEvent"
+q4 = "Is it an extras key the host reads? -> NotificationExtras"
+q5 = "Is it a user-facing text? -> a {project}_sdk_ string resource"
+q6 = "Is it a channel id, action, timeout, dp size or buffer size? -> the infrastructure constants object"
+q7 = "Is it a business cap? -> the domain constants object; is it a tuning value? -> the application constants object"
+q8 = "Is it a constant a host may pass? -> the api constants object"
+q9 = "Is it none of the above, and it repeats? -> name it where it is owned; if it is used once and means nothing, inline it"
+
+# ============================================================
+# CONSTANT LOCATIONS
+# ============================================================
+
+[constant_locations.domain]
+path = "android/sdk/{module}/domain/src/main/kotlin/{project_package_path}/sdk/{module}/domain/constants/"
+object = "{Module}Constants"
+holds = ["MAX_GOAL_CHARS", "EVENT_BUFFER", "MAX_TRANSCRIPT_CHARS", "the field names a ValidationError carries", "fixed separators"]
+example = "public const val MAX_GOAL_CHARS: Int = 512"
+
+[constant_locations.application]
+path = "android/sdk/{module}/application/src/main/kotlin/{project_package_path}/sdk/{module}/application/constants/"
+object = "{Module}ApplicationConstants"
+holds = ["EVENT_BUFFER (re-exported from domain)", "PROBE_DEBOUNCE_MS", "the module's LogEvent names"]
+example = "public const val EVENT_BUFFER: Int = CirculationConstants.EVENT_BUFFER"
+
+[constant_locations.infrastructure]
+path = "android/sdk/{module}/infrastructure/src/main/kotlin/{project_package_path}/sdk/{module}/infrastructure/constants/"
+object = "{Module}InfrastructureConstants"
+holds = ["CHANNEL_RUN_STATUS", "CHANNEL_RENEWALS", "CHANNEL_DESK_ALERTS", "ACTION_APPROVE", "EXTRA_* (internal ones)", "FRAMES_PER_READ", "GESTURE_TIMEOUT_MS", "SCREEN_CALL_DEADLINE_MS", "OVERLAY_*_DP", "the screenshot pixel format"]
+example = "public const val FRAMES_PER_READ: Int = 320"
+
+[constant_locations.api]
+path = "android/sdk/{module}/api/src/main/kotlin/{project_package_path}/sdk/{module}/api/constants/"
+object = "{Module}ApiConstants"
+holds = ["DEFAULT_EVENT_BUFFER (re-exported)", "MAX_GOAL_CHARS (re-exported)", "a constant a host may pass"]
+example = "public const val DEFAULT_EVENT_BUFFER: Int = CirculationApplicationConstants.EVENT_BUFFER"
+
+[constant_locations.kernel]
+path = "android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/constants/"
+objects = ["CoreConstants", "KernelConstants"]
+holds = ["CALLBACK_TIMEOUT_MS", "OTP_CODE_LENGTH", "the kernel constants projected from kernel_constants.rs"]
+example = "const val CALLBACK_TIMEOUT_MS = 5_000L"
+
+[constant_locations.composition_root]
+path = "android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/"
+object = "NotificationExtras"
+holds = ["EXTRA_TASK_ID", "EXTRA_APPROVAL_ID", "EXTRA_RUN_ID", "EXTRA_ALERT_ID", "EXTRA_ALERT_SURFACE", "the four alert surface names"]
+
+# ============================================================
+# EXAMPLES (sample lending vocabulary)
+# ============================================================
+
+[examples]
+bad = """
+❌ // a fine-payment screen: a duplicated channel id and a hard-coded timeout
+manager.createNotificationChannel("sdk_payment_status", name, IMPORTANCE_LOW)
+withTimeout(5_000L) { readScreen() }
+❌ // a renewal flow: the error code typed as a string
+if (error.code == "CONSENT_REQUIRED") showConsent(purpose = "member_card_scan")
+❌ // a customer-care form: a dp literal and a log message
+binding.root.setPadding(16, 16, 16, 16)
+SdkLog.info("submitting customer-care form")
+"""
+
+good = """
+✅ manager.createNotificationChannel(
+✅     DeviceInfrastructureConstants.CHANNEL_RUN_STATUS, name, IMPORTANCE_LOW,
+✅ )
+✅ withTimeout(CoreConstants.CALLBACK_TIMEOUT_MS) { readScreen() }
+✅ if (error.code == ErrorCodes.CONSENT_REQUIRED) {
+✅     showConsent(purpose = SharingPurpose.LOAN_HISTORY)
+✅ }
+✅ val paddingPx = DeviceInfrastructureConstants.OVERLAY_PADDING_DP.dp(metrics)
+✅ view.setPadding(paddingPx, paddingPx, paddingPx, paddingPx)
+✅ SdkLog.info(LogEvent.MEMBER_FORM_SUBMITTED, mapOf(LogField.TASK_ID to loanId.value))
+"""
+
+[examples.kernel_projection]
+code = """
+// android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/constants/CoreConstants.kt
+/*
+# CoreConstants
+The kernel's projections of rust-sdk's limit constants.
+
+## Provides
+The callback deadline and the OTP code length, compared with Rust by just check-drift.
+
+## Architecture Layer: kernel
+## Gradle Project: :sdk:kernel
+## Team: {team}
+
+Created_on: 22nd-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+package {project_package}.sdk.kernel.constants
+
+/**
+ * The kernel's projections of rust-sdk's limit constants.
+ *
+ * Since: 1.0.0
+ */
+public object CoreConstants {
+    /** The core's callback deadline; the adapter's budget is this minus CALLBACK_MARGIN_MS.
+     * Since: 1.0.0 */
+    public const val CALLBACK_TIMEOUT_MS: Long = 5_000L
+
+    /** Digits in a login OTP; the validator counts ASCII digits against it. Since: 1.0.0 */
+    public const val OTP_CODE_LENGTH: Int = 6
+
+    /** The longest wait action the core may ask for; `action_constants.rs` MAX_WAIT_MS.
+     * Since: 1.0.0 */
+    public const val MAX_WAIT_MS: Long = 10_000L
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every meaningful string in a constants object, a string resource, ErrorCodes or an enum?
+✅ Is every timeout, dp/sp/px size and buffer size a named constant of its layer?
+✅ Is every channel id and intent action a constant in infrastructure constants?
+✅ Is every host-read extras key in NotificationExtras?
+✅ Is a `when` over an enum or a sealed hierarchy, never over a string or an int?
+✅ Are CALLBACK_TIMEOUT_MS and OTP_CODE_LENGTH the drift-checked projections?
+✅ Is a test fixture the only place an inline literal stands?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+]

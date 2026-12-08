@@ -1,0 +1,1700 @@
+# ============================================================
+# CODE STRUCTURE: core / adapter
+# ============================================================
+# CabiCore, the one extern "C" block, the lifecycle calls, the verb map and the pending-completion
+# map: the only layer that names a C ABI symbol.
+# Source: desktop.md section 3 rules 2, 5, 8 and 10, section 4 row 6, section 7.3;
+# folder-structures/core/adapter.toml; design-rules/core/port-and-adapter.toml.
+# Depth reference: stack/c-lib/code-structures/c/modules/_template/abi/functions.toml (section 8).
+
+[metadata]
+category = "adapter"
+layer = "core"
+description = """
+The one C host in the repo. adapter.rs holds the one extern "C" block that declares the
+{c_prefix}_* functions, the CabiCore that implements CorePort over the opaque core handle, the
+lifecycle _new/_set_callbacks/_shutdown/_free, the JSON decode of every record and the pending map
+that matches a correlation id to its oneshot. Every verb runs on the Tauri runtime's
+spawn_blocking and returns through a oneshot; a record argument crosses as UTF-8 JSON in a
+{c_prefix}_str_t. A declared operation no SDK verb backs answers CAPABILITY_UNSUPPORTED without a
+C call, and IncompatibleCore stands in when the ABI check refuses the library. It holds no second
+handle, no background thread of its own and no tauri type.
+"""
+rust_type = "struct"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+line_length = 100
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # the struct, impls and extern block take /* */; fields and private helpers take /// (comment-conventions/formatting.toml [usage])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+file = "crates/shell/infrastructure/src/core/adapter.rs"
+name_pattern = "CabiCore"
+companion = "CabiConfig, IncompatibleCore, the one extern \"C\" block, the dispatch and read_buffer verb bodies and the private wire records"
+mutability = "immutable"
+mod_file = "crates/shell/infrastructure/src/core/mod.rs"
+mod_rule = "mod.rs declares adapter, callbacks, events, handle and json (port lives in shell-domain); adapter.rs is the one extern block (S-66)"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+standard = []
+serde = []
+custom = []
+note = "CabiCore is not Clone and not Debug; it owns the shared handle and the pending map and its Drop is the one _free path"
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "private"
+accessor_pattern = "pub(crate) accessor"
+
+[[fields.common]]
+name = "handle"
+type = "Arc<CoreHandle>"
+description = "The one owning handle, shared with ProcessGuards in src-tauri/src/app/composition_root.rs so the last Arc runs _free exactly once"
+
+[[fields.common]]
+name = "pending"
+type = "PendingMap"
+description = "The race-safe correlation id -> completion waiter map shared with EventPump; admits each dispatch before its C call and tracks it so early completions are buffered, failed completions preserve registry error codes, a dropped verb future removes its waiter, and shutdown refuses later verbs before the C ABI and resolves the outstanding waiters with SHUT_DOWN"
+
+[[fields.common]]
+name = "sink"
+type = "Mutex<Option<Arc<CallbackSink>>>"
+description = "The active CallbackSink installed by _set_callbacks; swapped safely across replacement and dropped only after a successful NULL clear; a failed clear hands it to CoreHandle, which releases it after _core_free"
+
+[[fields.common]]
+name = "shutdown_outcome"
+type = "OnceLock<DrainOutcome>"
+description = "The one shutdown's DrainOutcome: the first caller runs the shutdown order, an overlapping caller waits for it and returns the same outcome, and a later call returns it again, so only that caller resolves waiters with SHUT_DOWN and a drain that expired is never reported Drained"
+
+[[fields.common]]
+name = "mint_local_id"
+type = "fn() -> Option<[u8; 16]>"
+description = "The platform randomness owner's id source (platform::keyring::random_correlation_id, injected through CabiConfig): each bounded local read mints a fresh random id, so no id repeats across reads or restarts"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "new"
+constructor_pattern = "fallible"
+constructor_returns = "Result<Self, CoreError>"
+
+[[methods.common]]
+name = "new"
+visibility = "pub"
+signature = "pub fn new(config: CabiConfig) -> Result<Self, CoreError>"
+description = "Compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION, then calls _core_new and adopts the handle through unsafe CoreHandle::new at the ownership transfer; a mismatch is CoreIncompatible and _core_new is not called, and an OK status with a null handle is CoreError::Internal"
+
+[[methods.common]]
+name = "install_callbacks"
+visibility = "pub"
+signature = "pub fn install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError>"
+description = "Stores the one CallbackSink and calls _core_set_callbacks with the five trampolines"
+
+[[methods.common]]
+name = "handle"
+visibility = "pub"
+signature = "pub fn handle(&self) -> &Arc<CoreHandle>"
+description = "The one handle, shared with ProcessGuards in src-tauri/src/app/composition_root.rs for the shutdown order"
+
+[[methods.common]]
+name = "pending"
+visibility = "pub"
+signature = "pub fn pending(&self) -> PendingMap"
+description = "Returns an Arc clone of the correlation id -> oneshot map so EventPump resolves network-backed completions"
+
+[[methods.common]]
+name = "to_ffi"
+visibility = "pub"
+signature = "CabiConfig::to_ffi(&self) -> Result<{c_prefix}_core_config_t, CoreError>"
+description = "CabiConfig's one conversion to the C config; the database key is borrowed for _core_new only"
+
+[[methods.common]]
+name = "expected_abi_version"
+visibility = "pub"
+signature = "fn expected_abi_version(&self) -> u32"
+description = "Exposes EXPECTED_ABI_VERSION through CorePort so shell-presentation never imports shell-infrastructure (S-66)"
+
+[[methods.common]]
+name = "list_loans"
+visibility = "pub"
+signature = "fn list_loans(&self, input: LoanListInput) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>>"
+description = "The local-read shape: mint the read's correlation id at entry, encode the input via a private FFI wire record, call the symbol on spawn_blocking through read_buffer, decode the out buffer and free it; every failure carries the minted id and is logged once"
+
+[[methods.common]]
+name = "get_loan"
+visibility = "pub"
+signature = "fn get_loan(&self, input: GetLoanInput) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>>"
+description = "The one-row local-read shape: mint the read's correlation id at entry, parse loan_id into {c_prefix}_id_t, call _core_get_task(handle, &task_id, &mut out) on spawn_blocking, NULL-check out.ptr, decode the out buffer and free it; the success shape carries no id, every failure carries the minted one"
+
+[[methods.common]]
+name = "decide_approval"
+visibility = "pub"
+signature = "fn decide_approval(&self, input: DecideApprovalInput) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>>"
+description = "The network-backed verb shape: validate approval_id's shape, serialize DecideApprovalRecord {\"approval_id\":\"...\"} and pass it by value as a {c_prefix}_str_t whose bytes the dispatch closure owns through _core_approve_step/_core_deny_step(handle, record, &mut id); dispatch registers the id with CompletionKind::DecideApproval inside spawn_blocking and resolves on OPERATION_COMPLETED"
+
+[[methods.common]]
+name = "place_hold"
+visibility = "pub"
+signature = "fn place_hold(&self, input: PlaceHoldInput) -> BoxFuture<'_, Result<PlaceHoldOutcome, CoreError>>"
+description = "Unbound: no SDK operation places a hold (create_task validates a loan kind, never place_hold), so it answers CAPABILITY_UNSUPPORTED and calls nothing"
+
+[[methods.common]]
+name = "pay_fine"
+visibility = "pub"
+signature = "fn pay_fine(&self, input: PayFineInput) -> BoxFuture<'_, Result<PayFineOutcome, CoreError>>"
+description = "Unbound: no SDK operation takes a fine payment (create_task validates a loan kind, never pay_fine), so it answers CAPABILITY_UNSUPPORTED and calls nothing"
+
+[[methods.common]]
+name = "verify_otp"
+visibility = "pub"
+signature = "fn verify_otp(&self, input: VerifyOtpInput) -> BoxFuture<'_, Result<SessionOutcome, CoreError>>"
+description = "The network-backed shape for the one-time code; fronts _core_verify_otp(handle, phone_number, otp, &mut id) with two raw UTF-8 str views through dispatch, and its completion must decode as SessionRecord"
+
+[[methods.common]]
+name = "sign_out"
+visibility = "pub"
+signature = "fn sign_out(&self) -> BoxFuture<'_, Result<SignOutOutcome, CoreError>>"
+description = "The network-backed sign_out; fronts _core_sign_out(handle, &mut id) through dispatch with CompletionKind::SignOut, whose completion must carry an empty result"
+
+[[methods.common]]
+name = "list_fines"
+visibility = "pub"
+signature = "fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>>"
+description = "A bounded local read over _core_list_fine_alerts(handle, &mut out) through read_buffer; mints the read's id at entry and decodes FineAlertRecord rows"
+
+[[methods.common]]
+name = "export_logs"
+visibility = "pub"
+signature = "fn export_logs(&self) -> BoxFuture<'_, Result<LogExportOutcome, CoreError>>"
+description = "A bounded local read over _core_export_redacted_logs(handle, &mut out) through read_buffer; the core owns the redacted ring, the shell copies its LogRecord rows"
+
+[[methods.common]]
+name = "unbound_operations"
+visibility = "pub"
+signature = "list_holds, cancel_hold, get_profile and update_profile"
+description = "Unbound until the SDK exports an operation that performs them: each answers CAPABILITY_UNSUPPORTED and calls nothing"
+
+[[methods.common]]
+name = "shutdown"
+visibility = "pub"
+signature = "fn shutdown(&self) -> DrainOutcome"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes dispatch admission first (a later verb answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter, stops the core once and logs a non-OK shutdown status (queued off the shutdown thread when the drain expired); returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+
+[[methods.common]]
+name = "IncompatibleCore"
+visibility = "pub"
+signature = "pub struct IncompatibleCore; IncompatibleCore::new(refusal: CoreError)"
+description = "The stand-in the composition root runs when CabiCore::new refuses the ABI: compatibility() and every operation answer the refusal (CORE_INCOMPATIBLE), no C ABI symbol is called and shutdown has nothing to drain"
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "constructor injection; CabiConfig carries the key, the data directory, the log level, the app's event sink and the platform's id source"
+note = """
+composition_root::run() builds CabiConfig from the keyring's 32-byte key, Paths, the app's event
+sink and platform::keyring::random_correlation_id (a plain fn pointer, so core names no platform
+type), then calls CabiCore::new. CabiCore owns the one CoreHandle and exposes Arc clones; commands
+never construct it. Tests drive a HandleAbi table or tests/support/FakeCore, never the real library.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# adapter.rs names the C ABI, shared_json_infrastructure, the Tauri runtime handle and its own module types. It
+# never names tauri's app or window types, an OS crate, a TLS crate or a network client.
+[imports]
+std = [
+    "std::panic::{AssertUnwindSafe, catch_unwind}",
+    "std::path::PathBuf",
+    "std::sync::{Arc, Mutex, OnceLock}",
+    "std::time::Duration",
+]
+external = [
+    "shared_json_infrastructure::Serialize",
+    "shared_logging_domain::{LogLevel, ShellLogLine}",
+    "shared_tauri_infrastructure::async_runtime",
+    "shared_tauri_infrastructure::oneshot",
+    "shared_tauri_infrastructure::timeout",
+    "{project}_core::cabi::{c_prefix}_bytes_t",
+    "{project}_core::cabi::{c_prefix}_buf_t",
+    "{project}_core::cabi::{c_prefix}_core_callbacks_t",
+    "{project}_core::cabi::{c_prefix}_core_config_t",
+    "{project}_core::cabi::{c_prefix}_core_t",
+    "{project}_core::cabi::{c_prefix}_error_detail_t",
+    "{project}_core::cabi::{c_prefix}_id_t",
+    "{project}_core::cabi::{c_prefix}_status_t",
+    "{project}_core::cabi::{c_prefix}_str_t",
+    "{project}_core::cabi::{C_PREFIX}_ABI_VERSION",
+    "{project}_core::cabi::{C_PREFIX}_ENVIRONMENT_PRODUCTION",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_CONFLICT",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_INVALID_ARGUMENT",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_OK",
+    "{project}_core::cabi::{C_PREFIX}_STATUS_UNAVAILABLE",
+    "shell_domain::port::{BoxFuture, CancelHoldInput, CancelHoldOutcome, CoreCorrelationId, CoreError, CoreOutcome, CorePort, DecideApprovalInput, DecideApprovalOutcome, DrainOutcome, EventSink, FineListOutcome, GetLoanInput, HoldListInput, HoldListOutcome, LoanListInput, LoanListOutcome, LoanSummaryOutcome, LogExportOutcome, LoginInput, LoginOutcome, PayFineInput, PayFineOutcome, PlaceHoldInput, PlaceHoldOutcome, ProfileOutcome, SessionOutcome, SignOutOutcome, UpdateProfileInput, VerifyOtpInput}",
+]
+crate = [
+    "crate::core::callbacks::CallbackSink",
+    "crate::core::events::PendingMap",
+    "crate::core::handle::{CoreHandle, HandleAbi}",
+    "crate::core::json::{self, CompletionKind}",
+    "crate::platform::keyring::KeyBytes",
+]
+
+[imports.rules]
+scope = "crates/shell/infrastructure/src/core/adapter.rs (package shell-infrastructure); ZERO ipc imports (S-66)"
+cross_layer = "shell_domain::port only; never shell_presentation or ipc"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+abi = "the one unsafe extern \"C\" block lives here; every {c_prefix}_* declaration used by the shell is in it"
+no_tls = "no TLS crate and no certificate handling; the core owns TLS (L-12)"
+no_network = "no HTTP, WebSocket or gRPC call in this file; the core is the only client (L-07)"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/modules/_template/core/adapter/"
+use_comment_structure = true
+rule_ref = "design-rules/core/port-and-adapter.toml"
+
+# ============================================================
+# CROSS-CUTTING
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/desktop/design-rules/core/_core_layer_rules.toml",
+    ".code-generation-config/stack/desktop/design-rules/_cross_cutting/constants-placement.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+]
+
+# ============================================================
+# COMPLETE EXAMPLE
+# ============================================================
+[examples]
+output_example = '''
+// crates/shell/infrastructure/src/core/adapter.rs
+//
+// The one C host. This file is the only place a {c_prefix}_* symbol is named; the extern block is
+// hand-written and cargo xtask check-header diffs it against c/include/{project}_core.h.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use shared_json_infrastructure::Serialize;
+use shared_logging_domain::{LogLevel, ShellLogLine};
+use shared_tauri_infrastructure::async_runtime;
+use shared_tauri_infrastructure::oneshot;
+use shared_tauri_infrastructure::timeout;
+
+use {project}_core::cabi::{
+    {C_PREFIX}_ABI_VERSION, {C_PREFIX}_ENVIRONMENT_PRODUCTION, {C_PREFIX}_STATUS_CONFLICT,
+    {C_PREFIX}_STATUS_INVALID_ARGUMENT, {C_PREFIX}_STATUS_OK, {C_PREFIX}_STATUS_UNAVAILABLE,
+    {c_prefix}_buf_t, {c_prefix}_bytes_t, {c_prefix}_core_callbacks_t, {c_prefix}_core_config_t,
+    {c_prefix}_core_t, {c_prefix}_error_detail_t, {c_prefix}_id_t, {c_prefix}_status_t,
+    {c_prefix}_str_t,
+};
+use shell_domain::port::{
+    BoxFuture, CancelHoldInput, CancelHoldOutcome, CoreCorrelationId, CoreError, CoreOutcome,
+    CorePort, DecideApprovalInput, DecideApprovalOutcome, DrainOutcome, EventSink,
+    FineListOutcome, GetLoanInput, HoldListInput, HoldListOutcome, LoanListInput, LoanListOutcome,
+    LoanSummaryOutcome, LogExportOutcome, LoginInput, LoginOutcome, PayFineInput, PayFineOutcome,
+    PlaceHoldInput, PlaceHoldOutcome, ProfileOutcome, SessionOutcome, SignOutOutcome,
+    UpdateProfileInput, VerifyOtpInput,
+};
+
+use crate::core::callbacks::CallbackSink;
+use crate::core::events::PendingMap;
+use crate::core::handle::{CoreHandle, HandleAbi};
+use crate::core::json::{self, CompletionKind};
+use crate::platform::keyring::KeyBytes;
+
+/// The ABI number the hand-written extern block was compiled against; checked before _core_new.
+pub const EXPECTED_ABI_VERSION: u32 = {C_PREFIX}_ABI_VERSION;
+
+/// The one command timeout; every network-backed verb awaits its oneshot for this long.
+/// [confirm] (S-25): provisional 30 s, the value a release review may change.
+pub const COMMAND_TIMEOUT_MS: Duration = Duration::from_secs(30);
+
+/// Default BCP-47 language tag passed to `_core_new` when no user locale override is provided.
+pub const DEFAULT_LANGUAGE_TAG: &str = "en";
+
+/*
+Purpose: CabiConfig is the one value CabiCore::new consumes. It carries the 32-byte database key,
+the data directory, the required BCP-47 language tag, the log level, the app's event sink and the
+platform's id source for local reads, so the adapter never reaches back into the app, the keyring
+or an OS crate. to_ffi is its one conversion to {c_prefix}_core_config_t; only device_token is
+optional and base_url is LOCAL-only (a NULL language_tag fails _core_new with INVALID_ARGUMENT).
+
+Ownership: The key is borrowed for the _core_new call only and zeroized by the keyring's KeyBytes
+after it; the event sink is cloned into the one CallbackSink.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct CabiConfig {
+    /// The 32-byte database key wrapped in KeyBytes, automatically zeroized when CabiConfig drops
+    /// after _core_new.
+    key: KeyBytes,
+
+    /// The app's data directory; the C ABI borrows its bytes for the call.
+    data_dir: PathBuf,
+
+    /// Required BCP-47 language tag (e.g. "en"); a NULL or empty tag fails _core_new with
+    /// INVALID_ARGUMENT.
+    language_tag: String,
+
+    /// The level the shell logs at; the core reads its own level from the host config.
+    log_level: LogLevel,
+
+    /// The app's event sink; CabiCore builds its PendingMap over it, the one order EventPump
+    /// emits through.
+    event_sink: Arc<dyn EventSink>,
+
+    /// The 16 random bytes of each local read's correlation id; the composition root passes the
+    /// platform randomness owner, so no id repeats across reads or restarts.
+    mint_local_id: fn() -> Option<[u8; 16]>,
+}
+
+impl CabiConfig {
+    /// Builds the one config from the keyring's KeyBytes, Paths, the app's event sink and the
+    /// platform's id source, defaulting language_tag to DEFAULT_LANGUAGE_TAG.
+    pub fn new(
+        key: KeyBytes,
+        data_dir: PathBuf,
+        event_sink: Arc<dyn EventSink>,
+        mint_local_id: fn() -> Option<[u8; 16]>,
+    ) -> Self {
+        Self {
+            key,
+            data_dir,
+            language_tag: DEFAULT_LANGUAGE_TAG.to_owned(),
+            log_level: LogLevel::Info,
+            event_sink,
+            mint_local_id,
+        }
+    }
+
+    /// Overrides the default BCP-47 language tag before passing the config to CabiCore::new.
+    pub fn with_language_tag(mut self, language_tag: String) -> Self {
+        self.language_tag = language_tag;
+        self
+    }
+
+    /// The level the shell logs at; composition_root reads it for the one logger.
+    pub fn log_level(&self) -> LogLevel {
+        self.log_level
+    }
+
+    /// The one conversion to the C config; validates strict UTF-8 for `data_dir` (rejecting
+    /// non-UTF-8 OS paths with `CoreError::InvalidArgument`) and borrows key, path and language
+    /// tag.
+    pub fn to_ffi(&self) -> Result<{c_prefix}_core_config_t, CoreError> {
+        let data_dir = self
+            .data_dir
+            .to_str()
+            .ok_or_else(|| CoreError::invalid_argument("data_dir"))?
+            .as_bytes();
+        let language_tag = self.language_tag.as_bytes();
+        let host_app_version = env!("CARGO_PKG_VERSION").as_bytes();
+        let key_bytes = self.key.expose();
+        Ok({c_prefix}_core_config_t {
+            data_dir: {c_prefix}_str_t {
+                ptr: data_dir.as_ptr(),
+                len: data_dir.len(),
+            },
+            database_key: {c_prefix}_bytes_t {
+                ptr: key_bytes.as_ptr(),
+                len: key_bytes.len(),
+            },
+            device_token: {c_prefix}_str_t {
+                ptr: std::ptr::null(),
+                len: 0,
+            },
+            language_tag: {c_prefix}_str_t {
+                ptr: language_tag.as_ptr(),
+                len: language_tag.len(),
+            },
+            host_app_version: {c_prefix}_str_t {
+                ptr: host_app_version.as_ptr(),
+                len: host_app_version.len(),
+            },
+            base_url: {c_prefix}_str_t {
+                ptr: std::ptr::null(),
+                len: 0,
+            },
+            environment: {C_PREFIX}_ENVIRONMENT_PRODUCTION,
+        })
+    }
+}
+
+/// FFI decision tokens private to the C-ABI adapter (never imported from shell-presentation;
+/// S-66).
+const FFI_DECISION_APPROVED: &str = "approved";
+const FFI_DECISION_DENIED: &str = "denied";
+
+/// The registry code a declared operation answers while no SDK operation backs it in the linked
+/// core: place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today. A
+/// product binds one by replacing its refusal with the verb that performs the operation.
+const UNBOUND_OPERATION_CODE: &str = "CAPABILITY_UNSUPPORTED";
+
+/// Private FFI wire records serialized via shared_json_infrastructure so shell_domain inputs stay
+/// serde-free (S-66).
+#[derive(Serialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct ListTasksRecord {
+    limit: u16,
+}
+
+/// The SDK's DecideApprovalRecord: approve_step and deny_step take it as UTF-8 JSON in a
+/// {c_prefix}_str_t; the decision is the verb, never a field.
+#[derive(Serialize)]
+#[serde(crate = "shared_json_infrastructure::__serde")]
+struct DecideApprovalRecord {
+    approval_id: String,
+}
+
+/// Borrows `bytes` as a {c_prefix}_str_t view; the caller keeps the bytes alive for the call.
+fn str_view(bytes: &[u8]) -> {c_prefix}_str_t {
+    {c_prefix}_str_t {
+        ptr: bytes.as_ptr(),
+        len: bytes.len(),
+    }
+}
+
+/// Refuses a declared operation the linked core exports no verb for; no C ABI call is made and
+/// nothing is queued.
+fn unbound<T: Send + 'static>() -> BoxFuture<'static, Result<T, CoreError>> {
+    Box::pin(async { Err(CoreError::internal(UNBOUND_OPERATION_CODE)) })
+}
+
+/*
+Purpose: CabiCore is the one production CorePort. It owns the shared CoreHandle, the pending map of
+correlation ids and the one CallbackSink, and it is the only place in the shell that names a
+{c_prefix}_* symbol. A local read encodes the request, calls the symbol on spawn_blocking, decodes
+the out buffer and releases it; a network-backed verb returns a correlation id at once and stores
+its oneshot before it returns.
+
+Responsibilities:
+- Compare {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new
+- Call _new, _set_callbacks, _shutdown and _free in the contract's order
+- Map every C status to one CoreError arm on the same thread
+- Resolve one pending completion per correlation id
+- Refuse a declared operation no SDK verb backs with CAPABILITY_UNSUPPORTED, calling nothing
+
+Collaborators:
+- CoreHandle, which owns the pointer and runs _shutdown then _free in Drop
+- CallbackSink, installed once with _set_callbacks
+- EventPump, which resolves the pending map on OPERATION_COMPLETED
+
+Invariants:
+- Exactly one extern "C" block, here
+- Exactly one CoreHandle per process; a second _core_new is refused
+- Every buffer is released with _buf_free on the same thread
+- No verb runs on the UI thread
+- Every record a verb passes crosses as UTF-8 JSON in a {c_prefix}_str_t the verb keeps alive
+
+Thread Safety: Every verb runs on shared_tauri_infrastructure::async_runtime::spawn_blocking; the
+pending map's lock is
+never held across an await. A callback never calls a verb back into the ABI.
+
+Error Handling: A C status maps to one CoreError arm; the registry code is read from
+{c_prefix}_last_error_detail on the same spawn_blocking thread before it returns.
+
+Performance Considerations: A local read is bounded by the core's in-memory lookup; a
+network-backed verb returns after one call and its result is the one OPERATION_COMPLETED event.
+
+Lifecycle:
+new -> set_callbacks -> the first verb; shutdown -> drop the handle -> _free.
+
+Fields:
+handle: the one Arc<CoreHandle>; pending: correlation id -> oneshot; sink: the one CallbackSink;
+shutdown_outcome: the one shutdown's DrainOutcome; mint_local_id: the platform's id source for
+local reads.
+
+Platform Support:
+- Windows 11 22H2+ and Linux x64: the same extern block; the rlib is linked in process
+- macOS later: the same adapter; the core's cabi feature builds the same exports
+
+Examples:
+let loans = core.list_loans(LoanListInput { limit: 20 }).await?;
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct CabiCore {
+    /// The one owning handle, shared with ProcessGuards so _free runs once.
+    handle: Arc<CoreHandle>,
+
+    /// The race-safe correlation id -> completion waiter map shared with EventPump.
+    pending: PendingMap,
+
+    /// The active CallbackSink installed by _set_callbacks; detached via NULL before drop.
+    sink: Mutex<Option<Arc<CallbackSink>>>,
+
+    /// The one shutdown's outcome: its first caller runs the order, an overlapping caller waits
+    /// for it and every later call returns it again.
+    shutdown_outcome: OnceLock<DrainOutcome>,
+
+    /// The platform's id source; each bounded local read mints a fresh random correlation id.
+    mint_local_id: fn() -> Option<[u8; 16]>,
+}
+
+/*
+Purpose: The one extern "C" block. It declares every {c_prefix}_* function the shell calls, with
+the header's exact signatures; it is hand-written and drift-checked by cargo xtask check-header.
+No bindgen runs and no second block exists in the workspace.
+
+ABI Version: {C_PREFIX}_ABI_VERSION is the header's number; EXPECTED_ABI_VERSION repeats it so the
+link fails loudly if the header moves without this file.
+
+Records: A verb whose UniFFI method takes a record (approve_step and deny_step take
+DecideApprovalRecord) receives it as UTF-8 JSON in a by-value {c_prefix}_str_t, never as an id
+pointer; ids, scalars and views stay typed parameters (c-abi-contract.toml [records_and_results]).
+
+Threading: The declarations are unsafe to call; every call site documents its SAFETY.
+*/
+// SAFETY: Every declared symbol matches `{project}_core.h` verbatim (verified by `cargo xtask
+// check-header`)
+// and is linked from `{project}-core` built with `--features cabi`; every call site validates its
+// own invariants.
+// reason: `{project}_core::cabi::{c_prefix}_core_t` is an opaque handle declared without
+// `#[repr(C)]`
+// by `rust-sdk` and passed strictly behind raw pointers across the C ABI.
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    /// The ABI version the linked library was built with.
+    fn {c_prefix}_abi_version() -> u32;
+
+    /// Creates the one core and writes its handle to *out.
+    fn {c_prefix}_core_new(
+        config: *const {c_prefix}_core_config_t,
+        out: *mut *mut {c_prefix}_core_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Installs the five callbacks and the host's user_data.
+    fn {c_prefix}_core_set_callbacks(
+        core: *mut {c_prefix}_core_t,
+        callbacks: *const {c_prefix}_core_callbacks_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Stops the core and drains its actors; idempotent.
+    fn {c_prefix}_core_shutdown(core: *mut {c_prefix}_core_t) -> {c_prefix}_status_t;
+
+    /// Releases the handle; NULL is a no-op.
+    fn {c_prefix}_core_free(core: *mut {c_prefix}_core_t);
+
+    /// Reads one page of loans into a Rust-owned buffer; the ABI verb is the core's `list_tasks`.
+    fn {c_prefix}_core_list_tasks(
+        core: *mut {c_prefix}_core_t,
+        request: {c_prefix}_str_t,
+        out: *mut {c_prefix}_buf_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Reads one loan into a Rust-owned buffer; the ABI verb is the core's `get_task` taking
+    /// `*const {c_prefix}_id_t`.
+    fn {c_prefix}_core_get_task(
+        core: *mut {c_prefix}_core_t,
+        task_id: *const {c_prefix}_id_t,
+        out: *mut {c_prefix}_buf_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Asks the core to approve one step and writes the operation's correlation id; `record` is
+    /// UTF-8 JSON of DecideApprovalRecord (`{"approval_id":"..."}`), borrowed for the call.
+    fn {c_prefix}_core_approve_step(
+        core: *mut {c_prefix}_core_t,
+        record: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Asks the core to deny one step and writes the operation's correlation id; `record` is
+    /// UTF-8 JSON of DecideApprovalRecord (`{"approval_id":"..."}`), borrowed for the call.
+    fn {c_prefix}_core_deny_step(
+        core: *mut {c_prefix}_core_t,
+        record: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Starts the sign-in flow for `phone_number` and writes the operation's correlation id.
+    fn {c_prefix}_core_login(
+        core: *mut {c_prefix}_core_t,
+        phone_number: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Checks the one-time code for `phone_number` + `otp` and writes the operation's correlation
+    /// id.
+    fn {c_prefix}_core_verify_otp(
+        core: *mut {c_prefix}_core_t,
+        phone_number: {c_prefix}_str_t,
+        otp: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Ends the session and writes the operation's correlation id; the completion has no result.
+    fn {c_prefix}_core_sign_out(
+        core: *mut {c_prefix}_core_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Reads the outstanding fine alerts into a Rust-owned buffer (JSON of FineAlertRecord rows).
+    fn {c_prefix}_core_list_fine_alerts(
+        core: *mut {c_prefix}_core_t,
+        out: *mut {c_prefix}_buf_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Reads the core's redacted log ring into a Rust-owned buffer (JSON of LogRecord rows).
+    fn {c_prefix}_core_export_redacted_logs(
+        core: *mut {c_prefix}_core_t,
+        out: *mut {c_prefix}_buf_t,
+    ) -> {c_prefix}_status_t;
+
+    /// Releases a Rust-owned buffer and zeroes it first.
+    fn {c_prefix}_buf_free(buffer: *mut {c_prefix}_buf_t);
+
+    /// Reads the thread-local registry code and field of the last failure.
+    fn {c_prefix}_last_error_detail(out: *mut {c_prefix}_error_detail_t) -> {c_prefix}_status_t;
+}
+
+impl CabiCore {
+    /*
+    Purpose: new() compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before it calls
+    _core_new. A mismatch is CoreError::Incompatible and no core is created; the composition root
+    then runs IncompatibleCore, so the window shows the update-required state instead of running
+    against an incompatible library.
+
+    Parameters:
+    - `config: CabiConfig`: the 32-byte database key, the data directory and the log level
+
+    Returns: Ok(Self) with one live core; Err(CoreError::Incompatible) on an ABI mismatch, the
+    mapped status error when _core_new fails, or CoreError::Internal when it reports OK but writes
+    a null handle.
+
+    Panic Safety: catch_unwind surrounds the _core_new call; a panic becomes CoreError::Internal.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    pub fn new(config: CabiConfig) -> Result<Self, CoreError> {
+        // SAFETY: the function takes no arguments and returns a plain u32.
+        let version = unsafe { {c_prefix}_abi_version() };
+        if version != EXPECTED_ABI_VERSION {
+            return Err(CoreError::Incompatible {
+                min_shell: format!("{version}"),
+            });
+        }
+        let mut raw: *mut {c_prefix}_core_t = std::ptr::null_mut();
+        let event_sink = Arc::clone(&config.event_sink);
+        let mint_local_id = config.mint_local_id;
+        let dto = config.to_ffi()?;
+        let status = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: dto is a live config for this call and raw is a valid out slot.
+            unsafe { {c_prefix}_core_new(&dto, &mut raw) }
+        }))
+        .map_err(|_| CoreError::internal("INTERNAL_PANIC"))?;
+        // Check status and read thread-local detail before touching raw; config (with KeyBytes)
+        // drops here and zeroizes.
+        Self::map_status(status)?;
+        drop(config);
+        // SAFETY: the successful _core_new above wrote raw and hands its ownership to this one
+        // CoreHandle; nothing else frees it, and the table holds this library's _core_shutdown and
+        // _core_free. A null raw is refused with CoreError::Internal.
+        let handle = unsafe {
+            CoreHandle::new(
+                raw,
+                HandleAbi {
+                    shutdown: {c_prefix}_core_shutdown,
+                    free: {c_prefix}_core_free,
+                },
+            )
+        }?;
+        Ok(Self {
+            handle: Arc::new(handle),
+            pending: PendingMap::new(event_sink),
+            sink: Mutex::new(None),
+            shutdown_outcome: OnceLock::new(),
+            mint_local_id,
+        })
+    }
+
+    /// Returns the one shared handle; composition_root's ProcessGuards keeps an Arc for the
+    /// shutdown order.
+    pub fn handle(&self) -> &Arc<CoreHandle> {
+        &self.handle
+    }
+
+    /// Returns the shared pending map so EventPump resolves network-backed completions.
+    pub fn pending(&self) -> PendingMap {
+        self.pending.clone()
+    }
+
+    /// Installs the one CallbackSink and the five trampolines; a second call replaces the table
+    /// and drops the previous sink strictly after `_core_set_callbacks` drains it.
+    pub fn install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError> {
+        let table = sink.to_ffi();
+        let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = guard.replace(Arc::clone(&sink));
+        // SAFETY: both `sink` (held in `self.sink`) and `previous` (held on this stack) remain
+        // alive across `_core_set_callbacks`, which atomically swaps the table and drains any
+        // in-flight callback targeting `previous` before returning.
+        let status = unsafe { {c_prefix}_core_set_callbacks(self.handle.as_ptr(), &table) };
+        if status != {C_PREFIX}_STATUS_OK {
+            *guard = previous;
+            drop(guard);
+            return Self::map_status(status);
+        }
+        drop(guard);
+        // Drop the previous sink strictly after `_core_set_callbacks` has drained old callbacks.
+        drop(previous);
+        Ok(())
+    }
+
+    /// Detaches callbacks with NULL and closes the stored sink's pump, returning its DrainOutcome.
+    /// A successful clear drops the sink; a failed clear hands it to CoreHandle, which releases it
+    /// only after _core_free, because the core may call the old table until then.
+    fn clear_callbacks(&self) -> DrainOutcome {
+        let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(previous) = guard.take() else {
+            return DrainOutcome::Drained;
+        };
+        // SAFETY: previous owns user_data while the core attempts to drain the installed table.
+        let status =
+            unsafe { {c_prefix}_core_set_callbacks(self.handle.as_ptr(), std::ptr::null()) };
+        drop(guard);
+        let drained = previous.pump.close();
+        if status == {C_PREFIX}_STATUS_OK {
+            drop(previous);
+        } else {
+            // The core still has the old table: user_data lives until _core_free has returned.
+            self.handle.retain_until_free(previous);
+        }
+        drained
+    }
+
+    /// The shutdown order shutdown() runs once: admission, the callback detach and the pump drain,
+    /// the pending map's SHUT_DOWN answers and the core's stop, with its DrainOutcome.
+    fn run_shutdown(&self) -> DrainOutcome {
+        let log = self
+            .sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|sink| Arc::clone(&sink.log));
+        let admitted = self.pending.close_admission();
+        let drained = self.clear_callbacks();
+        // The callbacks are detached, so no completion can arrive any more.
+        self.pending.close();
+        if let (Some(_), Some(log)) = (self.handle.shutdown(), log) {
+            let code = Self::read_detail_code().unwrap_or_else(|| "INTERNAL".to_owned());
+            let line = ShellLogLine {
+                level: LogLevel::Warn,
+                action_kind: Some("core_shutdown".to_owned()),
+                status: Some("failed".to_owned()),
+                error_code: Some(code),
+                ..ShellLogLine::empty()
+            };
+            if drained == DrainOutcome::Drained {
+                log.log(line);
+            } else {
+                let _ = async_runtime::spawn_blocking(move || log.log(line));
+            }
+        }
+        if admitted == DrainOutcome::Drained {
+            drained
+        } else {
+            DrainOutcome::DeadlineExpired
+        }
+    }
+
+    /// Parses a canonical 16-byte UUID string (hyphenated or 32 hex digits) into `{c_prefix}_id_t`.
+    fn parse_ffi_id(text: &str, field: &str) -> Result<{c_prefix}_id_t, CoreError> {
+        let raw = text.as_bytes();
+        let valid_shape = raw.len() == 32
+            || (raw.len() == 36
+                && raw[8] == b'-'
+                && raw[13] == b'-'
+                && raw[18] == b'-'
+                && raw[23] == b'-');
+        if !valid_shape {
+            return Err(CoreError::invalid_argument(field));
+        }
+        let mut bytes = [0u8; 16];
+        let mut hex = raw.iter().copied().filter(|&b| b != b'-');
+        for slot in &mut bytes {
+            let hi = hex
+                .next()
+                .and_then(Self::hex_nibble)
+                .ok_or_else(|| CoreError::invalid_argument(field))?;
+            let lo = hex
+                .next()
+                .and_then(Self::hex_nibble)
+                .ok_or_else(|| CoreError::invalid_argument(field))?;
+            *slot = (hi << 4) | lo;
+        }
+        if hex.next().is_some() {
+            return Err(CoreError::invalid_argument(field));
+        }
+        Ok({c_prefix}_id_t { bytes })
+    }
+
+    fn hex_nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    /// Maps a C status to one CoreError arm on this thread. `{c_prefix}_last_error_detail` is read
+    /// once, before any other ABI call: its registry code is kept verbatim (an INVALID_ARGUMENT
+    /// keeps both code and field) and the coarse status variant is only the fallback.
+    fn map_status(status: {c_prefix}_status_t) -> Result<(), CoreError> {
+        if status == {C_PREFIX}_STATUS_OK {
+            return Ok(());
+        }
+        let (code, field) = Self::read_detail().unwrap_or_default();
+        let code = Some(code).filter(|code| !code.is_empty());
+        if status == {C_PREFIX}_STATUS_INVALID_ARGUMENT {
+            return Err(CoreError::InvalidArgument {
+                code,
+                field,
+                correlation_id: None,
+            });
+        }
+        if let Some(registry_code) = code {
+            return Err(CoreError::internal(registry_code));
+        }
+        match status {
+            {C_PREFIX}_STATUS_CONFLICT => Err(CoreError::conflict()),
+            {C_PREFIX}_STATUS_UNAVAILABLE => Err(CoreError::unavailable()),
+            _ => Err(CoreError::internal("INTERNAL")),
+        }
+    }
+
+    /// Reads the thread-local detail on this thread and releases both buffers before returning.
+    fn read_detail() -> Option<(String, String)> {
+        let mut detail = {c_prefix}_error_detail_t {
+            code: {c_prefix}_buf_t {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            },
+            field: {c_prefix}_buf_t {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            },
+        };
+        // SAFETY: detail is a live out slot and the two buffers are released below.
+        let status = unsafe { {c_prefix}_last_error_detail(&mut detail) };
+        if status != {C_PREFIX}_STATUS_OK {
+            return None;
+        }
+        let code = Self::copy_detail(&detail.code);
+        let field = Self::copy_detail(&detail.field);
+        // SAFETY: both buffers came from the library and are released exactly once.
+        unsafe {
+            {c_prefix}_buf_free(&mut detail.code);
+            {c_prefix}_buf_free(&mut detail.field);
+        }
+        Some((code, field))
+    }
+
+    /// Copies one Rust-owned detail buffer before it is freed.
+    fn copy_detail(buffer: &{c_prefix}_buf_t) -> String {
+        if buffer.ptr.is_null() || buffer.len == 0 {
+            return String::new();
+        }
+        // SAFETY: the caller holds a live buffer whose bytes are valid until _buf_free.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.ptr, buffer.len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    /// Reads the non-empty registry code of the last failure, or None when thread-local detail is
+    /// empty.
+    fn read_detail_code() -> Option<String> {
+        Self::read_detail()
+            .map(|(code, _)| code)
+            .filter(|code| !code.is_empty())
+    }
+
+    /// Mints the id one bounded local read carries from the platform's id source: a fresh random
+    /// id per read, never a counter that restarts with the process. A local read returns no core
+    /// correlation id, and a failed id source fails the read rather than reuse an id.
+    fn mint_correlation_id(
+        mint_local_id: fn() -> Option<[u8; 16]>,
+    ) -> Result<CoreCorrelationId, CoreError> {
+        mint_local_id()
+            .map(CoreCorrelationId::from_ffi)
+            .ok_or_else(|| CoreError::internal("INTERNAL"))
+    }
+
+    /// Attaches the read's minted id to a failure and queues one allow-listed warn line for it on
+    /// the pump (operation, correlation id and registry code; never the input or the payload).
+    fn attach<T>(
+        &self,
+        action_kind: &str,
+        correlation_id: &CoreCorrelationId,
+        result: Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        result.map_err(|error| {
+            let error = error.with_correlation(correlation_id.clone());
+            let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sink) = sink.as_ref() {
+                let _ = sink.pump.submit_log(ShellLogLine {
+                    level: LogLevel::Warn,
+                    correlation_id: Some(correlation_id.as_str().to_owned()),
+                    action_kind: Some(action_kind.to_owned()),
+                    status: Some("failed".to_owned()),
+                    error_code: error.registry_code().map(str::to_owned),
+                    ..ShellLogLine::empty()
+                });
+            }
+            error
+        })
+    }
+
+    /*
+    Purpose: read_buffer is the one bounded local-read body. It runs `call` on spawn_blocking with
+    a fresh out buffer, decodes the bytes with `decode` when the status is OK and the pointer is
+    non-null, and releases the buffer with _buf_free on the same thread, even when the decode
+    fails. A failure status is mapped with the thread-local detail before anything else runs.
+
+    Returns: the decoded value, or the mapped CoreError (INTERNAL for an OK status with no bytes).
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    async fn read_buffer<T, F, D>(call: F, decode: D) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut {c_prefix}_buf_t) -> {c_prefix}_status_t + Send + 'static,
+        D: FnOnce(&[u8]) -> Result<T, CoreError> + Send + 'static,
+    {
+        async_runtime::spawn_blocking(move || {
+            let mut out = {c_prefix}_buf_t {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            };
+            let status = call(&mut out);
+            let decoded = if status == {C_PREFIX}_STATUS_OK && !out.ptr.is_null() {
+                // SAFETY: out.ptr was verified non-null and written by the library; the slice is
+                // valid until _buf_free.
+                let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
+                Some(decode(bytes))
+            } else {
+                None
+            };
+            // SAFETY: out came from the library and is released exactly once, zeroing first.
+            unsafe { {c_prefix}_buf_free(&mut out) };
+            match (status, decoded) {
+                ({C_PREFIX}_STATUS_OK, Some(result)) => result,
+                ({C_PREFIX}_STATUS_OK, None) => Err(CoreError::internal("INTERNAL")),
+                (status, _) => {
+                    Self::map_status(status)?;
+                    Err(CoreError::internal("INTERNAL"))
+                }
+            }
+        })
+        .map_err(|_| CoreError::unavailable())?
+        .await
+        .map_err(|_| CoreError::internal("INTERNAL"))?
+    }
+
+    /*
+    Purpose: dispatch is the one network-backed verb body. On spawn_blocking it arms
+    PendingMap::begin_dispatch(), runs `call` with a zeroed correlation-id slot, maps the status and
+    registers the returned id with `expected` before the worker returns, so an early
+    OPERATION_COMPLETED can never race the waiter. It then awaits the completion for
+    COMMAND_TIMEOUT_MS. Once shutdown has closed admission the verb answers SHUT_DOWN and `call`
+    never runs, so a refused operation never reaches the C ABI.
+
+    Returns: the operation's correlation id and the outcome decoded against `expected`; a failed
+    completion keeps its registry code and every failure after acceptance carries the id.
+
+    Cancellation: the Registration lives in this future, so a timeout, a completion or a caller
+    dropping the future removes the waiter; PendingMap::close answers SHUT_DOWN at shutdown.
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    async fn dispatch<F>(
+        &self,
+        expected: CompletionKind,
+        call: F,
+    ) -> Result<(CoreCorrelationId, CoreOutcome), CoreError>
+    where
+        F: FnOnce(&mut {c_prefix}_id_t) -> {c_prefix}_status_t + Send + 'static,
+    {
+        let pending = self.pending.clone();
+        let (sender, receiver) = oneshot::channel();
+        let (id, registration) = async_runtime::spawn_blocking(move || {
+            let guard = pending.begin_dispatch()?;
+            let mut id = {c_prefix}_id_t { bytes: [0u8; 16] };
+            let status = call(&mut id);
+            let correlation_id =
+                Self::map_status(status).map(|()| CoreCorrelationId::from_ffi(id.bytes))?;
+            let registration = guard.register(correlation_id.clone(), expected, sender);
+            Ok::<_, CoreError>((correlation_id, registration))
+        })
+        .map_err(|_| CoreError::unavailable())?
+        .await
+        .map_err(|_| CoreError::internal("INTERNAL"))??;
+        let result = match timeout(COMMAND_TIMEOUT_MS, receiver).await {
+            Ok(Ok(Ok(outcome))) => Ok((id, outcome)),
+            Ok(Ok(Err(error))) => Err(error.with_correlation(id)),
+            Ok(Err(_)) | Err(_) => Err(CoreError::unavailable().with_correlation(id)),
+        };
+        // The waiter leaves the map on every path: completed, failed or timed out.
+        drop(registration);
+        result
+    }
+}
+
+impl Drop for CabiCore {
+    fn drop(&mut self) {
+        let _ = self.clear_callbacks();
+    }
+}
+
+impl CorePort for CabiCore {
+    /// Exposes the compiled C ABI version via the CorePort contract (never imported directly by
+    /// presentation; S-66).
+    fn expected_abi_version(&self) -> u32 {
+        EXPECTED_ABI_VERSION
+    }
+
+    /// The live core passed the ABI check in new(); it is compatible.
+    fn compatibility(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /*
+    Purpose: list_loans is the local-read shape. It mints the read's correlation id from the
+    platform's id source at entry, encodes LoanListInput via a private wire record, calls
+    {c_prefix}_core_list_tasks on spawn_blocking, decodes the out buffer into LoanListOutcome and
+    releases the buffer with _buf_free on the same thread.
+
+    Parameters:
+    - `input: LoanListInput`: the validated page input
+
+    Returns: Ok(LoanListOutcome) with the minted id, or the mapped CoreError carrying the same id.
+
+    Error Handling: A NULL out, a malformed record or a failure status is a CoreError with the
+    minted id, also logged once; a buffer is always freed, even when the decode fails.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn list_loans(
+        &self,
+        input: LoanListInput,
+    ) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>> {
+        Box::pin(async move {
+            let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
+            let read = async {
+                let request = shared_json_infrastructure::to_vec(&ListTasksRecord {
+                    limit: input.limit,
+                })
+                .map_err(|_| CoreError::invalid_argument("request"))?;
+                let handle = Arc::clone(&self.handle);
+                Self::read_buffer(
+                    move |out| {
+                        // SAFETY: handle is live, the view borrows request for the call and out
+                        // is a valid slot.
+                        unsafe {
+                            {c_prefix}_core_list_tasks(handle.as_ptr(), str_view(&request), out)
+                        }
+                    },
+                    json::decode_loan_list,
+                )
+                .await
+            };
+            let loans = self.attach("list_loans", &correlation_id, read.await)?;
+            Ok(LoanListOutcome::LoanList {
+                loans,
+                correlation_id,
+            })
+        })
+    }
+
+    /*
+    Purpose: get_loan is the one-row local-read shape. It mints the read's correlation id at entry,
+    parses loan_id into {c_prefix}_id_t, calls {c_prefix}_core_get_task(handle, &task_id, &mut out)
+    on spawn_blocking, NULL-checks out.ptr, decodes the out buffer into LoanSummaryOutcome and
+    releases it with _buf_free on the same thread.
+
+    Parameters:
+    - `input: GetLoanInput`: the validated loan id input
+
+    Returns: Ok(LoanSummaryOutcome), whose shape carries no id, or the mapped CoreError carrying
+    the minted id.
+
+    Error Handling: An invalid id returns InvalidArgument; a NULL out, a malformed record or a
+    failure status is a CoreError; every failure carries the minted id and is logged once, and a
+    buffer is always freed, even when the decode fails.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn get_loan(
+        &self,
+        input: GetLoanInput,
+    ) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>> {
+        Box::pin(async move {
+            let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
+            let read = async {
+                let task_id = Self::parse_ffi_id(&input.loan_id, "loan_id")?;
+                let handle = Arc::clone(&self.handle);
+                Self::read_buffer(
+                    move |out| {
+                        // SAFETY: handle is live, task_id is a valid 16-byte id and out is a valid
+                        // slot.
+                        unsafe { {c_prefix}_core_get_task(handle.as_ptr(), &task_id, out) }
+                    },
+                    json::decode_loan_summary,
+                )
+                .await
+            };
+            self.attach("get_loan", &correlation_id, read.await)
+        })
+    }
+
+    /*
+    Purpose: decide_approval is the approval-decision flow's network-backed shape. It validates
+    approval_id's shape and the decision (`approved` -> {c_prefix}_core_approve_step, `denied` ->
+    {c_prefix}_core_deny_step), serializes DecideApprovalRecord `{"approval_id":"..."}` with the
+    canonical hyphenated id and passes it as a by-value {c_prefix}_str_t whose bytes the dispatch
+    closure owns until the call returns. The correlation id is registered with
+    CompletionKind::DecideApproval inside spawn_blocking, so an early OPERATION_COMPLETED can never
+    race the waiter and the completion is decoded once, as the approval record. It never decides
+    policy: the core gates the decision and records the outcome.
+
+    Error Handling: An unknown decision or malformed approval id is rejected synchronously and
+    queues nothing. A failed OPERATION_COMPLETED propagates its registry error code intact, and a
+    malformed approval record is INTERNAL for this call and for the UI event alike; a timeout
+    removes the pending entry and returns CoreError::Unavailable.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn decide_approval(
+        &self,
+        input: DecideApprovalInput,
+    ) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>> {
+        Box::pin(async move {
+            let approval_id = Self::parse_ffi_id(&input.approval_id, "approval_id")?;
+            let approve = match input.decision.as_str() {
+                FFI_DECISION_APPROVED => true,
+                FFI_DECISION_DENIED => false,
+                _ => return Err(CoreError::invalid_argument("decision")),
+            };
+            // The record carries the canonical hyphenated id, the rendering every 16-byte id uses.
+            let record = DecideApprovalRecord {
+                approval_id: CoreCorrelationId::from_ffi(approval_id.bytes).into_string(),
+            };
+            let request = shared_json_infrastructure::to_vec(&record)
+                .map_err(|_| CoreError::invalid_argument("approval_id"))?;
+            let handle = Arc::clone(&self.handle);
+            let (id, outcome) = self
+                .dispatch(CompletionKind::DecideApproval, move |out| {
+                    let record = str_view(&request);
+                    // SAFETY: handle is live; record borrows `request`, which this closure owns
+                    // until the call returns; out is a valid slot.
+                    if approve {
+                        unsafe { {c_prefix}_core_approve_step(handle.as_ptr(), record, out) }
+                    } else {
+                        unsafe { {c_prefix}_core_deny_step(handle.as_ptr(), record, out) }
+                    }
+                })
+                .await?;
+            match outcome {
+                CoreOutcome::DecideApproval(outcome) => Ok(*outcome),
+                _ => Err(CoreError::internal("INTERNAL").with_correlation(id)),
+            }
+        })
+    }
+
+    /*
+    Purpose: login is the sign-in network-backed shape. It passes `phone_number` as a raw UTF-8
+    {c_prefix}_str_t view to {c_prefix}_core_login through dispatch, which arms
+    PendingMap::begin_dispatch() and registers the correlation id with CompletionKind::Login inside
+    spawn_blocking before awaiting the completion oneshot.
+
+    Error Handling: A validation failure returns synchronously and queues nothing. A failed
+    OPERATION_COMPLETED preserves the registry error code; a timeout removes the pending entry and
+    returns CoreError::Unavailable.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn login(&self, input: LoginInput) -> BoxFuture<'_, Result<LoginOutcome, CoreError>> {
+        Box::pin(async move {
+            let phone_number = input.phone_number;
+            let handle = Arc::clone(&self.handle);
+            let (id, outcome) = self
+                .dispatch(CompletionKind::Login, move |out| {
+                    let phone = str_view(phone_number.as_bytes());
+                    // SAFETY: handle is live, phone borrows phone_number and out is a valid slot.
+                    unsafe { {c_prefix}_core_login(handle.as_ptr(), phone, out) }
+                })
+                .await?;
+            match outcome {
+                CoreOutcome::Login(outcome) => Ok(outcome),
+                _ => Err(CoreError::internal("INTERNAL").with_correlation(id)),
+            }
+        })
+    }
+
+    /*
+    Purpose: verify_otp is the network-backed shape for the one-time code. It passes
+    `phone_number` and `otp` as two separate raw UTF-8 {c_prefix}_str_t views to
+    {c_prefix}_core_verify_otp through dispatch, which registers the correlation id with
+    CompletionKind::Session, so the completion must decode as the SDK's SessionRecord.
+
+    Error Handling: A validation failure returns synchronously and queues nothing. A failed
+    OPERATION_COMPLETED preserves the registry error code; a result that is not a SessionRecord is
+    INTERNAL; a timeout removes the pending entry and returns CoreError::Unavailable.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn verify_otp(
+        &self,
+        input: VerifyOtpInput,
+    ) -> BoxFuture<'_, Result<SessionOutcome, CoreError>> {
+        Box::pin(async move {
+            let phone_number = input.phone_number;
+            let otp_code = input.otp;
+            let handle = Arc::clone(&self.handle);
+            let (id, outcome) = self
+                .dispatch(CompletionKind::Session, move |out| {
+                    let phone = str_view(phone_number.as_bytes());
+                    let otp = str_view(otp_code.as_bytes());
+                    // SAFETY: handle is live, phone and otp borrow owned strings and out is a
+                    // valid slot.
+                    unsafe { {c_prefix}_core_verify_otp(handle.as_ptr(), phone, otp, out) }
+                })
+                .await?;
+            match outcome {
+                CoreOutcome::Session(outcome) => Ok(outcome),
+                _ => Err(CoreError::internal("INTERNAL").with_correlation(id)),
+            }
+        })
+    }
+
+    /*
+    Purpose: sign_out is the SDK's network-backed sign_out. It calls {c_prefix}_core_sign_out
+    through dispatch with CompletionKind::SignOut, so its completion must carry an empty result:
+    the method returns nothing, and any record is a shape mismatch.
+
+    Error Handling: A failed OPERATION_COMPLETED preserves the registry error code; a non-empty
+    result is INTERNAL; a timeout removes the pending entry and returns CoreError::Unavailable.
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn sign_out(&self) -> BoxFuture<'_, Result<SignOutOutcome, CoreError>> {
+        Box::pin(async move {
+            let handle = Arc::clone(&self.handle);
+            let (id, outcome) = self
+                .dispatch(CompletionKind::SignOut, move |out| {
+                    // SAFETY: handle is live and out is a valid slot.
+                    unsafe { {c_prefix}_core_sign_out(handle.as_ptr(), out) }
+                })
+                .await?;
+            match outcome {
+                CoreOutcome::SignOut(outcome) => Ok(outcome),
+                _ => Err(CoreError::internal("INTERNAL").with_correlation(id)),
+            }
+        })
+    }
+
+    /// Unbound: the SDK exports no hold read, so it answers CAPABILITY_UNSUPPORTED and calls
+    /// nothing.
+    fn list_holds(
+        &self,
+        _input: HoldListInput,
+    ) -> BoxFuture<'_, Result<HoldListOutcome, CoreError>> {
+        unbound()
+    }
+
+    /// Unbound: no SDK operation places a hold (create_task takes a loan kind, never a hold), so it
+    /// answers CAPABILITY_UNSUPPORTED and queues nothing.
+    fn place_hold(
+        &self,
+        _input: PlaceHoldInput,
+    ) -> BoxFuture<'_, Result<PlaceHoldOutcome, CoreError>> {
+        unbound()
+    }
+
+    /// Unbound: no SDK operation cancels a hold, so it answers CAPABILITY_UNSUPPORTED.
+    fn cancel_hold(
+        &self,
+        _input: CancelHoldInput,
+    ) -> BoxFuture<'_, Result<CancelHoldOutcome, CoreError>> {
+        unbound()
+    }
+
+    /*
+    Purpose: list_fines is a bounded local read over the SDK's list_fine_alerts. It mints the
+    read's correlation id at entry, calls {c_prefix}_core_list_fine_alerts on spawn_blocking and
+    decodes the FineAlertRecord rows into FineListOutcome, releasing the buffer on the same thread.
+
+    Error Handling: A NULL out, a malformed record or a failure status is a CoreError carrying the
+    minted id, also logged once.
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>> {
+        Box::pin(async move {
+            let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
+            let handle = Arc::clone(&self.handle);
+            let read = Self::read_buffer(
+                move |out| {
+                    // SAFETY: handle is live and out is a valid slot.
+                    unsafe { {c_prefix}_core_list_fine_alerts(handle.as_ptr(), out) }
+                },
+                json::decode_fine_list,
+            )
+            .await;
+            let fines = self.attach("list_fines", &correlation_id, read)?;
+            Ok(FineListOutcome {
+                fines,
+                correlation_id,
+            })
+        })
+    }
+
+    /// Unbound: no SDK operation takes a fine payment (create_task takes a loan kind, never a
+    /// payment), so it answers CAPABILITY_UNSUPPORTED and queues nothing.
+    fn pay_fine(&self, _input: PayFineInput) -> BoxFuture<'_, Result<PayFineOutcome, CoreError>> {
+        unbound()
+    }
+
+    /// Unbound: the SDK exports no profile record, so it answers CAPABILITY_UNSUPPORTED.
+    fn get_profile(&self) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
+        unbound()
+    }
+
+    /// Unbound: the SDK exports no profile update, so it answers CAPABILITY_UNSUPPORTED.
+    fn update_profile(
+        &self,
+        _input: UpdateProfileInput,
+    ) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
+        unbound()
+    }
+
+    /*
+    Purpose: export_logs is a bounded local read over the SDK's export_redacted_logs: the core owns
+    the redacted ring, so the shell copies the records and adds nothing. It mints the read's
+    correlation id at entry and releases the buffer on the same thread.
+
+    Error Handling: A NULL out, a malformed record or a failure status is a CoreError carrying the
+    minted id, also logged once.
+
+    Created_on: 7th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn export_logs(&self) -> BoxFuture<'_, Result<LogExportOutcome, CoreError>> {
+        Box::pin(async move {
+            let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
+            let handle = Arc::clone(&self.handle);
+            let read = Self::read_buffer(
+                move |out| {
+                    // SAFETY: handle is live and out is a valid slot.
+                    unsafe { {c_prefix}_core_export_redacted_logs(handle.as_ptr(), out) }
+                },
+                json::decode_log_export,
+            )
+            .await;
+            let records = self.attach("export_logs", &correlation_id, read)?;
+            Ok(LogExportOutcome {
+                records,
+                correlation_id,
+            })
+        })
+    }
+
+    /*
+    Purpose: shutdown() first closes dispatch admission, so a verb called from now on answers
+    SHUT_DOWN without reaching the C ABI, and waits for each admitted dispatch to register its
+    waiter. It then detaches callbacks with NULL (the pump hands on and flushes what it accepted),
+    closes the pending map so every outstanding waiter answers SHUT_DOWN with its correlation id,
+    and stops the core through CoreHandle's AtomicBool-guarded shutdown. A first non-OK shutdown
+    status is logged through LogSink before state.log().flush(); when the drain expired the pump
+    may still hold a stalled writer, so the line is queued on the blocking pool instead of blocking
+    shutdown. One caller owns the order: an overlapping call waits for it and returns the same
+    outcome, so only the owner resolves waiters with SHUT_DOWN and never before its pump drained,
+    and a later call returns that outcome again, so a drain that expired is never reported Drained.
+    `_core_shutdown` never runs a second time on Drop.
+
+    Returns: DeadlineExpired when the admitted dispatches or the pump outlasted their bound, which
+    the composition root's shutdown order reports; Drained otherwise. Every call returns the
+    owner's outcome.
+
+    Created_on: 5th-Nov-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn shutdown(&self) -> DrainOutcome {
+        *self.shutdown_outcome.get_or_init(|| self.run_shutdown())
+    }
+}
+
+/*
+Purpose: IncompatibleCore stands in for CabiCore when {c_prefix}_abi_version() differs from
+EXPECTED_ABI_VERSION. No core exists and no C ABI symbol is called: every operation answers the
+startup refusal (CoreError::Incompatible, mapped to CORE_INCOMPATIBLE), compatibility() reports it
+so hello fails and the UI opens the update-required view, and shutdown has nothing to drain. The
+composition root builds it only for that refusal; any other startup failure still exits.
+
+Responsibilities:
+- Keep the window, the tray and the shell-local commands alive while the core is refused
+- Answer every operational command with the refusal and never call the C ABI
+- Report the refusal through compatibility() for hello and core_status
+
+Thread Safety: IncompatibleCore holds one immutable CoreError and is Send + Sync.
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+pub struct IncompatibleCore {
+    /// The refusal CabiCore::new returned; every operation answers it.
+    refusal: CoreError,
+}
+
+impl IncompatibleCore {
+    /// Wraps the refusal CabiCore::new returned for an ABI mismatch.
+    pub fn new(refusal: CoreError) -> Self {
+        Self { refusal }
+    }
+
+    /// Answers one operation with the refusal; no C ABI symbol is called.
+    fn refuse<T: Send + 'static>(&self) -> BoxFuture<'_, Result<T, CoreError>> {
+        let refusal = self.refusal.clone();
+        Box::pin(async move { Err(refusal) })
+    }
+}
+
+impl CorePort for IncompatibleCore {
+    /// The shell's compiled ABI version; hello never reaches it while compatibility() fails.
+    fn expected_abi_version(&self) -> u32 {
+        EXPECTED_ABI_VERSION
+    }
+
+    /// Reports the startup refusal, so hello and every operational command fail with it.
+    fn compatibility(&self) -> Result<(), CoreError> {
+        Err(self.refusal.clone())
+    }
+
+    fn list_loans(&self, _: LoanListInput) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn get_loan(&self, _: GetLoanInput) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn decide_approval(
+        &self,
+        _: DecideApprovalInput,
+    ) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn login(&self, _: LoginInput) -> BoxFuture<'_, Result<LoginOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn verify_otp(&self, _: VerifyOtpInput) -> BoxFuture<'_, Result<SessionOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn sign_out(&self) -> BoxFuture<'_, Result<SignOutOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn list_holds(&self, _: HoldListInput) -> BoxFuture<'_, Result<HoldListOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn place_hold(&self, _: PlaceHoldInput) -> BoxFuture<'_, Result<PlaceHoldOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn cancel_hold(
+        &self,
+        _: CancelHoldInput,
+    ) -> BoxFuture<'_, Result<CancelHoldOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn pay_fine(&self, _: PayFineInput) -> BoxFuture<'_, Result<PayFineOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn get_profile(&self) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn update_profile(
+        &self,
+        _: UpdateProfileInput,
+    ) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    fn export_logs(&self) -> BoxFuture<'_, Result<LogExportOutcome, CoreError>> {
+        self.refuse()
+    }
+
+    /// No core, no pump: nothing to drain.
+    fn shutdown(&self) -> DrainOutcome {
+        DrainOutcome::Drained
+    }
+}
+'''
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+[quick_check]
+check = """
+- Is there exactly one extern "C" block, in adapter.rs, hand-written and drift-checked?
+- Is the ABI version compared before _core_new, with CORE_INCOMPATIBLE on a mismatch?
+- Does every verb run on spawn_blocking and return through a oneshot?
+- Is every buffer released with _buf_free and every pending entry removed on completion, timeout or a dropped future (Registration), with SHUT_DOWN for the rest at shutdown?
+- Does shutdown close dispatch admission before it detaches the callbacks, so a verb refused with SHUT_DOWN never reaches the C ABI?
+- Do approve_step and deny_step take DecideApprovalRecord as a by-value {c_prefix}_str_t of JSON whose bytes live through the call?
+- Does a declared operation with no SDK verb answer CAPABILITY_UNSUPPORTED without a C call (never create_task with a non-loan kind)?
+- Is the registry code read once, on the same thread, before the status is mapped, and kept verbatim for INVALID_ARGUMENT?
+- Is the handle adopted only through unsafe CoreHandle::new at the successful _core_new, with a null handle mapped to Internal?
+- Does every local read mint a fresh random id from the injected platform id source at entry, and carry it on every failure?
+- Does the adapter name no tauri app type, OS crate, TLS crate or network client?
+"""

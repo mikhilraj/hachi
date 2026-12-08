@@ -1,0 +1,3430 @@
+# ============================================================
+# CODE STRUCTURE — the server tools (render, extract, OCR)
+# The worker's server-tool surface: three signed routes, one ToolService, three ports and three adapters
+# that each lazy-import one heavy library. The route/schema/service/port split is the same layer
+# split the media code uses; the heavy adapter is the only new shape.
+# Source: python-worker.md §3 (layer model), §4 (api/application/infrastructure categories),
+# §9 (the signed transport); _cross_target §11; L-92, L-120, L-121.
+# ============================================================
+
+[metadata]
+category = "tools"
+layer = "all"
+description = "The three server-tool routes, their schemas, the ToolService, the three application ports and the Playwright/Docling/Tesseract adapters. A route decodes and delegates; the service validates and caps; a port names a capability; an adapter owns one heavy library and one external process. The render adapter runs each render in a fresh helper process that it supervises: the helper gets an allow-listed environment with no worker key or secret, its launch and its page time are bounded, a helper past either bound is killed and reaped, and the kill and reap run in finally, the reap as its own task that holds a cancellation back until the child has exited, so a cancelled render reaps its helper before the cancellation goes on (the OCR adapter reaps its CLI the same way). Its request and replies are ensure_ascii=False UTF-8 JSON lines, valid UTF-8 because a lone surrogate travels as its JSON escape, whose byte bounds hold the worst case of every capped field; every public text field writes a lone surrogate as U+FFFD. It writes a host as WHATWG does, through the UTS 46 mapping table of idna (nontransitional), and compares the final URL with its query and fragment markers kept. Inside the helper, the adapter owns the per-render loopback egress proxy that is its browser's only way out, and it reads the page's content in an isolated world where the caps apply before anything is transferred. Every tool output is bounded while it is read: OCR stdout up to TESSERACT_MAX_OUTPUT_BYTES with stderr discarded, a document's Markdown written item by item up to MAX_TOOL_TEXT_CHARS, no item read past it and each paragraph cut before it is copied, and its tables within one shared cell and text budget, a row with no cell and a table with no row dropped."
+language = "python"
+python_kind = "package"
+
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+indent_style = "spaces"
+indent_size = 4
+column_limit = 100
+quote_style = "double"
+docstring_style = "google"
+trailing_comma = "magic"
+line_ending = "lf"
+final_newline = true
+decorator_on_own_line = true
+one_route_per_function = true
+
+[paths]
+package_root = "workers/{worker_package}/src/{worker_package}"
+app_paths = [
+  "workers/{worker_package}/src/{worker_package}/api/routes/tool_routes.py",
+  "workers/{worker_package}/src/{worker_package}/api/schemas/tool_schemas.py",
+  "workers/{worker_package}/src/{worker_package}/application/models/tool_models.py",
+  "workers/{worker_package}/src/{worker_package}/application/ports/page_renderer_port.py",
+  "workers/{worker_package}/src/{worker_package}/application/ports/document_extractor_port.py",
+  "workers/{worker_package}/src/{worker_package}/application/ports/ocr_port.py",
+  "workers/{worker_package}/src/{worker_package}/application/services/tool_service.py",
+  "workers/{worker_package}/src/{worker_package}/constants/tools.py",
+  "workers/{worker_package}/src/{worker_package}/infrastructure/browser/playwright_renderer.py",
+  "workers/{worker_package}/src/{worker_package}/infrastructure/extraction/docling_extractor.py",
+  "workers/{worker_package}/src/{worker_package}/infrastructure/ocr/constants.py",
+  "workers/{worker_package}/src/{worker_package}/infrastructure/ocr/tesseract_ocr.py",
+]
+test_paths = [
+  "workers/{worker_package}/tests/api/routes/test_tool_routes.py",
+  "workers/{worker_package}/tests/application/services/test_tool_service.py",
+  "workers/{worker_package}/tests/contract/test_tool_paths_parity.py",
+  "workers/{worker_package}/tests/infrastructure/browser/test_playwright_renderer.py",
+  "workers/{worker_package}/tests/infrastructure/extraction/test_docling_extractor.py",
+  "workers/{worker_package}/tests/infrastructure/ocr/test_tesseract_ocr.py",
+]
+
+[route_template]
+router = '''
+router: Final[APIRouter] = APIRouter(
+    tags=["server-tools"],
+    dependencies=[Depends(verify_control_call)],
+    route_class=ControlRoute,
+)
+
+ToolServiceDep = Annotated[ToolService, Depends(provide_tool_service)]
+
+
+@router.post(
+    CONTROL_PATH_TOOL_RENDER,
+    status_code=status.HTTP_200_OK,
+    response_model=RenderResponse,
+    summary="Renders one checked URL in headless Chromium",
+)
+async def render_page(payload: RenderRequest, service: ToolServiceDep) -> RenderResponse:
+    """Render one page the backend already checked.
+
+    Args:
+        payload: The checked URL and the render bounds.
+        service: The server-tool service, injected by the app factory.
+
+    Returns:
+        The bounded text, title and outline.
+    """
+    result = await service.render(
+        url=payload.url,
+        wait_ms=payload.wait_ms,
+        script_time_ms=payload.script_time_ms,
+        checked_address=payload.checked_address,
+    )
+    return RenderResponse.from_result(result)
+'''
+
+[service_template]
+service = '''
+class ToolService:
+    """The server tools' one orchestration surface."""
+
+    def __init__(
+        self,
+        *,
+        renderer: PageRendererPort,
+        extractor: DocumentExtractorPort,
+        ocr: OcrPort,
+    ) -> None:
+        self._renderer = renderer
+        self._extractor = extractor
+        self._ocr = ocr
+
+    async def extract(
+        self, *, content_type: str, content_base64: str, max_pages: int
+    ) -> ExtractedContent:
+        """Validate one typed document, extract it and bound the answer."""
+        media_type = _media_type(content_type)
+        if not 1 <= max_pages <= MAX_TOOL_PAGES:
+            raise ToolInputRejectedError()
+        data = _decode_base64(content_base64)
+        if len(data) > MAX_TOOL_DOCUMENT_BYTES:
+            raise ToolTooLargeError()
+        if media_type in IMAGE_CONTENT_TYPES:
+            recognized = await self._ocr.recognize(OcrInput(content_type=media_type, data=data))
+            return ExtractedContent(text=_cap_text(recognized.text), tables=(), pages=1)
+        if media_type not in DOCUMENT_CONTENT_TYPES:
+            raise ToolInputRejectedError()
+        extracted = await self._extractor.extract(
+            DocumentInput(content_type=media_type, data=data, max_pages=max_pages)
+        )
+        if extracted.pages > max_pages or extracted.pages > MAX_TOOL_PAGES:
+            raise ToolTooLargeError()
+        return ExtractedContent(
+            text=_cap_text(extracted.text),
+            tables=_cap_tables(extracted.tables),
+            pages=max(extracted.pages, 1),
+        )
+'''
+
+[adapter_template]
+adapter = '''
+class PlaywrightRenderer:
+    """The headless-Chromium renderer; one supervised helper process per render."""
+
+    async def render(self, request: RenderInput) -> RenderedContent:
+        """Refuse an unpinned target, then render in a helper process within its bounds."""
+        _egress_target(request)
+        payload = _protocol_bytes(asdict(request))
+        if len(payload) > RENDER_HELPER_MAX_REQUEST_BYTES:
+            raise ToolInputRejectedError()
+        try:
+            helper = await asyncio.create_subprocess_exec(
+                *_helper_command(),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=_helper_environment(),
+                limit=RENDER_HELPER_MAX_REPLY_BYTES,
+            )
+        except OSError as error:
+            raise ToolUnavailableError() from error
+        answered = False
+        try:
+            page_seconds = (request.script_time_ms + request.wait_ms) / 1_000
+            reply = await _await_reply(helper, payload, page_seconds=page_seconds)
+            answered = True
+        finally:
+            await _end_helper(helper, answered=answered)
+        return _rendered(reply)
+
+
+def _render_blocking(request: RenderInput, *, replies: _HelperReplies) -> RenderedContent:
+    """Inside the helper: the synchronous Playwright API behind the egress proxy."""
+    target = _egress_target(request)
+    try:
+        module = cast(_SyncPlaywrightApi, importlib.import_module("playwright.sync_api"))
+    except ModuleNotFoundError as error:
+        raise ToolUnavailableError() from error
+    try:
+        with _egress_proxy(target) as proxy_port, module.sync_playwright() as playwright:
+            browser = _launch(playwright, proxy_port, error_type=module.Error)
+            try:
+                rendered = _render_in_browser(
+                    browser, request, error_type=module.Error, navigating=replies.navigating
+                )
+                replies.rendered(rendered)
+                return rendered
+            finally:
+                browser.close()
+    except module.TimeoutError as error:
+        raise ToolTimeoutError() from error
+    except module.Error as error:
+        raise ToolRefusedError() from error
+'''
+
+[imports]
+stdlib = [
+  "from __future__ import annotations",
+  "import asyncio",
+  "import base64",
+  "import binascii",
+  "import contextlib",
+  "import importlib",
+  "import io",
+  "import ipaddress",
+  "import itertools",
+  "import json",
+  "import re",
+  "import selectors",
+  "import socket",
+  "import sys",
+  "import threading",
+  "import time",
+  "import unicodedata",
+  "from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence",
+  "from dataclasses import asdict, dataclass, field",
+  "from pathlib import Path",
+  "from typing import Annotated, Final, Literal, Protocol, Self, cast",
+  "from urllib.parse import quote, unquote, urlsplit",
+]
+third_party = [
+  "from fastapi import APIRouter, Depends, status",
+  "from pydantic import BaseModel, ConfigDict, Field",
+  "import idna  # the render adapter's UTS 46 host mapping, owned by infrastructure/browser/",
+]
+first_party = [
+  "from {worker_package}.api.dependencies import ControlRoute, provide_tool_service, verify_control_call",
+  "from {worker_package}.api.schemas.tool_schemas import ExtractRequest, ExtractResponse, OcrRequest, OcrResponse, RenderRequest, RenderResponse",
+  "from {worker_package}.application.errors import ToolError, ToolInputRejectedError, ToolRefusedError, ToolTimeoutError, ToolTooLargeError, ToolUnavailableError",
+  "from {worker_package}.application.models.tool_models import DocumentInput, ExtractedContent, ExtractedTable, OcrInput, OcrResult, RenderedContent, RenderInput",
+  "from {worker_package}.application.ports.document_extractor_port import DocumentExtractorPort",
+  "from {worker_package}.application.ports.ocr_port import OcrPort",
+  "from {worker_package}.application.ports.page_renderer_port import PageRendererPort",
+  "from {worker_package}.application.services.tool_service import ToolService",
+  "from {worker_package}.constants.tools import DOCUMENT_CONTENT_TYPES, IMAGE_CONTENT_TYPES, MAX_TOOL_ADDRESS_CHARS, MAX_TOOL_BASE64_CHARS, MAX_TOOL_DOCUMENT_BYTES, MAX_TOOL_FINAL_URL_CHARS, MAX_TOOL_OUTLINE_ITEMS, MAX_TOOL_PAGES, MAX_TOOL_SCRIPT_MS, MAX_TOOL_TABLE_CELLS, MAX_TOOL_TABLE_COLUMNS, MAX_TOOL_TABLE_ROWS, MAX_TOOL_TABLE_TEXT_CHARS, MAX_TOOL_TEXT_CHARS, MAX_TOOL_URL_CHARS, MAX_TOOL_WAIT_MS, RENDER_HELPER_EXIT_SECONDS, RENDER_HELPER_MAX_REPLY_BYTES, RENDER_HELPER_MAX_REQUEST_BYTES, RENDER_LAUNCH_TIMEOUT_SECONDS, RENDER_PROXY_CHUNK_BYTES, RENDER_PROXY_HEADER_TIMEOUT_SECONDS, RENDER_PROXY_MAX_HEADER_BYTES, RENDER_PROXY_POLL_SECONDS, RENDER_PROXY_RELAY_TIMEOUT_SECONDS, RENDER_PROXY_SHUTDOWN_SECONDS, TESSERACT_MAX_OUTPUT_BYTES, TESSERACT_TIMEOUT_SECONDS",
+  "from {worker_package}.constants.worker_contract import CONTROL_PATH_TOOL_EXTRACT, CONTROL_PATH_TOOL_OCR, CONTROL_PATH_TOOL_RENDER",
+  "from {worker_package}.infrastructure.config.settings import child_environment",
+  "from {worker_package}.infrastructure.ocr.constants import TESSERACT_ARGV",
+]
+
+[imports.rules]
+layer = "api imports application and the contract constants; application imports its own ports and models only; infrastructure imports application, its constants and one heavy library lazily"
+never = "no heavy library at module level, no httpx in a tool module, no api import from application or infrastructure, no model-provider import"
+egress_proxy = "the render adapter's egress proxy is standard library only: socket, selectors and threading, with re and time for its bounded request-head parse"
+host_mapping = "the render adapter maps a host with idna.uts46_remap (the UTS 46 IDNA mapping table, nontransitional, no STD3 rules), as WHATWG and the browser do, checks an xn-- label by decoding it and remapping the result unchanged, and reads a host ending in a number as WHATWG IPv4 with unicodedata and the standard library only; idna is the HTTP client's own dependency, declared in pyproject.toml and owned by infrastructure/browser/playwright_renderer.py alone"
+helper = "the render helper is this interpreter started with asyncio.create_subprocess_exec and a fixed argv; it speaks one ensure_ascii=False UTF-8 JSON line per message over its stdin and stdout, and its environment is infrastructure/config/settings.py child_environment() (the seven CHILD_ENV_NAMES, the one environment read beside Settings, configuration/env.toml) plus its own PYTHONPATH import root; its browser and the OCR CLI get child_environment() alone"
+cross_layer = "absolute imports from the {worker_package} package root"
+
+[forbidden]
+heavy_import = "a module-level `import playwright`, `import docling` or `from docling` outside the adapter's own lazy import call"
+provider_word = "a provider name in a port, a class, a constant, a log line or an error message"
+file_write = "a temporary file, an open(..., 'w') or a caller-controlled path"
+shell = "shell=True, a caller-controlled argv or an unbounded subprocess"
+download = "accept_downloads=True, a media/font request allowed, or a navigation to a URL other than the checked one"
+page_egress = "a rendered page left a non-HTTP network API, a worker, a new window or a payment request: a global of _DISABLE_BROWSER_APIS_SCRIPT kept (WebSocket, WebSocketStream, WebTransport, RTCPeerConnection, webkitRTCPeerConnection, Worker, SharedWorker, open, PaymentRequest), the init script registered before route_web_socket, the WebRTC UDP policy flag missing, or a WebSocket route handler that calls close() or connect_to_server()"
+browser_egress = "a Chromium launched around the egress proxy: any of the five _launch_args flags missing (--proxy-server on the per-render loopback port, --proxy-bypass-list=<-loopback>, --disable-quic, the WebRTC UDP policy flag, --host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1), a host or address written into a launch flag, a proxy left listening after its render, or a proxy connection left open after it"
+helper = "a render run in the worker process or one of its threads, a helper, a browser or an OCR CLI that inherits the worker's environment (a {PROJECT}_ key or a signing secret in it), a page evaluated without the supervisor's bound, or a helper left running past its bound, or after a cancelled render, instead of killed and reaped"
+unbounded_output = "a tool output read whole before its cap applies: OCR stdout captured to its end or stderr piped and kept, a page's text or outline transferred out of the browser uncapped, or every table of a document copied before the shared cell and text budget applies"
+proxy_egress = "an egress proxy that reaches anything but the checked upstream: a bind other than 127.0.0.1 port 0, an upstream taken from the request instead of (checked_address, or the URL's own IP literal, and the checked port), a DNS name resolved anywhere in the render, a refused request that opened an upstream socket, a CONNECT accepted on an http render or a plain request on an https render, a prefetch, prerender, Upgrade or chunked request forwarded, a hop-by-hop field or a field a Connection header names forwarded, a header value with a control byte accepted, a second request relayed on one connection, an answer dropped after the browser half-closed a complete request, or a request head read without its byte and time bounds"
+model = "any model call, summary or classification of extracted text (L-111)"
+status = "a status code built anywhere but main.py's exception handlers"
+
+[documentation]
+use_comment_structure = false
+module_docstring = "the eight stakeholder lines, then one sentence naming the capability and the port or route it owns"
+class_docstring = "one summary line, then Args for the constructor and a note on the port it satisfies"
+method_docstring = "one summary line, then Args, Returns and Raises where they apply"
+
+[examples]
+tool_constants_example = '''"""Bounds and media-type allow-lists for the worker's three server tools.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+MAX_TOOL_TEXT_CHARS: Final[int] = 20_000
+MAX_TOOL_DOCUMENT_BYTES: Final[int] = 10 * 1024 * 1024
+# A base64 field may run past the decoded cap, so an over-cap payload still reaches ToolService for
+# its 413. A control body is read within MAX_CONTROL_BODY_BYTES before it is parsed: the largest
+# base64 field plus room for the request's other fields and its JSON framing.
+MAX_TOOL_BASE64_CHARS: Final[int] = 2 * MAX_TOOL_DOCUMENT_BYTES
+MAX_CONTROL_BODY_BYTES: Final[int] = MAX_TOOL_BASE64_CHARS + 64 * 1024
+MAX_TOOL_PAGES: Final[int] = 50
+MAX_TOOL_WAIT_MS: Final[int] = 5_000
+MAX_TOOL_SCRIPT_MS: Final[int] = 5_000
+MAX_TOOL_URL_CHARS: Final[int] = 2_048
+MAX_TOOL_ADDRESS_CHARS: Final[int] = 64
+# A browser writes each URL character as at most four %XX escapes, so the final URL of a checked
+# URL is at most twelve times its length.
+MAX_TOOL_FINAL_URL_CHARS: Final[int] = 12 * MAX_TOOL_URL_CHARS
+MAX_TOOL_OUTLINE_ITEMS: Final[int] = 64
+MAX_TOOL_TABLE_ROWS: Final[int] = 200
+MAX_TOOL_TABLE_COLUMNS: Final[int] = 32
+# Every table of one extraction shares these two budgets, spent cell by cell in document order.
+MAX_TOOL_TABLE_CELLS: Final[int] = MAX_TOOL_TABLE_ROWS * MAX_TOOL_TABLE_COLUMNS
+MAX_TOOL_TABLE_TEXT_CHARS: Final[int] = 10 * MAX_TOOL_TEXT_CHARS
+TESSERACT_TIMEOUT_SECONDS: Final[float] = 15.0
+# UTF-8 writes a character in at most four bytes, so this much OCR output always holds the capped
+# text; the adapter reads and drops the rest.
+TESSERACT_MAX_OUTPUT_BYTES: Final[int] = 4 * MAX_TOOL_TEXT_CHARS
+# The render egress proxy reads one request head per browser connection, bounded in bytes and
+# by the script bound; no connection then idles past the longest render (script plus wait).
+RENDER_PROXY_MAX_HEADER_BYTES: Final[int] = 64 * 1024
+RENDER_PROXY_CHUNK_BYTES: Final[int] = 64 * 1024
+RENDER_PROXY_HEADER_TIMEOUT_SECONDS: Final[float] = MAX_TOOL_SCRIPT_MS / 1_000
+RENDER_PROXY_RELAY_TIMEOUT_SECONDS: Final[float] = (MAX_TOOL_SCRIPT_MS + MAX_TOOL_WAIT_MS) / 1_000
+# How often the proxy's accept loop checks for its shutdown, so a finished render is not held up.
+RENDER_PROXY_POLL_SECONDS: Final[float] = 0.01
+# How long a finished render's proxy waits for its open connections to end once it has shut their
+# sockets; a connection still running after it sends nothing more upstream.
+RENDER_PROXY_SHUTDOWN_SECONDS: Final[float] = 1.0
+# The render helper process: its browser's launch bound (the page clock starts after it) and its
+# bound to exit once it has answered.
+RENDER_LAUNCH_TIMEOUT_SECONDS: Final[float] = 15.0
+RENDER_HELPER_EXIT_SECONDS: Final[float] = 5.0
+# The largest request and answer the helper exchanges with the worker, each one line of
+# ensure_ascii=False UTF-8 JSON: a character takes at most six bytes there (the \u escape of a
+# control character or a lone surrogate; any other character at most four), and keys, quotes and
+# separators at most
+# RENDER_HELPER_FRAMING_BYTES. A request is the checked URL and address; an answer is the final URL,
+# the capped title and text, and the capped outline.
+RENDER_HELPER_JSON_BYTES_PER_CHAR: Final[int] = 6
+RENDER_HELPER_FRAMING_BYTES: Final[int] = 4 * 1024
+RENDER_HELPER_MAX_REQUEST_BYTES: Final[int] = (
+    RENDER_HELPER_JSON_BYTES_PER_CHAR * (MAX_TOOL_URL_CHARS + MAX_TOOL_ADDRESS_CHARS)
+    + RENDER_HELPER_FRAMING_BYTES
+)
+RENDER_HELPER_MAX_REPLY_BYTES: Final[int] = (
+    RENDER_HELPER_JSON_BYTES_PER_CHAR
+    * (MAX_TOOL_FINAL_URL_CHARS + MAX_TOOL_TEXT_CHARS * (MAX_TOOL_OUTLINE_ITEMS + 2))
+    + RENDER_HELPER_FRAMING_BYTES
+)
+
+DOCUMENT_CONTENT_TYPES: Final[frozenset[str]] = frozenset(
+    {"application/pdf", "text/html", "text/plain"}
+)
+IMAGE_CONTENT_TYPES: Final[frozenset[str]] = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
+'''
+
+ocr_constants_example = '''"""Fixed CLI arguments for the worker's OCR subprocess adapter.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+TESSERACT_ARGV: Final[tuple[str, ...]] = ("tesseract", "stdin", "stdout")
+'''
+
+tool_schemas_example = '''"""Wire schemas for the worker's three server-tool control routes.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Final, Self
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from {worker_package}.application.models.tool_models import (
+    ExtractedContent,
+    ExtractedTable,
+    OcrResult,
+    RenderedContent,
+)
+from {worker_package}.constants.tools import (
+    MAX_TOOL_ADDRESS_CHARS,
+    MAX_TOOL_BASE64_CHARS,
+    MAX_TOOL_PAGES,
+    MAX_TOOL_SCRIPT_MS,
+    MAX_TOOL_URL_CHARS,
+)
+
+_TOOL_MODEL_CONFIG: Final[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+# A lone surrogate has no UTF-8 form, so no JSON answer can carry it: every public text field
+# writes it as U+FFFD, the replacement character, before the answer is serialized.
+_LONE_SURROGATE: Final[re.Pattern[str]] = re.compile("[\ud800-\udfff]")
+_REPLACEMENT_CHARACTER: Final[str] = "\ufffd"
+
+
+def _public_text(text: str) -> str:
+    """Returns the text with each lone surrogate written as U+FFFD, so it encodes as UTF-8."""
+    return _LONE_SURROGATE.sub(_REPLACEMENT_CHARACTER, text)
+
+
+class RenderRequest(BaseModel):
+    """Checked URL and bounds for one headless browser render.
+
+    Attributes:
+        url: The backend-checked HTTP(S) URL to render.
+        wait_ms: Post-load settle wait in milliseconds, bounded by ToolService.
+        script_time_ms: Navigation and script deadline in milliseconds, bounded by ToolService.
+        checked_address: The backend-checked IP address the render is pinned to, required for a
+            DNS host (only an IP-literal URL may omit it); validated and never logged.
+    """
+
+    model_config = _TOOL_MODEL_CONFIG
+
+    url: str = Field(
+        min_length=8, max_length=MAX_TOOL_URL_CHARS, description="Backend-checked HTTP(S) URL."
+    )
+    wait_ms: int = Field(default=0, ge=0, description="Post-load settle wait in milliseconds.")
+    script_time_ms: int = Field(
+        default=MAX_TOOL_SCRIPT_MS,
+        ge=1,
+        description="Navigation and script time bound in milliseconds.",
+    )
+    checked_address: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_TOOL_ADDRESS_CHARS,
+        description="Backend-checked IP the render is pinned to; required for a DNS host.",
+    )
+
+
+class RenderResponse(BaseModel):
+    """Bounded text, title and heading outline returned by a render call.
+
+    Attributes:
+        final_url: The final page URL after loading.
+        title: The bounded document title.
+        text: The bounded rendered body text.
+        outline: The bounded heading outline.
+    """
+
+    model_config = _TOOL_MODEL_CONFIG
+
+    final_url: str
+    title: str
+    text: str
+    outline: tuple[str, ...]
+
+    @classmethod
+    def from_result(cls, result: RenderedContent) -> Self:
+        """Converts an application render result to its wire response.
+
+        Args:
+            result: The bounded RenderedContent from ToolService.
+
+        Returns:
+            The frozen wire response model.
+        """
+        return cls(
+            final_url=_public_text(result.final_url),
+            title=_public_text(result.title),
+            text=_public_text(result.text),
+            outline=tuple(_public_text(item) for item in result.outline),
+        )
+
+
+class ExtractRequest(BaseModel):
+    """Typed document or image payload for server-side extraction.
+
+    Attributes:
+        content_type: Declared media type (document or image allow-list).
+        content_base64: Standard base64 payload bytes.
+        max_pages: Requested page cap, enforced by ToolService.
+    """
+
+    model_config = _TOOL_MODEL_CONFIG
+
+    content_type: str = Field(min_length=3, max_length=128, description="Declared MIME type.")
+    content_base64: str = Field(
+        min_length=1,
+        max_length=MAX_TOOL_BASE64_CHARS,
+        description="Standard base64-encoded document or image bytes.",
+    )
+    max_pages: int = Field(
+        default=MAX_TOOL_PAGES,
+        ge=1,
+        description="Maximum pages to extract.",
+    )
+
+
+class ExtractedTableResponse(BaseModel):
+    """One bounded table grid serialized inside ExtractResponse.
+
+    Attributes:
+        rows: Bounded row/column cell grid.
+    """
+
+    model_config = _TOOL_MODEL_CONFIG
+
+    rows: tuple[tuple[str, ...], ...]
+
+    @classmethod
+    def from_table(cls, table: ExtractedTable) -> Self:
+        """Converts one application table to its wire model.
+
+        Args:
+            table: The bounded ExtractedTable from ToolService.
+
+        Returns:
+            The frozen wire table model.
+        """
+        return cls(rows=tuple(tuple(_public_text(cell) for cell in row) for row in table.rows))
+
+
+class ExtractResponse(BaseModel):
+    """Bounded text, tables and page count returned by document extraction.
+
+    Attributes:
+        text: Extracted bounded markdown or text.
+        tables: Extracted bounded table grids.
+        pages: Reported page count within the cap.
+    """
+
+    model_config = _TOOL_MODEL_CONFIG
+
+    text: str
+    tables: tuple[ExtractedTableResponse, ...]
+    pages: int = Field(ge=1)
+
+    @classmethod
+    def from_result(cls, result: ExtractedContent) -> Self:
+        """Converts an application extraction result to its wire response.
+
+        Args:
+            result: The bounded ExtractedContent from ToolService.
+
+        Returns:
+            The frozen wire response model.
+        """
+        return cls(
+            text=_public_text(result.text),
+            tables=tuple(ExtractedTableResponse.from_table(table) for table in result.tables),
+            pages=result.pages,
+        )
+
+
+class OcrRequest(BaseModel):
+    """Typed image payload for server-side OCR.
+
+    Attributes:
+        content_type: Declared image media type.
+        content_base64: Standard base64 image bytes.
+    """
+
+    model_config = _TOOL_MODEL_CONFIG
+
+    content_type: str = Field(min_length=3, max_length=128, description="Declared image MIME type.")
+    content_base64: str = Field(
+        min_length=1,
+        max_length=MAX_TOOL_BASE64_CHARS,
+        description="Standard base64-encoded image bytes.",
+    )
+
+
+class OcrResponse(BaseModel):
+    """Bounded text recognized from an image.
+
+    Attributes:
+        text: Bounded OCR output text.
+    """
+
+    model_config = _TOOL_MODEL_CONFIG
+
+    text: str
+
+    @classmethod
+    def from_result(cls, result: OcrResult) -> Self:
+        """Converts an application OCR result to its wire response.
+
+        Args:
+            result: The bounded OcrResult from ToolService.
+
+        Returns:
+            The frozen wire response model.
+        """
+        return cls(text=_public_text(result.text))
+'''
+
+tool_routes_example = '''"""Control routes for the worker's three server tools: render, extract and OCR.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120, L-121
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Final
+
+from fastapi import APIRouter, Depends, status
+
+from {worker_package}.api.dependencies import (
+    ControlRoute,
+    provide_tool_service,
+    verify_control_call,
+)
+from {worker_package}.api.schemas.tool_schemas import (
+    ExtractRequest,
+    ExtractResponse,
+    OcrRequest,
+    OcrResponse,
+    RenderRequest,
+    RenderResponse,
+)
+from {worker_package}.application.services.tool_service import ToolService
+from {worker_package}.constants.worker_contract import (
+    CONTROL_PATH_TOOL_EXTRACT,
+    CONTROL_PATH_TOOL_OCR,
+    CONTROL_PATH_TOOL_RENDER,
+)
+
+router: Final[APIRouter] = APIRouter(
+    tags=["server-tools"],
+    dependencies=[Depends(verify_control_call)],
+    route_class=ControlRoute,
+)
+
+ToolServiceDep = Annotated[ToolService, Depends(provide_tool_service)]
+
+
+@router.post(
+    CONTROL_PATH_TOOL_RENDER,
+    status_code=status.HTTP_200_OK,
+    response_model=RenderResponse,
+    summary="Renders one checked URL in headless Chromium",
+)
+async def render_page(payload: RenderRequest, service: ToolServiceDep) -> RenderResponse:
+    """Renders one page the backend already checked.
+
+    Args:
+        payload: The checked URL and the render bounds.
+        service: The server-tool service, injected by the app factory.
+
+    Returns:
+        The bounded text, title and outline.
+    """
+    result = await service.render(
+        url=payload.url,
+        wait_ms=payload.wait_ms,
+        script_time_ms=payload.script_time_ms,
+        checked_address=payload.checked_address,
+    )
+    return RenderResponse.from_result(result)
+
+
+@router.post(
+    CONTROL_PATH_TOOL_EXTRACT,
+    status_code=status.HTTP_200_OK,
+    response_model=ExtractResponse,
+    summary="Extracts text and tables from one typed document",
+)
+async def extract_document(payload: ExtractRequest, service: ToolServiceDep) -> ExtractResponse:
+    """Extracts bounded text and tables from one typed document or image.
+
+    Args:
+        payload: The media type, base64 payload and page cap.
+        service: The server-tool service, injected by the app factory.
+
+    Returns:
+        The bounded text, table grids and page count.
+    """
+    result = await service.extract(
+        content_type=payload.content_type,
+        content_base64=payload.content_base64,
+        max_pages=payload.max_pages,
+    )
+    return ExtractResponse.from_result(result)
+
+
+@router.post(
+    CONTROL_PATH_TOOL_OCR,
+    status_code=status.HTTP_200_OK,
+    response_model=OcrResponse,
+    summary="Recognizes text from one bounded image",
+)
+async def recognize_image(payload: OcrRequest, service: ToolServiceDep) -> OcrResponse:
+    """Recognizes bounded text from one typed image payload.
+
+    Args:
+        payload: The image media type and base64 bytes.
+        service: The server-tool service, injected by the app factory.
+
+    Returns:
+        The bounded recognized text.
+    """
+    result = await service.ocr(
+        content_type=payload.content_type,
+        content_base64=payload.content_base64,
+    )
+    return OcrResponse.from_result(result)
+'''
+
+tool_models_example = '''"""Frozen dataclasses exchanged across the server-tool ports.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class RenderInput:
+    """Checked URL, bounds and pinned address for one render; an IP-literal URL may omit it."""
+
+    url: str
+    wait_ms: int
+    script_time_ms: int
+    checked_address: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedContent:
+    """Bounded text, title and outline returned by a page renderer."""
+
+    final_url: str
+    title: str
+    text: str
+    outline: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentInput:
+    """Typed document bytes and page bound for extraction."""
+
+    content_type: str
+    data: bytes
+    max_pages: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedTable:
+    """One bounded table grid extracted from a document."""
+
+    rows: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedContent:
+    """Bounded text, tables and page count returned by document extraction."""
+
+    text: str
+    tables: tuple[ExtractedTable, ...]
+    pages: int
+
+
+@dataclass(frozen=True, slots=True)
+class OcrInput:
+    """Typed image bytes passed to the OCR port."""
+
+    content_type: str
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class OcrResult:
+    """Bounded recognized text returned by OCR."""
+
+    text: str
+'''
+
+page_renderer_port_example = '''"""The render capability: one checked URL in, bounded text, title and outline out.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from {worker_package}.application.models.tool_models import RenderedContent, RenderInput
+
+
+class PageRendererPort(Protocol):
+    """Renders one checked URL in headless Chromium."""
+
+    async def render(self, request: RenderInput) -> RenderedContent:
+        """Render one checked URL and return bounded text, title and outline."""
+        ...
+'''
+
+document_extractor_port_example = '''"""The extraction capability: one typed document in, bounded text, tables and pages out.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from {worker_package}.application.models.tool_models import DocumentInput, ExtractedContent
+
+
+class DocumentExtractorPort(Protocol):
+    """Extracts bounded text, tables and page count from one typed document."""
+
+    async def extract(self, document: DocumentInput) -> ExtractedContent:
+        """Extract text and tables from one bounded document."""
+        ...
+'''
+
+ocr_port_example = '''"""The OCR capability: one typed image in, bounded recognized text out.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from {worker_package}.application.models.tool_models import OcrInput, OcrResult
+
+
+class OcrPort(Protocol):
+    """Recognizes text from one bounded image."""
+
+    async def recognize(self, image: OcrInput) -> OcrResult:
+        """Recognize text from one image payload."""
+        ...
+'''
+
+tool_service_example = '''"""Orchestrates validation, caps and port dispatch for render, extract and OCR.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import ipaddress
+import itertools
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Final
+from urllib.parse import urlsplit
+
+from {worker_package}.application.errors import (
+    ToolInputRejectedError,
+    ToolRefusedError,
+    ToolTooLargeError,
+)
+from {worker_package}.application.models.tool_models import (
+    DocumentInput,
+    ExtractedContent,
+    ExtractedTable,
+    OcrInput,
+    OcrResult,
+    RenderedContent,
+    RenderInput,
+)
+from {worker_package}.application.ports.document_extractor_port import DocumentExtractorPort
+from {worker_package}.application.ports.ocr_port import OcrPort
+from {worker_package}.application.ports.page_renderer_port import PageRendererPort
+from {worker_package}.constants.tools import (
+    DOCUMENT_CONTENT_TYPES,
+    IMAGE_CONTENT_TYPES,
+    MAX_TOOL_DOCUMENT_BYTES,
+    MAX_TOOL_FINAL_URL_CHARS,
+    MAX_TOOL_OUTLINE_ITEMS,
+    MAX_TOOL_PAGES,
+    MAX_TOOL_SCRIPT_MS,
+    MAX_TOOL_TABLE_CELLS,
+    MAX_TOOL_TABLE_COLUMNS,
+    MAX_TOOL_TABLE_ROWS,
+    MAX_TOOL_TABLE_TEXT_CHARS,
+    MAX_TOOL_TEXT_CHARS,
+    MAX_TOOL_WAIT_MS,
+)
+
+_ALLOWED_RENDER_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
+# ZERO WIDTH NON-JOINER and ZERO WIDTH JOINER: format characters a valid IDNA host may hold.
+_HOST_JOINERS: Final[frozenset[str]] = frozenset({"\u200c", "\u200d"})
+
+
+def _media_type(content_type: str) -> str:
+    """Returns the normalized MIME type without parameters."""
+    return content_type.split(";", 1)[0].strip().lower()
+
+
+def _decode_base64(content_base64: str) -> bytes:
+    """Strictly decodes standard base64 bytes or raises ToolInputRejectedError."""
+    try:
+        return base64.b64decode(content_base64, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ToolInputRejectedError() from error
+
+
+def _validate_render_url(url: str) -> None:
+    """Refuses any render URL outside http/https, with malformed IPv6/port or without a host.
+
+    Whitespace and every other character str.isprintable refuses are refused anywhere in the URL,
+    save IDNA's two joiners inside the hostname: there the renderer holds each to the ContextJ
+    rule at its own position, so a valid Unicode host renders as its Punycode form does.
+    """
+    if any(char.isspace() or not (char.isprintable() or char in _HOST_JOINERS) for char in url):
+        raise ToolInputRejectedError()
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError as error:
+        raise ToolInputRejectedError() from error
+    if parts.scheme not in _ALLOWED_RENDER_SCHEMES or not parts.hostname:
+        raise ToolInputRejectedError()
+    if sum(char in _HOST_JOINERS for char in url) != sum(
+        char in _HOST_JOINERS for char in parts.hostname
+    ):
+        raise ToolInputRejectedError()
+
+
+def _validate_checked_address(checked_address: str | None) -> str | None:
+    """Validates an optional backend-checked IP literal or raises ToolInputRejectedError."""
+    if checked_address is None:
+        return None
+    try:
+        return str(ipaddress.ip_address(checked_address))
+    except ValueError as error:
+        raise ToolInputRejectedError() from error
+
+
+def _cap_text(text: str) -> str:
+    """Bounds one text output to MAX_TOOL_TEXT_CHARS."""
+    return text[:MAX_TOOL_TEXT_CHARS]
+
+
+def _cap_outline(outline: tuple[str, ...]) -> tuple[str, ...]:
+    """Bounds heading outline count and item length."""
+    return tuple(item[:MAX_TOOL_TEXT_CHARS] for item in outline[:MAX_TOOL_OUTLINE_ITEMS])
+
+
+@dataclass(slots=True)
+class _TableBudget:
+    """What is left of one extraction's shared table budgets: cells and characters."""
+
+    cells: int = MAX_TOOL_TABLE_CELLS
+    chars: int = MAX_TOOL_TABLE_TEXT_CHARS
+
+    @property
+    def spent(self) -> bool:
+        """Returns True once either budget is used up."""
+        return self.cells <= 0 or self.chars <= 0
+
+    def take(self, row: Sequence[str]) -> tuple[str, ...]:
+        """Takes the row's capped cells, in order, while the budgets still cover them."""
+        kept: list[str] = []
+        for cell in row[:MAX_TOOL_TABLE_COLUMNS]:
+            if self.spent:
+                break
+            text = cell[: min(MAX_TOOL_TEXT_CHARS, self.chars)]
+            self.cells -= 1
+            self.chars -= len(text)
+            kept.append(text)
+        return tuple(kept)
+
+
+def _cap_tables(tables: Sequence[ExtractedTable]) -> tuple[ExtractedTable, ...]:
+    """Bounds each table to its row and column caps and all of them to one shared budget.
+
+    The budgets are spent cell by cell in document order: the row where one runs out is the last
+    one kept, and every later row and table is dropped. A row with no cell and a table with no
+    row left are dropped too, so nothing passes without spending the budget.
+    """
+    budget = _TableBudget()
+    capped: list[ExtractedTable] = []
+    for table in tables:
+        if budget.spent:
+            break
+        rows = itertools.takewhile(lambda _row: not budget.spent, table.rows[:MAX_TOOL_TABLE_ROWS])
+        kept = tuple(cells for cells in map(budget.take, rows) if cells)
+        if kept:
+            capped.append(ExtractedTable(rows=kept))
+    return tuple(capped)
+
+
+class ToolService:
+    """The server tools' one orchestration surface.
+
+    Args:
+        renderer: The page-rendering capability backing the render route.
+        extractor: The document-extraction capability backing document inputs.
+        ocr: The OCR capability backing image inputs and the OCR route.
+    """
+
+    def __init__(
+        self,
+        *,
+        renderer: PageRendererPort,
+        extractor: DocumentExtractorPort,
+        ocr: OcrPort,
+    ) -> None:
+        self._renderer = renderer
+        self._extractor = extractor
+        self._ocr = ocr
+
+    async def render(
+        self,
+        *,
+        url: str,
+        wait_ms: int,
+        script_time_ms: int,
+        checked_address: str | None = None,
+    ) -> RenderedContent:
+        """Validates URL scheme and time bounds, renders one checked URL and caps outputs.
+
+        Args:
+            url: The backend-checked HTTP(S) URL.
+            wait_ms: Post-load wait in milliseconds, bounded by MAX_TOOL_WAIT_MS.
+            script_time_ms: Navigation/script timeout in milliseconds, bounded by
+                MAX_TOOL_SCRIPT_MS.
+            checked_address: The backend-checked IP address the render is pinned to; a DNS
+                host without one is refused by the renderer before it starts. Never logged.
+
+        Returns:
+            Bounded RenderedContent with capped title, text and outline.
+
+        Raises:
+            ToolInputRejectedError: The URL scheme or time bounds are outside the contract.
+            ToolRefusedError: The renderer answered a final URL past MAX_TOOL_FINAL_URL_CHARS.
+        """
+        _validate_render_url(url)
+        normalized_address = _validate_checked_address(checked_address)
+        if not 0 <= wait_ms <= MAX_TOOL_WAIT_MS:
+            raise ToolInputRejectedError()
+        if not 1 <= script_time_ms <= MAX_TOOL_SCRIPT_MS:
+            raise ToolInputRejectedError()
+        rendered = await self._renderer.render(
+            RenderInput(
+                url=url,
+                wait_ms=wait_ms,
+                script_time_ms=script_time_ms,
+                checked_address=normalized_address,
+            )
+        )
+        # The final URL is answered as the renderer read it, so one past its bound is refused
+        # rather than cut: a cut URL would name a page that was never rendered.
+        if len(rendered.final_url) > MAX_TOOL_FINAL_URL_CHARS:
+            raise ToolRefusedError()
+        return RenderedContent(
+            final_url=rendered.final_url,
+            title=_cap_text(rendered.title),
+            text=_cap_text(rendered.text),
+            outline=_cap_outline(rendered.outline),
+        )
+
+    async def extract(
+        self, *, content_type: str, content_base64: str, max_pages: int
+    ) -> ExtractedContent:
+        """Validates one typed document or image, dispatches to its port and bounds outputs.
+
+        Args:
+            content_type: Declared MIME type (admitted document or image type).
+            content_base64: Standard base64 payload bytes.
+            max_pages: Requested page bound, up to MAX_TOOL_PAGES.
+
+        Returns:
+            Bounded ExtractedContent with capped text, tables and page count.
+
+        Raises:
+            ToolInputRejectedError: Unsupported media type, invalid base64 or invalid max_pages.
+            ToolTooLargeError: Decoded bytes exceed MAX_TOOL_DOCUMENT_BYTES or pages exceed cap.
+        """
+        media_type = _media_type(content_type)
+        if not 1 <= max_pages <= MAX_TOOL_PAGES:
+            raise ToolInputRejectedError()
+        data = _decode_base64(content_base64)
+        if len(data) > MAX_TOOL_DOCUMENT_BYTES:
+            raise ToolTooLargeError()
+        if media_type in IMAGE_CONTENT_TYPES:
+            recognized = await self._ocr.recognize(OcrInput(content_type=media_type, data=data))
+            return ExtractedContent(text=_cap_text(recognized.text), tables=(), pages=1)
+        if media_type not in DOCUMENT_CONTENT_TYPES:
+            raise ToolInputRejectedError()
+        extracted = await self._extractor.extract(
+            DocumentInput(content_type=media_type, data=data, max_pages=max_pages)
+        )
+        if extracted.pages > max_pages or extracted.pages > MAX_TOOL_PAGES:
+            raise ToolTooLargeError()
+        return ExtractedContent(
+            text=_cap_text(extracted.text),
+            tables=_cap_tables(extracted.tables),
+            pages=max(extracted.pages, 1),
+        )
+
+    async def ocr(self, *, content_type: str, content_base64: str) -> OcrResult:
+        """Validates one typed image payload, runs OCR and caps the recognized text.
+
+        Args:
+            content_type: Declared image MIME type from IMAGE_CONTENT_TYPES.
+            content_base64: Standard base64 image bytes.
+
+        Returns:
+            Bounded OcrResult with text capped at MAX_TOOL_TEXT_CHARS.
+
+        Raises:
+            ToolInputRejectedError: Unsupported image media type or invalid base64.
+            ToolTooLargeError: Decoded image bytes exceed MAX_TOOL_DOCUMENT_BYTES.
+        """
+        media_type = _media_type(content_type)
+        if media_type not in IMAGE_CONTENT_TYPES:
+            raise ToolInputRejectedError()
+        data = _decode_base64(content_base64)
+        if len(data) > MAX_TOOL_DOCUMENT_BYTES:
+            raise ToolTooLargeError()
+        recognized = await self._ocr.recognize(OcrInput(content_type=media_type, data=data))
+        return OcrResult(text=_cap_text(recognized.text))
+'''
+
+playwright_renderer_example = '''"""The render adapter: a supervised helper process renders one checked URL behind its egress proxy.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib
+import ipaddress
+import json
+import re
+import selectors
+import socket
+import sys
+import threading
+import time
+import unicodedata
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Final, Literal, Protocol, cast
+from urllib.parse import quote, unquote, urlsplit
+
+import idna
+
+from {worker_package}.application.errors import (
+    ToolError,
+    ToolInputRejectedError,
+    ToolRefusedError,
+    ToolTimeoutError,
+    ToolUnavailableError,
+)
+from {worker_package}.application.models.tool_models import RenderedContent, RenderInput
+from {worker_package}.constants.tools import (
+    MAX_TOOL_OUTLINE_ITEMS,
+    MAX_TOOL_TEXT_CHARS,
+    RENDER_HELPER_EXIT_SECONDS,
+    RENDER_HELPER_MAX_REPLY_BYTES,
+    RENDER_HELPER_MAX_REQUEST_BYTES,
+    RENDER_LAUNCH_TIMEOUT_SECONDS,
+    RENDER_PROXY_CHUNK_BYTES,
+    RENDER_PROXY_HEADER_TIMEOUT_SECONDS,
+    RENDER_PROXY_MAX_HEADER_BYTES,
+    RENDER_PROXY_POLL_SECONDS,
+    RENDER_PROXY_RELAY_TIMEOUT_SECONDS,
+    RENDER_PROXY_SHUTDOWN_SECONDS,
+)
+from {worker_package}.infrastructure.config.settings import child_environment
+
+_HTTP_SCHEME: Final[str] = "http"
+_HTTPS_SCHEME: Final[str] = "https"
+_DEFAULT_PORTS: Final[dict[str, int]] = {_HTTP_SCHEME: 80, _HTTPS_SCHEME: 443}
+_ALLOWED_RENDER_SCHEMES: Final[frozenset[str]] = frozenset(_DEFAULT_PORTS)
+# A browser writes a host as WHATWG does: percent-decoded, mapped by UTS 46 nontransitional
+# processing (the IDNA mapping table: a deviation such as U+00DF stays a letter, lowercase Cherokee
+# maps to uppercase, every ideographic full stop to a dot), normalized to NFC and written in ASCII
+# label by label, with no DNS length verified, so an empty or a long label is kept. An xn-- label
+# is kept only when its Punycode decodes to a label UTS 46 accepts, and no label may start with a
+# combining mark. In a Bidi domain name, one with a right-to-left or Arabic-number character in any
+# label, every label, decoded xn-- ones included, must satisfy the Bidi Rule (RFC 5893). A joiner
+# (U+200C or U+200D) is kept only where IDNA's ContextJ rule (RFC 5892) allows it, as UTS 46
+# CheckJoiners does: after a virama, or a U+200C between letters that join across it. A host with
+# a joiner anywhere else is refused, and so is one holding a WHATWG forbidden domain code point.
+_ASCII: Final[str] = "ascii"
+_PUNYCODE: Final[str] = "punycode"
+_ACE_PREFIX: Final[str] = "xn--"
+_MARK_CATEGORY: Final[str] = "M"
+_RTL_BIDI_CLASSES: Final[frozenset[str]] = frozenset({"R", "AL", "AN"})
+_LABEL_REFUSAL: Final[str] = "a host label is not a valid IDNA label"
+_JOINERS: Final[frozenset[str]] = frozenset({"\u200c", "\u200d"})
+_FORBIDDEN_DOMAIN_CHARS: Final[frozenset[str]] = frozenset(
+    [*map(chr, range(0x21)), *"#%/:<>?@[\\]^|\x7f"]
+)
+# A host whose last label is a number is IPv4 to a browser (WHATWG's ends-in-a-number check): up to
+# four parts, each decimal, 0x hexadecimal or 0-led octal, the last filling the bits left, written
+# back as a dotted quad, so 0x7f.1 and 127.0.0.1. are the host 127.0.0.1.
+_HEX_PREFIX: Final[str] = "0x"
+_OCTAL_PREFIX: Final[str] = "0"
+_IPV4_DIGITS: Final[Mapping[int, frozenset[str]]] = {
+    8: frozenset("01234567"),
+    10: frozenset("0123456789"),
+    16: frozenset("0123456789abcdef"),
+}
+_IPV4_BITS: Final[int] = 32
+_IPV4_PART_BITS: Final[int] = 8
+_IPV4_MAX_PARTS: Final[int] = _IPV4_BITS // _IPV4_PART_BITS
+# A browser also drops dot segments, %2e forms included.
+_SINGLE_DOT_SEGMENTS: Final[frozenset[str]] = frozenset({".", "%2e"})
+_DOUBLE_DOT_SEGMENTS: Final[frozenset[str]] = frozenset({"..", ".%2e", "%2e.", "%2e%2e"})
+# The printable characters a browser percent-encodes in each part (the WHATWG encode sets);
+# every non-ASCII character is encoded as UTF-8 too.
+_PATH_ESCAPES: Final[frozenset[str]] = frozenset('"<>^`{}')
+_QUERY_ESCAPES: Final[frozenset[str]] = frozenset("\"'<>")
+_FRAGMENT_ESCAPES: Final[frozenset[str]] = frozenset('"<>`')
+_AUTO_ATTACH_PARAMS: Final[Mapping[str, object]] = dict.fromkeys(
+    ("autoAttach", "waitForDebuggerOnStart", "flatten"),
+    True,
+)
+_BLOCKED_RESOURCE_TYPES: Final[frozenset[str]] = frozenset({"font", "image", "media"})
+# Full headless Chromium attaches its own top-chrome UI targets; web content cannot open one.
+_BROWSER_UI_TARGET_TYPE: Final[str] = "browser_ui"
+# Registered after route_web_socket: Playwright's route installs its own WebSocket global, and an
+# init script registered before it would leave that global in place.
+_DISABLE_BROWSER_APIS_SCRIPT: Final[str] = (
+    "delete globalThis.WebSocket;"
+    " delete globalThis.WebSocketStream;"
+    " delete globalThis.WebTransport;"
+    " delete globalThis.RTCPeerConnection;"
+    " delete globalThis.webkitRTCPeerConnection;"
+    " delete globalThis.Worker;"
+    " delete globalThis.SharedWorker;"
+    " delete globalThis.open;"
+    " delete globalThis.PaymentRequest;"
+)
+_FETCH_ENABLE_PARAMS: Final[Mapping[str, object]] = {
+    "patterns": [
+        {"urlPattern": "*", "requestStage": "Request"},
+        {"urlPattern": "*", "requestStage": "Response"},
+    ],
+}
+_MAX_CONTEXT_PAGES: Final[int] = 1
+_REDIRECT_STATUS_MIN: Final[int] = 300
+_REDIRECT_STATUS_MAX: Final[int] = 400
+# The page's content is read in an isolated world of its main frame, whose builtins no page script
+# can replace: the caps run there, so only the capped title, body text and outline reach the
+# helper. Array.from walks code points, so no cut splits a character.
+_CONTENT_WORLD: Final[str] = "render-content"
+_CONTENT_SCRIPT: Final[str] = (
+    "(textChars, outlineItems) => {"
+    " const cap = (value) =>"
+    " Array.from(String(value).slice(0, 2 * textChars)).slice(0, textChars).join('');"
+    " const outline = [];"
+    " for (const heading of document.querySelectorAll('h1,h2,h3')) {"
+    "  if (outline.length >= outlineItems) break;"
+    "  const item = cap(String(heading.innerText ?? '').trim());"
+    "  if (item) outline.push(item);"
+    " }"
+    " const body = document.body ? document.body.innerText : '';"
+    " return {title: cap(document.title), text: cap(body), outline};"
+    "}"
+)
+_CONTENT_EXPRESSION: Final[str] = (
+    f"({_CONTENT_SCRIPT})({MAX_TOOL_TEXT_CHARS}, {MAX_TOOL_OUTLINE_ITEMS})"
+)
+_CONTENT_FIELDS: Final[tuple[str, str, str]] = ("title", "text", "outline")
+# The evaluation answers its value as a JSON copy, never a handle into the page.
+_EVALUATE_PARAMS: Final[Mapping[str, object]] = dict.fromkeys(("returnByValue",), True)
+# The per-render egress proxy listens on this loopback literal and on nothing else.
+_PROXY_BIND_HOST: Final[str] = "127.0.0.1"
+# Port 0 asks the kernel for an unused ephemeral port, so no two renders share a proxy.
+_PROXY_EPHEMERAL_PORT: Final[int] = 0
+# Every proxy thread carries this name, so a test can prove none outlives its render.
+_PROXY_THREAD_NAME: Final[str] = "render-egress-proxy"
+# Chromium sends loopback and link-local targets direct unless its implicit bypass is subtracted.
+_PROXY_BYPASS_ARG: Final[str] = "--proxy-bypass-list=<-loopback>"
+# Defense in depth: QUIC is UDP, which no HTTP proxy carries.
+_DISABLE_QUIC_ARG: Final[str] = "--disable-quic"
+# Defense in depth only: the headless shell honours this switch, but full Chromium still sends
+# STUN datagrams with it, so the init script is what takes RTCPeerConnection away from the page.
+_WEBRTC_UDP_POLICY_ARG: Final[str] = "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+# The browser may resolve the proxy literal only, so a connection made around the proxy fails.
+_HOST_RESOLVER_ARG: Final[str] = (
+    f"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {_PROXY_BIND_HOST}"
+)
+_CONNECT_METHOD: Final[str] = "CONNECT"
+_CONNECTION_HEADER: Final[str] = "connection"
+_CONTENT_LENGTH_HEADER: Final[str] = "content-length"
+_CONTENT_LENGTH_VALUE: Final[re.Pattern[str]] = re.compile(r"[0-9]{1,18}")
+_FORWARDED_CLOSE_LINE: Final[str] = "Connection: close"
+_FORWARDED_HOST_NAME: Final[str] = "Host"
+_FORWARDED_LENGTH_NAME: Final[str] = "Content-Length"
+_FORWARDED_VERSION: Final[str] = "HTTP/1.1"
+_HEAD_ENCODING: Final[str] = "latin-1"
+_HEAD_LINE_END: Final[str] = "\r\n"
+_HEAD_TERMINATOR: Final[bytes] = b"\r\n\r\n"
+_HTTP_TCHARS: Final[str] = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+# A field value is HTAB, SP, VCHAR or obs-text only; any other control byte refuses the request.
+_HEADER_LINE: Final[re.Pattern[str]] = re.compile(rf"({_HTTP_TCHARS}):([\t\x20-\x7e\x80-\xff]*)")
+_CONNECTION_OPTION: Final[re.Pattern[str]] = re.compile(_HTTP_TCHARS)
+# HTTP's optional whitespace is SP and HTAB, and nothing else is trimmed from a field value.
+_OWS: Final[str] = " \t"
+# The proxy writes its own Host, Content-Length and Connection lines; it forwards no other
+# hop-by-hop field, no field a Connection header names and no proxy-only header.
+_HOP_BY_HOP_HEADERS: Final[frozenset[str]] = frozenset(
+    {"connection", "content-length", "host", "keep-alive", "te", "trailer"}
+)
+_PROXY_HEADER_PREFIX: Final[str] = "proxy-"
+_REFUSED_HEADERS: Final[frozenset[str]] = frozenset({"transfer-encoding", "upgrade"})
+_REQUEST_LINE: Final[re.Pattern[str]] = re.compile(r"([A-Z]+) ([\x21-\x7e]+) HTTP/1\.[01]")
+_SCHEME_SEPARATOR: Final[str] = "://"
+# A speculation-rules prefetch or prerender names itself in one of these two request headers.
+_SPECULATIVE_PURPOSE_HEADERS: Final[frozenset[str]] = frozenset({"purpose", "sec-purpose"})
+_SPECULATIVE_PURPOSES: Final[tuple[str, ...]] = ("prefetch", "prerender")
+_PROXY_REFUSAL: Final[bytes] = (
+    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+)
+_PROXY_TUNNEL_REPLY: Final[bytes] = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+# The helper is this interpreter with no bytecode written and neither the working directory nor
+# the user site on sys.path; it imports this module by name and runs one render.
+_HELPER_FLAGS: Final[tuple[str, ...]] = ("-B", "-P", "-s", "-c")
+_HELPER_BOOTSTRAP: Final[str] = (
+    f"import sys; from {__name__} import run_render_helper;"
+    " run_render_helper(sys.stdin.buffer, sys.stdout.buffer)"
+)
+# The helper's one variable beyond the inherited allow-list: its import root, derived from this
+# module's own location rather than inherited, and given to the helper alone, never its browser.
+_IMPORT_PATH_ENV: Final[str] = "PYTHONPATH"
+# A helper message is one line of ensure_ascii=False JSON in UTF-8, the encoding the request and
+# reply bounds are derived from.
+_PROTOCOL_ENCODING: Final[str] = "utf-8"
+# A lone surrogate has no UTF-8 form, so the helper's JSON writes it as its six-character JSON
+# escape, which json.loads reads back as the same character; every other one stays unescaped.
+_LONE_SURROGATE: Final[re.Pattern[str]] = re.compile("[\ud800-\udfff]")
+_REQUEST_FIELDS: Final[tuple[str, ...]] = ("url", "wait_ms", "script_time_ms", "checked_address")
+_RENDERED_FIELDS: Final[tuple[str, ...]] = ("final_url", "title", "text", "outline")
+_REPLY_PHASE: Final[str] = "phase"
+_REPLY_RENDERED: Final[str] = "rendered"
+_REPLY_FAILED: Final[str] = "failed"
+_PHASE_NAVIGATING: Final[str] = "navigating"
+_FAILURE_BY_ERROR: Final[Mapping[type[ToolError], str]] = {
+    ToolInputRejectedError: "input_rejected",
+    ToolRefusedError: "refused",
+    ToolTimeoutError: "timeout",
+    ToolUnavailableError: "unavailable",
+}
+_ERROR_BY_FAILURE: Final[Mapping[str, type[ToolError]]] = {
+    failure: error_type for error_type, failure in _FAILURE_BY_ERROR.items()
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _EgressTarget:
+    """The one origin a render may reach and the IP address its egress proxy dials for it."""
+
+    scheme: str
+    host: str
+    port: int
+    upstream_host: str
+    upstream_family: socket.AddressFamily
+
+
+@dataclass(frozen=True, slots=True)
+class _ProxyRequest:
+    """One strictly parsed proxy request head; the header lines keep their wire order."""
+
+    method: str
+    target: str
+    headers: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _EgressPlan:
+    """What an accepted request sends upstream and to the browser, and its body budget."""
+
+    opening: bytes
+    reply: bytes
+    body_budget: int | None
+
+
+class _ByteSource(Protocol):
+    """The helper's request stream: its standard input."""
+
+    def read(self, size: int = -1, /) -> bytes: ...
+
+
+class _ByteSink(Protocol):
+    """The helper's reply stream: its standard output."""
+
+    def write(self, data: bytes, /) -> int: ...
+
+    def flush(self) -> None: ...
+
+
+class _CdpSession(Protocol):
+    """Minimal structural surface of a Playwright Chromium CDP session."""
+
+    def on(self, event: str, handler: Callable[[Mapping[str, object]], None], /) -> None: ...
+
+    def send(
+        self, method: str, params: Mapping[str, object] | None = None
+    ) -> Mapping[str, object]: ...
+
+    def detach(self) -> None: ...
+
+
+class _Page(Protocol):
+    """Minimal structural surface of a Playwright sync page."""
+
+    @property
+    def url(self) -> str: ...
+
+    def set_default_timeout(self, timeout: float) -> None: ...
+
+    def goto(self, url: str, *, wait_until: str, timeout: int) -> object: ...
+
+    def wait_for_timeout(self, timeout: int) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class _BrowserContext(Protocol):
+    """Minimal structural surface of a Playwright sync browser context."""
+
+    @property
+    def pages(self) -> Sequence[_Page]: ...
+
+    def add_init_script(self, script: str) -> object: ...
+
+    def route_web_socket(self, url: str, handler: Callable[[object], None]) -> None: ...
+
+    def on(self, event: Literal["page"], handler: Callable[[_Page], None], /) -> None: ...
+
+    def new_page(self) -> _Page: ...
+
+    def new_cdp_session(self, page: _Page) -> _CdpSession: ...
+
+    def close(self) -> None: ...
+
+
+class _Browser(Protocol):
+    """Minimal structural surface of a Playwright sync browser."""
+
+    def new_context(
+        self,
+        *,
+        accept_downloads: bool,
+        service_workers: str,
+    ) -> _BrowserContext: ...
+
+    def new_browser_cdp_session(self) -> _CdpSession: ...
+
+    def close(self) -> None: ...
+
+
+class _BrowserType(Protocol):
+    """Minimal structural surface of playwright.chromium."""
+
+    def launch(
+        self, *, headless: bool, args: Sequence[str], env: Mapping[str, str]
+    ) -> _Browser: ...
+
+
+class _Playwright(Protocol):
+    """Minimal structural surface yielded by sync_playwright()."""
+
+    @property
+    def chromium(self) -> _BrowserType: ...
+
+
+class _PlaywrightContext(Protocol):
+    """Minimal structural context-manager surface returned by sync_playwright()."""
+
+    def __enter__(self) -> _Playwright: ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: object,
+    ) -> bool | None: ...
+
+
+class _SyncPlaywrightApi(Protocol):
+    """Minimal structural surface of playwright.sync_api."""
+
+    TimeoutError: type[Exception]
+    Error: type[Exception]
+
+    def sync_playwright(self) -> _PlaywrightContext: ...
+
+
+def _decoded_ace_label(label: str) -> str:
+    """Decodes an xn-- label as UTS 46 does; UnicodeError for one a browser refuses.
+
+    The rest of the label must be ASCII Punycode that decodes to a label that is not empty, not
+    all ASCII, does not itself start with xn-- and that the mapping table leaves unchanged (valid
+    or deviation code points only, in NFC); its joiners are held to ContextJ with every other
+    label's. So xn--a, which decodes to a C1 control character, is refused as a browser refuses it.
+    """
+    decoded = label.removeprefix(_ACE_PREFIX).encode(_ASCII).decode(_PUNYCODE)
+    if (
+        not decoded
+        or decoded.isascii()
+        or decoded.startswith(_ACE_PREFIX)
+        or idna.uts46_remap(decoded, std3_rules=False) != decoded
+    ):
+        raise UnicodeError(_LABEL_REFUSAL)
+    return decoded
+
+
+def _label_forms(label: str) -> tuple[str, str]:
+    """Returns one mapped host label's ASCII and Unicode forms; UnicodeError for one refused.
+
+    An xn-- label stays as written once it decodes to a valid label, its decoded form being its
+    Unicode one, and any other non-ASCII label is Punycode-encoded. A label must not start with a
+    combining mark, and each joiner in its Unicode form must meet ContextJ at its own position; no
+    DNS length applies, so an empty or a long label is kept, as WHATWG keeps it.
+    """
+    if label.startswith(_ACE_PREFIX):
+        encoded, written = label, _decoded_ace_label(label)
+    elif label.isascii():
+        encoded = written = label
+    else:
+        encoded, written = _ACE_PREFIX + label.encode(_PUNYCODE).decode(_ASCII), label
+    if written and unicodedata.category(written[0]).startswith(_MARK_CATEGORY):
+        raise UnicodeError(_LABEL_REFUSAL)
+    if any(
+        char in _JOINERS and not idna.valid_contextj(written, position)
+        for position, char in enumerate(written)
+    ):
+        raise UnicodeError(_LABEL_REFUSAL)
+    return encoded, written
+
+
+def _bidi_rule_holds(labels: Sequence[str]) -> bool:
+    """Applies UTS 46's CheckBidi as WHATWG does, to every label's Unicode form.
+
+    A domain with no right-to-left or Arabic-number character anywhere is not a Bidi domain name
+    and passes. In one that is, every label that is not empty must satisfy the Bidi Rule (RFC 5893),
+    a left-to-right one included, so an ASCII label beside a Hebrew one is checked too.
+    """
+    if not any(
+        unicodedata.bidirectional(char) in _RTL_BIDI_CLASSES for label in labels for char in label
+    ):
+        return True
+    try:
+        for label in labels:
+            if label:
+                idna.check_bidi(label, check_ltr=True)
+    except UnicodeError:
+        return False
+    return True
+
+
+def _ipv4_number(part: str) -> int | None:
+    """Reads one part of an IPv4 host as WHATWG does: decimal, 0x hex or 0-led octal, else None."""
+    if not part:
+        return None
+    radix = 10
+    if part[:2].lower() == _HEX_PREFIX:
+        part, radix = part[2:], 16
+    elif len(part) > 1 and part.startswith(_OCTAL_PREFIX):
+        part, radix = part[1:], 8
+    if not set(part.lower()) <= _IPV4_DIGITS[radix]:
+        return None
+    return int(part, radix) if part else 0
+
+
+def _ends_in_number(host: str) -> bool:
+    """Returns True when a browser reads a host as IPv4: its last label, dot aside, is a number."""
+    labels = host.split(".")
+    if not labels[-1] and len(labels) > 1:
+        labels.pop()
+    last = labels[-1]
+    return bool(last) and (set(last) <= _IPV4_DIGITS[10] or _ipv4_number(last) is not None)
+
+
+def _ipv4_host(host: str) -> str | None:
+    """Writes a host that ends in a number as WHATWG's IPv4 parser does, or None where it fails."""
+    parts = host.split(".")
+    if not parts[-1] and len(parts) > 1:
+        parts.pop()
+    if len(parts) > _IPV4_MAX_PARTS:
+        return None
+    numbers: list[int] = []
+    for part in parts:
+        number = _ipv4_number(part)
+        if number is None:
+            return None
+        numbers.append(number)
+    *head, last = numbers
+    if any(number >> _IPV4_PART_BITS for number in head) or last >> (
+        _IPV4_BITS - _IPV4_PART_BITS * len(head)
+    ):
+        return None
+    address = last
+    for index, number in enumerate(head):
+        address |= number << (_IPV4_BITS - _IPV4_PART_BITS * (index + 1))
+    return ipaddress.IPv4Address(address).compressed
+
+
+def _url_host(netloc: str) -> str:
+    """Returns a netloc's host as written: no userinfo, no port and no case change.
+
+    An IP literal keeps its brackets, so the host is read as IPv6 only where a browser reads it
+    so. UTS 46 owns the case mapping, so the host never passes through str.lower() first, which
+    would write a final capital sigma as U+03C2 where UTS 46 writes U+03C3.
+    """
+    host_and_port = netloc.rpartition("@")[2]
+    if host_and_port.startswith("["):
+        return host_and_port.partition("]")[0] + "]"
+    return host_and_port.partition(":")[0]
+
+
+def _ipv6_host(literal: str) -> str | None:
+    """Writes a bracketed host as a browser's IPv6 parser does: compressed, or None where it fails.
+
+    That parser reads no zone, so a scoped literal such as [fe80::1%25eth0] is refused, and so is
+    an IPv4 or an IPvFuture form in brackets.
+    """
+    try:
+        address = ipaddress.IPv6Address(literal.removeprefix("[").removesuffix("]"))
+    except ValueError:
+        return None
+    return None if address.scope_id is not None else address.compressed
+
+
+def _canonical_host(raw_host: str) -> str | None:
+    """Writes a host as a browser does: a bracketed one as IPv6, any other by WHATWG's rules.
+
+    A domain is mapped by UTS 46 and written in ASCII label by label with no DNS length verified,
+    its labels held to the Bidi Rule when it is a Bidi domain name. A name whose last label is a
+    number is IPv4 to a browser, so it is written as the dotted quad the browser would use, or
+    refused where the browser's IPv4 parser fails.
+    """
+    if raw_host.startswith("["):
+        return _ipv6_host(raw_host)
+    try:
+        mapped = idna.uts46_remap(unquote(raw_host, errors="strict"), std3_rules=False)
+        labels = mapped.split(".")
+        # A trailing dot leaves one empty last label; a browser keeps the dot itself.
+        trailing_dot = "." if len(labels) > 1 and not labels[-1] else ""
+        if trailing_dot:
+            labels.pop()
+        forms = [_label_forms(label) for label in labels]
+    except UnicodeError:
+        return None
+    host = ".".join(encoded for encoded, _ in forms) + trailing_dot
+    if _FORBIDDEN_DOMAIN_CHARS.intersection(host) or not _bidi_rule_holds(
+        [written for _, written in forms]
+    ):
+        return None
+    return _ipv4_host(host) if _ends_in_number(host) else host
+
+
+def _normalized_path(path: str) -> str:
+    """Drops dot segments as a browser does, so `/a/../report` and `/report` are one path."""
+    segments: list[str] = []
+    raw_segments = path.split("/")[1:] if path.startswith("/") else [path]
+    for index, segment in enumerate(raw_segments):
+        last = index == len(raw_segments) - 1
+        lowered = segment.lower()
+        if lowered in _DOUBLE_DOT_SEGMENTS:
+            if segments:
+                segments.pop()
+            if last:
+                segments.append("")
+        elif lowered in _SINGLE_DOT_SEGMENTS:
+            if last:
+                segments.append("")
+        else:
+            segments.append(segment)
+    return "/" + "/".join(segments)
+
+
+def _percent_encoded(part: str, escapes: frozenset[str]) -> str:
+    """Percent-encodes what a browser encodes in one URL part: non-ASCII and the escape set."""
+    return "".join(
+        quote(char, safe="") if not char.isascii() or char in escapes else char for char in part
+    )
+
+
+def _canonical_url(
+    url: str, *, include_fragment: bool
+) -> tuple[str, str, int, str, str, str] | None:
+    """Returns the URL's browser-equivalent components, or None if malformed or disallowed.
+
+    The host is the browser's UTS 46 ASCII form, the port is explicit, the path has no dot
+    segment and every part is percent-encoded as a browser sends it. The query and the fragment
+    keep their ? and # markers, so an absent part and an empty one differ, as they do to a
+    browser; network request matching leaves the fragment out, which a browser never sends. A
+    backslash, which a browser reads as a path separator, is refused rather than guessed.
+    """
+    if "\\" in url:
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    host = None if parts.hostname is None else _canonical_host(_url_host(parts.netloc))
+    if scheme not in _ALLOWED_RENDER_SCHEMES or not host:
+        return None
+    before_fragment, fragment_marker, _ = url.partition("#")
+    query_marker = "?" if "?" in before_fragment else ""
+    try:
+        path = _percent_encoded(_normalized_path(parts.path), _PATH_ESCAPES)
+        query = query_marker + _percent_encoded(parts.query, _QUERY_ESCAPES)
+        fragment = (
+            fragment_marker + _percent_encoded(parts.fragment, _FRAGMENT_ESCAPES)
+            if include_fragment
+            else ""
+        )
+    except UnicodeError:
+        return None
+    effective_port = _DEFAULT_PORTS[scheme] if port is None else port
+    return (scheme, host, effective_port, path, query, fragment)
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """Returns normalized (scheme, hostname, effective_port) or None if malformed."""
+    canonical = _canonical_url(url, include_fragment=False)
+    if canonical is None:
+        return None
+    return (canonical[0], canonical[1], canonical[2])
+
+
+def _egress_target(request: RenderInput) -> _EgressTarget:
+    """Fixes a render's one origin and the IP address its proxy dials, before anything starts.
+
+    The address is the backend's checked one, or the URL's own IP literal when it names no DNS
+    host. A DNS host without a checked address is refused, so nothing in a render resolves a name.
+    """
+    origin = _origin(request.url)
+    if origin is None:
+        raise ToolInputRejectedError()
+    scheme, host, port = origin
+    # No hostname carries a comma or whitespace: refuse it here, before any resolver sees it.
+    if "," in host or any(char.isspace() for char in host):
+        raise ToolInputRejectedError()
+    literal = None
+    with contextlib.suppress(ValueError):
+        literal = ipaddress.ip_address(host)
+    try:
+        pinned = (
+            literal
+            if request.checked_address is None
+            else ipaddress.ip_address(request.checked_address)
+        )
+    except ValueError as error:
+        raise ToolInputRejectedError() from error
+    if pinned is None or (literal is not None and literal != pinned):
+        raise ToolInputRejectedError()
+    family = socket.AF_INET6 if isinstance(pinned, ipaddress.IPv6Address) else socket.AF_INET
+    return _EgressTarget(
+        scheme=scheme,
+        host=host,
+        port=port,
+        upstream_host=pinned.compressed,
+        upstream_family=family,
+    )
+
+
+def _launch_args(proxy_port: int) -> list[str]:
+    """Sends every browser connection to the loopback egress proxy and closes the ways around it."""
+    return [
+        f"--proxy-server=http://{_PROXY_BIND_HOST}:{proxy_port}",
+        _PROXY_BYPASS_ARG,
+        _DISABLE_QUIC_ARG,
+        _WEBRTC_UDP_POLICY_ARG,
+        _HOST_RESOLVER_ARG,
+    ]
+
+
+def _read_proxy_head(client: socket.socket) -> tuple[bytes, bytes] | None:
+    """Reads one request head within the header byte and time bounds, or None past either."""
+    deadline = time.monotonic() + RENDER_PROXY_HEADER_TIMEOUT_SECONDS
+    buffer = bytearray()
+    try:
+        while _HEAD_TERMINATOR not in buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or len(buffer) >= RENDER_PROXY_MAX_HEADER_BYTES:
+                return None
+            client.settimeout(remaining)
+            chunk = client.recv(RENDER_PROXY_MAX_HEADER_BYTES - len(buffer))
+            if not chunk:
+                return None
+            buffer += chunk
+    except TimeoutError:
+        return None
+    head, _, body = bytes(buffer).partition(_HEAD_TERMINATOR)
+    return head, body
+
+
+def _parse_proxy_head(head: bytes) -> _ProxyRequest | None:
+    """Parses one request head strictly; a single malformed line refuses the whole request."""
+    request_line, *header_lines = head.decode(_HEAD_ENCODING).split(_HEAD_LINE_END)
+    matched = _REQUEST_LINE.fullmatch(request_line)
+    if matched is None:
+        return None
+    headers: list[tuple[str, str]] = []
+    for line in header_lines:
+        field = _HEADER_LINE.fullmatch(line)
+        if field is None:
+            return None
+        headers.append((field.group(1), field.group(2)))
+    return _ProxyRequest(method=matched.group(1), target=matched.group(2), headers=tuple(headers))
+
+
+def _tunnel_authority(target: str) -> tuple[str, int] | None:
+    """Returns the canonical (host, port) of a CONNECT authority, or None if it is malformed."""
+    try:
+        parts = urlsplit(f"//{target}")
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.netloc != target or parts.username is not None or not parts.hostname or port is None:
+        return None
+    host = _canonical_host(_url_host(target))
+    return None if host is None else (host, port)
+
+
+def _is_refused_header(name: str, value: str) -> bool:
+    """Refuses a protocol upgrade, a chunked body and a speculative prefetch or prerender load."""
+    if name in _REFUSED_HEADERS:
+        return True
+    purpose = value.lower()
+    return name in _SPECULATIVE_PURPOSE_HEADERS and any(
+        token in purpose for token in _SPECULATIVE_PURPOSES
+    )
+
+
+def _declared_body_bytes(headers: Sequence[tuple[str, str]]) -> int | None:
+    """Returns the one declared body length, zero when absent, or None when it is ambiguous."""
+    declared = [
+        value.strip(_OWS) for name, value in headers if name.lower() == _CONTENT_LENGTH_HEADER
+    ]
+    if not declared:
+        return 0
+    if len(declared) > 1 or _CONTENT_LENGTH_VALUE.fullmatch(declared[0]) is None:
+        return None
+    return int(declared[0])
+
+
+def _connection_options(headers: Sequence[tuple[str, str]]) -> frozenset[str] | None:
+    """Returns every field name the Connection headers nominate, or None for a malformed one."""
+    options: set[str] = set()
+    for name, value in headers:
+        if name.lower() != _CONNECTION_HEADER:
+            continue
+        for option in value.split(","):
+            token = option.strip(_OWS)
+            if not token:
+                continue
+            if _CONNECTION_OPTION.fullmatch(token) is None:
+                return None
+            options.add(token.lower())
+    return frozenset(options)
+
+
+def _head_fields(request: _ProxyRequest) -> tuple[int, frozenset[str]] | None:
+    """Checks the grammar every request head meets, a CONNECT's included; None refuses it.
+
+    A refused header (Upgrade, Transfer-Encoding, a prefetch or prerender purpose), an ambiguous or
+    malformed Content-Length and a Connection option that is not a token each refuse the request.
+    Returns the declared body length and the field names the Connection headers nominate.
+    """
+    if any(_is_refused_header(name.lower(), value) for name, value in request.headers):
+        return None
+    body_bytes = _declared_body_bytes(request.headers)
+    nominated = _connection_options(request.headers)
+    if body_bytes is None or nominated is None:
+        return None
+    return body_bytes, nominated
+
+
+def _forward_plan(
+    request: _ProxyRequest,
+    target: _EgressTarget,
+    *,
+    body_bytes: int,
+    nominated: frozenset[str],
+) -> _EgressPlan | None:
+    """Rewrites one checked-origin absolute-URI request to origin form, or refuses it with None.
+
+    The proxy frames the request itself from the validated body length and drops every
+    hop-by-hop field, including each one a Connection header nominates.
+    """
+    if _origin(request.target) != (target.scheme, target.host, target.port):
+        return None
+    kept: list[str] = []
+    framed = False
+    for name, value in request.headers:
+        lowered = name.lower()
+        framed = framed or lowered == _CONTENT_LENGTH_HEADER
+        hop_by_hop = lowered in _HOP_BY_HOP_HEADERS or lowered in nominated
+        if not hop_by_hop and not lowered.startswith(_PROXY_HEADER_PREFIX):
+            kept.append(f"{name}:{value}")
+    parts = urlsplit(request.target)
+    prefix_chars = len(parts.scheme) + len(_SCHEME_SEPARATOR) + len(parts.netloc)
+    path = request.target[prefix_chars:].partition("#")[0]
+    origin_form = path if path.startswith("/") else f"/{path}"
+    authority = parts.netloc.rpartition("@")[2]
+    lines = [
+        f"{request.method} {origin_form} {_FORWARDED_VERSION}",
+        f"{_FORWARDED_HOST_NAME}: {authority}",
+        *kept,
+        *([f"{_FORWARDED_LENGTH_NAME}: {body_bytes}"] if framed else []),
+        _FORWARDED_CLOSE_LINE,
+    ]
+    opening = _HEAD_LINE_END.join(lines).encode(_HEAD_ENCODING) + _HEAD_TERMINATOR
+    return _EgressPlan(opening=opening, reply=b"", body_budget=body_bytes)
+
+
+def _egress_plan(request: _ProxyRequest, target: _EgressTarget) -> _EgressPlan | None:
+    """Plans a tunnel for an https render and a forward for an http render; None is a refusal.
+
+    The common header grammar is checked before the branch, so a CONNECT head meets it as a
+    forwarded head does. The bytes inside a tunnel are the browser's TLS, never read by the proxy.
+    """
+    fields = _head_fields(request)
+    if fields is None:
+        return None
+    body_bytes, nominated = fields
+    if request.method == _CONNECT_METHOD:
+        # A CONNECT has no content of its own: every byte after its head belongs to the tunnel.
+        if target.scheme != _HTTPS_SCHEME or body_bytes:
+            return None
+        if _tunnel_authority(request.target) != (target.host, target.port):
+            return None
+        return _EgressPlan(opening=b"", reply=_PROXY_TUNNEL_REPLY, body_budget=None)
+    if target.scheme != _HTTP_SCHEME:
+        return None
+    return _forward_plan(request, target, body_bytes=body_bytes, nominated=nominated)
+
+
+def _accept_proxy_request(
+    client: socket.socket, target: _EgressTarget
+) -> tuple[_EgressPlan, bytes] | None:
+    """Reads and plans one request; None refuses it before any upstream socket is opened."""
+    received = _read_proxy_head(client)
+    if received is None:
+        return None
+    head, body = received
+    request = _parse_proxy_head(head)
+    plan = None if request is None else _egress_plan(request, target)
+    if plan is None or (plan.body_budget is not None and len(body) > plan.body_budget):
+        return None
+    return plan, body
+
+
+def _relay(client: socket.socket, upstream: socket.socket, body_budget: int | None) -> None:
+    """Copies bytes both ways until the answer ends, a side goes idle or the body overruns.
+
+    A tunnel (no body budget) ends when either side closes. A forwarded request may half-close
+    once its declared body is complete, and its answer is still relayed to its end; a request
+    whose side closes before its body is complete is cut off.
+    """
+    peers = {client.fileno(): (client, upstream), upstream.fileno(): (upstream, client)}
+    with selectors.DefaultSelector() as selector:
+        selector.register(client, selectors.EVENT_READ)
+        selector.register(upstream, selectors.EVENT_READ)
+        while True:
+            ready = selector.select(RENDER_PROXY_RELAY_TIMEOUT_SECONDS)
+            if not ready:
+                return
+            for key, _ in ready:
+                source, sink = peers[key.fd]
+                chunk = source.recv(RENDER_PROXY_CHUNK_BYTES)
+                if source is upstream:
+                    if not chunk:
+                        return
+                elif not chunk:
+                    if body_budget != 0:
+                        return
+                    selector.unregister(client)
+                    continue
+                elif body_budget is not None:
+                    if len(chunk) > body_budget:
+                        return
+                    body_budget -= len(chunk)
+                sink.sendall(chunk)
+
+
+class _EgressProxy:
+    """One render's loopback forward proxy; it tracks each connection so teardown can end it.
+
+    Args:
+        target: The render's one origin and the address the proxy dials for it.
+        listener: The bound 127.0.0.1 listener, polled so the accept loop sees the teardown.
+    """
+
+    def __init__(self, target: _EgressTarget, listener: socket.socket) -> None:
+        self.target = target
+        self._listener = listener
+        self._stopping = threading.Event()
+        self._lock = threading.Lock()
+        self._sockets: set[socket.socket] = set()
+        self._handlers: list[threading.Thread] = []
+        self._acceptor = threading.Thread(
+            target=self._accept_loop, name=_PROXY_THREAD_NAME, daemon=True
+        )
+
+    @property
+    def port(self) -> int:
+        """Returns the ephemeral loopback port the browser is told to use."""
+        port: int = self._listener.getsockname()[1]
+        return port
+
+    @property
+    def stopping(self) -> bool:
+        """Returns True once teardown began; no connection sends anything upstream after it."""
+        return self._stopping.is_set()
+
+    def start(self) -> None:
+        """Starts accepting browser connections."""
+        self._acceptor.start()
+
+    def adopt(self, sock: socket.socket) -> bool:
+        """Tracks one connection's socket, or returns False once teardown began."""
+        with self._lock:
+            if self._stopping.is_set():
+                return False
+            self._sockets.add(sock)
+            return True
+
+    def release(self, sock: socket.socket) -> None:
+        """Stops tracking one socket and closes it."""
+        with self._lock:
+            self._sockets.discard(sock)
+        sock.close()
+
+    def close(self) -> None:
+        """Stops accepting, shuts every open socket and waits a bounded time for each handler."""
+        self._stopping.set()
+        deadline = time.monotonic() + RENDER_PROXY_SHUTDOWN_SECONDS
+        if self._acceptor.is_alive():
+            self._acceptor.join(RENDER_PROXY_SHUTDOWN_SECONDS)
+        with self._lock:
+            open_sockets = tuple(self._sockets)
+            handlers = tuple(self._handlers)
+        for sock in open_sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        for handler in handlers:
+            handler.join(max(0.0, deadline - time.monotonic()))
+        self._listener.close()
+
+    def _accept_loop(self) -> None:
+        """Accepts browser connections until teardown, one tracked handler thread each."""
+        while not self._stopping.is_set():
+            try:
+                client, _ = self._listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            handler = threading.Thread(
+                target=self._serve, args=(client,), name=_PROXY_THREAD_NAME, daemon=True
+            )
+            with self._lock:
+                if self._stopping.is_set():
+                    client.close()
+                    return
+                self._sockets.add(client)
+                self._handlers.append(handler)
+            handler.start()
+
+    def _serve(self, client: socket.socket) -> None:
+        """Serves one browser connection and always closes its socket."""
+        # A reset, a timeout, a closed peer, an unreachable upstream or the proxy's own teardown
+        # ends this one connection only: nothing is retried and no answer is invented, so the
+        # browser reports the failed load through the render's own error.
+        try:
+            with contextlib.suppress(OSError):
+                _serve_egress(client, self)
+        finally:
+            self.release(client)
+
+
+def _serve_egress(client: socket.socket, proxy: _EgressProxy) -> None:
+    """Relays one validated request to the checked upstream and answers every other with 403."""
+    target = proxy.target
+    accepted = _accept_proxy_request(client, target)
+    client.settimeout(RENDER_PROXY_RELAY_TIMEOUT_SECONDS)
+    if accepted is None:
+        client.sendall(_PROXY_REFUSAL)
+        return
+    plan, body = accepted
+    upstream = socket.socket(target.upstream_family, socket.SOCK_STREAM)
+    if not proxy.adopt(upstream):
+        upstream.close()
+        return
+    try:
+        upstream.settimeout(RENDER_PROXY_RELAY_TIMEOUT_SECONDS)
+        # The address is the checked IP literal itself, so this connect resolves no name.
+        upstream.connect((target.upstream_host, target.port))
+        if proxy.stopping:
+            return
+        upstream.sendall(plan.opening + body)
+        client.sendall(plan.reply)
+        budget = None if plan.body_budget is None else plan.body_budget - len(body)
+        _relay(client, upstream, budget)
+    finally:
+        proxy.release(upstream)
+
+
+def _bind_listener() -> socket.socket:
+    """Binds the per-render loopback listener, or raises ToolUnavailableError when it cannot."""
+    try:
+        listener = socket.create_server((_PROXY_BIND_HOST, _PROXY_EPHEMERAL_PORT))
+    except OSError as error:
+        raise ToolUnavailableError() from error
+    listener.settimeout(RENDER_PROXY_POLL_SECONDS)
+    return listener
+
+
+@contextlib.contextmanager
+def _egress_proxy(target: _EgressTarget) -> Iterator[int]:
+    """Serves one render's egress proxy and yields its port; teardown always ends its work."""
+    proxy = _EgressProxy(target, _bind_listener())
+    try:
+        proxy.start()
+        yield proxy.port
+    finally:
+        proxy.close()
+
+
+def _isolate_web_socket(_route: object) -> None:
+    """Keeps a routed WebSocket off the network: a route that never connects reaches no server."""
+    # No route call is made here: Playwright's sync API can run this handler on its dispatcher
+    # fiber, where a blocking call such as route.close() never returns and the render hangs.
+
+
+def _is_allowed_cdp_request(
+    event: Mapping[str, object],
+    *,
+    allowed_origin: tuple[str, str, int] | None,
+    allowed_canonical: tuple[str, str, int, str, str, str] | None,
+) -> bool:
+    """Validates one CDP Request-stage event against origin, asset and navigation rules."""
+    if allowed_origin is None or allowed_canonical is None:
+        return False
+    raw_request = event.get("request")
+    if not isinstance(raw_request, Mapping):
+        return False
+    req_url = raw_request.get("url")
+    if not isinstance(req_url, str):
+        return False
+    if _origin(req_url) != allowed_origin:
+        return False
+    resource_type = event.get("resourceType")
+    normalized_type = resource_type.lower() if isinstance(resource_type, str) else ""
+    if normalized_type in _BLOCKED_RESOURCE_TYPES:
+        return False
+    if normalized_type == "document":
+        return _canonical_url(req_url, include_fragment=False) == allowed_canonical
+    return True
+
+
+def _fail_cdp_request(
+    cdp: _CdpSession,
+    request_id: str,
+    *,
+    error_type: type[Exception],
+) -> None:
+    """Fails one paused CDP request, ignoring transport errors if the page already closed."""
+    with contextlib.suppress(error_type):
+        cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+
+
+def _cdp_fetch_guard(
+    cdp: _CdpSession,
+    allowed_url: str,
+    *,
+    error_type: type[Exception],
+) -> Callable[[Mapping[str, object]], None]:
+    """Builds a CDP Fetch.requestPaused guard enforcing origin, asset and redirect bounds."""
+    allowed_origin = _origin(allowed_url)
+    allowed_canonical = _canonical_url(allowed_url, include_fragment=False)
+
+    def _handle(event: Mapping[str, object]) -> None:
+        request_id = event.get("requestId")
+        if not isinstance(request_id, str):
+            return
+        status_code = event.get("responseStatusCode")
+        try:
+            if isinstance(status_code, int) and not isinstance(status_code, bool):
+                if _REDIRECT_STATUS_MIN <= status_code < _REDIRECT_STATUS_MAX:
+                    _fail_cdp_request(cdp, request_id, error_type=error_type)
+                    return
+                cdp.send("Fetch.continueResponse", {"requestId": request_id})
+                return
+            if not _is_allowed_cdp_request(
+                event,
+                allowed_origin=allowed_origin,
+                allowed_canonical=allowed_canonical,
+            ):
+                _fail_cdp_request(cdp, request_id, error_type=error_type)
+                return
+            cdp.send("Fetch.continueRequest", {"requestId": request_id})
+        except error_type:
+            _fail_cdp_request(cdp, request_id, error_type=error_type)
+
+    return _handle
+
+
+def _outline(raw: object) -> tuple[str, ...]:
+    """Coerces evaluated heading strings into a bounded outline tuple."""
+    if not isinstance(raw, list):
+        return ()
+    headings = [
+        item.strip()[:MAX_TOOL_TEXT_CHARS] for item in raw if isinstance(item, str) and item.strip()
+    ]
+    return tuple(headings[:MAX_TOOL_OUTLINE_ITEMS])
+
+
+def _main_frame_id(page_cdp: _CdpSession) -> str:
+    """Returns the page's main frame id, or refuses a page whose frame tree names none."""
+    frame_tree = page_cdp.send("Page.getFrameTree").get("frameTree")
+    frame = frame_tree.get("frame") if isinstance(frame_tree, Mapping) else None
+    frame_id = frame.get("id") if isinstance(frame, Mapping) else None
+    if not isinstance(frame_id, str) or not frame_id:
+        raise ToolRefusedError()
+    return frame_id
+
+
+def _evaluate_content(page_cdp: _CdpSession) -> Mapping[str, object]:
+    """Evaluates the capping expression in a fresh isolated world of the page's main frame.
+
+    The caps run in the browser, in a world whose builtins no page script can replace, so no
+    more than they allow is transferred.
+    """
+    world = page_cdp.send(
+        "Page.createIsolatedWorld",
+        {"frameId": _main_frame_id(page_cdp), "worldName": _CONTENT_WORLD},
+    )
+    evaluated = page_cdp.send(
+        "Runtime.evaluate",
+        {
+            **_EVALUATE_PARAMS,
+            "expression": _CONTENT_EXPRESSION,
+            "contextId": world.get("executionContextId"),
+        },
+    )
+    result = evaluated.get("result")
+    content = result.get("value") if isinstance(result, Mapping) else None
+    if "exceptionDetails" in evaluated or not isinstance(content, Mapping):
+        raise ToolRefusedError()
+    return content
+
+
+def _read_content(page_cdp: _CdpSession) -> tuple[str, str, tuple[str, ...]]:
+    """Reads the capped title, body text and outline in a fresh isolated world of the page.
+
+    The answer is checked and capped again here, because it still comes out of a page.
+    """
+    content = _evaluate_content(page_cdp)
+    title, text, outline = (content.get(field) for field in _CONTENT_FIELDS)
+    if not isinstance(title, str) or not isinstance(text, str):
+        raise ToolRefusedError()
+    return title[:MAX_TOOL_TEXT_CHARS], text[:MAX_TOOL_TEXT_CHARS], _outline(outline)
+
+
+def _primary_target_id(page_cdp: _CdpSession) -> str | None:
+    """Extracts the primary page CDP targetId when Target.getTargetInfo supplies one."""
+    raw_info = page_cdp.send("Target.getTargetInfo").get("targetInfo")
+    if not isinstance(raw_info, Mapping):
+        return None
+    target_id = raw_info.get("targetId")
+    return target_id if isinstance(target_id, str) and target_id else None
+
+
+def _arm_target_guards(
+    *,
+    context: _BrowserContext,
+    page: _Page,
+    browser_cdp: _CdpSession,
+    page_cdp: _CdpSession,
+    error_type: type[Exception],
+) -> list[str]:
+    """Blocks and records any popup page or secondary child target before navigation."""
+    extra_targets: list[str] = []
+    primary_target_id = _primary_target_id(page_cdp)
+
+    def _on_extra_page(opened: _Page) -> None:
+        if opened is not page:
+            extra_targets.append("page")
+            with contextlib.suppress(error_type):
+                opened.close()
+
+    def _on_target_attached(event: Mapping[str, object]) -> None:
+        raw_info = event.get("targetInfo")
+        if not isinstance(raw_info, Mapping) or raw_info.get("type") == _BROWSER_UI_TARGET_TYPE:
+            return
+        target_id = raw_info.get("targetId")
+        if not isinstance(target_id, str) or not target_id or target_id == primary_target_id:
+            return
+        if primary_target_id is None and not event.get("waitingForDebugger", False):
+            return
+        extra_targets.append(target_id)
+        with contextlib.suppress(error_type):
+            browser_cdp.send("Target.closeTarget", {"targetId": target_id})
+
+    context.on("page", _on_extra_page)
+    browser_cdp.on("Target.attachedToTarget", _on_target_attached)
+    page_cdp.on("Target.attachedToTarget", _on_target_attached)
+    browser_cdp.send("Target.setAutoAttach", _AUTO_ATTACH_PARAMS)
+    page_cdp.send("Target.setAutoAttach", _AUTO_ATTACH_PARAMS)
+    return extra_targets
+
+
+def _ensure_single_target(context: _BrowserContext, extra_targets: Sequence[str]) -> None:
+    """Refuses any render where a popup page or secondary target appeared."""
+    if extra_targets or len(context.pages) > _MAX_CONTEXT_PAGES:
+        raise ToolRefusedError()
+
+
+def _render_on_page(
+    context: _BrowserContext,
+    request: RenderInput,
+    *,
+    browser_cdp: _CdpSession,
+    error_type: type[Exception],
+    navigating: Callable[[], None],
+) -> RenderedContent:
+    """Navigates one isolated page to the checked URL and reads its bounded content."""
+    context.route_web_socket("**/*", _isolate_web_socket)
+    context.add_init_script(_DISABLE_BROWSER_APIS_SCRIPT)
+    page = context.new_page()
+    page.set_default_timeout(request.script_time_ms)
+    page_cdp = context.new_cdp_session(page)
+    try:
+        extra_targets = _arm_target_guards(
+            context=context,
+            page=page,
+            browser_cdp=browser_cdp,
+            page_cdp=page_cdp,
+            error_type=error_type,
+        )
+        _ensure_single_target(context, extra_targets)
+        # The page clock starts here: the supervisor bounds everything after it by the script
+        # time plus the wait, page.evaluate included, which has no timeout of its own.
+        navigating()
+        page.goto(request.url, wait_until="domcontentloaded", timeout=request.script_time_ms)
+        if request.wait_ms > 0:
+            page.wait_for_timeout(request.wait_ms)
+        _ensure_single_target(context, extra_targets)
+        title, text, outline = _read_content(page_cdp)
+        # The final URL is read once, after the content: that one value is checked and answered,
+        # so a history change during the reads can never answer a URL that was not checked.
+        final_url = page.url
+        if _canonical_url(final_url, include_fragment=True) != _canonical_url(
+            request.url, include_fragment=True
+        ):
+            raise ToolRefusedError()
+        if not text.strip() and not title.strip():
+            raise ToolRefusedError()
+        _ensure_single_target(context, extra_targets)
+        return RenderedContent(
+            final_url=final_url,
+            title=title,
+            text=text,
+            outline=outline,
+        )
+    finally:
+        with contextlib.suppress(error_type):
+            page_cdp.detach()
+
+
+def _render_in_browser(
+    browser: _Browser,
+    request: RenderInput,
+    *,
+    error_type: type[Exception],
+    navigating: Callable[[], None],
+) -> RenderedContent:
+    """Arms browser-level CDP Fetch and target guards around one isolated context."""
+    browser_cdp = browser.new_browser_cdp_session()
+    try:
+        browser_cdp.on(
+            "Fetch.requestPaused",
+            _cdp_fetch_guard(browser_cdp, request.url, error_type=error_type),
+        )
+        browser_cdp.send("Fetch.enable", _FETCH_ENABLE_PARAMS)
+        context = browser.new_context(
+            accept_downloads=False,
+            service_workers="block",
+        )
+        try:
+            return _render_on_page(
+                context,
+                request,
+                browser_cdp=browser_cdp,
+                error_type=error_type,
+                navigating=navigating,
+            )
+        finally:
+            context.close()
+    finally:
+        with contextlib.suppress(error_type):
+            browser_cdp.detach()
+
+
+def _launch(playwright: _Playwright, proxy_port: int, *, error_type: type[Exception]) -> _Browser:
+    """Launches Chromium behind the proxy with the allow-listed environment only.
+
+    A browser that cannot start, its executable missing included, is ToolUnavailableError.
+    """
+    try:
+        return playwright.chromium.launch(
+            headless=True,
+            args=_launch_args(proxy_port),
+            env=child_environment(),
+        )
+    except error_type as error:
+        raise ToolUnavailableError() from error
+
+
+def _protocol_bytes(message: Mapping[str, object]) -> bytes:
+    """Writes one helper message as compact, valid UTF-8 JSON, escaping only lone surrogates.
+
+    ensure_ascii=False keeps a supplementary character at four bytes where an escape pair takes
+    twelve; a lone surrogate, which no UTF-8 can carry, is its six-byte JSON escape.
+    RENDER_HELPER_MAX_REQUEST_BYTES and RENDER_HELPER_MAX_REPLY_BYTES hold this encoding's worst
+    case, so a request and an answer within their character caps always fit.
+    """
+    text = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+    escaped = _LONE_SURROGATE.sub(lambda found: f"\\u{ord(found.group()):04x}", text)
+    return escaped.encode(_PROTOCOL_ENCODING)
+
+
+class _HelperReplies:
+    """Writes the helper's replies, one JSON line each: the navigation phase, then one outcome.
+
+    Args:
+        sink: The helper's standard output.
+    """
+
+    def __init__(self, sink: _ByteSink) -> None:
+        self._sink = sink
+        self._answered = False
+
+    def navigating(self) -> None:
+        """Tells the supervisor the page clock starts: the browser is up and about to navigate."""
+        self._send({_REPLY_PHASE: _PHASE_NAVIGATING})
+
+    def rendered(self, content: RenderedContent) -> None:
+        """Sends the bounded page content as the one outcome."""
+        self._answer({_REPLY_RENDERED: asdict(content)})
+
+    def failed(self, error: ToolError) -> None:
+        """Sends the failure as the one outcome, unless the content was sent before it."""
+        failure = _FAILURE_BY_ERROR.get(type(error), _FAILURE_BY_ERROR[ToolUnavailableError])
+        self._answer({_REPLY_FAILED: failure})
+
+    def _answer(self, reply: Mapping[str, object]) -> None:
+        if not self._answered:
+            self._answered = True
+            self._send(reply)
+
+    def _send(self, reply: Mapping[str, object]) -> None:
+        self._sink.write(_protocol_bytes(reply) + b"\n")
+        self._sink.flush()
+
+
+def _render_blocking(request: RenderInput, *, replies: _HelperReplies) -> RenderedContent:
+    """Renders one checked URL with the synchronous Playwright API, inside the helper process."""
+    target = _egress_target(request)
+    try:
+        module = cast(_SyncPlaywrightApi, importlib.import_module("playwright.sync_api"))
+    except ModuleNotFoundError as error:
+        raise ToolUnavailableError() from error
+    try:
+        with _egress_proxy(target) as proxy_port, module.sync_playwright() as playwright:
+            browser = _launch(playwright, proxy_port, error_type=module.Error)
+            try:
+                rendered = _render_in_browser(
+                    browser,
+                    request,
+                    error_type=module.Error,
+                    navigating=replies.navigating,
+                )
+                # The answer goes before the browser and the proxy wind down, so their teardown
+                # is never charged to the page's script time.
+                replies.rendered(rendered)
+                return rendered
+            finally:
+                browser.close()
+    except module.TimeoutError as error:
+        raise ToolTimeoutError() from error
+    except module.Error as error:
+        raise ToolRefusedError() from error
+
+
+def _decode_request(data: bytes) -> RenderInput:
+    """Reads the supervisor's request, refusing anything but its exact field types."""
+    if len(data) > RENDER_HELPER_MAX_REQUEST_BYTES:
+        raise ToolInputRejectedError()
+    try:
+        payload = json.loads(data)
+    except ValueError as error:
+        raise ToolInputRejectedError() from error
+    if not isinstance(payload, dict):
+        raise ToolInputRejectedError()
+    url, wait_ms, script_time_ms, checked_address = (payload.get(key) for key in _REQUEST_FIELDS)
+    # A JSON integer is an int that is not a bool; anything else refuses the request.
+    if (
+        not isinstance(url, str)
+        or not isinstance(wait_ms, int)
+        or isinstance(wait_ms, bool)
+        or not isinstance(script_time_ms, int)
+        or isinstance(script_time_ms, bool)
+        or not (checked_address is None or isinstance(checked_address, str))
+    ):
+        raise ToolInputRejectedError()
+    return RenderInput(
+        url=url,
+        wait_ms=wait_ms,
+        script_time_ms=script_time_ms,
+        checked_address=checked_address,
+    )
+
+
+def run_render_helper(source: _ByteSource, sink: _ByteSink) -> None:
+    """Runs one render as the helper process: the request from source, the replies to sink.
+
+    Every outcome is one reply line; a helper that dies without one is the supervisor's
+    ToolUnavailableError.
+
+    Args:
+        source: The helper's standard input, carrying one JSON request.
+        sink: The helper's standard output, carrying the JSON replies.
+    """
+    replies = _HelperReplies(sink)
+    try:
+        request = _decode_request(source.read(RENDER_HELPER_MAX_REQUEST_BYTES + 1))
+        _render_blocking(request, replies=replies)
+    except ToolError as error:
+        replies.failed(error)
+
+
+def _helper_command() -> tuple[str, ...]:
+    """Returns the helper's fixed argv: this interpreter and a bootstrap naming this module."""
+    return (sys.executable, *_HELPER_FLAGS, _HELPER_BOOTSTRAP)
+
+
+def _helper_environment() -> dict[str, str]:
+    """Returns the helper's whole environment: the inherited allow-list and its import root.
+
+    child_environment() copies the seven allow-listed names, the same ones its browser gets.
+    PYTHONPATH is the helper's alone: it is derived from this module's own location, never
+    inherited, and the browser is launched without it.
+    """
+    # This module sits one directory per dotted name below the root the worker imports from.
+    import_root = Path(__file__).resolve().parents[__name__.count(".")]
+    return {**child_environment(), _IMPORT_PATH_ENV: str(import_root)}
+
+
+def _decode_reply(line: bytes) -> Mapping[str, object] | None:
+    """Decodes one reply line, or None for a line that is not a JSON object."""
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        return None
+    return reply if isinstance(reply, dict) else None
+
+
+async def _next_reply(stream: asyncio.StreamReader, seconds: float) -> Mapping[str, object] | None:
+    """Reads one reply line within its bound; an over-long or garbled line is no reply."""
+    async with asyncio.timeout(seconds):
+        try:
+            line = await stream.readline()
+        except ValueError:
+            return None
+    return _decode_reply(line)
+
+
+async def _await_reply(
+    helper: asyncio.subprocess.Process, payload: bytes, *, page_seconds: float
+) -> Mapping[str, object] | None:
+    """Sends the request, then reads replies within the launch bound and then the page bound.
+
+    The page bound is the script time plus the wait, counted from the navigation reply, so a page
+    that loads, waits or evaluates past it is a timeout however it got stuck.
+    """
+    if helper.stdin is None or helper.stdout is None:
+        raise ToolUnavailableError()
+    helper.stdin.write(payload)
+    with contextlib.suppress(ConnectionError):
+        await helper.stdin.drain()
+    helper.stdin.close()
+    try:
+        reply = await _next_reply(helper.stdout, RENDER_LAUNCH_TIMEOUT_SECONDS)
+        if reply is not None and reply.get(_REPLY_PHASE) == _PHASE_NAVIGATING:
+            reply = await _next_reply(helper.stdout, page_seconds)
+    except TimeoutError as error:
+        raise ToolTimeoutError() from error
+    return reply
+
+
+async def _reap(process: asyncio.subprocess.Process) -> None:
+    """Waits until the killed child is reaped; a cancellation meanwhile waits for it too.
+
+    The wait runs as its own task, and a cancellation that arrives while it runs is held and
+    raised again only once the child has exited, so no caller hears of it before the reap.
+    """
+    reaping = asyncio.create_task(process.wait())
+    held: asyncio.CancelledError | None = None
+    while not reaping.done():
+        try:
+            await asyncio.wait((reaping,))
+        except asyncio.CancelledError as cancelled:
+            held = cancelled
+    if held is not None:
+        raise held
+    await reaping
+
+
+async def _end_helper(helper: asyncio.subprocess.Process, *, answered: bool) -> None:
+    """Reaps the helper; one that answered gets a bounded wait to exit before it is killed.
+
+    The kill and the reap run in finally, and the reap holds back a cancellation until the
+    helper has exited, so a render cancelled at any point still kills and reaps its helper before
+    the cancellation goes on. Killing the helper closes its browser driver's pipe, and the
+    driver then closes the browser.
+    """
+    try:
+        if answered and helper.returncode is None:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(RENDER_HELPER_EXIT_SECONDS):
+                    await helper.wait()
+    finally:
+        if helper.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                helper.kill()
+        await _reap(helper)
+
+
+def _rendered(reply: Mapping[str, object] | None) -> RenderedContent:
+    """Maps the helper's outcome to its content or its typed error; no outcome is unavailable."""
+    if reply is None:
+        raise ToolUnavailableError()
+    failure = reply.get(_REPLY_FAILED)
+    if isinstance(failure, str):
+        raise _ERROR_BY_FAILURE.get(failure, ToolUnavailableError)()
+    content = reply.get(_REPLY_RENDERED)
+    if not isinstance(content, dict):
+        raise ToolUnavailableError()
+    final_url, title, text, outline = (content.get(key) for key in _RENDERED_FIELDS)
+    if (
+        not isinstance(final_url, str)
+        or not isinstance(title, str)
+        or not isinstance(text, str)
+        or not isinstance(outline, list)
+        or not all(isinstance(item, str) for item in outline)
+    ):
+        raise ToolUnavailableError()
+    return RenderedContent(
+        final_url=final_url,
+        title=title,
+        text=text,
+        outline=tuple(str(item) for item in outline),
+    )
+
+
+class PlaywrightRenderer:
+    """The headless-Chromium renderer; satisfies PageRendererPort structurally.
+
+    Each render runs in a fresh helper process that holds no worker key and no secret: the worker
+    bounds its launch and its page time, and kills and reaps it when either bound passes.
+    """
+
+    async def render(self, request: RenderInput) -> RenderedContent:
+        """Renders one checked URL in a supervised helper process.
+
+        Args:
+            request: The checked URL, its bounds and its pinned address.
+
+        Returns:
+            The bounded final URL, title, text and outline.
+
+        Raises:
+            ToolInputRejectedError: The URL or address cannot be pinned, or the request is past its
+                byte bound; nothing was started.
+            ToolTimeoutError: The launch or the page outran its bound; the helper was killed.
+            ToolRefusedError: The page was refused.
+            ToolUnavailableError: The helper or its browser could not run.
+        """
+        _egress_target(request)
+        payload = _protocol_bytes(asdict(request))
+        if len(payload) > RENDER_HELPER_MAX_REQUEST_BYTES:
+            raise ToolInputRejectedError()
+        try:
+            helper = await asyncio.create_subprocess_exec(
+                *_helper_command(),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=_helper_environment(),
+                limit=RENDER_HELPER_MAX_REPLY_BYTES,
+            )
+        except OSError as error:
+            raise ToolUnavailableError() from error
+        answered = False
+        try:
+            page_seconds = (request.script_time_ms + request.wait_ms) / 1_000
+            reply = await _await_reply(helper, payload, page_seconds=page_seconds)
+            answered = True
+        finally:
+            await _end_helper(helper, answered=answered)
+        return _rendered(reply)
+'''
+
+docling_extractor_example = '''"""The document extractor: Docling over an in-memory document stream, imported lazily.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import io
+import itertools
+import re
+import string
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Protocol, cast
+
+from {worker_package}.application.errors import ToolRefusedError, ToolUnavailableError
+from {worker_package}.application.models.tool_models import (
+    DocumentInput,
+    ExtractedContent,
+    ExtractedTable,
+)
+from {worker_package}.constants.tools import (
+    MAX_TOOL_TABLE_CELLS,
+    MAX_TOOL_TABLE_COLUMNS,
+    MAX_TOOL_TABLE_ROWS,
+    MAX_TOOL_TABLE_TEXT_CHARS,
+    MAX_TOOL_TEXT_CHARS,
+)
+
+_EXTENSION_BY_CONTENT_TYPE: Final[dict[str, str]] = {
+    "application/pdf": "document.pdf",
+    "text/html": "document.html",
+    "text/plain": "document.txt",
+}
+# The Markdown is written item by item in Docling's reading order and kept only up to
+# MAX_TOOL_TEXT_CHARS: every character written counts, marks, escapes, indents and fences
+# included, the walk stops at the cap, so no later item is read, and an item's text is cut to the
+# room left before it is copied, so even one item longer than the cap is never copied whole.
+_MARKDOWN_SEPARATOR: Final[str] = "\n\n"
+_LINE_BREAK: Final[str] = "\n"
+# Markdown reads a lone \r and \r\n as line breaks too, so text is written with \n alone, and a
+# title or heading is one Markdown line, so each run of line breaks in it is folded into a space.
+_LINE_BREAKS: Final[re.Pattern[str]] = re.compile(r"\r\n?")
+_HEADING_BREAKS: Final[re.Pattern[str]] = re.compile(r"[ \t]*\n[ \t\n]*")
+_SPACE: Final[str] = " "
+# The Docling item labels (string enums) whose items carry text: docling-core's TextItem and its
+# title, section-header, list-item, code and formula kinds. Any other item (a table, a picture or
+# a form) carries none, so its text is never read.
+_TITLE_LABEL: Final[str] = "title"
+_SECTION_HEADER_LABEL: Final[str] = "section_header"
+_LIST_ITEM_LABEL: Final[str] = "list_item"
+_CODE_LABEL: Final[str] = "code"
+_TEXT_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        _TITLE_LABEL,
+        _SECTION_HEADER_LABEL,
+        _LIST_ITEM_LABEL,
+        _CODE_LABEL,
+        "caption",
+        "checkbox_selected",
+        "checkbox_unselected",
+        "footnote",
+        "formula",
+        "page_footer",
+        "page_header",
+        "paragraph",
+        "reference",
+        "text",
+    }
+)
+_HEADING_LABELS: Final[frozenset[str]] = frozenset({_TITLE_LABEL, _SECTION_HEADER_LABEL})
+_TEXT_TYPE_REFUSAL: Final[str] = "a Docling text item's text is not a string"
+_CELL_TYPE_REFUSAL: Final[str] = "a Docling table cell's text is not a string"
+_HEADING_MARK: Final[str] = "#"
+_MAX_HEADING_MARKS: Final[int] = 6
+_BULLET_MARK: Final[str] = "- "
+# A numbered list item keeps its own marker when Markdown reads it as one: one to nine digits and
+# a dot or a parenthesis, as 4. or 5). Any other list item is written as a bullet.
+_ORDERED_MARKER: Final[re.Pattern[str]] = re.compile(r"[0-9]{1,9}[.)]")
+# A line opens a Markdown block when it starts with indentation, with ASCII punctuation (a
+# heading, quote, list, rule, fence, table, HTML or link-definition mark) or with an ordinal and a
+# dot or a parenthesis (an ordered list: digits in CommonMark, and in pandoc's Markdown one letter
+# or a Roman numeral too, as 4., a), B. or iv)). Inside a line, a backslash, a backtick, *, _, [,
+# <, &, ~, ^, $, @, |, { or # opens inline Markdown in CommonMark or pandoc's Markdown: an escape,
+# code, emphasis, a link or image, raw HTML or an entity, strikeout, sub- or superscript, math, a
+# citation, a table cell, attributes or a heading's closing #. Text stays text: at the start of an
+# item and after every line break in it the indentation is dropped and the mark escaped with a
+# backslash, and every inline mark is escaped the same way.
+_TEXT_MARKS: Final[re.Pattern[str]] = re.compile(
+    r"(?:\A|(?<=\n))[ \t]*"
+    rf"(?:(?P<mark>[{re.escape(string.punctuation)}])"
+    r"|(?P<ordinal>[0-9]+|[A-Za-z]|[IVXLCDMivxlcdm]+)(?P<delimiter>[.)])(?=[ \t\n]|\Z))?"
+    r"|(?P<inline>[\\`*_\[<&~^$@|{#])"
+)
+# A list item's text starts at its first line that is not blank: a list marker followed by two
+# blank lines ends an empty item, which would leave the item's paragraphs outside it.
+_LEADING_BLANK_LINES: Final[re.Pattern[str]] = re.compile(r"\A(?:[ \t]*(?:\r\n?|\n))+")
+# Pandoc reads a list item opening with [ ], [x] or [X] and a space or a tab as a task box, its
+# bracket escaped or not; that gap is written as a character reference instead, so the item keeps
+# its literal text, and a cut never splits the reference.
+_TASK_BOX: Final[re.Pattern[str]] = re.compile(r"\A(?P<box>\\\[(?:[ \t]+|[xX])\])(?P<gap>[ \t])")
+_OPEN_REFERENCE: Final[re.Pattern[str]] = re.compile(r"(?<!\\)&#?[0-9]*\Z")
+_ESCAPE: Final[str] = "\\"
+# Code is fenced with more backticks than its longest run, so no line of it can close the fence.
+_FENCE_CHAR: Final[str] = "`"
+_MIN_FENCE_CHARS: Final[int] = 3
+_BACKTICK_RUN: Final[re.Pattern[str]] = re.compile(r"`+")
+
+
+class _DoclingCell(Protocol):
+    """Minimal structural surface of one Docling table cell; its text is checked before use."""
+
+    @property
+    def text(self) -> object: ...
+
+
+class _DoclingTableData(Protocol):
+    """Minimal structural surface of one Docling table grid container."""
+
+    @property
+    def grid(self) -> Sequence[Sequence[_DoclingCell]]: ...
+
+
+class _DoclingTable(Protocol):
+    """Minimal structural surface of one Docling table item."""
+
+    @property
+    def data(self) -> _DoclingTableData: ...
+
+
+class _DoclingItem(Protocol):
+    """Minimal structural surface of one Docling document item: its label, a string enum."""
+
+    @property
+    def label(self) -> object: ...
+
+
+class _DoclingTextItem(_DoclingItem, Protocol):
+    """Minimal structural surface of a text-bearing item: docling-core's TextItem and its kinds."""
+
+    @property
+    def text(self) -> object: ...
+
+
+class _DoclingSectionHeader(_DoclingTextItem, Protocol):
+    """Minimal structural surface of a Docling section header: its level, 1 at the top."""
+
+    @property
+    def level(self) -> object: ...
+
+
+class _DoclingListItem(_DoclingTextItem, Protocol):
+    """Minimal structural surface of a Docling list item: whether it is numbered, and its marker."""
+
+    @property
+    def enumerated(self) -> object: ...
+
+    @property
+    def marker(self) -> object: ...
+
+
+class _DoclingDocument(Protocol):
+    """Minimal structural surface of a converted Docling document."""
+
+    @property
+    def tables(self) -> Sequence[_DoclingTable]: ...
+
+    @property
+    def pages(self) -> Sequence[object]: ...
+
+    def iterate_items(
+        self, *, with_groups: bool, traverse_pictures: bool
+    ) -> Iterable[tuple[_DoclingItem, int]]: ...
+
+
+class _DoclingConversionResult(Protocol):
+    """Minimal structural surface of a Docling conversion result."""
+
+    @property
+    def document(self) -> _DoclingDocument: ...
+
+
+class _DoclingConverter(Protocol):
+    """Minimal structural surface of docling.document_converter.DocumentConverter."""
+
+    def convert(self, source: object, *, max_num_pages: int) -> _DoclingConversionResult: ...
+
+
+class _DoclingConverterModule(Protocol):
+    """Minimal structural surface of docling.document_converter."""
+
+    # N802: the callable slot keeps the upstream class name.
+    def DocumentConverter(self) -> _DoclingConverter: ...  # noqa: N802
+
+
+class _DoclingModelsModule(Protocol):
+    """Minimal structural surface of docling.datamodel.base_models."""
+
+    # N802: the callable slot keeps the upstream class name.
+    def DocumentStream(self, *, name: str, stream: io.BytesIO) -> object: ...  # noqa: N802
+
+
+class _DoclingExceptionsModule(Protocol):
+    """Minimal structural surface of docling.exceptions."""
+
+    BaseError: type[Exception]
+
+
+@dataclass(slots=True)
+class _TableBudget:
+    """What is left of one document's shared table budgets: cells and characters."""
+
+    cells: int = MAX_TOOL_TABLE_CELLS
+    chars: int = MAX_TOOL_TABLE_TEXT_CHARS
+
+    @property
+    def spent(self) -> bool:
+        """Returns True once either budget is used up."""
+        return self.cells <= 0 or self.chars <= 0
+
+    def take(self, row: Sequence[_DoclingCell]) -> tuple[str, ...]:
+        """Copies the row's capped cell texts, in order, while the budgets still cover them.
+
+        Raises:
+            TypeError: A cell's text is not a string; the adapter refuses the document.
+        """
+        kept: list[str] = []
+        for cell in row[:MAX_TOOL_TABLE_COLUMNS]:
+            if self.spent:
+                break
+            value = cell.text
+            if not isinstance(value, str):
+                raise TypeError(_CELL_TYPE_REFUSAL)
+            text = value[: min(MAX_TOOL_TEXT_CHARS, self.chars)]
+            self.cells -= 1
+            self.chars -= len(text)
+            kept.append(text)
+        return tuple(kept)
+
+
+def _extract_tables(tables: Sequence[_DoclingTable]) -> tuple[ExtractedTable, ...]:
+    """Copies Docling's grids within the row, column and text caps and one shared budget.
+
+    The budget is spent cell by cell in document order, so no more than it allows is ever copied:
+    the row where it runs out is the last one kept, and every later row and table is dropped. A
+    row with no cell and a table with no row left are dropped too, so nothing is kept for free.
+    """
+    budget = _TableBudget()
+    extracted: list[ExtractedTable] = []
+    for table in tables:
+        if budget.spent:
+            break
+        grid = table.data.grid[:MAX_TOOL_TABLE_ROWS]
+        rows = itertools.takewhile(lambda _row: not budget.spent, grid)
+        kept = tuple(cells for cells in map(budget.take, rows) if cells)
+        if kept:
+            extracted.append(ExtractedTable(rows=kept))
+    return tuple(extracted)
+
+
+@dataclass(slots=True)
+class _MarkdownBudget:
+    """The Markdown kept so far and what is left of MAX_TOOL_TEXT_CHARS."""
+
+    room: int = MAX_TOOL_TEXT_CHARS
+    pieces: list[str] = field(default_factory=list)
+
+    @property
+    def spent(self) -> bool:
+        """Returns True once the cap is reached."""
+        return self.room <= 0
+
+    def emit(self, piece: str) -> None:
+        """Keeps as much of one written piece as the room left allows; every character counts."""
+        kept = piece[: self.room]
+        if kept:
+            self.pieces.append(kept)
+            self.room -= len(kept)
+
+
+def _as_text(text: str, indent: str) -> str:
+    """Writes text so that no line of it opens a Markdown block and no span opens inline markup.
+
+    Each line break, a CR LF pair or a lone CR included, is written as LF. At each line start the
+    indentation is dropped and a block mark escaped, and every inline mark is escaped. Each line
+    after the first that is not blank opens with indent, so a list item's later lines and
+    paragraphs stay inside that item.
+    """
+    written = _LINE_BREAKS.sub(_LINE_BREAK, text)
+
+    def escaped(match: re.Match[str]) -> str:
+        if match["inline"] is not None:
+            return _ESCAPE + match["inline"]
+        if match["mark"] is not None:
+            opened = _ESCAPE + match["mark"]
+        elif match["ordinal"] is not None:
+            opened = match["ordinal"] + _ESCAPE + match["delimiter"]
+        else:
+            opened = ""
+        blank = not opened and written[match.end() : match.end() + 1] in {_LINE_BREAK, ""}
+        return opened if match.start() == 0 or blank else indent + opened
+
+    return _TEXT_MARKS.sub(escaped, written)
+
+
+def _list_item_text(text: str, indent: str) -> str:
+    """Writes a list item's text from its first line that is not blank, a task box kept as text.
+
+    The text's later lines open with indent, so its paragraphs stay inside the item.
+    """
+    written = _as_text(_LEADING_BLANK_LINES.sub("", text), indent)
+    return _TASK_BOX.sub(lambda task: f"{task['box']}&#{ord(task['gap'])};", written, count=1)
+
+
+def _cut(written: str, room: int) -> str:
+    """Cuts written text to the room left, never inside an escape or a character reference.
+
+    Every backslash in written text belongs to an escape, so an odd run of them at the end of a
+    cut means the last one lost the character it escaped; that backslash is dropped too. The one
+    unescaped & opens the character reference of a task box's gap, kept whole or not at all.
+    """
+    if len(written) <= room:
+        return written
+    kept = _OPEN_REFERENCE.sub("", written[: max(room, 0)])
+    trailing = len(kept) - len(kept.rstrip(_ESCAPE))
+    return kept[:-1] if trailing % 2 else kept
+
+
+def _fence_for(code: str) -> str:
+    """Returns a backtick fence longer than every backtick run in the code, three at least."""
+    longest = max((len(run) for run in _BACKTICK_RUN.findall(code)), default=0)
+    return _FENCE_CHAR * max(_MIN_FENCE_CHARS, longest + 1)
+
+
+def _code_prefix(code: str, room: int) -> str:
+    """Returns the longest prefix of the code that fits room together with its own two fences.
+
+    A prefix's fence follows the prefix's own backtick runs, never those of code cut away, and
+    grows with the prefix, so the longest prefix that fits is found by halving the range.
+    """
+    low, high = 0, len(code)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if middle + 2 * len(_fence_for(code[:middle])) <= room:
+            low = middle
+        else:
+            high = middle - 1
+    return code[:low]
+
+
+def _paragraph_mark(item: _DoclingTextItem, kind: str) -> str:
+    """Returns the Markdown that opens a text item's paragraph: a heading or list mark, or none.
+
+    A numbered list item keeps its own marker, so 4. stays 4., whenever Markdown reads that
+    marker as an ordered-list marker; any other list item is a bullet.
+    """
+    if kind == _TITLE_LABEL:
+        return _HEADING_MARK + " "
+    if kind == _SECTION_HEADER_LABEL:
+        level = cast(_DoclingSectionHeader, item).level
+        depth = level + 1 if isinstance(level, int) else 2
+        return _HEADING_MARK * min(max(depth, 2), _MAX_HEADING_MARKS) + " "
+    if kind == _LIST_ITEM_LABEL:
+        listed = cast(_DoclingListItem, item)
+        marker = listed.marker.strip() if isinstance(listed.marker, str) else ""
+        if listed.enumerated is True and _ORDERED_MARKER.fullmatch(marker) is not None:
+            return marker + " "
+        return _BULLET_MARK
+    return ""
+
+
+def _write_item(budget: _MarkdownBudget, item: _DoclingTextItem, kind: str, text: str) -> None:
+    """Writes one text item within the budget: code fenced as code, any other text escaped.
+
+    The item's own marks (the separator, a heading or list mark, the opening fence, and the
+    closing line break and fence) are kept whole and reserved before its text is cut, so a cut
+    item still closes its block and no mark is written without text. A title or heading is kept
+    on one line, and a list item's text starts at its first line that is not blank, keeps a task
+    box as text and indents its later lines to its mark. The text is cut to the room its marks
+    leave before it is copied (a code item's, to the room its separator leaves) and what is
+    written of it is cut to the same room: a code item keeps its longest prefix that fits with its
+    own fences, sized by that prefix alone. An item cut there is the last one written, even when
+    dropped indentation leaves room.
+    """
+    separator = _MARKDOWN_SEPARATOR if budget.pieces else ""
+    if kind == _CODE_LABEL:
+        source = text[: max(budget.room - len(separator), 0)]
+        written = source
+        kept = _code_prefix(source, budget.room - len(separator) - 2 * len(_LINE_BREAK))
+        fence = _fence_for(kept)
+        opening, closing = separator + fence + _LINE_BREAK, _LINE_BREAK + fence
+    else:
+        mark = _paragraph_mark(item, kind)
+        opening, closing = separator + mark, ""
+        source = text[: max(budget.room - len(opening), 0)]
+        lines = source
+        if kind in _HEADING_LABELS:
+            lines = _HEADING_BREAKS.sub(_SPACE, _LINE_BREAKS.sub(_LINE_BREAK, source))
+        if kind == _LIST_ITEM_LABEL:
+            written = _list_item_text(lines, _SPACE * len(mark))
+        else:
+            written = _as_text(lines, "")
+        kept = _cut(written, budget.room - len(opening))
+    if kept:
+        budget.emit(opening + kept + closing)
+    if len(source) < len(text) or len(kept) < len(written):
+        budget.room = 0
+
+
+def _export_markdown(document: _DoclingDocument) -> str:
+    """Writes the document's Markdown item by item, keeping at most MAX_TOOL_TEXT_CHARS.
+
+    Items are read lazily in Docling's reading order, without groups or picture contents. An
+    item's label tells whether it carries text before its text is read, and that read is direct,
+    so a provider's lookup failure is refused at the adapter boundary, never taken for an item
+    without text. Every character written counts against the cap and the walk stops at it, so no
+    later item is read; each text is cut to the room left before it is copied.
+    """
+    budget = _MarkdownBudget()
+    for item, _depth in document.iterate_items(with_groups=False, traverse_pictures=False):
+        label = item.label
+        kind = getattr(label, "value", label)
+        if kind not in _TEXT_LABELS:
+            continue
+        text_item = cast(_DoclingTextItem, item)
+        text = text_item.text
+        if not isinstance(text, str):
+            raise TypeError(_TEXT_TYPE_REFUSAL)
+        if text:
+            _write_item(budget, text_item, kind, text)
+            if budget.spent:
+                break
+    return "".join(budget.pieces)
+
+
+class DoclingExtractor:
+    """The document extractor; satisfies DocumentExtractorPort structurally."""
+
+    async def extract(self, document: DocumentInput) -> ExtractedContent:
+        """Extracts bounded text, tables and page count without writing a file."""
+        return await asyncio.to_thread(self._extract_blocking, document)
+
+    def _extract_blocking(self, document: DocumentInput) -> ExtractedContent:
+        try:
+            converter_mod = cast(
+                _DoclingConverterModule,
+                importlib.import_module("docling.document_converter"),
+            )
+            models_mod = cast(
+                _DoclingModelsModule,
+                importlib.import_module("docling.datamodel.base_models"),
+            )
+            exceptions_mod = cast(
+                _DoclingExceptionsModule,
+                importlib.import_module("docling.exceptions"),
+            )
+        except ImportError as error:
+            raise ToolUnavailableError() from error
+        stream_name = _EXTENSION_BY_CONTENT_TYPE.get(document.content_type, "document.bin")
+        # Every step that touches Docling, from the stream to the page count, is inside one
+        # boundary, so whatever it raises, a lookup, attribute or type failure included, reaches
+        # the caller as ToolRefusedError and nothing else.
+        try:
+            stream = models_mod.DocumentStream(name=stream_name, stream=io.BytesIO(document.data))
+            converted = (
+                converter_mod.DocumentConverter()
+                .convert(stream, max_num_pages=document.max_pages)
+                .document
+            )
+            content = ExtractedContent(
+                text=_export_markdown(converted),
+                tables=_extract_tables(converted.tables),
+                pages=max(len(converted.pages), 1),
+            )
+        except (
+            exceptions_mod.BaseError,
+            AttributeError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            raise ToolRefusedError() from error
+        return content
+'''
+
+tesseract_ocr_example = '''"""The OCR adapter: the fixed Tesseract CLI over stdin and stdout, bounded in time and output.
+
+Created_on: 25th-Oct-2026
+Created_by: Rusty (AI Developer)
+Updated_on: 25th-Oct-2026
+Updated_by: Rusty (AI Developer)
+Reviewed_by: the project reviewer
+Review_date: 25th-Oct-2026
+Domain_expert: the voice-pipeline owner
+Related_tickets: L-92, L-111, L-120
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+
+from {worker_package}.application.errors import (
+    ToolRefusedError,
+    ToolTimeoutError,
+    ToolUnavailableError,
+)
+from {worker_package}.application.models.tool_models import OcrInput, OcrResult
+from {worker_package}.constants.tools import (
+    MAX_TOOL_TEXT_CHARS,
+    TESSERACT_MAX_OUTPUT_BYTES,
+    TESSERACT_TIMEOUT_SECONDS,
+)
+from {worker_package}.infrastructure.config.settings import child_environment
+from {worker_package}.infrastructure.ocr.constants import TESSERACT_ARGV
+
+
+async def _feed(stdin: asyncio.StreamWriter, data: bytes) -> None:
+    """Writes the image to the CLI's stdin and closes it; a CLI that stops reading ends it."""
+    with contextlib.suppress(ConnectionError):
+        stdin.write(data)
+        await stdin.drain()
+    stdin.close()
+
+
+async def _bounded_output(stdout: asyncio.StreamReader) -> bytes:
+    """Reads stdout to its end, keeping its first TESSERACT_MAX_OUTPUT_BYTES and no more."""
+    kept = bytearray()
+    while chunk := await stdout.read(TESSERACT_MAX_OUTPUT_BYTES):
+        kept += chunk[: TESSERACT_MAX_OUTPUT_BYTES - len(kept)]
+    return bytes(kept)
+
+
+async def _exchange(process: asyncio.subprocess.Process, data: bytes) -> bytes:
+    """Feeds stdin while stdout is read, so neither pipe can stall the other."""
+    if process.stdin is None or process.stdout is None:
+        raise ToolUnavailableError()
+    async with asyncio.TaskGroup() as group:
+        group.create_task(_feed(process.stdin, data))
+        output = group.create_task(_bounded_output(process.stdout))
+    return output.result()
+
+
+async def _reap(process: asyncio.subprocess.Process) -> None:
+    """Waits until the killed child is reaped; a cancellation meanwhile waits for it too.
+
+    The wait runs as its own task, and a cancellation that arrives while it runs is held and
+    raised again only once the child has exited, so no caller hears of it before the reap.
+    """
+    reaping = asyncio.create_task(process.wait())
+    held: asyncio.CancelledError | None = None
+    while not reaping.done():
+        try:
+            await asyncio.wait((reaping,))
+        except asyncio.CancelledError as cancelled:
+            held = cancelled
+    if held is not None:
+        raise held
+    await reaping
+
+
+class TesseractOcr:
+    """Runs the fixed Tesseract CLI over stdin/stdout; satisfies OcrPort structurally."""
+
+    async def recognize(self, image: OcrInput) -> OcrResult:
+        """Recognizes text from image bytes without writing a temporary file.
+
+        The CLI gets the allow-listed child environment only, no {PROJECT}_ key and no
+        secret; its stderr is discarded and its stdout is read within TESSERACT_MAX_OUTPUT_BYTES.
+        Past TESSERACT_TIMEOUT_SECONDS, or when the call is cancelled, it is killed and reaped
+        before the timeout or the cancellation reaches the caller.
+
+        Args:
+            image: The typed image bytes.
+
+        Returns:
+            The recognized text, capped at MAX_TOOL_TEXT_CHARS.
+
+        Raises:
+            ToolUnavailableError: The CLI could not be started: missing, not executable or refused.
+            ToolTimeoutError: The CLI outran TESSERACT_TIMEOUT_SECONDS.
+            ToolRefusedError: The CLI exited non-zero.
+        """
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *TESSERACT_ARGV,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=child_environment(),
+            )
+        except OSError as error:
+            raise ToolUnavailableError() from error
+        try:
+            async with asyncio.timeout(TESSERACT_TIMEOUT_SECONDS):
+                output = await _exchange(process, image.data)
+                returncode = await process.wait()
+        except TimeoutError as error:
+            raise ToolTimeoutError() from error
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+            await _reap(process)
+        if returncode != 0:
+            raise ToolRefusedError()
+        return OcrResult(text=output.decode("utf-8", errors="replace")[:MAX_TOOL_TEXT_CHARS])
+'''
+
+[quick_check]
+check = """
+✅ three POST routes from CONTROL_PATH_TOOL_* constants, behind verify_control_call
+✅ schemas frozen with extra="forbid"; base64 bodies bounded; service owns the decoded caps
+✅ ToolService calls one port per method and applies every cap
+✅ ports are Protocols named for the capability; models are frozen dataclasses
+✅ each adapter lazy-imports its one heavy library or runs its one fixed CLI
+✅ every render runs in a fresh helper process whose environment holds no {PROJECT}_ key or secret, and so does the OCR CLI
+✅ the worker bounds the helper's launch and then its page time (script plus wait), then kills and reaps it, in finally, so a cancelled render reaps it too
+✅ helper messages are ensure_ascii=False UTF-8 JSON, and RENDER_HELPER_MAX_REQUEST_BYTES/REPLY_BYTES hold the worst case of every capped field
+✅ the page's title, text and outline are capped in an isolated world before transfer; the final URL is read once, checked and answered
+✅ OCR stdout is read within TESSERACT_MAX_OUTPUT_BYTES and stderr discarded; a document's tables share one cell and text budget
+✅ no file written, no shell, no download, no foreign navigation, no model call
+✅ the init script follows route_web_socket and deletes all nine _DISABLE_BROWSER_APIS_SCRIPT globals
+✅ the WebSocket route handler makes no route call; Chromium always gets the five _launch_args flags
+✅ every render runs behind its own egress proxy on 127.0.0.1 port 0, which ends every connection in finally
+✅ a DNS host without checked_address is refused before any process starts; nothing resolves a name
+✅ the proxy dials only (checked_address or the URL's IP literal, checked port) and refuses the rest with 403
+✅ an http render forwards same-origin absolute-URI requests only; an https render tunnels its one authority
+✅ on plain HTTP forwarding, a Sec-Purpose/Purpose prefetch or prerender is refused before any upstream
+   socket opens (inside an https tunnel no header is visible; server-tools.toml [egress_proxy] residual)
+✅ an Upgrade, chunked, malformed or over-long request is refused before any upstream socket opens
+✅ a forwarded request loses every hop-by-hop field, the ones its Connection header names included
+✅ Chromium's own browser_ui targets are ignored; every other secondary target is closed and refused
+✅ a missing runtime, browser, proxy socket or OCR CLI that cannot start (any OSError) is ToolUnavailableError, a timeout ToolTimeoutError, a refusal ToolRefusedError
+✅ every Docling step, from the stream to the page count, is inside one typed boundary, a lookup failure included
+✅ the Markdown is written item by item and stops at MAX_TOOL_TEXT_CHARS: a text item is told by its label before its text is read, a numbered list item keeps its marker and indents its later lines to it, a list item's text starts at its first line that is not blank and a task box ([ ], [x] or [X]) opening it stays text, its gap a character reference no cut splits, a title or heading stays one line, code is fenced, a line-leading mark or ordinal (digits, one letter or a Roman numeral before a dot or a parenthesis) and every inline mark are escaped, every written character counts, an item's marks and closing fence are reserved before its text is cut and no cut parts an escape, a cut code item keeps its longest prefix whose own fences fit, no item is read past the cap and each text is cut to the room its marks leave before it is copied; a row with no cell and a table with no row are dropped, and a cell whose text is not a string is ToolRefusedError
+✅ the render and OCR reaps run as their own tasks and hold a cancellation back until the child has exited
+✅ the helper wire escapes a lone surrogate, so it is valid UTF-8, and every public text field writes one as U+FFFD
+✅ a host is percent-decoded, mapped by idna.uts46_remap (nontransitional, no STD3 rules) and written in punycode; a joiner outside the contexts IDNA's ContextJ rule allows, or a forbidden domain code point refuses it
+✅ the final URL comparison keeps the ? and # markers, while network request matching ignores the fragment
+✅ a CONNECT head meets the same header grammar as a forwarded one; the TLS inside a tunnel is never read
+✅ main.py constructs the adapters once and registers one handler per error class
+❌ a route that launches a browser or parses a document
+❌ a provider word in a name, a log line or an error message
+❌ an import of playwright/docling at module load
+❌ a rendered page that can still open a socket, a datagram path, a worker or a second window
+❌ a browser process that can reach any host but the checked upstream, through the proxy or around it
+"""

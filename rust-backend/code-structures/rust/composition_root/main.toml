@@ -1,0 +1,392 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "entry_point"
+layer = "composition_root"
+description = "Server entry point: the default serve command and the migrate subcommand"
+rust_type = "function"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "private"
+function_name = "main"
+mutability = "immutable"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+std = ["std::process::ExitCode"]
+external = []
+
+[imports.rules]
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// src/main.rs
+use std::process::ExitCode;
+
+use {project}_backend::bootstrap::{self, BootstrapError, config::AppConfig};
+
+/*
+Description: Entry point of the backend binary. With no argument or `serve` it starts the API
+server, and with `migrate` it runs bootstrap::migrate::run and exits without serving. The default
+path never migrates unless the loaded config sets migrate_on_serve, so an ordinary deploy cannot
+change the schema by starting the server. It parses nothing domain-specific: the bootstrap phases
+load the environment, install observability, build the state and router, and serve.
+
+Parameters: None - the process arguments select serve or migrate.
+
+Returns: ExitCode::SUCCESS, or ExitCode::FAILURE after printing the bootstrap error with Display
+on stderr (never Debug, never a panic).
+
+Errors: BootstrapError from a bad command, a missing key, a failed migration or a failed bind;
+main prints it once and returns a failure exit code.
+
+Side Effects: Installs logging, opens the runtime dependencies, runs migrations when asked, binds
+the listener, and waits for Ctrl-C or SIGTERM.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 26th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+#[shared_async_infrastructure::tokio::main(crate = "shared_async_infrastructure::tokio")]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The subcommands the binary accepts; the absent argument is serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    /// Start the API server; the default.
+    Serve,
+    /// Run the pending migrations and exit.
+    Migrate,
+}
+
+/// Maps the process arguments to the one command to run.
+fn command_from_args() -> Result<Command, BootstrapError> {
+    match std::env::args().nth(1).as_deref() {
+        None | Some("serve") => Ok(Command::Serve),
+        Some("migrate") => Ok(Command::Migrate),
+        Some(other) => Err(BootstrapError::Usage(other.to_string())),
+    }
+}
+
+/// Runs the selected command through the bootstrap phases in order.
+async fn run() -> Result<(), BootstrapError> {
+    let config = AppConfig::from_env()?;
+    bootstrap::observability::init(&config)?;
+    match command_from_args()? {
+        Command::Migrate => bootstrap::migrate::run(&config).await,
+        Command::Serve => {
+            if config.database.migrate_on_serve {
+                bootstrap::migrate::run(&config).await?;
+            }
+            let state = bootstrap::state::build(&config).await?;
+            let router = bootstrap::router::build(state);
+            bootstrap::serve::run(router, &config).await
+        }
+    }
+}
+"""
+
+
+module_wiring_example = """
+// src/server/loan_wiring.rs: the lending module's command wiring that the command binaries invoke
+// (design-rules/presentation/commands/handlers.toml [example]). for_command takes the process
+// option the binary read (--config: a JSON DatabaseConfig; the environment when absent) and the
+// shutdown token the binary armed; it selects the database configuration from one source, validates
+// it, builds the lending use cases once over the loan store, and each
+// {command_name}_cli_handler() hands out a ready-built handler.
+use std::path::Path;
+use std::sync::Arc;
+
+use lending_application::orchestration::services::{
+    CancelLoansUseCase, LoanApplicationService, LoanUseCases,
+};
+use lending_application::ports::CancellationSignal;
+use lending_infrastructure::repositories::PostgresLoanRepository;
+use lending_presentation::commands::errors::CliError;
+use lending_presentation::commands::handlers::{CancelLoansCliHandler, ListLoansCliHandler};
+use shared_async_infrastructure::CancellationToken;
+use shared_common_infrastructure::models::config::DatabaseConfig;
+use user_domain::errors::RepositoryError;
+use user_infrastructure::services::factories::DatabaseConnectionFactory;
+
+pub struct LoanWiring {
+    service: Arc<LoanApplicationService>,
+    cancel: Arc<dyn CancelLoansUseCase>,
+    cancellation: TokenCancellationSignal,
+}
+
+impl LoanWiring {
+    pub async fn for_command(
+        config: Option<&Path>,
+        shutdown: CancellationToken,
+    ) -> Result<Self, LoanWiringError> {
+        // One source: --config names a JSON DatabaseConfig; without it the process environment
+        // is read. A --config run never needs the database environment variables.
+        let database = match config {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|_| LoanWiringError::Config)?;
+                shared_serialization_infrastructure::from_json::<DatabaseConfig>(&text)
+                    .map_err(|_| LoanWiringError::Config)?
+            }
+            None => DatabaseConfig::from_env().map_err(|_| LoanWiringError::Config)?,
+        };
+        // The selected value is validated before any pool opens, whichever source it came from
+        database.validate().map_err(|_| LoanWiringError::Config)?;
+        let pool = DatabaseConnectionFactory::new(Arc::new(database))
+            .create()
+            .await
+            .map_err(LoanWiringError::Database)?;
+
+        // One value implements every lending use case; each caller holds the contract it calls.
+        // The one IdFactory and Clock implementations (shared-id- and shared-time-infrastructure)
+        let use_cases = Arc::new(LoanUseCases::new(
+            PostgresLoanRepository::new(pool),
+            shared_id_infrastructure::UuidIdFactory,
+            shared_time_infrastructure::SystemClock,
+        ));
+        let service = Arc::new(LoanApplicationService::new(
+            use_cases.clone(),
+            use_cases.clone(),
+            use_cases.clone(),
+            use_cases.clone(),
+        ));
+        Ok(Self {
+            service,
+            cancel: use_cases,
+            cancellation: TokenCancellationSignal::new(shutdown),
+        })
+    }
+
+    pub fn list_loans_cli_handler(&self) -> ListLoansCliHandler {
+        ListLoansCliHandler::new(Arc::clone(&self.service))
+    }
+
+    pub fn cancel_loans_cli_handler(&self) -> CancelLoansCliHandler<TokenCancellationSignal> {
+        CancelLoansCliHandler::new(Arc::clone(&self.cancel), self.cancellation.clone())
+    }
+}
+
+/// The cancellation contract over the binary's shutdown token (Ctrl-C / SIGTERM).
+#[derive(Clone)]
+pub struct TokenCancellationSignal(CancellationToken);
+
+impl TokenCancellationSignal {
+    pub fn new(token: CancellationToken) -> Self {
+        Self(token)
+    }
+}
+
+impl CancellationSignal for TokenCancellationSignal {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
+/// Why the lending command wiring could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum LoanWiringError {
+    /// The --config file or the environment is unusable (exit 2).
+    #[error("the lending configuration is unusable")]
+    Config,
+    /// The loan store is unavailable; the pool factory logged the cause (exit 1).
+    #[error("the loan database is unavailable: {0}")]
+    Database(RepositoryError),
+}
+
+/*
+Purpose: Turns a LoanWiringError into the CliError a binary ends with, so src/bin/list_loans.rs
+and src/bin/cancel_loans.rs write CliError::from(error).into_exit_code() when
+LoanWiring::for_command fails.
+
+Trait: From<LoanWiringError> for lending_presentation::commands::errors::CliError
+
+Mapping:
+- Config -> CliError::Config (2): the file named by --config, or the environment, is missing or
+  unusable
+- Database -> CliError::Startup (1): the loan database cannot be opened
+
+Placement: In src/server/loan_wiring.rs next to LoanWiringError: the error type is local, so the
+impl is allowed, and binaries need no mapping code of their own
+
+Generics: None
+
+Trait Bounds: None
+
+Created_on: 7th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+impl From<LoanWiringError> for CliError {
+    fn from(error: LoanWiringError) -> Self {
+        let message = error.to_string();
+        match error {
+            LoanWiringError::Config => Self::Config(message),
+            LoanWiringError::Database(_) => Self::Startup(message),
+        }
+    }
+}
+
+// src/server/account_wiring.rs (excerpt): the account module implements SessionVerifier over its
+// session store (account-application). Its for_server(config) builds that verifier once over the
+// database pool, like UserWiring::for_server, and the wiring shares the one verifier with every
+// module router that needs a signed-in user.
+use std::sync::Arc;
+
+use shared_identity_application::ports::SessionVerifier;
+use shared_web_presentation::axum::Router;
+
+pub struct AccountWiring {
+    session_verifier: Arc<dyn SessionVerifier>,
+    router: Router,
+}
+
+impl AccountWiring {
+    /// The bearer-session verifier every authenticated module router is layered with.
+    pub fn session_verifier(&self) -> Arc<dyn SessionVerifier> {
+        Arc::clone(&self.session_verifier)
+    }
+
+    /// The account module's own routes (login, verify and the Wear sign-in routes).
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+}
+
+// src/server/user_wiring.rs: the user module's server wiring that bootstrap/state.rs invokes. It
+// builds the module's adapters from the configuration, specializes UserApplicationService and
+// UserController with them (the concrete R, I and C of the generic presentation types), puts the
+// user routes behind the bearer check over the shared session verifier and, inside it, the
+// per-user rate limiter over the process's one RateLimiter, and hands out the module's router.
+use std::sync::Arc;
+
+use shared_identity_application::ports::SessionVerifier;
+use shared_identity_infrastructure::adapters::PostgresRateLimitBucketStore;
+use shared_web_presentation::axum::Router;
+use user_application::orchestration::handlers::UserHandlers;
+use user_application::orchestration::services::UserApplicationService;
+use user_application::transformation::mappers::UserMapper;
+use user_domain::errors::RepositoryError;
+use user_infrastructure::repositories::PostgresUserRepository;
+use user_infrastructure::services::factories::DatabaseConnectionFactory;
+use user_presentation::endpoints::controllers::UserController;
+use user_presentation::endpoints::handlers::{AppState, create_router};
+use user_presentation::middleware::{AuthMiddleware, RateLimitMiddleware, RateLimiter};
+
+use crate::bootstrap::config::AppConfig;
+
+pub struct UserWiring {
+    router: Router,
+}
+
+impl UserWiring {
+    pub async fn for_server(
+        config: &AppConfig,
+        session_verifier: Arc<dyn SessionVerifier>,
+        limiter: Arc<RateLimiter>,
+    ) -> Result<Self, UserWiringError> {
+        let pool = DatabaseConnectionFactory::new(Arc::new(config.database.clone()))
+            .create()
+            .await
+            .map_err(UserWiringError::Database)?;
+        let repository = PostgresUserRepository::new(pool.clone());
+        // The one IdFactory and Clock implementations (shared-id- and shared-time-infrastructure)
+        let ids = shared_id_infrastructure::UuidIdFactory;
+        let clock = shared_time_infrastructure::SystemClock;
+        let handlers = UserHandlers::new(repository.clone(), ids, clock);
+        let service = UserApplicationService::new(handlers, repository, UserMapper::new());
+        let state = AppState {
+            user_controller: Arc::new(UserController::new(Arc::new(service))),
+        };
+        // Every user route sits behind auth_middleware over the account module's verifier and,
+        // inside it, the per-user limiter: the shared in-process counters, the configured proxy
+        // hops, the logger, the SHA-256 hasher and the persisted bucket store
+        let auth = AuthMiddleware::new(session_verifier);
+        let rate_limit = Arc::new(RateLimitMiddleware::new(
+            limiter,
+            config.server.trusted_proxy_hops,
+            Arc::new(shared_observability_infrastructure::TracingStructuredLogger),
+            Arc::new(shared_crypto_infrastructure::Sha256Hasher),
+            Arc::new(PostgresRateLimitBucketStore::new(pool)),
+        ));
+        Ok(Self {
+            router: create_router(state, auth, rate_limit),
+        })
+    }
+
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+}
+
+/// Why the user module's server wiring could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum UserWiringError {
+    /// The database pool could not be opened; the repository logged the cause.
+    #[error("the user database is unavailable: {0}")]
+    Database(RepositoryError),
+}
+"""

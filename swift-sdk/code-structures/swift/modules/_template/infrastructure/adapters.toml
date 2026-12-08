@@ -1,0 +1,582 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "adapters"
+layer = "infrastructure"
+description = '''
+An adapter is a `final class {Name}Adapter` that implements exactly one domain contract over
+one Apple framework capability: the audio tap, the notification center, the connectivity
+monitor, the capability probe, the settings URL builder, the host-conflict probe, the three
+`Uniffi*Adapter`s and `SystemClockAdapter`. It converts framework objects to domain values at
+its own boundary and returns the kernel's `PortError`, so no `AVFoundation`, `UserNotifications`,
+`Security`, `os` or `UIKit` type appears in the contract member's signature. It is the only file
+that names its framework for that capability. A sink adapter enqueues and returns; a
+request/response adapter waits within the callback timeout. The class states `Isolation:`,
+`Threading:` and `Platform Constraint:` because a framework callback does not run on the
+caller's task. The module wiring constructs every adapter; no other target names one.
+'''
+swift_type = "final class"
+file_pattern = "{Name}Adapter.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+[template]
+visibility = "package"
+declaration = "final class"
+name_pattern = "{Name}Adapter"
+body = '''
+package final class {Name}Adapter: {Name}Contract, Sendable {
+    /// The framework object; the only stored reference the adapter holds.
+    private let {platform}: {PlatformType}
+
+    /// Creates the adapter over the framework object the composition root passes.
+    package init({platform}: {PlatformType} = {PlatformType}.{shared}) {
+        self.{platform} = {platform}
+    }
+
+    /// Isolation:
+    /// a `final class: Sendable`; the framework object is thread-safe and nothing else is stored.
+    ///
+    /// Threading:
+    /// callable from any task; the framework callback is bridged with a continuation and resumes
+    /// on the caller's executor.
+    ///
+    /// Platform Constraint:
+    /// the availability or permission the call needs, and the `PortError` it maps to when the
+    /// framework refuses.
+    package func {member}(_ {argument}: {Type}) async throws -> Result<{Return}, PortError> {
+        do {
+            let value = try await {platform}.{call}({argument})
+            return .success({convert}(value))
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            return .failure(.unavailable)
+        }
+    }
+
+    /// Unregisters the observer this adapter installed; idempotent.
+    package func stop() {
+        {platform}.removeObserver(self)
+    }
+}
+'''
+notes = '''
+One class, one port, one framework. The class states its isolation and threading, holds what
+the framework needs and returns a kernel error. A sink adapter enqueues and returns at once; a
+request/response adapter waits within the callback timeout and reports `.timedOut` when the
+framework never answers. Every framework error is caught at this boundary and mapped: a denied
+permission is `.denied`, a missing capability is `.unsupported`, a gone object is `.notFound`.
+The mapping is total, so the caller never sees an `NSError` and never needs the framework import.
+Cancellation is rethrown, never mapped, so a cancelled task reads as cancelled rather than as a
+platform fault. The adapter does not own a task; the caller does. A framework type may appear in
+an `init` parameter because the composition root builds the adapter, but never in a contract
+member's signature. A delegate callback is bridged once, in the adapter, and the continuation is
+resumed exactly once on every path.
+'''
+
+[conformances]
+required = ["Sendable"]
+conditional = []
+notes = '''
+`Sendable`; `@unchecked Sendable` only on the seven audited types (`UniffiKioskControllerAdapter`,
+`UniffiAgentEventSinkAdapter`, `UniffiLogSinkAdapter`, `AvAudioCaptureAdapter`, `SdkStateSource`, `SinkRegistry`,
+`RingBuffer`) and with a `// reason:` line.
+The class is `final` so `Sendable` can be checked: every stored property is a `let` of a
+thread-safe framework object or an immutable value. An adapter that must mutate a cache is an
+`actor` instead, and its contract member is still `async`. `Equatable`, `Hashable` and
+`CustomStringConvertible` are not adopted: an adapter is a service, not a value, and printing
+one would leak the framework handle. `@unchecked Sendable` is not a shortcut for a mutable
+property; the audit names the lock or the queue that makes the access safe.
+'''
+
+[properties]
+default_visibility = "internal"
+val_only = true
+constructor_properties = true
+notes = '''
+`private let` platform objects and the one `@unchecked` cell; no public stored property. The
+framework object is injected so a test can pass a double, and the default argument reads the
+process-wide object only at the composition root. No adapter stores a view, a view controller or
+a delegate that outlives a call; a delegate is `weak` when the framework already retains it.
+A cache or a counter is the one mutable cell, guarded by a lock or confined to the actor, and it
+is the only property that is not a `let`. Constants the adapter compares live in
+`{Module}InfrastructureConstants`, not as a literal here.
+'''
+
+[methods]
+
+notes = '''
+The port's members, plus a `start`/`stop` pair when the capability has a lifecycle; every method
+names its thread. The contract members are the only `public` methods. A private conversion
+helper turns one framework record into one domain value and is unit-tested through the public
+member. A member that can hang is bounded by the injected timeout. A lifecycle pair is
+idempotent: `start` twice registers once, `stop` twice is a no-op, and `deinit` does not call
+either because the composition root owns the lifetime.
+'''
+
+[[methods.common]]
+name = "{member}"
+signature = "package func {member}(_ {argument}: {Type}) async throws -> Result<{Return}, PortError>"
+returns = "Result<{Return}, PortError>"
+description = '''
+One contract operation over the framework. It converts at the boundary, bounds a hanging call,
+propagates `CancellationError` untouched, maps every other framework error to `PortError` and
+returns a domain value. The caller switches on the result; a `nil` or missing framework object is
+`.notFound`, not a crash.
+'''
+
+[[methods.common]]
+name = "scheduleRenewalReminder"
+signature = "package func scheduleRenewalReminder(for loanId: LoanId, dueOn: CalendarDay) async throws -> Result<ReminderReceipt, PortError>"
+returns = "Result<ReminderReceipt, PortError>"
+description = '''
+The notification adapter's one scheduling member. The body names no hardcoded English string and no
+fine amounts: localized keys and `userInfo` keys come from `LendingInfrastructureConstants`, and
+the identifier is `loanId.rawValue`, so a second call replaces the first reminder instead of
+posting two. `CancellationError` is rethrown untouched.
+'''
+
+[[methods.common]]
+name = "start"
+signature = "package func start()"
+returns = "Void"
+description = '''
+Installs the observer or begins the stream. Idempotent, called once by the phase that owns the
+adapter's lifetime. A capability with no lifecycle has no `start`.
+'''
+
+[[methods.common]]
+name = "stop"
+signature = "package func stop()"
+returns = "Void"
+description = '''
+Removes the observer, cancels the stream and releases the framework object's callback. Idempotent
+and safe from any task; the adapter is unusable for callbacks afterwards but its last result is
+still readable. Called by the same phase that called `start`, never by a caller.
+'''
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = []
+
+[imports.rules]
+notes = '''
+Foundation plus the one framework the adapter owns (`AVFoundation`, `UserNotifications`,
+`Security`, `os`, `UIKit`); the kernel and the module's domain. Infrastructure is the only layer
+that imports a platform framework, and it imports its own module's contracts and the kernel. It
+never imports an application or presentation target, the composition root, another module or the
+generated bindings, except the one `Uniffi*Adapter` family in `shared/core/infrastructure`. The
+framework import is the first group after Foundation and is the only place the framework's name
+appears. `@preconcurrency import` is used only where an older framework type is not annotated
+`Sendable`, with a `// reason:` line on the import.
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/infrastructure/adapters.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/infrastructure/adapters/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "class", "extension", "method", "property"]
+notes = '''
+`class.toml` (12 sections), `extension.toml`, `method.toml` and `property.toml`; the class carries
+`Implements:`, `Isolation:`, `Threading:`, `Platform Constraint:` and `Availability:`. Each
+contract member takes the same sections plus `Returns:` and `Cancellation:`; a private conversion
+helper takes the one-line `[private_helpers]` form. A `Foreign Side:` section is added only on an
+`Uniffi*Adapter`, because its other side is the Rust core. The file header is the module header
+and the class header is not repeated there. `Availability:` states the deployment target the
+adapter needs and what the app renders below it.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}LendingDomain/Interfaces/TechnicalContracts/RenewalReminderContract.swift
+import {swift_module_prefix}Kernel
+
+/// The port a loan-renewal reminder needs from the platform.
+///
+/// Purpose:
+/// Lets the desk ask for one reminder on a loan's due calendar day without importing
+/// `UserNotifications` or using `Foundation.Date` / `*Api` models in `*Domain`.
+///
+/// Implements:
+/// The contract side; `UnUserNotificationAdapter` in `{swift_module_prefix}LendingInfrastructure`
+/// is the only implementation.
+package protocol RenewalReminderContract: Sendable {
+    /// Schedules one reminder for a loan, replacing any reminder already scheduled for it.
+    /// Propagates `CancellationError` untouched; maps platform failures to `PortError`.
+    func scheduleRenewalReminder(
+        for loanId: LoanId,
+        dueOn: CalendarDay
+    ) async throws -> Result<ReminderReceipt, PortError>
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/ReminderReceipt.swift
+import {swift_module_prefix}Kernel
+
+/// The receipt a scheduled reminder returns to the desk.
+///
+/// Purpose:
+/// Carries the typed `LoanId` and `CalendarDay` the reminder was scheduled for, so the desk can
+/// show a receipt without reading the notification center back and without `Foundation.Date` in
+/// `*Domain`.
+package struct ReminderReceipt: Sendable, Equatable {
+    /// The loan the reminder belongs to, for example `LN-1042`.
+    package let loanId: LoanId
+
+    /// The calendar day the reminder fires on.
+    package let scheduledFor: CalendarDay
+
+    /// Creates a reminder receipt from domain/kernel values.
+    package init(loanId: LoanId, scheduledFor: CalendarDay) {
+        self.loanId = loanId
+        self.scheduledFor = scheduledFor
+    }
+}
+
+// Sources/{swift_module_prefix}LendingInfrastructure/Adapters/UnUserNotificationAdapter.swift
+import Foundation
+
+import UserNotifications
+
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// Sendable scheduling data shared by the live center and the test recorder.
+package struct ReminderNotification: Sendable {
+    package let identifier: String
+    package let titleKey: String
+    package let bodyKey: String
+    package let bodyArguments: [String]
+    package let category: String
+    package let userInfo: [String: String]
+    package let date: DateComponents
+}
+
+package protocol NotificationCenterClient: Sendable {
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool
+    func add(_ request: ReminderNotification) async throws
+}
+
+/// Builds the framework request in the task that submits it.
+package struct SystemNotificationCenter: NotificationCenterClient {
+    package init() {}
+
+    package func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        try await UNUserNotificationCenter.current().requestAuthorization(options: options)
+    }
+
+    package func add(_ request: ReminderNotification) async throws {
+        let content = UNMutableNotificationContent()
+        content.title = NSString.localizedUserNotificationString(
+            forKey: request.titleKey, arguments: nil
+        )
+        content.body = NSString.localizedUserNotificationString(
+            forKey: request.bodyKey, arguments: request.bodyArguments
+        )
+        content.categoryIdentifier = request.category
+        content.userInfo = request.userInfo
+        let trigger = UNCalendarNotificationTrigger(dateMatching: request.date, repeats: false)
+        let notification = UNNotificationRequest(
+            identifier: request.identifier, content: content, trigger: trigger
+        )
+        try await UNUserNotificationCenter.current().add(notification)
+    }
+}
+
+private struct TimeoutError: Error {}
+
+private func withTimeout(
+    _ timeout: Duration, operation: @escaping @Sendable () async throws -> Void
+) async throws {
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask(operation: operation)
+        group.addTask {
+            try await Task.sleep(for: timeout)
+            throw TimeoutError()
+        }
+        defer { group.cancelAll() }
+        try await group.next()
+    }
+}
+
+/// The only file that names `UNUserNotificationCenter` for lending reminders.
+///
+/// Purpose:
+/// Wraps authorization, category registration and request scheduling behind
+/// `RenewalReminderContract` inside `{swift_module_prefix}LendingInfrastructure` (zero
+/// cross-module imports), so the application layer never imports `UserNotifications`. A renewal
+/// reminder for loan `LN-1042` uses `loanId.rawValue` as its request identifier, so a second call
+/// replaces the first reminder instead of posting two. Localized keys and `userInfo` keys come
+/// strictly from `LendingInfrastructureConstants`; no English prose or fine amounts enter the
+/// notification payload.
+///
+/// Implements:
+/// `RenewalReminderContract`; propagates `CancellationError` and maps platform errors to
+/// `PortError`.
+///
+/// Isolation:
+/// a `final class: Sendable`; the center is thread-safe and the class stores only it and the
+/// timeout.
+///
+/// Threading:
+/// callable from any task; the framework request is constructed and submitted by the system client.
+///
+/// Platform Constraint:
+/// Request authorization before scheduling. A declined request returns `.success(false)`.
+/// The renewal category must be registered before the first
+/// request, or the reminder arrives without its actions.
+///
+/// Availability:
+/// iOS 17.0 and macOS 14.0 (S-19); `UNUserNotificationCenter` and `UNNotificationRequest` exist on
+/// both.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+package final class UnUserNotificationAdapter: RenewalReminderContract, Sendable {
+    private let center: any NotificationCenterClient
+    private let config: NotificationChannelConfig
+    private let timeout: Duration
+
+    /// Creates the adapter over the notification center seam.
+    package init(
+        center: any NotificationCenterClient,
+        config: NotificationChannelConfig,
+        timeout: Duration = LendingInfrastructureConstants.reminderTimeout
+    ) {
+        self.center = center
+        self.config = config
+        self.timeout = timeout
+    }
+
+    /// Asks the member for notification authorization once.
+    ///
+    /// Returns:
+    /// `.success(true)` when the member allows alerts, `.success(false)` when the member
+    /// declines, and `.failure(.unavailable)` when the center throws a platform error.
+    package func requestAuthorization() async throws -> Result<Bool, PortError> {
+        do {
+            return .success(try await center.requestAuthorization(options: [.alert, .sound]))
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            return .failure(.unavailable)
+        }
+    }
+
+    /// Schedules the renewal reminder for a loan, replacing an earlier one for the same loan.
+    ///
+    /// Parameters:
+    /// - `loanId`: the typed loan identifier, for example `try LoanId(validating: "LN-1042")`
+    /// - `dueOn`: the due calendar day the desk computed, for example `2026-10-31`
+    ///
+    /// Returns:
+    /// `.success(ReminderReceipt)` when the center accepts the request,
+    /// `.failure(.unavailable)` for a platform rejection, including denied authorization, and
+    /// `.failure(.timedOut)` when the callback did not answer within `timeout`.
+    ///
+    /// Cancellation:
+    /// Propagates `CancellationError` untouched; cancelling before `center.add` leaves any earlier
+    /// reminder in place.
+    package func scheduleRenewalReminder(
+        for loanId: LoanId,
+        dueOn: CalendarDay
+    ) async throws -> Result<ReminderReceipt, PortError> {
+        guard let parts = NotificationDateMapper.components(
+            for: dueOn,
+            hour: LendingInfrastructureConstants.reminderHour,
+            minute: LendingInfrastructureConstants.reminderMinute
+        ) else {
+            return .failure(.unavailable)
+        }
+
+        let request = ReminderNotification(
+            identifier: loanId.rawValue,
+            titleKey: LendingInfrastructureConstants.renewalTitleKey,
+            bodyKey: LendingInfrastructureConstants.renewalBodyKey,
+            bodyArguments: [loanId.rawValue],
+            category: LendingInfrastructureConstants.renewalCategory,
+            userInfo: [config.extraLoanId: loanId.rawValue,
+                config.extraSurface: config.surfaceLoans],
+            date: parts
+        )
+
+        do {
+            try await withTimeout(timeout) { [center] in
+                try await center.add(request)
+            }
+            return .success(ReminderReceipt(loanId: loanId, scheduledFor: dueOn))
+        } catch is TimeoutError {
+            return .failure(.timedOut)
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            return .failure(.unavailable)
+        }
+    }
+}
+
+// Tests/{swift_module_prefix}LendingInfrastructureTests/UnUserNotificationAdapterTests.swift
+import Testing
+
+import {swift_module_prefix}Kernel
+@testable import {swift_module_prefix}LendingInfrastructure
+
+@Suite("UnUserNotificationAdapter")
+struct UnUserNotificationAdapterTests {
+    /// The happy path: one request, the renewal category, the loan identifier.
+    @Test func schedulesOneReminderForLoanLN1042() async throws {
+        let center = RecordingNotificationCenter(outcome: .success(()))
+        let adapter = UnUserNotificationAdapter(center: center, config: notificationFixtureConfig())
+        let loanId = try LoanId(validating: "LN-1042")
+        let dueOn = CalendarDay(2026, 10, 31)
+
+        let result = try await adapter.scheduleRenewalReminder(for: loanId, dueOn: dueOn)
+
+        guard case .success(let receipt) = result else {
+            Issue.record("expected .success, got \(result)")
+            return
+        }
+        #expect(receipt.loanId == loanId)
+        let requests = await center.requests
+        #expect(requests.count == 1)
+        #expect(
+            requests.first?.category
+                == LendingInfrastructureConstants.renewalCategory
+        )
+    }
+
+    /// The error path: the center refuses, and the caller sees a kernel error, not an `NSError`.
+    @Test func mapsAFrameworkRefusalToUnavailable() async throws {
+        let center = RecordingNotificationCenter(outcome: .failure(PortError.unavailable))
+        let adapter = UnUserNotificationAdapter(center: center, config: notificationFixtureConfig())
+        let loanId = try LoanId(validating: "LN-1042")
+        let dueOn = CalendarDay(2026, 10, 31)
+
+        let result = try await adapter.scheduleRenewalReminder(for: loanId, dueOn: dueOn)
+
+        guard case .failure(.unavailable) = result else {
+            Issue.record("expected .unavailable, got \(result)")
+            return
+        }
+    }
+}
+private func notificationFixtureConfig() -> NotificationChannelConfig {
+    NotificationChannelConfig(
+        extraLoanId: "fixture.loan",
+        extraApprovalId: "fixture.approval",
+        extraHoldId: "fixture.hold",
+        extraFineId: "fixture.fine",
+        extraReceiptId: "fixture.receipt",
+        extraSurface: "fixture.surface",
+        surfaceLoans: "fixture.loans",
+        holdsSurface: "fixture.holds"
+    )
+}
+'''
+
+remaining_adapters_example = '''
+// Sources/{swift_module_prefix}AccessInfrastructure/Adapters/AppSettingsURIBuilder.swift
+import Foundation
+import {swift_module_prefix}AccessDomain
+
+/// The one settings-URL builder: turns the injected settings URL string (supplied by the
+/// composition root's `#if canImport(UIKit)` `SettingsOpener` wiring) into a plain `URL` value
+/// with ZERO `UIKit` import in `AccessInfrastructure` (compiles cleanly on both iOS 17 and macOS
+/// 14, S-19).
+package struct AppSettingsURIBuilder: SettingsURIBuilderContract, Sendable {
+    private let settingsURLString: String
+
+    /// Creates the builder from the platform settings URL string injected by the composition root.
+    package init(settingsURLString: String) {
+        self.settingsURLString = settingsURLString
+    }
+
+    /// Builds the app's own settings URL; the host opens it, the SDK never does.
+    package func settingsURL() -> URL? {
+        guard !settingsURLString.isEmpty else { return nil }
+        return URL(string: settingsURLString)
+    }
+}
+
+// Sources/{swift_module_prefix}SharedCoreInfrastructure/Adapters/UniffiAgentCoreAdapter.swift
+import {swift_module_prefix}SharedCoreDomain
+
+/// The bridge adapter of `AgentCoreContract` in `SharedCoreInfrastructure` (never imports feature
+/// domains, S-68): one generated call per member, errors projected to `CoreError`.
+package final class UniffiAgentCoreAdapter: AgentCoreContract, Sendable {
+    /// Closes the shared core and returns its projected shutdown result.
+    private let close: @Sendable () async -> Result<Void, CoreError>
+
+    package init(close: @escaping @Sendable () async -> Result<Void, CoreError>) {
+        self.close = close
+    }
+
+    package func shutdown() async -> Result<Void, CoreError> { await close() }
+}
+
+// Sources/{swift_module_prefix}LendingInfrastructure/Adapters/SystemReceiptPrinterAdapter.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// Submits a desk receipt through the platform job supplied by the composition root.
+package struct SystemReceiptPrinterAdapter: ReceiptPrinterContract {
+    private let submit: @Sendable (Receipt) async -> Result<ReceiptId, PortError>
+
+    package init(submit: @escaping @Sendable (Receipt) async -> Result<ReceiptId, PortError>) {
+        self.submit = submit
+    }
+
+    package func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
+        await submit(receipt)
+    }
+}
+
+// Sources/{swift_module_prefix}LendingInfrastructure/Adapters/NoOpReceiptPrinter.swift
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingDomain
+
+/// A disabled printer reports the missing capability to the caller.
+package struct NoOpReceiptPrinter: ReceiptPrinterContract {
+    package init() {}
+
+    package func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
+        .failure(.unsupported)
+    }
+}
+'''
+
+core_record_alias_example = '''
+// Sources/{swift_module_prefix}SharedCoreInfrastructure/Adapters/UniffiRecordMapper.swift
+import {swift_module_prefix}SharedFFIInfrastructure
+
+// Internal to this mapping target; generated callback records never appear on cross-layer APIs.
+typealias AgentEventRecord = {swift_module_prefix}FFICore.AgentEventRecord
+'''

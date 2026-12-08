@@ -1,0 +1,187 @@
+# ============================================================
+# CROSS-CUTTING RULE: The text-entry guard
+# ============================================================
+# Applies to: every path that types into another app's field: the accessibility InputMethod, the
+# ACTION_SET_TEXT fallback and any future adapter.
+# Authority: stack/_blueprints/kotlin-sdk.md §1, §4.1 `specifications`, §4.2, §4.3, §10 D22;
+# _cross_target security/security-privacy.toml [hard_policy_rules] (never type into a secret
+# field class; the SDK never types a card PIN). This is the one deterministic
+# rule duplicated on the Kotlin side, because Kotlin is the layer that physically types.
+# ============================================================
+
+[metadata]
+rule_id = "text-entry-guard"
+category = "security"
+severity = "error"
+applies_to = ["domain", "application", "infrastructure"]
+version = "1.0.0"
+
+[rule]
+name = "Every text entry checks TextEntryAllowedSpec; a password/PIN field is never typed"
+description = """
+`TextEntryAllowedSpec` refuses three cases before any text reaches a field: the target node is
+flagged `isPassword` or its masked Android input class and variation identify a secret field; the target's
+package differs from the package the core named; the text is empty or over the cap. The spec
+runs in `KioskControllerService.perform` before either strategy, so both
+`AccessibilityInputMethodAdapter` (33+) and `SetTextInputAdapter` (30-32 and the null
+fallback) are guarded. A refusal is `PortError.Denied` toward the core, never a silent skip and
+never a clipboard write. The core also enforces the same policy at its two points; Kotlin's
+copy is the one duplication and it only refuses.
+"""
+
+# ============================================================
+# THE GUARD
+# ============================================================
+
+[spec]
+class = "TextEntryAllowedSpec, :sdk:{device_module}:domain specifications"
+methods = "isSatisfiedBy(candidate: TextEntryCandidate): Boolean; whyNot(candidate: TextEntryCandidate): DeviceError?"
+refusals = [
+  "candidate.node.isPassword is true",
+  "candidate.node.isSecretInputType() matches one of the four Android class/variation pairs",
+  "!candidate.node.isEditable || !candidate.node.isEnabled",
+  "candidate.node.packageName != candidate.expectedPackage (the core named the app)",
+  "candidate.text is empty or longer than DeviceConstants.MAX_TEXT_ENTRY_CHARS",
+]
+result = "DeviceError.PasswordFieldRefused / NodeNotEditable / PackageMismatch / EmptyTextEntry / TextEntryTooLong -> PortError.Denied in KioskControllerService"
+call_site = "KioskControllerService.perform, before TextInputContract; no adapter checks on its own and no adapter skips the check"
+
+[input_types]
+rule = "UiNode.isSecretInputType() masks inputType with TYPE_MASK_CLASS and TYPE_MASK_VARIATION independently. TYPE_CLASS_TEXT accepts TYPE_TEXT_VARIATION_PASSWORD, TYPE_TEXT_VARIATION_VISIBLE_PASSWORD and TYPE_TEXT_VARIATION_WEB_PASSWORD as secret. TYPE_CLASS_NUMBER accepts TYPE_NUMBER_VARIATION_PASSWORD. Other class/variation pairs do not match. TextEntryAllowedSpec refuses either a match or isPassword."
+why = "a card PIN field, a bank password and an OTP field are the three values the SDK must never read or write"
+never = "a heuristic on the label text: the flags and the input type are the signal, not the words on screen"
+
+[no_clipboard]
+rule = "the SDK never writes or reads the clipboard: no ClipboardManager, no setPrimaryClip, no ACTION_PASTE"
+why = "a clipboard write would outlive the field and leak a password or an OTP"
+never = "a paste fallback when ACTION_SET_TEXT fails; the refusal stands"
+
+[fallbacks]
+action_set_text = "the fallback below 33 and when getInputMethod() is null, using the live, matched focused node on the injected main dispatcher; return Unavailable when the service is detached"
+input_method = "API 33+, when the service exposes one"
+both = "guarded by the same spec; a refusal is identical on both"
+failure = "an adapter failure is PortError.Denied, Interrupted or TimedOut; it is never a typed secret"
+
+[enforcement]
+konsist = "no text-entry call outside the two adapters: ACTION_SET_TEXT, getInputMethod and TextInputContract are named only there, in KioskControllerService and in the factory's private TextInputContract delegate that selects between them"
+grep = "the compliance scan greps every ACTION_SET_TEXT and getInputMethod call and checks that TextEntryAllowedSpec is on its path"
+review = "a new text-entry channel adds its adapter, adds its grep, and calls the same spec"
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "all-text-entry-sites"
+pattern = 'ACTION_SET_TEXT|getInputMethod\(\)|TextInputContract'
+scope = "android/sdk/**/src/main/kotlin/**"
+command = "grep -rnE 'ACTION_SET_TEXT|getInputMethod\\(\\)|TextInputContract' android/sdk --include='*.kt'"
+expectation = "every hit is AccessibilityInputMethodAdapter, SetTextInputAdapter, KioskControllerService, the contract definition or the factory's private TextInputContract delegate"
+
+[[scan_greps]]
+id = "guard-before-entry"
+pattern = 'TextEntryAllowedSpec|PasswordFieldRefused|PackageMismatch'
+scope = "android/sdk/kiosk/**"
+command = "grep -rnE 'TextEntryAllowedSpec|PasswordFieldRefused|PackageMismatch' android/sdk --include='*.kt'"
+expectation = "the spec exists, is called by KioskControllerService, and both adapters are reached only through it"
+
+[[scan_greps]]
+id = "no-paste"
+pattern = 'ACTION_PASTE|ClipboardManager|setPrimaryClip|getPrimaryClip'
+scope = "android/sdk/**"
+command = "grep -rnE 'ACTION_PASTE|ClipboardManager|setPrimaryClip|getPrimaryClip' android/sdk --include='*.kt'"
+expectation = "no hit"
+
+[[scan_greps]]
+id = "no-label-heuristic"
+pattern = '(text|label|contentDescription).*(contains|equalsIgnoreCase).*("(pin|password|otp)")'
+scope = "android/sdk/kiosk/**"
+command = "grep -rniE '(text|label|contentDescription).*(contains|equalsIgnoreCase).*(\"(pin|password|otp)\")' android/sdk --include='*.kt'"
+expectation = "no hit: the guard reads the flags and inputType, never the label"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ // typing with no guard
+❌ fun enter(node: AccessibilityNodeInfo, text: String) {
+❌     node.performAction(ACTION_SET_TEXT, bundleOf(ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE to text))
+❌ }
+❌ if (node.isPassword && text.length < 4) enter(node, text)     // a bypass
+❌ val pasted = clipboard.primaryClip?.getItemAt(0)?.text          // a clipboard read
+❌ if (node.contentDescription.contains("PIN")) return              // a label heuristic
+"""
+
+good = """
+✅ // the guard, in the domain
+✅ class TextEntryAllowedSpec {
+✅     fun isSatisfiedBy(candidate: TextEntryCandidate): Boolean = whyNot(candidate) == null
+✅     fun whyNot(candidate: TextEntryCandidate): DeviceError? {
+✅         val node = candidate.node
+✅         return when {
+✅             node.isPassword || node.isSecretInputType() ->
+✅                 DeviceError.PasswordFieldRefused(node.resourceId ?: node.id.value.toString())
+✅             !node.isEditable || !node.isEnabled -> DeviceError.NodeNotEditable(node.id)
+✅             node.packageName != candidate.expectedPackage ->
+✅                 DeviceError.PackageMismatch(node.packageName, candidate.expectedPackage)
+✅             candidate.text.isEmpty() -> DeviceError.EmptyTextEntry
+✅             candidate.text.length > DeviceConstants.MAX_TEXT_ENTRY_CHARS ->
+✅                 DeviceError.TextEntryTooLong(DeviceConstants.MAX_TEXT_ENTRY_CHARS)
+✅             else -> null
+✅         }
+✅     }
+✅ }
+✅ // the service applies it before either strategy
+✅ val candidate = TextEntryCandidate(target, action.namedPackage, action.text)
+✅ when (guard.whyNot(candidate)) {
+✅     null -> TextEntry.of(action.text, target.id)
+✅         .mapErr { PortError.Denied }
+✅         .andThen { entry -> textInput.enter(entry) }
+✅     else -> Outcome.Err(PortError.Denied)
+✅ }
+"""
+
+[examples.adapter]
+code = """
+// Both adapters are reached only through the guarded service:
+internal class AccessibilityInputMethodAdapter(
+    private val service: AccessibilityService,
+    private val mainDispatcher: CoroutineDispatcher,
+) : TextInputContract {
+    public override suspend fun enter(entry: TextEntry): Outcome<Unit, PortError> =
+        withContext(mainDispatcher) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                return@withContext Outcome.Err(PortError.Unsupported)
+            }
+            val ime = service.inputMethod ?: return@withContext Outcome.Err(PortError.Unsupported)
+            val connection = ime.currentInputConnection
+                ?: return@withContext Outcome.Err(PortError.Unavailable)
+            connection.commitText(entry.text, 1, null)
+            Outcome.Ok(Unit)
+        }
+}
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Does every text-entry path run TextEntryAllowedSpec before typing?
+✅ Does the guard refuse a password/PIN/OTP field by its flags and inputType, not its label?
+✅ Does it refuse a package other than the one the core named?
+✅ Is a refusal PortError.Denied, never a silent skip?
+✅ Is there no ACTION_PASTE and no clipboard read or write?
+✅ Do both the InputMethod and ACTION_SET_TEXT paths share the same spec?
+✅ Does the compliance grep cover every ACTION_SET_TEXT and getInputMethod call?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/product/feature-scope.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+]

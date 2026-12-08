@@ -1,0 +1,189 @@
+# ============================================================
+# DESIGN RULE: Aggregates
+# ============================================================
+# Path: crates/{module}/domain/src/models/aggregates/
+# Shared path: crates/shared/{module}/domain/src/models/aggregates/
+
+[metadata]
+rule_id = "aggregates"
+layer = "domain"
+category = "models"
+subcategory = "aggregates"
+applies_to = "domain"
+severity = "error"
+version = "1.0.0"
+
+[rule]
+name = "Aggregates"
+description = """
+An aggregate is a consistency root: it has an identity (a typed id or a natural key), keeps its
+fields private, changes only through methods that enforce its invariants, and is saved or loaded
+as a unit by one repository. The SDK's aggregates are the device's state: a screen snapshot, one
+received signed route, an agent run, the offline queue, an utterance or recording session, a memory
+fact, a consent, a lending-desk item, a transaction, a fine alert, the screening lists, a screened
+call, a usage limit and a focus schedule. The received route is not a learned route: it is stored
+for its one step, verified before it is saved, and dropped at step end, task end, expiry or wipe.
+"""
+
+[cross_cutting]
+inherit_from = ["../_domain_layer_rules.toml"]
+must_read = [
+    "../../_cross_cutting/primitive-wrapping.toml",
+    "../../_cross_cutting/validation/business-validation.toml",
+    "../../_cross_cutting/error-handling/domain-errors.toml",
+]
+
+# ============================================================
+# AGGREGATE-SPECIFIC RULES
+# ============================================================
+
+[aggregate_rules]
+has_identity = "An aggregate has a typed id ({Name}Id or a kernel id) or, when it is stored once per scope, the natural key its repository addresses it by (a Consent by purpose, a UsageLimit by app package, a FocusSchedule by name); there is no anonymous aggregate"
+is_consistency_boundary = "A change is atomic within the aggregate: one save, one repository transaction"
+enforces_invariants = "Every business rule is enforced in a method; a caller cannot construct an invalid state"
+single_entry_point = "All changes go through root methods; no public field, no free function that mutates"
+reference_by_id_only = "Reference another aggregate by id, never embed it: CirculationRun holds a LoanId, not a LoanView"
+private_fields = "All fields private; reads through getters that return values or slices"
+business_errors = "A method returns Result<T, {Aggregate}Error> (CirculationRunError), never a generic DomainError"
+ids_passed_in = "New child ids are minted by the caller through shared_kernel_domain::IdFactory and passed in; an aggregate never generates an id and never reads the clock"
+aggregate_set = "the product's aggregate set is product/contracts/rust-sdk-modules.toml [aggregates.set]; the sample names above are the lending domain's"
+placeholder_map = "CirculationRun keeps the task's PlaceholderMap inside the aggregate, so CirculationRunRepository persists it in the encrypted store for the task's lifetime; the map never reaches the host or the backend"
+received_route = "ReceivedRoute has RouteId identity, the route_id inside the verified signed body, and holds the verified RouteBody, its RouteVerdict, the RouteScope it was received for and received_at. `receive` refuses a body whose step count or payload exceeds MAX_ROUTE_STEPS/MAX_ROUTE_PAYLOAD_BYTES, a body whose task/step/device binding differs from the scope, and a second row for the same scope. `mark_diverged(index)` records the first mismatch; no method extends, edits or re-signs a body. `forget` deletes the row at step end, task end or expiry"
+route_is_not_learned = "No Route aggregate, no RouteKey, no record or learn method and no local recording path: the device never builds, extends or shares a route. A RouteStep is an entity inside the received body, not a locally learned step"
+plan_binding = "CirculationRun's plan binding is three optional fields (plan_id, step_id, attempt) plus its PlanProgress cache read; a protocol-1 run has None in all three and keeps the free loop. The at-most-once record lives in the run store before the first action"
+no_api_wire_types = "An aggregate may hold [api] types (Money, Timestamp, AppPackage, SharingPurpose, RecordingKind, RouteBody, DeviceStepOutcome) and never a shared-api-presentation or shared-api-infrastructure DTO or a UniFFI record"
+no_serde = "No serde derive and no Encode/Decode; the persistence model converts at the boundary"
+no_model = "No aggregate stores a model, prompt, provider or tier"
+state_machine = "A lifecycle is an enum with explicit transition methods; RunStatus { Running, AwaitingApproval, AwaitingInput, AwaitingExternal, Done, Failed, Cancelled } moves only through CirculationRun's methods"
+
+[structure]
+identity_field = "A private id field with a getter only; a natural-key aggregate keeps its key values the same way"
+internal_entities = "An aggregate may contain entities (RouteStep inside Route, Step inside CirculationRun)"
+value_objects = "An aggregate contains value objects (Money, PlaceholderMap, StepBudget)"
+ids_passed_in = "A child id is passed into the method that adds the child"
+
+[identification]
+has_identity = "Yes: a typed id or a natural key"
+has_lifecycle = "Yes where the concept has states (CirculationRun, RecordingSession, OfflineQueue); a snapshot has none"
+enforces_invariants = "Yes"
+consistency_boundary = "Yes"
+transactional_boundary = "Yes: one repository save per aggregate change"
+
+[quick_check]
+check = """
+✅ Does it have a private typed id (or a natural key)?
+✅ Is every field private, with getters only?
+✅ Does every mutating method enforce its invariant and return {Aggregate}Error?
+✅ Does it reference other aggregates by id only?
+✅ Are child ids minted by the caller through IdFactory?
+✅ Does CirculationRun keep the PlaceholderMap and no UniFFI or wire type?
+✅ Is there no serde derive, no clock read and no model?
+"""
+
+[example]
+code = """
+// crates/circulation/domain/src/models/aggregates/circulation_run.rs
+use shared_api_domain::{StepIndex, StepOutcome};
+use shared_common_domain::{RunId, RunStatus};
+use shared_kernel_domain::{LoanId, Timestamp};
+use shared_step_domain::{PlaceholderMap, StepBudget};
+
+use crate::errors::CirculationRunError;
+use crate::models::entities::ApprovalRequest;
+
+pub struct CirculationRun {
+    run_id: RunId,
+    loan_id: LoanId,
+    status: RunStatus,
+    budget: StepBudget,
+    placeholders: PlaceholderMap,
+    current_step: Option<StepIndex>,
+    approval: Option<ApprovalRequest>,
+    started_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+impl CirculationRun {
+    pub fn new(
+        run_id: RunId,
+        loan_id: LoanId,
+        budget: StepBudget,
+        placeholders: PlaceholderMap,
+        now: Timestamp,
+    ) -> Self {
+        Self {
+            run_id,
+            loan_id,
+            status: RunStatus::Running,
+            budget,
+            placeholders,
+            current_step: None,
+            approval: None,
+            started_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn run_id(&self) -> RunId {
+        self.run_id
+    }
+
+    pub fn status(&self) -> RunStatus {
+        self.status
+    }
+
+    pub fn placeholders(&self) -> &PlaceholderMap {
+        &self.placeholders
+    }
+
+    pub fn approval(&self) -> Option<&ApprovalRequest> {
+        self.approval.as_ref()
+    }
+
+    pub fn park_on_approval(
+        &mut self,
+        approval: ApprovalRequest,
+        now: Timestamp,
+    ) -> Result<(), CirculationRunError> {
+        if self.status != RunStatus::Running {
+            return Err(CirculationRunError::NotRunning { status: self.status });
+        }
+        self.status = RunStatus::AwaitingApproval;
+        self.approval = Some(approval);
+        self.updated_at = now;
+        Ok(())
+    }
+
+    pub fn resume(&mut self, now: Timestamp) -> Result<(), CirculationRunError> {
+        if self.status != RunStatus::AwaitingApproval {
+            return Err(CirculationRunError::NotRunning { status: self.status });
+        }
+        self.status = RunStatus::Running;
+        self.updated_at = now;
+        Ok(())
+    }
+
+    pub fn record_step(
+        &mut self,
+        step_index: StepIndex,
+        outcome: StepOutcome,
+        now: Timestamp,
+    ) -> Result<StepOutcome, CirculationRunError> {
+        if self.status != RunStatus::Running {
+            return Err(CirculationRunError::NotRunning { status: self.status });
+        }
+        if !self.budget.consume() {
+            return Err(CirculationRunError::BudgetExhausted);
+        }
+        self.current_step = Some(step_index);
+        self.updated_at = now;
+        Ok(outcome)
+    }
+}
+"""
+
+[anti_patterns]
+public_fields = "❌ pub steps: Vec<Step> -> ✅ private with a getter and record_step()"
+embedded_aggregate = "❌ task: LoanView -> ✅ loan_id: LoanId"
+generic_error = "❌ Result<(), DomainError> -> ✅ Result<(), CirculationRunError>"
+id_generated_in_domain = "❌ StepId::new() -> ✅ step_id: StepId passed in from IdFactory"

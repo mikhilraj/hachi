@@ -1,0 +1,333 @@
+[metadata]
+rule_id = "module-communication"
+category = "organization"
+description = "Rules for how modules communicate with each other in bounded contexts"
+
+[core_principle]
+rule = "Modules MUST NOT directly depend on each other's internal implementation"
+reason = "Maintains bounded context isolation and prevents tight coupling"
+
+[allowed_communication_patterns]
+
+pattern_1_domain_events = """
+✅ PREFERRED: Asynchronous communication via domain events
+
+Example:
+// crates/shared/events/domain/src/events/loan_created_event.rs
+// Cross-module domain events live in shared-events-domain so subscribing modules never
+// import the publisher's internal domain crate.
+use shared_kernel_domain::{Money, Timestamp, UserId};
+
+pub struct LoanCreated {
+    pub loan_id: LoanId,
+    pub account_id: UserId,
+    pub total: Money,
+    pub created_at: Timestamp,
+}
+
+// crates/holds/application/src/orchestration/handlers/loan_placed_handler.rs
+use shared_events_domain::events::LoanCreated;
+
+impl EventHandler<LoanCreated> for CreateHoldHandler {
+    async fn handle(&self, event: LoanCreated) -> Result<(), ApplicationError> {
+        // Holds module reacts to loan creation without depending on lending-domain
+        self.create_hold(event.loan_id, event.account_id).await
+    }
+}
+
+✅ Loose coupling - modules don't know about each other
+✅ Async - no blocking
+✅ Scalable - easy to add new subscribers
+"""
+
+pattern_2_shared_contracts = """
+✅ ALLOWED: Synchronous calls via shared contracts (use sparingly)
+
+Example:
+// crates/shared/fine_calculation/domain/src/interfaces/services/fine_calculation_service.rs
+// Shared contract speaks shared-kernel and its own contract types only — NEVER imports a feature
+// module's domain types (no Loan, no LoanError). Uses RPITIT for zero-cost async.
+use shared_kernel_domain::{Money, UserId};
+
+pub struct FineCalculationRequest {
+    pub account_id: UserId,
+    pub overdue_days: u32,
+    pub daily_rate: Money,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FineCalculationError {
+    #[error("unsupported currency")]
+    UnsupportedCurrency,
+    #[error("calculation overflow")]
+    Overflow,
+}
+
+pub trait FineCalculationService: Send + Sync {
+    fn calculate_fine(
+        &self,
+        request: &FineCalculationRequest,
+    ) -> impl std::future::Future<Output = Result<Money, FineCalculationError>> + Send;
+}
+
+// crates/fines/application/src/orchestration/services/fine_calculation_service_impl.rs
+use shared_fine_calculation_domain::errors::FineCalculationError;
+use shared_fine_calculation_domain::interfaces::services::FineCalculationService;
+use shared_fine_calculation_domain::models::value_objects::FineCalculationRequest;
+use shared_kernel_domain::Money;
+
+pub struct FineCalculationServiceImpl { /* ... */ }
+
+impl FineCalculationService for FineCalculationServiceImpl {
+    async fn calculate_fine(
+        &self,
+        request: &FineCalculationRequest,
+    ) -> Result<Money, FineCalculationError> {
+        // Implementation in the fines module
+        let total_minor = request
+            .daily_rate
+            .minor_units()
+            .checked_mul(i64::from(request.overdue_days))
+            .ok_or(FineCalculationError::Overflow)?;
+        Money::new(total_minor, request.daily_rate.currency())
+            .map_err(|_| FineCalculationError::Overflow)
+    }
+}
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+// Uses generics for compile-time monomorphization
+use shared_fine_calculation_domain::interfaces::services::FineCalculationService;
+
+pub struct CreateLoanHandler<P: FineCalculationService> {
+    fine_calculation: P,  // ← Depends on trait bound, not concrete type
+}
+
+✅ Interface in a crates/shared/{module}/domain crate (here shared-fine-calculation-domain)
+✅ Implementation in owning module
+✅ Consumers depend on trait bounds (generics)
+✅ Zero-cost abstraction via monomorphization
+⚠️  Use only when synchronous call is required
+"""
+
+pattern_3_shared_read_models = """
+✅ ALLOWED: Read-only access via shared query DTOs (CQRS)
+
+Example:
+// crates/shared/contracts/application/src/dtos/account_summary.rs
+pub struct AccountSummary {
+    pub id: UserId,
+    pub name: String,
+    pub email: Email,
+    pub tier: AccountTier,
+}
+
+// crates/shared/contracts/application/src/messages/queries/get_account_summary_query.rs
+// Both the query message and the read-model DTO live in shared-contracts-application so
+// consuming modules never import user-application directly.
+pub struct GetAccountSummaryQuery { pub user_id: UserId }
+
+// crates/user/application/src/orchestration/handlers/get_account_summary_handler.rs
+use shared_contracts_application::dtos::AccountSummary;
+use shared_contracts_application::messages::queries::GetAccountSummaryQuery;
+
+pub async fn handle(query: GetAccountSummaryQuery) -> Result<AccountSummary, ApplicationError> {
+    // User module owns the query handler
+}
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+// Uses generics for compile-time monomorphization (imports shared contract only)
+use shared_contracts_application::dtos::AccountSummary;
+use shared_contracts_application::messages::queries::GetAccountSummaryQuery;
+
+pub struct CreateLoanHandler<Q: QueryHandler<GetAccountSummaryQuery, AccountSummary>> {
+    account_query: Q,
+}
+
+✅ Read-only - no side effects
+✅ DTO in a crates/shared/ crate, handler in owning module
+✅ Enables CQRS pattern
+✅ Zero-cost abstraction via generics
+"""
+
+pattern_4_agent_split = """
+✅ ALLOWED (one sanctioned edge): the circulation module subscribes to loan events and calls the loan
+module's application ports; it never imports lending-domain or lending-infrastructure and loan never
+imports the circulation module.
+
+// The event direction: loan publishes, the circulation module reacts (no call from loan to
+// circulation)
+// crates/circulation/application/src/orchestration/handlers/loan_events_handler.rs
+use shared_events_domain::LoanCreated;                    // ✅ the event, not the lending module
+
+// The call direction: one sanctioned application edge (layer-dependencies.toml
+// [sanctioned_module_edges] in the product's agent-split.toml [sanctioned_edges]), read-only on the
+// loan side
+// crates/circulation/application/src/orchestration/services/create_plan_application_service.rs
+use lending_application::ports::{LoanQueryPort, LoanStatusPort};  // ✅ the application port only
+
+// ❌ NEVER: use lending_domain::models::aggregates::Loan;
+// ❌ NEVER: use lending_infrastructure::repositories::PostgresLoanRepository;
+// ❌ NEVER: lending-application depending on circulation-application (the reverse edge)
+
+✅ `loan` stays unaware of plans; the circulation module drives the loan through its ports
+✅ One edge, recorded in SANCTIONED_APPLICATION_EDGES and in the layer rule
+✅ The route library's application service is the circulation module's other read-only call
+   (circulation-infrastructure → route-library-application); nothing calls back
+"""
+
+[forbidden_patterns]
+
+anti_pattern_1_direct_dependency = """
+❌ FORBIDDEN: Direct dependency on another module's internals
+
+// crates/lending/application/Cargo.toml
+user-domain = { path = "../../user/domain" }  # ❌ NO!
+
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+use account_domain::models::aggregates::Account;  // ❌ NO!
+
+pub struct CreateLoanHandler {
+    account_repo: Arc<dyn AccountRepository>,  // ❌ NO!
+}
+
+Why forbidden:
+- Violates bounded context isolation
+- Creates tight coupling
+- Makes refactoring difficult
+- Breaks module independence
+"""
+
+anti_pattern_2_shared_mutable_state = """
+❌ FORBIDDEN: Modules sharing mutable state
+
+// crates/shared/draft/domain/src/models/aggregates/shared_draft.rs  ❌ NO!
+pub struct SharedDraft {
+    // Multiple modules mutating same aggregate
+}
+
+Why forbidden:
+- Unclear ownership
+- Race conditions
+- Violates aggregate consistency boundary
+- Makes reasoning about state changes impossible
+"""
+
+anti_pattern_3_circular_dependencies = """
+❌ FORBIDDEN: Module A depends on Module B depends on Module A
+
+crates/lending/*    → uses → crates/holds/*
+crates/holds/* → uses → crates/lending/*  ❌ NO!
+
+Why forbidden:
+- Indicates wrong bounded context boundaries
+- Makes independent deployment impossible
+- Creates god modules
+"""
+
+[module_boundaries]
+
+identifying_boundaries = """
+A module should have a clear bounded context when:
+1. It has its own ubiquitous language
+2. It can change independently
+3. It owns a specific set of aggregates
+4. It has clear inputs/outputs (events, commands, queries)
+5. Other modules only care about "what happened" (events), not "how it works"
+"""
+
+good_boundary_example = """
+```text
+crates/
+├── lending/           # Bounded context: Loan Management
+│   Owns: Loan, LoanItem
+│   Publishes: LoanCreated, LoanCancelled
+│   Consumes: FinePaid, CopyReserved
+│
+├── fines/         # Bounded context: Fine Payment Processing
+│   Owns: Fine, FinePayment
+│   Publishes: FinePaid, FinePaymentFailed
+│   Consumes: LoanCreated
+│
+└── availability/       # Bounded context: Availability Management
+    Owns: Book, CopyAvailability
+    Publishes: CopyReserved, CopyReleased
+    Consumes: LoanCreated, LoanCancelled
+
+✅ Each module has clear ownership
+✅ Communication via events
+✅ No direct dependencies
+```
+"""
+
+[integration_patterns]
+
+orchestration_via_application_layer = """
+If you need to coordinate multiple modules in a single use case:
+
+// crates/shared/execution/application/src/orchestration/services/loan_orchestrator.rs
+// Uses generics for compile-time monomorphization (faster than Arc<dyn>)
+pub struct LoanOrchestrator<O, P, I, E>
+where
+    O: LoanService,
+    P: FinePaymentService,
+    I: AvailabilityService,
+    E: EventPublisherPort,
+{
+    loan_service: O,
+    fine_payment_service: P,
+    availability_service: I,
+    event_bus: E,
+}
+
+impl<O, P, I, E> LoanOrchestrator<O, P, I, E>
+where
+    O: LoanService,
+    P: FinePaymentService,
+    I: AvailabilityService,
+    E: EventPublisherPort,
+{
+    pub async fn create_loan_and_request_payment(
+        &self,
+        cmd: CreateLoanCommand,
+    ) -> Result<LoanId, ApplicationError> {
+        // 1. Create loan
+        let loan_id = self.loan_service.create_loan(cmd).await?;
+
+        // 2. Publish event
+        self.event_bus.publish(LoanCreated { loan_id }).await?;
+
+        // 3. Other modules react to event asynchronously
+        Ok(loan_id)
+    }
+}
+
+✅ Orchestration in a shared module's application crate (crates/shared/{module}/application/src/orchestration/services/)
+✅ Modules remain independent
+✅ Clear transaction boundaries
+"""
+
+saga_pattern_for_long_transactions = """
+For complex multi-module workflows with compensation, the saga is an
+orchestration service (there is no separate sagas/ category):
+
+// crates/shared/execution/application/src/orchestration/services/loan_saga.rs
+pub struct LoanSaga {
+    // Coordinates: Loan → FinePayment → CopyAvailability → Hold
+    // With compensation if any step fails
+}
+
+✅ Use for long-running business processes
+✅ Each module handles its own compensation
+✅ Saga coordinator lives in crates/shared/{module}/application/src/orchestration/services/
+"""
+
+[checklist]
+before_modules_communicate = """
+Before allowing module A to communicate with module B:
+□ Can this be done via domain events instead?
+□ Is the communication truly necessary or just convenient?
+□ Are we respecting bounded context boundaries?
+□ Is the interface in a crates/shared/ crate, not in either module?
+□ Would this create a circular dependency (check the Cargo.toml path dependencies)?
+□ Can module B change independently after this?
+"""

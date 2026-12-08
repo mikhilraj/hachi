@@ -1,0 +1,1090 @@
+# ============================================================
+# METADATA
+# ============================================================
+
+[metadata]
+category = "value_objects"
+layer = "domain"
+description = '''
+Immutable values without identity, validated once at construction, `Sendable` and `Hashable`:
+`Money`, `Loan`, `Renewal`, `Hold`, `Fine`, `Receipt`, `ScreenTree`, `UiNode`, `ConsentState`,
+`PermissionSnapshot`, `OverlayState`. `shared/core` declares the screen and core records once; a
+module adds only its own. A value object groups values that belong together; a single-value
+wrapper is a one-field struct in `models/types/primitives` instead. Validation happens once, so
+every instance in the system is valid. No `Double` money, no raw `Int64` time, no raw `String`
+identifier, no optional that hides a second state. A value with two fields is still a struct,
+never a class.
+'''
+swift_type = "struct"
+file_pattern = "{Type}.swift"
+
+[formatting]
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+properties_before_methods = true
+static_let_last = true
+comment_before_each_property = true
+comment_before_each_method = true
+one_member_per_line = true
+
+[template]
+visibility = "package"
+declaration = "struct"
+name_pattern = "{Type}"
+body = '''
+package struct {Type}: Sendable, Hashable {
+    /// {field summary}
+    package let {field}: {FieldType}
+
+    /// Creates a validated value; the invariants are checked here, once.
+    ///
+    /// Returns: `nil` when {invariant} fails; the caller maps that to its own error.
+    package init?({field}: {FieldType}) {
+        guard {invariant} else { return nil }
+        self.{field} = {field}
+    }
+}
+'''
+notes = '''
+One file per type, `Models/ValueObjects/{Type}.swift`, one declaration and its extensions. The
+struct has no identity: two instances are equal exactly when every stored field is equal, and
+`Hashable` follows from the same fields. A `class` would add reference identity and a second
+place to mutate, so it is never used. The initialiser is the only validation point; a setter, a
+`mutating func` or a public `var` would let an invalid value exist after construction.
+
+Collections are Swift arrays and dictionaries, copied on assignment, never a shared mutable
+buffer. An instance method exists only when it is a pure read of the type's own values
+(`fine(on:)`); a rule over two types is a specification. A derived value is a `let` or a computed
+property, never a cache. DTO mapping lives exclusively in `{Module}Application/Transformation/Mappers/`
+(never in `*Domain`, S-68), because `*Domain` must never import `*Application`. Invariants are checked in declaration order and the first failure
+is returned, so a test pins one reason per case.
+
+A failable `init?` is enough when the caller only needs "valid or not"; a throwing `init` is used
+when it must report which invariant failed. Neither calls `fatalError`, and neither re-validates
+in a later method. A Kotlin `companion object` has no Swift twin: a `static let` or `static func`
+on the struct is the equivalent, declared last.
+'''
+
+[conformances]
+required = ["Sendable"]
+conditional = []
+notes = '''
+`Sendable` and `Hashable` are required; `Equatable` follows from `Hashable`. `Comparable` only
+where an order is meaningful (`Money` is not `Comparable` across currencies; `CalendarDay` is).
+`Identifiable` belongs to the API model, not to a domain value. A conditional conformance is
+allowed only through a generic parameter (`extension Box: Sendable where T: Sendable`), never
+through a stored closure.
+
+`Codable`, `CustomStringConvertible` when a field carries PII, a debug description that prints a
+secret, and every `@objc` conformance are forbidden. The UniFFI bridge mapper owns record conversion
+and `rust-sdk` owns wire encoding; the domain value never learns a key name, a date format or a
+casing rule. `Hashable` is synthesised; a hand-written one is a finding unless a field is a redacted
+wrapper that hashes a stable digest.
+'''
+
+[properties]
+default_visibility = "internal"
+val_only = true
+constructor_properties = true
+mutable_state = []
+notes = '''
+A field is another value object or a kernel wrapper; a `Double`, a `Float`, a raw `Int64`
+identifier or a `Date` is a finding. `Money` carries minor units and a currency, a `CalendarDay`
+carries a day, and an identifier has its own wrapper (`LoanId`, `DeskId`, `ReceiptNumber`), so a
+parameter cannot be swapped for another of the same type. Time is a kernel instant or day type,
+never a `TimeInterval`.
+
+Every stored property is `let`; `var`, `lazy var` and a property observer are forbidden because
+each adds mutable state or a side effect. A collection is a `[T]` or `[K: V]` copy, never a
+class-backed buffer, and it is never exposed as a mutable reference. A `Redacted<Secret>` wrapper
+holds a secret; a raw `String` that a description would print is a finding.
+
+A computed property is a pure derivation from the stored fields, recomputed on every read; it is
+never a cache and never touches I/O. An optional field names a real domain state, such as a hold
+that exists only while a copy is checked out; two optionals that can never both be set are one
+enum instead.
+'''
+
+[methods]
+
+notes = '''
+A factory (`init?` or a throwing `init`) and a pure derivation (`func adding(_:)`), in that order:
+properties first, then methods, then `static let`. DTO conversions live in `{Module}Application/Transformation/Mappers/`,
+never on a domain value object (S-68). A method never mutates `self`, never starts a task and never
+throws for an expected failure when the type already guarantees validity.
+'''
+
+[[methods.common]]
+name = "init?"
+signature = "package init?({field}: {FieldType})"
+returns = "Self?"
+description = '''
+Validates every invariant in declaration order and returns `nil` at the first failure. It is the
+only entry point when the caller can treat an invalid value as "not offered": an empty desk form,
+or a renewal whose new due date is not after the old one. No stored property is assigned before
+every guard has passed.
+'''
+
+[[methods.common]]
+name = "init"
+signature = "package init({field}: {FieldType}) throws"
+returns = "Self"
+description = '''
+The throwing twin, used when the caller must report why a value was refused. It throws the
+module's own error case (`RenewalError.notLater`, `LoanError.fineCurrencyMismatch`) and never a
+generic `Error`, so a test asserts one case per invariant. It runs the same checks in the same
+order as `init?` and does not call it, because the reason would be lost.
+'''
+
+[[methods.common]]
+name = "adding"
+signature = "package func adding(_ other: Money) -> Money?"
+returns = "Money?"
+description = '''
+A pure derivation: returns a new value and never mutates either operand. `nil` means the
+operation is undefined for this pair, such as two amounts in different currencies; the caller
+maps it to `unsupportedCurrency`. An addition that would overflow the minor-unit range is
+reported, never trapped.
+'''
+
+[imports]
+foundation = ["Foundation"]
+apple_framework = []
+first_party = ["{swift_module_prefix}Kernel"]
+
+[imports.rules]
+first_party_root = "{swift_module_prefix}"
+cross_layer = "{swift_module_prefix}Kernel"
+same_layer_sibling = "super"
+no_wildcards = true
+notes = '''
+The kernel and Foundation only when a field needs them. A module value object imports its own
+module's domain types as same-layer siblings and the kernel across layers; it never imports the
+application, infrastructure, an adapter, SwiftUI, UIKit, Combine or Observation. Foundation is
+imported only when a type needs it, and a `Date` field is still a finding. A platform framework
+import in a domain file is a design error, not a formatting one.
+'''
+
+[imports.ordering]
+groups = ["foundation", "apple_framework", "first_party"]
+blank_line_between_groups = true
+sort_within_group = true
+no_wildcards = true
+
+[cross_cutting]
+must_read = [".code-generation-config/stack/swift-sdk/design-rules/domain/models/value_objects.toml", ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml", ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml", ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml"]
+
+[documentation]
+comment_structure_ref = "comment-structures/domain/models/value_objects/"
+use_comment_structure = true
+file_header_role = "the module file header of comment-structures/composition_root/file.toml"
+elements = ["file", "struct", "extension", "method", "function", "property"]
+notes = '''
+`struct.toml` for the type, `property.toml` for each field, `method.toml` for the initialiser and
+each method, `extension.toml` when a mapping helper is split out, `function.toml` for a free
+conversion. The type block carries `Purpose:`, `Implements:`, `Invariants:` and `Since:`; a field
+block carries `Used by:`; an initialiser block carries `Parameters:` and `Returns:` and names the
+error case. DocC uses plain labelled `Parameters:` and `Returns:` sections (never `- Parameter` or `- Returns:` block tags, per `no_block_tags = true`) so stakeholder metadata is preserved cleanly.
+'''
+
+[examples]
+output_example = '''
+// Sources/{swift_module_prefix}Kernel/Models/ValueObjects/Money.swift
+import Foundation
+
+/// An amount in a currency's minor unit.
+///
+/// Purpose:
+/// The SDK's only money type: integer minor units plus a currency code, so no `Double` ever
+/// enters an amount. The penny is the minor unit; the desk prints 12.50 at the edge.
+///
+/// Invariants: `minorUnits` is never negative for a fine or a fee, and one sum uses one currency.
+///
+/// Since: 1.0.0
+public struct Money: Sendable, Hashable {
+    /// The amount in the currency's minor unit; the penny for GBP.
+    public let minorUnits: Int64
+
+    /// The ISO 4217 currency the amount is in.
+    public let currency: CurrencyCode
+
+    /// Creates an amount; the minor unit is the currency's, never re-rounded.
+    public init(minorUnits: Int64, currency: CurrencyCode) {
+        self.minorUnits = minorUnits
+        self.currency = currency
+    }
+
+    /// Returns this amount plus another in the same currency.
+    ///
+    /// Returns: `nil` when the currencies differ; the caller reports `unsupportedCurrency`.
+    public func adding(_ other: Money) -> Money? {
+        guard currency == other.currency else { return nil }
+        let (sum, overflow) = minorUnits.addingReportingOverflow(other.minorUnits)
+        guard !overflow else { return nil }
+        return Money(minorUnits: sum, currency: currency)
+    }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/ValueObjects/CalendarDay.swift
+import Foundation
+
+/// A calendar date without a time or a time zone.
+///
+/// Purpose:
+/// The SDK's only day type: a Gregorian year, month and day, so a due date never travels as a
+/// `Date` or a formatted string. It is `Comparable`, because a renewal's `to` must be after its
+/// `from`; it is not a `Timestamp`, which names an instant rather than a day.
+///
+/// Invariants: the three fields name a real Gregorian date; the unit is the desk's calendar day.
+///
+/// Since: 1.0.0
+public struct CalendarDay: Sendable, Hashable, Comparable {
+    /// The Gregorian year, 2026 for the sample loan.
+    public let year: Int
+
+    /// The Gregorian month, 1 through 12.
+    public let month: Int
+
+    /// The day of the month, 1 through 31.
+    public let day: Int
+
+    /// Creates a day from its three parts.
+    public init(_ year: Int, _ month: Int, _ day: Int) {
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
+    /// Counts Gregorian calendar days without exposing a Foundation date in the public API.
+    public func days(since earlier: CalendarDay) -> Int {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let start = DateComponents(year: earlier.year, month: earlier.month, day: earlier.day)
+        let end = DateComponents(year: year, month: month, day: day)
+        guard let first = calendar.date(from: start), let last = calendar.date(from: end) else {
+            return 0
+        }
+        return calendar.dateComponents([.day], from: first, to: last).day ?? 0
+    }
+
+    /// Orders two days chronologically.
+    public static func < (lhs: CalendarDay, rhs: CalendarDay) -> Bool {
+        (lhs.year, lhs.month, lhs.day) < (rhs.year, rhs.month, rhs.day)
+    }
+
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/OverdueLoan.swift
+import {swift_module_prefix}Kernel
+
+/// The overdue row the core supplied, including its balance and renewal count.
+package struct OverdueLoan: Sendable, Equatable {
+    /// The loan's typed identifier.
+    package let loanId: LoanId
+
+    /// The member reference shown at the desk.
+    package let memberReference: String
+
+    /// The loan's due instant.
+    package let dueAt: Timestamp
+
+    /// Any fine outstanding in pence.
+    package let outstanding: Money
+
+    /// Active hold count on the item.
+    package let holdCount: Int
+
+    /// Renewals already consumed.
+    package let renewedCount: Int
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(
+        loanId: LoanId,
+        memberReference: String,
+        dueAt: Timestamp,
+        outstanding: Money,
+        holdCount: Int,
+        renewedCount: Int
+    ) {
+        self.loanId = loanId
+        self.memberReference = memberReference
+        self.dueAt = dueAt
+        self.outstanding = outstanding
+        self.holdCount = holdCount
+        self.renewedCount = renewedCount
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/FineCharge.swift
+import {swift_module_prefix}Kernel
+
+/// One fine the desk asks the core to record.
+package struct FineCharge: Sendable, Hashable {
+    /// The loan the fine belongs to.
+    package let loan: LoanId
+    /// How many days late the loan is.
+    package let daysLate: Int
+    /// The fine in pence.
+    package let amount: Int64
+    package init(loan: LoanId, daysLate: Int, amount: Int64) {
+        self.loan = loan
+        self.daysLate = daysLate
+        self.amount = amount
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/Loan.swift
+import {swift_module_prefix}Kernel
+
+/// One copy on loan at one desk.
+///
+/// Purpose:
+/// The loan the desk sees: the slip identifier, the issuing desk, the due day and the fine that
+/// accrues per day late. `LoanService` builds it; the receipt and the reminder only read it.
+///
+/// Invariants: `finePerDay` is a non-negative GBP amount, and `dueOn` is a real day.
+///
+/// Since: 1.0.0
+package struct Loan: Sendable, Hashable {
+    /// The slip identifier, LN-1042 on the printed slip.
+    package let id: LoanId
+
+    /// The desk that issued the copy; desk 3 is the returns desk.
+    package let desk: DeskId
+
+    /// The day the copy is due back, 31st-Oct-2026 for the open loan.
+    package let dueOn: CalendarDay
+
+    /// The fine added for each day the copy is late, in pence.
+    package let finePerDay: Money
+
+    /// Creates a loan; the currency and the range are checked once.
+    package init?(id: LoanId, desk: DeskId, dueOn: CalendarDay, finePerDay: Money) {
+        guard finePerDay.minorUnits >= 0 else { return nil }
+        guard dueOn >= CalendarDay(2026, 1, 1) else { return nil }
+        self.id = id
+        self.desk = desk
+        self.dueOn = dueOn
+        self.finePerDay = finePerDay
+    }
+
+    /// Returns the fine owed when the copy comes back on `day`.
+    ///
+    /// Returns: a zero amount when the copy is on time; never a negative amount.
+    package func fine(on day: CalendarDay) -> Money {
+        let late = max(0, day.days(since: dueOn))
+        return Money(minorUnits: finePerDay.minorUnits * Int64(late), currency: finePerDay.currency)
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/Renewal.swift
+import {swift_module_prefix}Kernel
+
+/// Why a renewal was refused; one case per invariant.
+package enum RenewalError: Error, Equatable {
+    case notLater
+    case feeCurrencyMismatch
+}
+
+/// The extension of one loan to a later due date; it never edits the loan.
+///
+/// Invariants: `to` is after `from`, and `fee` is a non-negative GBP amount.
+///
+/// Since: 1.0.0
+package struct Renewal: Sendable, Hashable {
+    /// The loan being extended.
+    package let loan: LoanId
+
+    /// The due date before the renewal, 31st-Oct-2026.
+    package let from: CalendarDay
+
+    /// The due date after the renewal, 30th-Nov-2026.
+    package let to: CalendarDay
+
+    /// The fee charged for the renewal, in pence.
+    package let fee: Money
+
+    /// Creates a renewal; a same-day or earlier date is refused with the reason.
+    package init(loan: LoanId, from: CalendarDay, to: CalendarDay, fee: Money) throws {
+        guard to > from else { throw RenewalError.notLater }
+        guard fee.minorUnits >= 0 else {
+            throw RenewalError.feeCurrencyMismatch
+        }
+        self.loan = loan
+        self.from = from
+        self.to = to
+        self.fee = fee
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/Hold.swift
+import {swift_module_prefix}Kernel
+
+/// A place in the desk queue for a copy that is out; position 1 is next.
+///
+/// Since: 1.0.0
+package struct Hold: Sendable, Hashable {
+    /// The loan the reader is waiting for.
+    package let loan: LoanId
+
+    /// The desk that will hold the copy, desk 3.
+    package let desk: DeskId
+
+    /// The queue position; 1 is next.
+    package let position: Int
+
+    /// Creates a hold; a position below 1 is refused.
+    package init?(loan: LoanId, desk: DeskId, position: Int) {
+        guard position > 0 else { return nil }
+        self.loan = loan
+        self.desk = desk
+        self.position = position
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/Receipt.swift
+import {swift_module_prefix}Kernel
+
+/// The desk's proof that a fine or a fee was paid: an GBP amount above zero.
+///
+/// Since: 1.0.0
+package struct Receipt: Sendable, Hashable {
+    /// The printed number, RCPT-7781.
+    package let number: ReceiptNumber
+
+    /// The loan the payment belongs to.
+    package let loan: LoanId
+
+    /// What was paid, in pence.
+    package let amount: Money
+
+    /// The day the desk took the payment, 2nd-Nov-2026.
+    package let paidOn: CalendarDay
+
+    /// The desk that took the payment; its code is what the receipt prints.
+    package let desk: DeskId
+
+    /// The issue instant supplied by the core.
+    package let issuedAt: Timestamp
+    /// The operation that issued this receipt.
+    package let correlationId: CorrelationId
+
+    /// Creates a receipt with a positive amount.
+    package init?(
+        number: ReceiptNumber, loan: LoanId, amount: Money, paidOn: CalendarDay, desk: DeskId,
+        issuedAt: Timestamp, correlationId: CorrelationId
+    ) {
+        self.issuedAt = issuedAt
+        self.correlationId = correlationId
+        guard amount.minorUnits > 0 else { return nil }
+        self.number = number
+        self.loan = loan
+        self.amount = amount
+        self.paidOn = paidOn
+        self.desk = desk
+    }
+}
+
+// Tests/{swift_module_prefix}LendingDomainTests/LoanTests.swift
+import Testing
+import {swift_module_prefix}Kernel
+@testable import {swift_module_prefix}LendingDomain
+
+/// Pins one expectation per invariant, in pence and in days.
+@Suite("Loan and Renewal value objects")
+struct LoanTests {
+    /// A renewal moves the due date and keeps the fee as an integer amount.
+    @Test func renewalMovesDueDateAndKeepsPence() throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let record = try #require(Loan(
+            id: try LoanId(validating: "LN-1042"),
+            desk: try DeskId(validating: "desk-3"),
+            dueOn: CalendarDay(2026, 10, 31),
+            finePerDay: Money(minorUnits: 500, currency: gbp)
+        ))
+        let renewal = try Renewal(
+            loan: record.id,
+            from: record.dueOn,
+            to: CalendarDay(2026, 11, 30),
+            fee: Money(minorUnits: 2_000, currency: gbp)
+        )
+        #expect(renewal.to == CalendarDay(2026, 11, 30))
+        #expect(renewal.fee.minorUnits == 2_000)
+    }
+
+    /// The error path: a same-day renewal names its case.
+    @Test func renewalRefusesANotLaterDate() throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let loanId = try LoanId(validating: "LN-1042")
+        #expect(throws: RenewalError.notLater) {
+            _ = try Renewal(
+                loan: loanId,
+                from: CalendarDay(2026, 10, 31),
+                to: CalendarDay(2026, 10, 31),
+                fee: Money(minorUnits: 2_000, currency: gbp)
+            )
+        }
+    }
+}
+'''
+
+kernel_and_shared_value_objects_example = '''
+// Sources/{swift_module_prefix}Kernel/Models/ValueObjects/SecureBytes.swift
+import Foundation
+
+/// The one key-material buffer the SDK holds; zeroised in place as soon as the core copied it.
+public actor SecureBytes {
+    /// This actor owns the sole backing array; no array or mutable view escapes.
+    private var storage: [UInt8]
+    private var isZeroised = false
+
+    /// The number of live bytes remaining, or zero after zeroisation.
+    public var count: Int { isZeroised ? 0 : storage.count }
+
+    /// Copies input into a fresh backing buffer so an input array cannot retain a CoW alias.
+    public init(_ bytes: [UInt8]) {
+        self.storage = bytes.withUnsafeBufferPointer { Array($0) }
+    }
+
+    /// Copies Data into this actor's sole backing buffer.
+    public init(_ data: Data) {
+        self.storage = Array(data)
+    }
+
+    /// Borrows the live bytes within the actor; only a Sendable result may leave the call.
+    public func withBytes<R: Sendable>(
+        _ body: @Sendable (UnsafeRawBufferPointer) throws -> R
+    ) rethrows -> R {
+        guard !isZeroised else {
+            return try body(UnsafeRawBufferPointer(start: nil, count: 0))
+        }
+        return try storage.withUnsafeBytes(body)
+    }
+
+    /// Wipes the sole buffer in place; all actor holders observe the same empty value.
+    public func zeroise() {
+        storage.withUnsafeMutableBytes { bytes in
+            if let base = bytes.baseAddress {
+                _ = memset_s(base, bytes.count, 0, bytes.count)
+            }
+        }
+        isZeroised = true
+    }
+
+    deinit {
+        storage.withUnsafeMutableBytes { bytes in
+            if let base = bytes.baseAddress {
+                _ = memset_s(base, bytes.count, 0, bytes.count)
+            }
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/ValueObjects/SdkIsolation.swift
+import Foundation
+
+/// The runtime's task tree and the executors a callback and an audio tap hop to.
+public struct SdkIsolation: Sendable {
+    /// The facade's root task; cancelling it cancels the tree.
+    public let root: Task<Void, Never>
+
+    /// The executor a generated callback returns on; nil keeps the caller's executor.
+    public let callback: DispatchQueue?
+
+    /// Creates the isolation around the facade's root task.
+    public init(root: Task<Void, Never>, callback: DispatchQueue? = nil) {
+        self.root = root
+        self.callback = callback
+    }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Streams/SdkEventStream.swift
+/// Each iterator subscribes on its first read.
+public struct SdkEventStream<Element: Sendable>: AsyncSequence, Sendable {
+    package let subscribe: @Sendable () async -> AsyncStream<Element>
+
+    package init(_ subscribe: @escaping @Sendable () async -> AsyncStream<Element>) {
+        self.subscribe = subscribe
+    }
+
+    public struct Iterator: AsyncIteratorProtocol {
+        fileprivate let subscribe: @Sendable () async -> AsyncStream<Element>
+        fileprivate var iterator: AsyncStream<Element>.Iterator?
+
+        public mutating func next() async -> Element? {
+            if iterator == nil { iterator = await subscribe().makeAsyncIterator() }
+            return await iterator?.next()
+        }
+    }
+
+    public func makeAsyncIterator() -> Iterator { Iterator(subscribe: subscribe) }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Streams/SdkStateStream.swift
+import Foundation
+
+/// A read-only current value and a fresh observation for each reader.
+public struct SdkStateStream<Value: Sendable>: Sendable {
+    private let read: @Sendable () -> Value
+    private let updates: SdkEventStream<Value>
+
+    package init(value: @escaping @Sendable () -> Value, changes: SdkEventStream<Value>) {
+        read = value
+        updates = changes
+    }
+
+    public var value: Value { read() }
+    public func changes() -> SdkEventStream<Value> { updates }
+}
+
+/// Owns the current value and registers each reader atomically with its initial snapshot.
+// reason: NSLock serializes the value and subscriber registry, including initial delivery.
+package final class SdkStateSource<Value: Sendable>: @unchecked Sendable {
+    private struct State: Sendable {
+        var value: Value
+        var readers: [UUID: AsyncStream<Value>.Continuation] = [:]
+    }
+    private let lock = NSLock()
+    private var state: State
+
+    package init(_ value: Value) { state = State(value: value) }
+
+    package var value: Value { lock.withLock { state.value } }
+
+    package func send(_ value: Value) {
+        lock.withLock {
+            state.value = value
+            for reader in state.readers.values { reader.yield(value) }
+        }
+    }
+
+    package var stream: SdkStateStream<Value> {
+        SdkStateStream(value: { self.value }, changes: SdkEventStream {
+            AsyncStream { continuation in
+                let id = UUID()
+                continuation.onTermination = { [weak self] _ in
+                    guard let self else { return }
+                    self.lock.withLock { self.state.readers[id] = nil }
+                }
+                self.lock.withLock {
+                    self.state.readers[id] = continuation
+                    continuation.yield(self.state.value)
+                }
+            }
+        })
+    }
+}
+
+// Sources/{swift_module_prefix}Kernel/Models/Streams/BroadcastChannel.swift
+import Foundation
+
+/// The relay's lossless, bounded fan-out. New readers observe only future publications.
+public actor BroadcastChannel<Element: Sendable> {
+    private struct Reader {
+        var buffer: [Element] = []
+        var waiting: CheckedContinuation<Element?, Never>?
+    }
+
+    private struct Publication {
+        let id: UUID
+        let value: Element
+        let recipients: Set<UUID>
+        let delivered: CheckedContinuation<Void, Never>
+    }
+
+    /// Unregisters a subscription when its iterator is discarded between reads.
+    private final class Subscription: Sendable {
+        let close: @Sendable () -> Void
+        init(close: @escaping @Sendable () -> Void) { self.close = close }
+        deinit { close() }
+    }
+
+    private let capacity: Int
+    private var readers: [UUID: Reader] = [:]
+    private var pending: [Publication] = []
+
+    public init(buffer: Int) {
+        precondition(buffer > 0)
+        capacity = buffer
+    }
+
+    public init(bufferSize: Int) { self.init(buffer: bufferSize) }
+
+    /// A slow reader applies backpressure. Cancellation withdraws a pending send.
+    public func send(_ element: Element) async {
+        guard !readers.isEmpty, !Task.isCancelled else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { delivered in
+                pending.append(Publication(
+                    id: id, value: element, recipients: Set(readers.keys), delivered: delivered
+                ))
+                publishWhileReady()
+            }
+        } onCancel: {
+            Task { await self.cancelSend(id) }
+        }
+    }
+
+    public func stream() -> SdkEventStream<Element> {
+        SdkEventStream { await self.subscribe() }
+    }
+
+    private func subscribe() -> AsyncStream<Element> {
+        let id = UUID()
+        readers[id] = Reader()
+        let subscription = Subscription { Task { await self.removeReader(id) } }
+        return AsyncStream(unfolding: {
+            defer { withExtendedLifetime(subscription) {} }
+            return await self.next(id)
+        }, onCancel: subscription.close)
+    }
+
+    private func next(_ id: UUID) async -> Element? {
+        guard var reader = readers[id] else { return nil }
+        if reader.buffer.isEmpty {
+            return await withCheckedContinuation { readers[id]?.waiting = $0 }
+        }
+        let value = reader.buffer.removeFirst()
+        readers[id] = reader
+        publishWhileReady()
+        return value
+    }
+
+    private func removeReader(_ id: UUID) {
+        readers.removeValue(forKey: id)?.waiting?.resume(returning: nil)
+        publishWhileReady()
+    }
+
+    private func cancelSend(_ id: UUID) {
+        guard let index = pending.firstIndex(where: { $0.id == id }) else { return }
+        pending.remove(at: index).delivered.resume()
+        publishWhileReady()
+    }
+
+    private func publishWhileReady() {
+        while let publication = pending.first {
+            for id in publication.recipients where readers[id]?.buffer.count == capacity {
+                return
+            }
+            pending.removeFirst()
+            for id in publication.recipients {
+                guard var reader = readers[id] else { continue }
+                if let waiting = reader.waiting {
+                    reader.waiting = nil
+                    waiting.resume(returning: publication.value)
+                } else {
+                    reader.buffer.append(publication.value)
+                }
+                readers[id] = reader
+            }
+            publication.delivered.resume()
+        }
+    }
+}
+
+// Sources/{swift_module_prefix}SharedCoreDomain/Models/ValueObjects/UiNode.swift
+/// One node of a screen tree, mirrored from the core's UiNodeRecord field for field.
+package struct UiNode: Sendable, Hashable {
+    package let id: String
+    package let className: String
+    package let text: String?
+    package let contentDescription: String?
+    package let resourceId: String?
+    package let bounds: [Int]
+    package let packageName: String
+    package let windowId: String
+    package let isClickable: Bool
+    package let isEditable: Bool
+    package let isPassword: Bool
+    package let inputType: String
+    package let isFocused: Bool
+    package let children: [Int]
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(
+        id: String,
+        className: String,
+        text: String?,
+        contentDescription: String?,
+        resourceId: String?,
+        bounds: [Int],
+        packageName: String,
+        windowId: String,
+        isClickable: Bool,
+        isEditable: Bool,
+        isPassword: Bool,
+        inputType: String,
+        isFocused: Bool,
+        children: [Int]
+    ) {
+        self.id = id
+        self.className = className
+        self.text = text
+        self.contentDescription = contentDescription
+        self.resourceId = resourceId
+        self.bounds = bounds
+        self.packageName = packageName
+        self.windowId = windowId
+        self.isClickable = isClickable
+        self.isEditable = isEditable
+        self.isPassword = isPassword
+        self.inputType = inputType
+        self.isFocused = isFocused
+        self.children = children
+    }
+}
+
+// Sources/{swift_module_prefix}SharedCoreDomain/Models/ValueObjects/ScreenTree.swift
+/// One screen read: its nodes, with a node's children expressed as indices into `nodes`.
+package struct ScreenTree: Sendable, Hashable {
+    /// The nodes in read order; an empty tree is a real answer.
+    package let nodes: [UiNode]
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(nodes: [UiNode]) {
+        self.nodes = nodes
+    }
+}
+
+// Sources/{swift_module_prefix}SharedCoreDomain/Models/ValueObjects/ScreenCapture.swift
+import Foundation
+import {swift_module_prefix}Kernel
+
+/// Raw pixels, already downscaled to the request's maximum long edge.
+package struct ScreenCapture: Sendable {
+    /// The capture width in points after scaling.
+    package let width: Pixels
+    /// The capture height in points after scaling.
+    package let height: Pixels
+    /// The encoded or raw bytes the core receives.
+    package let pixels: Data
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(width: Pixels, height: Pixels, pixels: Data) {
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+    }
+}
+
+// Sources/{swift_module_prefix}SharedCoreDomain/Models/ValueObjects/AudioFrame.swift
+import Foundation
+
+/// One 20 ms frame of 16 kHz mono PCM, as the capture tap produced it.
+package struct AudioFrame: Sendable {
+    /// The PCM bytes; two bytes per sample.
+    package let pcm: Data
+    /// The frame's sequence number in the capture session.
+    package let sequence: UInt64
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(pcm: Data, sequence: UInt64) {
+        self.pcm = pcm
+        self.sequence = sequence
+    }
+}
+
+// Sources/{swift_module_prefix}EntryDomain/Models/ValueObjects/PermissionSnapshot.swift
+import {swift_module_prefix}Kernel
+
+/// Every permission's state at one instant.
+package struct PermissionSnapshot: Sendable, Hashable {
+    /// The instant the probe read the states.
+    package let checkedAt: Timestamp
+    /// One state per permission the SDK asks for.
+    package let states: [PermissionKind: PermissionState]
+
+    /// Whether every required permission is granted.
+    package var isComplete: Bool {
+        firstMissing == nil
+    }
+
+    /// The first permission that is not granted, if one is.
+    package var firstMissing: PermissionKind? {
+        PermissionKind.allCases.first { !isGranted($0) }
+    }
+
+    /// Whether one permission is granted.
+    package func isGranted(_ kind: PermissionKind) -> Bool {
+        states[kind] == .granted
+    }
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(checkedAt: Timestamp, states: [PermissionKind: PermissionState]) {
+        self.checkedAt = checkedAt
+        self.states = states
+    }
+}
+
+// Sources/{swift_module_prefix}EntryDomain/Models/ValueObjects/ConsentState.swift
+import {swift_module_prefix}Kernel
+
+/// The member's consent purposes and the language the notice was served in.
+package struct ConsentState: Sendable, Hashable {
+    /// One entry per purpose the member answered.
+    package let purposes: [SharingPurpose: PurposeConsent]
+    /// The language the notice was served in.
+    package let language: LanguageTag
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(purposes: [SharingPurpose: PurposeConsent], language: LanguageTag) {
+        self.purposes = purposes
+        self.language = language
+    }
+}
+
+// Sources/{swift_module_prefix}EntryDomain/Models/ValueObjects/PurposeConsent.swift
+import {swift_module_prefix}Kernel
+
+/// One purpose's consent: the notice version and the instant it was granted.
+package struct PurposeConsent: Sendable, Hashable {
+    /// The consent notice version the grant was made against.
+    package let noticeVersion: NoticeVersion
+    /// The instant the member granted the purpose.
+    package let grantedAt: Timestamp
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(noticeVersion: NoticeVersion, grantedAt: Timestamp) {
+        self.noticeVersion = noticeVersion
+        self.grantedAt = grantedAt
+    }
+}
+
+// Sources/{swift_module_prefix}EntryDomain/Models/ValueObjects/HostConflict.swift
+/// A host application that conflicts with the SDK's own bundle.
+package struct HostConflict: Sendable, Hashable {
+    /// The conflicting host's bundle identifier.
+    package let bundleIdentifier: String
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(bundleIdentifier: String) {
+        self.bundleIdentifier = bundleIdentifier
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Models/ValueObjects/RenewalOutcome.swift
+import {swift_module_prefix}Kernel
+
+/// The core's answer to one renewal: the new due date and the receipt it recorded.
+package struct RenewalOutcome: Sendable, Hashable {
+    /// The loan the answer belongs to.
+    package let reference: LoanReference
+    /// The due date after the renewal.
+    package let dueOn: CalendarDay
+
+    /// Assigns the validated fields across package target boundaries.
+    package let receipt: ReceiptNumber
+    package let fee: Money
+
+    package init(reference: LoanReference, dueOn: CalendarDay, receipt: ReceiptNumber, fee: Money) {
+        self.receipt = receipt
+        self.fee = fee
+        self.reference = reference
+        self.dueOn = dueOn
+    }
+}
+
+// Sources/{swift_module_prefix}CirculationDomain/Models/ValueObjects/CirculationLoan.swift
+import {swift_module_prefix}Kernel
+
+/// A loan on the member's circulation shelf.
+package struct CirculationLoan: Sendable, Hashable {
+    package let id: LoanId
+    package let dueOn: CalendarDay
+
+    package init(id: LoanId, dueOn: CalendarDay) {
+        self.id = id
+        self.dueOn = dueOn
+    }
+}
+
+// Sources/{swift_module_prefix}CirculationDomain/Models/ValueObjects/RenewalQuote.swift
+import {swift_module_prefix}Kernel
+
+/// One renewal quote: what the new due date and any fee would be, before the member accepts.
+package struct RenewalQuote: Sendable, Hashable {
+    /// The loan the quote belongs to.
+    package let loanID: LoanId
+    /// The renewal fee in pence; zero when the desk charges nothing.
+    package let amountPence: Int64
+    /// The due date the renewal would set.
+    package let dueOn: CalendarDay
+
+    /// Assigns the validated fields across package target boundaries.
+    package let holdsAhead: Int
+    package let renewalsUsed: Int
+    package let renewalLimit: Int
+
+    package init(
+        loanID: LoanId, amountPence: Int64, dueOn: CalendarDay,
+        holdsAhead: Int, renewalsUsed: Int, renewalLimit: Int
+    ) {
+        self.holdsAhead = holdsAhead
+        self.renewalsUsed = renewalsUsed
+        self.renewalLimit = renewalLimit
+        self.loanID = loanID
+        self.amountPence = amountPence
+        self.dueOn = dueOn
+    }
+}
+
+// Sources/{swift_module_prefix}CirculationDomain/Models/ValueObjects/HoldRequest.swift
+import {swift_module_prefix}Kernel
+
+/// One hold request: the title, the member and the desk that asked.
+package struct HoldRequest: Sendable, Hashable {
+    /// The catalogue title the member waits for.
+    package let title: String
+    /// The member the hold belongs to.
+    package let member: MemberId
+    /// The desk that took the request.
+    package let desk: DeskId
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(title: String, member: MemberId, desk: DeskId) {
+        self.title = title
+        self.member = member
+        self.desk = desk
+    }
+}
+
+// Sources/{swift_module_prefix}LendingDomain/Events/ReceiptLine.swift
+import {swift_module_prefix}Kernel
+
+/// One line the receipt printer receives: the loan, its new due date and the amount in pence.
+package struct ReceiptLine: Sendable, Hashable {
+    /// The loan the line belongs to.
+    package let loan: LoanId
+    /// The due date the line prints.
+    package let dueAt: Timestamp
+    /// The amount in pence.
+    package let amountPence: Int64
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(loan: LoanId, dueAt: Timestamp, amountPence: Int64) {
+        self.loan = loan
+        self.dueAt = dueAt
+        self.amountPence = amountPence
+    }
+}
+'''
+
+damage_note_example = '''
+// Sources/{swift_module_prefix}LendingDomain/Models/ValueObjects/DamageNote.swift
+import {swift_module_prefix}Kernel
+
+/// The one damage note a librarian records for a loan.
+package struct DamageNote: Sendable, Hashable {
+    /// The loan the note belongs to.
+    package let loanId: LoanId
+
+    /// Assigns the validated fields across package target boundaries.
+    package init(loanId: LoanId) {
+        self.loanId = loanId
+    }
+}
+'''

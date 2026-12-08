@@ -1,0 +1,161 @@
+# ============================================================
+# CROSS-CUTTING RULE: Publishing
+# ============================================================
+# Applies to: the publishing plugin and every published project: :sdk:runtime, :sdk:kernel, the
+# :sdk:{module}:api project of every product.toml [[modules]] row with target = "kotlin-sdk" whose
+# layers include api, :sdk:shared:common:api, the two test-time projects and the implementation
+# projects.
+# Authority: stack/_blueprints/kotlin-sdk.md §2.1, §2.3, §7.2 `publishing`, §10 D16; decided L-39;
+# _cross_target organization/monorepo-layout.toml [dependency_flow.gradle_wiring]. Every project
+# but the fixture is published, and there is no BOM: a host adds one coordinate and the POM pins
+# the rest at the same version. The counts are computed from product/product.toml [[modules]].
+# ============================================================
+
+[metadata]
+rule_id = "publishing"
+category = "build"
+severity = "error"
+applies_to = ["gradle", "all_projects"]
+version = "1.0.0"
+
+[rule]
+name = "One artefact per published project, one coordinate, artifactId from the path, no BOM"
+description = """
+`:sdk:runtime` publishes `{project}-sdk`, the one coordinate a host adds. Its POM pulls every
+implementation artefact at the same version, transitively, and exposes the public projects with
+`api(...)`. The 2 test-time artefacts (`{project}-sdk-testing`, `{project}-sdk-testing-android`)
+are published for hosts' test source sets only. Every other artefact is an implementation detail:
+no ABI dump, no `Since:`, no documentation promise. The `artifactId` is derived from
+`project.path`, never from `project.name` (every module has a project named `domain`); there is
+no BOM, and no signing until a release process exists.
+"""
+
+# ============================================================
+# THE PUBLISHED ARTEFACTS
+# ============================================================
+
+[artefacts]
+groupId = "{project_package}"
+version = "the SDK's semver, one version for every published project"
+public = "the artefact of :sdk:runtime, :sdk:kernel, :sdk:shared:common:api, and one {project}-sdk-{module}-api per product.toml [[modules]] row with target = \"kotlin-sdk\" whose layers include api"
+test_time = ["{project}-sdk-testing (:sdk:testing)", "{project}-sdk-testing-android (:sdk:testing-android)"]
+implementation = "every other published project: one per (module, layer) row that is not a public api layer, plus shared core/{domain,application,infrastructure}, gate/domain, common/infrastructure, ffi/infrastructure, keystore/infrastructure and observability/{domain,application,infrastructure} (S-68)"
+count = "every project of the target except :sdk:fixture (L-39); computed from product/product.toml [[modules]], never hard-coded"
+
+[artifactId]
+rule = "{project}-sdk for :sdk:runtime; {project}-sdk-{path segments joined by -} for every other published project"
+source = "project.path, set by {project}.sdk.publishing, never project.name"
+why = "every module has a project named domain (and one named api); the path is unique, the name is not"
+examples = ["{project}-sdk-agent-domain", "{project}-sdk-shared-core-application", "{project}-sdk-shared-core-infrastructure", "{project}-sdk-shared-ffi-infrastructure"]
+
+[layer_by_layer]
+public = "an ABI dump, Since: on every public declaration, a documentation promise and semver"
+test_time = "published, explicit API mode, no ABI dump, no Since:; a fake follows the surface it implements (F204)"
+implementation = "published only because Gradle resolves a published AAR's project dependencies through its POM; explicit API mode, @{Project}InternalApi on every cross-project public, no ABI dump, no Since:, no documentation promise"
+
+[pom]
+single_coordinate = "{project_package}:{project}-sdk"
+transitive = "the runtime POM lists every implementation artefact at the SDK's version, so a host resolves them without adding them"
+api_projects = "the POM's api(...) entries expose kernel, the module api projects of the manifest and shared/common/api"
+metadata = ["name", "description", "url", "licenses", "developers", "scm"]
+metadata_source = "{project}.sdk.publishing sets all six on every publication, JVM and Android alike: name is the artifactId, description names the project path, the developer is {team}, and url, the license (name and url) and scm (url, with the connection scm:git:<url>) read the root gradle.properties keys sdkPomUrl, sdkPomLicenseName, sdkPomLicenseUrl and sdkPomScmUrl; generating a POM without one of them fails the job"
+no_bom = "there is no BOM: it would be a second coordinate and a second version to keep in step"
+sources = "a sources jar is published for every artefact; a javadoc jar is not (no Dokka in scope)"
+dependencies = "the POM's dependency versions are the catalog's; a range never appears"
+signing = "none until a release process exists; a release build is a manual, reviewed step"
+
+[release]
+only_ci = "publishing runs from the android CI job, never from a developer machine"
+no_snapshot = "a release version is a semver without -SNAPSHOT; a snapshot is never published to the host repository"
+dry_run = "publishToMavenLocal is the local check, and it publishes the same project set with the same POMs"
+failure = "a missing POM entry, a missing sources jar or a test-time dump fails the job"
+never = ["a BOM", "a signing key in the repo", "a SNAPSHOT on a partner repository", "a second coordinate a host adds"]
+
+# ============================================================
+# SCAN GREPS
+# ============================================================
+
+[[scan_greps]]
+id = "artifactId-from-path"
+pattern = 'artifactId\s*=\s*project\.name'
+scope = "android/build-logic/convention/src/main/kotlin/sdk/**"
+command = "grep -rnE 'artifactId[[:space:]]*=[[:space:]]*project\\.name' android/build-logic/convention/src/main/kotlin/sdk --include='*.kt'"
+expectation = "no hit: artifactId is built from project.path"
+
+[[scan_greps]]
+id = "no-bom"
+pattern = 'platform\(|java-platform|bom'
+scope = "android/sdk/**, android/build-logic/convention/src/main/kotlin/sdk/**"
+command = "grep -rniE 'platform\\(|java-platform|bom' android/sdk android/build-logic/convention/src/main/kotlin/sdk"
+expectation = "no hit: no BOM module and no platform dependency"
+
+[[scan_greps]]
+id = "no-signing-key"
+pattern = 'signingConfig|signingKey|storeFile'
+scope = "android/sdk/**, android/build-logic/convention/src/main/kotlin/sdk/**"
+command = "grep -rniE 'signingConfig|signingKey|storeFile' android/sdk android/build-logic/convention/src/main/kotlin/sdk"
+expectation = "no hit: no signing until a release process exists"
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+
+[examples]
+bad = """
+❌ artifactId = project.name                       // every module has a project named domain
+❌ // a BOM a host adds first
+{project_package}:{project}-sdk-bom
+❌ mavenPublishing { signAllPublications() }      // no release process yet
+❌ version = "1.0.0-SNAPSHOT"                     // a snapshot on a partner repository
+"""
+
+good = """
+✅ // {project}.sdk.publishing, from project.path
+✅ val derivedArtifactId = if (project.path == ":sdk:runtime") {
+✅     "{project}-sdk"
+✅ } else {
+✅     "{project}-sdk-" + project.path.removePrefix(":sdk:").replace(':', '-')
+✅ }
+✅ val componentName = if (pluginManager.hasPlugin("com.android.library")) "release" else "java"
+✅ publishing { publications { create<MavenPublication>("release") {
+✅     groupId = "{project_package}"
+✅     artifactId = derivedArtifactId
+✅     version = sdkVersion
+✅     from(components[componentName])
+✅     artifact(sourcesJar)
+✅     pom { name.set("..."); description.set("..."); licenses { ... } }
+✅ } } }
+✅ // one coordinate for a host
+✅ implementation("{project_package}:{project}-sdk:1.0.0")
+"""
+
+[examples.release]
+code = """
+// The published projects, grouped by promise: public               dump + Since: + docs + semver
+// (runtime, kernel, every module api, shared/common/api)
+//   test-time (2)        published for test classpaths, no dump, no Since:
+//   implementation       published for POM resolution, internal marker, no dump, no Since:
+// One version for every published project; the runtime POM pins every other at it.
+"""
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Is every project but the fixture published, with its promise group computed from the manifest?
+✅ Is artifactId derived from project.path, never project.name?
+✅ Is there one coordinate ({project_package}:{project}-sdk) and no BOM?
+✅ Does the runtime POM pin the other artefacts at the same version?
+✅ Do the test-time projects carry no ABI dump and no Since:?
+✅ Is a sources jar published for every artefact, and no javadoc jar?
+✅ Is there no signing until a release process exists, and no SNAPSHOT?
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/organization/monorepo-layout.toml",
+  ".code-generation-config/stack/_cross_target/folder-structures/generated/artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+]

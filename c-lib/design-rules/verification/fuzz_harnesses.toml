@@ -1,0 +1,430 @@
+# ============================================================
+# DESIGN RULE: Fuzz Harnesses
+# ============================================================
+# Applies to: verification (c/fuzz/{feature}/, deferred behind the admission gate)
+# Source: c-lib §4.3 fuzz_harnesses, §5.2 libFuzzer row, §7.2/§7.8, §10 L-82.
+# Status: the config exists NOW (L-82 amended 5th-Nov-2026). Native CODE (c/src,
+# shared-native-infrastructure,
+#         the actual .clang-tidy, the actual cflags_fuzz.txt) is still deferred to the first
+#         hot-path admission.
+# Rule: one libFuzzer harness per public native function, clang only, no allocation.
+
+[metadata]
+rule_id = "fuzz-harnesses"
+layer = "verification"
+category = "fuzz_harnesses"
+severity = "error"
+applies_to = "verification"
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["_verification_layer_rules.toml"]
+must_read = [
+    "../_cross_cutting/dependencies/toolchain.toml",
+    "../_cross_cutting/validation/bounds-checking.toml",
+    "../_cross_cutting/patterns/caller-allocated-state.toml",
+    "../_cross_cutting/error-handling/native-status.toml",
+]
+
+[local_notes]
+reach = "the harness includes the feature's FFI header and common support headers only; it never includes an _internal.h, a .c or a sdk path"
+build = "the harness links {c_prefix}_native_fuzz, the c/src/ objects compiled with cflags_fuzz.txt; it does not link lib{project}_core"
+libfuzzer = "libFuzzer is clang's runtime: {C_PREFIX}_FUZZ=ON fails configuration unless CMAKE_C_COMPILER_ID is Clang, and no other compiler is attempted"
+
+[rule]
+name = "One fuzz harness per public native function, sliced input, caller-allocated state"
+description = """
+Every public function of a feature's FFI header has one `c/fuzz/{feature}/fuzz_{function}.c`
+with a single `LLVMFuzzerTestOneInput`. The harness cuts a small header of lengths and counts
+out of the input, bounds every value it reads against a compile-time maximum, and copies only
+the validated payload into a fixed local buffer. Each run owns a caller-allocated state buffer
+on the stack, calls `state_init` before every iteration and `state_reset` after it, and never
+allocates. Seeds are synthetic inputs under `c/fuzz/{feature}/seeds/{function}/{case}.bin`.
+Every harness includes `{c_prefix}_fuzz.h` so `LLVMFuzzerTestOneInput` has a visible prototype
+under `-Wmissing-prototypes`. The library and harnesses compile with the C flags and
+`-fsanitize=fuzzer-no-link,address,undefined`, and the harness link line adds
+`-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all`; only clang builds it. A crash, a
+sanitizer report, a leak or a timeout is a bug in the unit, never a new seed.
+"""
+
+[status]
+config = "exists NOW: L-82 was amended on 5th-Nov-2026, so this rule is part of the generated config"
+code = "still deferred to the first hot-path admission: c/src/, shared-native-infrastructure, the actual .clang-tidy and the actual cflags_fuzz.txt are created then (organization/hot-path-admission.toml)"
+
+# ============================================================
+# ONE PER FUNCTION
+# ============================================================
+
+[one_per_function]
+rule = "one harness per public native function, not per unit and not per feature"
+name = "c/fuzz/{feature}/fuzz_{function}.c, where {function} is the exported function's name without the {c_prefix}_native_{feature}_ prefix"
+covers = "every public prototype of {c_prefix}_native_{feature}.h, the state functions included when they are public; a static helper is reached through the function that calls it and gets no harness"
+target = "c/CMakeLists.txt adds one feature-qualified fuzz_{feature}_{function} executable per c/fuzz/{feature}/fuzz_{function}.c, links {c_prefix}_native_fuzz with -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all and registers it under the {C_PREFIX}_FUZZ option with seed corpus c/fuzz/{feature}/seeds/{function}"
+
+# ============================================================
+# INPUT SLICING
+# ============================================================
+
+[input_slicing]
+header = "the first four bytes are a fixed header of selectors, counts and flags, cut with {c_prefix}_fuzz_slice_u8; in the code template byte 0 selects the capture rate, byte 1 the frame size, byte 2 carries the flags and byte 3 is reserved and ignored"
+payload = "the bytes after the header are the payload; the harness cuts at most the elements its compile-time maximum allows into a fixed-size local array, with {c_prefix}_fuzz_slice_i16 for 16-bit samples or {c_prefix}_fuzz_slice_u8 for bytes"
+helpers = "the two slicing helpers live once in c/fuzz/support/{c_prefix}_fuzz.h, static inline and fully documented: each copies count elements into the harness's typed array with memcpy, advances the data pointer and the remaining size, and returns 0 without copying when the input is shorter than the request. A harness slices only through them and never repeats the bound check by hand."
+bounded = "every length read from the header is checked against a compile-time maximum before use; an out-of-range length returns 0 and runs nothing"
+minimum = "a size below 4 is not a test input: the header slice fails and the harness returns 0 without calling a production function"
+no_trust = "the harness never trusts a length from the input, never allocates from it and never indexes with it before its bound check"
+alignment = "the payload is copied into a typed local array with memcpy, inside the helper; a cast of data + 4 to float * or int16_t * would be misaligned and is forbidden"
+
+# ============================================================
+# STATE
+# ============================================================
+
+[state]
+per_run = "each LLVMFuzzerTestOneInput call owns its state buffer on the stack; there is no static or global state"
+alignment = "_Alignas(max_align_t) on the buffer, and the harness returns 0 when state_align() exceeds _Alignof(max_align_t) or state_size() exceeds the buffer's constant size"
+size = "the buffer is a compile-time maximum ({C_PREFIX}_FUZZ_STATE_BYTES or the feature's own bound); a state larger than the bound fails the harness check rather than allocating"
+reset = "state_init before each iteration and state_reset after it; a run never carries state from one iteration or one input to the next"
+no_alloc = "no malloc, calloc, realloc, free, alloca or VLA; a fixed array and a fixed output buffer are the whole storage"
+
+# ============================================================
+# SEEDS
+# ============================================================
+
+[seeds]
+path = "c/fuzz/{feature}/seeds/{function}/{case}.bin"
+case = "{case} is a short snake_case behaviour name, not an index or a hash"
+format = "raw bytes in the harness's input-slice layout; no header, no archive and no text encoding"
+synthetic = "every seed is synthetic and obviously fake; a recording of a real call is never a seed"
+coverage = "at least one seed per branch the harness can reach: minimum size, a zero length, a maximum length and a full iteration count"
+
+# ============================================================
+# BUILD
+# ============================================================
+
+[build]
+compile = "-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -O1 -g -fno-omit-frame-pointer, as c/toolchain/cflags_fuzz.txt lists them"
+link = "-fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all at link time: it supplies main and links the fuzzer, ASan and UBSan runtimes, and -fsanitize=fuzzer never appears on the compile line of {c_prefix}_native_fuzz"
+clang_only = "{C_PREFIX}_FUZZ=ON fails configuration unless CMAKE_C_COMPILER_ID is Clang; gcc and MSVC are refused, never attempted with a substitute runtime"
+sanitizers = "address and undefined are on at compile and link; a fuzz build with them off is not a fuzz result"
+
+[ci_budget]
+constant = "{C_PREFIX}_FUZZ_CI_SECONDS"
+default = "60, a cache constant in CMake, never a literal in a workflow or a script"
+usage = "each harness run passes a fixed corpus directory and -max_total_time=${{C_PREFIX}_FUZZ_CI_SECONDS}"
+not_a_pass = "the budget bounds the run; it does not declare a hang fixed or a target passed when it times out"
+
+[triage]
+crash = "any crash, UBSan report, ASan report, leak, OOM or timeout is a bug in the unit and is fixed there"
+timeout = "a timeout is a hang (an unbounded loop or a missing bound), not a slow input"
+not_a_seed = "the crashing input is never copied into seeds/{function}/; adding it would make the corpus pass over a bug"
+regression_case = "a regression seed is minimized, synthetic and named after the behaviour it pins, and it passes on the fixed build"
+
+# ============================================================
+# PROTOTYPE
+# ============================================================
+
+[prototype]
+header = "c/fuzz/support/{c_prefix}_fuzz.h"
+declaration = "int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);"
+include_first = "every harness includes \"{c_prefix}_fuzz.h\" before any other first-party header"
+why = "-Wmissing-prototypes is an error in CI; without the header the definition has no visible prototype and the build fails"
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+question = "Is this one harness per public function, bounded, caller-allocated and clang-built?"
+check = """
+✅ one c/fuzz/{feature}/fuzz_{function}.c per public native function, with one LLVMFuzzerTestOneInput
+✅ "{c_prefix}_fuzz.h" included first, so the prototype is visible under -Wmissing-prototypes
+✅ the input is sliced through the two helpers of {c_prefix}_fuzz.h: a four-byte header of selectors, counts and flags, then the payload
+✅ every length from the input is bounded by a compile-time maximum before use
+✅ the state buffer is on the stack, _Alignas(max_align_t), size-checked; init before and reset after each iteration
+✅ no allocation, no VLA and no static or global mutable state
+✅ seeds under c/fuzz/{feature}/seeds/{function}/{case}.bin, synthetic and committed
+✅ {c_prefix}_native_fuzz and each fuzz_{feature}_{function} compile with the C flags + cflags_fuzz.txt (-fsanitize=fuzzer-no-link,address,undefined); the link adds -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
+✅ only clang builds it, {C_PREFIX}_FUZZ_CI_SECONDS defaults to 60, and a crash or timeout is a bug, never a seed
+❌ a harness that trusts an input length, allocates from it or casts the payload to float *
+❌ one harness per unit, or a harness that includes an _internal.h or a production .c
+❌ a gcc or MSVC fuzz build, or -fsanitize=fuzzer on the compile line
+"""
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ c/fuzz/support/{c_prefix}_fuzz.h: the libFuzzer prototype and the two slicing helpers. */
+/**
+ * @file {c_prefix}_fuzz.h
+ *
+ * @brief The shared libFuzzer entry-point prototype and the input-slicing helpers of every harness.
+ *
+ * Every harness includes this header first, so LLVMFuzzerTestOneInput has a visible prototype
+ * under -Wmissing-prototypes, and cuts its input with the two helpers below instead of repeating
+ * the pointer arithmetic. A helper consumes bytes from the front of the remaining input and
+ * refuses, changing nothing, when the input is too short; neither allocates nor asserts.
+ *
+ * @par Surface
+ * - LLVMFuzzerTestOneInput: the one entry point a harness defines
+ * - {c_prefix}_fuzz_slice_u8: cuts count bytes off the front of the input
+ * - {c_prefix}_fuzz_slice_i16: cuts count int16_t samples off the front of the input
+ *
+ * @par Contract
+ * A helper returns 1 and advances the input on success, and returns 0 with the input and the
+ * destination untouched otherwise. Samples are copied with memcpy, so the input needs no alignment.
+ *
+ * @note Layer: verification
+ * @note Module: support
+ * @note Team: {team_name}
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: 7th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+#ifndef {C_PREFIX}_FUZZ_H
+#define {C_PREFIX}_FUZZ_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/**
+ * @brief Exercises the admitted native function with one libFuzzer input.
+ *
+ * libFuzzer passes a byte buffer and its size for one invocation. The harness borrows the buffer,
+ * checks the required fields before calling the native function, and skips inputs that are too
+ * short. It uses fixed local storage for the decoded input and native state without allocating.
+ *
+ * @param[in]  data  Input bytes supplied by libFuzzer and valid for the duration of the call.
+ * @param[in]  size  Number of bytes available at data, which may be zero.
+ * @return 0 after processing or skipping the input so libFuzzer can try the next case.
+ * @note Thread-safety: libFuzzer supplies one input per call, and the harness keeps all mutable
+ * state in that invocation's local storage.
+ *
+ * @par Usage
+ * Each harness includes {c_prefix}_fuzz.h first so its definition has a visible prototype under
+ * -Wmissing-prototypes. The libFuzzer runtime invokes the callback.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+
+/**
+ * @brief Cuts count bytes off the front of the remaining fuzz input.
+ *
+ * Copies the next count bytes into out and advances the input past them. When fewer than count
+ * bytes remain the call refuses: the input pointer, the remaining size and the destination all
+ * keep their values, so a harness returns 0 and the fuzzer simply tries another input.
+ *
+ * @param[in,out] data   The front of the remaining input; advanced by count on success.
+ * @param[in,out] size   The bytes remaining at *data; reduced by count on success.
+ * @param[out]    out    Storage for count bytes, written only on success.
+ * @param[in]     count  The number of bytes to cut.
+ * @return 1 when the bytes were copied and the input advanced; 0 when the input was too short.
+ *
+ * @par Side Effects
+ * Writes count bytes to out and advances *data and *size on success; no allocation.
+ *
+ * @note Thread-safety: Reentrant over caller-supplied storage; touches no shared or static state.
+ *
+ * @par Usage
+ * Inside a harness: if (!{c_prefix}_fuzz_slice_u8(&data, &size, header, sizeof header)) return 0;
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+static inline int {c_prefix}_fuzz_slice_u8(const uint8_t **data, size_t *size, uint8_t *out,
+                                          size_t count) {
+    if (data == NULL || size == NULL || *data == NULL || out == NULL || count > *size) {
+        return 0;
+    }
+    memcpy(out, *data, count);
+    *data += count;
+    *size -= count;
+    return 1;
+}
+
+/**
+ * @brief Cuts count int16_t samples off the front of the remaining fuzz input.
+ *
+ * Copies the next count samples, two bytes each in the host's byte order, into out and advances
+ * the input past them. The byte count is checked against the remaining size by division, so a
+ * huge count cannot wrap, and the copy is a memcpy, so an unaligned input is never cast.
+ *
+ * @param[in,out] data   The front of the remaining input; advanced on success.
+ * @param[in,out] size   The bytes remaining at *data; reduced on success.
+ * @param[out]    out    Storage for count samples, written only on success.
+ * @param[in]     count  The number of samples to cut.
+ * @return 1 when the samples were copied and the input advanced; 0 when the input was too short.
+ *
+ * @par Side Effects
+ * Writes count samples to out and advances *data and *size on success; no allocation.
+ *
+ * @note Thread-safety: Reentrant over caller-supplied storage; touches no shared or static state.
+ *
+ * @par Usage
+ * Inside a harness: if (!{c_prefix}_fuzz_slice_i16(&data, &size, pcm, sample_count)) return 0;
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+static inline int {c_prefix}_fuzz_slice_i16(const uint8_t **data, size_t *size, int16_t *out,
+                                           size_t count) {
+    size_t bytes;
+
+    if (data == NULL || size == NULL || *data == NULL || out == NULL ||
+        count > *size / sizeof(int16_t)) {
+        return 0;
+    }
+    bytes = count * sizeof(int16_t);
+    memcpy(out, *data, bytes);
+    *data += bytes;
+    *size -= bytes;
+    return 1;
+}
+
+#endif /* {C_PREFIX}_FUZZ_H */
+
+/* ✅ c/fuzz/{feature}/fuzz_{function}.c: sliced through the helpers, caller state, no allocation. */
+/**
+ * @file fuzz_{function}.c
+ *
+ * @brief A libFuzzer harness for the {feature} feature's {function} entry point.
+ *
+ * The harness turns one arbitrary input into one valid-shaped call: four header bytes select the
+ * rate, the frame size and the enabled flag, and the rest is cut into a bounded int16_t frame and
+ * scaled to float. State is caller-allocated on the stack per run and reset afterwards, so no
+ * iteration shares a byte with the next. A refusal is a normal result; only a crash, an
+ * out-of-bounds access or a hang is a finding.
+ *
+ * @par Input Slicing
+ * - bytes 0..3: the header, cut with {c_prefix}_fuzz_slice_u8
+ * - byte 0: the sample-rate index, modulo the rate table
+ * - byte 1: the frame-size index, modulo the frame table
+ * - byte 2: bit 0 is the enabled flag
+ * - bytes 4..: at most 4096 int16_t samples, cut with {c_prefix}_fuzz_slice_i16 and scaled to float
+ *
+ * @par Invariants
+ * - Reads stay within the sliced input and writes stay within the caller's state and result.
+ * - A refusal preserves the result; a crash, sanitizer report or hang fails the run.
+ *
+ * @par Seeds
+ * - c/fuzz/{feature}/seeds/{function}/ holds empty, silence, tone and refusal cases
+ *
+ * @note Test code: Only the file block is required. Body comments follow the two-line limit.
+ * @note Layer: verification
+ * @note Module: {feature}
+ * @note Team: {team_name}
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: 7th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+#include "{c_prefix}_fuzz.h"
+
+#include "{feature}/{c_prefix}_native_{feature}.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+enum {
+    {C_PREFIX}_FUZZ_HEADER_BYTES = 4,
+    {C_PREFIX}_FUZZ_MAX_SAMPLES = 4096,
+    {C_PREFIX}_FUZZ_STATE_BYTES = 512
+};
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    static const uint32_t rates[] = {8000U, 16000U, 48000U};
+    static const size_t frame_sizes[] = {80U, 160U, 320U, 480U};
+    static const float full_scale = 32768.0f;
+    _Alignas(max_align_t) uint8_t storage[{C_PREFIX}_FUZZ_STATE_BYTES];
+    uint8_t header[{C_PREFIX}_FUZZ_HEADER_BYTES];
+    int16_t pcm[{C_PREFIX}_FUZZ_MAX_SAMPLES];
+    float samples[{C_PREFIX}_FUZZ_MAX_SAMPLES];
+    {c_prefix}_native_{feature}_params_t params;
+    {c_prefix}_native_{feature}_result_t result;
+    size_t sample_count;
+    size_t i;
+
+    // Every length is bounded before it reaches the unit; a short input is not an input.
+    if (!{c_prefix}_fuzz_slice_u8(&data, &size, header, sizeof header)) {
+        return 0;
+    }
+    sample_count = size / sizeof(int16_t);
+    if (sample_count > (size_t){C_PREFIX}_FUZZ_MAX_SAMPLES) {
+        sample_count = (size_t){C_PREFIX}_FUZZ_MAX_SAMPLES;
+    }
+    if (!{c_prefix}_fuzz_slice_i16(&data, &size, pcm, sample_count)) {
+        return 0;
+    }
+    for (i = 0U; i < sample_count; i++) {
+        samples[i] = (float)pcm[i] / full_scale;
+    }
+    memset(&params, 0, sizeof params);
+    memset(&result, 0, sizeof result);
+    params.pcm.ptr = sample_count == 0U ? NULL : pcm;
+    params.pcm.len = sample_count;
+    params.samples = sample_count == 0U ? NULL : samples;
+    params.sample_count = sample_count;
+    params.sample_rate_hz = rates[header[0] % (sizeof rates / sizeof rates[0])];
+    params.frame_size = frame_sizes[header[1] % (sizeof frame_sizes / sizeof frame_sizes[0])];
+    params.enabled = (header[2] & 1U) != 0U;
+    if ({c_prefix}_native_{feature}_state_size() > sizeof storage ||
+        {c_prefix}_native_{feature}_state_align() > _Alignof(max_align_t)) {
+        return 0;
+    }
+    {c_prefix}_native_{feature}_state_init(storage);
+    (void){c_prefix}_native_{feature}_process(storage, &params, &result);
+    {c_prefix}_native_{feature}_state_reset(storage);
+    return 0;
+}
+
+/* ✅ c/CMakeLists.txt (comment): the compile and link split, clang only.
+ *   {c_prefix}_apply_c_flags({c_prefix}_native_fuzz)
+ *   foreach(flag IN LISTS {C_PREFIX}_CFLAGS_FUZZ)
+ *       target_compile_options({c_prefix}_native_fuzz PRIVATE "$<$<COMPILE_LANGUAGE:C>:${flag}>")
+ *   endforeach()
+ *   target_link_options(fuzz_{feature}_{function} PRIVATE
+ *       -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all)
+ *   if({C_PREFIX}_FUZZ AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang") message(FATAL_ERROR ...)
+ */
+
+/* ❌ a harness that trusts the input, allocates from it and slices by hand. */
+float *frame = malloc(frame_samples * sizeof(float));
+memcpy(frame, data + 4, frame_samples * sizeof(float));   /* bytes never checked */
+
+/* ❌ a harness that carries state between inputs or adds a crash to the seeds. */
+static {c_prefix}_native_{feature}_state_t g_state;
+/* seeds/{function}/crash-<hash>.bin */
+'''

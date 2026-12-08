@@ -1,0 +1,759 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "errors"
+layer = "domain"
+description = "Domain-specific error types: one {Aggregate}Error per aggregate (business rule violations only) plus the module's technical-free port error RepositoryError"
+rust_type = "enum"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+blank_line_after_comment = true
+blank_line_between_items = true
+blank_line_between_impls = true
+blank_line_after_derives = false
+indent_style = "spaces"
+indent_size = 4
+bracket_style = "same_line"
+comment_before_each_field = true
+comment_before_each_method = true
+comment_style = "multi_line_block"  # types, impls, traits, plain pub functions and methods declared in a trait; fields, variants, constants and private helpers take /// (comment-conventions/formatting.toml [usage], [private_helpers])
+fields_before_methods = true
+private_after_public = false
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "pub"
+# One enum per aggregate: errors/{aggregate}_error.rs -> {Aggregate}Error,
+# re-exported from errors/mod.rs (pub use {aggregate}_error::{Aggregate}Error;).
+# The port error lives beside it: errors/repository_error.rs -> RepositoryError.
+# A single catch-all DomainError is an anti-pattern and is never generated.
+name_pattern = "{Aggregate}Error"
+mutability = "immutable"
+
+# ============================================================
+# DERIVES
+# ============================================================
+[derives]
+# thiserror derives Display + std::error::Error. No serde derives on
+# domain errors (presentation maps them to its own response bodies).
+standard = ["Debug", "Clone", "PartialEq", "Eq"]
+serde = []
+custom = ["thiserror::Error"]
+
+# ============================================================
+# FIELDS (for structs)
+# ============================================================
+[fields]
+default_visibility = "pub"
+accessor_pattern = "pub_field"
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+
+[[methods.common]]
+name = "error_code"
+visibility = "pub"
+signature = "pub fn error_code(&self) -> &'static str"
+description = "Returns a unique error code for this error variant"
+
+# ============================================================
+# IMPORTS
+# ============================================================
+# Domain crates depend only on std/core/alloc, thiserror, shared_kernel_domain and
+# shared_{module}_domain crates. thiserror is the one external crate every
+# layer may depend on directly (its derive output names ::thiserror:: paths,
+# so it cannot sit behind an owner crate); it is used by path in the derive
+# (#[derive(Debug, thiserror::Error)]), so no use statement is needed.
+[imports]
+std = []
+external = []
+
+[imports.rules]
+# Each module layer is its own crate rooted at {module_root} =
+# crates/{module}/{layer}/src (lib.rs; shared DDD modules:
+# crates/shared/{module}/{layer}/src, lib shared_{module}_{layer}).
+# Cross-crate imports use the target crate's lib name: {module}_{layer}
+# (e.g. use lending_domain::..., use lending_application::...), shared_kernel_domain,
+# shared_{module}_{layer} for shared DDD modules, shared_{capability}_{layer} for
+# shared capability modules (presentation NEVER imports *_domain or *_infrastructure;
+# S-65). crate:: is used ONLY for paths inside the same crate.
+cross_layer = "{module}_{layer}"
+same_layer_sibling = "super"
+same_layer_deep = "crate"
+
+[imports.ordering]
+groups = ["std", "external", "crate", "super", "self"]
+blank_line_between_groups = true
+sort_within_group = true
+primary_sort = "path_length"
+secondary_sort = "alphabetical"
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/shared/_template/domain/errors/"
+use_comment_structure = true
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// crates/user/domain/src/errors/user_error.rs
+//
+// One {Aggregate}Error per aggregate, re-exported from errors/mod.rs:
+//     pub mod repository_error;
+//     pub mod user_error;
+//
+//     pub use repository_error::{NotFoundResource, RepositoryError};
+//     pub use user_error::UserError;
+//
+// Business variants only: no technical/infrastructure variants and no
+// variant carrying a technical message String. Persistence failures are
+// the port error RepositoryError (errors/repository_error.rs), never a
+// variant of UserError. thiserror derives Display and std::error::Error;
+// `#[from]` on a wrapped error also provides source() chaining.
+//
+// Each variant's error code is one named constant, ERR_CODE_{CODE}, in the
+// module's domain constants (constants/user_constants.rs, re-exported from
+// constants/mod.rs; constants-placement.toml), so error_code returns a
+// constant and never a string literal.
+
+use crate::constants::{
+    ERR_CODE_EMPTY_NAME, ERR_CODE_INSUFFICIENT_FUNDS, ERR_CODE_INVALID_EMAIL,
+    ERR_CODE_INVALID_PHONE_HASH, ERR_CODE_NAME_TOO_LONG, ERR_CODE_NOTIFICATION_NOT_DELIVERED,
+    ERR_CODE_USER_ALREADY_EXISTS, ERR_CODE_USER_NOT_ACTIVE, ERR_CODE_WEAK_PASSWORD,
+};
+
+/*
+Purpose: UserError is the single error enum of the User aggregate (errors/user_error.rs, derived
+with thiserror::Error): every business operation on a user returns Result<T, UserError>, from
+constructors and state transitions to domain services and business contracts acting on users. It
+names each way a user operation can break a business rule: an invalid email address, an empty or
+over-long display name, a duplicate account, an inactive account, a weak password, a balance that
+cannot cover an amount, or a notification that could not be delivered. Modelling each outcome as
+its own variant lets callers act on it (ask for a correction, refuse the operation, retry later)
+and keeps technical failures out: persistence failures travel as RepositoryError, and the
+application layer wraps UserError in its ApplicationError with #[from].
+
+Error Categories:
+- Validation Errors: Input data breaks a user rule (InvalidEmail, EmptyName, NameTooLong,
+  WeakPassword)
+- State Transition Errors: The account's state forbids the operation (NotActive)
+- Business Rule Failures: A domain constraint is not met (AlreadyExists, InsufficientFunds,
+  NotificationNotDelivered)
+
+Business Implications:
+- Keeps invalid accounts out of the system: every stored user has a valid email address and name
+- Prevents two accounts from sharing one email address
+- Stops inactive accounts and uncovered amounts before anything changes
+- Gives users feedback they can act on, through messages the presentation layer maps
+
+Recovery Guidance:
+- Validation errors: Correct the input and retry (a valid email address, a name within the
+  limit, a longer password)
+- State transition errors: Reactivate the account before retrying the operation
+- Business rule failures: Sign in to the existing account, top up the balance, or retry the
+  notification later
+
+Usage Context:
+- User registration and profile changes (email address, display name, password)
+- Operations that need an active account or a covering balance
+- Notification delivery that a user operation depends on
+- Application services, which wrap the error in ApplicationError and hand it to presentation
+
+Variants:
+`InvalidPhoneHash`: The phone hash is not 64 hex digits - every phone-OTP account holds the
+32-byte SHA-256 digest of its number (PhoneHash), never the number itself
+`InvalidEmail`: The email address is not in a valid format - raised when an optional email
+  address is validated
+`EmptyName`: The display name is empty - every account must show a name
+`NameTooLong`: The display name exceeds the maximum length - carries the limit (max) and the
+  given length (actual) for the message
+`AlreadyExists`: An account with this email address exists - one account per email address
+`NotActive`: The account is not active - suspended or unverified accounts cannot run the
+  operation
+`WeakPassword`: The password is shorter than the minimum - carries min_length for the message
+`InsufficientFunds`: The balance cannot cover the requested amount - carries both amounts in
+  minor units
+`NotificationNotDelivered`: A notification the operation requires could not be delivered
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UserError {
+    /// The phone hash is not the 64 hex digits of a 32-byte SHA-256 digest
+    #[error("phone hash must be 64 hex digits")]
+    InvalidPhoneHash,
+
+    /// The email address is not in a valid format
+    #[error("email address is not in a valid format")]
+    InvalidEmail,
+
+    /// The display name is empty
+    #[error("display name cannot be empty")]
+    EmptyName,
+
+    /// The display name is longer than allowed
+    #[error("display name is too long (max {max} chars, got {actual})")]
+    NameTooLong { max: usize, actual: usize },
+
+    /// A user with the given email address already exists
+    #[error("a user with this email address already exists")]
+    AlreadyExists,
+
+    /// The operation requires an active account
+    #[error("user account is not active")]
+    NotActive,
+
+    /// The password does not meet the minimum strength rules
+    #[error("password must be at least {min_length} characters")]
+    WeakPassword { min_length: usize },
+
+    /// The account balance cannot cover the requested amount
+    #[error("insufficient funds: {requested_minor} requested, {available_minor} available")]
+    InsufficientFunds {
+        requested_minor: i64,
+        available_minor: i64,
+    },
+
+    /// A required user notification could not be delivered
+    #[error("user notification could not be delivered")]
+    NotificationNotDelivered,
+}
+
+/*
+Purpose: Gives every UserError variant a stable, machine-readable error code next to its
+human-readable message. The message comes from the variant's #[error] attribute, which thiserror
+turns into Display; the code comes from error_code and does not change when a message is reworded.
+Codes let the presentation layer choose the ApiError arm and the registry code it answers, and let
+logs and monitoring count each business failure by name; a client never sees this code (D13). Each
+code is a named constant of the module's domain constants, so every code is written once and tests,
+handlers and documentation all refer to the same value.
+
+Error Context:
+- Variants carry the values their messages need (NameTooLong's max and actual, WeakPassword's
+  min_length, InsufficientFunds' amounts in minor units)
+- The error code names the variant without its data, so a code is safe to log; a client
+  receives the registry code of the ApiError arm instead
+
+Conversion Logic:
+- Display and std::error::Error are derived by thiserror from each variant's #[error] message;
+  there is no hand-written Display impl
+- The application ApplicationError wraps UserError with #[from], keeping the variant and its
+  code
+- HTTP status mapping happens only in presentation/responses/errors (ApiError); the domain knows
+  no HTTP
+
+User Messaging:
+- Messages state the broken rule in plain words ("display name cannot be empty")
+- Messages carry no internal detail: no ids, no storage text, no stack traces
+- Clients render their text from the registry code ApiError answers, never from this message or
+  this code (D13)
+
+Methods Overview:
+`error_code()`: Matches on the UserError variant and returns its domain ERR_CODE_* constant for
+  logs and metrics; presentation maps UserError variants to registry wire codes
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl UserError {
+    /*
+    Purpose: Returns the stable error code of this variant, such as USER_ALREADY_EXISTS, for logs,
+    monitoring and the presentation's choice of ApiError arm. The code identifies the business
+    failure independently of the message text, so operators can count failures by kind and
+    rewording a message changes nothing; it is a module-level name, never sent to a client. Each
+    code is a named constant of the module's domain constants.
+
+    Algorithm: Straightforward implementation - one match arm per variant, each a named constant
+
+    Error Handling: Cannot fail - returns a static string for every variant
+
+    Side Effects: None - read-only operation
+
+    Pre/Post Conditions:
+    Pre: a UserError value exists
+    Post: the returned code depends only on the variant, never on its data
+
+    Performance: O(1) - simple pattern match, no allocation
+
+    Parameters:
+    `&self`: The error whose code is requested
+
+    Returns:
+    `&'static str`: The variant's error code (e.g. INVALID_EMAIL, NAME_TOO_LONG)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidPhoneHash => ERR_CODE_INVALID_PHONE_HASH,
+            Self::InvalidEmail => ERR_CODE_INVALID_EMAIL,
+            Self::EmptyName => ERR_CODE_EMPTY_NAME,
+            Self::NameTooLong { .. } => ERR_CODE_NAME_TOO_LONG,
+            Self::AlreadyExists => ERR_CODE_USER_ALREADY_EXISTS,
+            Self::NotActive => ERR_CODE_USER_NOT_ACTIVE,
+            Self::WeakPassword { .. } => ERR_CODE_WEAK_PASSWORD,
+            Self::InsufficientFunds { .. } => ERR_CODE_INSUFFICIENT_FUNDS,
+            Self::NotificationNotDelivered => ERR_CODE_NOTIFICATION_NOT_DELIVERED,
+        }
+    }
+}
+
+// crates/lending/domain/src/errors/loan_error.rs
+//
+// Every aggregate gets its own enum in its own module crate; LoanError
+// never lives in the user module and UserError never in the lending module.
+// Its error codes are constants of the lending module's domain constants
+// (constants/loan_constants.rs).
+
+use crate::constants::{
+    ERR_CODE_CURRENCY_MISMATCH, ERR_CODE_DUPLICATE_ITEM, ERR_CODE_FINE_PAYMENT_DECLINED,
+    ERR_CODE_FINE_PAYMENT_NOT_COMPLETED, ERR_CODE_INVALID_BRANCH, ERR_CODE_INVALID_COPIES,
+    ERR_CODE_INVALID_STATUS, ERR_CODE_ITEM_NOT_FOUND, ERR_CODE_NEGATIVE_TOTAL,
+    ERR_CODE_TOO_MANY_ITEMS, ERR_CODE_TOTAL_EXCEEDS_LIMIT,
+};
+use crate::models::types::enums::LoanStatus;
+
+/*
+Purpose: LoanError is the single error enum of the Loan aggregate (errors/loan_error.rs in the
+lending module's domain crate, derived with thiserror::Error): every business operation on a loan
+returns Result<T, LoanError>. It names each way a loan operation can break a business rule:
+too many items, a duplicate or missing item, a copy count outside the allowed range, an incomplete
+member branch, a negative or over-limit total, a status that forbids the operation, or a fine
+payment that was declined or not completed. Keeping it
+in the lending module means UserError never grows loan variants and each module owns its own
+failure vocabulary. Callers act on the variant (correct the draft, fix the branch, retry the
+fine payment), and technical failures stay out: persistence problems travel as the lending module's
+RepositoryError.
+
+Error Categories:
+- Validation Errors: Input breaks a loan rule (InvalidCopies, InvalidBranch)
+- Invariant Violations: The loan's contents or totals would break (TooManyItems, DuplicateItem,
+  ItemNotFound, NegativeTotal, TotalExceedsLimit, InvalidStatus)
+- Business Rule Failures: The fine payment step did not succeed (FinePaymentDeclined,
+  FinePaymentNotCompleted)
+
+Business Implications:
+- Keeps loans within the item limit and free of duplicate lines
+- Protects financial accuracy: no loan total below zero and none above the configured limit
+- Stops loans without a complete member branch before they reach execution
+- Refuses an operation the loan's current status does not allow
+- Tells the member when a fine payment failed, so they can pay another way
+
+Recovery Guidance:
+- Validation errors: Correct the copies or the member branch and retry
+- Invariant violations: Remove items or fix the draft; a negative or over-limit total points to a
+  calculation bug that needs a developer; a status error means reload the loan before retrying
+- Business rule failures: Pay with another fine payment method, or retry later when the fine payment
+  could not be completed
+
+Usage Context:
+- Adding, removing and changing loan items
+- FinePaymentService: member branch checks, fine calculation and fine payment
+- Application services, which wrap the error in their ApplicationError with #[from]
+
+Variants:
+`TooManyItems`: The loan would exceed the maximum number of items - carries the limit
+`DuplicateItem`: The item is already part of the loan - change its copies instead
+`ItemNotFound`: The item to change or remove is not part of the loan
+`InvalidCopies`: The copies is outside 1 to 10000 - carries the given copies
+`InvalidBranch`: The member branch is incomplete - the loan cannot be issued
+`NegativeTotal`: A calculated total is below zero - carries the total in minor units
+`TotalExceedsLimit`: The loan total exceeds the maximum - carries the total and the limit in minor
+  units
+`InvalidStatus`: The loan's current status forbids the operation - carries the status
+`FinePaymentDeclined`: The fine payment provider declined the fine payment
+`FinePaymentNotCompleted`: The fine payment could not be completed - the user may retry
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoanError {
+    /// The loan would exceed the maximum number of items
+    #[error("cannot add more than {0} items to a loan")]
+    TooManyItems(usize),
+
+    /// The item is already part of the loan
+    #[error("loan already contains this item")]
+    DuplicateItem,
+
+    /// The item is not part of the loan
+    #[error("item is not part of this loan")]
+    ItemNotFound,
+
+    /// The copies is outside the allowed range
+    #[error("loan item copies must be between 1 and 10000, got {0}")]
+    InvalidCopies(u32),
+
+    /// The member branch is incomplete
+    #[error("member branch is incomplete")]
+    InvalidBranch,
+
+    /// A calculated total is negative
+    #[error("loan total must be non-negative, got {0} (minor units)")]
+    NegativeTotal(i64),
+
+    /// Monetary values in a loan calculation use different currencies
+    #[error("monetary amounts use different currencies")]
+    CurrencyMismatch,
+
+    /// The loan total exceeds the maximum
+    #[error("loan total {total_minor} exceeds the maximum {limit_minor} (minor units)")]
+    TotalExceedsLimit { total_minor: i64, limit_minor: i64 },
+
+    /// The loan's current status forbids the operation
+    #[error("cannot modify loan in {status:?} status")]
+    InvalidStatus { status: LoanStatus },
+
+    /// The fine payment provider declined the fine payment
+    #[error("fine payment was declined")]
+    FinePaymentDeclined,
+
+    /// The fine payment could not be completed
+    #[error("fine payment could not be completed")]
+    FinePaymentNotCompleted,
+}
+
+/*
+Purpose: Gives every LoanError variant a stable, machine-readable error code next to the message
+thiserror derives from its #[error] attribute. The presentation layer picks the ApiError arm and
+its registry code from it (a fine payment collection client branches on that registry code, never on
+this one or on message text), and monitoring counts loan failures by code. The codes are named
+constants of the lending module's domain constants, written once and imported here, so a reworded
+message never changes a code and no code is spelled twice. The impl holds no other logic: the
+variants and their messages already say what went wrong.
+
+Error Context:
+- Variants carry the values their messages need (TooManyItems' limit, InvalidCopies's
+  copies, NegativeTotal's total in minor units)
+- The error code names the variant without its data, so it is safe to log; clients receive the
+  registry code instead
+
+Conversion Logic:
+- Display and std::error::Error come from #[derive(thiserror::Error)] and the #[error] messages
+- The lending module's ApplicationError wraps LoanError with #[from], keeping variant and code
+- HTTP status mapping lives only in presentation/responses/errors; the domain knows no HTTP
+
+User Messaging:
+- Messages say what is wrong with the loan in member terms ("member branch is incomplete")
+- Amounts in messages are minor units, as the domain stores them; presentation formats money
+- No fine payment provider detail reaches a message
+
+Methods Overview:
+`error_code()`: Matches on the variant and returns its ERR_CODE_* constant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl LoanError {
+    /*
+    Purpose: Returns the stable error code of this loan failure, such as FINE_PAYMENT_DECLINED, for
+    logs, monitoring and the presentation's choice of ApiError arm. Messages can be reworded
+    freely and operators count failed loans by cause; no client ever sees this code. Each code
+    is a named constant of the lending module's domain constants.
+
+    Algorithm: Straightforward implementation - one match arm per variant, each a named constant
+
+    Error Handling: Cannot fail - returns a static string for every variant
+
+    Side Effects: None - read-only operation
+
+    Pre/Post Conditions:
+    Pre: a LoanError value exists
+    Post: the returned code depends only on the variant, never on its data
+
+    Performance: O(1) - simple pattern match, no allocation
+
+    Parameters:
+    `&self`: The error whose code is requested
+
+    Returns:
+    `&'static str`: The variant's error code (e.g. TOO_MANY_ITEMS, FINE_PAYMENT_DECLINED)
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::TooManyItems(_) => ERR_CODE_TOO_MANY_ITEMS,
+            Self::DuplicateItem => ERR_CODE_DUPLICATE_ITEM,
+            Self::ItemNotFound => ERR_CODE_ITEM_NOT_FOUND,
+            Self::InvalidCopies(_) => ERR_CODE_INVALID_COPIES,
+            Self::InvalidBranch => ERR_CODE_INVALID_BRANCH,
+            Self::NegativeTotal(_) => ERR_CODE_NEGATIVE_TOTAL,
+            Self::CurrencyMismatch => ERR_CODE_CURRENCY_MISMATCH,
+            Self::TotalExceedsLimit { .. } => ERR_CODE_TOTAL_EXCEEDS_LIMIT,
+            Self::InvalidStatus { .. } => ERR_CODE_INVALID_STATUS,
+            Self::FinePaymentDeclined => ERR_CODE_FINE_PAYMENT_DECLINED,
+            Self::FinePaymentNotCompleted => ERR_CODE_FINE_PAYMENT_NOT_COMPLETED,
+        }
+    }
+}
+
+// crates/user/domain/src/errors/repository_error.rs
+//
+// The module's domain-owned, technical-free port error (one per module).
+// Repository traits return Result<T, RepositoryError>; the module's other
+// technical contracts reuse it. Infrastructure maps sqlx/redis/... errors
+// onto these three variants and logs the technical detail through
+// shared_observability_infrastructure - it never puts technical text into a variant. The
+// application layer wraps it with #[from] (ApplicationError::Repository).
+
+use crate::constants::{ERR_CODE_CONFLICT, ERR_CODE_NOT_FOUND, ERR_CODE_UNAVAILABLE};
+
+/*
+Purpose: RepositoryError is the user module's one port error (errors/repository_error.rs): the
+failure of a repository or of another infrastructure-implemented port, free of technical detail.
+It belongs to no aggregate; repository traits and the module's other technical contracts return
+Result<T, RepositoryError>, unless a contract has an error of its own (contract_errors). Its three
+variants say only what the domain can act on: the record does not exist (with the resource looked
+up), the record changed or already exists, or the store cannot be reached. The infrastructure
+adapter maps sqlx, redis or reqwest errors onto them and logs the technical detail through
+shared_observability_infrastructure, so no variant ever carries technical text. The application
+layer wraps it as ApplicationError::Repository with #[from].
+
+Error Categories:
+- Missing Data: The requested record does not exist (NotFound { resource })
+- Concurrency Conflicts: The record changed concurrently or already exists (Conflict)
+- Availability Failures: The store could not be reached or the operation could not complete
+  (Unavailable)
+
+Business Implications:
+- Keeps technical failures out of the business error enums
+- Lets a use case answer "not found" or "conflict" without knowing the database
+- Keeps credentials, queries and driver messages out of user-visible errors
+
+Recovery Guidance:
+- Missing data: Report the record as not found; retrying does not help
+- Concurrency conflicts: Reload the record and repeat the change
+- Availability failures: Retry later; the adapter's log holds the technical cause
+
+Usage Context:
+- Every repository trait of the user module (load, save, delete)
+- The module's other infrastructure-implemented ports (interfaces/services,
+  technical_contracts, technical_factories)
+- Application services, which wrap it as ApplicationError::Repository
+
+Variants:
+`NotFound { resource }`: The requested record does not exist; `resource` is the kind looked up:
+  User for this module's users, or the loan, approval, receipt, reading note, plan or step of the
+  modules that share this shape
+`Conflict`: The record was changed concurrently or already exists - a version check or a unique
+  key refused the write
+`Unavailable`: The backing store could not be reached or the operation could not complete
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+/// The kind of resource a repository lookup did not find. Presentation maps each variant to that
+/// resource's registry not-found code; the real codes stay in product/contracts/error-codes.toml
+/// even where the sample names the variant differently, never the resource's not-found code by
+/// default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFoundResource {
+    /// A user: the user repository's resource, answered with the user route's not-found code.
+    User,
+    /// A loan.
+    Loan,
+    /// An approval.
+    Approval,
+    /// A receipt.
+    Receipt,
+    /// A reading note.
+    ReadingNote,
+    /// A plan.
+    Plan,
+    /// A plan step.
+    Step,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RepositoryError {
+    /// The requested record does not exist
+    #[error("record not found")]
+    NotFound { resource: NotFoundResource },
+
+    /// The record was changed concurrently or already exists
+    #[error("record was changed or already exists")]
+    Conflict,
+
+    /// The backing store could not be reached or the operation could not complete
+    #[error("storage is unavailable")]
+    Unavailable,
+}
+
+/*
+Purpose: Gives each RepositoryError variant a stable error code, NOT_FOUND, CONFLICT or
+UNAVAILABLE, next to the message thiserror derives from its #[error] attribute. The presentation
+layer maps the variants to its responses and registry codes, and monitoring counts storage
+failures by kind without reading adapter logs. The codes are named constants of the module's
+domain constants, so each value is written once. The impl adds no data to the error: the
+technical cause stays in the infrastructure adapter's log, and the variant with its code is all
+that crosses the port boundary into the domain and the layers above it.
+
+Error Context:
+- `NotFound` carries only the resource kind; the infrastructure adapter logs the technical detail
+  through shared_observability_infrastructure and never stores it in the error
+- The variant is all the context the layers above receive; a client receives the registry code
+  ApiError answers (404, 409 or 503), never this code
+
+Conversion Logic:
+- Display and std::error::Error come from #[derive(thiserror::Error)] and the #[error] messages
+- Infrastructure maps sqlx/redis/reqwest errors onto the three variants
+- The application ApplicationError wraps it with #[from] (ApplicationError::Repository)
+
+User Messaging:
+- Messages are short and neutral ("record not found", "storage is unavailable")
+- No query, table name, connection string or driver text ever reaches a message
+
+Methods Overview:
+`error_code()`: Matches on the variant and returns its ERR_CODE_* constant
+
+Generics: None
+Lifetimes: None
+
+Created_on: 29th-Sep-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+impl RepositoryError {
+    /*
+    Purpose: Returns the stable error code of this port failure, NOT_FOUND, CONFLICT or
+    UNAVAILABLE, for logs and monitoring. The presentation layer maps the variant to its response
+    and registry code, while the technical cause stays in the adapter's log; no client ever sees
+    this code. Each code is a named constant of the module's domain constants.
+
+    Algorithm: Straightforward implementation - one match arm per variant, each a named constant
+
+    Error Handling: Cannot fail - returns a static string for every variant
+
+    Side Effects: None - read-only operation
+
+    Pre/Post Conditions:
+    Pre: a RepositoryError value exists
+    Post: the returned code is one of the three port codes
+
+    Performance: O(1) - simple pattern match, no allocation
+
+    Parameters:
+    `&self`: The port error whose code is requested
+
+    Returns:
+    `&'static str`: NOT_FOUND, CONFLICT or UNAVAILABLE
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 29th-Sep-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::NotFound { .. } => ERR_CODE_NOT_FOUND,
+            Self::Conflict => ERR_CODE_CONFLICT,
+            Self::Unavailable => ERR_CODE_UNAVAILABLE,
+        }
+    }
+}
+"""
+
+
+session_error_example = """
+// The session-verifier failure the bearer-auth middleware and the task stream map
+// to ApiError (design-rules/presentation/middleware.toml,
+// design-rules/presentation/websocket.toml).
+pub enum SessionError {
+    Unknown,
+    Revoked,
+    Expired,
+    Unavailable,
+}
+"""

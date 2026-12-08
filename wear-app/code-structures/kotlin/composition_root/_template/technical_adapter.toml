@@ -1,0 +1,1445 @@
+# ============================================================
+# METADATA
+# ============================================================
+[metadata]
+category = "composition_root"
+role = "technical_adapter"
+layer = "composition_root"
+description = """
+The platform adapters and the auth wiring of `:wear:app`. Under
+`{project_package}.wear.app.platform`: `JvmClock.kt` (the kernel `Clock` over
+`System.currentTimeMillis()`), `LogcatLogger.kt` (the debug `Logger`, the only `android.util.Log`
+call site), `SdkForwardingLogger.kt` (the release `Logger` that drops `debug` and `info` and
+forwards `warn` and `error` to `Diagnostics.log` under their kernel `LogField`) and
+`DataLayerCompanionTransport.kt` (the optional Data Layer pairing/settings transport, the only
+`play-services-wearable` import). Under `{project_package}.wear.app.auth`: `WearAuthGate.kt` (the
+shell's display-only gate over the `WearAuth` port), `CompanionPairingAuth.kt` (the Data Layer
+`WearAuth` implementation over `CompanionTransport`), `DeviceCodeAuth.kt` (the S-54 QR-bound
+device-authorization `WearAuth` implementation over `Account.beginDeviceAuthorization()` and
+`Account.pollDeviceAuthorization()`), `CompositeWearAuth.kt` (the `WearAuth` binding that tries
+companion pairing and falls back to `DeviceCodeAuth`) and `SdkWearSession.kt` (the process-wide
+`WearSession`: the SDK-backed session check the shell gates on, plus its sign-in and sign-out
+transitions). Each adapter implements a port the graph injects; the gate drives the `WearAuth`
+flows and renders their state. None holds a feature rule and none is a second source of truth.
+"""
+kotlin_type = "class + composable"
+file_pattern = "platform/JvmClock.kt, platform/LogcatLogger.kt, platform/SdkForwardingLogger.kt, platform/DataLayerCompanionTransport.kt, auth/WearAuthGate.kt, auth/CompanionPairingAuth.kt, auth/DeviceCodeAuth.kt, auth/CompositeWearAuth.kt, auth/SdkWearSession.kt"
+source_set = "main"
+
+# ============================================================
+# FORMATTING RULES
+# ============================================================
+[formatting]
+ktlint_style = "official"
+editorconfig = "android/.editorconfig: ktlint_code_style = ktlint_official, max_line_length = 100 and ktlint_function_naming_ignore_when_annotated_with = Composable, so a PascalCase @Composable passes standard:function-naming"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_items = true
+comment_style = "kdoc"
+comment_before_each_method = true
+one_adapter_per_file = true
+
+# ============================================================
+# TEMPLATE STRUCTURE
+# ============================================================
+[template]
+visibility = "internal"
+name_pattern = "JvmClock, LogcatLogger, SdkForwardingLogger, DataLayerCompanionTransport, WearAuthGate, WearAuthGateContent, CompanionPairingAuth, DeviceCodeAuth, CompositeWearAuth, SdkWearSession"
+mutability = "immutable"         # an adapter holds no mutable state beyond a cache the header names
+body = """
+internal class JvmClock : Clock {
+    override fun now(): Timestamp = Timestamp(System.currentTimeMillis())
+}
+
+/** The one logcat tag of the app */
+private const val TAG: String = "{Project}Wear"
+
+internal class LogcatLogger : Logger {
+    override fun debug(event: String, vararg fields: WearLogField) {
+        Log.d(TAG, line(event, fields))
+    }
+
+    override fun info(event: String, vararg fields: WearLogField) {
+        Log.i(TAG, line(event, fields))
+    }
+
+    override fun warn(event: String, vararg fields: WearLogField) {
+        Log.w(TAG, line(event, fields))
+    }
+
+    override fun error(event: String, vararg fields: WearLogField) {
+        Log.e(TAG, line(event, fields))
+    }
+
+    /** The event and each field's kernel key; the release forwarder carries the value */
+    private fun line(event: String, fields: Array<out WearLogField>): String =
+        fields.joinToString(prefix = "$event ", separator = " ") { it.key.name }
+}
+
+internal class SdkForwardingLogger @Inject constructor(
+    private val diagnostics: Diagnostics,
+) : Logger {
+    override fun debug(event: String, vararg fields: WearLogField) = Unit
+
+    override fun info(event: String, vararg fields: WearLogField) = Unit
+
+    override fun warn(event: String, vararg fields: WearLogField) {
+        forward(LogLevel.WARN, event, fields)
+    }
+
+    override fun error(event: String, vararg fields: WearLogField) {
+        forward(LogLevel.ERROR, event, fields)
+    }
+
+    private fun forward(level: LogLevel, event: String, fields: Array<out WearLogField>) {
+        diagnostics.log(
+            HostLogEntry(
+                level = level,
+                event = event,
+                fields = fields.associate { it.key to it.text },
+            ),
+        )
+    }
+}
+
+internal class DataLayerCompanionTransport @Inject constructor(
+    @ApplicationContext context: Context,
+) : CompanionTransport {
+    private val capabilities = Wearable.getCapabilityClient(context)
+    private val messages = Wearable.getMessageClient(context)
+    private val pending = AtomicReference<CompanionToken?>()
+
+    override fun takePairingToken(): CompanionToken? = pending.getAndSet(null)
+
+    override suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError> {
+        if (token.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) {
+            return Outcome.Err(CompanionError.VERSION_MISMATCH)
+        }
+        val payload = CompanionMessage(token.protocolVersion, token).toBytes()
+            ?: return Outcome.Err(CompanionError.MALFORMED)
+        val nodes = capabilities
+            .getCapability(CompanionProtocol.CAPABILITY, CapabilityClient.FILTER_REACHABLE)
+            .awaitOrNull()
+            ?.nodes
+            .orEmpty()
+        val peer = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
+            ?: return Outcome.Err(CompanionError.UNAVAILABLE)
+        val sent = messages.sendMessage(peer.id, CompanionProtocol.PATH, payload).awaitOrNull()
+        return if (sent != null) Outcome.Ok(Unit) else Outcome.Err(CompanionError.UNAVAILABLE)
+    }
+
+    override fun onMessage(message: CompanionMessage): CompanionMessage? =
+        message.takeIf {
+            it.protocolVersion == CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION &&
+                it.token.protocolVersion == it.protocolVersion && it.token.value.isNotBlank()
+        }?.also { pending.set(it.token) }
+}
+
+private suspend fun <T> Task<T>.awaitOrNull(): T? =
+    suspendCancellableCoroutine { continuation ->
+        addOnCompleteListener { task ->
+            continuation.resume(if (task.isSuccessful) task.result else null)
+        }
+    }
+
+private const val PAIRING_POLL_INTERVAL_SECONDS: Int = 5
+
+private const val MIN_POLL_INTERVAL_SECONDS: Int = 1
+
+@Composable
+public fun WearAuthGate(
+    auth: WearAuth,
+    onPaired: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var state by remember(auth) { mutableStateOf<AuthState>(AuthState.SignedOut) }
+    var failed by remember(auth) { mutableStateOf(false) }
+    var attempt by remember(auth) { mutableIntStateOf(0) }
+    val currentOnPaired by rememberUpdatedState(onPaired)
+    LaunchedEffect(auth, attempt) {
+        failed = false
+        state = AuthState.SignedOut
+        var current = when (val started = auth.begin()) {
+            is Outcome.Ok -> started.value
+            is Outcome.Err -> {
+                failed = true
+                return@LaunchedEffect
+            }
+        }
+        state = current
+        while (current != AuthState.SignedIn) {
+            delay(current.pollInterval())
+            current = when (val polled = auth.poll()) {
+                is Outcome.Ok -> polled.value
+                is Outcome.Err -> {
+                    if (!polled.error.retryable) {
+                        state = AuthState.SignedOut
+                        failed = true
+                        return@LaunchedEffect
+                    }
+                    current
+                }
+            }
+            state = current
+        }
+        currentOnPaired()
+    }
+    WearAuthGateContent(
+        state = state,
+        failed = failed,
+        onRetry = { attempt += 1 },
+        modifier = modifier,
+    )
+}
+
+@Composable
+public fun WearAuthGateContent(
+    state: AuthState,
+    failed: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SecureScreen {
+        Column(
+            modifier = modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            when {
+                failed -> WearMessage(
+                    message = UiText.Resource(R.string.wear_auth_code_expired),
+                    padding = PaddingValues(),
+                    retryable = true,
+                    onRetry = onRetry,
+                )
+                state is AuthState.DeviceCode -> {
+                    WearQrCode(
+                        payload = state.qrPayload,
+                        contentDescription = stringResource(R.string.wear_auth_scan_qr),
+                    )
+                    Text(stringResource(R.string.wear_auth_scan_qr))
+                    Text(stringResource(R.string.wear_auth_fallback_code, state.userCode))
+                    Text(stringResource(R.string.wear_auth_verify_at, state.verificationUrl))
+                }
+                state == AuthState.Pairing -> Text(stringResource(R.string.wear_auth_pairing))
+                else -> CircularProgressIndicator()
+            }
+        }
+    }
+}
+
+private fun AuthState.pollInterval(): Duration =
+    when (this) {
+        is AuthState.DeviceCode ->
+            pollIntervalSeconds.coerceAtLeast(MIN_POLL_INTERVAL_SECONDS).seconds
+        else -> PAIRING_POLL_INTERVAL_SECONDS.seconds
+    }
+
+/**
+ * The pair-over-Data-Layer WearAuth implementation.
+ *
+ * Purpose: Receives the one-time token over `CompanionTransport` and adopts it through
+ * `Account.adoptCompanionToken`, mapping any `SdkError` into `:wear:core:data`'s `WearAuthError`
+ * so `:wear:core:data` never imports `:sdk:runtime`. The token stays in the SDK's store.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
+ */
+internal class CompanionPairingAuth @Inject constructor(
+    private val transport: CompanionTransport,
+    private val account: Account,
+) : WearAuth {
+
+    private var signedIn = false
+
+    override suspend fun begin(): Outcome<AuthState, WearAuthError> {
+        signedIn = false
+        val token = transport.takePairingToken()
+            ?: return Outcome.Err(WearAuthError(ErrorCodes.DEVICE_UNAVAILABLE, true))
+        val sdkToken = {project_package}.sdk.members.api.models.CompanionToken(
+            token.value,
+            token.protocolVersion,
+        )
+        return when (val adopted = account.adoptCompanionToken(sdkToken)) {
+            is Outcome.Ok -> {
+                signedIn = true
+                Outcome.Ok(AuthState.SignedIn)
+            }
+            is Outcome.Err ->
+                Outcome.Err(WearAuthError(adopted.error.code, adopted.error.retryable))
+        }
+    }
+
+    override suspend fun poll(): Outcome<AuthState, WearAuthError> =
+        if (signedIn) Outcome.Ok(AuthState.SignedIn) else begin()
+}
+
+/**
+ * The S-54 QR-bound device-authorization WearAuth implementation.
+ *
+ * Purpose: Calls `Account.beginDeviceAuthorization()` and returns `AuthState.DeviceCode` with
+ * `userCode`, `qrPayload`, `verificationUrl`, `expiresAt`, and `pollIntervalSeconds`, then polls
+ * `Account.pollDeviceAuthorization()` mapping `DeviceAuthorizationState.Pending` to
+ * the active device-code screen and `DeviceAuthorizationState.Authorized` to
+ * `AuthState.SignedIn`. The
+ * device token stays inside the SDK's store and never crosses to Kotlin.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
+ */
+internal class DeviceCodeAuth @Inject constructor(
+    private val account: Account,
+) : WearAuth {
+
+    private val pending = AtomicReference<AuthState.DeviceCode?>()
+
+    override suspend fun begin(): Outcome<AuthState, WearAuthError> =
+        when (val result = account.beginDeviceAuthorization()) {
+            is Outcome.Ok -> Outcome.Ok(
+                AuthState.DeviceCode(
+                    userCode = result.value.userCode,
+                    qrPayload = result.value.qrPayload,
+                    verificationUrl = result.value.verificationUrl,
+                    expiresAt = result.value.expiresAt,
+                    pollIntervalSeconds = result.value.pollIntervalSeconds,
+                ).also(pending::set),
+            )
+            is Outcome.Err -> {
+                pending.set(null)
+                Outcome.Err(WearAuthError(result.error.code, result.error.retryable))
+            }
+        }
+
+    override suspend fun poll(): Outcome<AuthState, WearAuthError> =
+        when (val result = account.pollDeviceAuthorization()) {
+            is Outcome.Ok -> when (result.value) {
+                DeviceAuthorizationState.Pending -> Outcome.Ok(pending.get() ?: AuthState.SignedOut)
+                DeviceAuthorizationState.Authorized -> {
+                    pending.set(null)
+                    Outcome.Ok(AuthState.SignedIn)
+                }
+            }
+            is Outcome.Err -> {
+                if (!result.error.retryable) pending.set(null)
+                Outcome.Err(WearAuthError(result.error.code, result.error.retryable))
+            }
+        }
+}
+
+/**
+ * The composite WearAuth bound by AuthModule.
+ *
+ * Purpose: Tries companion pairing over the Data Layer first and falls back to S-54 QR-bound
+ * `DeviceCodeAuth` whenever companion pairing is unavailable or reports a protocol version
+ * mismatch.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
+ */
+internal class CompositeWearAuth @Inject constructor(
+    private val companionPairing: CompanionPairingAuth,
+    private val deviceCode: DeviceCodeAuth,
+) : WearAuth {
+
+    private val active = AtomicReference<WearAuth>(companionPairing)
+
+    override suspend fun begin(): Outcome<AuthState, WearAuthError> =
+        when (val paired = companionPairing.begin()) {
+            is Outcome.Ok -> {
+                active.set(companionPairing)
+                paired
+            }
+            is Outcome.Err -> {
+                active.set(deviceCode)
+                deviceCode.begin()
+            }
+        }
+
+    override suspend fun poll(): Outcome<AuthState, WearAuthError> = active.get().poll()
+}
+
+@Singleton
+internal class SdkWearSession @Inject constructor(
+    private val circulation: Circulation,
+    private val startedHere: StartedHereStore,
+) : WearSession {
+
+    private val current = MutableStateFlow<AuthState?>(null)
+
+    override val state: StateFlow<AuthState?> = current.asStateFlow()
+
+    override suspend fun check(): AuthState {
+        current.value?.let { return it }
+        val answer = when (val probe = circulation.listApprovals()) {
+            is Outcome.Ok -> AuthState.SignedIn
+            is Outcome.Err ->
+                if (probe.error is SdkError.Unauthenticated) {
+                    AuthState.SignedOut
+                } else {
+                    AuthState.SignedIn
+                }
+        }
+        current.compareAndSet(null, answer)
+        return current.value ?: answer
+    }
+
+    override fun signedIn() {
+        current.value = AuthState.SignedIn
+    }
+
+    override fun signedOut() {
+        current.value = AuthState.SignedOut
+        startedHere.clear()
+    }
+}
+"""
+notes = """
+Four adapters and four auth files. `JvmClock` is one line and exists so the kernel `Clock` is
+injectable; the debug logger formats an event and its field keys, never a value's text; the release
+logger drops `debug` and `info` (no-ops in release) and forwards `warn` and `error` under their
+kernel keys; the transport is the only file that imports Play services and it checks
+`CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION` before it accepts a payload. The adapters and
+the `WearAuth` implementations (`CompanionPairingAuth`, `DeviceCodeAuth`, `CompositeWearAuth`) are
+`internal`: `AuthModule` binds `WearAuth` to `CompositeWearAuth` and nothing outside `:wear:app`
+names the classes. `WearAuthGate` is `public` because the root composes it.
+"""
+
+# ============================================================
+# ANNOTATIONS
+# ============================================================
+[annotations]
+standard = []
+compose = ["@Composable"]
+hilt = ["@Inject", "@ApplicationContext"]
+serialization = []
+opt_in = []
+notes = """
+`@Inject constructor` is on the release logger, the transport, `CompanionPairingAuth`,
+`DeviceCodeAuth`, and `CompositeWearAuth`, which need dependencies. The debug logger and the clock
+take none; they are constructed by `AppModule`. `WearAuthGate` is the one `@Composable` here. No
+`@Module`: the module provides the port.
+"""
+
+# ============================================================
+# PROPERTIES
+# ============================================================
+[properties]
+visibility = "private"
+mutability = "val"
+tag = "private const val TAG = \"{Project}Wear\" - the logcat tag, one for the app"
+diagnostics = "private val diagnostics: Diagnostics - the release logger's one dependency; the SDK owns redaction and export"
+data_client = "private val dataClient - the Data Layer client created from the injected application context"
+notes = """
+The adapters hold no cached request, no queue and no second Logger. The release logger does not
+redact: the SDK's `Diagnostics.log` owns redaction, and the adapter forwards only the closed field
+set. The transport holds no message history.
+"""
+
+# ============================================================
+# METHODS
+# ============================================================
+[methods]
+constructor = "JvmClock and LogcatLogger: none; SdkForwardingLogger(diagnostics: Diagnostics); DataLayerCompanionTransport(@ApplicationContext context: Context); CompanionPairingAuth(transport: CompanionTransport, account: Account); DeviceCodeAuth(account: Account); CompositeWearAuth(companionPairing: CompanionPairingAuth, deviceCode: DeviceCodeAuth)"
+
+[[methods.common]]
+name = "now"
+visibility = "public"
+signature = "override fun now(): Timestamp"
+description = "JvmClock: the system wall clock in epoch milliseconds, wrapped in the kernel Timestamp"
+
+[[methods.common]]
+name = "warn"
+visibility = "public"
+signature = "override fun warn(event: String, vararg fields: WearLogField)"
+description = "LogcatLogger: one logcat line with the event and the field keys; SdkForwardingLogger: one Diagnostics.log call with the field map"
+
+[[methods.common]]
+name = "sendPairingToken"
+visibility = "public"
+signature = "override suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError>"
+description = "The transport: checks the protocol version, encodes CompanionMessage.toBytes(), finds a reachable node with CompanionProtocol.CAPABILITY, sends on CompanionProtocol.PATH through the MessageClient and awaits the send; VERSION_MISMATCH, MALFORMED or UNAVAILABLE (no reachable peer or a failed send) otherwise; never a bulk payload"
+
+[[methods.common]]
+name = "onMessage"
+visibility = "public"
+signature = "override fun onMessage(message: CompanionMessage): CompanionMessage?"
+description = "The transport: compares CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION and returns null on a mismatch, so the device-code path takes over"
+
+[[methods.common]]
+name = "WearAuthGate"
+visibility = "public"
+signature = "@Composable fun WearAuthGate(auth: WearAuth, onPaired: () -> Unit, modifier: Modifier = Modifier)"
+description = "The shell's display-only gate: calls WearAuth.begin(), polls WearAuth.poll() at DeviceCode.pollIntervalSeconds (a named default while Pairing), renders WearAuthGateContent inside SecureScreen (the scannable QR code for DeviceCode.qrPayload, the XXXX-XXXX userCode fallback and the verificationUrl, or Pairing), cancels the poll when it leaves composition and calls onPaired only on SignedIn; a non-retryable error shows the expired-code message with a retry that begins again"
+
+[[methods.common]]
+name = "begin"
+visibility = "public"
+signature = "override suspend fun begin(): Outcome<AuthState, WearAuthError>"
+description = "CompositeWearAuth tries CompanionPairingAuth and falls back to S-54 DeviceCodeAuth (Account.beginDeviceAuthorization()) on unavailability or version mismatch, mapping SdkError to WearAuthError"
+
+[[methods.common]]
+name = "poll"
+visibility = "public"
+signature = "override suspend fun poll(): Outcome<AuthState, WearAuthError>"
+description = "Polls the active auth path: companion token adoption through Account.adoptCompanionToken or S-54 Account.pollDeviceAuthorization() returning Pending/Authorized with no token returned to host"
+
+[[methods.common]]
+name = "WearAuthGateContent"
+visibility = "public"
+signature = "@Composable fun WearAuthGateContent(state: AuthState, failed: Boolean, onRetry: () -> Unit, modifier: Modifier = Modifier)"
+description = "The gate's stateless renderer inside SecureScreen: progress, the device-code QR with its fallback code and URL, the pairing wait or the retryable expired-code message; the previews call it directly"
+
+[[methods.common]]
+name = "check"
+visibility = "public"
+signature = "override suspend fun check(): AuthState"
+description = "SdkWearSession: asks the SDK once through Circulation.listApprovals(); SdkError.Unauthenticated answers SignedOut, any other answer keeps the SDK's restored session (SignedIn); the first answer is kept for the process"
+
+[[methods.common]]
+name = "signedOut"
+visibility = "public"
+signature = "override fun signedOut()"
+description = "SdkWearSession: publishes SignedOut and clears StartedHereStore, the whole-session reset"
+
+# ============================================================
+# WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
+# ============================================================
+[params]
+clock = "JvmClock is the only clock; a ViewModel, a formatter and a mapper never call System.currentTimeMillis()"
+logger = "LogcatLogger in debug, SdkForwardingLogger in release; the choice is AppModule's, never a call site's"
+transport = "DataLayerCompanionTransport is the only Play services import; it carries pairing and settings only"
+protocol = "CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION is checked on every message; a mismatch returns null and the device-code path runs"
+notes = """
+The four platform adapters are the whole platform surface of the shell: time, logging, the Data
+Layer and the SDK bridge; the four auth files implement the gate, pairing, device authorization and fallback.
+A fifth
+platform file is a design decision, because each adapter is a port the graph binds and the design
+rules name.
+"""
+
+# ============================================================
+# DEPENDENCY INJECTION
+# ============================================================
+[dependency_injection]
+style = "Hilt @Inject constructor or construction in AppModule"
+provided_in = "AppModule provides Clock, Logger, Locale, and WearTileLaunchContract; AuthModule binds CompanionTransport to DataLayerCompanionTransport and WearAuth to CompositeWearAuth"
+notes = """
+The transport creates its Data Layer client from the application context. `AuthModule` binds the
+transport and the composite auth implementation (`CompositeWearAuth` delegating to
+`CompanionPairingAuth` and `DeviceCodeAuth`) to their ports. The gate takes only the `onPaired`
+callback from the shell.
+"""
+
+# ============================================================
+# IMPORTS
+# ============================================================
+[imports]
+stdlib = [
+    "java.util.concurrent.atomic.AtomicReference",
+    "kotlin.coroutines.resume",
+    "kotlin.time.Duration",
+    "kotlin.time.Duration.Companion.seconds",
+    "kotlinx.coroutines.delay",
+    "kotlinx.coroutines.flow.MutableStateFlow",
+    "kotlinx.coroutines.flow.StateFlow",
+    "kotlinx.coroutines.flow.asStateFlow",
+    "kotlinx.coroutines.suspendCancellableCoroutine",
+]
+compose = [
+    "androidx.compose.foundation.layout.Arrangement",
+    "androidx.compose.foundation.layout.Column",
+    "androidx.compose.foundation.layout.PaddingValues",
+    "androidx.compose.foundation.layout.fillMaxSize",
+    "androidx.compose.runtime.Composable",
+    "androidx.compose.runtime.LaunchedEffect",
+    "androidx.compose.runtime.getValue",
+    "androidx.compose.runtime.mutableIntStateOf",
+    "androidx.compose.runtime.mutableStateOf",
+    "androidx.compose.runtime.remember",
+    "androidx.compose.runtime.rememberUpdatedState",
+    "androidx.compose.runtime.setValue",
+    "androidx.compose.ui.Alignment",
+    "androidx.compose.ui.Modifier",
+    "androidx.compose.ui.res.stringResource",
+    "androidx.wear.compose.material3.CircularProgressIndicator",
+    "androidx.wear.compose.material3.Text",
+]
+first_party = [
+    "{project_package}.wear.R",
+    "{project_package}.sdk.lending.api.surface.Circulation",
+    "{project_package}.wear.core.data.auth.WearSession",
+    "{project_package}.wear.core.data.snapshot.StartedHereStore",
+    "{project_package}.wear.core.ui.components.SecureScreen",
+    "{project_package}.wear.core.ui.components.WearMessage",
+    "{project_package}.wear.core.ui.components.WearQrCode",
+    "{project_package}.wear.core.ui.uimodels.UiText",
+    "{project_package}.sdk.kernel.interfaces.technicalcontracts.Clock",
+    "{project_package}.sdk.kernel.models.types.enums.LogLevel",
+    "{project_package}.sdk.kernel.models.types.primitives.Timestamp",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
+    "{project_package}.sdk.lending.api.params.HostLogEntry",
+    "{project_package}.sdk.lending.api.surface.Diagnostics",
+    "{project_package}.sdk.members.api.models.DeviceAuthorization",
+    "{project_package}.sdk.kernel.generated.ErrorCodes",
+    "{project_package}.sdk.members.api.models.DeviceAuthorizationState",
+    "{project_package}.sdk.members.api.surface.Account",
+    "{project_package}.sdk.shared.common.api.errors.SdkError",
+    "{project_package}.wear.core.common.logging.Logger",
+    "{project_package}.wear.core.common.logging.WearLogField",
+    "{project_package}.wear.core.data.auth.AuthState",
+    "{project_package}.wear.core.data.auth.WearAuth",
+    "{project_package}.wear.core.data.auth.WearAuthError",
+    "{project_package}.wear.core.data.companion.CompanionError",
+    "{project_package}.wear.core.data.companion.CompanionMessage",
+    "{project_package}.wear.core.data.companion.CompanionProtocol",
+    "{project_package}.wear.core.data.companion.CompanionToken",
+    "{project_package}.wear.core.data.companion.CompanionTransport",
+]
+external = [
+    "android.content.Context",
+    "android.util.Log",
+    "com.google.android.gms.tasks.Task",
+    "com.google.android.gms.wearable.CapabilityClient",
+    "com.google.android.gms.wearable.Wearable",
+    "dagger.hilt.android.qualifiers.ApplicationContext",
+    "javax.inject.Inject",
+    "javax.inject.Singleton",
+]
+forbidden = [
+    "android.util.Log outside LogcatLogger",
+    "a Play services import outside DataLayerCompanionTransport",
+    "a JSON codec or a wire model",
+    "a background thread, a queue or a second clock",
+]
+notes = """
+`LogcatLogger` is the only file that imports `android.util.Log`; the transport is the only file that
+imports Play services (the capability and message clients and their `Task`, awaited by a private
+`suspendCancellableCoroutine` helper, so no Play services coroutine artefact is added); the release
+logger imports the SDK's diagnostics surface. The clock imports the kernel `Timestamp` only. The gate
+imports the design system's `SecureScreen`, `WearMessage` and `WearQrCode` from `:wear:core:ui`.
+"""
+
+[imports.rules]
+log = "android.util.Log appears only in LogcatLogger; every other class injects Logger"
+play_services = "play-services-wearable appears only in DataLayerCompanionTransport"
+diagnostics = "the release logger forwards through Diagnostics.log; it never writes a log itself"
+protocol = "the transport imports CompanionProtocol and checks WEAR_COMPANION_PROTOCOL_VERSION on every message"
+
+[imports.ordering]
+groups = ["all"]
+grouping = "one lexicographic block"
+sort = "lexicographic"
+java_last = true
+
+# ============================================================
+# CITATIONS
+# ============================================================
+[cross_cutting]
+must_read = [
+    ".code-generation-config/stack/wear-app/design-rules/composition_root/_composition_root_rules.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/companion-datalayer.toml",
+    ".code-generation-config/stack/wear-app/design-rules/_cross_cutting/performance.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+]
+
+# ============================================================
+# DOCUMENTATION
+# ============================================================
+[documentation]
+comment_structure_ref = "comment-structures/composition_root/"
+use_comment_structure = true
+elements = ["file", "class", "composable", "method", "inline-property", "inline-constant"]
+file_roles = ["technical_adapter"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Implements (the port and the platform object behind it)",
+    "Threading (which thread the adapter runs on and how it is bounded)",
+    "Trust Boundary (the transport only: what it accepts, rejects and never carries)",
+    "Protocol Version (the transport only: the version it checks and the mismatch path)",
+]
+notes = """
+`Implements:` names the port and the one platform object, so a reviewer can see the adapter is a
+thin bridge. `Threading:` is mandatory: the clock is called from any thread, the logger from the
+caller's, the transport from its own dispatcher. `Trust Boundary:` and `Protocol Version:` belong to
+the companion transport and are the sections the seam review reads.
+"""
+
+# ============================================================
+# EXAMPLES
+# ============================================================
+[examples]
+output_example = """
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/platform/JvmClock.kt
+/*
+# Jvm Clock
+The kernel Clock over the system's wall clock. It exists so a ViewModel, a mapper and a formatter
+inject time instead of reading the system clock themselves, and a test passes FakeClock for the same
+port. It is the one place in the app that reads System.currentTimeMillis, so every relative time the
+watch shows is deterministic under test. AppModule binds it once as a singleton. It holds no state.
+
+## Implements
+The kernel `Clock` port from the SDK kernel, with `now()` returning `System.currentTimeMillis()`
+wrapped in a `Timestamp` on every call.
+
+## Threading
+Safe from any thread; each call is a single read of the system clock with no lock and no allocation
+beyond the `Timestamp`.
+
+## Architecture Layer: Composition root
+Composition root: wiring and platform adapters of the app module only.
+
+## Bounded Context: app
+app, package {project_package}.wear.app.platform; this file's own declarations only.
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.platform
+
+import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
+import {project_package}.sdk.kernel.models.types.primitives.Timestamp
+
+/**
+ * The production clock.
+ *
+ * Purpose: The one place the watch reads the system time. A ViewModel, a mapper or a formatter
+ * injects the kernel `Clock` and a test injects `FakeClock`, so a relative-time assertion is
+ * deterministic and no test waits for real time to pass. A formatter that takes a reference time as
+ * a parameter needs no clock at all. The adapter holds nothing and adds nothing; it wraps the
+ * current epoch milliseconds in the kernel `Timestamp`, so time zones and formatting stay the
+ * formatter's concern. `AppModule` binds it once as a singleton, and the debug and release builds
+ * share it.
+ *
+ * Wiring:
+ * - Bound to `Clock` by `AppModule.clock()` as a `@Singleton`, never constructed elsewhere
+ *
+ * Provides:
+ * - `now()`: the current epoch milliseconds as a kernel `Timestamp`
+ *
+ * State Held:
+ * - None: the class has no field and reads the clock per call
+ *
+ * Lifecycle: Constructed once by `AppModule.clock()` on the first injection of `Clock` and kept for
+ * the life of the app process.
+ *
+ * Threading: Safe from any thread; each call is one system clock read with no lock.
+ *
+ * Implements: The kernel `Clock` port, returning `System.currentTimeMillis()` wrapped in a kernel
+ * `Timestamp` on every call to `now()`, with no caching.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+internal class JvmClock : Clock {
+    /** Returns the current system time as epoch milliseconds in a kernel `Timestamp`. */
+    override fun now(): Timestamp = Timestamp(System.currentTimeMillis())
+}
+
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/platform/LogcatLogger.kt
+/*
+# Logcat Logger
+The debug Logger: one logcat line per call with the event name and the kernel key of each field,
+never the field's value. It is the only android.util.Log call site in the app, and AppModule binds
+it only when BuildConfig.DEBUG is true; the release build binds the SDK forwarder instead, which
+carries the typed values to the SDK's diagnostics. All four levels write a line. Payload text never
+reaches logcat.
+
+## Implements
+The `Logger` port from `:wear:core:common`, over `android.util.Log` with one fixed tag for every
+level, in debug builds only.
+
+## Threading
+Writes on the caller's thread; logcat is non-blocking enough for a debug build, and the adapter adds
+no queue or thread.
+
+## Architecture Layer: Composition root
+Composition root: wiring and platform adapters of the app module only.
+
+## Bounded Context: app
+app, package {project_package}.wear.app.platform; this file's own declarations only.
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.platform
+
+import android.util.Log
+import {project_package}.wear.core.common.logging.Logger
+import {project_package}.wear.core.common.logging.WearLogField
+
+/** The one logcat tag of the app; every level writes under it. */
+private const val TAG: String = "{Project}Wear"
+
+/**
+ * The debug logging adapter.
+ *
+ * Purpose: Writes the event and each field's kernel key to logcat in debug builds, so a developer
+ * sees which event fired and which kinds of field it carried without any payload text reaching
+ * logcat. In release builds `AppModule` selects the SDK forwarder, which carries the typed field
+ * values to the SDK's diagnostics instead. All four levels map one to one onto `Log.d`, `Log.i`,
+ * `Log.w` and `Log.e` under one tag, and the adapter is the only place in the app that calls
+ * `android.util.Log`. It holds no state between calls and never throws.
+ *
+ * Wiring:
+ * - Bound to `Logger` by `AppModule.logger()` when `BuildConfig.DEBUG` is true
+ *
+ * Provides:
+ * - `debug`, `info`, `warn`, `error`: one logcat line per call at the matching priority
+ *
+ * State Held:
+ * - None: the tag is a file constant and the class has no field
+ *
+ * Lifecycle: Constructed once by `AppModule.logger()` on the first injection of `Logger` in a debug
+ * build and kept for the whole process.
+ *
+ * Threading: The caller's thread; logcat is non-blocking enough for a debug build, and the adapter
+ * adds no queue.
+ *
+ * Implements: The `Logger` port from `:wear:core:common`, over `android.util.Log` with one fixed
+ * tag for all four levels, in debug builds only.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+internal class LogcatLogger : Logger {
+    /** Writes the event and the field keys to logcat at debug priority. */
+    override fun debug(
+        event: String,
+        vararg fields: WearLogField,
+    ) {
+        Log.d(TAG, line(event, fields))
+    }
+
+    /** Writes the event and the field keys to logcat at info priority. */
+    override fun info(
+        event: String,
+        vararg fields: WearLogField,
+    ) {
+        Log.i(TAG, line(event, fields))
+    }
+
+    /** Writes the event and the field keys to logcat at warning priority. */
+    override fun warn(
+        event: String,
+        vararg fields: WearLogField,
+    ) {
+        Log.w(TAG, line(event, fields))
+    }
+
+    /** Writes the event and the field keys to logcat at error priority. */
+    override fun error(
+        event: String,
+        vararg fields: WearLogField,
+    ) {
+        Log.e(TAG, line(event, fields))
+    }
+
+    /** The event and each field's kernel key; the release forwarder carries the value */
+    private fun line(
+        event: String,
+        fields: Array<out WearLogField>,
+    ): String = fields.joinToString(prefix = "$event ", separator = " ") { it.key.name }
+}
+
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/platform/
+//   DataLayerCompanionTransport.kt
+/*
+# Data Layer Companion Transport
+The optional pairing and settings seam over the Wear Data Layer: one message shape, one capability,
+one path and a checked protocol version. It sends the versioned pairing frame to a reachable phone
+and reports the send result, and it accepts a received token only after the version and the token
+shape check out. It is never the data path: the core's own sync carries every record, so the
+transport holds no history, no queue and no second copy of anything.
+
+## Implements
+`CompanionTransport` from `:wear:core:data`, over the Play services capability and message clients,
+so the pairing code never calls a Play services client itself.
+
+## Threading
+Suspends on the caller's coroutine while a Play services task completes; no thread of its own.
+
+## Architecture Layer: Composition root
+Composition root: the one Play services import in the app module.
+
+## Bounded Context: app
+app
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Security Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.platform
+
+import android.content.Context
+import com.google.android.gms.tasks.Task
+import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.Wearable
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.wear.core.data.companion.CompanionError
+import {project_package}.wear.core.data.companion.CompanionMessage
+import {project_package}.wear.core.data.companion.CompanionProtocol
+import {project_package}.wear.core.data.companion.CompanionToken
+import {project_package}.wear.core.data.companion.CompanionTransport
+import java.util.concurrent.atomic.AtomicReference
+import javax.inject.Inject
+import kotlin.coroutines.resume
+
+/**
+ * The Data Layer transport, pairing and settings only.
+ *
+ * Purpose: A watch without a keyboard pairs by a token the phone sends over the Data Layer. The
+ * transport sends the versioned pairing frame on `CompanionProtocol.PATH` to a reachable node
+ * that advertises `CompanionProtocol.CAPABILITY` and awaits the send, so a missing phone or a
+ * failed send is reported as `UNAVAILABLE` instead of a silent success. On receipt it compares the
+ * protocol version before it reads a token and returns null on a mismatch, so the device-code path
+ * takes over. It never carries a bulk record: the core's sync is the data path.
+ *
+ * Wiring:
+ * - `context`: the application context Hilt injects for the two Play services clients
+ *
+ * Provides:
+ * - `CompanionTransport`: bound by `AuthModule` for companion pairing and settings
+ *
+ * State Held:
+ * - `pending`: the latest validated pairing token, taken once by the pairing attempt
+ *
+ * Lifecycle: Hilt creates one instance for the app process; the clients live as long as the
+ * instance and hold no listener after a send completes.
+ *
+ * Threading: Sends suspend on the caller's coroutine while the Play services task completes;
+ * receipt runs on the listener thread and only swaps an atomic reference.
+ *
+ * Implements: `CompanionTransport`, the pairing seam `CompanionPairingAuth` reads its token from.
+ * It is the only class in the app that calls the Play services Data Layer clients.
+ *
+ * Trust Boundary: A received frame is untrusted bytes from a paired node; it is decoded by
+ * `CompanionMessage.fromBytes`, checked again here and stored only until the SDK adopts it.
+ *
+ * Protocol Version: `CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION` (1) on both send and
+ * receipt; any other version is refused and the device-code screen is shown.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
+ */
+internal class DataLayerCompanionTransport
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+    ) : CompanionTransport {
+        /** The Data Layer capability client that finds a reachable phone able to pair the watch. */
+        private val capabilities = Wearable.getCapabilityClient(context)
+
+        /** The Data Layer message client, the one channel a versioned pairing frame is sent on. */
+        private val messages = Wearable.getMessageClient(context)
+
+        /** The latest validated pairing token, held until the pairing attempt takes it once. */
+        private val pending = AtomicReference<CompanionToken?>()
+
+        /** Hands the latest validated token to the pairing attempt once and forgets it. */
+        override fun takePairingToken(): CompanionToken? = pending.getAndSet(null)
+
+        /** Sends the frame to a reachable phone; UNAVAILABLE when no peer or the send fails. */
+        override suspend fun sendPairingToken(
+            token: CompanionToken,
+        ): Outcome<Unit, CompanionError> {
+            if (token.protocolVersion != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) {
+                return Outcome.Err(CompanionError.VERSION_MISMATCH)
+            }
+            val payload =
+                CompanionMessage(token.protocolVersion, token).toBytes()
+                    ?: return Outcome.Err(CompanionError.MALFORMED)
+            val nodes =
+                capabilities
+                    .getCapability(CompanionProtocol.CAPABILITY, CapabilityClient.FILTER_REACHABLE)
+                    .awaitOrNull()
+                    ?.nodes
+                    .orEmpty()
+            val peer =
+                nodes.firstOrNull { it.isNearby }
+                    ?: nodes.firstOrNull()
+                    ?: return Outcome.Err(CompanionError.UNAVAILABLE)
+            val sent = messages.sendMessage(peer.id, CompanionProtocol.PATH, payload).awaitOrNull()
+            return if (sent != null) Outcome.Ok(Unit) else Outcome.Err(CompanionError.UNAVAILABLE)
+        }
+
+        /** Keeps a well-formed message's token for pairing; null on a version or shape mismatch. */
+        override fun onMessage(message: CompanionMessage): CompanionMessage? =
+            message
+                .takeIf {
+                    it.protocolVersion == CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION &&
+                        it.token.protocolVersion == it.protocolVersion &&
+                        it.token.value.isNotBlank()
+                }?.also { pending.set(it.token) }
+    }
+
+/** Awaits a Play services task: its result, or null when the task failed or was cancelled. */
+private suspend fun <T> Task<T>.awaitOrNull(): T? =
+    suspendCancellableCoroutine { continuation ->
+        addOnCompleteListener { task ->
+            continuation.resume(if (task.isSuccessful) task.result else null)
+        }
+    }
+
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/auth/WearAuthGate.kt
+/*
+# Wear Auth Gate
+The display-only sign-in gate the root composes while the session is signed out. It begins one
+`WearAuth` attempt, polls it at the interval the device code carries, renders the scannable QR code
+with the `XXXX-XXXX` fallback code and the verification address inside `SecureScreen`, and calls
+`onPaired` only when the flow reports `SignedIn`. Leaving composition cancels the poll and drops the
+displayed secrets; nothing is typed on the watch and no credential is ever held here.
+
+## Implements
+The shell's auth gate over the `WearAuth` port; the stateless renderer is `WearAuthGateContent`,
+which screenshot previews render directly.
+
+## Threading
+Runs its flow in a composition-scoped coroutine on the main thread; the SDK moves its own work off.
+
+## Architecture Layer: Composition root
+Composition root: the shell's sign-in gate.
+
+## Bounded Context: app
+app
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Security Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.auth
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.wear.compose.material3.CircularProgressIndicator
+import androidx.wear.compose.material3.Text
+import kotlinx.coroutines.delay
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.wear.R
+import {project_package}.wear.core.data.auth.AuthState
+import {project_package}.wear.core.data.auth.WearAuth
+import {project_package}.wear.core.ui.components.SecureScreen
+import {project_package}.wear.core.ui.components.WearMessage
+import {project_package}.wear.core.ui.components.WearQrCode
+import {project_package}.wear.core.ui.uimodels.UiText
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+/** The poll interval in seconds while the gate waits for the phone's pairing token to arrive. */
+private const val PAIRING_POLL_INTERVAL_SECONDS: Int = 5
+
+/** The shortest poll interval in seconds the gate accepts, so a bad device code cannot spin. */
+private const val MIN_POLL_INTERVAL_SECONDS: Int = 1
+
+/**
+ * The display-only auth gate the root renders while the session is signed out (S-54).
+ *
+ * Purpose: Drives one sign-in attempt from the watch without a keyboard. It calls
+ * `WearAuth.begin()`, then `WearAuth.poll()` at the device code's `pollIntervalSeconds` until the
+ * flow reports `SignedIn`, and calls `onPaired` exactly once at that point. A non-retryable failure
+ * stops the attempt and offers a retry that begins a new one; the SDK is never started here and no
+ * code is ever typed on the watch.
+ *
+ * Parameters:
+ * - `auth: WearAuth`: the sign-in port the app state reads from the Hilt graph
+ * - `onPaired: () -> Unit`: the shell's callback that records the session as signed in
+ * - `modifier: Modifier = Modifier`: the caller's modifier, applied to the gate's column
+ *
+ * State: The displayed `AuthState`, the failure flag and the attempt counter are remembered per
+ * `auth` instance only; leaving composition discards them, so the QR payload and the user code
+ * never outlive the gate or reach saved state.
+ *
+ * Recomposition: The attempt runs in a `LaunchedEffect` keyed on the port and the attempt counter;
+ * a recomposition never restarts it, and `rememberUpdatedState` keeps the latest `onPaired`.
+ *
+ * Accessibility: The QR code carries the translated scan instruction as its description, the
+ * fallback code is plain text a screen reader announces, and the retry is a 48 dp button.
+ *
+ * Shell Provides:
+ * - The signed-out branch of the root: progress, the device code or the pairing wait
+ * - The `onPaired` transition that swaps the gate for the nav host
+ *
+ * Previews:
+ * - `WearAuthGateDeviceCodePreview`: the QR and fallback code across the preview matrix
+ * - `WearAuthGatePairingPreview`: the pairing wait across the preview matrix
+ * - `WearAuthGateExpiredPreview`: the retryable expired-code message across the matrix
+ *
+ * Round & Square: The column centres its content and fills the size the root gives it, so the QR
+ * code and the short lines stay inside the round safe area and use the square display's corners
+ * only as margin.
+ *
+ * Ambient: In ambient mode the gate keeps the last frame without animation; the poll continues at
+ * the device code's interval, and the QR code stays visible so the phone can still scan it.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
+ */
+@Composable
+public fun WearAuthGate(
+    auth: WearAuth,
+    onPaired: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var state by remember(auth) { mutableStateOf<AuthState>(AuthState.SignedOut) }
+    var failed by remember(auth) { mutableStateOf(false) }
+    var attempt by remember(auth) { mutableIntStateOf(0) }
+    val currentOnPaired by rememberUpdatedState(onPaired)
+    LaunchedEffect(auth, attempt) {
+        failed = false
+        state = AuthState.SignedOut
+        var current =
+            when (val started = auth.begin()) {
+                is Outcome.Ok -> started.value
+                is Outcome.Err -> {
+                    failed = true
+                    return@LaunchedEffect
+                }
+            }
+        state = current
+        while (current != AuthState.SignedIn) {
+            delay(current.pollInterval())
+            current =
+                when (val polled = auth.poll()) {
+                    is Outcome.Ok -> polled.value
+                    is Outcome.Err -> {
+                        if (!polled.error.retryable) {
+                            state = AuthState.SignedOut
+                            failed = true
+                            return@LaunchedEffect
+                        }
+                        current
+                    }
+                }
+            state = current
+        }
+        currentOnPaired()
+    }
+    WearAuthGateContent(
+        state = state,
+        failed = failed,
+        onRetry = { attempt += 1 },
+        modifier = modifier,
+    )
+}
+
+/**
+ * Renders one state of the auth gate inside `SecureScreen`.
+ *
+ * Purpose: The stateless half of the gate, so previews and tests can render every state without a
+ * port. It shows progress while an attempt starts, the scannable QR code with the `XXXX-XXXX`
+ * fallback code and the verification address for a device code, a short wait line while pairing,
+ * and the expired-code message with a retry after a failure. Every value arrives as a parameter.
+ *
+ * Parameters:
+ * - `state: AuthState`: the state the attempt last reported, never a stored credential
+ * - `failed: Boolean`: true after a non-retryable failure, which shows the retry message
+ * - `onRetry: () -> Unit`: begins a new attempt when the member taps retry
+ * - `modifier: Modifier = Modifier`: the caller's modifier, applied to the centred column
+ *
+ * State: Stateless; every value is a parameter, so the same input always renders the same frame and
+ * nothing is remembered between compositions.
+ *
+ * Recomposition: Recomposes only when the state or the failure flag changes; the parameters are
+ * stable values and lambdas, so an unchanged frame is skipped.
+ *
+ * Accessibility: Each line is a separate text node in reading order: the QR code's description, the
+ * instruction, the fallback code and the address, then the retry button when it is shown.
+ *
+ * Shell Provides:
+ * - The visible content of the signed-out branch inside the shell's theme and scaffold
+ *
+ * Previews:
+ * - `WearAuthGateDeviceCodePreview`: a device code at font scales 1.3 and 2.0
+ * - `WearAuthGatePairingPreview`: the pairing wait on round and square displays
+ * - `WearAuthGateExpiredPreview`: the retry message in English and Welsh
+ *
+ * Round & Square: The content is centred in a full-size column, so it stays within the round safe
+ * area and keeps the same order on a square display, where the extra corners stay empty.
+ *
+ * Ambient: Static text and a static QR code; nothing animates, and the low-power palette applies
+ * through the theme without a separate ambient layout. No content moves in ambient mode.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
+ */
+@Composable
+public fun WearAuthGateContent(
+    state: AuthState,
+    failed: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SecureScreen {
+        Column(
+            modifier = modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            when {
+                failed ->
+                    WearMessage(
+                        message = UiText.Resource(R.string.wear_auth_code_expired),
+                        padding = PaddingValues(),
+                        retryable = true,
+                        onRetry = onRetry,
+                    )
+                state is AuthState.DeviceCode -> {
+                    WearQrCode(
+                        payload = state.qrPayload,
+                        contentDescription = stringResource(R.string.wear_auth_scan_qr),
+                    )
+                    Text(stringResource(R.string.wear_auth_scan_qr))
+                    Text(stringResource(R.string.wear_auth_fallback_code, state.userCode))
+                    Text(stringResource(R.string.wear_auth_verify_at, state.verificationUrl))
+                }
+                state == AuthState.Pairing -> Text(stringResource(R.string.wear_auth_pairing))
+                else -> CircularProgressIndicator()
+            }
+        }
+    }
+}
+
+/** The wait before the next poll: the device code's own interval, or the pairing default. */
+private fun AuthState.pollInterval(): Duration =
+    when (this) {
+        is AuthState.DeviceCode ->
+            pollIntervalSeconds.coerceAtLeast(MIN_POLL_INTERVAL_SECONDS).seconds
+        else -> PAIRING_POLL_INTERVAL_SECONDS.seconds
+    }
+
+// android/wear/app/src/main/kotlin/{project_package_path}/wear/app/auth/SdkWearSession.kt
+/*
+# SDK Wear Session
+The process-wide `WearSession` the shell gates on. Its first answer comes from one SDK-backed
+session check, so a recreated activity or a token the SDK restored at start never sends the member
+back to the pairing gate; later answers are the sign-in the gate reports and the sign-out a surface
+reports. It holds the state only, never a token, and its sign-out clears the started-here records
+as the whole-session reset.
+
+## Implements
+`WearSession` from `:wear:core:data`, over the SDK's `Circulation` surface and `StartedHereStore`,
+probing the session with one approvals read.
+
+## Threading
+The check suspends on the caller while the SDK answers; the transitions only set a state flow.
+
+## Architecture Layer: Composition root
+Composition root: an auth adapter bound by AuthModule.
+
+## Bounded Context: app
+app
+
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.app.auth
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.wear.core.data.auth.AuthState
+import {project_package}.wear.core.data.auth.WearSession
+import {project_package}.wear.core.data.snapshot.StartedHereStore
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * The SDK-backed session the shell gates on.
+ *
+ * Purpose: Gives the root one session answer for the whole process. The first `check()` asks the
+ * SDK through an authenticated read, `Circulation.listApprovals()`: only an `Unauthenticated`
+ * answer, the SDK's signal that no usable token is stored, means signed out; any other answer keeps
+ * the session the SDK restored at start, and a later `Unauthenticated` from any surface signs the
+ * watch out through the nav host. The answer is kept, so a recreated activity reads it instead of
+ * resetting to the pairing gate, and the credential itself never leaves the SDK.
+ *
+ * Wiring:
+ * - `circulation`: the SDK surface whose authenticated read is the session check
+ * - `startedHere`: the started-here records that sign-out resets for the whole session
+ *
+ * Provides:
+ * - `WearSession`: bound as a singleton by `AuthModule` and read by the app state
+ *
+ * State Held:
+ * - `current`: the latest session answer, null until the first check completes
+ *
+ * Lifecycle: A Hilt singleton for the app process, so the answer outlives every activity; process
+ * death drops it and the next start checks the SDK again.
+ *
+ * Threading: `check()` suspends on the caller while the SDK answers and is main-safe; the
+ * transitions write an atomic state flow and never block.
+ *
+ * Implements: `WearSession`, the port `{Project}WearAppState` observes through its entry point. The
+ * answer is cached for the process until a sign-in or sign-out replaces it.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+@Singleton
+internal class SdkWearSession
+    @Inject
+    constructor(
+        private val circulation: Circulation,
+        private val startedHere: StartedHereStore,
+    ) : WearSession {
+        /** The latest session answer for the process, null until the first SDK check completes. */
+        private val current = MutableStateFlow<AuthState?>(null)
+
+        /** The read-only view of the latest session answer that the shell's root collects. */
+        override val state: StateFlow<AuthState?> = current.asStateFlow()
+
+        /** Asks the SDK once; only Unauthenticated means signed out, and the answer is kept. */
+        override suspend fun check(): AuthState {
+            current.value?.let { return it }
+            val answer =
+                when (val probe = circulation.listApprovals()) {
+                    is Outcome.Ok -> AuthState.SignedIn
+                    is Outcome.Err ->
+                        if (probe.error is SdkError.Unauthenticated) {
+                            AuthState.SignedOut
+                        } else {
+                            AuthState.SignedIn
+                        }
+                }
+            current.compareAndSet(null, answer)
+            return current.value ?: answer
+        }
+
+        /** Records the gate's completed sign-in, which opens the nav host. */
+        override fun signedIn() {
+            current.value = AuthState.SignedIn
+        }
+
+        /** Records the SDK-reported sign-out and clears every started-here record. */
+        override fun signedOut() {
+            current.value = AuthState.SignedOut
+            startedHere.clear()
+        }
+    }
+"""

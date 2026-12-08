@@ -1,0 +1,176 @@
+# ============================================================
+# DESIGN RULE: Callbacks, their two shapes and set_callbacks
+# ============================================================
+# Path: c/include/{project}_core.h (generated), the `callbacks` declaration group
+# Source: c-abi-contract.toml [callbacks] (decided, L-22; CT-7 closed);
+#         c-lib §4.1 callbacks, §7.2 abi/callbacks, D10
+
+[metadata]
+rule_id = "abi-callbacks"
+layer = "abi"
+category = "callbacks"
+severity = "error"
+applies_to = "abi"
+version = "1.0.0"
+
+[cross_cutting]
+inherit_from = ["_abi_layer_rules.toml"]
+must_read = [
+    ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+    "../_cross_cutting/patterns/callback-registration.toml",
+    "../_cross_cutting/memory-ownership.toml",
+    "../_cross_cutting/thread-safety.toml",
+]
+
+[rule]
+name = "Five callback typedefs in two shapes, one callbacks table, set_callbacks"
+description = "The sdk reaches the host through one callbacks table per object with void *user_data first and five nullable members in two shapes: report-only on_event and on_log return void and receive a library-owned const payload; request/response read_screen, take_screenshot and perform return a status and fill a host-owned out view the library copies at once on return. The table is copied at set_callbacks and published only after the previous table has drained; a NULL table clears, a NULL report-only member is skipped and a NULL request/response member answers UNSUPPORTED. A failed replacement leaves the previous table installed. Re-entry from the delivering thread is refused with CONFLICT."
+
+# ============================================================
+# HEADER CONTRACT
+# ============================================================
+
+[header_contract]
+text = '''
+typedef void (*{c_prefix}_core_on_event_cb)(void *user_data,
+                                           const {c_prefix}_agent_event_t *event);
+
+typedef void (*{c_prefix}_core_on_log_cb)(void *user_data, const {c_prefix}_log_record_t *record);
+
+typedef {c_prefix}_status_t (*{c_prefix}_core_read_screen_cb)(void *user_data,
+                                                             {c_prefix}_bytes_t *out_tree);
+
+typedef {c_prefix}_status_t (*{c_prefix}_core_take_screenshot_cb)(void *user_data,
+                                                                 uint32_t max_long_edge,
+                                                                 {c_prefix}_screenshot_t *out);
+
+typedef {c_prefix}_status_t (*{c_prefix}_core_perform_cb)(void *user_data,
+                                                         const {c_prefix}_action_t *action,
+                                                         {c_prefix}_action_outcome_t *out);
+
+typedef struct {c_prefix}_core_callbacks_t {
+    void *user_data;
+    {c_prefix}_core_on_event_cb on_event;
+    {c_prefix}_core_on_log_cb on_log;
+    {c_prefix}_core_read_screen_cb read_screen;
+    {c_prefix}_core_take_screenshot_cb take_screenshot;
+    {c_prefix}_core_perform_cb perform;
+} {c_prefix}_core_callbacks_t;
+
+{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CALL
+{c_prefix}_core_set_callbacks({c_prefix}_core_t *core,
+                             const {c_prefix}_core_callbacks_t *callbacks);
+'''
+text_notes = "The five typedef names, their parameter lists and the payload type names are c-abi-contract.toml [callbacks]': they are never derived from a member name, and no callback takes or fills a {c_prefix}_buf_t."
+handle_parameter = "set_callbacks takes the handle parameter `core` (L-112); its doc line is `@param[in]  core  The core handle.`"
+
+# ============================================================
+# CALLBACK RULES
+# ============================================================
+
+[callback_rules]
+two_shapes = "Report-only: on_event and on_log return void and receive a library-owned `const` payload. Request/response: read_screen, take_screenshot and perform return {c_prefix}_status_t and fill a host-owned out view."
+five_members = "Exactly five members in two shapes on the one table for the one object. There is no sixth member, no result member and no per-event table."
+user_data_first = "void *user_data is the first member and the first parameter of every typedef. Its value is opaque to the library and is never interpreted, freed or logged; the host guarantees it is thread-safe, because callbacks run on sdk threads and the same value is shared by every member (the table's doc block says so)."
+table_copied = "set_callbacks copies the host's table at the call, so the host may pass a stack table and reuse it when the call returns. The copy is not installed at once: replacement or a NULL clear takes effect on a successful drain (c-abi-contract.toml [callbacks] copied, [handles] replace_or_clear)."
+admission_then_drain = "set_callbacks closes callback admission on the handle before it drains: no callback of the previous table starts while the call waits, and a callback already admitted remains in flight until the host function actually returns, even if its request/response deadline has expired (c-abi-contract.toml [handles] drain)."
+transactional_replace = "Once the previous table drains, set_callbacks publishes the copy (or clears for NULL), reopens admission and returns OK. On a drain timeout it returns {C_PREFIX}_STATUS_UNAVAILABLE with the registry code DEVICE_UNAVAILABLE, leaves the previous table installed and restores its admission; the proposed members and user_data are never used on failure. No status other than OK changes the installation."
+registration_serialised = "Changes to the registration are serialised per handle: two set_callbacks calls never interleave their drains, and once free has started closing the handle a concurrent set_callbacks cannot publish a table or reopen admission (c-abi-contract.toml [handles] drain)."
+user_data_lifetime = "The host keeps the previous user_data valid until a successful replacement, a successful clear or a completed free; the user_data of a table whose set_callbacks failed may be retired at once, because that table was never published."
+drain_timeout = "The drain timeout of set_callbacks is the library's own bound (rust-sdk owns its value). The header documents that it exists and never writes a number for it or names it CALLBACK_TIMEOUT_MS: the per-request deadline and the drain are two different waits."
+null_table_clears = "A NULL callbacks pointer clears the table: on OK no member fires afterwards and none is executing. set_callbacks(core, NULL) follows the same admission, drain and failure rules as a replacement."
+null_report_only = "A NULL report-only member is skipped: the event or the log record is not delivered to this host. No status is produced (it returns void)."
+null_request_response = "A NULL request/response member answers {C_PREFIX}_STATUS_UNSUPPORTED. For take_screenshot the core falls back to tree-only observation."
+ownership_report_only = "The library owns *event and *record until the callback returns. A host copies what it keeps and returns promptly; it never frees the payload."
+ownership_request_response = "On perform, `const {c_prefix}_action_t *action` is a library-owned `[in]` parameter valid until the callback returns. `*out_tree` (read_screen), `*out` (take_screenshot, `{c_prefix}_screenshot_t *`), and `*out` (perform, `{c_prefix}_action_outcome_t *`) are host-owned `[out]` views: the host keeps each valid when the callback returns and until the library's next call into the same member; the library copies it at once on return, so nothing crosses back for either side to free."
+no_buf_out = "No callback takes, fills or frees a {c_prefix}_buf_t. A request/response answer is a host-owned view of a fixed struct or a _bytes_t."
+deadline = "Every request/response member returns within CALLBACK_TIMEOUT_MS (5 000 ms). The constant bounds the wait for each request/response reply: on expiry the library stops waiting, discards the late result and records TimedOut itself; a host never returns a timeout status. The deadline does not end the host call: the call may still be executing, and its callback and user_data remain live under the drain rules (c-abi-contract.toml [callbacks] timeout)."
+delivery_thread = "Callbacks run on sdk threads and every typedef documents its delivery thread. A host marshals to its own thread itself."
+reentry = "A re-entrant handle-bound status call on the delivering thread returns {C_PREFIX}_STATUS_CONFLICT with REENTRANT_CALL in last_error_detail before checking any pointer. set_callbacks from that thread leaves admission and the table unchanged; the void free follows its own deferral rule (abi/handles)."
+set_callbacks_status = "set_callbacks returns a status and is decorated {C_PREFIX}_MUST_USE. In numbering order: OK once the previous table has drained and the copy is published (or cleared); NULL_POINTER for a NULL core; CONFLICT with REENTRANT_CALL from the delivering thread; UNAVAILABLE with DEVICE_UNAVAILABLE on a drain timeout, with the previous table still installed; SHUT_DOWN after shutdown; PANIC."
+free_drains = "free called outside the delivering callback keeps admission closed and waits, with no timeout, for every admitted callback to return before it releases the handle and returns; a free called from a callback on the delivering thread closes admission, marks the handle and returns immediately (abi/handles)."
+status_mapping = "A request/response member answers OK or a status that maps to a variant of the product's configured callback error type (c-abi-contract.toml [callbacks.status_mapping]): UNAUTHORIZED -> Denied { reason } (reason = the status name), UNSUPPORTED -> Unsupported, UNAVAILABLE -> Interrupted, INTERNAL and every other status -> Unexpected { detail }. TimedOut is never a host status."
+payload_structs = "The payload type names are fixed: {c_prefix}_agent_event_t, {c_prefix}_log_record_t, {c_prefix}_screenshot_t, {c_prefix}_action_t, {c_prefix}_action_outcome_t. abi/vocabulary.toml renders them; rust-sdk owns their fields."
+doc_required = "Each typedef's doc block carries @param for user_data and the payload or out view, the @retval lines a request/response member may return, @note Ownership:, @note Thread-safety: and @note Deadline: (which says a late call stays in flight until it returns). The table's block says how long user_data must stay valid, and set_callbacks' block states the transaction in @note Post:. Content only; cbindgen owns the formatting."
+
+# ============================================================
+# RUST-SIDE REFERENCE (informative; owner rust-sdk)
+# ============================================================
+
+[rust_side_reference]
+owner = "rust-sdk"
+rule_ids = ["c-abi-conventions", "cabi-functions", "ffi-panic-safety", "build-profiles-and-size", "feature-flags"]
+shape = "every member is an `Option<unsafe extern \"C\" fn>` of exactly the contract's typedef, dispatched with `if let Some(cb)`; the table is copied at set_callbacks and published only after admission was closed and the previous table drained, a failed drain restores the previous table, a thread-local marker detects re-entry, an in-flight guard is held until the host function returns, and the out view is copied at once on return"
+status_mapping = "The library maps a returned error status to a variant of the product's configured callback error type (c-abi-contract.toml [callbacks.status_mapping]). The library sets TimedOut."
+
+# ============================================================
+# QUICK CHECK
+# ============================================================
+
+[quick_check]
+check = """
+✅ Five members, two shapes, user_data first, no sixth member?
+✅ Report-only returns void with a library-owned const payload; request/response returns a status?
+✅ Out views host-owned and copied at once; no {c_prefix}_buf_t in any callback?
+✅ NULL report-only skipped; NULL request/response answers UNSUPPORTED; NULL table clears?
+✅ Deadline CALLBACK_TIMEOUT_MS; delivery thread and ownership documented per typedef?
+✅ set_callbacks copies, returns a status, refuses re-entry with CONFLICT, decorated MUST_USE?
+✅ set_callbacks closes admission, drains, then publishes; a drain timeout answers UNAVAILABLE and changes nothing?
+✅ The deadline expires one reply only; a late call stays in flight, and no drain is given the deadline's number?
+✅ user_data stays valid until a successful replacement, a successful clear or a completed free?
+✅ Payload names are the contract's five; their fields stay rust-sdk's?
+"""
+
+# ============================================================
+# EXAMPLE
+# ============================================================
+
+[example]
+code = '''
+/* ✅ a host installs a stub table of both shapes, matching the one completion event by id */
+static void on_event(void *user_data, const {c_prefix}_agent_event_t *event) {
+    host_state *host = (host_state *)user_data;          // user_data is opaque to the library
+    if (event->kind == {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED) {
+        // compare event->correlation_id with the id create_task returned; event->result holds
+        // the task JSON, event->status and event->code carry the outcome. Copy what you keep.
+    }
+}
+
+static void on_log(void *user_data, const {c_prefix}_log_record_t *record) {
+    // copy the allow-listed fields you keep; the record is valid until this call returns
+}
+
+static {c_prefix}_status_t read_screen(void *user_data, {c_prefix}_bytes_t *out_tree) {
+    static const uint8_t tree_json[] = "{\"entries\":[]}";    // synthetic outline, no PII
+    out_tree->ptr = tree_json;                                 // host-owned view
+    out_tree->len = sizeof(tree_json) - 1U;
+    return {C_PREFIX}_STATUS_OK;                               // valid until the next call
+}
+
+{c_prefix}_core_callbacks_t callbacks = {0};
+callbacks.user_data = &host;
+callbacks.on_event = on_event;
+callbacks.on_log = on_log;
+callbacks.read_screen = read_screen;                           // the other two stay NULL
+{c_prefix}_status_t status = {c_prefix}_core_set_callbacks(core, &callbacks);
+if (status != {C_PREFIX}_STATUS_OK) {
+    // nothing changed: the previous table (none here) stays installed and `host` is never used
+}
+
+/* ✅ replacing the table: the previous user_data is retired only after OK */
+{c_prefix}_core_callbacks_t next_callbacks = callbacks;
+next_callbacks.user_data = &next_host;
+status = {c_prefix}_core_set_callbacks(core, &next_callbacks);
+if (status == {C_PREFIX}_STATUS_OK) {
+    // the old table has drained: `host` may be retired now, and `next_host` is in use
+} else {
+    // UNAVAILABLE on a drain timeout: `host` is still in use and `next_host` never was
+}
+
+/* ❌ patterns the rule forbids */
+{c_prefix}_status_t bad = {c_prefix}_core_set_callbacks(core, NULL, &ignored);  /* no third arg */
+static {c_prefix}_status_t take_screenshot({c_prefix}_buf_t *out);              /* Rust-owned out */
+/* returning CALLBACK_TIMEOUT_MS as a status: a timeout is the library's, never the host's       */
+/* releasing the previous user_data after a failed set_callbacks: the old table is still live    */
+/* documenting a drain as a five-second wait: the deadline expires a reply, never a host call    */
+'''

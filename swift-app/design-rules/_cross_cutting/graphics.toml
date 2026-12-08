@@ -1,0 +1,187 @@
+# ============================================================
+# DESIGN RULE: The Metal seam: no GPU work at launch, one host file
+# ============================================================
+# Source: .code-generation-config/stack/_blueprints/swift-app.md section 3, section 5, section 7.2,
+# section 8; the rule key list of the blueprint's section 7.2 and the Kotlin sibling's file shape.
+# The scope: binds = ["swift-app"] and an exclusion with its reason for every other registry id,
+# as L-110 and _cross_target.md section 7.2.1 require.
+
+[metadata]
+rule_id = "graphics"
+layer = "cross_cutting"
+category = "graphics"
+severity = "error"
+applies_to = ["core", "feature_presentation"]
+version = "1.0.0"
+binds = ["swift-app"]
+
+[metadata.excludes]
+_cross_target = "L-110, section 7.2.1: a one-target rule lives in the target's folder"
+rust-backend = "section 9.3: ios/swift-app/ is a SwiftUI client, not the axum server"
+rust-sdk = "S-2, section 9.2: the core library is rust-sdk's; the app binds swift-sdk's products"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code; its Swift counterpart is this folder"
+c-lib = "L-77, section 9.2.4: the app never imports the C header; Swift binds through UniFFI"
+python-worker = "L-92, section 11: the worker is backend-internal"
+react-web = "L-149: web/ is a browser workspace, not an iOS app"
+graphics = "L-150, L-154: the GPU stack is the graphics target's; the app only hosts GraphicsHostView"
+swift-sdk = "S-3, section 9.2: ios/swift-sdk/ is the SDK package; the app imports its product and never its sources"
+
+[rule]
+name = "The Metal seam: no GPU work at launch, one host file"
+description = """
+No Metal, MetalKit or GPU work ships at launch. {Project}CoreUI's GraphicsHostView is the seam and
+the only file that may import them; until the graphics target lands it renders a placeholder. When
+the graphics target lands (L-150, L-154) the host is a UIViewRepresentable over a CAMetalLayer,
+the renderer is loaded lazily through the boundary of G1, the .metallib is a resource, and nothing
+else in the app names a GPU API. The graphics stack is optional and never a first-frame
+dependency.
+"""
+
+[cross_cutting]
+must_read = [
+  "layer-dependencies.toml",
+  "separation-of-concerns.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/organization/generated-artefacts.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/principles/principle-matrix.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/project-identity.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_element_map.toml",
+  ".code-generation-config/stack/_cross_target/comment-structures/_rendering.toml",
+]
+
+[launch]
+none = """
+no Metal, MetalKit, MetalPerformanceShaders or GPU API import and no .metal source in this target
+"""
+host = """
+{Project}CoreUI/Components/GraphicsHostView.swift renders a placeholder view
+"""
+first_frame = """
+the host is behind a feature flag and never on the launch path
+"""
+
+[adoption]
+boundary = """
+the Swift-to-Rust boundary of G1: a narrow C ABI over an opaque CAMetalLayer handle, panics caught (graphics.md section 14)
+"""
+renderer = """
+the renderer loads lazily and a failure renders the placeholder, never a crash
+"""
+resource = """
+the .metallib is a build resource of the graphics target, not of this app
+"""
+owner = """
+the graphics target owns the renderer; the app owns the host view and its lifetime
+"""
+
+[flag]
+source = "the SDK's feature flag for graphics; the app reads it through the shell's gate, never by name"
+default = "off at launch; a flag read that fails leaves the host a placeholder"
+scope = "the flag selects the host's renderer, not a second screen"
+rollback = "turning the flag off restores the placeholder with no data loss"
+
+[lifetime]
+owner = "{Project}CoreUI's GraphicsHostView owns the host view; the renderer is created on first appearance and released on disappear"
+create = "lazily, off the first frame, after the view reports a non-zero size"
+release = "the representable's dismantle releases the layer and the renderer; a scene background also stops the render loop"
+memory = "a memory warning releases the renderer and the host shows the placeholder; the next appearance recreates it"
+background = "the render loop stops on .background and resumes on .active; no GPU work runs while the app is not visible"
+
+[failure]
+load = "a renderer that fails to load logs once with a closed field set and leaves the placeholder"
+device = "a device without the required GPU feature shows the placeholder; the app never probes for a capability it does not need"
+crash = "a panic or an invalid handle is caught at the boundary of G1 and mapped to the placeholder, never to a crash"
+review = "a GPU failure is a review finding if it reaches a screen as an error the user must act on"
+
+[testing]
+unit = "the host's state machine is tested with a fake renderer; no GPU is created in a unit test"
+snapshot = "the placeholder is a snapshot state; the rendered frame is not, because CI has no GPU"
+architecture = "{Project}ArchitectureTests FirewallTests checks the one-file seam and the absence of a GPU import elsewhere"
+performance = "the first frame budget excludes the host; a later adoption measures its own cost against performance.toml"
+
+[scan]
+imports = "grep -rn 'import Metal\\|import MetalKit\\|CAMetalLayer\\|MTLDevice' ios/swift-app --include=*.swift"
+resources = "grep -rn 'metallib' ios/swift-app --include=*.swift --include=Package.swift"
+output = "report every hit outside GraphicsHostView.swift, and every eager renderer creation"
+
+
+[invariant]
+statement = """
+A file of this category that breaks the rule above is a defect the compliance scan reports with its path and the line; the architecture tests or the build make it fail.
+"""
+
+[worked_examples]
+host = "GraphicsHostView imports SwiftUI only at launch; a Metal import appears in it when the graphics target lands."
+flag = "The host is shown only when the SDK's graphics feature flag is on."
+
+[enforcement]
+compliance_scan = "Scan the whole app for Metal, MetalKit, CAMetalLayer, .metal and .metallib. Only GraphicsHostView.swift may name the seam, and at launch only as a placeholder. Flag any other GPU import, a first-frame dependency and a renderer loaded eagerly. Report each site."
+
+[quick_check]
+check = """
+✅ Does any app file import Metal or MetalKit outside GraphicsHostView?
+✅ Is the host a placeholder at launch?
+✅ Is the graphics stack behind a flag and off the launch path?
+"""
+
+[agent_instructions]
+before_writing = "Read this file and every must_read; apply the rule to the file you are about to write, not after it."
+when_reviewing = "Report the file, the line, the rule and the smallest fix; do not restate the rule in the finding."
+when_blocked = "Stop and report the missing input; never weaken the rule, and never edit _cross_target or another target's folder."
+
+[verification]
+architecture_test = "the matching suite in {Project}ArchitectureTests, or the rule's own scan"
+script = "ios/swift-app/scripts/check-manifests.sh or check-boundaries.sh where the rule is mechanical"
+review = "a finding without a file:line is not a finding; a green mechanical check is reconciled, never overridden silently"
+
+[example]
+code = '''
+// Sources/{Project}CoreUI/Components/GraphicsHostView.swift: at launch.
+// # GraphicsHostView.swift
+//
+// ## Swift Package: {Project}CoreUI
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import SwiftUI
+
+struct GraphicsHostView: View {
+    @Environment(\.theme) private var theme
+    @Environment(\.graphicsFlag) private var isGraphicsEnabled
+
+    var body: some View {
+        ZStack {
+            theme.colors.surface
+            if isGraphicsEnabled {
+                // The seam: the representable is added only when the graphics target lands.
+                GraphicsPlaceholder()
+            } else {
+                {Project}Icons.libraryMark
+                    .foregroundStyle(theme.colors.onSurface)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityLabel(Text(.coreUiGraphicsPlaceholder))
+    }
+}
+
+// The later adoption: the only file that imports MetalKit, and the renderer is lazy.
+struct GraphicsPlaceholder: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
+}
+
+// Refused: a Metal import in a feature, a renderer created at launch, a .metal source in App/.
+'''

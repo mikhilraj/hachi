@@ -1,0 +1,251 @@
+# ============================================================
+# CROSS-CUTTING RULE: INPUT VALIDATION
+# ============================================================
+# Applies to: every value a host passes into a public member, and every platform text the SDK forwards.
+# swift-sdk.md section 4.4 `params`, section 4.5 `Platform text is data`, section 6.4;
+# _cross_target shared-vocabularies.toml.
+
+[metadata]
+
+rule_id = "input-validation"
+
+layer = "cross_cutting"
+
+category = "validation"
+
+severity = "error"
+
+applies_to = ["api", "application", "infrastructure"]
+
+version = "1.0.0"
+
+binds = ["swift-sdk"]
+
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+
+must_read = [
+
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+
+  ".code-generation-config/stack/_cross_target/design-rules/comments/cross-language-comments.toml",
+
+]
+
+[rule]
+
+name = "Host input is validated at the api edge; platform text is data, never a command"
+
+description = '''
+A public parameter type validates its own invariants in a throwing initialiser, so a
+surface body receives an already-valid value: `PhoneNumber` is E.164 with digits after `+`,
+`GoalText` is trimmed and capped, `LanguageTag` is BCP-47 syntax only, and the login code is the
+length and digit set the core publishes. Node text, notification text and page text are never
+parsed for commands; they are forwarded as records. A message text is never logged, and a code or
+card number in a server message never leaves the device through the SDK.
+Validation runs once, at the boundary, and never after the core call. After it the value is
+typed, and the rest of the path does not re-check it. An input refusal is a typed
+`ValidationError` enum case (`missing(field:)`, `invalidFormat(field:)`, `outOfRange(...)`,
+`notPositivePence(...)`, `dueBeforeLoanStart(...)`); a business refusal is a gate refusal (`GateReason`)
+and a different type.
+iOS has no intent extras. The host boundary is the launch URL and the app-group value, and both
+are read defensively where they are read.
+'''
+
+[where_to_validate]
+
+command = "the command's own `validate()`, the first step of its handler"
+
+config = "configuration phase, before the core is created; a bad configuration is `invalidInput`"
+
+host_parameter = "the public initialiser of the parameter type, before any core call"
+
+notification = "the adapter maps the platform notification to `NotificationSnapshot`; it does not read a meaning out of the text"
+
+node = "the node reader maps the platform node to `UiNode`, applies the caps, and never inspects text for a command"
+
+api_parameter = "the surface trusts its typed parameter (a `PhoneNumber` is already E.164) and validates only what the type cannot express"
+
+bridge_record = "the UniFFI mapper trusts the record's shape and maps it; a malformed record is a contract defect, not a user error"
+
+[order]
+
+steps = [
+  "1. the command's `validate()` (field shape, caps, required values)",
+  "2. the gate (permission, consent, host conflict) if the operation needs one",
+  "3. one core call, with typed values",
+  "4. map the result",
+]
+
+rule = "validation never runs after the core call and never twice"
+
+[platform_text]
+
+rule = "node text, notification text and page text are untrusted data; Swift forwards them and never parses a command out of them"
+
+why = "the core's rules classify; a Swift parser would be a second classifier and a privacy risk"
+
+otp = "a one-time code in a notification is a secret class: it stays on the device, redacted in anything that leaves it"
+
+logging = "no platform text reaches a log line; `Redactor` is the only path"
+
+redaction = "the bridge maps text to the record's field; the redaction boundary is Rust's (redaction.toml)"
+
+never = ["a regex over notification text to find an amount", "a `contains(\"approved\")` branch", "a URL parsed out of a page", "a command built from a screen label"]
+
+[validation_error]
+
+shape = "`package enum ValidationError: Error, Sendable, Equatable` (`missing(field:)`, `invalidFormat(field:)`, `outOfRange(field:allowed:actual:)`, `notPositivePence(field:actual:)`, `dueBeforeLoanStart(field:dueAt:loanStart:)`)"
+
+reasons = ["missing", "invalidFormat", "outOfRange", "notPositivePence", "dueBeforeLoanStart"]
+
+field = "the nested `ValidationError.Field` enum (`Field.goal`, `Field.loanId`, `Field.amountPence`, `Field.receiptCode`), never a sentence"
+
+no_throw = "`validate()` returns a `Result`; it never throws for a bad field"
+
+[validators]
+
+home = "the application target, `Sources/{swift_module_prefix}{Module}Application/Transformation/Validators/{Noun}Validator.swift`"
+
+shape = "`enum {Noun}Validator { static func validate(_ value: Value) -> Result<Void, ValidationError> }`"
+
+examples = ["`OtpCodeValidator` (exactly `KernelConstants.otpCodeLength` ASCII digits)", "`GoalTextValidator` (trim, non-empty, cap)", "`PhoneNumber` needs no validator: it is checked at construction"]
+
+no_framework = "no third-party validation package, no macro, no property wrapper that validates"
+
+test = "a Swift Testing table per validator, including the boundary values"
+
+[config_validation]
+
+input = "`SdkConfig` (environment, hostAppVersion, languageTag, deviceToken?, overlay, notificationCategories, logToOSLog, capture, notifications, deskId, receiptFooter)"
+
+checks = ["hostAppVersion is a non-empty semantic version", "languageTag is BCP-47 syntax", "the data directory is under the app's Application Support directory", "deviceToken, when present, is an opaque non-empty string and is dropped after create"]
+
+failure = "`SdkError.invalidInput(code: ErrorCodes.invalidConfig)`, thrown by `async throws` `initialize(config:)`"
+
+secret = "the device token is never logged or stored by Swift; the configuration phase passes it into the core configuration once"
+
+[rules]
+
+edge = "validation happens at the api edge, once; an internal member takes the validated type"
+
+trim = "`GoalText` trims and caps at construction; a caller cannot construct an uncapped one"
+
+phone = "`PhoneNumber` is the kernel's E.164 wrapper; a raw string never reaches the core"
+
+code = "the login code is validated against the length and digit set the core publishes"
+
+text = "platform text is a record, never a command; no string matching for an action"
+
+pii = "a message text is never logged and never exported; `Redactor` covers the fields that are"
+
+[forbidden]
+
+force = "no force-unwrap and no `try!` on host input"
+
+regex = "no regex parser for platform text; a classification belongs to the core"
+
+trust = "no trusting a partner host's token beyond passing it through"
+
+[quick_check]
+
+check = '''
+✅ Does every public parameter type validate at construction?
+✅ Is a raw phone number impossible to pass?
+✅ Is a login code validated against the published rule?
+✅ Does every command validate its own fields before the gate and the core call?
+✅ Is the configuration validated before the core is created?
+✅ Is a launch URL or app-group value read defensively?
+✅ Is platform text forwarded as a record, never parsed for a command?
+✅ Is a message text never logged?
+'''
+
+[examples.bad]
+code = '''
+❌ let phone = try! PhoneNumber(raw: raw)      // force-try on host input
+❌ ValidationError("goal", "Goal is required") // a sentence as an error
+❌ let approved = snapshot.text.contains("APPROVED") // a policy read out of a notification
+❌ func handle(_ cmd: StartLoanCommand) { core.startLoan(cmd.loanID); require(!cmd.loanID.isEmpty) }
+'''
+[examples.good]
+code = '''
+✅ public struct RunGoal: Sendable {
+✅     public let text: String
+✅     public let languageTag: LanguageTag
+✅
+✅     public init(text: String, languageTag: LanguageTag) throws {
+✅         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+✅         guard !trimmed.isEmpty, trimmed.count <= LendingApplicationConstants.maxGoalChars else {
+✅             throw SdkError.invalidInput(code: ErrorCodes.validationFailed)
+✅         }
+✅         self.text = trimmed
+✅         self.languageTag = languageTag
+✅     }
+✅ }
+✅ // the command validates before the gate and the core call
+✅ package func validate() -> Result<Void, ValidationError> {
+✅     if goal.text.isEmpty { return .failure(.missing(field: .goal)) }
+✅     return .success(())
+✅ }
+✅ // a notification is forwarded as a record; the core classifies it
+✅ relay.push(notificationAdapter.snapshot(from: notification))
+✅ // a missing launch value is a logged no-op
+✅ guard let loanID = components.first("loan") else { return logMissingParameter() }
+'''
+
+[examples.config]
+code = '''
+// configuration phase (`ConfigPhase` in composition root), before the core is created:
+let projectedEnvironment: CoreEnvironmentInput
+switch configuration.environment {
+case .production: projectedEnvironment = .production
+case .staging: projectedEnvironment = .staging
+case .local(let baseURL): projectedEnvironment = .local(baseURL)
+}
+let input = CoreConfigInput(
+    environment: projectedEnvironment,
+    dataDirectory: dataDirectory.path,
+    deviceToken: configuration.deviceToken,
+    hostAppVersion: configuration.hostAppVersion,
+    languageTag: configuration.languageTag,
+    deskId: configuration.deskId
+)
+if case .failure(let error) = CoreConfigValidator.validate(input) {
+    throw SdkError.invalidInput(code: error.code)
+}
+// Only SharedCoreInfrastructure constructs the generated CoreConfigRecord; the root passes
+// bridge-neutral input and the actor-owned key to the factory. Both success and failure wipe it.
+do {
+    _ = try await UniffiCoreFactory.create(
+        config: input, key: databaseKey, device: deviceController, events: eventSink, logs: logSink
+    )
+    await databaseKey.zeroise()
+    // Compose the graph from `core` before publishing ready.
+} catch {
+    await databaseKey.zeroise()
+    throw error
+}
+'''
+
+[agent_instructions]
+
+write = "Write the SwiftPM target, the file and the declaration this rule governs; the layer table and the target graph are the enforcement, so cite the target and the path."
+
+never = "Never import a target outside the layer table, never add a third-party package and never write an expanded project name."
+
+cite = "The blueprint section, the code-structures template of the category and the _cross_target rule named in must_read are the authority; this file adds the Swift form only."

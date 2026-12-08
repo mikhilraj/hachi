@@ -1,0 +1,132 @@
+# ============================================================
+# ADAPTERS
+# ============================================================
+# Applies to: every `{Name}Adapter.swift` in an infrastructure target, including the three `Uniffi*Adapter`s.
+# swift-sdk.md section 4; the rules of the owning layer file; kotlin-sdk's infrastructure/adapters
+# rule translated to Swift.
+
+[metadata]
+rule_id = "adapters"
+layer = "infrastructure"
+category = "adapters"
+severity = "error"
+applies_to = ["infrastructure"]
+version = "1.0.0"
+binds = ["swift-sdk"]
+
+[metadata.excludes]
+_cross_target = "section 7.2.1: a one-target rule lives in the target's folder; the cross-target rule is cited by path"
+rust-backend = "section 9.3: backend/ is the axum server's code"
+rust-sdk = "section 9.3: sdk/ is the Rust core this target binds, not Swift code"
+kotlin-sdk = "section 9.3: android/sdk/ is the Kotlin targets' code"
+kotlin-app = "section 9.3: android/{app,feature,core} is kotlin-app's code"
+c-lib = "L-77: Swift binds through UniFFI, not the C ABI; c/ is the generated header and its tests"
+python-worker = "L-118, section 11: the worker is backend-internal"
+react-web = "section 9.3: web/ is the browser clients' code"
+graphics = "L-150: graphics/ is its own target with its own config folder"
+swift-app = "S-3: the iOS app is its own target with its own config folder"
+
+
+[cross_cutting]
+inherit_from = [".code-generation-config/stack/swift-sdk/design-rules/infrastructure/_infrastructure_layer_rules.toml"]
+must_read = [".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml", ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml"]
+
+[rule]
+name = "One port, one framework, isolation and threading stated"
+description = '''
+An adapter is a `final class: Sendable` or an `actor` implementing one technical contract over one platform capability. It is the only file that names its framework, it carries `Isolation:`, `Threading:` and `Platform Constraint:`, it returns `Result<T, PortError>`, and it never names an api target or another module. The three UniFFI adapters add `Foreign Side: ` and the callback timeout.
+'''
+
+[rules]
+
+[rules.rules]
+rule = '''
+one adapter per port and per platform
+'''
+detail = [
+  "`Isolation:`/`Threading:`/`Platform Constraint:` on every class",
+  "`Result<T, PortError>` out; no platform error past the boundary",
+  "the callback timeout is named and honoured",
+  "a sink enqueues and returns; a request/response call resumes once on the caller's executor",
+  "`CancellationError` is rethrown, never mapped to a `PortError`",
+  "each `Uniffi*Adapter` adds `Foreign Side:` and the 5 000 ms `callbackTimeoutMillis` deadline",
+  "a framework object is converted at the call, never stored on a domain value",
+  "`@unchecked Sendable` only on the seven audited types (`UniffiKioskControllerAdapter`, `UniffiAgentEventSinkAdapter`, `UniffiLogSinkAdapter`, `AvAudioCaptureAdapter`, `SdkStateSource`, `SinkRegistry`, `RingBuffer`), each with `// reason:`",
+]
+
+[rules.examples]
+rule = '''
+`AvAudioCaptureAdapter` (`AVFoundation`, `final class: @unchecked Sendable` guarded by `NSLock`)
+'''
+detail = [
+  "`UnUserNotificationAdapter` (UserNotifications)",
+  "`KeychainKeyProvider` (Security)",
+  "`UniffiKioskControllerAdapter` (the FFI seam)",
+]
+
+[availability]
+minimum = "iOS 17.0, macOS 14.0 (S-19)"
+gated = "a newer API carries `@available` and a fallback"
+fallback = "below the floor the target is not built; a capability newer than the floor reports `.unsupported`, never crashes"
+
+[isolation]
+rule = "the class states its actor or `Sendable` reason; `AvAudioCaptureAdapter` is `final class: @unchecked Sendable` with `NSLock` guarding its capture buffer"
+never = "no `nonisolated(unsafe)`"
+audited = ["UniffiKioskControllerAdapter", "UniffiAgentEventSinkAdapter", "UniffiLogSinkAdapter", "AvAudioCaptureAdapter", "SinkRegistry", "RingBuffer", "SdkStateSource"]
+reason = "each names the callback box and the lock or actor that guards it, and its `// reason:` line says why the check is off"
+
+[platform_constraint]
+statement = "the constraint this adapter honours: microphone or notification authorization, Keychain accessibility, no cross-app accessibility"
+second_capability = "two capabilities of one framework are two adapters, not one class with a branch"
+
+[framework_owners]
+# One capability per adapter: the class is the only file that names its framework, so this table
+# is the whole capability map and one port never gets a second adapter for the same capability.
+table = '''
+| adapter | the capability it wraps | the constraint its `Platform Constraint:` states | the refusal it maps |
+|---|---|---|---|
+| `AvAudioCaptureAdapter` | the audio input tap | record permission before the engine starts | `.denied` when permission is refused |
+| `UnUserNotificationAdapter` | the notification center | authorization, then the category, then the request | `.success(false)` on refusal; a framework error maps to `.unavailable` |
+| `KeychainKeyProvider` | the Keychain item | accessibility after first unlock, this device only | `.unavailable` when the item is locked |
+| `AppSettingsURIBuilder` | the settings URL | the host opens it; the SDK never does | none; a pure value |
+| `Uniffi*Adapter` | the FFI seam | the generated protocol is synchronous and throwing | `.timedOut` past `callbackTimeoutMillis` |
+'''
+
+[quick_check]
+check = '''
+✅ Is every adapter one port over one framework?
+✅ Does it carry `Isolation:` and `Threading:`?
+✅ Does it return `Result<T, PortError>`?
+✅ Is the callback timeout honoured?
+✅ Is the framework import the file's only framework name?
+✅ Is every `@unchecked Sendable` one of the audited seven (`UniffiKioskControllerAdapter`,
+  `UniffiAgentEventSinkAdapter`, `UniffiLogSinkAdapter`, `AvAudioCaptureAdapter`, `SdkStateSource`, `SinkRegistry`,
+  `RingBuffer`) with a reason line?
+'''
+
+[example]
+code = '''
+package struct AppSettingsURIBuilder: SettingsURIBuilderContract, Sendable {
+    private let settingsURLString: String
+
+    package init(settingsURLString: String) {
+        self.settingsURLString = settingsURLString
+    }
+
+    /// Builds the app's own settings URL as a value from the injected platform string; the host
+    /// opens it.
+    ///
+    /// Isolation:
+    /// none; a pure value builder, callable from any task (compiles cleanly on iOS 17 and macOS
+    /// 14).
+    package func settingsURL() -> URL? {
+        guard !settingsURLString.isEmpty else { return nil }
+        return URL(string: settingsURLString)
+    }
+}
+'''
+
+[agent_instructions]
+write = "Write only the declarations this category owns; the layer file and the code-structures template are the shape."
+never = "Never add a rule of another layer, a third-party package or an expanded project name."
+cite = "The layer file, the code-structures template of this category and the cited _cross_target rule own the detail."

@@ -1,0 +1,350 @@
+# ============================================================
+# CODE STRUCTURE: common concurrency
+# ============================================================
+# The Swift shape of one category (macos-app.md section 7.3): metadata, formatting, template,
+# attributes, properties, methods, concurrency, imports, the comment reference and a complete
+# commented output example.
+# Source: .code-generation-config/stack/_blueprints/macos-app.md section 4.3, section 6.4,
+# section 7.3, section 8; design-rules/common/concurrency.toml; S-4;
+# _cross_target comment-structures/_element_map.toml.
+
+[metadata]
+category = "concurrency"
+layer = "common"
+description = """
+{Project}CoreCommon's concurrency helpers are the vocabulary every target uses: a cooperative
+cancellation check, a timeout over an async call and a stream builder with a stated buffering
+policy. The helpers are Sendable and nonisolated; a caller chooses the policy at the call site.
+There is no detached task, no DispatchQueue and no unstructured Task that the caller does not
+cancel.
+"""
+swift_type = "enum namespaces with static functions"
+file_pattern = "TaskCancellation.swift, AsyncStreams.swift, AppSdkState.swift"
+source_set = "main"
+
+[formatting]
+swift_format = "official"
+indent_style = "spaces"
+indent_size = 4
+max_line_length = 100
+trailing_commas = true
+blank_line_after_comment = true
+blank_line_between_members = true
+one_member_per_line = true
+comment_style = "docc"
+comment_before_each_property = true
+comment_before_each_case = true
+notes = """
+One helper family per file, one static function per helper. The function's signature is the
+documentation: the timeout and the operation, the stream and its policy. A helper never has a
+default isolation and never a stored continuation.
+"""
+
+[template]
+access = "public"
+name_pattern = "TaskCancellation, AsyncStreams, AppSdkState"
+mutability = "immutable"
+body = """
+public enum TaskCancellation {
+    public static func check<T>(_ value: T) throws -> T {
+        try Task.checkCancellation()
+        return value
+    }
+
+    public static func withTimeout<T: Sendable>(
+        _ duration: Duration,
+        operation: @escaping @Sendable () async throws -> T,
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(for: duration)
+                throw CancellationError()
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else {
+                throw CancellationError()
+            }
+            return result
+        }
+    }
+}
+
+public enum AsyncStreams {
+    public static func singleConsumer<T: Sendable>(
+        of type: T.Type,
+        policy: AsyncStream<T>.Continuation.BufferingPolicy = .bufferingNewest(1),
+    ) -> (AsyncStream<T>, AsyncStream<T>.Continuation) {
+        AsyncStream.makeStream(of: type, bufferingPolicy: policy)
+    }
+}
+"""
+notes = """
+Two namespaces: `TaskCancellation` for the check and the timeout, `AsyncStreams` for the
+single-consumer builder. A helper is `nonisolated` because it is a static function over values; the
+caller's actor is unchanged. A stream's policy is passed in, never defaulted silently, except the
+one-element default the state stream uses.
+"""
+
+[attributes]
+standard = ["Sendable"]
+swiftui = []
+observation = []
+sendable = ["Sendable"]
+notes = """
+The stateless task helpers add no attribute: no
+`@MainActor`, because a helper must run wherever its caller is; no `@discardableResult`, because a
+cancellation check's result is the value. AppSdkState.observe delivers to the main actor.
+The `@Sendable` closures are the caller's, and the values
+that cross a task boundary are `Sendable`.
+"""
+
+[properties]
+visibility = "public"
+form = "one caseless enum per helper family"
+policy = "the stream's buffering policy is a parameter, stated at the call site"
+timeout = "one withTimeout value; no poll and no bare Task.sleep"
+notes = """
+A helper holds no state and no stored continuation. The timeout's duration is a `Duration`, not a
+`TimeInterval`, so a caller cannot mix seconds and milliseconds. The stream builder returns the
+stream and its continuation as a pair, so a caller cannot create a stream with no continuation.
+"""
+
+[methods]
+constructor = "none: a caseless enum has no instance"
+
+[[methods.common]]
+name = "check"
+visibility = "public"
+signature = "static func check<T>(_ value: T) throws -> T"
+returns = "the value after the cancellation check"
+notes = "A wrapper that checks cancellation before a state assignment; the call site reads as a value, not as a control-flow branch."
+
+[[methods.common]]
+name = "withTimeout"
+visibility = "public"
+signature = "static func withTimeout<T: Sendable>(_:operation:) async throws -> T"
+returns = "the operation's value, or CancellationError on timeout"
+notes = "One task group, two children: the operation and a sleep; the group is cancelled on every exit, so a timeout leaves no child running."
+
+[[methods.common]]
+name = "singleConsumer"
+visibility = "public"
+signature = "static func singleConsumer(of:policy:) -> (AsyncStream<T>, AsyncStream<T>.Continuation)"
+returns = "the stream and its continuation"
+notes = "The one stream builder; the caller stores both and yields only through the continuation."
+
+[dependency_injection]
+style = "none: pure helpers over values"
+implementations = [
+    "a view model uses TaskCancellation.check before assigning state",
+    "a Route uses AsyncStreams.singleConsumer for the effect stream",
+    "a test uses a FakeClock instead of withTimeout where it can",
+]
+wiring = "the call site passes the duration and the operation; no helper holds a dependency"
+notes = """
+The helpers have no dependencies; the caller supplies the operation, the duration and the policy.
+A test that needs time control uses `{Project}CoreTesting`'s `FakeClock` rather than a short
+timeout, so the test is deterministic.
+"""
+
+[concurrency]
+isolation = "nonisolated value helpers; AppSdkState.observe delivers lifecycle states on MainActor"
+cancellation = "check propagates CancellationError; withTimeout cancels both children on every exit"
+sendable = "every helper is Sendable; a value crossing a boundary is Sendable"
+notes = """
+A helper never spawns a detached task. `withTimeout` uses a task group, so both children are
+structured and cancelled together. `AsyncStreams` returns a single-consumer stream; a second
+consumer is a finding the review checks, and the type carries no fan-out.
+"""
+
+[imports]
+ordering = "Foundation for task helpers; CommonApi and Kernel for AppSdkState"
+notes = """
+The task and stream helpers use Foundation. It never imports SwiftUI or AppKit, and it never
+imports an SDK surface. AppSdkState imports only the lifecycle and stream types. `DispatchQueue` and
+`Task.detached` are banned by the architecture test as well as by review.
+"""
+
+[imports.rules]
+same_target = "no import: a declaration in the same target is visible if internal"
+other_target = "import the module; only public declarations are reachable"
+sdk = "AppSdkState uses CommonApi for SdkState and Kernel for the read-only stream"
+foundation = "Foundation for CancellationError and Duration; the core target has no default isolation"
+first_party = "none: {Project}CoreCommon is the bottom of the technical graph"
+forbidden = "SwiftUI, AppKit, DispatchQueue, a detached task and an SDK surface"
+
+[documentation]
+comment_structure_ref = "comment-structures/core/_template/common/concurrency/"
+use_comment_structure = true
+elements = ["file", "struct", "function", "property"]
+sections = [
+    "Purpose (minimum 40 words)",
+    "Helpers (one entry per helper and its contract)",
+    "Cancellation (what a cancelled call leaves behind)",
+    "Policy (the stream's buffering rule)",
+    "Never (a detached task, a dispatch queue and a poll)",
+]
+notes = """
+The helper file's DocC names the family and the contract. `Cancellation:` is required on every
+helper that can be cancelled and states what the caller sees. `Policy:` is required on the stream
+builder. `Never:` is the review question for every call site.
+"""
+
+[shape]
+responsibility = "the app's one vocabulary for structured concurrency"
+collaborators = "the caller's operation and the FakeClock in a test"
+forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
+state = "none"
+error_handling = "a cancellation is a CancellationError; a timeout is a CancellationError with the helper's DocC naming it"
+test_double = "FakeClock from {Project}CoreTesting"
+
+[testing]
+unit = "the helper test covers cancellation, timeout and the buffer policy"
+snapshot = "not applicable"
+architecture = "PlacementTests checks declaration placement"
+review = "a detached task, a dispatch queue or a bare sleep is a finding"
+
+[verification]
+architecture_test = "PlacementTests in {Project}ArchitectureTests"
+script = "macos/macos-app/scripts/check-boundaries.sh for an import edge"
+review = "an unstructured task or a poll is a blocking finding"
+
+[test_expectations]
+files = [
+    "a cancelled operation throws CancellationError",
+    "a timeout cancels the operation and leaves no child running",
+    "a stream yields in order and finishes when the continuation finishes",
+]
+
+[edge_cases]
+cases = [
+    "an operation that finishes before the timeout returns its value",
+    "a timeout cancels the operation's task group and no child survives",
+    "a stream with a one-element buffer keeps the latest value",
+    "a cancelled stream's continuation finishes without a crash",
+    "a helper used from a nonisolated context compiles without an actor hop",
+    "a test uses FakeClock and never a wall-clock sleep",
+]
+notes = """
+The most common defect is a helper that starts a detached task and returns, which leaks the task
+past the caller. The second is a stream with no policy, whose backlog surprises the consumer. Both
+are review findings.
+"""
+
+[examples]
+output_example = """
+//
+// # Task Cancellation
+// The app's cooperative cancellation and timeout helpers.
+//
+// ## Provides
+// - `TaskCancellation`: the structured cancellation and timeout helpers
+// - `TaskCancellation.check(_:)`: a value wrapper around a cancellation check
+// - `TaskCancellation.withTimeout(_:operation:)`: a structured timeout
+//
+// ## Related Files
+// - `AsyncStreams.swift`: the single-consumer stream builder
+// - `../../{Project}CoreTesting/Rules/TestLifetime.swift`: the test helper that cancels tasks
+//
+// ## Architecture Layer: Common
+// ## Bounded Context: concurrency
+// ## Swift Package: {Project}CoreCommon
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: macOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+
+/// The app's cooperative cancellation and timeout helpers.
+///
+/// Purpose: Gives every target one spelling for a cancellation check and a timeout, so no feature
+/// invents a detached task or a poll. Both helpers are structured, both cancel their children on
+/// every exit, and neither holds state.
+///
+/// Helpers:
+/// - `check`: checks cancellation and returns the value, so a call site reads as a value
+/// - `withTimeout`: races the operation against a sleep in one task group and cancels both
+///
+/// Cancellation: `check` throws `CancellationError`; `withTimeout` cancels both children and
+/// rethrows the first result or the timeout.
+///
+/// Policy: not applicable; the stream builder states its policy at the call site.
+///
+/// Never: a detached task, a dispatch queue, a poll and a bare `Task.sleep` as a wait.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+public enum TaskCancellation {
+    /// Checks cancellation and returns the value.
+    public static func check<T>(_ value: T) throws -> T {
+        try Task.checkCancellation()
+        return value
+    }
+
+    /// Races an operation against a timeout in one task group.
+    public static func withTimeout<T: Sendable>(
+        _ duration: Duration,
+        operation: @escaping @Sendable () async throws -> T,
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(for: duration)
+                throw CancellationError()
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else {
+                throw CancellationError()
+            }
+            return result
+        }
+    }
+}
+"""
+
+sdk_state_output_example = """
+import {Project}SdkCommonApi
+import {Project}SdkKernel
+
+/// The lifecycle input shared by the shell and its features.
+public enum AppSdkState: Sendable {
+    case live(SdkStateStream<SdkState>)
+    case fixed(SdkState)
+    case scripted([SdkState])
+
+    /// Delivers the current state and subsequent live changes in the observing task.
+    @MainActor
+    public func observe(_ apply: (SdkState) -> Void) async {
+        switch self {
+        case .live(let stream):
+            // The SDK atomically registers this reader and supplies its initial snapshot.
+            for await state in stream.changes() {
+                guard !Task.isCancelled else { return }
+                apply(state)
+            }
+        case .fixed(let state):
+            guard !Task.isCancelled else { return }
+            apply(state)
+        case .scripted(let states):
+            for state in states {
+                guard !Task.isCancelled else { return }
+                apply(state)
+            }
+        }
+    }
+}
+"""

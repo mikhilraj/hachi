@@ -1,0 +1,91 @@
+# ============================================================
+# DESIGN RULE: Mappers
+# ============================================================
+# Path: crates/{module}/application/src/transformation/mappers/
+# Shared path: crates/shared/{module}/application/src/transformation/mappers/
+
+[metadata]
+rule_id = "mappers"
+layer = "application"
+category = "transformation"
+subcategory = "mappers"
+
+[cross_cutting]
+inherit_from = ["../_application_layer_rules.toml"]
+
+[mapper_rules]
+bidirectional = "Domain ↔ DTO conversion"
+no_business_logic = "Just mapping, no validation or rules"
+through_public_api = "Domain types live in another crate ({module}_domain) with private fields: read through getters and rebuild through the domain's public constructors, never struct literals"
+serialization_here = "Application DTOs and mappers NEVER touch serde or shared-serialization-* (S-65): application DTOs are pure in-process carriers. Wire JSON serialization lives strictly in presentation (requests/ and responses/, via shared_serialization_presentation) and persistence/outbound JSON serialization lives strictly in infrastructure (models/persistence/, adapters/ and services/clients/, via shared_serialization_infrastructure)"
+pii_redaction = """PiiRedactionMapper in pii_redaction_mapper.rs is the backend's
+one admission gate for model input (D16, point 2; L-139). The backend mints no placeholder: a
+device placeholder passes unchanged when the per-LoanKind allow-list admits its class, a
+placeholder of any other class is removed, and a raw loan identifier the backend holds itself is
+removed before any model call, never tokenised and never sent. MODEL_DENYLIST is never emitted, so
+PersonName and Address never reach a model raw or as a token (L-97, L-129). The mapper keeps no
+ordinal or value map, performs no I/O or logging, and the prompt builder receives only PromptField
+values."""
+
+[example]
+code = """
+// Both directions, each through the other crate's public API (code-structures
+// application/transformation/mappers.toml holds the full LoanMapper and LoanItemMapper)
+use lending_domain::constants::DEFAULT_CURRENCY;
+use lending_domain::models::aggregates::Loan;
+use lending_domain::models::entities::LoanItem;
+use lending_domain::models::types::identifiers::{BookId, ItemId};
+use lending_domain::models::types::primitives::Copies;
+use shared_kernel_domain::Money;
+
+use crate::constants::{MSG_INVALID_AMOUNT, MSG_INVALID_ID};
+use crate::dtos::{LoanDto, LoanItemDto};
+use crate::errors::{ApplicationError, ValidationError};
+
+pub struct LoanMapper {
+    item_mapper: LoanItemMapper,
+}
+
+impl LoanMapper {
+    // Domain to DTO: read through Loan's getters only
+    pub fn to_dto(&self, loan: &Loan) -> LoanDto {
+        LoanDto {
+            id: shared_id_domain::to_hyphenated(loan.id().as_bytes()),
+            user_id: shared_id_domain::to_hyphenated(loan.user_id().as_bytes()),
+            kind: loan.kind(),
+            title: loan.title().to_string(),
+            status: loan.status(),
+            items: self.item_mapper.to_dtos(loan.items()),
+            total_amount_minor: loan.total().minor_units(),
+            currency: loan.total().currency().as_str().to_string(),
+            created_at_ms: loan.created_at().as_unix_millis(),
+            updated_at_ms: loan.updated_at().as_unix_millis(),
+        }
+    }
+}
+
+pub struct LoanItemMapper;
+
+impl LoanItemMapper {
+    // DTO to domain: rebuild through the domain's public constructors; a refused value is a
+    // typed error (ValidationError for a malformed field, LoanError via #[from])
+    pub fn item_to_domain(
+        &self,
+        id: ItemId,
+        index: usize,
+        item: &LoanItemDto,
+    ) -> Result<LoanItem, ApplicationError> {
+        let book_id = shared_id_domain::parse(&item.book_id)
+            .map(BookId::from_bytes)
+            .map_err(|_| ValidationError::new(format!("items[{index}].book_id"), MSG_INVALID_ID))?;
+        let copies = Copies::new(item.copies)?;
+        let fine_amount = Money::new(item.fine_amount_minor, DEFAULT_CURRENCY).map_err(|_| {
+            ValidationError::new(
+                format!("items[{index}].fine_amount_minor"),
+                MSG_INVALID_AMOUNT,
+            )
+        })?;
+        Ok(LoanItem::new(id, book_id, copies, fine_amount))
+    }
+}
+"""

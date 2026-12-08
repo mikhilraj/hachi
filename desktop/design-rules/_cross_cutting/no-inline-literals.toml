@@ -1,0 +1,237 @@
+# ============================================================
+# CROSS-CUTTING RULE: No inline literals
+# ============================================================
+# Applies to: every layer; check this before writing any number or string.
+# Source: desktop.md section 3, section 4, section 7.2; priority HIGH.
+# A value that a reader can name, a test can assert or a change can move is a constant with one
+# home. A bare number or a repeated string is the defect this rule removes.
+
+[metadata]
+rule_id = "no-inline-literals"
+category = "cross-cutting"
+severity = "error"
+applies_to = ["app", "commands", "core", "ipc", "platform", "build", "test"]
+version = "1.0.0"
+priority = "high"
+related_rules = ["constants-placement", "primitive-wrapping"]
+
+[rule]
+name = "No magic numbers and no inline strings"
+description = """
+Every number that carries meaning and every string a caller, a log or the UI can see is a named
+constant with one home. The homes are ipc/ for command names, EVENT_NAME, event names and
+DESKTOP_IPC_VERSION; core/adapter.rs for EXPECTED_ABI_VERSION and COMMAND_TIMEOUT_MS; platform/ for
+the OS names, keyring service/account, log caps and folder names; shared-logging-domain for LogField;
+and Tauri.toml for the product name and CSP. A literal repeated twice is a constant that has not
+been declared yet.
+"""
+
+[cross_cutting]
+must_read = [
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/contracts/shared-vocabularies.toml",
+  ".code-generation-config/stack/_cross_target/design-rules/naming/naming-translation.toml",
+]
+
+[constant_kinds]
+command_names = "one pub const per command in ipc/commands.rs; the UI reads the same name from its generated parser"
+event_names = "EVENT_NAME and one pub const per event in ipc/events.rs; the string is never written at an emit site"
+ipc_version = "DESKTOP_IPC_VERSION: u32 = 1 in ipc/version.rs; the envelope and the UI read it"
+envelope_keys = "Envelope<T> in ipc/commands.rs defines the v and data wire fields once; no second envelope struct or hand-built JSON map spells them"
+abi_version = "EXPECTED_ABI_VERSION in core/adapter.rs, compared with {c_prefix}_abi_version() and with {C_PREFIX}_ABI_VERSION by check-header"
+timeouts = "COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25) in core/adapter.rs; CALLBACK_TIMEOUT_MS (5 000 ms) is owned by shared-api-domain / c-abi-contract.toml and never re-declared in the shell"
+queue_caps = "EVENT_QUEUE_CAPACITY in core/events.rs; LOG_MAX_FILES and LOG_MAX_BYTES in platform/logging.rs"
+log_fields = "the allow-listed LogField names in shared-logging-domain (re-exported via shared-logging-application), never a string at the call site"
+error_codes = "a registry code is read from the shared registry or {c_prefix}_last_error_detail; the shell never defines an ERR_* string"
+window_and_tray = "MAIN_WINDOW_LABEL, TRAY_ID and the four tray item ids in app/window.rs and app/tray.rs"
+paths_and_names = "the keyring service and account, the app folder names and the mutex/socket names in platform/"
+config_values = "productName, identifier and frontendDist live in Tauri.toml; code reads them from the config, never respells them"
+
+[naming]
+command = "SCREAMING_SNAKE in Rust, the lower snake string in the IPC contract: LIST_LOANS = \"list_loans\""
+event = "EVENT_OPERATION_COMPLETED = \"operation-completed\""
+timeout = "{NAME}_MS or {NAME}_S, with the unit in the name"
+cap = "{NAME}_CAPACITY, {NAME}_MAX_BYTES, {NAME}_MAX_FILES"
+path = "a lower snake constant ending in _DIR or _FILE; the value is built from Paths, not a literal"
+error = "a registry code is upper snake and lives in contracts/; the shell's four codes live in ipc/errors.rs"
+label = "MAIN_WINDOW_LABEL, TRAY_ID, TRAY_ITEM_SHOW, TRAY_ITEM_HIDE, TRAY_ITEM_SETTINGS, TRAY_ITEM_QUIT"
+no_magic = "a numeric literal that is not 0, 1, a slice index or a test vector is a violation"
+
+[scan]
+command = "grep -rn '\"[a-z-]*\"' src-tauri/src crates/shell --include='*.rs' and compare each string with the constant table"
+number = "grep -rnE '[^A-Za-z0-9_]([2-9]|[1-9][0-9]+)[^A-Za-z0-9_]' src-tauri/src crates/shell --include='*.rs'; a hit is a candidate, not automatically a failure"
+repeat = "a string or number written twice in one file is a constant that is missing"
+tauri_conf = "a path, a permission name or a window label written in a .rs file is a finding; read it from the config or the constant"
+ipc = "the UI and the Rust share the command and event names; a drift fails check-ipc"
+
+[exceptions]
+allowed = [
+  "0 and 1 in an index, a count, a boolean test and an Option check",
+  "a loop idiom, a slice bound and a range endpoint derived from len()",
+  "a test vector: the literal is the data under test",
+  "a format string's punctuation, never its field names",
+  "a tracing message's static text at the one log site, with the fields beside it",
+  "a serde attribute's rename string when it is the wire name and no constant can be used",
+]
+never = "a timeout, a queue cap, a file size, a key length, a status number, a command name, an event name or a log field written in a body"
+
+[enforcement]
+clippy = "cargo clippy --workspace --all-targets -- -D warnings; the workspace enables the magic-number lint where it applies"
+xtask = "cargo xtask check-ipc and check-header compare the shared names and the ABI version; a drift fails"
+review = "a constant added in a second home is the finding; one home, one definition"
+
+[quick_check]
+question = "Is that number or string a named constant with one home?"
+check = """
+✅ every command and event name is a pub const and the UI reads the same value
+✅ DESKTOP_IPC_VERSION, EXPECTED_ABI_VERSION, COMMAND_TIMEOUT_MS and the queue and log caps are constants
+✅ every path, keyring name and window label is a constant fed from Paths or Tauri.toml
+✅ the literal is 0, 1, a loop idiom, a test vector or a static log message
+❌ a command or event name repeated at an emit site
+❌ a magic number in a timeout, a cap, a key length or a comparison
+❌ a registry code or an ABI constant defined in the shell
+❌ a path string or a window label written in a .rs file
+"""
+
+# ============================================================
+# WHERE A CONSTANT LIVES
+# ============================================================
+# One home per kind. A value that fits two rows is named once in the narrower row and imported.
+
+[constant_locations]
+ipc_command = "crates/shell/presentation/src/ipc/commands.rs — one pub const per command; the UI reads the same list from its parser"
+ipc_event = "crates/shell/presentation/src/ipc/events.rs — EVENT_NAME and one pub const per event name"
+ipc_version = "crates/shell/presentation/src/ipc/version.rs — DESKTOP_IPC_VERSION and HelloPayload (Envelope<T> lives in ipc/commands.rs)"
+ipc_error = "crates/shell/presentation/src/ipc/errors.rs — ErrorPayload, detail and is_desktop_code; the five detail keys are DetailKey in commands/error.rs"
+adapter = "crates/shell/infrastructure/src/core/adapter.rs — EXPECTED_ABI_VERSION and COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25)"
+pump = "crates/shell/infrastructure/src/core/events.rs — EVENT_QUEUE_CAPACITY"
+keyring = "crates/shell/infrastructure/src/platform/keyring.rs — KEYRING_SERVICE and KEYRING_ACCOUNT; the key length is 32 from the contract"
+paths = "crates/shell/infrastructure/src/platform/paths.rs — APP_DIR_NAME, LOG_DIR_NAME, CACHE_DIR_NAME and CONFIG_DIR_NAME"
+instance = "crates/shell/infrastructure/src/platform/single_instance.rs — MUTEX_NAME, PIPE_NAME, LOCK_FILE_NAME and SOCKET_NAME"
+startup = "crates/shell/infrastructure/src/platform/startup.rs — AUTOSTART_FILE_NAME, WINDOWS_STARTUP_SHORTCUT_NAME and STARTUP_TASK_ID"
+logging = "crates/shell/infrastructure/src/platform/logging.rs — LOG_MAX_FILES, LOG_MAX_BYTES and LOG_FILE_NAME; LogField lives in shared-logging-domain"
+window = "src-tauri/src/app/window.rs — MAIN_WINDOW_LABEL and the default window size"
+tray = "src-tauri/src/app/tray.rs — TRAY_ID and the four item ids"
+config = "src-tauri/Tauri.toml — productName, identifier, frontendDist, the window title and the CSP; code reads it"
+abi = "c/include/{project}_core.h — {C_PREFIX}_ABI_VERSION and the status and vocabulary values; the shell reads them, never defines them"
+registry = "contracts/ — the ERR_* registry; the shell keeps the code string the core returned"
+
+# ============================================================
+# FORBIDDEN, IN CODE
+# ============================================================
+
+[forbidden]
+magic_number = '''
+// ❌ a timeout, a cap or a key length written in a body
+let _ = timeout(Duration::from_secs(30), future).await;
+let key = [0u8; 32];
+
+// ✅ the one constant, with its unit in the name
+let _ = timeout(COMMAND_TIMEOUT_MS, future).await;
+let key = platform::keyring::read_or_generate(store, paths)?;
+'''
+
+command_name = '''
+// ❌ the same command name at the handler and in the UI parser
+#[shared_tauri_presentation::tauri::command(root = "shared_tauri_presentation::tauri")]
+pub async fn list_loans() {}
+
+// Web UI:
+invoke("list_loans", { request });
+
+// ✅ the constant is the one spelling, nested under the Rust `request` parameter name
+invoke(COMMANDS.listLoans, { request });
+'''
+
+event_name = '''
+// ❌ a string at the emit site, or emitting on a variant name instead of EVENT_NAME
+app.emit("operation-completed", Envelope { v, data })?;
+
+// ✅ emit on the single typed EVENT_NAME channel with an enveloped Event variant
+app.emit(
+    ipc::events::EVENT_NAME,
+    ipc::events::Event::operation_completed(id, outcome).envelope(),
+)?;
+'''
+
+path = '''
+// ❌ a path built from a literal
+let log = format!("{}/logs/app.log", std::env::var("LOCALAPPDATA")?);
+
+// ✅ Paths owns the directory, logging owns the file name
+let log = paths.log_dir().join(LOG_FILE_NAME);
+'''
+
+status = '''
+// ❌ a bare status number or a local status name
+if status == 4 {
+    return Err(CoreError::unavailable());
+}
+const STATUS_UNSUPPORTED: i32 = 10;
+
+// ✅ the contract's name, rendered by the header
+if status == {C_PREFIX}_STATUS_UNAVAILABLE {
+    return Err(CoreError::unavailable());
+}
+'''
+
+# ============================================================
+# WORKED EXAMPLE
+# ============================================================
+
+[worked_example]
+problem = '''
+A command needs its name, its completion event and its timeout. Three literals would be three
+future drifts.'''
+step_1 = '''
+the name is PLACE_HOLD in ipc/commands.rs and the completion event is EVENT_OPERATION_COMPLETED in
+ipc/events.rs; neither is spelled in a body'''
+step_2 = '''
+the declared PlaceHoldRequest and PlaceHoldResponse carry the loan id and the correlation id, and
+the fixture pair names the same constants'''
+step_3 = '''
+the declared CorePort::place_hold method and the adapter verb run on spawn_blocking and use
+COMMAND_TIMEOUT_MS'''
+step_4 = "the command function and the handler list call the port; the UI parser reads the same constants"
+result = '''
+the command name, the event name and the timeout exist once; check-ipc compares the first two and
+clippy covers the third'''
+code = '''
+// crates/shell/presentation/src/commands/holds.rs
+#[shared_tauri_presentation::tauri::command(root = "shared_tauri_presentation::tauri")]
+pub async fn place_hold(
+    state: shared_tauri_presentation::tauri::State<'_, AppState>,
+    request: PlaceHoldRequest,
+) -> Result<PlaceHoldResponse, IpcError> {
+    request.validate()?;
+    let outcome = state.place_hold(request.into()).await?;
+    Ok(PlaceHoldResponse::from(outcome))
+}
+'''
+
+# ============================================================
+# AGENT INSTRUCTIONS
+# ============================================================
+
+[agent_instructions]
+before_writing_code = """
+1. Name the value. If it has no name, it is not a constant yet; name it in the table above.
+2. Find its home: ipc/, core/, platform/, app/, Tauri.toml or the C header.
+3. If the home already has it, import it. If not, add the one definition there.
+4. Never put a path, a command name, an event name or a timeout in a body.
+5. Run cargo xtask check-ipc and check-header when a command or the ABI version is involved.
+"""
+
+when_reviewing_code = """
+1. grep each string literal and compare it with the table.
+2. grep each numeric literal outside 0, 1 and a test vector.
+3. Check a value repeated twice in one file: it is a missing constant.
+4. Check the config: a productName, identifier or frontendDist in Rust is a finding.
+5. Check the log: a field name outside LogField is a finding.
+"""
+
+[review]
+new_constant = "a new constant is a change to this table and to its owner, with the test that asserts it"
+second_home = "a constant in a second file is the finding, even when the values agree"
+test_vector = "a literal in a test is the data under test; it is not a constant"
+exception = "an exception is one of the six in [exceptions]; a new one changes this rule first"
