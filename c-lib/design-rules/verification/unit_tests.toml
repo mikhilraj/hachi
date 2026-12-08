@@ -69,7 +69,7 @@ status_paths = "every {C_PREFIX}_NATIVE_STATUS_* the unit can return is asserted
 bounds_refusals = "every bounds refusal is asserted: an index at its bound, a length over its limit, a length that contradicts another, a NULL pointer with a positive length"
 overflow = "a checked multiplication or addition that can overflow is driven to OVERFLOW and the test asserts that nothing was written: every state byte and the output sentinels compare equal to their values before the call. An operand that only state reaches, such as the frame index the frame unit advances by one per call, is seeded through the state accessors ([local_notes] reach), never by processing SIZE_MAX frames"
 buffer_too_small = "the two-call protocol is exercised on both calls: call 1 returns BUFFER_TOO_SMALL and the required length, call 2 returns OK and the written length"
-null_rules = "a NULL state, a NULL out span pointer and each non-empty span with NULL ptr (every span of the params on its own, the optional pcm frame included) are asserted to return INVALID_ARGUMENT and to write nothing, each in its own call with every other argument valid, so one check can never answer for another"
+null_rules = "a NULL state, a NULL out span pointer and each non-empty span with NULL ptr (every span of the params on its own, the optional pcm frame included) are asserted to return INVALID_ARGUMENT and to write nothing, each in its own isolated call with every other argument valid, so one check can never answer for another"
 state_lifecycle = "state_init, use, state_reset and use again produce the same result as a fresh init: the test processes at least once before the reset, then compares the reset block byte for byte with a freshly initialised one and processes both, so a reset that does nothing fails"
 
 # ============================================================
@@ -132,7 +132,7 @@ check = """
 ✅ one c/tests/{feature}/test_{unit}.c per unit, one executable with its own main and {C_PREFIX}_TEST_EXIT()
 ✅ the feature's FFI header first, then the harness; no _constants.h, no .c and no sdk path, and the feature's own _internal.h only to seed a state through state_load and state_store
 ✅ every status the unit can return is asserted, INVALID_ARGUMENT and OVERFLOW and BUFFER_TOO_SMALL included
-✅ every bounds refusal asserted, with the out buffer still 0xAA on refusal
+✅ every bounds refusal asserted, with state bytes and the out buffer still matching their pre-call sentinels
 ✅ the two-call protocol asserted on both calls, with the required and written lengths
 ✅ a platform-approximate function uses _ASSERT_NEAR_F32 with a documented absolute tolerance (a relative or ULP budget converted first)
 ✅ main checks the state storage first and returns {C_PREFIX}_TEST_EXIT() before any test when it does not fit
@@ -201,6 +201,7 @@ static bool expect_state_storage_fits(void) {
 
 static void test_protocol_refusals_and_peaks(void) {
     _Alignas(max_align_t) uint8_t state[{C_PREFIX}_TEST_STATE_BYTES];
+    uint8_t state_snapshot[{C_PREFIX}_TEST_STATE_BYTES];
     float output[6];
     uint8_t sentinel[sizeof output];
     {c_prefix}_native_f32_span_t ask = {NULL, 0U};
@@ -215,10 +216,12 @@ static void test_protocol_refusals_and_peaks(void) {
                              {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &ask));
     {C_PREFIX}_ASSERT_EQ_SIZE(2U, ask.len);
 
-    // A span one short answers the same count and writes nothing.
+    // A short span answers the same count, advances no state byte and writes no peak.
+    memcpy(state_snapshot, state, sizeof state_snapshot);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL,
                              {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &out));
     {C_PREFIX}_ASSERT_EQ_SIZE(2U, out.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
     {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
 
     // Call 2 writes the peaks, bit-exact, updating out.len to the written count.
@@ -234,19 +237,38 @@ static void test_protocol_refusals_and_peaks(void) {
                              {c_prefix}_native_{feature}_peaks(state, frame_ramp, 6U, &ask));
     {C_PREFIX}_ASSERT_EQ_SIZE(0U, ask.len);
 
-    // A length over the limit, a NULL pointer with a positive length, and a NULL out span.
+    // Oversized frame_len is refused before the capacity check: state and out->len untouched.
+    memcpy(state_snapshot, state, sizeof state_snapshot);
     memset(output, 0xAA, sizeof output);
     out.len = 6U;
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_native_{feature}_peaks(
                                  state, frame_in, 4096U,   // above the feature's documented max
                                  &out));
-    {C_PREFIX}_ASSERT_EQ_SIZE(6U, out.len);   // refused before the capacity check: len untouched
+    {C_PREFIX}_ASSERT_EQ_SIZE(6U, out.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
+    {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
+
+    // NULL state and NULL out->ptr with len > 0, each in its own isolated call.
+    memset(output, 0xAA, sizeof output);
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
+                             {c_prefix}_native_{feature}_peaks(NULL, frame_in, 6U, &out));
+    {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
+    memcpy(state_snapshot, state, sizeof state_snapshot);
+    out.ptr = NULL;
+    out.len = 3U;
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
+                             {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &out));
+    {C_PREFIX}_ASSERT_EQ_SIZE(3U, out.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
+
+    out.ptr = output;
+    out.len = 6U;
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_native_{feature}_peaks(state, NULL, 1U, &out));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, NULL));
-    {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);   // the refusals wrote nothing
+    {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
 
     {c_prefix}_native_{feature}_state_reset(state);
 }

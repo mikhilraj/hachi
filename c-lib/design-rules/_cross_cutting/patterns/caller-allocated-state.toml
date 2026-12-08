@@ -29,8 +29,10 @@ C never retains a pointer to caller storage after the call returns. The buffer i
 not a struct object: that one unit copies its typed state in and out of it with memcpy and never
 reads it through a struct pointer. A variable-length output
 uses the native two-call sizing protocol: the caller passes a pointer to a typed span with
-`out->ptr = NULL` and `out->len = 0`, receives `BUFFER_TOO_SMALL` and the required length in
-`out->len`, then calls again with a span at least that large. A fixed-length output, whose
+`out->ptr = NULL` and `out->len = 0`; when the required length is greater than zero the function
+returns `BUFFER_TOO_SMALL` and writes the required length to `out->len`, and when the required
+length is zero it returns `OK` with `out->len` left at zero. A second call uses a span at least as
+large as the required length. A fixed-length output, whose
 length the caller computes from its own arguments before the call, is not sized that way: it
 takes a pointer and a capacity, and a capacity below that length is `INVALID_ARGUMENT` before
 any read or write. Neither the state nor the protocol exists in the ABI.
@@ -67,6 +69,7 @@ accessors = "a sibling unit reaches the state through the two accessors the stat
 
 [ownership]
 storage = "Rust owns the aligned buffer; C borrows it for the call and writes only inside state_size() bytes"
+disjoint_buffers = "state, every input span (for example the frame samples) and every writable output span (`out->ptr` through `out->len`) must refer to pairwise disjoint memory: no overlap between the state block, the input bytes and the output bytes for one call. shared-native-infrastructure, the sole Rust caller, satisfies this through Rust's aliasing rules (`&[f32]` input versus a separate `Vec<f32>` output buffer). C unit tests and fuzz harnesses pass disjoint buffers the same way. The two-pass peak count does not rely on `restrict`; disjointness is this documented precondition."
 caller_buffers = "every input span and every output buffer is caller storage; C copies out what it writes and retains no pointer to any of them after the call"
 no_allocation = "no malloc, calloc, realloc, free, alloca or VLA; a size is state_size(), a compile-time constant or a validated length"
 no_retain = "a feature never stores a caller pointer in its state: a state that needs input later copies the values it needs, and the copy is bounded by a constant"
@@ -88,6 +91,7 @@ required_length = "the required length is the same value on both calls and is co
 limits_first = "an input length over its documented limit is INVALID_ARGUMENT before the capacity check, so an invalid length never reaches out->len: the refusal leaves out->len, the bytes at out->ptr and the state as the caller left them, and the test of the limit expects exactly that"
 no_partial = "there is no partial write and no 'written so far' out: the second call either fits or refuses"
 abi = "the public ABI never uses this protocol: a Rust-owned {c_prefix}_buf_t carries variable-length output there (patterns/out-parameter.toml)"
+disjoint_buffers = "for one call, `state`, every input span and every writable output span are pairwise disjoint; tests and harnesses never place the state block, the frame and `out->ptr` in overlapping storage"
 
 # ============================================================
 # QUICK CHECK
@@ -103,7 +107,8 @@ check = """
 ✅ Rust allocates state_size() bytes aligned to state_align(), calls init, resets before reuse and frees after
 ✅ C retains no pointer to caller storage after the call and allocates nothing
 ✅ a variable-length output uses the two-call protocol; a fixed-length output the caller sizes from its own arguments takes a capacity and refuses a short one with INVALID_ARGUMENT
-✅ the two-call protocol returns BUFFER_TOO_SMALL with out->len = required on out->ptr == NULL / out->len == 0
+✅ the two-call protocol: out->ptr == NULL with out->len == 0 returns BUFFER_TOO_SMALL with out->len = required when required > 0, and OK with out->len = 0 when required == 0
+✅ state, input spans and writable output spans are documented as pairwise disjoint for each call
 ✅ the second call writes the values and sets out->len to the written length on OK
 ✅ an out->len that is too small writes the required length and changes nothing
 ✅ out == NULL and out->ptr == NULL with out->len != 0 are INVALID_ARGUMENT
@@ -162,9 +167,10 @@ void {c_prefix}_native_{feature}_state_reset(void *state);
  * @brief Writes the frame's peaks into out, in order; two-call sizing, see the rule.
  *
  * A peak is a sample above both of its neighbours, so how many the frame holds depends on the
- * sample values and the caller cannot size out before the call. frame_len is at most
- * {C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES; a longer frame is refused with INVALID_ARGUMENT
- * before the sizing check and leaves out->len untouched.
+ * sample values and the caller cannot size out before the call. The caller must keep state,
+ * frame and out->ptr in pairwise disjoint memory for the call (Rust tests and the C harness pass
+ * disjoint buffers). frame_len is at most {C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES; a longer
+ * frame is refused with INVALID_ARGUMENT before the sizing check and leaves out->len untouched.
  */
 {C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_peaks(
     void *state, const float *frame, size_t frame_len,
@@ -249,7 +255,8 @@ static bool {c_prefix}_native_{feature}_is_peak(const float *frame, size_t frame
         return {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL;
     }
 
-    // The capacity is proven above, so the write starts here; the state advances only now.
+    // Disjoint buffers precondition: state, frame and out->ptr do not overlap; the write begins
+    // only after the capacity check, and the state advances only on this success path.
     for (size_t i = 0U; i < frame_len; ++i) {
         if ({c_prefix}_native_{feature}_is_peak(frame, frame_len, i)) {
             // Bounds: written counts the peaks before i, fewer than required <= out->len.
@@ -265,7 +272,8 @@ static bool {c_prefix}_native_{feature}_is_peak(const float *frame, size_t frame
     return {C_PREFIX}_NATIVE_STATUS_OK;
 }
 
-/* ✅ Rust owns the storage (shared-native-infrastructure, the only caller):
+/* ✅ Rust owns the storage (shared-native-infrastructure, the only caller). Input and output are
+ * disjoint: frame is &[f32] and peaks writes into a separate Vec<f32> after the sizing call.
  *   let layout = Layout::from_size_align(state_size(), state_align())?;
  *   let state = unsafe { alloc(layout) };
  *   state_init(state.cast());
