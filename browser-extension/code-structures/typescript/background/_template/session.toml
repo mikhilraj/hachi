@@ -13,8 +13,8 @@ category = "session"
 layer = "background"
 description = '''
 One session file: the sessionStore adapter over storage.session, or the sign-in, verify and
-sign-out flow that uses it. It reads and writes the bearer and the reconcile cursor
-and never returns the token to another context.
+sign-out flow that uses it. It reads and writes the bearer, the persisted expiry marker and the
+reconcile cursor and never returns the token to another context.
 '''
 typescript_type = "session store module"
 file_pattern = "sessionStore.ts, reconcileCursorStore.ts, sessionLifecycle.ts, {name}Session.ts"
@@ -57,27 +57,30 @@ import type { SessionStatusResponse } from "../../shared/protocol/types";
 /**
  * Purpose:
  * The background's one token adapter and the sole importer of shared/storage/sessionArea.ts. It
- * reads and writes the bearer, the local expiry bound and the reconcile cursor in storage.session,
- * and on sign-out clears storage.session, drops the redactor placeholder map across Chromium
+ * reads and writes the bearer, the local expiry bound, the persisted expiry marker and the
+ * reconcile cursor in storage.session, and on sign-out clears storage.session, drops the redactor
+ * placeholder map across Chromium
  * offscreen and Firefox/Safari background hosts and clears all three named alarms.
  *
  * Parameters:
- * None - the methods take only the value they store.
+ * setExpired takes whether teardown followed expiry; every other write takes only its stored value.
  *
  * Returns:
- * The stored value or undefined for a read; nothing for a write or clear.
+ * The stored value or undefined for a read; getExpired returns true only for a persisted expiry;
+ * nothing for a write or clear.
  *
  * Errors:
  * `STORAGE_UNAVAILABLE` from the adapter; a missing token or expiry is undefined, never a throw;
  * clear rejects with an AggregateError of every failed cleanup after all of them settle.
  *
  * Side Effects:
- * setToken stores the bearer and setExpiresAtMs stores the local deadline. clear starts all five
- * cleanups at once (the session area, the redactor map via dropRedactorMap and the three named
- * alarms), lets every one settle and then rejects with one AggregateError naming each failure, so
- * a redactor error never skips an alarm clear. Writes are confined to storage.session; after a
- * sign-out the next successful verify awaits ensureScheduledAlarms, which recreates the cleared
- * capture-reconcile and opted-in due-date alarms before signedIn is returned.
+ * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
+ * expiry reason across worker wakes. clear starts all five cleanups at once (the session area, the
+ * redactor map via dropRedactorMap and the three named alarms), lets every one settle and then
+ * rejects with one AggregateError naming each failure, so a redactor error never skips an alarm
+ * clear. Explicit sign-out therefore clears the expiry marker too. Writes are confined to
+ * storage.session; after a sign-out the next successful verify awaits ensureScheduledAlarms, which
+ * recreates the cleared capture-reconcile and opted-in due-date alarms before signedIn is returned.
  *
  * Type Parameters:
  * None
@@ -118,6 +121,14 @@ export const sessionStore = {
     await sessionArea.set(storageKeys.SESSION_EXPIRES_AT_MS, expiresAtMs);
   },
 
+  async getExpired(): Promise<boolean> {
+    return (await sessionArea.get<boolean>(storageKeys.SESSION_EXPIRED)) === true;
+  },
+
+  async setExpired(expired: boolean): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_EXPIRED, expired);
+  },
+
   async getReconcileCursor(): Promise<string | undefined> {
     return sessionArea.get<string>(storageKeys.SESSION_RECONCILE_CURSOR);
   },
@@ -153,6 +164,9 @@ export const sessionStore = {
  * - `member`: the display-safe member summary when signed in, carrying only the opaque userId
  *
  * Invariants:
+ * routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits
+ * sessionStore.getExpired(): true returns `{ kind: "signedOut", reason: "expired" }`, while false
+ * returns `{ kind: "signedOut" }`. Explicit sign-out clears the marker and startSession resets it.
  * The signed-in member summary contains only the opaque userId. No variant carries a name,
  * bearer token or storage key.
  *
@@ -276,12 +290,12 @@ cross_target = [
 output_example = '''
 /*
 # Background Session Store
-Declares the background's one store for the token, the local expiry and the reconcile cursor. The
-bearer lives in storage.session; setToken stores it and clear drops the redactor map as well. The
-store never returns the token to the router. Its clear runs the full sign-out teardown, the session
-area, the redactor map and all three named alarms, and reports every failure together.
+Declares the background's one store for the token, local expiry, expiry marker and reconcile cursor.
+The bearer lives in storage.session; setToken stores it and clear drops the redactor map as well.
+The store never returns the token to the router. Its clear runs the full sign-out teardown, the
+session area, the redactor map and all three named alarms, and reports every failure together.
 ## Provides
-- `sessionStore`: the one token, deadline and cursor adapter over the storage.session area
+- `sessionStore`: the one token, deadline, expiry marker and cursor adapter over storage.session
 - `SessionState`: the signed-in or signed-out value the router returns for session.status
 - `sessionStore.setToken`: the verify step that stores the bearer through the live Session only
 ## Architecture Layer: background
@@ -314,27 +328,30 @@ import type { SessionStatusResponse } from "../../shared/protocol/types";
 /**
  * Purpose:
  * The background's one token adapter and the sole importer of shared/storage/sessionArea.ts. It
- * reads and writes the bearer, the local expiry bound and the reconcile cursor in storage.session,
- * and on sign-out clears storage.session, drops the redactor placeholder map across Chromium
+ * reads and writes the bearer, the local expiry bound, the persisted expiry marker and the
+ * reconcile cursor in storage.session, and on sign-out clears storage.session, drops the redactor
+ * placeholder map across Chromium
  * offscreen and Firefox/Safari background hosts and clears all three named alarms.
  *
  * Parameters:
- * None - the methods take only the value they store.
+ * setExpired takes whether teardown followed expiry; every other write takes only its stored value.
  *
  * Returns:
- * The stored value or undefined for a read; nothing for a write or clear.
+ * The stored value or undefined for a read; getExpired returns true only for a persisted expiry;
+ * nothing for a write or clear.
  *
  * Errors:
  * `STORAGE_UNAVAILABLE` from the adapter; a missing token or expiry is undefined, never a throw;
  * clear rejects with an AggregateError of every failed cleanup after all of them settle.
  *
  * Side Effects:
- * setToken stores the bearer and setExpiresAtMs stores the local deadline. clear starts all five
- * cleanups at once (the session area, the redactor map via dropRedactorMap and the three named
- * alarms), lets every one settle and then rejects with one AggregateError naming each failure, so
- * a redactor error never skips an alarm clear. Writes are confined to storage.session; after a
- * sign-out the next successful verify awaits ensureScheduledAlarms, which recreates the cleared
- * capture-reconcile and opted-in due-date alarms before signedIn is returned.
+ * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
+ * expiry reason across worker wakes. clear starts all five cleanups at once (the session area, the
+ * redactor map via dropRedactorMap and the three named alarms), lets every one settle and then
+ * rejects with one AggregateError naming each failure, so a redactor error never skips an alarm
+ * clear. Explicit sign-out therefore clears the expiry marker too. Writes are confined to
+ * storage.session; after a sign-out the next successful verify awaits ensureScheduledAlarms, which
+ * recreates the cleared capture-reconcile and opted-in due-date alarms before signedIn is returned.
  *
  * Type Parameters:
  * None
@@ -375,6 +392,14 @@ export const sessionStore = {
     await sessionArea.set(storageKeys.SESSION_EXPIRES_AT_MS, expiresAtMs);
   },
 
+  async getExpired(): Promise<boolean> {
+    return (await sessionArea.get<boolean>(storageKeys.SESSION_EXPIRED)) === true;
+  },
+
+  async setExpired(expired: boolean): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_EXPIRED, expired);
+  },
+
   async getReconcileCursor(): Promise<string | undefined> {
     return sessionArea.get<string>(storageKeys.SESSION_RECONCILE_CURSOR);
   },
@@ -410,6 +435,9 @@ export const sessionStore = {
  * - `member`: the display-safe member summary when signed in, carrying only the opaque userId
  *
  * Invariants:
+ * routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits
+ * sessionStore.getExpired(): true returns `{ kind: "signedOut", reason: "expired" }`, while false
+ * returns `{ kind: "signedOut" }`. Explicit sign-out clears the marker and startSession resets it.
  * The signed-in member summary contains only the opaque userId. No variant carries a name,
  * bearer token or storage key.
  *

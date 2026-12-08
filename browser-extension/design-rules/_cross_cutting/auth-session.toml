@@ -60,14 +60,14 @@ identity_api = "the identity API is never used; Safari has none"
 [token]
 store = "storage.session, written by the background only"
 access_level = "TRUSTED_CONTEXTS where setAccessLevel exists (Chrome 102+, Safari 17.1+); Firefox has none, so the adapter is not exposed and the router never returns the token"
-transport = "background/api/backgroundSession.ts owns the one live Session and ApiClient per wake: the Session's SessionTokenStore is backed by sessionStore's storage.session values and restores the bearer before the first call (RE-2), and verifyLogin, sign-out, the expiry gate and every request use that same Session, so a sign-in authorizes the next request at once; startSession, signOut, discardExpiredSession and a 401's teardown run one at a time in call order, a 401's teardown is skipped once a later transition replaced the session generation that answered it, a failure after setToken clears the live Session before it is rethrown, and a restored bearer without its persisted deadline is cleared"
+transport = "background/api/backgroundSession.ts owns the one live Session and ApiClient per wake: the Session's SessionTokenStore is backed by sessionStore's storage.session values and restores the bearer before the first call (RE-2), and verifySession, sign-out, the expiry gate and every request use that same Session, so a sign-in authorizes the next request at once; startSession, signOut, discardExpiredSession and a 401's teardown run one at a time in call order, a 401's teardown is skipped once a later transition replaced the session generation that answered it, a failure after setToken clears the live Session before it is rethrown, and a restored bearer without its persisted deadline is expired; every expiry path persists SESSION_EXPIRED after teardown, while startSession resets it and explicit signOut clears it"
 fetch = "credentials: 'omit'; Authorization: Bearer; the token never appears in a URL, a log or a store listing"
 lifetime = "until sign-out or a browser restart; after browser restart, the member must sign in again"
 x_device_id = "a separate per-install X-Device-Id from storage.local, never derived from the member or the page"
 
 [expiry]
-proactive = "a successful verify persists the local deadline (SESSION_LIFETIME_MS after sign-in) through setExpiresAtMs before the bearer, then schedules the one-shot session-expiry alarm at it; the router and every startup check that deadline before session-dependent work, so a cold wake past it signs out first; the wire carries no token expiry"
-reactive = "a 401 on a wire call queues the session clear behind earlier transitions through backgroundSession, and the router reply waits for it, so the popup shows the sign-in screen and never a stale signed-in state"
+proactive = "a successful verify clears any prior SESSION_EXPIRED marker, persists the local deadline (SESSION_LIFETIME_MS after sign-in) through setExpiresAtMs before the bearer, then schedules the one-shot session-expiry alarm at it; the router and every startup check that deadline before session-dependent work, so a cold wake past it expires the session and persists SESSION_EXPIRED; the wire carries no token expiry"
+reactive = "a 401 on a wire call queues the session clear behind earlier transitions through backgroundSession and persists SESSION_EXPIRED after teardown; the router reply waits for it, and routeSessionStatus reads getExpired() when no token remains, so the popup shows the expired sign-in screen and never a stale signed-in state"
 426 = "a 426 renders the update-required state; it does not retry the call"
 retry = "a 401 is not retried; a 429 waits Retry-After and retries the same logical operation with the same Idempotency-Key"
 
@@ -75,7 +75,7 @@ retry = "a 401 is not retried; a 429 waits Retry-After and retries the same logi
 steps = ["backgroundSession.signOut() clears the live Session, whose token store runs the teardown", "storage.session.clear()", "drop the redactor placeholder map via browser-agnostic dropRedactorMap() (Chromium offscreen + Firefox/Safari background RedactorClient teardown)", "clear all three named alarms (captureReconcile, dueDate, sessionExpiry) and abort in-flight requests", "keep the DeviceId unless the user chooses 'forget this device'"]
 independent = "the storage clear, the map drop and the three alarm clears start together and all settle before one AggregateError reports every failure, so a redactor error never leaves an alarm scheduled"
 forget = "'forget this device' mints a new DeviceId at the next sign-in"
-no_residual = "no token or cursor remains after sign-out"
+no_residual = "no token, expiry marker or cursor remains after explicit sign-out, so session.status returns signedOut without an expired reason"
 
 [enforcement]
 test = "a session test asserts the wrong-code path, the session lifetime, the 401 clear and the sign-out steps"
@@ -102,18 +102,20 @@ check = """
 
 [example]
 code = '''
-// src/background/session/verifyLogin.ts: routeSessionVerify passes backgroundSession, the one
+// src/background/session/verifySession.ts: routeSessionVerify passes backgroundSession, the one
 // live Session owner that also authorizes every request, signs out and discards an expired session.
-export async function verifyLogin(
+export async function verifySession(
   owner: BackgroundSession,
   phoneNumber: string,
   otp: string,
 ): Promise<SessionState> {
+  const correlationId = crypto.randomUUID();
   try {
     const apiClient = await owner.apiClient();
     const result = await apiClient.request<SessionResponse>({
       path: PATH_SESSION_VERIFY,
       method: "POST",
+      correlationId,
       body: { phone_number: phoneNumber, otp } satisfies VerifyOtpRequest,
     });
     await owner.startSession(result.device_token);
@@ -127,7 +129,9 @@ export async function verifyLogin(
     if (isApiError(error) && error.code === "UNAUTHENTICATED") {
       return { kind: "signedOut" };
     }
-    throw error;
+    const extensionError = toExtensionError(error, correlationId);
+    logExtensionError(extensionError);
+    throw extensionError;
   }
 }
 '''
