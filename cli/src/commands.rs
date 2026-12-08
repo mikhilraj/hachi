@@ -54,7 +54,7 @@ pub fn cmd_init(
     // This early check only avoids a needless fetch; it is repeated under the init lock below.
     if fs::symlink_metadata(&repo_root).is_ok() {
         let repo = Dir::open(&repo_root)?;
-        if manifest_in(&repo)?.is_some() && !force {
+        if manifest_exists_for_init(&repo, force)? && !force {
             return Err(HachiError::AlreadyExists(format!(
                 "{} already exists (pass --force to overwrite)",
                 manifest_shown.display()
@@ -134,7 +134,7 @@ pub fn cmd_init(
     // (for example of two versions) would otherwise both pass the manifest check and mix their
     // templates under one pin. The check is repeated under the lock.
     let _init_lock = lock_init_destination(&repo, &repo_root)?;
-    if manifest_in(&repo)?.is_some() && !force {
+    if manifest_exists_for_init(&repo, force)? && !force {
         return Err(HachiError::AlreadyExists(format!(
             "{} already exists (another `hachi init` published it first; pass --force to overwrite)",
             manifest_shown.display()
@@ -193,6 +193,29 @@ fn manifest_in(repo: &Dir) -> Result<Option<HachiPin>> {
     match repo.open_dir(CONFIG_DIR_NAME)? {
         Some(config) => read_manifest_at(&config, MANIFEST_FILE_NAME),
         None => Ok(None),
+    }
+}
+
+/// Check an existing init destination, parsing it only when its contents must be preserved.
+fn manifest_exists_for_init(repo: &Dir, force: bool) -> Result<bool> {
+    if !force {
+        return Ok(manifest_in(repo)?.is_some());
+    }
+    let Some(config) = repo.open_dir(CONFIG_DIR_NAME)? else {
+        return Ok(false);
+    };
+    let path = config.path().join(MANIFEST_FILE_NAME);
+    match config.kind(MANIFEST_FILE_NAME)? {
+        None => Ok(false),
+        Some(EntryKind::File) => Ok(true),
+        Some(EntryKind::Symlink) => Err(HachiError::PathEscape(format!(
+            "refusing to overwrite symlinked manifest '{}'",
+            path.display()
+        ))),
+        Some(EntryKind::Dir | EntryKind::Other) => Err(HachiError::InvalidManifest(format!(
+            "{} exists but is not a regular file",
+            path.display()
+        ))),
     }
 }
 

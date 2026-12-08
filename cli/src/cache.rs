@@ -539,6 +539,25 @@ pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> 
     )))
 }
 
+/// Remove staging and backup entries left by an interrupted fetch of this cache key.
+///
+/// The caller holds the key's exclusive lock. Unrelated keys are untouched, and removal never
+/// follows a symlink found at or below a stale entry.
+fn remove_stale_staging_entries(staging_root: &Path, key: &str) -> Result<()> {
+    let stage_prefix = format!("{key}-");
+    let backup_prefix = format!("old-{key}-");
+    for entry in fs::read_dir(staging_root).map_err(|e| HachiError::io(staging_root, e))? {
+        let entry = entry.map_err(|e| HachiError::io(staging_root, e))?;
+        let stale = entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with(&stage_prefix) || name.starts_with(&backup_prefix)
+        });
+        if stale {
+            remove_read_only_tree(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Fetch and export `pin` into a new staging directory, verify it, and publish it as the entry.
 ///
 /// Runs under the entry's exclusive lock. `legacy_digest` is the digest an earlier release's entry
@@ -553,6 +572,7 @@ fn publish_entry(
 ) -> Result<()> {
     let staging_root = base.join(".staging");
     ensure_non_symlink_dir(&staging_root)?;
+    remove_stale_staging_entries(&staging_root, key)?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1065,7 +1085,7 @@ fn clone_branch_or_tag(
         return Err(HachiError::Git(format!(
             "could not fetch '{version}' from '{}' as a branch or tag (a version is a tag, a branch or a full 40- or 64-digit commit ID; abbreviated commit IDs are not accepted): {}",
             redact_repo_url(repo),
-            String::from_utf8_lossy(&out.stderr).trim()
+            redact_git_diagnostic(String::from_utf8_lossy(&out.stderr).trim(), repo)
         )));
     }
     Ok(())
@@ -1084,8 +1104,18 @@ fn fetch_commit(repo: &str, commit: &str, fetch_dir: &Path, timeout: Duration) -
     } else {
         "--object-format=sha1"
     };
-    run_git(fetch_dir, &["init", "--quiet", object_format], timeout)?;
-    run_git(fetch_dir, &["remote", "add", "--", "origin", repo], timeout)?;
+    run_git(
+        fetch_dir,
+        repo,
+        &["init", "--quiet", object_format],
+        timeout,
+    )?;
+    run_git(
+        fetch_dir,
+        repo,
+        &["remote", "add", "--", "origin", repo],
+        timeout,
+    )?;
 
     // Try a direct shallow fetch of the commit first; fall back to fetching every branch and tag
     // for servers (and local file:// repos) that refuse unadvertised object fetches.
@@ -1107,6 +1137,7 @@ fn fetch_commit(repo: &str, commit: &str, fetch_dir: &Path, timeout: Duration) -
 
     run_git(
         fetch_dir,
+        repo,
         &["fetch", "--quiet", "--tags", "origin"],
         timeout,
     )?;
@@ -1538,27 +1569,59 @@ fn collision(rel: &str) -> HachiError {
     ))
 }
 
-fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<()> {
+fn run_git(dir: &Path, repo: &str, args: &[&str], timeout: Duration) -> Result<()> {
+    let shown_args = redact_git_diagnostic(&args.join(" "), repo);
     let mut cmd = git_base_command();
     cmd.current_dir(dir).args(args);
     let out = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::Git(format!("failed to spawn git {}: {e}", args.join(" "))))?;
+        .map_err(|e| HachiError::Git(format!("failed to spawn git {shown_args}: {e}")))?;
     if out.timed_out {
         return Err(HachiError::Git(format!(
-            "git {} timed out after {}s",
-            args.join(" "),
+            "git {shown_args} timed out after {}s",
             timeout.as_secs()
         )));
     }
     if !out.status.success() {
         return Err(HachiError::Git(format!(
-            "git {} exited with {}: {}",
-            args.join(" "),
+            "git {shown_args} exited with {}: {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            redact_git_diagnostic(String::from_utf8_lossy(&out.stderr).trim(), repo)
         )));
     }
     Ok(())
+}
+
+fn redact_git_diagnostic(diagnostic: &str, repo: &str) -> String {
+    let masked = redact_repo_url(repo);
+    let mut out = diagnostic.replace(repo, &masked);
+    if let Some(rest) = repo.strip_prefix("file://") {
+        let masked_rest = masked.strip_prefix("file://").unwrap_or(&masked);
+        out = out.replace(rest, masked_rest);
+        if let Some(local_path) = rest
+            .strip_prefix("localhost")
+            .filter(|p| p.starts_with('/'))
+        {
+            let masked_local = masked_rest.strip_prefix("localhost").unwrap_or(masked_rest);
+            out = out.replace(local_path, masked_local);
+        }
+    } else if let Some((userinfo, host)) = repo
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .and_then(|authority| authority.split_once('@'))
+        .filter(|(userinfo, _)| !userinfo.is_empty())
+    {
+        out = out.replace(&format!("{userinfo}@{host}"), &format!("<redacted>@{host}"));
+        if let Some((bare_host, _)) = host
+            .rsplit_once(':')
+            .filter(|(h, _)| !h.contains(']') || h.ends_with(']'))
+        {
+            out = out.replace(
+                &format!("{userinfo}@{bare_host}"),
+                &format!("<redacted>@{bare_host}"),
+            );
+        }
+    }
+    out
 }
 
 /// Remove the fetched repository from the stage and confirm the stage holds only the export.
@@ -1681,9 +1744,7 @@ fn collect_paths_for_chmod(
 /// attribute). A symlink is left alone, never followed.
 fn strip_write_bits(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    {
-        change_mode(path, |mode, _| mode & !0o222)
-    }
+    change_mode(path, |mode, _| mode & !0o222)?;
     #[cfg(not(unix))]
     {
         let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
@@ -1692,8 +1753,31 @@ fn strip_write_bits(path: &Path) -> Result<()> {
         }
         let mut perms = meta.permissions();
         perms.set_readonly(true);
-        fs::set_permissions(path, perms).map_err(|e| HachiError::io(path, e))
+        fs::set_permissions(path, perms).map_err(|e| HachiError::io(path, e))?;
     }
+
+    let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    require_read_only(path, &meta.permissions())
+}
+
+fn require_read_only(path: &Path, permissions: &fs::Permissions) -> Result<()> {
+    #[cfg(unix)]
+    let read_only = {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.mode() & 0o222 == 0
+    };
+    #[cfg(not(unix))]
+    let read_only = permissions.readonly();
+    if read_only {
+        return Ok(());
+    }
+    Err(HachiError::StackTree(format!(
+        "cannot make cache path '{}' read-only: its file system does not enforce permission bits (for example FAT/exFAT); move HACHI_CACHE_DIR to a file system that supports read-only permissions",
+        path.display()
+    )))
 }
 
 /// Give the owner write permission on the file or directory at `path` (search permission too on
@@ -2481,5 +2565,71 @@ mod tests {
             let err = utf8_component(OsStr::from_bytes(raw), within).expect_err("refused");
             assert!(err.to_string().contains("non-UTF-8"), "unexpected: {err}");
         }
+    }
+
+    #[test]
+    fn git_diagnostics_mask_repository_urls_in_arguments_and_stderr() {
+        for (url, masked, secrets) in [
+            (
+                "ssh://deploy-user@example.invalid/team/hachi.git",
+                "ssh://<redacted>@example.invalid/team/hachi.git",
+                &["deploy-user"][..],
+            ),
+            (
+                "file:///srv/releases/hachi.git?sig=TOKEN123#frag456",
+                "file:///srv/releases/hachi.git?<redacted>",
+                &["TOKEN123", "frag456"][..],
+            ),
+        ] {
+            let diagnostic = format!("git remote add -- origin {url}: fatal: '{url}' failed");
+            let shown = redact_git_diagnostic(&diagnostic, url);
+            assert!(shown.contains(masked), "{shown}");
+            assert!(!shown.contains(url), "{shown}");
+            for secret in secrets {
+                assert!(!shown.contains(secret), "{shown}");
+            }
+        }
+
+        let file_stderr = redact_git_diagnostic(
+            "fatal: '/srv/releases/hachi.git?sig=TOKEN123#frag456' does not appear to be a git repository",
+            "file:///srv/releases/hachi.git?sig=TOKEN123#frag456",
+        );
+        assert!(
+            file_stderr.contains("/srv/releases/hachi.git?<redacted>"),
+            "{file_stderr}"
+        );
+        assert!(!file_stderr.contains("TOKEN123"), "{file_stderr}");
+        assert!(!file_stderr.contains("frag456"), "{file_stderr}");
+
+        let ssh_stderr = redact_git_diagnostic(
+            "deploy-user@example.invalid: Permission denied",
+            "ssh://deploy-user@example.invalid:2222/team/hachi.git",
+        );
+        assert!(
+            ssh_stderr.contains("<redacted>@example.invalid"),
+            "{ssh_stderr}"
+        );
+        assert!(!ssh_stderr.contains("deploy-user"), "{ssh_stderr}");
+    }
+
+    #[test]
+    fn publication_refuses_permissions_that_remain_writable() {
+        let root = scratch("unsupported-permissions");
+        let file = root.join("stack.toml");
+        write(&file, "x = 1\n");
+        let permissions = fs::metadata(&file).expect("stat").permissions();
+        let err = require_read_only(&file, &permissions).expect_err("still writable");
+        let text = err.to_string();
+        assert!(
+            text.contains("file system")
+                && text.contains("permission bits")
+                && text.contains("FAT/exFAT")
+                && text.contains(ENV_CACHE_DIR),
+            "{text}"
+        );
+        strip_write_bits(&file).expect("make read-only");
+        let permissions = fs::metadata(&file).expect("stat").permissions();
+        require_read_only(&file, &permissions).expect("verified read-only");
+        remove_read_only_tree(&root).expect("cleanup");
     }
 }

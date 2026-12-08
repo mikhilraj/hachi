@@ -9,7 +9,8 @@ use crate::dir::{self, Dir, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_named_gate};
 use crate::pin::{
-    ResolutionMode, ResolvedStack, discover_repo_root, read_text_capped, stack_version_in_md,
+    ResolutionMode, ResolvedStack, discover_repo_root, read_text_capped, redact_repo_url,
+    stack_version_in_md,
 };
 
 const ARBITER: &str = "_cross_target";
@@ -913,7 +914,7 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
         resolution_mode: resolved.mode,
         pinned_version: resolved.version.clone(),
         stack_version,
-        repo_url: resolved.repo_url,
+        repo_url: resolved.repo_url.as_deref().map(redact_repo_url),
         sha256: resolved.sha256,
         stack_root: resolved.stack_root.display().to_string(),
         active_targets,

@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::CacheLease;
-use crate::dir::{Dir, EntryKind};
+use crate::dir::{self, Dir, EntryKind};
 use crate::error::{HachiError, Result};
 
 /// Default git repository URL for the reusable `hachi` stack.
@@ -503,15 +503,10 @@ pub fn confine_repo_subpath(repo_root: &Path, components: &[&str]) -> Result<Pat
     let mut missing_hit = false;
 
     for (idx, segment) in components.iter().enumerate() {
-        if segment.is_empty()
-            || *segment == "."
-            || *segment == ".."
-            || segment.contains('/')
-            || segment.contains('\\')
-            || segment.contains('\0')
-        {
+        if let Some(problem) = dir::component_problem(segment) {
             return Err(HachiError::PathEscape(format!(
-                "invalid path component '{segment}'"
+                "invalid path component '{segment}' below '{}': it is {problem}",
+                repo_root.display()
             )));
         }
         current.push(segment);
@@ -2081,5 +2076,16 @@ mod tests {
         ] {
             assert!(validate_repo_url(good).is_ok(), "must stay valid: {good}");
         }
+    }
+
+    #[test]
+    fn confined_repository_paths_reject_colon_components() {
+        let root = scratch("colon-components");
+        for bad in ["C:evil", "hachi.toml:stream", "C:", "a:b"] {
+            let err = confine_repo_subpath(&root, &[bad]).expect_err(bad);
+            assert!(matches!(err, HachiError::PathEscape(_)), "{bad}: {err}");
+            assert!(err.to_string().contains("':'"), "{bad}: {err}");
+        }
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 }

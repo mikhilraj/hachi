@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use hachi::cache::{cache_entry_key, compute_tree_sha256, remove_read_only_tree};
+use hachi::cache::{
+    cache_entry_key, compute_tree_sha256, remove_read_only_tree, set_read_only_recursive,
+};
 use hachi::commands::extract_upgrade_notes;
 use hachi::mcp::handle_message;
 use hachi::pin::{HachiPin, read_manifest, write_manifest};
@@ -7557,4 +7559,216 @@ fn init_copies_templates_from_verified_regular_files_without_blocking() {
             );
         }
     }
+}
+
+#[test]
+fn project_context_masks_ssh_userinfo_and_file_query_data() {
+    let tmp = TempDir::new("context-url-redaction");
+    let stack_root = real_stack_root();
+    let cases = [
+        (
+            "ssh",
+            "ssh://deploy-user@example.invalid/team/hachi.git",
+            "ssh://<redacted>@example.invalid/team/hachi.git",
+            &["deploy-user"][..],
+        ),
+        (
+            "file",
+            "file:///srv/releases/hachi.git?sig=TOKEN123#frag456",
+            "file:///srv/releases/hachi.git?<redacted>",
+            &["TOKEN123", "frag456"][..],
+        ),
+    ];
+    let mut apps = Vec::new();
+    for (name, url, _, _) in &cases {
+        let app = tmp.path().join(format!("app-{name}"));
+        write_pin(&app, url, "v0.10.0");
+        write_file(
+            &app.join(".code-generation-config/product/product.toml"),
+            "[targets]\nactive = [\"_cross_target\"]\n",
+        );
+        apps.push(app);
+    }
+
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack_root);
+    });
+    for (app, (_, url, masked, secrets)) in apps.iter().zip(cases) {
+        let response = session.call(
+            "hachi_project_context",
+            json!({ "repo_path": app.display().to_string() }),
+        );
+        let payload = tool_payload(&response);
+        assert_eq!(payload["repo_url"], json!(masked));
+        let rendered = payload.to_string();
+        assert!(!rendered.contains(url), "{rendered}");
+        for secret in secrets {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+    }
+    session.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_git_diagnostics_mask_repository_urls_in_arguments_and_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("git-url-redaction");
+    let shim = tmp.path().join("bin/git");
+    write_file(
+        &shim,
+        "#!/bin/sh\nlast=\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \" $* \" in\n  *\" init \"*) exit 0 ;;\n  *\" remote add \"*) printf 'fatal: could not read %s\\n' \"$last\" >&2; exit 128 ;;\nesac\nexit 128\n",
+    );
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("executable git shim");
+    let path = format!(
+        "{}:{}",
+        shim.parent().expect("shim directory").display(),
+        std::env::var("PATH").expect("PATH")
+    );
+    let cache_dir = tmp.path().join("cache");
+    let app = tmp.path().join("app");
+    for (name, url, masked, secrets) in [
+        (
+            "ssh",
+            "ssh://deploy-user@example.invalid/team/hachi.git",
+            "ssh://<redacted>@example.invalid/team/hachi.git",
+            &["deploy-user"][..],
+        ),
+        (
+            "file",
+            "file:///srv/releases/hachi.git?sig=TOKEN123#frag456",
+            "file:///srv/releases/hachi.git?<redacted>",
+            &["TOKEN123", "frag456"][..],
+        ),
+    ] {
+        write_pin(&app, url, &"0".repeat(40));
+        let out = hachi_cmd(&app)
+            .arg("fetch")
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .env("PATH", &path)
+            .output()
+            .expect("run fetch with failing git");
+        assert!(!out.status.success(), "{name}: fetch unexpectedly passed");
+        let diagnostic = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(diagnostic.contains(masked), "{name}: {diagnostic}");
+        assert!(!diagnostic.contains(url), "{name}: {diagnostic}");
+        for secret in secrets {
+            assert!(!diagnostic.contains(secret), "{name}: {diagnostic}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fetch_purges_stale_staging_and_backup_entries_without_following_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("stale-staging");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "stale");
+    let cache_dir = tmp.path().join("cache");
+    let app = tmp.path().join("app");
+    write_pin(&app, &repo_url, "v0.8.0");
+    let key = cache_entry_key(&repo_url, "v0.8.0").expect("key");
+    let staging = cache_dir.join(".staging");
+    let stale = staging.join(format!("{key}-111-1"));
+    let backup = staging.join(format!("old-{key}-222-2"));
+    write_file(&stale.join("fetch/.git/HEAD"), "ref: refs/heads/main\n");
+    write_file(&backup.join("stack/_cross_target/old.toml"), "old = true\n");
+    set_read_only_recursive(&stale).expect("read-only stale stage");
+    set_read_only_recursive(&backup).expect("read-only stale backup");
+
+    let outside = tmp.path().join("outside");
+    write_file(&outside.join("sentinel"), "unchanged\n");
+    let stale_link = staging.join(format!("{key}-333-3"));
+    symlink(&outside, &stale_link).expect("stale symlink");
+    let other_key = cache_entry_key(&repo_url, "v0.9.0").expect("other key");
+    let unrelated = staging.join(format!("{other_key}-444-4"));
+    write_file(&unrelated.join("keep"), "other key\n");
+
+    let out = hachi_cmd(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("fetch after interrupted attempts");
+    assert!(
+        out.status.success(),
+        "fetch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!stale.exists());
+    assert!(!backup.exists());
+    assert!(!stale_link.exists());
+    assert!(unrelated.join("keep").is_file());
+    assert_eq!(
+        fs::read_to_string(outside.join("sentinel")).expect("outside sentinel"),
+        "unchanged\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_init_replaces_a_malformed_manifest_but_still_refuses_a_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("forced-init");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"[fill]\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n",
+    );
+
+    let app = tmp.path().join("malformed");
+    let manifest = app.join(".code-generation-config/hachi.toml");
+    write_file(&manifest, "[hachi\nrepo = oops");
+    let out = hachi_cmd(&app)
+        .args(["init", "--force", "--version", "v0.10.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("forced init over malformed manifest");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pin = read_manifest(&manifest).expect("rewritten manifest is valid");
+    assert_eq!(pin.version, "v0.10.0");
+
+    let outside = tmp.path().join("outside.toml");
+    write_file(&outside, "do not change\n");
+    let symlinked = tmp.path().join("symlinked");
+    fs::create_dir_all(symlinked.join(".code-generation-config")).expect("mkdir config");
+    symlink(
+        &outside,
+        symlinked.join(".code-generation-config/hachi.toml"),
+    )
+    .expect("manifest symlink");
+    let refused = hachi_cmd(&symlinked)
+        .args(["init", "--force", "--version", "v0.10.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("forced init over symlink");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("symlink"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(outside).expect("outside file"),
+        "do not change\n"
+    );
 }
