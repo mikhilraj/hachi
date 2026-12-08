@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -126,27 +126,48 @@ pub fn is_offline(flag: bool) -> bool {
 
 /// Resolve and absolutize the shared versioned cache root directory.
 ///
-/// Order: `HACHI_CACHE_DIR` -> `$XDG_CACHE_HOME/hachi` -> `$HOME/.cache/hachi`.
+/// Order: `HACHI_CACHE_DIR` -> `$XDG_CACHE_HOME/hachi` -> `$HOME/.cache/hachi`, and on Windows,
+/// where `HOME` is usually unset, then `%LOCALAPPDATA%\hachi` -> `%USERPROFILE%\.cache\hachi`.
 pub fn cache_root() -> Result<PathBuf> {
-    let raw = if let Ok(custom) = env::var(ENV_CACHE_DIR)
-        && !custom.trim().is_empty()
-    {
-        PathBuf::from(custom.trim())
-    } else if let Ok(xdg) = env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        PathBuf::from(xdg.trim()).join("hachi")
-    } else if let Ok(home) = env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        PathBuf::from(home.trim()).join(".cache").join("hachi")
-    } else {
-        return Err(HachiError::NotFound(
-            "could not determine cache directory: set HACHI_CACHE_DIR, XDG_CACHE_HOME, or HOME"
-                .to_string(),
-        ));
+    absolutize_path(&default_cache_root(
+        |name| env::var(name).ok(),
+        cfg!(windows),
+    )?)
+}
+
+/// The cache root [`cache_root`] chooses from the environment variables `var` reads, with the
+/// Windows fallbacks when `windows`. Blank values count as unset.
+fn default_cache_root(var: impl Fn(&str) -> Option<String>, windows: bool) -> Result<PathBuf> {
+    let set = |name: &str| {
+        var(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     };
-    absolutize_path(&raw)
+    let found = set(ENV_CACHE_DIR)
+        .or_else(|| set("XDG_CACHE_HOME").map(|xdg| xdg.join("hachi")))
+        .or_else(|| set("HOME").map(|home| home.join(".cache").join("hachi")))
+        .or_else(|| {
+            windows
+                .then(|| {
+                    set("LOCALAPPDATA")
+                        .map(|local| local.join("hachi"))
+                        .or_else(|| {
+                            set("USERPROFILE").map(|profile| profile.join(".cache").join("hachi"))
+                        })
+                })
+                .flatten()
+        });
+    found.ok_or_else(|| {
+        HachiError::NotFound(format!(
+            "could not determine cache directory: set HACHI_CACHE_DIR, XDG_CACHE_HOME, or HOME{}",
+            if windows {
+                " (or LOCALAPPDATA or USERPROFILE)"
+            } else {
+                ""
+            }
+        ))
+    })
 }
 
 /// Build a collision-free, case-safe cache directory key incorporating both `repo` and `version`.
@@ -195,7 +216,9 @@ pub(crate) fn working_tree_sha256(root: &Dir) -> Result<String> {
     tree_sha256_of(root, TreeKind::Working)
 }
 
-/// The digest of a tree the export wrote (see [`TreeKind::Export`]).
+/// The digest of a tree the export wrote at `root` (see [`TreeKind::Export`]); publication hashes
+/// the export through the directory it holds instead.
+#[cfg(test)]
 fn exported_tree_sha256(root: &Path) -> Result<String> {
     tree_sha256_of(&Dir::open(root)?, TreeKind::Export)
 }
@@ -503,7 +526,11 @@ pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> 
     let mut legacy_digest: Option<String> = None;
     let mut fetched = false;
     for _ in 0..MAX_OPEN_ATTEMPTS {
-        if base.is_dir() {
+        // Offline, a key with neither an entry nor a lock file is a plain miss, found without
+        // taking a lock: no fetch of it is under way (a fetch creates its lock file first), and
+        // the shared lock would leave a lock file behind for every version looked up but never
+        // fetched.
+        if base.is_dir() && (!offline || entry_or_lock_present(&base, &key, &entry)) {
             let shared = acquire_shared_os_lock(&base, &key)?;
             match load_existing(&entry, &clean_pin, offline)? {
                 Lookup::Verified { stack, meta } => {
@@ -603,16 +630,17 @@ fn publish_entry(
         .as_nanos();
     let tag = format!("{key}-{}-{nonce}", std::process::id());
     let stage_dir = staging_root.join(&tag);
-    let fetch_dir = stage_dir.join("fetch");
-    let stage_stack = stage_dir.join("stack");
-    fs::create_dir_all(&stage_stack).map_err(|e| HachiError::io(&stage_stack, e))?;
-
+    // The stage and its `stack/` are created, and then exported into, hashed and made read-only,
+    // through directory handles held from their creation on, never by path: in a shared cache
+    // that others may write to, a staging directory (or an ancestor) replaced meanwhile cannot
+    // redirect a file the export creates. Only git, which takes paths, works in `stage_dir`.
+    let stage = Dir::open(&staging_root)?.create_dir(&tag, false)?;
     let result = (|| -> Result<CacheMeta> {
-        let resolved_commit =
-            git_export_version(&pin.repo, &pin.version, &fetch_dir, &stage_stack)?;
-        discard_fetch_dir(&stage_dir, &fetch_dir)?;
+        let stack = stage.create_dir("stack", false)?;
+        let resolved_commit = git_export_version(&pin.repo, &pin.version, &stage, &stack)?;
+        discard_fetch_dir(&stage)?;
 
-        if !stage_stack.join("_cross_target").is_dir() {
+        if stack.kind("_cross_target")? != Some(EntryKind::Dir) {
             return Err(HachiError::InvalidManifest(format!(
                 "fetched ref '{}' from '{}' does not contain _cross_target/",
                 pin.version,
@@ -620,7 +648,7 @@ fn publish_entry(
             )));
         }
 
-        let actual_sha = exported_tree_sha256(&stage_stack)?;
+        let actual_sha = tree_sha256_of(&stack, TreeKind::Export)?;
         if let Some(expected) = &pin.sha256
             && expected != &actual_sha
         {
@@ -653,7 +681,7 @@ fn publish_entry(
             export_format: EXPORT_FORMAT,
         };
 
-        set_read_only_recursive(&stage_stack)?;
+        make_tree_read_only(&stack)?;
         Ok(meta)
     })();
 
@@ -755,10 +783,21 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
     };
     let meta: CacheMeta = match serde_json::from_str(&meta_text) {
         Ok(m) => m,
+        // Only the kind and position of the problem: serde's message can quote a value of the
+        // file (see `shown_meta_field`).
         Err(err) => {
             return refuse(HachiError::InvalidManifest(format!(
-                "corrupt cache metadata at {}: {err}",
-                entry.meta_path.display()
+                "corrupt cache metadata at {}: {} at line {}, column {}",
+                entry.meta_path.display(),
+                match err.classify() {
+                    serde_json::error::Category::Syntax => "invalid JSON",
+                    serde_json::error::Category::Eof => "truncated JSON",
+                    serde_json::error::Category::Data =>
+                        "a field of the wrong type or a missing field",
+                    serde_json::error::Category::Io => "unreadable JSON",
+                },
+                err.line(),
+                err.column()
             )));
         }
     };
@@ -768,8 +807,12 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
             "cache metadata mismatch at {} (cached {} @ {}, requested {} @ {})",
             entry.meta_path.display(),
             // Metadata written by an older release can still hold a credential-bearing URL.
-            redact_repo_url(&meta.repo),
-            meta.version,
+            shown_meta_repo(&meta.repo),
+            shown_meta_field(
+                &meta.version,
+                validate_version_ref(&meta.version).is_ok_and(|version| version == meta.version),
+                "version"
+            ),
             redact_repo_url(&pin.repo),
             pin.version
         )));
@@ -779,7 +822,8 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
     // blobs, and its digest may not be reproducible: it is never served.
     if meta.export_format != EXPORT_FORMAT {
         if !offline {
-            return missing(Some(meta.sha256));
+            // Kept (and later recorded again) only when it is a digest at all.
+            return missing(is_sha256_hex(&meta.sha256).then_some(meta.sha256));
         }
         let pinned_from_it = pin.sha256.as_deref() == Some(meta.sha256.as_str());
         return Err(HachiError::StackTree(format!(
@@ -792,12 +836,17 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
             }
         )));
     }
-    // From here on, a rebuilt entry keeps the digest an earlier release recorded for it.
+    // From here on, a rebuilt entry keeps the digest an earlier release recorded for it (when it
+    // is a digest at all).
     let refuse = |err: HachiError| {
         if offline {
             Err(err)
         } else {
-            missing(meta.legacy_sha256.clone())
+            missing(
+                meta.legacy_sha256
+                    .clone()
+                    .filter(|legacy| is_sha256_hex(legacy)),
+            )
         }
     };
 
@@ -808,7 +857,11 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
     {
         return refuse(HachiError::CommitMismatch {
             expected,
-            actual: meta.resolved_commit.clone(),
+            actual: shown_meta_field(
+                &meta.resolved_commit,
+                pinned_commit_id(&meta.resolved_commit).is_some(),
+                "commit ID",
+            ),
             location: format!("cache entry {}", entry.meta_path.display()),
         });
     }
@@ -828,7 +881,7 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
     if actual != meta.sha256 {
         return refuse(HachiError::IntegrityMismatch {
             version: pin.version.clone(),
-            expected: meta.sha256.clone(),
+            expected: shown_meta_field(&meta.sha256, is_sha256_hex(&meta.sha256), "sha256 digest"),
             actual,
         });
     }
@@ -852,6 +905,32 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
     }
 
     Ok(Lookup::Verified { stack, meta })
+}
+
+/// A field of cache metadata as a diagnostic shows it: as stored (`stored`) when `valid`, that is
+/// when it holds what the field must hold (a repository URL without credentials, a version, a
+/// hex commit ID or digest), and otherwise only what it should have been. A malformed field may
+/// hold a credential written there by mistake, so it never reaches CLI or MCP output.
+fn shown_meta_field(stored: &str, valid: bool, what: &str) -> String {
+    if valid {
+        stored.to_string()
+    } else {
+        format!("<not a valid {what}>")
+    }
+}
+
+/// The repository URL of cache metadata as a diagnostic shows it: masked as [`redact_repo_url`]
+/// masks it, when what is left without the masked user information is a valid repository URL
+/// (an older release could record one with credentials), and otherwise not at all.
+fn shown_meta_repo(stored: &str) -> String {
+    let masked = redact_repo_url(stored);
+    let valid = validate_repo_url(&masked.replace("<redacted>@", "")).is_ok();
+    shown_meta_field(&masked, valid, "repository URL")
+}
+
+/// Whether `text` is a SHA-256 digest in hex: exactly 64 hex digits.
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The text of the entry's metadata file, read through the handle of the `.meta` directory; the
@@ -1029,27 +1108,25 @@ pub(crate) fn pinned_commit_id(version: &str) -> Option<String> {
         .then(|| version.to_ascii_lowercase())
 }
 
-/// Fetch `version` from `repo` into `fetch_dir`, validate the commit's tree, and export its files
-/// into `export_dir`; return the resolved commit ID.
+/// Fetch `version` from `repo` into the `fetch` directory of the held stage `stage`, validate the
+/// commit's tree, and export its files into the held directory `export`; return the resolved
+/// commit ID.
 ///
 /// No checkout runs. Each file is written from its committed blob, so no smudge filter (Git LFS
 /// included), end-of-line conversion, `ident` expansion or hook configured on this machine can
 /// change the exported bytes: the same commit always exports the same tree and digest.
-fn git_export_version(
-    repo: &str,
-    version: &str,
-    fetch_dir: &Path,
-    export_dir: &Path,
-) -> Result<String> {
+fn git_export_version(repo: &str, version: &str, stage: &Dir, export: &Dir) -> Result<String> {
     let repo = validate_repo_url(repo)?;
     let version = validate_version_ref(version)?;
     let timeout = timeout_from_env(ENV_GIT_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
+    // Git takes the repository by path.
+    let fetch_dir = stage.path().join("fetch");
 
     let commit = match pinned_commit_id(&version) {
         // `git clone --branch` would follow a remote ref spelled like the object ID.
         Some(expected) => {
-            let rev = fetch_commit(&repo, &expected, fetch_dir, timeout)?;
-            let commit = rev_parse_commit(fetch_dir, &rev, timeout)?;
+            let rev = fetch_commit(&repo, &expected, &fetch_dir, timeout)?;
+            let commit = rev_parse_commit(&fetch_dir, &rev, timeout)?;
             if commit != expected {
                 return Err(HachiError::CommitMismatch {
                     expected,
@@ -1060,13 +1137,21 @@ fn git_export_version(
             commit
         }
         None => {
-            clone_branch_or_tag(&repo, &version, fetch_dir, timeout)?;
-            rev_parse_commit(fetch_dir, "HEAD", timeout)?
+            clone_branch_or_tag(&repo, &version, &fetch_dir, timeout)?;
+            rev_parse_commit(&fetch_dir, "HEAD", timeout)?
         }
     };
 
-    let blobs = list_tree_blobs(fetch_dir, &commit, timeout)?;
-    export_blobs(fetch_dir, &blobs, export_dir, timeout)?;
+    let blobs = list_tree_blobs(&fetch_dir, &commit, timeout, MAX_EXPORT_BYTES)?;
+    // The export's spool files are created through the fetched repository's handle, opened
+    // through the held stage.
+    let fetch = stage.open_dir("fetch")?.ok_or_else(|| {
+        HachiError::StackTree(format!(
+            "the fetched repository {} disappeared from its staging directory",
+            fetch_dir.display()
+        ))
+    })?;
+    export_blobs(&fetch, &blobs, export, timeout, MAX_SPOOL_BYTES)?;
     Ok(commit)
 }
 
@@ -1193,10 +1278,11 @@ fn rev_parse_commit(repo_dir: &Path, rev: &str, timeout: Duration) -> Result<Str
 struct TreeBlob {
     oid: String,
     /// Mode 100755; only Unix records it (as the exported file's mode).
-    #[cfg_attr(not(unix), allow(dead_code))]
     executable: bool,
     /// The tree path: `/`-separated components, each accepted by [`unportable_component`].
     path: String,
+    /// The blob's size in bytes, as the listing gave it.
+    size: u64,
 }
 
 /// List the files of `commit`'s tree to export.
@@ -1204,13 +1290,19 @@ struct TreeBlob {
 /// Entries that must never reach the cache are refused before anything is written: git-committed
 /// symlinks (mode 120000), submodule gitlinks (mode 160000), any other entry that is not a file,
 /// paths that are not valid UTF-8, path components that are not one portable file name (see
-/// [`unportable_component`]), and two paths a case-insensitive file system would store as one
-/// (see [`check_case_collisions`]). Paths the export leaves out (see [`excluded_from_export`]) are
-/// dropped.
-fn list_tree_blobs(repo_dir: &Path, commit: &str, timeout: Duration) -> Result<Vec<TreeBlob>> {
+/// [`unportable_component`]), two paths a case-insensitive file system would store as one (see
+/// [`check_case_collisions`]), and files that together take more than `max_total_bytes` (the
+/// export passes [`MAX_EXPORT_BYTES`]). Paths the export leaves out (see [`excluded_from_export`])
+/// are dropped.
+fn list_tree_blobs(
+    repo_dir: &Path,
+    commit: &str,
+    timeout: Duration,
+    max_total_bytes: u64,
+) -> Result<Vec<TreeBlob>> {
     let mut cmd = git_base_command();
     cmd.current_dir(repo_dir)
-        .args(["ls-tree", "-r", "-z", "--full-tree", commit]);
+        .args(["ls-tree", "-r", "-l", "-z", "--full-tree", commit]);
     let out = run_command_bounded(&mut cmd, timeout, MAX_LS_TREE_BYTES)
         .map_err(|e| HachiError::Git(format!("failed to run git ls-tree: {e}")))?;
     if out.timed_out {
@@ -1232,11 +1324,12 @@ fn list_tree_blobs(repo_dir: &Path, commit: &str, timeout: Duration) -> Result<V
     }
 
     let mut blobs = Vec::new();
+    let mut total: u64 = 0;
     for entry in out.stdout.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
         }
-        // `<mode> SP <type> SP <object> TAB <path>`
+        // `<mode> SP <type> SP <object> SP <size> TAB <path>`, the size padded with spaces.
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
             return Err(HachiError::Git(
                 "malformed `git ls-tree` entry; refusing unverified tree".to_string(),
@@ -1259,10 +1352,14 @@ fn list_tree_blobs(repo_dir: &Path, commit: &str, timeout: Duration) -> Result<V
                 "refusing to cache non-UTF-8 path '{shown}'"
             )));
         };
-        let mut parts = fields.split(|&b| b == b' ');
-        let (Some(mode), Some(kind), Some(oid), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let mut parts = fields.split(|&b| b == b' ').filter(|part| !part.is_empty());
+        let (Some(mode), Some(kind), Some(oid), Some(size), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(HachiError::Git(format!(
                 "malformed `git ls-tree` entry for '{path}'; refusing unverified tree"
             )));
@@ -1278,6 +1375,14 @@ fn list_tree_blobs(repo_dir: &Path, commit: &str, timeout: Duration) -> Result<V
             .ok_or_else(|| {
                 HachiError::Git(format!(
                     "malformed object ID for '{path}' in `git ls-tree`; refusing unverified tree"
+                ))
+            })?;
+        let size = std::str::from_utf8(size)
+            .ok()
+            .and_then(|size| size.parse::<u64>().ok())
+            .ok_or_else(|| {
+                HachiError::Git(format!(
+                    "malformed object size for '{path}' in `git ls-tree`; refusing unverified tree"
                 ))
             })?;
 
@@ -1298,10 +1403,18 @@ fn list_tree_blobs(repo_dir: &Path, commit: &str, timeout: Duration) -> Result<V
         if excluded {
             continue;
         }
+        // Refused before any blob is written, so an oversized tree never fills the cache volume.
+        total = total.saturating_add(size);
+        if total > max_total_bytes {
+            return Err(HachiError::StackTree(format!(
+                "refusing to cache commit {commit}: its files take more than {max_total_bytes} bytes, the limit for one cache entry"
+            )));
+        }
         blobs.push(TreeBlob {
             oid,
             executable: mode == b"100755",
             path: path.to_string(),
+            size,
         });
     }
     check_case_collisions(&blobs)?;
@@ -1436,110 +1549,164 @@ fn check_case_collisions(blobs: &[TreeBlob]) -> Result<()> {
 /// Longest `git cat-file --batch` header line accepted (`<64-hex oid> blob <size>\n`).
 const MAX_BATCH_HEADER_BYTES: u64 = 256;
 
-/// Write each of `blobs` to its path under `export_dir`, byte for byte as committed.
+/// Largest total size (1 GiB) of the files one cache export writes: the expanded bytes of every
+/// blob of the pinned tree, which [`list_tree_blobs`] refuses to exceed before anything is written.
+const MAX_EXPORT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Most blob bytes (64 MiB) one `git cat-file --batch` run spools before they are copied into the
+/// export; a larger blob is spooled alone (see [`export_blobs`]).
+const MAX_SPOOL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Write each of `blobs` into the held export directory `export`, byte for byte as committed.
 ///
-/// One `git cat-file --batch` run streams every blob into a file inside `fetch_dir`, which is then
-/// copied out entry by entry, so memory stays bounded by a copy buffer whatever the tree's size.
+/// The blobs are read from the fetched repository (held open as `fetch`) by `git cat-file
+/// --batch` runs, each streaming the next blobs, up to `max_spool_bytes` of them (a larger one
+/// alone; the export passes [`MAX_SPOOL_BYTES`]), into a spool file there, which is then copied
+/// out entry by entry and emptied for the next run. Memory stays bounded by a copy buffer, and
+/// the disk the export takes besides the tree itself by one run's blobs, whatever the tree's size
+/// (which [`list_tree_blobs`] bounds). Every directory and file of the export is created relative
+/// to its held parent directory, never by path (see [`ExportTree`]).
 fn export_blobs(
-    fetch_dir: &Path,
+    fetch: &Dir,
     blobs: &[TreeBlob],
-    export_dir: &Path,
+    export: &Dir,
     timeout: Duration,
+    max_spool_bytes: u64,
 ) -> Result<()> {
-    let requests_path = fetch_dir.join("hachi-export-requests");
-    let contents_path = fetch_dir.join("hachi-export-contents");
-    let create = |path: &Path| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| HachiError::io(path, e))
-    };
-    {
-        use std::io::Write as _;
-        let mut requests = std::io::BufWriter::new(create(&requests_path)?);
-        blobs
-            .iter()
-            .try_for_each(|blob| writeln!(requests, "{}", blob.oid))
-            .and_then(|()| requests.flush())
+    const REQUESTS: &str = "hachi-export-requests";
+    const CONTENTS: &str = "hachi-export-contents";
+    let (requests_path, contents_path) = (fetch.path().join(REQUESTS), fetch.path().join(CONTENTS));
+    let mut requests = fetch.create_file(REQUESTS, false)?;
+    let mut contents = fetch.create_file(CONTENTS, false)?;
+    let mut tree = ExportTree::new(export);
+    for run in spool_runs(blobs, max_spool_bytes) {
+        // Every run starts from empty files, so the spool never holds more than one run.
+        for (file, path) in [
+            (&mut requests, &requests_path),
+            (&mut contents, &contents_path),
+        ] {
+            file.set_len(0)
+                .and_then(|()| file.rewind())
+                .map_err(|e| HachiError::io(path, e))?;
+        }
+        {
+            use std::io::Write as _;
+            let mut writer = std::io::BufWriter::new(&mut requests);
+            run.iter()
+                .try_for_each(|blob| writeln!(writer, "{}", blob.oid))
+                .and_then(|()| writer.flush())
+                .map_err(|e| HachiError::io(&requests_path, e))?;
+        }
+        // The child reads and writes through copies of the two handles, which share their file
+        // positions: both start at the beginning.
+        requests
+            .rewind()
             .map_err(|e| HachiError::io(&requests_path, e))?;
+        let input = requests
+            .try_clone()
+            .map_err(|e| HachiError::io(&requests_path, e))?;
+        let output = contents
+            .try_clone()
+            .map_err(|e| HachiError::io(&contents_path, e))?;
+        let mut cmd = git_base_command();
+        cmd.current_dir(fetch.path()).args(["cat-file", "--batch"]);
+        let out = run_command_with_files(&mut cmd, input, output, timeout, MAX_OUTPUT_BYTES)
+            .map_err(|e| HachiError::Git(format!("failed to run git cat-file: {e}")))?;
+        if out.timed_out {
+            return Err(HachiError::Git(format!(
+                "git cat-file timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+        if !out.status.success() {
+            return Err(HachiError::Git(format!(
+                "git cat-file --batch failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        contents
+            .rewind()
+            .map_err(|e| HachiError::io(&contents_path, e))?;
+        copy_out(
+            run,
+            &mut BufReader::new(&contents),
+            &contents_path,
+            &mut tree,
+        )?;
     }
-    let input = File::open(&requests_path).map_err(|e| HachiError::io(&requests_path, e))?;
-    let output = create(&contents_path)?;
+    Ok(())
+}
 
-    let mut cmd = git_base_command();
-    cmd.current_dir(fetch_dir).args(["cat-file", "--batch"]);
-    let out = run_command_with_files(&mut cmd, input, output, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::Git(format!("failed to run git cat-file: {e}")))?;
-    if out.timed_out {
-        return Err(HachiError::Git(format!(
-            "git cat-file timed out after {}s",
-            timeout.as_secs()
-        )));
-    }
-    if !out.status.success() {
-        return Err(HachiError::Git(format!(
-            "git cat-file --batch failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
+/// `blobs` in consecutive runs of at most `max_bytes` blob bytes each; a larger blob makes a run
+/// of its own.
+fn spool_runs(blobs: &[TreeBlob], max_bytes: u64) -> impl Iterator<Item = &[TreeBlob]> {
+    let mut rest = blobs;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut bytes: u64 = 0;
+        let end = rest
+            .iter()
+            .position(|blob| {
+                bytes = bytes.saturating_add(blob.size);
+                bytes > max_bytes
+            })
+            .map_or(rest.len(), |past| past.max(1));
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
+}
 
-    let contents_file =
-        File::open(&contents_path).map_err(|e| HachiError::io(&contents_path, e))?;
-    let mut contents = BufReader::new(contents_file);
+/// Copy the blobs of one `git cat-file --batch` run, spooled in order in `contents` (the file at
+/// `shown`), into the export, each checked against what the listing said about it.
+fn copy_out(
+    run: &[TreeBlob],
+    contents: &mut BufReader<&File>,
+    shown: &Path,
+    tree: &mut ExportTree,
+) -> Result<()> {
     let malformed = |oid: &str| {
         HachiError::Git(format!(
             "unexpected `git cat-file --batch` output for object {oid}; refusing the export"
         ))
     };
-    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let mut header = Vec::new();
-    for blob in blobs {
+    for blob in run {
         header.clear();
-        (&mut contents)
+        contents
+            .by_ref()
             .take(MAX_BATCH_HEADER_BYTES)
             .read_until(b'\n', &mut header)
-            .map_err(|e| HachiError::io(&contents_path, e))?;
-        let size = std::str::from_utf8(&header)
+            .map_err(|e| HachiError::io(shown, e))?;
+        // The listing's size, so a run never writes more than the export was allowed.
+        let listed = std::str::from_utf8(&header)
             .ok()
             .and_then(|line| line.strip_suffix('\n'))
-            .and_then(|line| {
+            .is_some_and(|line| {
                 let mut fields = line.split(' ');
-                match (fields.next(), fields.next(), fields.next(), fields.next()) {
-                    (Some(oid), Some("blob"), Some(size), None) if oid == blob.oid => {
-                        size.parse::<u64>().ok()
-                    }
-                    _ => None,
-                }
-            })
-            .ok_or_else(|| malformed(&blob.oid))?;
-
-        let dest = export_destination(export_dir, &blob.path, &mut created_dirs)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(if blob.executable { 0o755 } else { 0o644 });
+                matches!(
+                    (fields.next(), fields.next(), fields.next(), fields.next()),
+                    (Some(oid), Some("blob"), Some(size), None)
+                        if oid == blob.oid && size.parse::<u64>().ok() == Some(blob.size)
+                )
+            });
+        if !listed {
+            return Err(malformed(&blob.oid));
         }
-        let mut file = options.open(&dest).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                collision(&blob.path)
-            } else {
-                HachiError::io(&dest, e)
-            }
-        })?;
-        let copied = std::io::copy(&mut (&mut contents).take(size), &mut file)
-            .map_err(|e| HachiError::io(&dest, e))?;
+        let mut file = tree.create_file(&blob.path, blob.executable)?;
+        let copied = std::io::copy(&mut contents.by_ref().take(blob.size), &mut file)
+            .map_err(|e| HachiError::io(tree.root.path().join(&blob.path), e))?;
         let mut separator = [0u8; 1];
-        if copied != size || contents.read_exact(&mut separator).is_err() || separator != *b"\n" {
+        if copied != blob.size
+            || contents.read_exact(&mut separator).is_err()
+            || separator != *b"\n"
+        {
             return Err(malformed(&blob.oid));
         }
     }
-    let trailing = contents
-        .fill_buf()
-        .map_err(|e| HachiError::io(&contents_path, e))?;
+    let trailing = contents.fill_buf().map_err(|e| HachiError::io(shown, e))?;
     if !trailing.is_empty() {
         return Err(HachiError::Git(
             "unexpected trailing `git cat-file --batch` output; refusing the export".to_string(),
@@ -1548,39 +1715,88 @@ fn export_blobs(
     Ok(())
 }
 
-/// Create the directories of the tree path `rel` below `export_dir` and return its destination.
+/// The export's directories, created and held open while files are created in them, so every
+/// directory and file of the export is created relative to its held parent, never by a path: a
+/// directory on the way that is replaced meanwhile (in a shared cache others may write to) cannot
+/// redirect a write.
 ///
-/// The destination is built one validated component at a time (each is exactly one file name,
-/// see [`unportable_component`]), never by interpreting `rel` as a native path. Each directory
-/// is created once per spelling; finding one this export did not create means the file system
-/// merged two spellings (for example by Unicode normalization), which is refused rather than
-/// written into.
-fn export_destination(
-    export_dir: &Path,
-    rel: &str,
-    created_dirs: &mut HashSet<PathBuf>,
-) -> Result<PathBuf> {
-    let mut dest = export_dir.to_path_buf();
-    let mut components = rel.split('/').peekable();
-    while let Some(component) = components.next() {
-        dest.push(component);
-        if components.peek().is_none() {
-            break;
-        }
-        if created_dirs.contains(&dest) {
-            continue;
-        }
-        match fs::create_dir(&dest) {
-            Ok(()) => {
-                created_dirs.insert(dest.clone());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(collision(rel));
-            }
-            Err(err) => return Err(HachiError::io(&dest, err)),
+/// `git ls-tree -r` lists a directory's files together, so only the directories along the path of
+/// the file created last are kept open; one listed again later is reopened through its held
+/// parent.
+struct ExportTree<'a> {
+    root: &'a Dir,
+    /// The open directories below `root` on the current path, outermost first, with their names.
+    open: Vec<(String, Dir)>,
+    /// The tree path of every directory this export created.
+    created: HashSet<String>,
+}
+
+impl<'a> ExportTree<'a> {
+    fn new(root: &'a Dir) -> Self {
+        Self {
+            root,
+            open: Vec::new(),
+            created: HashSet::new(),
         }
     }
-    Ok(dest)
+
+    /// Create the file at the tree path `rel` (its mode records `executable` on Unix), with the
+    /// directories on its way.
+    ///
+    /// The path is built one validated component at a time (each is exactly one file name, see
+    /// [`unportable_component`]), never by interpreting `rel` as a native path. Each directory is
+    /// created once per spelling; finding one this export did not create, or a file already at
+    /// `rel`, means the file system merged two spellings (for example by Unicode normalization),
+    /// which is refused rather than written into.
+    fn create_file(&mut self, rel: &str, executable: bool) -> Result<File> {
+        let mut components: Vec<&str> = rel.split('/').collect();
+        let name = components.pop().unwrap_or_default();
+        let kept = self
+            .open
+            .iter()
+            .zip(&components)
+            .take_while(|((open, _), component)| open == *component)
+            .count();
+        self.open.truncate(kept);
+        for depth in kept..components.len() {
+            let component = components[depth];
+            let tree_path = components[..=depth].join("/");
+            let parent = self.open.last().map_or(self.root, |(_, dir)| dir);
+            let dir = if self.created.contains(&tree_path) {
+                parent.open_dir(component)?.ok_or_else(|| {
+                    HachiError::StackTree(format!(
+                        "export directory '{tree_path}' changed while the export wrote into it"
+                    ))
+                })?
+            } else {
+                let dir = parent
+                    .create_dir(component, false)
+                    .map_err(|err| collision_if_taken(err, rel))?;
+                self.created.insert(tree_path);
+                dir
+            };
+            self.open.push((component.to_string(), dir));
+        }
+        let parent = self.open.last().map_or(self.root, |(_, dir)| dir);
+        #[cfg(unix)]
+        let created = parent.create_file_with_mode(name, if executable { 0o755 } else { 0o644 });
+        #[cfg(not(unix))]
+        let created = {
+            let _ = executable;
+            parent.create_file(name, false)
+        };
+        created.map_err(|err| collision_if_taken(err, rel))
+    }
+}
+
+/// `err`, or the collision of the tree path `rel` when it says an entry was already there.
+fn collision_if_taken(err: HachiError, rel: &str) -> HachiError {
+    match err {
+        HachiError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            collision(rel)
+        }
+        other => other,
+    }
 }
 
 fn collision(rel: &str) -> HachiError {
@@ -1733,14 +1949,13 @@ fn git_url_decoded(text: &str) -> String {
 /// Publication renames the whole stage to the cache entry, and the pre-0.9.0 `--config-root
 /// <version_dir>` fallback walks that entry, so a repository that could not be removed must stop
 /// the publication instead of riding along beside `stack/`.
-fn discard_fetch_dir(stage_dir: &Path, fetch_dir: &Path) -> Result<()> {
-    remove_read_only_tree(fetch_dir)?;
-    for entry in fs::read_dir(stage_dir).map_err(|e| HachiError::io(stage_dir, e))? {
-        let name = entry.map_err(|e| HachiError::io(stage_dir, e))?.file_name();
+fn discard_fetch_dir(stage: &Dir) -> Result<()> {
+    remove_read_only_tree(&stage.path().join("fetch"))?;
+    for name in stage.entry_names()? {
         if name != "stack" {
             return Err(HachiError::StackTree(format!(
                 "staging directory {} holds '{}' beside the export; refusing to publish it",
-                stage_dir.display(),
+                stage.path().display(),
                 name.to_string_lossy()
             )));
         }
@@ -1976,11 +2191,30 @@ pub(crate) fn lock_file_exclusive(path: &Path) -> Result<OsLockGuard> {
     Ok(OsLockGuard { file })
 }
 
+/// The lock file of the cache entry `key` of the cache at `base`: `.locks/<key>.lock`.
+fn lock_file_path(base: &Path, key: &str) -> PathBuf {
+    base.join(".locks").join(format!("{key}.lock"))
+}
+
+/// Whether anything of the cache entry `key` is there: its version directory, its metadata file
+/// or its lock file, each looked at without following a symlink. A path that cannot be looked at
+/// counts as there, so the locked lookup that follows reports why.
+fn entry_or_lock_present(base: &Path, key: &str, entry: &EntryPaths) -> bool {
+    [
+        entry.version_dir.as_path(),
+        entry.meta_path.as_path(),
+        &lock_file_path(base, key),
+    ]
+    .iter()
+    .any(|path| {
+        !matches!(fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Acquire an OS-level exclusive advisory lock (automatically released by the kernel on crash/exit).
 fn acquire_os_lock(base: &Path, key: &str) -> Result<OsLockGuard> {
-    let locks_dir = base.join(".locks");
-    ensure_non_symlink_dir(&locks_dir)?;
-    lock_file_exclusive(&locks_dir.join(format!("{key}.lock")))
+    ensure_non_symlink_dir(&base.join(".locks"))?;
+    lock_file_exclusive(&lock_file_path(base, key))
 }
 
 /// Acquire a shared OS advisory lock for concurrent cache readers.
@@ -2023,7 +2257,7 @@ fn acquire_shared_lock_with(
         }
         Err(err) => return Err(HachiError::io(&locks_dir, err)),
     }
-    let lock_path = locks_dir.join(format!("{key}.lock"));
+    let lock_path = lock_file_path(base, key);
     if let Ok(meta) = fs::symlink_metadata(&lock_path)
         && meta.file_type().is_symlink()
     {
@@ -2099,7 +2333,67 @@ mod tests {
             oid: "0".repeat(40),
             executable: false,
             path: path.to_string(),
+            size: 0,
         }
+    }
+
+    #[test]
+    fn the_default_cache_root_falls_back_to_the_windows_profile_folders() {
+        fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect();
+            move |name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+            }
+        }
+        let root = |pairs: &[(&str, &str)], windows: bool| {
+            default_cache_root(env(pairs), windows).expect("a root")
+        };
+        // Native Windows sets neither HOME nor XDG_CACHE_HOME.
+        let profile: &[(&str, &str)] = &[
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("USERPROFILE", r"C:\Users\me"),
+        ];
+        assert_eq!(
+            root(profile, true),
+            Path::new(r"C:\Users\me\AppData\Local").join("hachi")
+        );
+        assert_eq!(
+            root(
+                &[("LOCALAPPDATA", " "), ("USERPROFILE", r"C:\Users\me")],
+                true
+            ),
+            Path::new(r"C:\Users\me").join(".cache").join("hachi")
+        );
+        // The portable variables still come first, in their order.
+        let portable: [(&[(&str, &str)], &str); 3] = [
+            (
+                &[("HOME", "/home/me"), ("LOCALAPPDATA", "C:")],
+                "/home/me/.cache/hachi",
+            ),
+            (
+                &[("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home/me")],
+                "/xdg/hachi",
+            ),
+            (
+                &[(ENV_CACHE_DIR, " /custom "), ("XDG_CACHE_HOME", "/xdg")],
+                "/custom",
+            ),
+        ];
+        for (pairs, expected) in portable {
+            assert_eq!(root(pairs, true), Path::new(expected));
+            assert_eq!(root(pairs, false), Path::new(expected));
+        }
+        // Elsewhere the Windows folders are never consulted.
+        let err = default_cache_root(env(profile), false).expect_err("no portable variable");
+        assert!(err.to_string().contains("HACHI_CACHE_DIR"), "{err}");
+        let err = default_cache_root(env(&[("USERPROFILE", "")]), true).expect_err("blank");
+        assert!(err.to_string().contains("USERPROFILE"), "{err}");
     }
 
     #[test]
@@ -2317,19 +2611,196 @@ mod tests {
     }
 
     #[test]
-    fn export_destinations_are_built_from_components_and_never_merged() {
-        let root = scratch("export-dest");
-        let mut created = HashSet::new();
-        let dest = export_destination(&root, "a/b/c.toml", &mut created).expect("dest");
-        assert_eq!(dest, root.join("a").join("b").join("c.toml"));
-        assert!(root.join("a/b").is_dir());
-        // A second file in the same directories reuses them.
-        export_destination(&root, "a/b/d.toml", &mut created).expect("same dirs");
-        // A directory this export did not create (here made behind its back) is a collision.
+    fn export_files_are_created_through_held_directories_and_never_merged() {
+        use std::io::Write as _;
+
+        let base = scratch("export-tree");
+        let root = base.join("stack");
+        fs::create_dir_all(&root).expect("mkdir");
+        let held = Dir::open(&root).expect("open the export");
+        let mut tree = ExportTree::new(&held);
+        tree.create_file("a/b/c.toml", false)
+            .expect("c")
+            .write_all(b"c")
+            .expect("write c");
+        assert_eq!(
+            fs::read_to_string(root.join("a/b/c.toml")).expect("read"),
+            "c"
+        );
+        // A second file in the same directories reuses them, and a directory the listing names
+        // again after another one is reopened through its held parent.
+        tree.create_file("a/b/d.toml", false).expect("same dirs");
+        tree.create_file("a/z.toml", false).expect("a parent");
+        tree.create_file("e/f.toml", false).expect("a sibling");
+        tree.create_file("a/b/g.toml", false)
+            .expect("a directory listed again");
+        // A directory, or a file, this export did not create (here made behind its back) is a
+        // collision.
         fs::create_dir_all(root.join("x")).expect("mkdir");
-        let err = export_destination(&root, "x/y.toml", &mut created).expect_err("merged");
+        let err = tree
+            .create_file("x/y.toml", false)
+            .expect_err("merged directory");
         assert!(err.to_string().contains("collides"), "{err}");
-        remove_read_only_tree(&root).expect("cleanup");
+        let err = tree
+            .create_file("a/b/c.toml", false)
+            .expect_err("merged file");
+        assert!(err.to_string().contains("collides"), "{err}");
+
+        // The export's path is replaced by another directory: the files keep going into the
+        // directories the export holds, never to the path.
+        fs::rename(&root, base.join("moved")).expect("move the export away");
+        fs::create_dir_all(root.join("a/b")).expect("a decoy at the old path");
+        tree.create_file("a/b/h.toml", false)
+            .expect("into the held directory");
+        tree.create_file("new/i.toml", false)
+            .expect("a new directory");
+        assert!(base.join("moved/a/b/h.toml").is_file());
+        assert!(base.join("moved/new/i.toml").is_file());
+        assert!(!root.join("a/b/h.toml").exists() && !root.join("new").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = tree.create_file("run.sh", true).expect("an executable");
+            let mode = file.metadata().expect("stat").permissions().mode();
+            assert_eq!(mode & 0o100, 0o100, "{mode:o}");
+            let plain = tree.create_file("plain.txt", false).expect("a plain file");
+            let mode = plain.metadata().expect("stat").permissions().mode();
+            assert_eq!(mode & 0o111, 0, "{mode:o}");
+        }
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    /// Run git with `args` in `repo` (none of the caller's repository context), fed `input`; its
+    /// standard output, trimmed.
+    fn git_in(repo: &Path, args: &[&str], input: &[u8]) -> String {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let mut cmd = Command::new("git");
+        clear_git_repo_env(&mut cmd);
+        let mut child = cmd
+            .current_dir(repo)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input)
+            .expect("write to git");
+        let out = child.wait_with_output().expect("wait for git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("UTF-8")
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn an_export_is_bounded_and_spooled_in_runs_through_held_directories() {
+        let base = scratch("export-runs");
+        let repo = base.join("fetch");
+        fs::create_dir_all(&repo).expect("mkdir");
+        git_in(&repo, &["init", "--quiet"], b"");
+        let blob = |bytes: &[u8]| git_in(&repo, &["hash-object", "-w", "--stdin"], bytes);
+        let tree = |entries: String| git_in(&repo, &["mktree"], entries.as_bytes());
+        let files: [(&str, &[u8]); 5] = [
+            ("a.txt", b"aaaa"),
+            ("dir/b.txt", b"bb"),
+            ("dir/sub/c.sh", b"#!/bin/sh\n"),
+            ("dir/sub/d.txt", b""),
+            ("e.txt", b"0123456789"),
+        ];
+        let [a, b, c, d, e] = files.map(|(_, bytes)| blob(bytes));
+        let sub = tree(format!("100755 blob {c}\tc.sh\n100644 blob {d}\td.txt\n"));
+        let dir = tree(format!("100644 blob {b}\tb.txt\n040000 tree {sub}\tsub\n"));
+        let root = tree(format!(
+            "100644 blob {a}\ta.txt\n040000 tree {dir}\tdir\n100644 blob {e}\te.txt\n"
+        ));
+        let timeout = Duration::from_secs(60);
+
+        // The files' total size is bounded before anything is written.
+        let total = 4 + 2 + 10 + 10;
+        let blobs = list_tree_blobs(&repo, &root, timeout, total).expect("exactly the limit");
+        let err = list_tree_blobs(&repo, &root, timeout, total - 1).expect_err("one byte over");
+        assert!(
+            err.to_string()
+                .contains(&format!("more than {} bytes", total - 1)),
+            "{err}"
+        );
+        assert_eq!(
+            blobs
+                .iter()
+                .map(|blob| (blob.path.as_str(), blob.size, blob.executable))
+                .collect::<Vec<_>>(),
+            [
+                ("a.txt", 4, false),
+                ("dir/b.txt", 2, false),
+                ("dir/sub/c.sh", 10, true),
+                ("dir/sub/d.txt", 0, false),
+                ("e.txt", 10, false),
+            ]
+        );
+
+        // Five blob bytes per spooled run: every blob is still written as committed.
+        let exported = base.join("stack");
+        fs::create_dir_all(&exported).expect("mkdir");
+        let export = Dir::open(&exported).expect("open the export");
+        let fetch = Dir::open(&repo).expect("open the repository");
+        export_blobs(&fetch, &blobs, &export, timeout, 5).expect("export");
+        for (path, bytes) in files {
+            assert_eq!(fs::read(exported.join(path)).expect(path), bytes, "{path}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &str| {
+                fs::metadata(exported.join(path))
+                    .expect("stat")
+                    .permissions()
+                    .mode()
+            };
+            assert_eq!(mode("dir/sub/c.sh") & 0o100, 0o100);
+            assert_eq!(mode("a.txt") & 0o111, 0);
+        }
+        // The spool held one run at a time: only the last blob is left in it.
+        assert_eq!(
+            fs::metadata(repo.join("hachi-export-contents"))
+                .expect("the spool")
+                .len(),
+            u64::try_from(format!("{e} blob 10\n").len() + 10 + 1).expect("fits")
+        );
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn spooled_runs_hold_at_most_their_share_of_blob_bytes() {
+        let sized = |size: u64| TreeBlob { size, ..blob("f") };
+        let blobs: Vec<TreeBlob> = [1, MAX_SPOOL_BYTES - 1, 1, MAX_SPOOL_BYTES * 3, 0, 5]
+            .into_iter()
+            .map(sized)
+            .collect();
+        let runs: Vec<Vec<u64>> = spool_runs(&blobs, MAX_SPOOL_BYTES)
+            .map(|run| run.iter().map(|blob| blob.size).collect())
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                vec![1, MAX_SPOOL_BYTES - 1],
+                vec![1],
+                vec![MAX_SPOOL_BYTES * 3],
+                vec![0, 5],
+            ]
+        );
+        assert_eq!(spool_runs(&[], MAX_SPOOL_BYTES).count(), 0);
     }
 
     #[cfg(unix)]
@@ -2503,11 +2974,12 @@ mod tests {
         let stage = scratch("stage");
         write(&stage.join("stack/_cross_target/a.toml"), "a = 1\n");
         write(&stage.join("fetch/.git/HEAD"), "ref: refs/heads/main\n");
-        discard_fetch_dir(&stage, &stage.join("fetch")).expect("discard");
+        let held = Dir::open(&stage).expect("open the stage");
+        discard_fetch_dir(&held).expect("discard");
         assert!(!stage.join("fetch").exists());
 
         write(&stage.join("stray/file"), "x");
-        let err = discard_fetch_dir(&stage, &stage.join("fetch")).expect_err("stray entry");
+        let err = discard_fetch_dir(&held).expect_err("stray entry");
         assert!(err.to_string().contains("refusing to publish"), "{err}");
         remove_read_only_tree(&stage).expect("cleanup");
     }
@@ -2559,7 +3031,7 @@ mod tests {
         write(&stage.join("stack/_cross_target/a.toml"), "a = 1\n");
         write(&stage.join("fetch/.git/HEAD"), "ref: refs/heads/main\n");
         fs::set_permissions(&stage, fs::Permissions::from_mode(0o555)).expect("chmod stage");
-        let result = discard_fetch_dir(&stage, &stage.join("fetch"));
+        let result = discard_fetch_dir(&Dir::open(&stage).expect("open the stage"));
         fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).expect("restore stage");
         assert!(result.is_err(), "a failed cleanup must not be ignored");
         remove_read_only_tree(&stage).expect("cleanup");
@@ -2860,6 +3332,79 @@ mod tests {
             !err.contains("cached-user") && !err.contains("pinned-user"),
             "{err}"
         );
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn offline_cache_diagnostics_never_quote_a_malformed_metadata_field() {
+        const SECRET: &str = "ghp_cacheMetadataSecret0123456789";
+        let base = scratch("meta-malformed");
+        let entry = EntryPaths::new(&base, "v0.10.0-0123456789abcdef");
+        write(&entry.stack_dir.join("_cross_target/a.toml"), "a = 1\n");
+        // A published entry is read-only throughout, so its digest is checked too.
+        set_read_only_recursive(&entry.version_dir).expect("read-only entry");
+        let repo = "https://example.invalid/team/hachi.git";
+        let commit = "c".repeat(40);
+        let write_meta = |text: &str| {
+            remove_read_only_tree(&entry.meta_path).expect("remove the previous metadata");
+            write(&entry.meta_path, text);
+            make_file_read_only(&entry.meta_dir, &entry.meta_name).expect("read-only metadata");
+        };
+        let meta = |repo: &str, version: &str, resolved_commit: &str, sha256: &str| {
+            serde_json::to_string(&CacheMeta {
+                repo: repo.to_string(),
+                version: version.to_string(),
+                resolved_commit: resolved_commit.to_string(),
+                sha256: sha256.to_string(),
+                fetched_at_unix: 1,
+                export_format: EXPORT_FORMAT,
+                legacy_sha256: None,
+            })
+            .expect("json")
+        };
+        let pin = |version: &str| HachiPin {
+            repo: repo.to_string(),
+            version: version.to_string(),
+            sha256: None,
+        };
+        let digest = "a".repeat(64);
+        for (text, pinned, expected) in [
+            (
+                meta(SECRET, "v0.10.0", &commit, &digest),
+                "v0.10.0",
+                "<not a valid repository URL>",
+            ),
+            (
+                meta(repo, &format!("v1 {SECRET}"), &commit, &digest),
+                "v0.10.0",
+                "<not a valid version>",
+            ),
+            (
+                meta(repo, &commit, SECRET, &digest),
+                commit.as_str(),
+                "<not a valid commit ID>",
+            ),
+            (
+                meta(repo, "v0.10.0", &commit, SECRET),
+                "v0.10.0",
+                "<not a valid sha256 digest>",
+            ),
+            (
+                format!(
+                    "{{\"repo\":\"{repo}\",\"version\":\"v0.10.0\",\"resolved_commit\":\"{commit}\",\"sha256\":\"{digest}\",\"fetched_at_unix\":\"{SECRET}\"}}"
+                ),
+                "v0.10.0",
+                "corrupt cache metadata",
+            ),
+        ] {
+            write_meta(&text);
+            let err = match load_existing(&entry, &pin(pinned), true) {
+                Err(err) => err.to_string(),
+                Ok(_) => panic!("a mismatching entry was served for {expected}"),
+            };
+            assert!(err.contains(expected), "expected {expected:?} in: {err}");
+            assert!(!err.contains(SECRET), "leaked: {err}");
+        }
         remove_read_only_tree(&base).expect("cleanup");
     }
 

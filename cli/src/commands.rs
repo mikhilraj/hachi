@@ -11,9 +11,9 @@ use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME,
-    absolutize_path, atomic_copy_in, discover_repo_root, local_path_override, normalize_sha256,
-    read_manifest_at, read_text_capped, redact_repo_url, stack_version_in_dir, validate_repo_url,
-    validate_version_ref, write_manifest_in,
+    absolutize_path, atomic_copy_in, create_manifest_in, create_new_in, discover_repo_root,
+    local_path_override, normalize_sha256, read_manifest_at, read_text_capped, redact_repo_url,
+    stack_version_in_dir, validate_repo_url, validate_version_ref, write_manifest_in,
 };
 
 /// Safety cap when reading a stack's `STACK.md` for upgrade notes.
@@ -167,7 +167,7 @@ pub fn cmd_init(
             repo_root.join(CONFIG_DIR_NAME).display()
         ))
     })?;
-    write_manifest_in(&config, MANIFEST_FILE_NAME, &pin)?;
+    publish_init_manifest(&config, &pin, force)?;
 
     println!("Initialized {}", manifest_shown.display());
     println!("  repo:    {}", redact_repo_url(&pin.repo));
@@ -214,6 +214,43 @@ fn manifest_exists_for_init(repo: &Dir, force: bool) -> Result<bool> {
             "{} exists but is not a regular file",
             path.display()
         ))),
+    }
+}
+
+/// Publish `hachi init`'s pin manifest in the destination's configuration directory `config`.
+///
+/// With `force` an existing manifest is replaced (see [`write_manifest_in`]). Without it the
+/// manifest is only ever created, all the way to the final write: one that appeared after the
+/// checks above (an editor saving it, say, which the init lock does not hold off) is refused and
+/// kept as it is, never replaced (see [`create_manifest_in`]).
+fn publish_init_manifest(config: &Dir, pin: &HachiPin, force: bool) -> Result<()> {
+    if force {
+        return write_manifest_in(config, MANIFEST_FILE_NAME, pin);
+    }
+    create_manifest_in(config, MANIFEST_FILE_NAME, pin).map_err(|err| match err {
+        HachiError::AlreadyExists(_) => HachiError::AlreadyExists(format!(
+            "{} appeared while `hachi init` ran and is kept as it is; pass --force to overwrite it",
+            config.path().join(MANIFEST_FILE_NAME).display()
+        )),
+        other => other,
+    })
+}
+
+/// Write the template file `name` of the destination directory `dst` from `source`; return
+/// whether it was written (`false`: a file there is kept).
+///
+/// With `force` a regular file there is replaced (see [`atomic_copy_in`]). Without it the file is
+/// only ever created, all the way to the final write: a regular file that appeared after the
+/// destination was checked is kept, as one found by the check would be, and anything else there
+/// is refused; nothing is ever replaced (see [`create_new_in`]).
+fn publish_template(dst: &Dir, name: &str, source: &mut dyn Read, force: bool) -> Result<bool> {
+    if force {
+        return atomic_copy_in(dst, name, source).map(|()| true);
+    }
+    match create_new_in(dst, name, source) {
+        Ok(()) => Ok(true),
+        Err(HachiError::AlreadyExists(_)) if dst.kind(name)? == Some(EntryKind::File) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
@@ -630,12 +667,15 @@ fn copy_template_dir(
                     // Streamed through a fixed-size buffer, never held in memory whole, and
                     // exactly as long as the template was when it was opened.
                     let mut source = ExactLength::new(file, len);
-                    let written = atomic_copy_in(dst, &name, &mut source);
+                    let written = publish_template(dst, &name, &mut source, force);
                     if source.changed {
                         return Err(changed());
                     }
-                    written?;
-                    *copied += 1;
+                    if written? {
+                        *copied += 1;
+                    } else {
+                        *skipped += 1;
+                    }
                 }
             }
             // A FIFO, socket or device is no template.
@@ -895,6 +935,67 @@ fn parse_heading_version(raw: &str) -> Option<HeadingVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_force_init_never_replaces_a_file_that_appeared_after_its_checks() {
+        let base = std::env::temp_dir().join(format!(
+            "hachi-commands-create-only-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&base).expect("scratch dir");
+        let dst = Dir::open(&base).expect("open");
+        // Each file is put in place after the destination was checked, as an editor could.
+        fs::write(base.join("project.toml"), "the editor's").expect("write");
+        assert!(
+            !publish_template(&dst, "project.toml", &mut &b"template"[..], false)
+                .expect("kept as found")
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("project.toml")).expect("read"),
+            "the editor's"
+        );
+        fs::create_dir(base.join("taken-dir")).expect("mkdir");
+        let err = publish_template(&dst, "taken-dir", &mut &b"template"[..], false)
+            .expect_err("not a regular file");
+        assert!(matches!(err, HachiError::AlreadyExists(_)), "{err}");
+        assert!(publish_template(&dst, "new.toml", &mut &b"template"[..], false).expect("new"));
+        assert_eq!(
+            fs::read_to_string(base.join("new.toml")).expect("read"),
+            "template"
+        );
+
+        let pin = HachiPin {
+            repo: DEFAULT_STACK_REPO.to_string(),
+            version: "v0.10.0".to_string(),
+            sha256: None,
+        };
+        fs::write(base.join(MANIFEST_FILE_NAME), "# the editor's pin\n").expect("write");
+        let err = publish_init_manifest(&dst, &pin, false).expect_err("a manifest appeared");
+        assert!(
+            matches!(&err, HachiError::AlreadyExists(message) if message.contains("--force")),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join(MANIFEST_FILE_NAME)).expect("read"),
+            "# the editor's pin\n"
+        );
+        // `--force` replaces both.
+        publish_init_manifest(&dst, &pin, true).expect("forced");
+        assert!(
+            fs::read_to_string(base.join(MANIFEST_FILE_NAME))
+                .expect("read")
+                .contains("version = \"v0.10.0\"")
+        );
+        assert!(
+            publish_template(&dst, "project.toml", &mut &b"template"[..], true).expect("forced")
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("project.toml")).expect("read"),
+            "template"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
 
     fn v(major: u32, minor: u32, patch: u32) -> Option<SemVer> {
         Some(SemVer {

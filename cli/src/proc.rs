@@ -232,6 +232,20 @@ mod imp {
             Err(err) => Some(err),
         };
 
+        // `ECHILD` from `waitid` (during supervision, or asked once more now) means the child is
+        // no longer this process's to reap: something else in this process (a host that ignores
+        // `SIGCHLD`, or waits for any child) has reaped it, so its PID, and the process group ID
+        // it named, may already belong to unrelated processes. Then nothing is signalled or
+        // reaped: the registration is only withdrawn, and the call fails.
+        let lost = |err: &io::Error| err.raw_os_error() == Some(libc::ECHILD);
+        if supervision_error.as_ref().is_some_and(lost) || has_exited(pid).is_err_and(|e| lost(&e))
+        {
+            registration.finish(|| ());
+            return Err(io::Error::other(
+                "the child process was reaped by something else in this process (waitid: ECHILD), so its process ID may name another process by now; it was not signalled",
+            ));
+        }
+
         // Deadline reached or supervision failed: the child has not been reaped, so `-pid` still
         // names exactly its process group. Only the cleanup owner signals and reaps it.
         let status = registration.finish(|| {
@@ -463,10 +477,23 @@ mod imp {
 
         /// Kill and reap every supervised group, then re-raise `signal` with its default action.
         ///
-        /// Only async-signal-safe calls (`kill`, `waitpid`, `sigaction`, `raise`) and lock-free
-        /// atomics.
+        /// Exactly one handler does this: the first to set `TERMINATING`. A handler only blocks
+        /// the termination signals on its own thread, so in a multithreaded process another one
+        /// can arrive on another thread meanwhile; that handler never restores a default action
+        /// or re-raises (which would end this process while the first still kills, reaps or
+        /// removes what it claimed) but waits for the first to end the process.
+        ///
+        /// Only async-signal-safe calls (`kill`, `waitpid`, `sigaction`, `raise`, `pause`) and
+        /// lock-free atomics.
         extern "C" fn on_termination(signal: libc::c_int) {
-            TERMINATING.store(true, Ordering::SeqCst);
+            if TERMINATING.swap(true, Ordering::SeqCst) {
+                loop {
+                    // SAFETY: `pause` only waits for a signal. The termination signals stay
+                    // blocked on this thread while its handler runs, and the owning handler ends
+                    // the process.
+                    unsafe { libc::pause() };
+                }
+            }
             // A spawn in progress on another thread registers its child, and a cleanup in progress
             // there reaps its child, before this goes on. (On their own thread these signals are
             // blocked until they are done.)
@@ -770,6 +797,50 @@ mod imp {
                 });
                 assert_eq!(status.code(), Some(7));
                 assert_eq!(blocked_now(), before, "the signal mask was not restored");
+            }
+
+            #[test]
+            fn a_second_handler_waits_for_the_first_to_end_the_process() {
+                // SAFETY: the forked child makes only async-signal-safe calls (signal masks and
+                // dispositions, atomics, `raise`, `pause`, `_exit`); the parent waits for it and
+                // kills it.
+                let pid = unsafe { libc::fork() };
+                assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+                if pid == 0 {
+                    // SAFETY: as above.
+                    unsafe {
+                        let mut default: libc::sigaction = std::mem::zeroed();
+                        default.sa_sigaction = libc::SIG_DFL;
+                        libc::sigaction(libc::SIGTERM, &default, ptr::null_mut());
+                        // Another thread's handler owns the cleanup and is still at it.
+                        TERMINATING.store(true, Ordering::SeqCst);
+                        install_handler(libc::SIGTERM);
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGTERM);
+                        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, ptr::null_mut());
+                        libc::raise(libc::SIGTERM);
+                        // Reached only if the handler returned instead of waiting.
+                        libc::_exit(3);
+                    }
+                }
+                // Long enough for a handler that ends the process itself to have done so.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let mut status = 0;
+                // SAFETY: polls this test's own child.
+                let running = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0;
+                if running {
+                    // SAFETY: the unreaped child `pid` is this test's own; it is then reaped.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                        libc::waitpid(pid, &mut status, 0);
+                    }
+                }
+                assert!(
+                    running,
+                    "the second handler did not wait for the owner of the cleanup: {status:#x}"
+                );
+                assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL);
             }
 
             #[test]
@@ -1283,6 +1354,67 @@ mod tests {
                 .wait_terminated(Duration::from_secs(5))
                 .expect("observe the descendant"),
             "descendant {descendant} survived the timed-out process group"
+        );
+    }
+
+    #[test]
+    fn a_child_reaped_elsewhere_is_never_signalled() {
+        // A host that ignores SIGCHLD has the kernel reap each child as it exits, so `waitid`
+        // then answers ECHILD. That disposition is process-wide, so it is set in a forked child
+        // alone, which runs a shell that exits at once and leaves a descendant in its process
+        // group, not holding the output streams. Signalling the group (or the reaped PID) could
+        // reach unrelated processes once those numbers are reused, so neither may happen.
+        let mut witness = Witness::new("reaped-elsewhere");
+        let script = format!("{} >/dev/null 2>&1 & exit 0", witness.hold("cat"));
+        // SAFETY: the child only allocates (which the system allocator supports after `fork`,
+        // having reset its locks for the child), spawns and supervises one command, and ends
+        // with `_exit`; the parent waits for it.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: changes this forked child's own SIGCHLD disposition, then ends it.
+            unsafe {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &script]);
+                let code = match run_command_bounded(&mut cmd, Duration::from_secs(20), 1024) {
+                    Err(err) if err.to_string().contains("ECHILD") => 0,
+                    Err(_) => 2,
+                    Ok(_) => 3,
+                };
+                libc::_exit(code);
+            }
+        }
+        let descendant = witness.wait_announced(Duration::from_secs(20));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut status = 0;
+        // SAFETY: polls this test's own child.
+        while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != pid {
+            if Instant::now() >= deadline {
+                // SAFETY: the unreaped child `pid` is this test's own; it is then reaped.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                panic!("the supervising child never returned");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the run did not fail with ECHILD: {status:#x}"
+        );
+        assert_eq!(
+            witness.observe().expect("observe the descendant"),
+            Liveness::Running,
+            "descendant {descendant} was signalled after its leader was reaped elsewhere"
+        );
+        witness.stop_holder();
+        assert!(
+            witness
+                .wait_terminated(Duration::from_secs(10))
+                .expect("observe the stopped descendant"),
+            "descendant {descendant} outlived the end of its shutdown channel"
         );
     }
 

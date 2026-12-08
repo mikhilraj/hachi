@@ -10,7 +10,7 @@ use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_named_gate};
 use crate::pin::{
     ResolutionMode, ResolvedStack, discover_repo_root, read_text_capped, redact_repo_url,
-    stack_version_in_md,
+    stack_version_in_md, toml_error_position,
 };
 
 const ARBITER: &str = "_cross_target";
@@ -676,12 +676,15 @@ fn load_product_scope(
 
     let parsed: toml::Value = match toml::from_str(&text) {
         Ok(v) => v,
+        // Only the position is reported: the parser's message can quote a source line, which
+        // may hold a private value (see `toml_error_position`).
         Err(err) => {
             warnings.push(
                 budget,
                 format!(
-                    "failed to parse {}: {err}; scoping to ['{ARBITER}'] only",
-                    shown.display()
+                    "failed to parse {}{}: TOML syntax error; scoping to ['{ARBITER}'] only",
+                    shown.display(),
+                    toml_error_position(&text, &err)
                 ),
             )?;
             return Ok(unscoped(warnings, active_set));
@@ -732,6 +735,10 @@ fn load_product_scope(
             let Some(tbl) = item.as_table() else {
                 continue;
             };
+            // Every row costs its record, and every list element its own string, besides the
+            // bytes of its text: charged before they are stored, so rows and elements that are
+            // empty (`[[modules]]` alone, `layers = ["", ...]`) are counted too.
+            budget.charge(std::mem::size_of::<ModuleSummary>())?;
             let name = tbl
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -747,34 +754,16 @@ fn load_product_scope(
                 Some(toml::Value::String(s)) => s.clone(),
                 _ => String::new(),
             };
-            let string_array = |key: &str| -> Vec<String> {
-                tbl.get(key)
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(ToString::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+            budget.charge_all([name.as_str(), &target, &phase])?;
             let module = ModuleSummary {
                 name,
                 target,
                 phase,
-                layers: string_array("layers"),
+                layers: charged_strings(tbl, "layers", budget)?,
                 exports: tbl.get("exports").and_then(|v| v.as_bool()),
-                features: string_array("features"),
-                roles: string_array("roles"),
+                features: charged_strings(tbl, "features", budget)?,
+                roles: charged_strings(tbl, "roles", budget)?,
             };
-            budget.charge_all([module.name.as_str(), &module.target, &module.phase])?;
-            budget.charge_all(
-                module
-                    .layers
-                    .iter()
-                    .chain(&module.features)
-                    .chain(&module.roles)
-                    .map(String::as_str),
-            )?;
             modules.push(module);
         }
     }
@@ -784,6 +773,29 @@ fn load_product_scope(
         modules,
         warnings: warnings.list,
     })
+}
+
+/// The strings of the array `key` of the TOML table `tbl` (other elements skipped), each charged
+/// to `budget` before it is stored: its bytes and the `String` that holds them, so an empty one
+/// is counted as well.
+fn charged_strings(
+    tbl: &toml::Table,
+    key: &str,
+    budget: &mut ResponseBudget,
+) -> Result<Vec<String>> {
+    let mut strings = Vec::new();
+    for item in tbl
+        .get(key)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(text) = item.as_str() {
+            budget.charge(text.len().saturating_add(std::mem::size_of::<String>()))?;
+            strings.push(text.to_string());
+        }
+    }
+    Ok(strings)
 }
 
 fn load_project_identity(
@@ -864,6 +876,23 @@ fn read_override(
         .map(|content| OverrideDocument { path: rel, content }))
 }
 
+/// The targets the rule `parsed` names in `[metadata] binds`, each trimmed as every other target
+/// identifier is (blank entries dropped); `None` when it has no `binds` array.
+///
+/// Every question about what a rule binds is answered from this one reading: whether the rule (or
+/// an override) applies, which active targets a listing shows it binding, whether a lookup
+/// serves it and which rules bind a target. A padded entry therefore never makes a rule count as
+/// applying (or as overriding another) while being left out of a listing or refused by a lookup.
+fn bound_targets(parsed: &toml::Value) -> Option<impl Iterator<Item = &str>> {
+    let binds = parsed.get("metadata")?.get("binds")?.as_array()?;
+    Some(
+        binds
+            .iter()
+            .filter_map(|bind| bind.as_str().map(str::trim))
+            .filter(|bind| !bind.is_empty()),
+    )
+}
+
 /// Whether a product override file applies to the active targets (non-`_cross_target` overrides
 /// always apply to their active target; `_cross_target` overrides apply only when binding at least
 /// one active target).
@@ -871,17 +900,7 @@ fn rule_applies_to_active(target: &str, parsed: &toml::Value, active_set: &BTree
     if target != ARBITER {
         return true;
     }
-    match parsed
-        .get("metadata")
-        .and_then(|m| m.get("binds"))
-        .and_then(|v| v.as_array())
-    {
-        Some(arr) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .any(|b| !b.is_empty() && active_set.contains(b)),
-        None => true,
-    }
+    bound_targets(parsed).is_none_or(|mut binds| binds.any(|bind| active_set.contains(bind)))
 }
 
 fn active_binding_set(
@@ -892,17 +911,12 @@ fn active_binding_set(
     if target != ARBITER {
         return None;
     }
-    parsed
-        .get("metadata")
-        .and_then(|m| m.get("binds"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim))
-                .filter(|b| !b.is_empty() && active_set.contains(*b))
-                .map(ToString::to_string)
-                .collect()
-        })
+    bound_targets(parsed).map(|binds| {
+        binds
+            .filter(|bind| active_set.contains(bind))
+            .map(ToString::to_string)
+            .collect()
+    })
 }
 
 /// Read a product override only when it applies to the currently active targets.
@@ -928,12 +942,14 @@ fn read_applicable_override(
 ///
 /// Every regular file there counts, except a `_cross_target` override whose `[metadata] binds`
 /// names no active target. The file is found without being opened, so one that may not be read
-/// is found as well. A `_cross_target` override that cannot be read as text (it cannot be
-/// opened, is not UTF-8, is over the per-file size cap, or its read fails) counts as applying, as
-/// an unparseable one does: what it binds is unknown, and one such file must not fail the whole
-/// listing. Reaching the file is checked as for every read: a symlink on its path, or the file
-/// itself being one, is still refused, and a directory on its path that cannot be opened or
-/// searched still fails the listing.
+/// is found as well. A `_cross_target` override that cannot be read as text (its read permission
+/// is withheld, it is not UTF-8, it is over the per-file size cap, or its read fails) counts as
+/// applying, as an unparseable one does: what it binds is unknown, and one such file must not
+/// fail the whole listing. Any other failure to open it, such as an entry that kept being
+/// replaced while it was opened, fails the listing instead of being reported as an override.
+/// Reaching the file is checked as for every read: a symlink on its path, or the file itself
+/// being one, is still refused, and a directory on its path that cannot be opened or searched
+/// still fails the listing.
 fn has_applicable_override(
     app: Option<&QueryRoot>,
     target: &str,
@@ -957,10 +973,7 @@ fn has_applicable_override(
         Ok(Some(found)) => found,
         // Replaced by something other than a regular file since it was found.
         Ok(None) => return Ok(false),
-        // A regular file that cannot be opened, such as one whose read permission is withheld.
-        Err(HachiError::Io { .. }) => return Ok(true),
-        // A symlink swapped in since the file was found is refused all the same.
-        Err(err) => return Err(err),
+        Err(err) => return unopened_override_applies(err),
     };
     Ok(
         read_text_capped(file, len, &app.path().join(&rel), MAX_QUERY_FILE_BYTES)
@@ -968,6 +981,19 @@ fn has_applicable_override(
             .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
             .is_none_or(|parsed| rule_applies_to_active(target, &parsed, active_set)),
     )
+}
+
+/// Whether a `_cross_target` override found as a regular file that then failed to open with
+/// `err` counts as applying: only one whose read permission is withheld does. Any other failure
+/// is no answer and is returned: an entry that kept being replaced while it was opened (its
+/// bounded retries ran out), a failed open, or a symlink swapped in since the file was found.
+fn unopened_override_applies(err: HachiError) -> Result<bool> {
+    match err {
+        HachiError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied => {
+            Ok(true)
+        }
+        err => Err(err),
+    }
 }
 
 fn file_stem_string(rel: &str) -> String {
@@ -1257,11 +1283,9 @@ fn build_rule_summary(
         .to_string();
 
     let binds_active_targets = if target == ARBITER {
-        if let Some(arr) = meta.and_then(|m| m.get("binds")).and_then(|v| v.as_array()) {
-            let active_binds: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .filter(|b| active_set.contains(b))
+        if let Some(binds) = bound_targets(parsed) {
+            let active_binds: Vec<String> = binds
+                .filter(|bind| active_set.contains(bind))
                 .map(ToString::to_string)
                 .collect();
             // Skip `_cross_target` rules that bind zero targets active in this project.
@@ -1393,23 +1417,13 @@ pub fn get_rule(
         }
     };
 
-    // Enforce active-binding scoping for `_cross_target` rules too.
-    if target == ARBITER
-        && let Some(arr) = parsed
-            .get("metadata")
-            .and_then(|m| m.get("binds"))
-            .and_then(|v| v.as_array())
-    {
-        let has_active_bound = arr
-            .iter()
-            .filter_map(|v| v.as_str())
-            .any(|b| active_set.contains(b));
-        if !has_active_bound {
-            return Err(HachiError::InactiveTarget {
-                target: format!("{ARBITER}:{query_id} (binds no active target)"),
-                active: active_targets.join(", "),
-            });
-        }
+    // Enforce active-binding scoping for `_cross_target` rules too, by the same reading of
+    // `[metadata] binds` the listing uses.
+    if !rule_applies_to_active(target, &parsed, &active_set) {
+        return Err(HachiError::InactiveTarget {
+            target: format!("{ARBITER}:{query_id} (binds no active target)"),
+            active: active_targets.join(", "),
+        });
     }
 
     let meta = parsed.get("metadata").and_then(|v| v.as_table());
@@ -1704,12 +1718,7 @@ fn parse_arbiter_binding_note(
     let Some(meta) = parsed.get("metadata").and_then(|v| v.as_table()) else {
         return Ok(None);
     };
-    let binds_target = meta
-        .get("binds")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().any(|x| x.as_str() == Some(target)))
-        .unwrap_or(false);
-    if !binds_target {
+    if !bound_targets(&parsed).is_some_and(|mut binds| binds.any(|bind| bind == target)) {
         return Ok(None);
     }
     let stem = file_stem_string(rel);
@@ -2290,6 +2299,92 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         swapper.join().expect("swapper");
         assert!(served > 0, "the real file was never read");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn every_module_list_element_is_charged_its_storage() {
+        let table: toml::Table =
+            toml::from_str("layers = [\"\", \"\", \"ab\", 3]\n").expect("toml");
+        let mut budget = ResponseBudget::new();
+        let layers = charged_strings(&table, "layers", &mut budget).expect("charged");
+        assert_eq!(layers, ["", "", "ab"]);
+        assert_eq!(
+            budget.used,
+            u64::try_from(3 * std::mem::size_of::<String>() + 2).expect("fits")
+        );
+        // An empty element is not free: one more is refused once the budget is spent.
+        let mut spent = ResponseBudget::new();
+        spent
+            .charge(usize::try_from(MAX_QUERY_RESPONSE_BYTES).expect("fits"))
+            .expect("exactly the limit");
+        let empty: toml::Table = toml::from_str("layers = [\"\"]\n").expect("toml");
+        let err = charged_strings(&empty, "layers", &mut spent).expect_err("over the limit");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+    }
+
+    #[test]
+    fn only_a_withheld_read_permission_makes_an_unopened_override_apply() {
+        let path = Path::new("product/overrides/_cross_target/design-rules/r.toml");
+        let failed = |source: std::io::Error| HachiError::io(path, source);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(unopened_override_applies(failed(denied)).expect("a withheld read permission"));
+        // The bounded open retries running out (see `Dir::open_file`), and any other failure,
+        // are errors rather than answers.
+        for source in [
+            std::io::Error::other("the entry kept being changed while it was opened"),
+            std::io::Error::from_raw_os_error(libc::EIO),
+            std::io::Error::from_raw_os_error(libc::EMFILE),
+        ] {
+            let shown = source.to_string();
+            let err = unopened_override_applies(failed(source)).expect_err(&shown);
+            assert!(err.to_string().contains(&shown), "{err}");
+        }
+        let refused = HachiError::PathEscape("symlink refused".to_string());
+        assert!(unopened_override_applies(refused).is_err());
+    }
+
+    #[test]
+    fn an_override_swapped_while_it_is_opened_is_never_reported_as_applying() {
+        let base = scratch("override-swap");
+        let rules = base.join("product/overrides/_cross_target/design-rules");
+        // As written, the override binds no active target; the symlink's target would.
+        let inactive = "[metadata]\nbinds = [\"inactive\"]\n";
+        write(&rules.join("r.toml"), inactive);
+        write(
+            &base.join("outside.toml"),
+            "[metadata]\nbinds = [\"rust-backend\"]\n",
+        );
+        let app = QueryRoot::open(&base).expect("open root");
+        let active: BTreeSet<&str> = [ARBITER, "rust-backend"].into_iter().collect();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, rules, outside) =
+                (Arc::clone(&stop), rules.clone(), base.join("outside.toml"));
+            std::thread::spawn(move || {
+                let (file, parked) = (rules.join("r.toml"), rules.join("parked.toml"));
+                while !stop.load(Ordering::Relaxed) {
+                    fs::rename(&file, &parked).expect("park the override");
+                    symlink(&outside, &file).expect("swap in a symlink");
+                    std::thread::yield_now();
+                    fs::remove_file(&file).expect("remove the symlink");
+                    fs::rename(&parked, &file).expect("restore the override");
+                }
+            })
+        };
+        for _ in 0..3000 {
+            match has_applicable_override(Some(&app), ARBITER, "design-rules/r.toml", &active) {
+                Ok(applies) => assert!(!applies, "an override binding no active target applied"),
+                // Refused as a symlink, or given up on while it kept being swapped.
+                Err(err) => assert!(
+                    err.to_string().contains("symlink") || err.to_string().contains("changed"),
+                    "{err}"
+                ),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().expect("swapper");
         fs::remove_dir_all(&base).expect("cleanup");
     }
 

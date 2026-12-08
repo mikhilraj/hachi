@@ -171,19 +171,19 @@ impl McpServer {
     ///
     /// A frame is a single message, or a batch (JSON array) on a session that negotiated
     /// protocol revision `2025-03-26`; a batch yields one array of responses.
+    ///
+    /// The answer is exactly the line the stdio transport writes for the frame, so it has the
+    /// same bounds: it is built by the same code into memory and decoded again, which keeps at
+    /// most [`MAX_RESPONSE_BYTES`] of a batch's responses at a time, however large each result
+    /// is (a response that does not fit is replaced by a short error for the same request).
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
-        let Value::Array(messages) = msg else {
-            return self.handle_single(msg, false);
-        };
-        if let Some(rejection) = self.batch_rejection(messages) {
-            return Some(rejection);
+        let mut line = Vec::new();
+        // Writing into memory never fails, and the line is the JSON text `respond` encoded; an
+        // empty line means no response is due.
+        if self.respond(msg, &mut line).is_err() || line.is_empty() {
+            return None;
         }
-        let responses: Vec<Value> = messages
-            .iter()
-            .filter_map(|message| self.handle_single(message, true))
-            .collect();
-        // A batch of notifications alone gets no response at all.
-        (!responses.is_empty()).then_some(Value::Array(responses))
+        serde_json::from_slice(&line).ok()
     }
 
     /// The single error that answers a whole batch this session must not run, if any.
@@ -363,12 +363,19 @@ impl McpServer {
             return jsonrpc_error(id, -32602, &format!("unknown tool '{name}'"));
         };
 
+        // `arguments` is optional, but a present one is the argument container and must be an
+        // object: an explicit `null`, like any other non-object, is invalid params on every
+        // revision, never a tool's own argument validation failure.
         let empty_args = Map::new();
         let args_obj = match params_obj.get("arguments") {
-            None | Some(Value::Null) => &empty_args,
+            None => &empty_args,
             Some(Value::Object(map)) => map,
             Some(_) => {
-                return jsonrpc_error(id, -32602, "tools/call 'arguments' must be a JSON object");
+                return jsonrpc_error(
+                    id,
+                    -32602,
+                    "invalid params: tools/call 'arguments' must be a JSON object when present",
+                );
             }
         };
 
@@ -1156,6 +1163,56 @@ mod tests {
             Value::Null
         );
         assert_eq!(reply_id(&json!([1])), Value::Null);
+    }
+
+    #[test]
+    fn an_in_process_batch_answer_has_the_stdio_size_limit() {
+        let batch_session = || McpServer {
+            offline: true,
+            protocol_version: Some(BATCH_PROTOCOL_VERSION),
+        };
+        // Forty "method not found" errors that each quote a 1 MiB method name: 40 MiB of
+        // responses, which one answer must not hold.
+        let method = "m".repeat(1024 * 1024);
+        let batch = Value::Array(
+            (0..40)
+                .map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": method }))
+                .collect(),
+        );
+        let answer = batch_session()
+            .handle_message(&batch)
+            .expect("a batch answer");
+        let encoded = serde_json::to_vec(&answer).expect("json");
+        assert!(encoded.len() <= MAX_RESPONSE_BYTES, "{}", encoded.len());
+        let answers = answer.as_array().expect("an array");
+        assert_eq!(answers.len(), 40);
+        for (id, resp) in answers.iter().enumerate() {
+            assert_eq!(resp["id"], id, "{id}");
+            assert_eq!(resp["error"]["code"], -32601, "{id}");
+        }
+        let last = answers[39]["error"]["message"].as_str().expect("message");
+        assert!(last.contains("message omitted"), "{last}");
+
+        // The answer is the line the stdio transport writes for the same frame.
+        let mut line = Vec::new();
+        batch_session()
+            .respond(&batch, &mut line)
+            .expect("write into memory");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&line).expect("one JSON line"),
+            answer
+        );
+        // A single message is bounded the same way, and a notification still gets nothing.
+        let single = batch_session()
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "x".repeat(20 << 20) }))
+            .expect("an answer");
+        assert_eq!(single["error"]["code"], -32601);
+        assert!(serde_json::to_vec(&single).expect("json").len() <= MAX_RESPONSE_BYTES);
+        assert!(
+            batch_session()
+                .handle_message(&json!({ "jsonrpc": "2.0", "method": "ping" }))
+                .is_none()
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -531,7 +531,7 @@ pub fn run_repo_script(
 ) -> Result<GateOutput> {
     let (script, _) = SealedScript::seal(resolved, "repo-scripts", script_name)?;
 
-    ensure_work_tree_is_the_project(resolved, gate_name)?;
+    let top_level = ensure_work_tree_is_the_project(resolved, gate_name)?;
 
     let mut cmd = Command::new("bash");
     cmd.arg(&script.path)
@@ -539,6 +539,7 @@ pub fn run_repo_script(
         .current_dir(&resolved.repo_root)
         .env(ENV_STACK_ROOT, &resolved.stack_root);
     isolate_gate_env(&mut cmd);
+    confine_git_discovery(&mut cmd, &top_level, gate_name)?;
 
     let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
     let output = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
@@ -559,14 +560,16 @@ pub fn run_repo_script(
     ))
 }
 
-/// Refuse a shell gate unless git identifies the project root as its work tree's top level.
+/// Refuse a shell gate unless git identifies the project root as its work tree's top level, and
+/// return that top level as git printed it.
 ///
 /// The `repo-scripts/*.sh` gates change to `git rev-parse --show-toplevel` and inspect every
 /// tracked file there. A project configured in a subdirectory of a larger repository would thus be
 /// checked (or, for `rename`, rewritten) together with its sibling projects, and a project outside
 /// any work tree has no tracked files to check at all, so the gate runs only when
-/// `git rev-parse --show-toplevel` succeeds and names the project root itself.
-fn ensure_work_tree_is_the_project(resolved: &ResolvedStack, gate_name: &str) -> Result<()> {
+/// `git rev-parse --show-toplevel` succeeds and names the project root itself. The gate's own
+/// discovery is then kept below the directory holding it (see [`confine_git_discovery`]).
+fn ensure_work_tree_is_the_project(resolved: &ResolvedStack, gate_name: &str) -> Result<PathBuf> {
     let mut cmd = Command::new("git");
     cmd.args(["rev-parse", "--show-toplevel"])
         .current_dir(&resolved.repo_root);
@@ -593,20 +596,51 @@ fn ensure_work_tree_is_the_project(resolved: &ResolvedStack, gate_name: &str) ->
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let top_level = parse_top_level(&out.stdout).ok_or_else(|| {
+    let printed = parse_top_level(&out.stdout).ok_or_else(|| {
         HachiError::Git(format!(
             "git reported an unreadable work-tree top level for gate '{gate_name}'"
         ))
     })?;
-    let top_level = fs::canonicalize(&top_level).map_err(|e| HachiError::io(&top_level, e))?;
+    let top_level = fs::canonicalize(&printed).map_err(|e| HachiError::io(&printed, e))?;
     if top_level == project {
-        return Ok(());
+        return Ok(printed);
     }
     Err(HachiError::GateScope(format!(
         "gate '{gate_name}' inspects every tracked file of the git work tree at '{}', which is larger than the project at '{}'; refusing to run it over other projects (run the gate in a repository whose top level is the project, for example after `git init` there)",
         top_level.display(),
         project.display()
     )))
+}
+
+/// Keep git's repository discovery in the gate `cmd` at or below the project whose work-tree top
+/// level git printed as `top_level` (see [`ensure_work_tree_is_the_project`]).
+///
+/// The gate finds its repository again by itself (`git rev-parse --show-toplevel`), after that
+/// check. `GIT_CEILING_DIRECTORIES` names the directory holding the project, which git never
+/// enters while it looks for a repository, so should the project's git metadata be moved or
+/// removed in between, the gate's git fails instead of finding an enclosing repository and
+/// inspecting (or rewriting) its other projects. Git still discovers the repository itself, with
+/// its ownership checks (`safe.directory`), which pinning `GIT_DIR` would skip. The variable is a
+/// list split at the platform's path separator, which no entry can escape, so a project whose
+/// parent directory's path holds that separator is refused.
+fn confine_git_discovery(cmd: &mut Command, top_level: &Path, gate_name: &str) -> Result<()> {
+    let Some(parent) = top_level
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        // The project is a file system root: git has nowhere above it to look.
+        return Ok(());
+    };
+    let separator = if cfg!(windows) { b';' } else { b':' };
+    if parent.as_os_str().as_encoded_bytes().contains(&separator) {
+        return Err(HachiError::GateScope(format!(
+            "gate '{gate_name}' cannot keep git from searching above the project at '{}': the path of the directory holding it contains '{}', which GIT_CEILING_DIRECTORIES cannot express; move the project to a directory whose path does not",
+            top_level.display(),
+            char::from(separator)
+        )));
+    }
+    cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    Ok(())
 }
 
 /// Whether `needle` occurs in `haystack`.
@@ -729,6 +763,35 @@ mod tests {
         }
         for unreadable in [&b"/repo/app"[..], b"\n", b""] {
             assert_eq!(parse_top_level(unreadable), None, "{unreadable:?}");
+        }
+    }
+
+    #[test]
+    fn git_discovery_is_kept_below_the_directory_holding_the_project() {
+        let ceiling = |top_level: &str| {
+            let mut cmd = Command::new("git");
+            confine_git_discovery(&mut cmd, Path::new(top_level), "module-files").map(|()| {
+                cmd.get_envs()
+                    .find(|(key, _)| key.to_str() == Some("GIT_CEILING_DIRECTORIES"))
+                    .and_then(|(_, value)| value.map(PathBuf::from))
+            })
+        };
+        assert_eq!(
+            ceiling("/work/project").expect("confined"),
+            Some(PathBuf::from("/work"))
+        );
+        // A file system root has nothing above it.
+        assert_eq!(ceiling("/").expect("nothing above"), None);
+        #[cfg(unix)]
+        {
+            // The variable is split at ':', so a parent holding one cannot be named.
+            let err = ceiling("/work:shared/project").expect_err("an inexpressible ceiling");
+            assert!(matches!(err, HachiError::GateScope(_)), "{err}");
+            // Only the directory above the project is named.
+            assert_eq!(
+                ceiling("/work/pro:ject").expect("confined"),
+                Some(PathBuf::from("/work"))
+            );
         }
     }
 

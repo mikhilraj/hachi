@@ -732,12 +732,14 @@ pub(crate) fn read_manifest_at(dir: &Dir, name: &str) -> Result<Option<HachiPin>
 const MANIFEST_SHAPE: &str =
     "a [hachi] table with string keys `repo` and `version` and an optional string `sha256`";
 
-/// A `hachi.toml` parse diagnostic naming the file, the position and the expected shape.
+/// Where in `text` the TOML parse error `err` is, as ` at line L, column C` (empty when the
+/// parser names no position).
 ///
-/// The parser's own message is never used: TOML and serde messages quote the offending value or
-/// source line, which can be a credential-bearing URL (also one placed under the wrong key).
-fn manifest_parse_error(path: &Path, text: &str, err: &toml::de::Error) -> HachiError {
-    let position = err.span().map_or(String::new(), |span| {
+/// Diagnostics about a configuration file use this instead of the parser's own message: TOML
+/// and serde messages quote the offending value or source line, which can hold a credential (a
+/// token-bearing URL, also one placed under the wrong key) that must not reach CLI or MCP output.
+pub(crate) fn toml_error_position(text: &str, err: &toml::de::Error) -> String {
+    err.span().map_or(String::new(), |span| {
         let upto = &text.as_bytes()[..span.start.min(text.len())];
         let line = upto.iter().filter(|&&b| b == b'\n').count() + 1;
         let line_start = upto
@@ -747,7 +749,13 @@ fn manifest_parse_error(path: &Path, text: &str, err: &toml::de::Error) -> Hachi
         // Columns count characters, not UTF-8 bytes, as an editor shows them.
         let column = String::from_utf8_lossy(&upto[line_start..]).chars().count() + 1;
         format!(" at line {line}, column {column}")
-    });
+    })
+}
+
+/// A `hachi.toml` parse diagnostic naming the file, the position and the expected shape; the
+/// parser's own message is never used (see [`toml_error_position`]).
+fn manifest_parse_error(path: &Path, text: &str, err: &toml::de::Error) -> HachiError {
+    let position = toml_error_position(text, err);
     let problem = match toml::from_str::<toml::Table>(text) {
         Err(_) => "TOML syntax error".to_string(),
         Ok(document) => manifest_shape_problem(&document),
@@ -805,6 +813,14 @@ pub(crate) fn write_manifest_in(dir: &Dir, name: &str, pin: &HachiPin) -> Result
     write_manifest_text(dir, name, &text)
 }
 
+/// Render and write the pin manifest `name` of the opened directory `dir` as a new file only
+/// (see [`create_new_in`]): anything at `name`, even an entry created after the caller looked
+/// for one, is refused with [`HachiError::AlreadyExists`] and left exactly as it is.
+pub(crate) fn create_manifest_in(dir: &Dir, name: &str, pin: &HachiPin) -> Result<()> {
+    let text = render_manifest(pin)?;
+    create_new_in(dir, name, &mut text.as_bytes())
+}
+
 fn write_manifest_text(dir: &Dir, name: &str, text: &str) -> Result<()> {
     let path = dir.path().join(name);
     match dir.kind(name)? {
@@ -854,9 +870,10 @@ fn render_manifest(pin: &HachiPin) -> Result<String> {
 /// works for an original that denies writing to everyone (mode `0444` or a `deny write` ACL
 /// entry), which is never written to. When that access control cannot be given to the
 /// replacement (for example a file owned by another user), nothing is replaced and the original
-/// stays exactly as it was. A new file is written to a temporary file beside it and then moved to
-/// its name without replacing anything that appeared there meanwhile (see [`Dir::rename_new`]),
-/// so it gets the usual creation mode and inherited ACL.
+/// stays exactly as it was. A new file is created without replacing anything that appeared at its
+/// name meanwhile (see [`create_new_in`]), so it gets the usual creation mode and inherited ACL.
+/// A caller that must never replace a file, not even one that appears after it looked, calls
+/// [`create_new_in`] itself.
 pub(crate) fn atomic_write_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
     atomic_copy_in(dir, name, &mut &*bytes)
 }
@@ -889,7 +906,7 @@ fn atomic_write_with(
 ) -> Result<()> {
     let path = dir.path().join(name);
     let original = match dir.kind(name)? {
-        None => return write_new_in(dir, name, source),
+        None => return create_new_in(dir, name, source),
         Some(EntryKind::Symlink) => return Err(symlink_refused(&path)),
         Some(EntryKind::File) => dir.open_file(name)?.map(|(file, _)| file),
         Some(_) => None,
@@ -951,33 +968,95 @@ fn stage_and_replace(
     stage.rename(STAGED_NAME, dir, name)
 }
 
-/// Write the new entry `name` of `dir`, with what `source` holds, through a temporary file
-/// beside it that is then renamed to `name` without replacing anything there (see
-/// [`Dir::rename_new`]).
-fn write_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
-    let dest = dir.path().join(name);
+/// Create the new entry `name` of `dir` with what `source` holds, never replacing, nor writing
+/// into, anything that is there or appears there meanwhile: a create-only write.
+///
+/// The bytes go to a temporary file beside it, which is then renamed to `name` in one step that
+/// refuses an existing destination (see [`Dir::rename_new`]). A file system that has no such step
+/// (neither a no-replace rename nor hard links; exFAT on macOS, for example) gets `name` created
+/// exclusively instead, which every file system can do, and the staged bytes copied into it: a
+/// reader may then find the file before it is complete, but nothing is ever replaced. Either way
+/// an entry at `name`, even one created after the caller looked, is refused with
+/// [`HachiError::AlreadyExists`] and left exactly as it is, and a failed write leaves neither the
+/// temporary file nor a partial `name` behind.
+pub(crate) fn create_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
+    create_new_with(dir, name, source, &|dir, from, to| {
+        dir.rename_new(from, dir, to)
+    })
+}
+
+/// [`create_new_in`] with the no-replace rename `rename_new(dir, from, to)` (injectable for tests).
+fn create_new_with(
+    dir: &Dir,
+    name: &str,
+    source: &mut dyn Read,
+    rename_new: &dyn Fn(&Dir, &str, &str) -> Result<()>,
+) -> Result<()> {
     let tmp = temp_name("tmp");
     let written = {
-        let mut file = dir.create_file(&tmp, false)?;
-        io::copy(source, &mut file)
-            .and_then(|_| file.flush())
+        let mut staged = dir.create_file(&tmp, false)?;
+        io::copy(source, &mut staged)
+            .and_then(|_| staged.flush())
             .map_err(|e| HachiError::io(dir.path().join(&tmp), e))
     };
-    let renamed = written.and_then(|()| {
-        dir.rename_new(&tmp, dir, name).map_err(|err| match err {
-            HachiError::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
-                HachiError::AlreadyExists(format!(
-                    "'{}' already exists (another writer published it first)",
-                    dest.display()
-                ))
-            }
-            other => other,
-        })
-    });
-    if renamed.is_err() {
-        let _ = dir.remove_file(&tmp);
+    let published = match written.and_then(|()| rename_new(dir, &tmp, name)) {
+        // The temporary file is `name` now.
+        Ok(()) => return Ok(()),
+        Err(HachiError::Io { source, .. }) if source.kind() == io::ErrorKind::Unsupported => {
+            copy_into_new(dir, &tmp, name)
+        }
+        Err(err) => Err(err),
+    };
+    let _ = dir.remove_file(&tmp);
+    published.map_err(|err| match err {
+        HachiError::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
+            HachiError::AlreadyExists(format!(
+                "'{}' already exists (another writer published it first)",
+                dir.path().join(name).display()
+            ))
+        }
+        other => other,
+    })
+}
+
+/// Copy the staged file `staged` of `dir` into its entry `name`, created exclusively, for a file
+/// system that cannot rename without replacing (see [`create_new_in`]). An entry already there
+/// is an error of kind `AlreadyExists`. A failed copy removes the entry again, while it is still
+/// the file this call created.
+fn copy_into_new(dir: &Dir, staged: &str, name: &str) -> Result<()> {
+    let dest = dir.path().join(name);
+    let (mut source, _) = dir.open_file(staged)?.ok_or_else(|| {
+        HachiError::io(
+            dir.path().join(staged),
+            io::Error::new(io::ErrorKind::NotFound, "the staged file disappeared"),
+        )
+    })?;
+    let mut file = dir.create_file(name, false)?;
+    if let Err(err) = io::copy(&mut source, &mut file).and_then(|_| file.flush()) {
+        if still_names(&dest, &file) {
+            let _ = dir.remove_file(name);
+        }
+        return Err(HachiError::io(&dest, err));
     }
-    renamed
+    Ok(())
+}
+
+/// Whether `path` still names the open `file` (the same device and inode), looked at without
+/// following a symlink; assumed off Unix, where this cannot be told.
+fn still_names(path: &Path, file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(path), file.metadata()) {
+            (Ok(named), Ok(opened)) => (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        true
+    }
 }
 
 /// A unique name for a temporary entry: `.hachi-<label>-<pid>-<seq>-<nanos>`.
@@ -1696,7 +1775,7 @@ mod tests {
         );
         // A new file whose name another writer took first is refused, never replaced, and its
         // temporary file is removed.
-        let err = write_new_in(&held, "taken.toml", &mut &b"mine"[..]).expect_err("taken");
+        let err = create_new_in(&held, "taken.toml", &mut &b"mine"[..]).expect_err("taken");
         assert!(
             matches!(&err, HachiError::AlreadyExists(message) if message.contains("another writer published it first")),
             "{err}"
@@ -1706,12 +1785,85 @@ mod tests {
             "existing"
         );
         assert_eq!(entries(&dir), [tmp, "taken.toml"]);
-        write_new_in(&held, "free.toml", &mut &b"mine"[..]).expect("a free name");
+        create_new_in(&held, "free.toml", &mut &b"mine"[..]).expect("a free name");
         assert_eq!(
             fs::read_to_string(dir.join("free.toml")).expect("read"),
             "mine"
         );
         let _ = held.remove_file(tmp);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_create_only_write_never_replaces_a_file_that_appears_meanwhile() {
+        let dir = scratch("create-only");
+        let held = Dir::open(&dir).expect("open");
+        let editor_saves = |dir: &Dir, to: &str| {
+            fs::write(dir.path().join(to), "the editor's").expect("an editor saves first");
+        };
+        // The file appears between the caller's look and the final rename.
+        let racing = |dir: &Dir, from: &str, to: &str| {
+            editor_saves(dir, to);
+            dir.rename_new(from, dir, to)
+        };
+        // A file system with neither a no-replace rename nor hard links (exFAT on macOS).
+        let unsupported = |dir: &Dir, _: &str, to: &str| -> Result<()> {
+            Err(HachiError::io(
+                dir.path().join(to),
+                io::Error::new(io::ErrorKind::Unsupported, "no such rename"),
+            ))
+        };
+        let racing_unsupported = |dir: &Dir, from: &str, to: &str| {
+            editor_saves(dir, to);
+            unsupported(dir, from, to)
+        };
+        type Rename<'a> = &'a dyn Fn(&Dir, &str, &str) -> Result<()>;
+        let renames: [(&str, Rename); 2] = [
+            ("racing", &racing),
+            ("racing without a way", &racing_unsupported),
+        ];
+        for (label, rename) in renames {
+            let name = format!("{}.toml", label.replace(' ', "-"));
+            let err = create_new_with(&held, &name, &mut &b"mine"[..], rename)
+                .expect_err("a file appeared");
+            assert!(
+                matches!(err, HachiError::AlreadyExists(_)),
+                "{label}: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join(&name)).expect("read"),
+                "the editor's",
+                "{label}: the file that appeared was replaced"
+            );
+        }
+
+        // Without a way to rename without replacing, a free name is created exclusively in place.
+        create_new_with(&held, "free.toml", &mut &b"mine"[..], &unsupported).expect("free");
+        assert_eq!(
+            fs::read_to_string(dir.join("free.toml")).expect("read"),
+            "mine"
+        );
+        #[cfg(unix)]
+        {
+            // A symlink there is refused, never followed.
+            std::os::unix::fs::symlink(dir.join("outside.toml"), dir.join("link.toml"))
+                .expect("symlink");
+            let err = create_new_with(&held, "link.toml", &mut &b"mine"[..], &unsupported)
+                .expect_err("a symlink");
+            assert!(matches!(err, HachiError::AlreadyExists(_)), "{err}");
+            assert!(
+                !dir.join("outside.toml").exists(),
+                "the symlink was followed"
+            );
+            fs::remove_file(dir.join("link.toml")).expect("remove symlink");
+        }
+        // A failed read creates nothing, and no temporary file is left behind either way.
+        let mut failing = io::Read::chain(&b"partial"[..], FailingReader);
+        create_new_with(&held, "never.toml", &mut failing, &unsupported).expect_err("failed read");
+        assert_eq!(
+            entries(&dir),
+            ["free.toml", "racing-without-a-way.toml", "racing.toml"]
+        );
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 

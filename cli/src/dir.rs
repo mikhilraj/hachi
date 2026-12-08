@@ -205,6 +205,14 @@ impl Dir {
         imp::create_file(self, name, private)
     }
 
+    /// [`Dir::create_file`] with the permission bits `mode` (less the process's umask): for the
+    /// cache export, which gives each file the mode its blob was committed with.
+    #[cfg(unix)]
+    pub(crate) fn create_file_with_mode(&self, name: &str, mode: u32) -> Result<File> {
+        check_component(name, &self.path)?;
+        imp::create_file_with_mode(self, name, mode)
+    }
+
     /// Rename the entry `from` of this directory to `to` in `to_dir`, replacing a file there in
     /// one atomic step.
     pub(crate) fn rename(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
@@ -222,9 +230,10 @@ impl Dir {
     /// with `RENAME_NOREPLACE` on Linux and Android, and on Windows a rename without its replace
     /// flag. On Unix a file system without that call gets a hard link at `to` (which refuses an
     /// existing one) and then the removal of `from`. A Unix file system with neither (exFAT on
-    /// macOS, for example), and platforms other than Unix and Windows, get a look at `to`
-    /// followed by a plain rename: there an entry that another process creates at `to` between
-    /// the two is replaced.
+    /// macOS, for example), and platforms other than Unix and Windows, have no way to rename
+    /// without the risk of replacing an entry another process creates at `to` meanwhile: there
+    /// nothing is renamed, and the error is of kind `Unsupported` (see
+    /// [`crate::pin::create_new_in`], which then creates the file exclusively in place).
     pub(crate) fn rename_new(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         check_component(from, &self.path)?;
         check_component(to, &to_dir.path)?;
@@ -303,6 +312,19 @@ fn symlink_refused(path: &Path) -> HachiError {
     HachiError::PathEscape(format!("symlink refused at '{}'", path.display()))
 }
 
+/// The error of [`Dir::rename_new`] where the platform or file system cannot rename to `dest`
+/// without the risk of replacing an entry created there meanwhile: kind `Unsupported`.
+#[cfg(not(windows))]
+fn cannot_rename_new(dest: &Path) -> HachiError {
+    HachiError::io(
+        dest,
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this file system can neither rename without replacing nor make hard links",
+        ),
+    )
+}
+
 /// The refusal to make the file at `path` read-only because it has `links` names (see
 /// [`Dir::make_file_read_only`]).
 #[cfg(any(unix, windows))]
@@ -374,7 +396,7 @@ mod imp {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
 
-    use super::{Dir, EntryKind, symlink_refused};
+    use super::{Dir, EntryKind, cannot_rename_new, symlink_refused};
     use crate::error::{HachiError, Result};
 
     fn c_string(bytes: &[u8]) -> io::Result<CString> {
@@ -692,14 +714,23 @@ mod imp {
             return Err(HachiError::io(&path, io::Error::last_os_error()));
         }
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-        let fd =
-            open_at(dir.fd.as_raw_fd(), &c_name, flags, 0).map_err(|e| HachiError::io(&path, e))?;
-        Ok(Dir { path, fd })
+        match open_at(dir.fd.as_raw_fd(), &c_name, flags, 0) {
+            Ok(fd) => Ok(Dir { path, fd }),
+            Err(err) => {
+                // The directory just made is not left behind (`rmdir` removes nothing but an
+                // empty directory), so a caller that cleans up only what it got never misses it.
+                let _ = unlink_at(dir.fd.as_raw_fd(), &c_name, libc::AT_REMOVEDIR);
+                Err(HachiError::io(&path, err))
+            }
+        }
     }
 
     pub(super) fn create_file(dir: &Dir, name: &str, private: bool) -> Result<File> {
+        create_file_with_mode(dir, name, if private { 0o600 } else { 0o666 })
+    }
+
+    pub(super) fn create_file_with_mode(dir: &Dir, name: &str, mode: u32) -> Result<File> {
         let c_name = c_name(dir, name)?;
-        let mode: libc::c_uint = if private { 0o600 } else { 0o666 };
         let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NOCTTY;
         open_at(dir.fd.as_raw_fd(), &c_name, flags, mode)
             .map(File::from)
@@ -737,8 +768,6 @@ mod imp {
         /// A hard link at the destination, which refuses an existing one, then the removal of the
         /// source.
         Link,
-        /// A look at the destination, refusing anything there, then a plain rename.
-        Look,
     }
 
     pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
@@ -762,34 +791,21 @@ mod imp {
                 renamed => return renamed.map_err(|e| HachiError::io(dest(), e)),
             }
         }
-        if first < NoReplace::Look {
-            // SAFETY: both descriptors are open directories and both names are NUL-terminated.
-            let linked = unsafe { libc::linkat(from_fd, c_from.as_ptr(), to_fd, c_to.as_ptr(), 0) };
-            if linked == 0 {
-                return unlink_at(from_fd, &c_from, 0).map_err(|e| {
-                    let _ = unlink_at(to_fd, &c_to, 0);
-                    HachiError::io(from_dir.path.join(from), e)
-                });
-            }
-            let err = io::Error::last_os_error();
-            if !lacks_hard_links(&err) {
-                return Err(HachiError::io(dest(), err));
-            }
+        // SAFETY: both descriptors are open directories and both names are NUL-terminated.
+        let linked = unsafe { libc::linkat(from_fd, c_from.as_ptr(), to_fd, c_to.as_ptr(), 0) };
+        if linked == 0 {
+            return unlink_at(from_fd, &c_from, 0).map_err(|e| {
+                let _ = unlink_at(to_fd, &c_to, 0);
+                HachiError::io(from_dir.path.join(from), e)
+            });
         }
-        // No way above is available: refuse whatever is at `to`, looked at without following a
-        // symlink, then rename. The rename follows no symlink either: one put at `to` meanwhile
-        // is replaced itself. Only an entry that another process creates at `to` in between is
-        // replaced, which a file system without both ways above gives no means to rule out.
-        if kind_at(to_fd, &c_to)
-            .map_err(|e| HachiError::io(dest(), e))?
-            .is_some()
-        {
-            return Err(HachiError::io(
-                dest(),
-                io::Error::from_raw_os_error(libc::EEXIST),
-            ));
+        let err = io::Error::last_os_error();
+        if !lacks_hard_links(&err) {
+            return Err(HachiError::io(dest(), err));
         }
-        rename_at(from_fd, &c_from, to_fd, &c_to).map_err(|e| HachiError::io(dest(), e))
+        // Neither way is available. A look at `to` followed by a plain rename would replace an
+        // entry another process creates in between, so nothing is renamed.
+        Err(cannot_rename_new(&dest()))
     }
 
     /// Whether a native no-replace rename failed because this system or file system lacks it:
@@ -2531,19 +2547,10 @@ mod imp {
     }
 
     pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
-        let dest = to_dir.path.join(to);
-        // Anything there is refused, a dangling symlink included.
-        match fs::symlink_metadata(&dest) {
-            Ok(_) => {
-                return Err(HachiError::io(
-                    &dest,
-                    io::Error::from(io::ErrorKind::AlreadyExists),
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(HachiError::io(&dest, err)),
-        }
-        fs::rename(from_dir.path.join(from), &dest).map_err(|e| HachiError::io(&dest, e))
+        // No call here renames without replacing: a look followed by a plain rename would
+        // replace an entry created in between, so nothing is renamed.
+        let _ = (from_dir, from);
+        Err(super::cannot_rename_new(&to_dir.path.join(to)))
     }
 
     pub(super) fn remove_file(dir: &Dir, name: &str) -> Result<()> {
@@ -2624,7 +2631,7 @@ mod read_only_attribute_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::io::{Read, Write};
+    use std::io::{self, Read, Write};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2639,6 +2646,53 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn a_directory_made_but_not_opened_is_not_left_behind() {
+        // SAFETY: reads the effective user ID only.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root opens a directory whatever its mode
+        }
+        let base = scratch("create-dir-open-fails");
+        let parent = Dir::open(&base).expect("open");
+        // The umask that makes the new directory's mode 000, so opening it fails right after it
+        // is made, is set in a forked child alone (it is process-wide). The child makes the one
+        // directory and ends with `_exit`; the parent waits for it.
+        // SAFETY: the child only allocates (which the system allocator supports after `fork`,
+        // having reset its locks for the child) and makes system calls before `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: changes the child's own umask, then ends the child.
+            unsafe {
+                libc::umask(0o777);
+                let code = match parent.create_dir("made", true) {
+                    Err(HachiError::Io { source, .. })
+                        if source.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        0
+                    }
+                    Err(_) => 2,
+                    Ok(_) => 3,
+                };
+                libc::_exit(code);
+            }
+        }
+        let mut status = 0;
+        // SAFETY: reaps this test's own child.
+        while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the open did not fail as expected: {status:#x}"
+        );
+        assert!(
+            fs::symlink_metadata(base.join("made")).is_err(),
+            "the directory that could not be opened was left behind"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
@@ -2782,7 +2836,7 @@ mod tests {
         let outside = base.join("outside.toml");
         fs::write(&outside, "outside").expect("write");
         // Each way on its own, as on a file system that lacks the ways before it.
-        for way in [NoReplace::Native, NoReplace::Link, NoReplace::Look] {
+        for way in [NoReplace::Native, NoReplace::Link] {
             let root = base.join(format!("{way:?}"));
             fs::create_dir_all(root.join("taken-dir")).expect("mkdir");
             symlink(&outside, root.join("taken-link")).expect("symlink");

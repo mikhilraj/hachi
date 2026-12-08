@@ -1929,6 +1929,77 @@ fn an_unreadable_cross_target_override_still_marks_its_stack_rule_overridden() {
     session.finish();
 }
 
+#[test]
+fn padded_binds_read_the_same_for_override_flags_listings_and_lookups() {
+    let tmp = TempDir::new("padded-binds");
+    let stack = tmp.path().join("stack");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+    );
+    let rule_text = |id: &str, binds: &str| {
+        format!(
+            "[metadata]\nrule_id = \"{id}\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\nbinds = {binds}\n\n[rule]\nname = \"Rule {id}\"\n"
+        )
+    };
+    write_file(
+        &stack.join("_cross_target/design-rules/security/a.toml"),
+        &rule_text("stack-a", "[\"rust-backend\"]"),
+    );
+    let app = tmp.path().join("app");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"rust-backend\"]\n",
+    );
+    // The override's only active binding is padded with spaces.
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/_cross_target/design-rules/security/a.toml",
+        ),
+        &rule_text("product-a", "[\" rust-backend \"]"),
+    );
+    let repo_path = app.display().to_string();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    for args in [
+        json!({ "repo_path": repo_path }),
+        json!({ "repo_path": repo_path, "target": "_cross_target" }),
+    ] {
+        let list = tool_payload(&session.call("hachi_list_rules", args.clone()));
+        let rules = list["rules"].as_array().expect("rules");
+        let rule = |id: &str| {
+            rules
+                .iter()
+                .find(|rule| rule["rule_id"] == id)
+                .unwrap_or_else(|| panic!("{args}: no {id} in {list}"))
+        };
+        assert_eq!(rule("stack-a")["has_product_override"], true, "{args}");
+        assert_eq!(rule("product-a")["source"], "product-override", "{args}");
+        assert_eq!(
+            rule("product-a")["binds_active_targets"],
+            json!(["rust-backend"]),
+            "{args}"
+        );
+    }
+    let got = tool_payload(&session.call(
+        "hachi_get_rule",
+        json!({ "repo_path": repo_path, "target": "_cross_target", "rule_id": "product-a" }),
+    ));
+    assert_eq!(got["source"], "product-override", "{got}");
+    assert_eq!(got["rule_id"], "product-a", "{got}");
+    let stack_rule = tool_payload(&session.call(
+        "hachi_get_rule",
+        json!({ "repo_path": repo_path, "target": "_cross_target", "rule_id": "stack-a" }),
+    ));
+    assert_eq!(stack_rule["source"], "stack", "{stack_rule}");
+    assert!(
+        !stack_rule["product_override"].is_null(),
+        "the override applies to the stack rule: {stack_rule}"
+    );
+    session.finish();
+}
+
 #[cfg(unix)]
 #[test]
 fn an_override_this_user_may_not_read_still_marks_its_stack_rule_overridden() {
@@ -5585,6 +5656,99 @@ fn explicit_null_optional_arguments_are_invalid_params() {
 }
 
 #[test]
+fn a_malformed_product_toml_is_reported_by_position_without_its_source_line() {
+    const SECRET: &str = "ghp_productTomlSecretValue0123456789";
+    let tmp = TempDir::new("product-parse-position");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        &format!("[targets]\nactive = [\"_cross_target\"]\ntoken = \"{SECRET}\" = broken\n"),
+    );
+    let resp = initialized_server(true)
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "hachi_project_context",
+                "arguments": { "repo_path": app.display().to_string() }
+            }
+        }))
+        .expect("response");
+    assert!(!resp.to_string().contains(SECRET), "leaked: {resp}");
+    let context = tool_payload(&resp);
+    let warnings = context["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| {
+            let w = w.as_str().unwrap_or_default();
+            w.contains("failed to parse")
+                && w.contains("at line 3, column ")
+                && w.contains("TOML syntax error")
+        }),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn empty_module_rows_count_toward_the_query_budget() {
+    let tmp = TempDir::new("empty-module-rows");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let call = |app: &Path| {
+        initialized_server(true)
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "hachi_project_context",
+                    "arguments": { "repo_path": app.display().to_string() }
+                }
+            }))
+            .expect("response")
+    };
+    let product = app.join(".code-generation-config/product/product.toml");
+    let head = "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n";
+    write_file(&product, &format!("{head}{}", "[[modules]]\n".repeat(3)));
+    let few = tool_payload(&call(&app));
+    assert_eq!(few["modules"].as_array().expect("modules").len(), 3);
+
+    // Just under the 2 MiB per-file cap of rows that hold nothing: each still costs a record.
+    let rows = (2 * 1024 * 1024 - head.len()) / "[[modules]]\n".len();
+    write_file(&product, &format!("{head}{}", "[[modules]]\n".repeat(rows)));
+    let resp = call(&app);
+    assert_eq!(resp["result"]["isError"], true, "{}", tool_text(&resp));
+    let limit = format!("{}-byte limit", hachi::query::MAX_QUERY_RESPONSE_BYTES);
+    assert!(tool_text(&resp).contains(&limit), "{}", tool_text(&resp));
+}
+
+#[test]
+fn an_explicit_null_argument_container_is_invalid_params_on_every_revision() {
+    for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+        let mut server = hachi::mcp::McpServer::new(true);
+        server
+            .handle_message(&json!({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": init_params(version)
+            }))
+            .expect("initialize");
+        for arguments in [json!(null), json!([]), json!("repo")] {
+            let resp = server
+                .handle_message(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": { "name": "hachi_project_context", "arguments": arguments }
+                }))
+                .expect("response");
+            assert_eq!(resp["id"], 5, "{version}: {resp}");
+            assert_eq!(resp["error"]["code"], -32602, "{version}: {resp}");
+            assert!(resp.get("result").is_none(), "{version}: {resp}");
+        }
+    }
+}
+
+#[test]
 fn project_context_reports_module_roles() {
     let tmp = TempDir::new("project-context-module-roles");
     let local_stack = tmp.path().join("local-stack");
@@ -5955,6 +6119,41 @@ fn writable_cache_whose_lock_cannot_be_taken_is_never_read_unlocked() {
         fetch(true).status.success(),
         "a lockable cache serves offline again"
     );
+}
+
+#[test]
+fn an_offline_miss_leaves_no_lock_file_behind() {
+    let tmp = TempDir::new("offline-miss-lock");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(cache_dir.join(".locks")).expect("an existing, empty cache");
+    for version in ["v0.9.0", "v0.9.1", "release-x"] {
+        let app = tmp.path().join(format!("app-{version}"));
+        write_pin(&app, "https://example.invalid/team/hachi.git", version);
+        let out = hachi_cmd(&app)
+            .args(["--offline", "fetch"])
+            .env("HACHI_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("offline fetch");
+        assert!(
+            !out.status.success(),
+            "{version}: an absent version was served"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not in the local cache"),
+            "{version}: {stderr}"
+        );
+    }
+    let left: Vec<_> = fs::read_dir(cache_dir.join(".locks"))
+        .expect("read .locks")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(left.is_empty(), "offline misses left lock files: {left:?}");
+    let top: Vec<_> = fs::read_dir(&cache_dir)
+        .expect("read cache")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(top, [".locks"], "an offline miss wrote into the cache");
 }
 
 #[test]
@@ -6436,6 +6635,49 @@ fn upgrade_discloses_an_unknown_previous_version_in_every_case() {
 }
 
 #[test]
+fn a_shell_gate_never_reaches_an_enclosing_repository_once_the_project_metadata_moves() {
+    let tmp = TempDir::new("gate-git-ceiling");
+    let outer = tmp.path().join("outer");
+    fs::create_dir_all(&outer).expect("mkdir outer");
+    run_git(&outer, &["init", "--quiet"]);
+    // After hachi's scope check the project's git metadata moves away (as another process
+    // could move it), and the gate then looks for its repository as the stack's gates do.
+    let scan = "#!/usr/bin/env bash\nmv .git ../moved-git\nif top=$(git rev-parse --show-toplevel 2>/dev/null); then echo \"scanned=$top\"; else echo no-repository; fi\nmv ../moved-git .git\n";
+    let project = outer.join("project");
+    write_legacy_app(
+        &project,
+        &[
+            ("check_module_files.sh", scan),
+            ("check_boundaries.sh", scan),
+            ("rename.sh", scan),
+        ],
+    );
+    run_git(&project, &["init", "--quiet"]);
+
+    for (args, gate) in [
+        (vec!["module-files"], "module-files"),
+        (vec!["boundaries"], "boundaries"),
+        (vec!["rename", "--check"], "rename-check"),
+    ] {
+        let out = hachi_cmd(&project).args(&args).output().expect("run gate");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("scanned="),
+            "{gate}: the gate reached the enclosing repository: {stdout}"
+        );
+        assert!(
+            stdout.contains("no-repository"),
+            "{gate}: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            project.join(".git").is_dir(),
+            "{gate}: metadata not restored"
+        );
+    }
+}
+
+#[test]
 fn shell_gates_refuse_a_work_tree_larger_than_the_project() {
     let tmp = TempDir::new("invalid-cached-tree2");
     let outer = tmp.path().join("outer");
@@ -6564,12 +6806,12 @@ fn interrupting_or_terminating_hachi_kills_and_reaps_its_running_gate() {
             "signal {signal}: gate descendant {descendant} outlived hachi"
         );
         let temp = std::env::temp_dir();
+        // A sealed script directory is `hachi-gate-<pid>-<seq>-<nanos>`: the hyphen after the
+        // PID keeps a longer PID with the same leading digits from matching.
+        let prefix = format!("hachi-gate-{pid}-");
         let leak = fs::read_dir(&temp).expect("read temp").any(|entry| {
             let Ok(entry) = entry else { return false };
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(&format!("hachi-gate-{}", pid))
+            entry.file_name().to_string_lossy().starts_with(&prefix)
         });
         assert!(
             !leak,
