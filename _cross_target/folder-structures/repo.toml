@@ -1079,19 +1079,21 @@ serves = ["swift-sdk"]
 # rustc wrapper) would turn debug assertions on. So no flag source can build a core that accepts
 # Environment::Local (CoreConfigValidator allows it only under cfg!(debug_assertions)) into a
 # RELEASE_CORE framework; build-sdk-ios-local is the one iOS build that turns debug assertions on.
-# The whole recipe is one shell line; after the probe it runs under the exclusive core-install
-# lock (the atomic `mkdir` of Artifacts/.core-install.lock, removed by an EXIT trap) that build-sdk-ios-local, archive-ios,
-# release-macos-devid and release-macos-mas also take. It takes the lock before the first cargo
+# The whole recipe is one shell line; after the probe it runs under the exclusive core-install lock
+# (the atomic `mkdir` of Artifacts/.core-install.lock, removed by an EXIT trap) that
+# build-sdk-ios-local, archive-ios, release-macos-devid and release-macos-mas also take. It takes
+# the lock before it touches the release stamp Artifacts/RELEASE_CORE or starts the first cargo
 # build and holds it through the five builds, both lipo merges, the architecture checks, the
 # installation and the stamp, so two concurrent builds (keyed ones with different route keys
 # included) never write one target directory at once or install a framework that mixes their
-# slices. It waits only while a lock directory that is not a symlink exists; a symlink or a
-# non-directory at the lock path, or any other failure to create the lock or Artifacts/, fails at
-# once. The recipe removes the release stamp Artifacts/RELEASE_CORE as its very first step, before
-# check-release-cfg, so a failed preflight already leaves no earlier stamp for archive-ios to
-# accept, and removes it again as soon as it holds the lock (a keyed build that finished while
-# this one waited may have written one), so no failed step can leave a stamp behind. After the
-# merges, `lipo -archs` must report exactly arm64 for the
+# slices, and no build-sdk-ios run removes or writes the stamp while archive-ios or a macOS release
+# recipe holds the lock and relies on it, not even one whose probe failed. It waits only while a
+# lock directory that is not a symlink exists; a symlink or a non-directory at the lock path, or
+# any other failure to create the lock or Artifacts/, fails at once. The probe's result is kept
+# rather than acted on at once: holding the lock, the recipe first removes the stamp, then stops
+# with exit 1 if the probe failed, so a failed preflight leaves no earlier stamp for archive-ios to
+# accept, a keyed build that finished while this one waited loses the stamp it wrote, and no failed
+# step can leave a stamp behind. After the merges, `lipo -archs` must report exactly arm64 for the
 # device archive and exactly arm64 and x86_64 for each merged archive (the simulator and macOS
 # slices); any other set fails before the framework is touched. It then replaces the framework,
 # removes the local-core marker Artifacts/LOCAL_CORE only after `xcodebuild -create-xcframework`
@@ -1100,9 +1102,8 @@ serves = ["swift-sdk"]
 # without the route root keys. A plain build-sdk-ios leaves no stamp, and archive-ios and the two
 # macOS release recipes refuse its framework.
 run = '''
-rm -f ios/swift-sdk/Artifacts/RELEASE_CORE || exit 1; \
-    just check-release-cfg sdk "aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
-    aarch64-apple-darwin x86_64-apple-darwin" || exit 1; \
+P=; just check-release-cfg sdk "aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios \
+    aarch64-apple-darwin x86_64-apple-darwin" || P=1; \
     K=$(printenv {PROJECT}_ROUTE_ROOT_KEYS_REQUIRED || true); \
     T=target/ios; [ "$K" != 1 ] || T=target/keyed; W=; \
     L="$PWD/ios/swift-sdk/Artifacts/.core-install.lock"; \
@@ -1113,7 +1114,9 @@ rm -f ios/swift-sdk/Artifacts/RELEASE_CORE || exit 1; \
     echo "build-sdk-ios: waiting for $L (another core install or release archive holds it; \
     remove it only if none is running)" >&2; W=1; sleep 1; done; \
     trap 'rmdir "$L"' EXIT; trap 'exit 1' HUP INT TERM; \
-    rm -f ios/swift-sdk/Artifacts/RELEASE_CORE || exit 1; \
+    rm -f ios/swift-sdk/Artifacts/RELEASE_CORE || exit 1; [ -z "$P" ] || { echo \
+    'build-sdk-ios: check-release-cfg failed above; the release stamp is removed' >&2; \
+    exit 1; }; \
     (cd sdk && export CARGO_TARGET_DIR="$T" CMAKE_POLICY_VERSION_MINIMUM=3.5 \
     CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false && \
     env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS IPHONEOS_DEPLOYMENT_TARGET=17.0 \
@@ -1165,9 +1168,10 @@ serves = ["swift-sdk"]
 # Artifacts/RELEASE_CORE: build-sdk-ios writes it as the last step of its locked line, after
 # every cargo build has succeeded with the keys required and the `lipo -archs` checks and the
 # installation have passed, and only when this variable is 1. Every build-sdk-ios run removes it
-# first, before its check-release-cfg preflight, and again as soon as it holds the lock, and
-# build-sdk-ios-local removes it under the same lock, so neither a failed preflight nor a failed
-# build leaves a stamp; archive-ios, release-macos-devid and release-macos-mas require it.
+# as soon as it holds the core-install lock, before it acts on its check-release-cfg preflight,
+# and build-sdk-ios-local removes it under the same lock, so neither a failed preflight nor a
+# failed build leaves a stamp, and no build removes it while archive-ios, release-macos-devid or
+# release-macos-mas holds the lock; those three require it.
 run = "{PROJECT}_ROUTE_ROOT_KEYS_REQUIRED=1 just build-sdk-ios"
 
 [justfile_recipes.by_workspace.build-sdk-ios-local]
@@ -1313,21 +1317,21 @@ owner = "desktop"
 # 16-bit Windows PACKAGE_VERSION field) and $arch the lane's processor architecture (x64 or
 # arm64); both are exported to the body, which refuses any other value. Each invocation stages
 # packaging/msix/assets/ and the desktop exe that build-desktop wrote to target/release/ into its
-# own private staging folder, made by
-# `mktemp -d` under the git-ignored packaging/out/ and removed by an EXIT trap, so concurrent x64
-# and arm64 runs never share or overwrite staging input. It renders packaging/msix/AppxManifest.xml
-# into that folder with plain POSIX sed (no -i), replacing Version="{version}" and
-# ProcessorArchitecture="{arch}". A staged manifest that still holds either placeholder stops the
-# recipe. The committed and the staged manifest are then parsed as XML with python3's standard
-# xml.etree parser (no text match, so a comment or a lookalike string never counts): in each, the
-# root must be the namespace-qualified Package of the MSIX foundation namespace with exactly one
-# Identity child in that namespace. In packaging/msix/AppxManifest.xml that element's decoded
-# Version and ProcessorArchitecture must be the placeholders {version} and {arch}, so a fixed
-# value stops the recipe even when it equals the arguments, and in the staged manifest they must
-# equal $version and $arch; anything else (a fixed, missing or duplicated value) stops the recipe
-# before MakeAppx packs the private folder into
-# packaging/out/{project}-desktop_<version>_<arch>.msix. Windows-only; the packaging tools and
-# Python are in the Windows CI image.
+# own private staging folder, made by `mktemp -d` under the git-ignored packaging/out/ and removed
+# by an EXIT trap, so concurrent x64 and arm64 runs never share or overwrite staging input. It
+# renders packaging/msix/AppxManifest.xml into that folder with python3's standard library, reading
+# XML rather than text, so a comment or a lookalike string never counts. xml.etree parses the
+# committed manifest, whose root must be the namespace-qualified Package of the MSIX foundation
+# namespace with exactly one Identity child in that namespace, and that element's decoded Version
+# and ProcessorArchitecture must be the placeholders {version} and {arch}, so a fixed value stops
+# the recipe even when it equals the arguments. The expat parser then locates that Identity start
+# tag, and only its Version and ProcessorArchitecture values are rewritten to "$version" and
+# "$arch", however the committed file spells them (double or single quotes, spaces, tabs or
+# newlines around =, character or entity references); every other byte is copied as it is. A staged
+# manifest that still holds {version} or {arch} anywhere, or whose one Identity does not decode to
+# $version and $arch, stops the recipe, as does a missing, fixed or duplicated value, before
+# MakeAppx packs the private folder into packaging/out/{project}-desktop_<version>_<arch>.msix.
+# Windows-only; the packaging tools and Python are in the Windows CI image.
 run = '''
 case "$arch" in x64|arm64) ;; *) echo "pack-msix: arch must be x64 or arm64, got '$arch'" >&2; \
     exit 1 ;; esac; \
@@ -1342,25 +1346,60 @@ cd desktop && mkdir -p packaging/out && S=$(mktemp -d packaging/out/msix-stage.X
     trap 'rm -rf "$S"' EXIT && trap 'exit 1' HUP INT TERM && mkdir "$S/Assets" && \
     cp -r packaging/msix/assets/. "$S/Assets/" && \
     cp target/release/{project}-desktop.exe "$S/" && \
-    sed -e 's|Version="{version}"|Version="'"$version"'"|' \
-    -e 's|ProcessorArchitecture="{arch}"|ProcessorArchitecture="'"$arch"'"|' \
-    packaging/msix/AppxManifest.xml > "$S/AppxManifest.xml" && \
-    if grep -Fq -e '{version}' -e '{arch}' "$S/AppxManifest.xml"; then echo \
-    'pack-msix: the staged AppxManifest.xml still holds {version} or {arch}' >&2; exit 1; \
-    fi && \
-    { python3 -c 'import sys, xml.etree.ElementTree as E; \
-    N = "http://schemas.microsoft.com/appx/manifest/foundation/windows10"; \
-    I = lambda r: r.findall(E.QName(N, "Identity").text) \
-    if r.tag == E.QName(N, "Package").text else []; \
-    V = lambda f: [(i.get("Version"), i.get("ProcessorArchitecture")) \
-    for i in I(E.parse(f).getroot())]; \
-    sys.exit(not (V(sys.argv[1]) == [("{version}", "{arch}")] \
-    and V(sys.argv[2]) == [(sys.argv[3], sys.argv[4])]))' \
-    packaging/msix/AppxManifest.xml "$S/AppxManifest.xml" "$version" "$arch" || { echo \
-    "pack-msix: packaging/msix/AppxManifest.xml must have exactly one Package/Identity \
-    element, with Version=\"{version}\" and ProcessorArchitecture=\"{arch}\" (never a fixed \
-    value), and the staged manifest one with Version=\"$version\" and \
-    ProcessorArchitecture=\"$arch\"" >&2; exit 1; }; } && \
+    python3 -c 'exec("\n".join(( \
+    "import re, sys, xml.etree.ElementTree as E, xml.parsers.expat as X", \
+    "N = \"http://schemas.microsoft.com/appx/manifest/foundation/windows10\"", \
+    "src, dst, version, arch = sys.argv[1:5]", \
+    "def fail(message):", \
+    "    sys.exit(\"pack-msix: \" + message)", \
+    "def identities(data):", \
+    "    root = E.fromstring(data)", \
+    "    if root.tag != E.QName(N, \"Package\").text:", \
+    "        return []", \
+    "    found = root.findall(E.QName(N, \"Identity\").text)", \
+    "    return [(i.get(\"Version\"), i.get(\"ProcessorArchitecture\")) for i in found]", \
+    "try:", \
+    "    with open(src, \"rb\") as file:", \
+    "        data = file.read()", \
+    "    committed = identities(data)", \
+    "except (OSError, E.ParseError) as error:", \
+    "    fail(src + \" is not readable XML (\" + str(error) + \")\")", \
+    "if committed != [(\"{version}\", \"{arch}\")]:", \
+    "    fail(src + \" needs one Package/Identity element with Version {version} and \"", \
+    "         + \"ProcessorArchitecture {arch}, never a fixed value\")", \
+    "starts, depth = [], [0]", \
+    "parser = X.ParserCreate(namespace_separator=\" \")", \
+    "def opened(name, attributes):", \
+    "    depth[0] += 1", \
+    "    if depth[0] == 2 and name == N + \" Identity\":", \
+    "        starts.append(parser.CurrentByteIndex)", \
+    "def closed(name):", \
+    "    depth[0] -= 1", \
+    "parser.StartElementHandler, parser.EndElementHandler = opened, closed", \
+    "parser.Parse(data, True)", \
+    "QUOTED = rb\"\\x22[^\\x22]*\\x22|\\x27[^\\x27]*\\x27\"", \
+    "ATTRIBUTE = re.compile(rb\"(\\s+)([^\\s=/>]+)(\\s*=\\s*)(\" + QUOTED + rb\")\")", \
+    "values = {b\"Version\": version.encode(), b\"ProcessorArchitecture\": arch.encode()}", \
+    "at = re.compile(rb\"<[^\\s/>]+\").match(data, starts[0]).end()", \
+    "out = data[:at]", \
+    "while match := ATTRIBUTE.match(data, at):", \
+    "    name, value = match.group(2), match.group(4)", \
+    "    if name in values:", \
+    "        value = b\"\\x22\" + values.pop(name) + b\"\\x22\"", \
+    "    out, at = out + match.group(1) + name + match.group(3) + value, match.end()", \
+    "out += data[at:]", \
+    "if values or b\"{version}\" in out or b\"{arch}\" in out:", \
+    "    fail(\"the staged AppxManifest.xml still holds {version} or {arch}\")", \
+    "try:", \
+    "    staged = identities(out)", \
+    "except E.ParseError as error:", \
+    "    fail(\"the staged AppxManifest.xml is not XML (\" + str(error) + \")\")", \
+    "if staged != [(version, arch)]:", \
+    "    fail(\"the staged AppxManifest.xml needs one Package/Identity element with \"", \
+    "         + \"Version \" + version + \" and ProcessorArchitecture \" + arch)", \
+    "with open(dst, \"wb\") as file:", \
+    "    file.write(out)", \
+    )))' packaging/msix/AppxManifest.xml "$S/AppxManifest.xml" "$version" "$arch" && \
     MakeAppx.exe pack /d "$S" \
     /p "packaging/out/{project}-desktop_${version}_${arch}.msix" /o'''
 
@@ -1435,10 +1474,16 @@ owner = "desktop"
 # \$ and a backslash before a newline; outside quotes a backslash escapes the next character, and
 # a # at the start or after a space or newline starts a comment that runs to the next newline. An
 # unclosed quote, a backslash or comment-starting # as the last character and an empty command
-# fail, and the first argument must name the {project}-desktop binary:
+# fail, and the first argument must be exactly {project}-desktop, the bare name the AppImage's
+# AppRun looks up on the PATH it gives the program, the AppDir's usr/bin first, so
+# squashfs-root/usr/bin/{project}-desktop must also be an embedded, non-empty regular file
+# with an execute bit. A path in its place fails even when its last component is
+# {project}-desktop: an absolute one names a host file, never the bundle that a running
+# AppImage mounts at a fresh path (Exec=/nonexistent/bin/{project}-desktop cannot launch), and
+# a relative one resolves against whatever working directory the launcher has. Likewise
 # Exec={project}-desktop\r--flag (\r decoded to a carriage return) is the one argument
-# "{project}-desktop<CR>--flag" and fails, as GLib reads it. The decoded Icon goes
-# through the path checks below. Every file the Icon value resolves to (the AppDir root, or any
+# "{project}-desktop<CR>--flag" and fails, as GLib reads it. The decoded Icon goes through the
+# path checks below. Every file the Icon value resolves to (the AppDir root, or any
 # directory under usr/share/icons/, following directory symlinks that resolve inside the AppDir and
 # visiting each directory once, so a symlink loop ends) must be an embedded PNG that fully decodes:
 # the signature; IHDR first, with non-zero dimensions within libpng's default 1,000,000 limit and a
@@ -1690,8 +1735,11 @@ cfg="$PWD/.code-generation-config/config/project.toml" && \
     "command = shell_argv(decode(\"Exec\", entry.get(\"Exec\", \"\")))", \
     "if command is None:", \
     "    fail(\"the .desktop Exec is no command line g_shell_parse_argv accepts\")", \
-    "if os.path.basename(command[0]) != sys.argv[3]:", \
-    "    fail(f\".desktop Exec must name {sys.argv[3]!r}\")", \
+    "binary = root / \"usr\" / \"bin\" / sys.argv[3]", \
+    "runnable = embedded_file(binary) and os.stat(binary).st_mode & 0o111", \
+    "if command[0] != sys.argv[3] or not runnable:", \
+    "    fail(f\".desktop Exec must start with the bare name {sys.argv[3]!r} of the \"", \
+    "         f\"executable usr/bin/{sys.argv[3]} in the AppDir\")", \
     "icon = decode(\"Icon\", entry.get(\"Icon\", \"\"))", \
     "if not icon or Path(icon).is_absolute() or \"..\" in Path(icon).parts:", \
     "    fail(\".desktop Icon must be a non-empty relative path without traversal\")", \
