@@ -1,19 +1,21 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
 
 use crate::cache::{
-    compute_tree_sha256, ensure_cached, pinned_commit_id, resolve_stack, resolved_from_cached,
+    ensure_cached, pinned_commit_id, resolve_stack, resolved_from_cached, working_tree_sha256,
 };
+use crate::dir::{Dir, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME,
-    absolutize_path, atomic_write_no_symlink, confine_repo_subpath, discover_repo_root,
-    manifest_is_present, manifest_path, normalize_sha256, parse_stack_version_from_md,
-    read_manifest, read_regular_capped, validate_repo_url, validate_version_ref, write_manifest,
+    absolutize_path, atomic_write_in, discover_repo_root, normalize_sha256, read_manifest_at,
+    read_text_capped, redact_repo_url, stack_version_in_dir, validate_repo_url,
+    validate_version_ref, write_manifest_in,
 };
-use crate::query::safe_join_under;
 
 /// Safety cap when reading a stack's `STACK.md` for upgrade notes.
 const MAX_STACK_MD_BYTES: u64 = 2 * 1024 * 1024;
@@ -24,6 +26,13 @@ pub fn default_init_version() -> String {
 }
 
 /// Initialize `.code-generation-config/hachi.toml` and starter `config/` + `product/` templates.
+///
+/// The templates are read from the stack through directory handles (for a cached pin, the very
+/// tree whose digest the pin records), each file from a descriptor verified to be a regular
+/// file, never by path. The destination is written the same way: the repository directory is
+/// opened once, and every directory below it is opened (or created) relative to its held parent,
+/// with every file created and renamed into place relative to its held directory (see
+/// [`atomic_write_in`]).
 pub fn cmd_init(
     repo_dir: &Path,
     version: Option<String>,
@@ -34,23 +43,23 @@ pub fn cmd_init(
     // Do NOT walk upward into an enclosing parent git repo during `init`: initialize the exact
     // target directory requested by the caller.
     let abs_target = absolutize_path(repo_dir)?;
-    let (repo_root, mpath) = if fs::symlink_metadata(&abs_target).is_ok() {
-        let root = fs::canonicalize(&abs_target).map_err(|e| HachiError::io(&abs_target, e))?;
-        let _ = confine_repo_subpath(&root, &[CONFIG_DIR_NAME])?;
-        let mp = confine_repo_subpath(&root, &[CONFIG_DIR_NAME, MANIFEST_FILE_NAME])?;
-        (root, mp)
+    let repo_root = if fs::symlink_metadata(&abs_target).is_ok() {
+        fs::canonicalize(&abs_target).map_err(|e| HachiError::io(&abs_target, e))?
     } else {
-        let mp = manifest_path(&abs_target);
-        (abs_target, mp)
+        abs_target
     };
+    let manifest_shown = repo_root.join(CONFIG_DIR_NAME).join(MANIFEST_FILE_NAME);
 
     // A symlink or other non-regular entry at the manifest path is refused even with `--force`.
     // This early check only avoids a needless fetch; it is repeated under the init lock below.
-    if manifest_is_present(&mpath)? && !force {
-        return Err(HachiError::AlreadyExists(format!(
-            "{} already exists (pass --force to overwrite)",
-            mpath.display()
-        )));
+    if fs::symlink_metadata(&repo_root).is_ok() {
+        let repo = Dir::open(&repo_root)?;
+        if manifest_in(&repo)?.is_some() && !force {
+            return Err(HachiError::AlreadyExists(format!(
+                "{} already exists (pass --force to overwrite)",
+                manifest_shown.display()
+            )));
+        }
     }
 
     let repo_str = validate_repo_url(&repo_url.unwrap_or_else(|| DEFAULT_STACK_REPO.to_string()))?;
@@ -61,19 +70,20 @@ pub fn cmd_init(
 
     // A cached stack's lease is kept until the templates are copied, so the tree they come from
     // is exactly the one whose digest the pin records.
-    let (stack_root, pin, _lease) = if let Some(local) = local_override {
+    let (stack, pin, _lease) = if let Some(local) = local_override {
         let local_abs = absolutize_path(Path::new(&local))?;
         let local_path = fs::canonicalize(&local_abs).map_err(|_| {
             HachiError::NotFound(format!("{ENV_LOCAL_PATH}='{local}' does not exist"))
         })?;
-        if !local_path.join("_cross_target").is_dir() {
+        let stack = Dir::open(&local_path)?;
+        if stack.open_dir("_cross_target")?.is_none() {
             return Err(HachiError::InvalidManifest(format!(
                 "{ENV_LOCAL_PATH}='{}' is missing _cross_target/",
                 local_path.display()
             )));
         }
         let ver_raw = version.unwrap_or_else(|| {
-            parse_stack_version_from_md(&local_path)
+            stack_version_in_dir(&stack)
                 .map(|v| format!("v{v}"))
                 .unwrap_or_else(default_init_version)
         });
@@ -83,7 +93,7 @@ pub fn cmd_init(
             version: ver,
             sha256: None,
         };
-        (local_path, pin, None)
+        (stack, pin, None)
     } else {
         let ver = validate_version_ref(&version.unwrap_or_else(default_init_version))?;
         let probe_pin = HachiPin {
@@ -97,41 +107,38 @@ pub fn cmd_init(
             version: ver,
             sha256: Some(cached.meta.sha256),
         };
-        (cached.stack_root, pin, Some(cached.lease))
+        (
+            cached.lease.stack_dir().try_clone()?,
+            pin,
+            Some(cached.lease),
+        )
     };
 
     // Validate template directories exist before mutating the repository.
     let mut template_sources = Vec::new();
     for layer in ["config", "product"] {
-        let src = safe_join_under(&stack_root, &format!("templates/{layer}"))?;
-        if !src.is_dir() {
-            return Err(HachiError::NotFound(format!(
+        let src = stack.walk(&["templates", layer])?.ok_or_else(|| {
+            HachiError::NotFound(format!(
                 "stack templates missing directory {}",
-                src.display()
-            )));
-        }
+                stack.path().join("templates").join(layer).display()
+            ))
+        })?;
         template_sources.push((layer, src));
     }
 
     if !repo_root.exists() {
         fs::create_dir_all(&repo_root).map_err(|e| HachiError::io(&repo_root, e))?;
     }
+    let repo = Dir::open(&repo_root)?;
     // From here to the pin's publication, one `init` at a time owns this destination: two runs
     // (for example of two versions) would otherwise both pass the manifest check and mix their
     // templates under one pin. The check is repeated under the lock.
-    let _init_lock = lock_init_destination(&repo_root)?;
-    let cfg_dir = confine_repo_subpath(&repo_root, &[CONFIG_DIR_NAME])?;
-    let mpath = confine_repo_subpath(&repo_root, &[CONFIG_DIR_NAME, MANIFEST_FILE_NAME])?;
-    if manifest_is_present(&mpath)? && !force {
+    let _init_lock = lock_init_destination(&repo, &repo_root)?;
+    if manifest_in(&repo)?.is_some() && !force {
         return Err(HachiError::AlreadyExists(format!(
             "{} already exists (another `hachi init` published it first; pass --force to overwrite)",
-            mpath.display()
+            manifest_shown.display()
         )));
-    }
-    let mut layers = Vec::new();
-    for (layer, src) in template_sources {
-        let dst = confine_repo_subpath(&repo_root, &[CONFIG_DIR_NAME, layer])?;
-        layers.push((src, dst));
     }
 
     // Check every destination of both layers before the first write, then copy, and publish
@@ -140,17 +147,32 @@ pub fn cmd_init(
     let mut copied_files = 0usize;
     let mut skipped_files = 0usize;
     for pass in [TemplatePass::Preflight, TemplatePass::Copy] {
-        if pass == TemplatePass::Copy {
-            fs::create_dir_all(&cfg_dir).map_err(|e| HachiError::io(&cfg_dir, e))?;
-        }
-        for (src, dst) in &layers {
-            copy_template_dir(src, dst, force, pass, &mut copied_files, &mut skipped_files)?;
+        let config = destination_dir(&repo, CONFIG_DIR_NAME, pass)?;
+        for (layer, src) in &template_sources {
+            let dst = match &config {
+                Some(config) => destination_dir(config, layer, pass)?,
+                None => None,
+            };
+            copy_template_dir(
+                src,
+                dst.as_ref(),
+                force,
+                pass,
+                &mut copied_files,
+                &mut skipped_files,
+            )?;
         }
     }
-    write_manifest(&mpath, &pin)?;
+    let config = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(|| {
+        HachiError::NotFound(format!(
+            "{} disappeared while `hachi init` wrote into it",
+            repo_root.join(CONFIG_DIR_NAME).display()
+        ))
+    })?;
+    write_manifest_in(&config, MANIFEST_FILE_NAME, &pin)?;
 
-    println!("Initialized {}", mpath.display());
-    println!("  repo:    {}", pin.repo);
+    println!("Initialized {}", manifest_shown.display());
+    println!("  repo:    {}", redact_repo_url(&pin.repo));
     println!("  version: {}", pin.version);
     if let Some(sha) = &pin.sha256 {
         println!("  sha256:  {sha}");
@@ -165,6 +187,36 @@ pub fn cmd_init(
     Ok(0)
 }
 
+/// The pin manifest of the repository opened as `repo`, if there is one (opened through its
+/// `.code-generation-config/` handle; see [`read_manifest_at`]).
+fn manifest_in(repo: &Dir) -> Result<Option<HachiPin>> {
+    match repo.open_dir(CONFIG_DIR_NAME)? {
+        Some(config) => read_manifest_at(&config, MANIFEST_FILE_NAME),
+        None => Ok(None),
+    }
+}
+
+/// The destination directory `name` below the held directory `parent`, opened without following
+/// a symlink: `Ok(None)` when it does not exist yet (only while `pass` is the preflight, which
+/// writes nothing; the copy creates it). A symlink, or anything else that is no directory, is
+/// refused.
+fn destination_dir(parent: &Dir, name: &str, pass: TemplatePass) -> Result<Option<Dir>> {
+    let path = parent.path().join(name);
+    match parent.kind(name)? {
+        Some(EntryKind::Symlink) => Err(HachiError::PathEscape(format!(
+            "refusing to write templates through symlink directory {}",
+            path.display()
+        ))),
+        Some(EntryKind::File | EntryKind::Other) => Err(HachiError::AlreadyExists(format!(
+            "{} exists and is not a directory; move it aside and rerun `hachi init`",
+            path.display()
+        ))),
+        Some(EntryKind::Dir) => parent.open_dir(name),
+        None if pass == TemplatePass::Preflight => Ok(None),
+        None => parent.create_dir(name, false).map(Some),
+    }
+}
+
 /// The exclusive lock that serializes `hachi init` runs on one destination.
 #[cfg(unix)]
 type InitLock = fs::File;
@@ -176,30 +228,27 @@ type InitLock = crate::cache::OsLockGuard;
 #[cfg(not(unix))]
 const INIT_LOCK_FILE_NAME: &str = ".hachi-init.lock";
 
-/// Take the [`InitLock`] for `repo_root`; it is released when dropped (or when the process ends).
+/// Take the [`InitLock`] for the destination opened as `repo` (at `repo_root`); it is released
+/// when dropped (or when the process ends).
 ///
 /// The lock lives at the destination, so every `init` of one directory takes the same lock,
 /// whatever cache directory (`HACHI_CACHE_DIR`) each caller uses. On Unix the destination
-/// directory itself is locked (`flock` on its descriptor), so nothing is written into the
-/// repository. Other platforms cannot lock a directory: there a persistent lock file,
-/// `.code-generation-config/.hachi-init.lock`, is created in the destination and locked.
-fn lock_init_destination(repo_root: &Path) -> Result<InitLock> {
+/// directory itself is locked (`flock` on a new open of the held directory), so nothing is
+/// written into the repository. Other platforms cannot lock a directory: there a persistent lock
+/// file, `.code-generation-config/.hachi-init.lock`, is created in the destination and locked.
+fn lock_init_destination(repo: &Dir, repo_root: &Path) -> Result<InitLock> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let dir = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(repo_root)
-            .map_err(|e| HachiError::io(repo_root, e))?;
-        dir.lock().map_err(|e| HachiError::io(repo_root, e))?;
-        Ok(dir)
+        let _ = repo_root;
+        repo.lock_exclusive()
     }
     #[cfg(not(unix))]
     {
-        let cfg_dir = confine_repo_subpath(repo_root, &[CONFIG_DIR_NAME])?;
+        let _ = repo;
+        let cfg_dir = crate::pin::confine_repo_subpath(repo_root, &[CONFIG_DIR_NAME])?;
         fs::create_dir_all(&cfg_dir).map_err(|e| HachiError::io(&cfg_dir, e))?;
-        let lock_path = confine_repo_subpath(repo_root, &[CONFIG_DIR_NAME, INIT_LOCK_FILE_NAME])?;
+        let lock_path =
+            crate::pin::confine_repo_subpath(repo_root, &[CONFIG_DIR_NAME, INIT_LOCK_FILE_NAME])?;
         crate::cache::lock_file_exclusive(&lock_path)
     }
 }
@@ -221,7 +270,7 @@ pub fn cmd_fetch(
 
     let sha = match &resolved.sha256 {
         Some(existing) => existing.clone(),
-        None => compute_tree_sha256(&resolved.stack_root)?,
+        None => working_tree_sha256(&resolved.stack_dir)?,
     };
 
     if print_sha256 {
@@ -281,6 +330,9 @@ pub fn cmd_rename(repo_dir: &Path, check: bool, offline: bool) -> Result<i32> {
 }
 
 /// Upgrade `.code-generation-config/hachi.toml` to `target_version`, print upgrade notes, and run `--todo`.
+///
+/// The manifest is read and rewritten through the repository's `.code-generation-config/`
+/// directory, opened once without following a symlink.
 pub fn cmd_upgrade(
     repo_dir: &Path,
     target_version: &str,
@@ -289,15 +341,17 @@ pub fn cmd_upgrade(
     offline: bool,
 ) -> Result<i32> {
     let repo_root = discover_repo_root(repo_dir)?;
-    let mpath = confine_repo_subpath(&repo_root, &[CONFIG_DIR_NAME, MANIFEST_FILE_NAME])?;
-    if !manifest_is_present(&mpath)? {
-        return Err(HachiError::NotFound(format!(
+    let manifest_shown = repo_root.join(CONFIG_DIR_NAME).join(MANIFEST_FILE_NAME);
+    let not_found = || {
+        HachiError::NotFound(format!(
             "cannot upgrade: {} does not exist (legacy subtree repos should migrate via `hachi init`)",
-            mpath.display()
-        )));
-    }
-
-    let old_pin = read_manifest(&mpath)?;
+            manifest_shown.display()
+        ))
+    };
+    let config = Dir::open(&repo_root)?
+        .open_dir(CONFIG_DIR_NAME)?
+        .ok_or_else(not_found)?;
+    let old_pin = read_manifest_at(&config, MANIFEST_FILE_NAME)?.ok_or_else(not_found)?;
     // Inspect the previously pinned stack directly (ignoring HACHI_LOCAL_PATH) so local dev
     // overrides never mask the real previous version when computing upgrade notes.
     let old_version = previous_stack_version(&old_pin, offline);
@@ -324,16 +378,16 @@ pub fn cmd_upgrade(
             None
         },
     };
-    write_manifest(&mpath, &new_pin)?;
+    write_manifest_in(&config, MANIFEST_FILE_NAME, &new_pin)?;
 
     let new_version =
-        stack_md_version(&cached.stack_root).or_else(|| parse_release_tag(&new_pin.version));
+        stack_md_version(cached.lease.stack_dir()).or_else(|| parse_release_tag(&new_pin.version));
     let from_label = old_version.map_or_else(|| old_pin.version.clone(), |v| v.to_string());
     let to_label = new_version.map_or_else(|| new_pin.version.clone(), |v| v.to_string());
 
     println!(
         "Upgraded {} from {} to {}",
-        mpath.display(),
+        manifest_shown.display(),
         old_pin.version,
         new_pin.version
     );
@@ -341,9 +395,7 @@ pub fn cmd_upgrade(
         println!("  sha256: {sha}");
     }
 
-    let stack_md = safe_join_under(&cached.stack_root, "STACK.md")
-        .ok()
-        .and_then(|path| read_regular_capped(&path, MAX_STACK_MD_BYTES).ok());
+    let stack_md = read_stack_md(cached.lease.stack_dir());
     let notes = stack_md
         .as_deref()
         .map(|md| upgrade_notes_between(md, old_version, new_version))
@@ -379,7 +431,7 @@ pub fn cmd_upgrade(
 
     println!();
     // The verified entry's lease is kept until the check has run over it.
-    let resolved = resolved_from_cached(&repo_root, &new_pin, cached);
+    let resolved = resolved_from_cached(&repo_root, &new_pin, cached, Some(Arc::new(config)))?;
     let out = run_check_config(&resolved, true, false, None, offline)?;
     emit_gate_output(&out);
     Ok(out.exit_code)
@@ -404,13 +456,25 @@ fn previous_stack_version(old_pin: &HachiPin, offline: bool) -> Option<SemVer> {
     });
     entry
         .ok()
-        .and_then(|cached| stack_md_version(&cached.stack_root))
+        .and_then(|cached| stack_md_version(cached.lease.stack_dir()))
         .or_else(|| parse_release_tag(&old_pin.version))
 }
 
-/// The `Stack version X.Y.Z` the stack at `stack_root` declares in its `STACK.md`.
-fn stack_md_version(stack_root: &Path) -> Option<SemVer> {
-    parse_stack_version_from_md(stack_root).and_then(|v| parse_numeric_version(&v))
+/// The `Stack version X.Y.Z` the opened stack root `stack` declares in its `STACK.md`.
+fn stack_md_version(stack: &Dir) -> Option<SemVer> {
+    stack_version_in_dir(stack).and_then(|v| parse_numeric_version(&v))
+}
+
+/// The text of the `STACK.md` in the opened stack root `stack`, if it has a readable one.
+fn read_stack_md(stack: &Dir) -> Option<String> {
+    let (file, len) = stack.open_file("STACK.md").ok()??;
+    read_text_capped(
+        file,
+        len,
+        &stack.path().join("STACK.md"),
+        MAX_STACK_MD_BYTES,
+    )
+    .ok()
 }
 
 fn emit_gate_output(out: &GateOutput) {
@@ -446,91 +510,97 @@ enum TemplatePass {
     Copy,
 }
 
-/// Copy the template tree `src` into `dst`, preserving existing files unless `force`.
+/// Copy the template tree `src` into the destination directory `dst` (`None` while it does not
+/// exist yet, during the preflight), preserving existing files unless `force`.
 ///
 /// Refuses symlinks on either side, a non-directory where a directory must go, and a
-/// non-regular entry where a file must go. `TemplatePass::Preflight` performs exactly these
-/// checks and writes nothing.
+/// non-regular entry where a file must go. Every source file is read from a descriptor verified
+/// to be a regular file (see [`Dir::open_file`]), never by path, and every destination entry is
+/// checked, created and replaced relative to its held directory (see [`atomic_write_in`]).
+/// `TemplatePass::Preflight` performs exactly these checks and writes nothing.
 fn copy_template_dir(
-    src: &Path,
-    dst: &Path,
+    src: &Dir,
+    dst: Option<&Dir>,
     force: bool,
     pass: TemplatePass,
     copied: &mut usize,
     skipped: &mut usize,
 ) -> Result<()> {
-    match fs::symlink_metadata(dst) {
-        Ok(dst_meta) if dst_meta.file_type().is_symlink() => {
-            return Err(HachiError::PathEscape(format!(
-                "refusing to write templates through symlink directory {}",
-                dst.display()
-            )));
+    let mut names = Vec::new();
+    for raw in src.entry_names()? {
+        let name = raw.into_string().map_err(|raw| {
+            HachiError::PathEscape(format!(
+                "refusing to copy template {}: its name is not UTF-8",
+                src.path().join(raw).display()
+            ))
+        })?;
+        if !matches!(name.as_str(), ".DS_Store" | "__pycache__") {
+            names.push(name);
         }
-        Ok(dst_meta) if !dst_meta.is_dir() => {
-            return Err(HachiError::AlreadyExists(format!(
-                "{} exists and is not a directory; move it aside and rerun `hachi init`",
-                dst.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(HachiError::io(dst, err)),
     }
-    if pass == TemplatePass::Copy {
-        fs::create_dir_all(dst).map_err(|e| HachiError::io(dst, e))?;
-    }
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(src).map_err(|e| HachiError::io(src, e))? {
-        entries.push(entry.map_err(|e| HachiError::io(src, e))?.path());
-    }
-    entries.sort();
+    names.sort();
 
-    for src_path in entries {
-        let name = src_path
-            .file_name()
-            .ok_or_else(|| HachiError::InvalidManifest("empty filename".to_string()))?;
-        if matches!(name.to_str(), Some(".DS_Store" | "__pycache__")) {
-            continue;
-        }
-        let dst_path = dst.join(name);
-        let meta = fs::symlink_metadata(&src_path).map_err(|e| HachiError::io(&src_path, e))?;
-        if meta.file_type().is_symlink() {
-            return Err(HachiError::PathEscape(format!(
-                "refusing to copy symlink template {}",
+    for name in names {
+        let src_path = src.path().join(&name);
+        let changed = || {
+            HachiError::StackTree(format!(
+                "template {} changed while it was being copied",
                 src_path.display()
-            )));
-        }
-        if meta.is_dir() {
-            copy_template_dir(&src_path, &dst_path, force, pass, copied, skipped)?;
-        } else if meta.is_file() {
-            match fs::symlink_metadata(&dst_path) {
-                Ok(dst_meta) if dst_meta.file_type().is_symlink() => {
-                    return Err(HachiError::PathEscape(format!(
-                        "refusing to overwrite symlink {}",
-                        dst_path.display()
-                    )));
-                }
-                Ok(dst_meta) if !dst_meta.is_file() => {
-                    return Err(HachiError::AlreadyExists(format!(
-                        "{} exists and is not a regular file; move it aside and rerun `hachi init`",
-                        dst_path.display()
-                    )));
-                }
-                Ok(_) if !force => {
-                    if pass == TemplatePass::Copy {
-                        *skipped += 1;
-                    }
+            ))
+        };
+        match src.kind(&name)? {
+            Some(EntryKind::Symlink) => {
+                return Err(HachiError::PathEscape(format!(
+                    "refusing to copy symlink template {}",
+                    src_path.display()
+                )));
+            }
+            Some(EntryKind::Dir) => {
+                let sub = src.open_dir(&name)?.ok_or_else(changed)?;
+                let dst_sub = match dst {
+                    Some(dst) => destination_dir(dst, &name, pass)?,
+                    None => None,
+                };
+                copy_template_dir(&sub, dst_sub.as_ref(), force, pass, copied, skipped)?;
+            }
+            Some(EntryKind::File) => {
+                let Some(dst) = dst else {
+                    // Preflight of a destination that does not exist yet: nothing to collide with.
                     continue;
+                };
+                let dst_path = dst.path().join(&name);
+                match dst.kind(&name)? {
+                    Some(EntryKind::Symlink) => {
+                        return Err(HachiError::PathEscape(format!(
+                            "refusing to overwrite symlink {}",
+                            dst_path.display()
+                        )));
+                    }
+                    Some(EntryKind::Dir | EntryKind::Other) => {
+                        return Err(HachiError::AlreadyExists(format!(
+                            "{} exists and is not a regular file; move it aside and rerun `hachi init`",
+                            dst_path.display()
+                        )));
+                    }
+                    Some(EntryKind::File) if !force => {
+                        if pass == TemplatePass::Copy {
+                            *skipped += 1;
+                        }
+                        continue;
+                    }
+                    Some(EntryKind::File) | None => {}
                 }
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(HachiError::io(&dst_path, err)),
+                if pass == TemplatePass::Copy {
+                    let (mut file, len) = src.open_file(&name)?.ok_or_else(changed)?;
+                    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+                    file.read_to_end(&mut bytes)
+                        .map_err(|e| HachiError::io(&src_path, e))?;
+                    atomic_write_in(dst, &name, &bytes)?;
+                    *copied += 1;
+                }
             }
-            if pass == TemplatePass::Copy {
-                let bytes = fs::read(&src_path).map_err(|e| HachiError::io(&src_path, e))?;
-                atomic_write_no_symlink(&dst_path, &bytes)?;
-                *copied += 1;
-            }
+            // A FIFO, socket or device is no template.
+            Some(EntryKind::Other) | None => {}
         }
     }
     Ok(())

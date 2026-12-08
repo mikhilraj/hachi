@@ -1,23 +1,31 @@
-//! Directories that are opened once and then read through their handle.
+//! Directories that are opened once and then read and written through their handle.
 //!
-//! On Unix a [`Dir`] holds a descriptor of its directory. Everything below it is reached one path
-//! component at a time from that descriptor (`openat` with `O_NOFOLLOW`, `fstatat` with
-//! `AT_SYMLINK_NOFOLLOW`) and listed through it (`fdopendir`), so a directory that is renamed or
-//! swapped for a symlink after it was opened can never redirect a read, a listing or a digest.
+//! A [`Dir`] holds a native handle of its directory: a descriptor on Unix, a directory handle on
+//! Windows. Everything below it is reached one path component at a time relative to that handle
+//! (Unix: `openat` with `O_NOFOLLOW` and `fstatat` with `AT_SYMLINK_NOFOLLOW`; Windows:
+//! `NtCreateFile` with the held handle as the root directory and `FILE_OPEN_REPARSE_POINT`),
+//! listed through it, and created, renamed and removed relative to it. A directory that is renamed
+//! or swapped for a symlink or junction after it was opened therefore never redirects a read, a
+//! listing, a digest or a write.
+//!
+//! Every component is first checked to be exactly one ordinary file name (see
+//! [`component_problem`]), on every platform alike: in particular no separator (`/` or `\`) and no
+//! `:`, which Windows reads as a drive or volume prefix or as an alternate data stream.
 //!
 //! POSIX has no open call that accepts only a regular file. [`Dir::open_file`] therefore looks at
 //! an entry before opening it, opens it without blocking and without letting it become the
 //! controlling terminal (`O_NONBLOCK | O_NOCTTY`), and checks the type again on the opened
 //! descriptor: an entry swapped for a FIFO or device in between can be opened, but it is refused
-//! before anything is read from it.
+//! before anything is read from it. On Windows a reparse point (symlink or junction) is refused
+//! wherever it is met.
 //!
-//! Other platforms offer no such calls in the standard library. There the same operations walk
-//! path names and check every component with `symlink_metadata` first, so a component swapped
-//! between that check and its use is not detected.
+//! Platforms other than Unix and Windows offer no such calls in the standard library. There the
+//! same operations walk path names and check every component with `symlink_metadata` first, so a
+//! component swapped between that check and its use is not detected.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{HachiError, Result};
 
@@ -26,18 +34,24 @@ use crate::error::{HachiError, Result};
 pub(crate) enum EntryKind {
     File,
     Dir,
+    /// A symlink, or on Windows any reparse point (a junction included).
     Symlink,
-    /// A FIFO, socket, device or anything else that is neither a regular file nor a directory.
+    /// A FIFO, socket, device or anything else that is neither a regular file nor a directory
+    /// (never found in a Windows directory).
+    #[cfg_attr(windows, allow(dead_code))]
     Other,
 }
 
 /// An opened directory.
 #[derive(Debug)]
 pub(crate) struct Dir {
-    /// Where the directory was when it was opened: for diagnostics, and off Unix for access.
+    /// Where the directory was when it was opened: for diagnostics (and, off Unix and Windows,
+    /// for access).
     path: PathBuf,
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    handle: File,
 }
 
 impl Dir {
@@ -79,9 +93,24 @@ impl Dir {
         imp::open_file(self, name)
     }
 
+    /// Hand the name of every entry (without `.` and `..`) to `visit` as soon as it is read, in no
+    /// particular order. An error from `visit` ends the listing at once and is returned, so a
+    /// caller that charges every name against a limit never holds more than that limit.
+    pub(crate) fn for_each_entry(
+        &self,
+        visit: &mut dyn FnMut(OsString) -> Result<()>,
+    ) -> Result<()> {
+        imp::for_each_entry(self, visit)
+    }
+
     /// The names of the directory's entries (without `.` and `..`), in no particular order.
     pub(crate) fn entry_names(&self) -> Result<Vec<OsString>> {
-        imp::entry_names(self)
+        let mut names = Vec::new();
+        self.for_each_entry(&mut |name| {
+            names.push(name);
+            Ok(())
+        })?;
+        Ok(names)
     }
 
     /// The directory reached from this one through `components`, one at a time; `Ok(None)` when
@@ -96,26 +125,139 @@ impl Dir {
         }
         Ok(Some(current))
     }
+
+    /// Whether the directory itself can be written to: any write permission bit on Unix, no
+    /// read-only attribute elsewhere.
+    pub(crate) fn is_writable(&self) -> Result<bool> {
+        imp::dir_is_writable(self)
+    }
+
+    /// Create the subdirectory `name`, which must not exist, and open it.
+    ///
+    /// A `private` directory is its owner's alone from its creation: mode `0700` on Unix (an ACL
+    /// it inherits is the caller's to remove), and on Windows a protected DACL that grants this
+    /// process's user, and nobody else, full access, inherited by everything created inside.
+    pub(crate) fn create_dir(&self, name: &str, private: bool) -> Result<Self> {
+        check_component(name, &self.path)?;
+        imp::create_dir(self, name, private)
+    }
+
+    /// Create the regular file `name`, which must not exist, for reading and writing.
+    ///
+    /// A `private` file is created owner-only on Unix (mode `0600`) and, on Windows, with the
+    /// access needed to give it another file's owner, group and DACL.
+    pub(crate) fn create_file(&self, name: &str, private: bool) -> Result<File> {
+        check_component(name, &self.path)?;
+        imp::create_file(self, name, private)
+    }
+
+    /// Rename the entry `from` of this directory to `to` in `to_dir`, replacing a file there in
+    /// one atomic step.
+    pub(crate) fn rename(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        check_component(from, &self.path)?;
+        check_component(to, &to_dir.path)?;
+        imp::rename(self, from, to_dir, to)
+    }
+
+    /// Remove the file (or symlink) `name`.
+    pub(crate) fn remove_file(&self, name: &str) -> Result<()> {
+        check_component(name, &self.path)?;
+        imp::remove_file(self, name)
+    }
+
+    /// Remove the empty subdirectory `name`.
+    pub(crate) fn remove_dir(&self, name: &str) -> Result<()> {
+        check_component(name, &self.path)?;
+        imp::remove_dir(self, name)
+    }
+
+    /// An exclusive advisory lock on the directory itself, held until the returned file is
+    /// dropped (or the process ends).
+    #[cfg(unix)]
+    pub(crate) fn lock_exclusive(&self) -> Result<File> {
+        imp::lock_exclusive(self)
+    }
+
+    /// The directory's descriptor.
+    #[cfg(unix)]
+    pub(crate) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.fd.as_fd()
+    }
 }
 
-/// Refuse anything but one ordinary path component.
-fn check_component(name: &str, within: &Path) -> Result<()> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\0'])
-        || (cfg!(windows) && name.contains('\\'))
-    {
-        return Err(HachiError::PathEscape(format!(
-            "invalid path component '{name}' below '{}'",
-            within.display()
-        )));
+/// Why `name` is not exactly one ordinary file name, if it is not.
+///
+/// The same names are refused on every platform, so a name that one of them would read as more
+/// than one component, or as something other than a plain name, never reaches a native join or
+/// open: an empty name, `.` and `..`, the separators `/` and `\`, `:` (which Windows reads as a
+/// drive or volume prefix, as in `C:b`, or as an alternate data stream, as in
+/// `file.toml:stream`), NUL, and anything else this platform's path parser does not keep as one
+/// normal component spelled exactly as given.
+pub(crate) fn component_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Some("empty, '.' or '..'");
     }
-    Ok(())
+    if name.contains(['/', '\\']) {
+        return Some("not one file name (it holds a path separator, '/' or '\\')");
+    }
+    if name.contains(':') {
+        return Some(
+            "not one file name (it holds ':', a drive, volume or alternate data stream marker on Windows)",
+        );
+    }
+    if name.contains('\0') {
+        return Some("not one file name (it holds a NUL byte)");
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(only)), None) if only == OsStr::new(name) => None,
+        _ => Some("not exactly one file name on this platform"),
+    }
+}
+
+/// Refuse anything but one ordinary path component (see [`component_problem`]).
+fn check_component(name: &str, within: &Path) -> Result<()> {
+    match component_problem(name) {
+        None => Ok(()),
+        Some(problem) => Err(HachiError::PathEscape(format!(
+            "invalid path component '{name}' below '{}': it is {problem}",
+            within.display()
+        ))),
+    }
 }
 
 fn symlink_refused(path: &Path) -> HachiError {
     HachiError::PathEscape(format!("symlink refused at '{}'", path.display()))
+}
+
+/// Whether the opened file can be written to: any write permission bit on Unix, no read-only
+/// attribute elsewhere.
+pub(crate) fn is_writable(file: &File) -> std::io::Result<bool> {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(meta.permissions().mode() & 0o222 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(!meta.permissions().readonly())
+    }
+}
+
+/// Remove `path` and, when it is a directory, everything below it.
+///
+/// The parent of `path` is resolved by path; from there every directory is opened without
+/// following a symlink, listed and emptied through its own descriptor, and every entry is removed
+/// relative to the directory holding it (`unlinkat`). Nothing is ever followed or changed outside
+/// the tree: a symlink inside is removed itself, and no file, symlink or hard link has its
+/// permissions changed. Only a directory being emptied whose owner lacks write or search
+/// permission on it gets them, through its verified descriptor (`fchmod`). A missing `path` is not
+/// an error.
+#[cfg(unix)]
+pub(crate) fn remove_tree(path: &Path) -> Result<()> {
+    imp::remove_tree(path)
 }
 
 #[cfg(unix)]
@@ -135,11 +277,17 @@ mod imp {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
     }
 
-    /// `openat(dir, name, flags | O_CLOEXEC)`, retried when interrupted.
-    fn open_at(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    /// `openat(dir, name, flags | O_CLOEXEC, mode)`, retried when interrupted; `mode` only
+    /// matters with `O_CREAT`.
+    fn open_at(
+        dir: RawFd,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: libc::c_uint,
+    ) -> io::Result<OwnedFd> {
         loop {
             // SAFETY: `dir` is an open descriptor or `AT_FDCWD`, and `name` is NUL-terminated.
-            let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC) };
+            let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, mode) };
             if fd >= 0 {
                 // SAFETY: `fd` was just returned by `openat` and has no other owner.
                 return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
@@ -158,7 +306,8 @@ mod imp {
         // SAFETY: `dir` is an open descriptor or `AT_FDCWD`, `name` is NUL-terminated and `stat`
         // is a valid out-pointer.
         if unsafe { libc::fstatat(dir, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
-            return Ok(Some(match stat.st_mode & libc::S_IFMT {
+            // `st_mode` is wider than `mode_t` on some targets (32-bit Android).
+            return Ok(Some(match stat.st_mode as libc::mode_t & libc::S_IFMT {
                 libc::S_IFREG => EntryKind::File,
                 libc::S_IFDIR => EntryKind::Dir,
                 libc::S_IFLNK => EntryKind::Symlink,
@@ -172,13 +321,25 @@ mod imp {
         }
     }
 
+    /// The permission bits of the open descriptor `fd`.
+    fn mode_of(fd: RawFd) -> io::Result<libc::mode_t> {
+        // SAFETY: `stat` is plain data that `fstat` fills in.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is an open descriptor and `stat` a valid out-pointer.
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // `st_mode` is wider than `mode_t` on some targets (32-bit Android).
+        Ok(stat.st_mode as libc::mode_t & 0o7777)
+    }
+
     pub(super) fn open(path: &Path) -> Result<Dir> {
         let io_err = |err| HachiError::io(path, err);
         let directory = libc::O_RDONLY | libc::O_DIRECTORY;
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             // The file system root, or a path ending in `..`: no last component to check.
             let c_path = c_string(path.as_os_str().as_bytes()).map_err(io_err)?;
-            let fd = open_at(libc::AT_FDCWD, &c_path, directory).map_err(io_err)?;
+            let fd = open_at(libc::AT_FDCWD, &c_path, directory, 0).map_err(io_err)?;
             return Ok(Dir {
                 path: path.to_path_buf(),
                 fd,
@@ -190,9 +351,14 @@ mod imp {
             parent
         };
         let c_parent = c_string(parent.as_os_str().as_bytes()).map_err(io_err)?;
-        let parent_fd = open_at(libc::AT_FDCWD, &c_parent, directory).map_err(io_err)?;
+        let parent_fd = open_at(libc::AT_FDCWD, &c_parent, directory, 0).map_err(io_err)?;
         let c_name = c_string(name.as_bytes()).map_err(io_err)?;
-        let fd = match open_at(parent_fd.as_raw_fd(), &c_name, directory | libc::O_NOFOLLOW) {
+        let fd = match open_at(
+            parent_fd.as_raw_fd(),
+            &c_name,
+            directory | libc::O_NOFOLLOW,
+            0,
+        ) {
             Ok(fd) => fd,
             Err(err) => {
                 let found = kind_at(parent_fd.as_raw_fd(), &c_name).ok().flatten();
@@ -254,7 +420,7 @@ mod imp {
         let c_name = c_name(dir, name)?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
         for _ in 0..OPEN_ATTEMPTS {
-            match open_at(dir.fd.as_raw_fd(), &c_name, flags) {
+            match open_at(dir.fd.as_raw_fd(), &c_name, flags, 0) {
                 Ok(fd) => return Ok(Some(Dir { path, fd })),
                 // What is there now decides: nothing, a symlink, something else, or a directory
                 // that either replaced what the open met (try again) or cannot be opened.
@@ -283,7 +449,7 @@ mod imp {
                 Some(EntryKind::Symlink) => return Err(symlink_refused(&path)),
                 Some(EntryKind::File) => {}
             }
-            match open_at(dir.fd.as_raw_fd(), &c_name, flags) {
+            match open_at(dir.fd.as_raw_fd(), &c_name, flags, 0) {
                 Ok(fd) => {
                     let file = File::from(fd);
                     let meta = file.metadata().map_err(|e| HachiError::io(&path, e))?;
@@ -303,11 +469,19 @@ mod imp {
         Err(kept_changing(&path))
     }
 
-    pub(super) fn entry_names(dir: &Dir) -> Result<Vec<OsString>> {
-        let io_err = |err| HachiError::io(&dir.path, err);
+    pub(super) fn for_each_entry(
+        dir: &Dir,
+        visit: &mut dyn FnMut(OsString) -> Result<()>,
+    ) -> Result<()> {
+        list(dir.fd.as_raw_fd(), &dir.path, visit)
+    }
+
+    /// Hand every entry name of the open directory `fd` (shown as `shown`) to `visit` as it is
+    /// read.
+    fn list(fd: RawFd, shown: &Path, visit: &mut dyn FnMut(OsString) -> Result<()>) -> Result<()> {
+        let io_err = |err| HachiError::io(shown, err);
         // A new descriptor of the same directory, so no two listings share a read position.
-        let fresh = open_at(dir.fd.as_raw_fd(), c".", libc::O_RDONLY | libc::O_DIRECTORY)
-            .map_err(io_err)?;
+        let fresh = open_at(fd, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0).map_err(io_err)?;
         // SAFETY: `fresh` is an open directory descriptor; on success the stream owns it.
         let stream = unsafe { libc::fdopendir(fresh.as_raw_fd()) };
         if stream.is_null() {
@@ -317,27 +491,212 @@ mod imp {
         let _ = fresh.into_raw_fd();
         let stream = Stream(stream);
 
-        let mut names = Vec::new();
         loop {
-            let errno_known = clear_errno();
+            clear_errno();
             // SAFETY: `stream.0` is an open directory stream.
             let entry = unsafe { libc::readdir(stream.0) };
             if entry.is_null() {
                 // `NULL` is the end of the directory, or an error when `errno` was set.
-                return match io::Error::last_os_error().raw_os_error() {
-                    Some(code) if errno_known && code != 0 => {
-                        Err(io_err(io::Error::from_raw_os_error(code)))
-                    }
-                    _ => Ok(names),
+                let err = io::Error::last_os_error();
+                return match err.raw_os_error() {
+                    None | Some(0) => Ok(()),
+                    Some(_) => Err(io_err(err)),
                 };
             }
             // SAFETY: `entry` points to an entry that stays valid until the next `readdir` call
             // on this stream, and its name is NUL-terminated.
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
             if name != b"." && name != b".." {
-                names.push(OsString::from_vec(name.to_vec()));
+                visit(OsString::from_vec(name.to_vec()))?;
             }
         }
+    }
+
+    pub(super) fn dir_is_writable(dir: &Dir) -> Result<bool> {
+        let mode = mode_of(dir.fd.as_raw_fd()).map_err(|e| HachiError::io(&dir.path, e))?;
+        Ok(mode & 0o222 != 0)
+    }
+
+    pub(super) fn create_dir(dir: &Dir, name: &str, private: bool) -> Result<Dir> {
+        let path = dir.path.join(name);
+        let c_name = c_name(dir, name)?;
+        let mode: libc::mode_t = if private { 0o700 } else { 0o777 };
+        // SAFETY: `dir.fd` is an open directory descriptor and `c_name` is NUL-terminated.
+        if unsafe { libc::mkdirat(dir.fd.as_raw_fd(), c_name.as_ptr(), mode) } != 0 {
+            return Err(HachiError::io(&path, io::Error::last_os_error()));
+        }
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        let fd =
+            open_at(dir.fd.as_raw_fd(), &c_name, flags, 0).map_err(|e| HachiError::io(&path, e))?;
+        Ok(Dir { path, fd })
+    }
+
+    pub(super) fn create_file(dir: &Dir, name: &str, private: bool) -> Result<File> {
+        let c_name = c_name(dir, name)?;
+        let mode: libc::c_uint = if private { 0o600 } else { 0o666 };
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_NOCTTY;
+        open_at(dir.fd.as_raw_fd(), &c_name, flags, mode)
+            .map(File::from)
+            .map_err(|e| HachiError::io(dir.path.join(name), e))
+    }
+
+    pub(super) fn rename(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        let (c_from, c_to) = (c_name(from_dir, from)?, c_name(to_dir, to)?);
+        // SAFETY: both descriptors are open directories and both names are NUL-terminated.
+        let renamed = unsafe {
+            libc::renameat(
+                from_dir.fd.as_raw_fd(),
+                c_from.as_ptr(),
+                to_dir.fd.as_raw_fd(),
+                c_to.as_ptr(),
+            )
+        };
+        if renamed == 0 {
+            Ok(())
+        } else {
+            Err(HachiError::io(
+                to_dir.path.join(to),
+                io::Error::last_os_error(),
+            ))
+        }
+    }
+
+    /// `unlinkat(dir, name, flags)`.
+    fn unlink_at(dir: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        // SAFETY: `dir` is an open directory descriptor and `name` is NUL-terminated.
+        if unsafe { libc::unlinkat(dir, name.as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn remove_file(dir: &Dir, name: &str) -> Result<()> {
+        unlink_at(dir.fd.as_raw_fd(), &c_name(dir, name)?, 0)
+            .map_err(|e| HachiError::io(dir.path.join(name), e))
+    }
+
+    pub(super) fn remove_dir(dir: &Dir, name: &str) -> Result<()> {
+        unlink_at(dir.fd.as_raw_fd(), &c_name(dir, name)?, libc::AT_REMOVEDIR)
+            .map_err(|e| HachiError::io(dir.path.join(name), e))
+    }
+
+    pub(super) fn lock_exclusive(dir: &Dir) -> Result<File> {
+        let io_err = |e| HachiError::io(&dir.path, e);
+        // A new open of the directory, so the lock belongs to this file alone.
+        let file = open_at(
+            dir.fd.as_raw_fd(),
+            c".",
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map(File::from)
+        .map_err(io_err)?;
+        file.lock().map_err(io_err)?;
+        Ok(file)
+    }
+
+    pub(super) fn remove_tree(path: &Path) -> Result<()> {
+        let io_err = |err| HachiError::io(path, err);
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io_err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to remove a file system root or a path ending in '..'",
+            )));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let c_parent = c_string(parent.as_os_str().as_bytes()).map_err(io_err)?;
+        let parent_fd = match open_at(
+            libc::AT_FDCWD,
+            &c_parent,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        ) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(io_err(err)),
+        };
+        let c_name = c_string(name.as_bytes()).map_err(io_err)?;
+        remove_entry(parent_fd.as_raw_fd(), &c_name, path)
+    }
+
+    /// Remove the entry `name` of the open directory `parent` (shown as `shown`), emptying it
+    /// first when it is a directory.
+    fn remove_entry(parent: RawFd, name: &CStr, shown: &Path) -> Result<()> {
+        let io_err = |err| HachiError::io(shown, err);
+        let mut last_err = None;
+        for _ in 0..OPEN_ATTEMPTS {
+            let removed = match kind_at(parent, name).map_err(io_err)? {
+                None => return Ok(()),
+                Some(EntryKind::Dir) => {
+                    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+                    match open_at(parent, name, flags, 0) {
+                        Ok(dir) => {
+                            empty_dir(&dir, shown)?;
+                            unlink_at(parent, name, libc::AT_REMOVEDIR)
+                        }
+                        // No longer a directory: look again.
+                        Err(err) if met_another_entry(&err) => Err(err),
+                        Err(err) => return Err(io_err(err)),
+                    }
+                }
+                // A file, symlink or special file is unlinked as it is: its permissions do not
+                // matter, only the directory's.
+                Some(_) => unlink_at(parent, name, 0),
+            };
+            match removed {
+                Ok(()) => return Ok(()),
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+                // The entry changed meanwhile (a directory where a file was, or entries added to
+                // the directory just emptied): look again.
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(
+                            libc::EISDIR
+                                | libc::EPERM
+                                | libc::ENOTEMPTY
+                                | libc::EEXIST
+                                | libc::ENOTDIR
+                                | libc::ELOOP
+                                | libc::EMLINK
+                        )
+                    ) =>
+                {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(io_err(err)),
+            }
+        }
+        Err(last_err.map_or_else(|| kept_changing(shown), io_err))
+    }
+
+    /// Remove every entry of the open directory `dir` (shown as `shown`). When its owner lacks
+    /// the write or search permission that needs, it is added through `dir` itself.
+    fn empty_dir(dir: &OwnedFd, shown: &Path) -> Result<()> {
+        let io_err = |err| HachiError::io(shown, err);
+        let mode = mode_of(dir.as_raw_fd()).map_err(io_err)?;
+        if mode & 0o300 != 0o300 {
+            // SAFETY: `dir` is a directory descriptor opened without following a symlink.
+            if unsafe { libc::fchmod(dir.as_raw_fd(), mode | 0o300) } != 0 {
+                return Err(io_err(io::Error::last_os_error()));
+            }
+        }
+        // Listed in full first: removing entries while reading the stream is unspecified.
+        let mut names = Vec::new();
+        list(dir.as_raw_fd(), shown, &mut |name| {
+            names.push(name);
+            Ok(())
+        })?;
+        for name in names {
+            let c_name = c_string(name.as_bytes()).map_err(io_err)?;
+            remove_entry(dir.as_raw_fd(), &c_name, &shown.join(&name))?;
+        }
+        Ok(())
     }
 
     /// An open directory stream, closed (with its descriptor) when dropped.
@@ -350,64 +709,826 @@ mod imp {
         }
     }
 
-    /// Reset this thread's `errno`, so that a `NULL` from `readdir` can be told apart from an
-    /// error; `false` where the location of `errno` is not known here.
-    fn clear_errno() -> bool {
-        match errno_location() {
-            Some(location) => {
-                // SAFETY: `location` is this thread's `errno`, valid for the thread's lifetime.
-                unsafe { *location = 0 };
-                true
-            }
-            None => false,
-        }
-    }
+    // `readdir` returns `NULL` both at the end of a directory and on an error, which only `errno`
+    // tells apart: it is cleared before every call. Each supported Unix target names where its C
+    // library keeps `errno`; a target without one fails to build instead of reading an error as
+    // the end of the directory.
 
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-    fn errno_location() -> Option<*mut libc::c_int> {
-        // SAFETY: `__error` has no preconditions.
-        Some(unsafe { libc::__error() })
+    fn clear_errno() {
+        // SAFETY: `__error` returns this thread's `errno`, valid for the thread's lifetime.
+        unsafe { *libc::__error() = 0 };
+    }
+
+    #[cfg(all(
+        not(target_env = "newlib"),
+        any(
+            target_os = "linux",
+            target_os = "l4re",
+            target_os = "emscripten",
+            target_os = "hurd",
+            target_os = "redox",
+            target_os = "dragonfly",
+            target_os = "fuchsia"
+        )
+    ))]
+    fn clear_errno() {
+        // SAFETY: `__errno_location` returns this thread's `errno`, valid for its lifetime.
+        unsafe { *libc::__errno_location() = 0 };
     }
 
     #[cfg(any(
-        target_os = "linux",
-        target_os = "dragonfly",
-        target_os = "hurd",
-        target_os = "emscripten",
-        target_os = "redox"
+        target_env = "newlib",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx"
     ))]
-    fn errno_location() -> Option<*mut libc::c_int> {
-        // SAFETY: `__errno_location` has no preconditions.
-        Some(unsafe { libc::__errno_location() })
+    fn clear_errno() {
+        // SAFETY: `__errno` returns this thread's `errno`, valid for the thread's lifetime.
+        unsafe { *libc::__errno() = 0 };
     }
 
-    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
-    fn errno_location() -> Option<*mut libc::c_int> {
-        // SAFETY: `__errno` has no preconditions.
-        Some(unsafe { libc::__errno() })
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    fn clear_errno() {
+        // SAFETY: `___errno` returns this thread's `errno`, valid for the thread's lifetime.
+        unsafe { *libc::___errno() = 0 };
+    }
+
+    #[cfg(target_os = "haiku")]
+    fn clear_errno() {
+        // SAFETY: `_errnop` returns this thread's `errno`, valid for the thread's lifetime.
+        unsafe { *libc::_errnop() = 0 };
+    }
+
+    #[cfg(target_os = "aix")]
+    fn clear_errno() {
+        // SAFETY: `_Errno` returns this thread's `errno`, valid for the thread's lifetime.
+        unsafe { *libc::_Errno() = 0 };
+    }
+
+    #[cfg(target_os = "nto")]
+    fn clear_errno() {
+        // SAFETY: `__get_errno_ptr` returns this thread's `errno`, valid for its lifetime.
+        unsafe { *libc::__get_errno_ptr() = 0 };
+    }
+
+    #[cfg(target_os = "vxworks")]
+    fn clear_errno() {
+        // SAFETY: `errnoSet` sets this task's `errno`.
+        unsafe { libc::errnoSet(0) };
     }
 
     #[cfg(not(any(
         target_vendor = "apple",
         target_os = "freebsd",
-        target_os = "linux",
-        target_os = "dragonfly",
-        target_os = "hurd",
-        target_os = "emscripten",
-        target_os = "redox",
+        all(
+            not(target_env = "newlib"),
+            any(
+                target_os = "linux",
+                target_os = "l4re",
+                target_os = "emscripten",
+                target_os = "hurd",
+                target_os = "redox",
+                target_os = "dragonfly",
+                target_os = "fuchsia"
+            )
+        ),
+        target_env = "newlib",
         target_os = "android",
         target_os = "netbsd",
-        target_os = "openbsd"
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "haiku",
+        target_os = "aix",
+        target_os = "nto",
+        target_os = "vxworks"
     )))]
-    fn errno_location() -> Option<*mut libc::c_int> {
-        None
+    compile_error!(
+        "this Unix target has no known `errno` location, so a failed directory read could not be told from the end of the directory: add its C library's `errno` accessor to `clear_errno` in src/dir.rs"
+    );
+}
+
+/// Windows: directory handles, and children opened, created, renamed and removed relative to
+/// them with `NtCreateFile` and `SetFileInformationByHandle`. A reparse point (symlink, junction
+/// or any other) is opened itself, never followed, and refused wherever it is met.
+#[cfg(windows)]
+mod imp {
+    use std::ffi::{OsString, c_void};
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::mem::offset_of;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::ptr::{self, null, null_mut};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::{Dir, EntryKind, symlink_refused};
+    use crate::error::{HachiError, Result};
+
+    type Handle = *mut c_void;
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const DELETE: u32 = 0x0001_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+    const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x0000_0007;
+    const FILE_OPEN: u32 = 1;
+    const FILE_CREATE: u32 = 2;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
+
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+
+    // `FILE_INFO_BY_HANDLE_CLASS` values.
+    const FILE_RENAME_INFO: i32 = 3;
+    const FILE_DISPOSITION_INFO: i32 = 4;
+    const FILE_FULL_DIRECTORY_INFO: i32 = 14;
+    const FILE_FULL_DIRECTORY_RESTART_INFO: i32 = 15;
+    const FILE_DISPOSITION_INFO_EX: i32 = 21;
+    const FILE_RENAME_INFO_EX: i32 = 22;
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+    const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x1;
+    const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+
+    // `FILE_FULL_DIR_INFO` field offsets.
+    const DIR_INFO_FILE_NAME_LENGTH: usize = 60;
+    const DIR_INFO_FILE_NAME: usize = 68;
+
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const ERROR_DIRECTORY: i32 = 267;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER: i32 = 1;
+    const ACL_REVISION: u32 = 2;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    const OBJECT_INHERIT_ACE: u32 = 0x1;
+    const CONTAINER_INHERIT_ACE: u32 = 0x2;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: Handle,
+        object_name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *const c_void,
+        security_quality_of_service: *const c_void,
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: *mut c_void,
+        information: usize,
+    }
+
+    /// `FILE_RENAME_INFO`, whose file name runs on past the struct.
+    #[repr(C)]
+    struct RenameInfo {
+        flags: u32,
+        root_directory: Handle,
+        file_name_length: u32,
+        file_name: [u16; 1],
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            handle: *mut Handle,
+            access: u32,
+            attributes: *const ObjectAttributes,
+            io_status: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            disposition: u32,
+            options: u32,
+            ea_buffer: *const c_void,
+            ea_length: u32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: Handle, info: *mut u32) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: Handle,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn SetFileInformationByHandle(
+            file: Handle,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+        fn GetTokenInformation(
+            token: Handle,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+            returned: *mut u32,
+        ) -> i32;
+        fn GetLengthSid(sid: *mut c_void) -> u32;
+        fn InitializeAcl(acl: *mut c_void, size: u32, revision: u32) -> i32;
+        fn AddAccessAllowedAceEx(
+            acl: *mut c_void,
+            revision: u32,
+            flags: u32,
+            mask: u32,
+            sid: *mut c_void,
+        ) -> i32;
+        fn InitializeSecurityDescriptor(descriptor: *mut c_void, revision: u32) -> i32;
+        fn SetSecurityDescriptorDacl(
+            descriptor: *mut c_void,
+            present: i32,
+            dacl: *mut c_void,
+            defaulted: i32,
+        ) -> i32;
+        fn SetSecurityDescriptorControl(descriptor: *mut c_void, mask: u16, bits: u16) -> i32;
+    }
+
+    /// The object attribute flags of every open; `OBJ_DONT_REPARSE` is dropped on Windows
+    /// releases that predate it (`FILE_OPEN_REPARSE_POINT` alone still never follows a link).
+    static OBJECT_FLAGS: AtomicU32 = AtomicU32::new(OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE);
+
+    /// `NtCreateFile` of `name` relative to the open directory `parent`: an empty `name` opens
+    /// `parent` itself anew. A reparse point is opened itself, never followed, and every handle
+    /// is synchronous.
+    fn nt_open(
+        parent: &File,
+        name: &str,
+        access: u32,
+        disposition: u32,
+        options: u32,
+        attributes: u32,
+        security: *const c_void,
+    ) -> io::Result<File> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let bytes = u16::try_from(wide.len() * 2)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file name too long"))?;
+        let object_name = UnicodeString {
+            length: bytes,
+            maximum_length: bytes,
+            buffer: wide.as_mut_ptr(),
+        };
+        loop {
+            let flags = OBJECT_FLAGS.load(Ordering::Relaxed);
+            let object = ObjectAttributes {
+                length: size_of::<ObjectAttributes>() as u32,
+                root_directory: parent.as_raw_handle(),
+                object_name: &object_name,
+                attributes: flags,
+                security_descriptor: security,
+                security_quality_of_service: null(),
+            };
+            let mut handle: Handle = null_mut();
+            let mut io_status = IoStatusBlock {
+                status: null_mut(),
+                information: 0,
+            };
+            // SAFETY: every pointer is valid for the duration of the call; `object_name` and the
+            // name it points to outlive it.
+            let status = unsafe {
+                NtCreateFile(
+                    &mut handle,
+                    access | SYNCHRONIZE,
+                    &object,
+                    &mut io_status,
+                    null(),
+                    attributes,
+                    FILE_SHARE_READ_WRITE_DELETE,
+                    disposition,
+                    options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                    null(),
+                    0,
+                )
+            };
+            if status >= 0 {
+                // SAFETY: a handle just returned by `NtCreateFile`, owned by nothing else.
+                return Ok(unsafe { File::from_raw_handle(handle) });
+            }
+            if status == STATUS_INVALID_PARAMETER && flags & OBJ_DONT_REPARSE != 0 {
+                OBJECT_FLAGS.store(flags & !OBJ_DONT_REPARSE, Ordering::Relaxed);
+                continue;
+            }
+            // SAFETY: converts a status code; no other effect.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+
+    /// The attributes and length of an open file or directory.
+    struct Info {
+        attributes: u32,
+        len: u64,
+    }
+
+    fn info(file: &File) -> io::Result<Info> {
+        // `BY_HANDLE_FILE_INFORMATION`: thirteen `DWORD`s.
+        let mut raw = [0u32; 13];
+        // SAFETY: `raw` has the size and alignment of `BY_HANDLE_FILE_INFORMATION`.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), raw.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Info {
+            attributes: raw[0],
+            len: (u64::from(raw[8]) << 32) | u64::from(raw[9]),
+        })
+    }
+
+    fn classify(attributes: u32) -> EntryKind {
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            EntryKind::Symlink
+        } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        }
+    }
+
+    fn absent(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY)
+        )
+    }
+
+    /// An older Windows release or a file system without the extended information class.
+    fn unsupported(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
+        )
+    }
+
+    pub(super) fn open(path: &Path) -> Result<Dir> {
+        let io_err = |e| HachiError::io(path, e);
+        let handle = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(io_err)?;
+        match classify(info(&handle).map_err(io_err)?.attributes) {
+            EntryKind::Dir => Ok(Dir {
+                path: path.to_path_buf(),
+                handle,
+            }),
+            EntryKind::Symlink => Err(symlink_refused(path)),
+            _ => Err(io_err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "not a directory",
+            ))),
+        }
+    }
+
+    pub(super) fn try_clone(dir: &Dir) -> Result<Dir> {
+        Ok(Dir {
+            path: dir.path.clone(),
+            handle: dir
+                .handle
+                .try_clone()
+                .map_err(|e| HachiError::io(&dir.path, e))?,
+        })
+    }
+
+    pub(super) fn kind(dir: &Dir, name: &str) -> Result<Option<EntryKind>> {
+        let path = dir.path.join(name);
+        match nt_open(
+            &dir.handle,
+            name,
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            0,
+            null(),
+        ) {
+            Ok(file) => {
+                let attributes = info(&file)
+                    .map_err(|e| HachiError::io(&path, e))?
+                    .attributes;
+                Ok(Some(classify(attributes)))
+            }
+            Err(err) if absent(&err) => Ok(None),
+            Err(err) => Err(HachiError::io(&path, err)),
+        }
+    }
+
+    pub(super) fn open_dir(dir: &Dir, name: &str) -> Result<Option<Dir>> {
+        let path = dir.path.join(name);
+        match nt_open(
+            &dir.handle,
+            name,
+            GENERIC_READ,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            0,
+            null(),
+        ) {
+            Ok(handle) => {
+                let attributes = info(&handle)
+                    .map_err(|e| HachiError::io(&path, e))?
+                    .attributes;
+                match classify(attributes) {
+                    EntryKind::Dir => Ok(Some(Dir { path, handle })),
+                    EntryKind::Symlink => Err(symlink_refused(&path)),
+                    _ => Ok(None),
+                }
+            }
+            // What is there decides: nothing or a file, a link, or a directory that cannot be
+            // opened.
+            Err(err) => match kind(dir, name)? {
+                None | Some(EntryKind::File | EntryKind::Other) => Ok(None),
+                Some(EntryKind::Symlink) => Err(symlink_refused(&path)),
+                Some(EntryKind::Dir) => Err(HachiError::io(&path, err)),
+            },
+        }
+    }
+
+    pub(super) fn open_file(dir: &Dir, name: &str) -> Result<Option<(File, u64)>> {
+        let path = dir.path.join(name);
+        match nt_open(
+            &dir.handle,
+            name,
+            GENERIC_READ,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            0,
+            null(),
+        ) {
+            Ok(file) => {
+                let found = info(&file).map_err(|e| HachiError::io(&path, e))?;
+                match classify(found.attributes) {
+                    EntryKind::File => Ok(Some((file, found.len))),
+                    EntryKind::Symlink => Err(symlink_refused(&path)),
+                    _ => Ok(None),
+                }
+            }
+            Err(err) => match kind(dir, name)? {
+                None | Some(EntryKind::Dir | EntryKind::Other) => Ok(None),
+                Some(EntryKind::Symlink) => Err(symlink_refused(&path)),
+                Some(EntryKind::File) => Err(HachiError::io(&path, err)),
+            },
+        }
+    }
+
+    pub(super) fn for_each_entry(
+        dir: &Dir,
+        visit: &mut dyn FnMut(OsString) -> Result<()>,
+    ) -> Result<()> {
+        let io_err = |e| HachiError::io(&dir.path, e);
+        let malformed = || io_err(io::Error::other("malformed directory listing"));
+        // A new handle of the same directory, so no two listings share a position.
+        let listing = nt_open(
+            &dir.handle,
+            "",
+            FILE_LIST_DIRECTORY,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            0,
+            null(),
+        )
+        .map_err(io_err)?;
+        let mut buffer = vec![0u64; 8 * 1024];
+        let size = u32::try_from(buffer.len() * 8).unwrap_or(u32::MAX);
+        let mut class = FILE_FULL_DIRECTORY_RESTART_INFO;
+        loop {
+            // SAFETY: `buffer` is writable for `size` bytes and aligned for `FILE_FULL_DIR_INFO`.
+            let filled = unsafe {
+                GetFileInformationByHandleEx(
+                    listing.as_raw_handle(),
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            if filled == 0 {
+                let err = io::Error::last_os_error();
+                return if err.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                    Ok(())
+                } else {
+                    Err(io_err(err))
+                };
+            }
+            class = FILE_FULL_DIRECTORY_INFO;
+            // SAFETY: the buffer's bytes are initialized.
+            let bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), buffer.len() * 8) };
+            let field = |at: usize| -> Option<usize> {
+                let raw = bytes.get(at..at + 4)?;
+                Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
+            };
+            let mut offset = 0usize;
+            loop {
+                let next = field(offset).ok_or_else(malformed)?;
+                let name_len = field(offset + DIR_INFO_FILE_NAME_LENGTH).ok_or_else(malformed)?;
+                let start = offset + DIR_INFO_FILE_NAME;
+                let raw_name = bytes.get(start..start + name_len).ok_or_else(malformed)?;
+                let wide: Vec<u16> = raw_name
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                let dot = u16::from(b'.');
+                if wide != [dot] && wide != [dot, dot] {
+                    visit(OsString::from_wide(&wide))?;
+                }
+                if next == 0 {
+                    break;
+                }
+                offset += next;
+            }
+        }
+    }
+
+    pub(super) fn dir_is_writable(dir: &Dir) -> Result<bool> {
+        let attributes = info(&dir.handle)
+            .map_err(|e| HachiError::io(&dir.path, e))?
+            .attributes;
+        Ok(attributes & FILE_ATTRIBUTE_READONLY == 0)
+    }
+
+    pub(super) fn create_dir(dir: &Dir, name: &str, private: bool) -> Result<Dir> {
+        let path = dir.path.join(name);
+        let io_err = |e| HachiError::io(&path, e);
+        let descriptor = if private {
+            Some(PrivateDescriptor::new().map_err(io_err)?)
+        } else {
+            None
+        };
+        let security = descriptor
+            .as_ref()
+            .map_or(null(), PrivateDescriptor::as_ptr);
+        let handle = nt_open(
+            &dir.handle,
+            name,
+            GENERIC_READ,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            0,
+            security,
+        )
+        .map_err(io_err)?;
+        Ok(Dir { path, handle })
+    }
+
+    pub(super) fn create_file(dir: &Dir, name: &str, private: bool) -> Result<File> {
+        // A private file is about to take another file's owner, group and DACL.
+        let access = GENERIC_READ
+            | GENERIC_WRITE
+            | if private {
+                READ_CONTROL | WRITE_DAC | WRITE_OWNER
+            } else {
+                0
+            };
+        nt_open(
+            &dir.handle,
+            name,
+            access,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_ATTRIBUTE_NORMAL,
+            null(),
+        )
+        .map_err(|e| HachiError::io(dir.path.join(name), e))
+    }
+
+    pub(super) fn rename(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        let shown = to_dir.path.join(to);
+        let file = nt_open(&from_dir.handle, from, DELETE, FILE_OPEN, 0, 0, null())
+            .map_err(|e| HachiError::io(from_dir.path.join(from), e))?;
+        let name: Vec<u16> = to.encode_utf16().collect();
+        let name_bytes = name.len() * 2;
+        let header = offset_of!(RenameInfo, file_name);
+        // The header, the name and its terminating NUL.
+        let size = header + name_bytes + 2;
+        let (Ok(size_u32), Ok(name_bytes_u32)) = (u32::try_from(size), u32::try_from(name_bytes))
+        else {
+            return Err(HachiError::io(
+                &shown,
+                io::Error::new(io::ErrorKind::InvalidInput, "file name too long"),
+            ));
+        };
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let mut set = |class: i32, flags: u32| -> io::Result<()> {
+            let info = buffer.as_mut_ptr().cast::<RenameInfo>();
+            // SAFETY: `buffer` is aligned for `RenameInfo` and holds `size` bytes: the header,
+            // the name and its NUL (left zero).
+            unsafe {
+                (&raw mut (*info).flags).write(flags);
+                (&raw mut (*info).root_directory).write(to_dir.handle.as_raw_handle());
+                (&raw mut (*info).file_name_length).write(name_bytes_u32);
+                ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    (&raw mut (*info).file_name).cast::<u16>(),
+                    name.len(),
+                );
+            }
+            // SAFETY: `info` points to `size` initialized bytes.
+            if unsafe {
+                SetFileInformationByHandle(file.as_raw_handle(), class, info.cast(), size_u32)
+            } == 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        match set(
+            FILE_RENAME_INFO_EX,
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+        ) {
+            // `ReplaceIfExists`, a `BOOLEAN` in the first byte.
+            Err(err) if unsupported(&err) => set(FILE_RENAME_INFO, 1),
+            result => result,
+        }
+        .map_err(|e| HachiError::io(&shown, e))
+    }
+
+    fn remove(dir: &Dir, name: &str, options: u32) -> Result<()> {
+        let path = dir.path.join(name);
+        let io_err = |e| HachiError::io(&path, e);
+        let file =
+            nt_open(&dir.handle, name, DELETE, FILE_OPEN, options, 0, null()).map_err(io_err)?;
+        let posix: u32 = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+        // SAFETY: `posix` is a `FILE_DISPOSITION_INFO_EX`.
+        let set = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_EX,
+                (&raw const posix).cast(),
+                4,
+            )
+        };
+        if set != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !unsupported(&err) {
+            return Err(io_err(err));
+        }
+        // `DeleteFile`, one `BOOLEAN`.
+        let delete: u8 = 1;
+        // SAFETY: `delete` is a `FILE_DISPOSITION_INFO`.
+        let set = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO,
+                (&raw const delete).cast(),
+                1,
+            )
+        };
+        if set != 0 {
+            Ok(())
+        } else {
+            Err(io_err(io::Error::last_os_error()))
+        }
+    }
+
+    pub(super) fn remove_file(dir: &Dir, name: &str) -> Result<()> {
+        remove(dir, name, FILE_NON_DIRECTORY_FILE)
+    }
+
+    pub(super) fn remove_dir(dir: &Dir, name: &str) -> Result<()> {
+        remove(dir, name, FILE_DIRECTORY_FILE)
+    }
+
+    /// An absolute security descriptor whose protected DACL grants this process's user, and
+    /// nobody else, full access, inherited by everything created below.
+    struct PrivateDescriptor {
+        descriptor: Box<[usize; 5]>,
+        /// The DACL the descriptor points to.
+        _acl: Vec<u32>,
+    }
+
+    impl PrivateDescriptor {
+        fn new() -> io::Result<Self> {
+            let mut raw_token: Handle = null_mut();
+            // SAFETY: a valid out-pointer; the pseudo-handle of this process needs no closing.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a token handle just opened, owned by nothing else.
+            let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
+            let mut needed = 0u32;
+            // SAFETY: asks for the size of the token's `TOKEN_USER` only.
+            unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TOKEN_USER,
+                    null_mut(),
+                    0,
+                    &mut needed,
+                )
+            };
+            let mut user = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+            // SAFETY: `user` is writable for `needed` bytes and aligned for `TOKEN_USER`.
+            if unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TOKEN_USER,
+                    user.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `TOKEN_USER` starts with the pointer to the user's SID, inside `user`.
+            let sid = unsafe { user.as_ptr().cast::<*mut c_void>().read() };
+            // SAFETY: `sid` is the valid SID the token reported.
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            // The ACL header, one `ACCESS_ALLOWED_ACE` header and mask, and the SID.
+            let mut acl = vec![0u32; (8 + 8 + sid_len).div_ceil(4)];
+            let acl_len = u32::try_from(acl.len() * 4)
+                .map_err(|_| io::Error::other("the user's SID is too long"))?;
+            let descriptor_ok = {
+                let mut descriptor = Box::new([0usize; 5]);
+                let raw = descriptor.as_mut_ptr().cast::<c_void>();
+                // SAFETY: `acl` is writable for `acl_len` bytes and DWORD-aligned, `sid` is valid
+                // and `descriptor` has the size and alignment of an absolute
+                // `SECURITY_DESCRIPTOR`, which keeps pointing to `acl` (kept with it).
+                let ok = unsafe {
+                    InitializeAcl(acl.as_mut_ptr().cast(), acl_len, ACL_REVISION) != 0
+                        && AddAccessAllowedAceEx(
+                            acl.as_mut_ptr().cast(),
+                            ACL_REVISION,
+                            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                            FILE_ALL_ACCESS,
+                            sid,
+                        ) != 0
+                        && InitializeSecurityDescriptor(raw, SECURITY_DESCRIPTOR_REVISION) != 0
+                        && SetSecurityDescriptorDacl(raw, 1, acl.as_mut_ptr().cast(), 0) != 0
+                        && SetSecurityDescriptorControl(raw, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                            != 0
+                };
+                ok.then_some(descriptor)
+            };
+            match descriptor_ok {
+                Some(descriptor) => Ok(Self {
+                    descriptor,
+                    _acl: acl,
+                }),
+                None => Err(io::Error::last_os_error()),
+            }
+        }
+
+        fn as_ptr(&self) -> *const c_void {
+            self.descriptor.as_ptr().cast()
+        }
     }
 }
 
-#[cfg(not(unix))]
+/// Other platforms: the same operations by path name (see the module documentation).
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use std::ffi::OsString;
-    use std::fs::{self, File};
+    use std::fs::{self, File, OpenOptions};
     use std::io;
     use std::path::Path;
 
@@ -481,20 +1602,87 @@ mod imp {
         }
     }
 
-    pub(super) fn entry_names(dir: &Dir) -> Result<Vec<OsString>> {
-        let mut names = Vec::new();
+    pub(super) fn for_each_entry(
+        dir: &Dir,
+        visit: &mut dyn FnMut(OsString) -> Result<()>,
+    ) -> Result<()> {
         for entry in fs::read_dir(&dir.path).map_err(|e| HachiError::io(&dir.path, e))? {
-            names.push(entry.map_err(|e| HachiError::io(&dir.path, e))?.file_name());
+            visit(entry.map_err(|e| HachiError::io(&dir.path, e))?.file_name())?;
         }
-        Ok(names)
+        Ok(())
+    }
+
+    pub(super) fn dir_is_writable(dir: &Dir) -> Result<bool> {
+        let meta = fs::symlink_metadata(&dir.path).map_err(|e| HachiError::io(&dir.path, e))?;
+        Ok(!meta.permissions().readonly())
+    }
+
+    pub(super) fn create_dir(dir: &Dir, name: &str, _private: bool) -> Result<Dir> {
+        let path = dir.path.join(name);
+        fs::create_dir(&path).map_err(|e| HachiError::io(&path, e))?;
+        Ok(Dir { path })
+    }
+
+    pub(super) fn create_file(dir: &Dir, name: &str, _private: bool) -> Result<File> {
+        let path = dir.path.join(name);
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| HachiError::io(&path, e))
+    }
+
+    pub(super) fn rename(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        let dest = to_dir.path.join(to);
+        fs::rename(from_dir.path.join(from), &dest).map_err(|e| HachiError::io(&dest, e))
+    }
+
+    pub(super) fn remove_file(dir: &Dir, name: &str) -> Result<()> {
+        let path = dir.path.join(name);
+        fs::remove_file(&path).map_err(|e| HachiError::io(&path, e))
+    }
+
+    pub(super) fn remove_dir(dir: &Dir, name: &str) -> Result<()> {
+        let path = dir.path.join(name);
+        fs::remove_dir(&path).map_err(|e| HachiError::io(&path, e))
+    }
+}
+
+#[cfg(test)]
+mod component_tests {
+    use super::component_problem;
+
+    #[test]
+    fn only_one_ordinary_file_name_is_a_component() {
+        for good in ["a", "file.toml", "a b", ".hidden", "naïve.md", "CON", "x."] {
+            assert_eq!(component_problem(good), None, "{good:?}");
+        }
+        // Interior drive prefixes (`a/C:b`, `a/C:\Windows\win.ini`) and alternate data streams
+        // (`a/file.toml:stream`) are refused as components wherever they appear in a path.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "C:b",
+            "C:",
+            "C:\\Windows\\win.ini",
+            "file.toml:stream",
+            "a/b",
+            "a\\b",
+            "\\\\server\\share",
+            "nul\0byte",
+        ] {
+            assert!(component_problem(bad).is_some(), "{bad:?} was accepted");
+        }
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::io::Read;
-    use std::os::unix::fs::symlink;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -553,17 +1741,144 @@ mod tests {
         fs::write(base.join("outside.toml"), "outside").expect("write");
         symlink(base.join("outside.toml"), root.join("file-link")).expect("symlink");
         symlink(&base, root.join("dir-link")).expect("symlink");
+        // A Unix file whose name holds `\` or `:` exists, but no lookup can name it.
+        fs::write(root.join("a\\b"), "backslash").expect("write");
+        fs::write(root.join("file.toml:stream"), "colon").expect("write");
         let dir = Dir::open(&root).expect("open");
         for name in ["file-link", "dir-link"] {
             assert!(dir.open_file(name).is_err(), "{name}");
             assert!(dir.open_dir(name).is_err(), "{name}");
             assert_eq!(dir.kind(name).expect("kind"), Some(EntryKind::Symlink));
         }
-        for bad in ["", ".", "..", "a/b"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "C:b",
+            "C:\\Windows\\win.ini",
+            "file.toml:stream",
+        ] {
             assert!(dir.open_file(bad).is_err(), "{bad:?}");
+            assert!(dir.open_dir(bad).is_err(), "{bad:?}");
+            assert!(dir.kind(bad).is_err(), "{bad:?}");
+            assert!(dir.create_file(bad, false).is_err(), "{bad:?}");
         }
         let err = Dir::open(&root.join("dir-link")).expect_err("symlinked root");
         assert!(err.to_string().contains("symlink"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_listing_hands_over_each_name_and_stops_at_the_first_refusal() {
+        let base = scratch("visit");
+        for name in ["a", "b", "c", "d"] {
+            fs::write(base.join(name), "x").expect("write");
+        }
+        let dir = Dir::open(&base).expect("open");
+        let mut seen = 0;
+        let err = dir
+            .for_each_entry(&mut |_| {
+                seen += 1;
+                if seen == 2 {
+                    Err(HachiError::InvalidArgument("enough".to_string()))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("the visitor's error ends the listing");
+        assert!(err.to_string().contains("enough"), "{err}");
+        assert_eq!(seen, 2, "the listing went on after the refusal");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn entries_are_created_renamed_and_removed_relative_to_the_held_directory() {
+        let base = scratch("write");
+        let root = base.join("root");
+        fs::create_dir_all(&root).expect("mkdir");
+        let dir = Dir::open(&root).expect("open");
+        // The handle keeps writing into the directory it opened after its path is reused.
+        fs::rename(&root, base.join("moved")).expect("move away");
+        fs::create_dir_all(&root).expect("impostor");
+
+        let stage = dir.create_dir("stage", true).expect("private dir");
+        let mode = fs::metadata(base.join("moved/stage")).expect("stat").mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "a private directory is owner-only: {mode:o}"
+        );
+        let mut file = stage.create_file("f", true).expect("create");
+        file.write_all(b"data").expect("write");
+        let file_mode = file.metadata().expect("stat").mode() & 0o777;
+        assert_eq!(
+            file_mode & 0o077,
+            0,
+            "a private file is owner-only: {file_mode:o}"
+        );
+        assert!(stage.create_file("f", true).is_err(), "never replaces");
+        stage.rename("f", &dir, "g").expect("rename");
+        dir.remove_dir("stage").expect("remove the stage");
+        assert_eq!(
+            fs::read_to_string(base.join("moved/g")).expect("read"),
+            "data"
+        );
+        assert!(!root.join("g").exists(), "written through the old path");
+        dir.remove_file("g").expect("remove");
+        assert!(dir.entry_names().expect("names").is_empty());
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn removing_a_tree_never_changes_anything_outside_it() {
+        // SAFETY: reads the effective user ID only.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the permissions this checks
+        }
+        let base = scratch("remove-tree");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("sub/deeper")).expect("mkdir");
+        fs::create_dir_all(&outside).expect("mkdir");
+        fs::write(outside.join("shared"), "shared").expect("write");
+        fs::write(outside.join("target"), "target").expect("write");
+        // A hard link inside the tree shares its permissions with the name outside it.
+        fs::hard_link(outside.join("shared"), root.join("sub/link")).expect("hard link");
+        symlink(outside.join("target"), root.join("sub/symlink")).expect("symlink");
+        symlink(&outside, root.join("sub/dir-symlink")).expect("symlink");
+        fs::write(root.join("sub/deeper/file"), "x").expect("write");
+        for file in [outside.join("shared"), outside.join("target")] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).expect("chmod");
+        }
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).expect("chmod");
+        // Read-only directories, as the cache publishes them.
+        for dir in [root.join("sub/deeper"), root.join("sub"), root.clone()] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod");
+        }
+
+        remove_tree(&root).expect("remove the tree");
+        assert!(!root.exists());
+        let mode = |path: &Path| fs::symlink_metadata(path).expect("stat").mode() & 0o777;
+        assert_eq!(
+            mode(&outside.join("shared")),
+            0o444,
+            "a hard link's mode changed"
+        );
+        assert_eq!(
+            mode(&outside.join("target")),
+            0o444,
+            "a symlink was followed"
+        );
+        assert_eq!(mode(&outside), 0o555, "a directory symlink was followed");
+        assert_eq!(
+            fs::read_to_string(outside.join("target")).expect("read"),
+            "target"
+        );
+        // Removing what is not there is not an error.
+        remove_tree(&root).expect("nothing to remove");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod");
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }

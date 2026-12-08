@@ -254,11 +254,14 @@ cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
    on one directory take turns, whatever cache directory each uses: the first publishes its pin,
    and the others stop without copying anything. On Unix the directory itself is locked; on
    Windows the turns are taken on a lock file, `.code-generation-config/.hachi-init.lock`, which
-   stays in place. `init --force` gives every file it replaces the access control of the file it
-   replaces, or stops with that file unchanged: on Unix its owner, group and permission bits,
-   plus its ACL on macOS (extended ACL) and Linux (POSIX access ACL), but on other Unix systems
-   no ACL; on Windows its DACL (a read-only file is not replaced). Each replacement is one atomic
-   rename, so the old file is never missing:
+   stays in place. Templates are read only from regular files of the stack, and written through
+   directory handles held on the destination, never through a symlink. `init --force` gives every
+   file it replaces the access control of the file it replaces, or stops with that file
+   unchanged: on Unix its owner, group and permission bits, plus its ACL on macOS (extended ACL)
+   and Linux (POSIX access ACL), but on other Unix systems no ACL; on Windows its owner, primary
+   group and DACL (a read-only file is not replaced). The new content is written into a private
+   staging directory beside the file first, so nobody else can read it before that access control
+   is in place, and each replacement is one atomic rename, so the old file is never missing:
 
 ```sh
 git init
@@ -386,8 +389,12 @@ sha256 = "<optional 64-hex deterministic tree digest>"
   the matching object format, whatever the machine's git default, and the fetched commit must
   equal it, so a remote branch or tag with the same spelling cannot redirect the pin. `repo` must
   not embed credentials (`https://user:token@host/...` and `file://user@host/...` are rejected,
-  as is a query string or fragment on an `http(s)://` URL); authenticate through a git credential
-  helper or an SSH key. `sha256` may be left out; when it is present it must be a 64-hex digest
+  as is a query string or fragment on an `http(s)://`, `ssh://` or `git://` URL or an SCP-style
+  remote, and a `?`, `#` or second `@` before the first `/` of such a URL, which git would read
+  as part of a user name and password, as in `ssh://user:22?x@host/repo.git`); authenticate
+  through a git credential helper or an SSH key. Output and diagnostics show a repository URL
+  only with any user name, query and fragment masked. `sha256` may be left out; when it is
+  present it must be a 64-hex digest
   (`sha256 = ""` is an error, never "no digest"), and so must `hachi upgrade --sha256`.
   Diagnostics never print a malformed manifest's values.
 - **Shared cache**: `hachi` exports each pinned version once (without `.git/`) into a read-only
@@ -398,22 +405,25 @@ sha256 = "<optional 64-hex deterministic tree digest>"
   before anything is published when its tree holds a symlink, a submodule, a file name that is
   not valid UTF-8, a path component that is not one portable file name (one holding `\`, `:`,
   `*`, `?`, `"`, `<`, `>`, `|` or a control character, ending in a dot or space, or naming a
-  Windows device such as `CON`, `nul.txt` or `COM1`), or two paths that differ only in letter
-  case (`Docs/A.md` and `docs/B.md`): such a tree would export differently, or not at all, on
-  another operating system or file system. Multiple repos pinned to the same version share one
-  cached copy, and the cached tree's digest is verified again on every use, under a shared lock
-  that is held until the command or MCP tool call has finished with the tree; an entry holding
-  anything the export never writes (`.git/`, `__pycache__/`, `.DS_Store`, a special file, an
-  empty directory, or anything beside `stack/`) fails that check. Cache entries record the
-  format they were exported in: an entry written by an earlier release (possibly from a filtered
-  checkout) is rebuilt when online and refused offline, and when a pin's `sha256` was recorded
-  from such an entry and the rebuilt tree digests differently, `hachi` names both digests and the
-  command that records the new one.
+  Windows device such as `CON`, `nul.txt` or `COM1`), or two paths equal under Unicode full case
+  folding (`Docs/A.md` and `docs/B.md`, or `ß.md`, `ẞ.md` and `SS.md`): such a tree would export
+  differently, or not at all, on another operating system or file system. Multiple repos pinned
+  to the same version share one cached copy, and the cached tree's digest is verified again on
+  every use, under a shared lock that is held until the command or MCP tool call has finished
+  with the tree; an entry holding anything the export never writes (`.git/`, `__pycache__/`,
+  `.DS_Store`, a special file, an empty directory, or anything beside `stack/`), or any file or
+  directory that is no longer read-only, fails that check. Cache entries record the format they
+  were exported in: an entry written by an earlier release (possibly from a filtered checkout) is
+  rebuilt when online and refused offline, and when a pin's `sha256` was recorded from such an
+  entry and the rebuilt tree digests differently, `hachi` names both digests and the command that
+  records the new one, for every repository sharing the cache, whichever of them rebuilt it.
 - **Online auto-fetch & offline mode**: missing versions auto-fetch when online. Pass `--offline`
   or set `HACHI_OFFLINE=1` on air-gapped build boxes to fail closed on any cache miss; pre-warm CI
-  or build boxes with `hachi fetch`. Offline on Unix, a cache on a file system mounted read-only
-  (an immutable snapshot) is read without its lock; any other cache whose lock cannot be taken is
-  an error. Other platforms have no read-only-mount check: there every cache read takes its lock.
+  or build boxes with `hachi fetch`. Every cache read takes the entry's shared lock in
+  `<cache>/.locks/`, offline too: a cache mounted read-only locks through the `.locks/<key>.lock`
+  file it was pre-warmed with (opened read-only), and a cache whose lock cannot be opened or taken
+  is an error, never read unlocked, because a read-only mount does not keep another mount of the
+  same cache from changing it.
 - **Local uncommitted stack development**: set `HACHI_LOCAL_PATH=/path/to/hachi` to test local
   stack changes against any consumer repo without pushing a tag or editing `hachi.toml`.
 - **Backward compatibility**: if `.code-generation-config/hachi.toml` is absent and

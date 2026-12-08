@@ -84,9 +84,10 @@ pub fn timeout_from_env(env_var: &str, default_secs: u64) -> Duration {
 /// open, so at the deadline the whole group (including descendants that outlived an early-exiting
 /// child) is killed. Once the executable has called [`install_termination_handling`], the same
 /// happens when this process receives `SIGHUP`, `SIGINT` or `SIGTERM` while the child runs: the
-/// group is killed and the child reaped before this process ends with that signal. Both streams
-/// are read on the calling thread, so nothing keeps running or reading after this function
-/// returns.
+/// group is killed and the child reaped before this process ends with that signal. A signal that
+/// arrives while this call is already collecting the child (after its exit or at the deadline)
+/// takes effect once the child has been reaped. Both streams are read on the calling thread, so
+/// nothing keeps running or reading after this function returns.
 ///
 /// Other platforms have no process groups: only the direct child is killed at the deadline, and
 /// descendants it started keep running (see the `portable` fallback).
@@ -177,7 +178,7 @@ mod imp {
         cmd.process_group(0);
         // Until the registration is released (just before the child is reaped), a termination
         // signal kills the group and reaps the child before this process ends.
-        let (mut child, mut registration) = termination::spawn_supervised(cmd)?;
+        let (mut child, registration) = termination::spawn_supervised(cmd)?;
         let pid = child.id();
         let mut pipes = [
             child.stdout.take().map(|p| File::from(OwnedFd::from(p))),
@@ -203,10 +204,9 @@ mod imp {
 
         let supervision_error = match supervised {
             Ok(true) => {
-                // The child has exited but is not reaped, so its group ID is still reserved. The
-                // group is released first: once reaped, the ID can name another process group.
-                registration.release();
-                let status = child.wait()?;
+                // The child has exited but is not reaped, so its group ID is still reserved. It is
+                // reaped by the registration's one cleanup owner (see `Registration::finish`).
+                let status = registration.finish(|| child.wait())?;
                 return Ok(build_output(status, captures, false));
             }
             Ok(false) => None,
@@ -214,11 +214,12 @@ mod imp {
         };
 
         // Deadline reached or supervision failed: the child has not been reaped, so `-pid` still
-        // names exactly its process group.
-        kill_process_group(pid);
-        registration.release();
-        let _ = child.kill();
-        let status = child.wait();
+        // names exactly its process group. Only the cleanup owner signals and reaps it.
+        let status = registration.finish(|| {
+            kill_process_group(pid);
+            let _ = child.kill();
+            child.wait()
+        });
         if let Some(err) = supervision_error {
             return Err(err);
         }
@@ -379,10 +380,15 @@ mod imp {
     /// exactly as the default action would. A signal this process inherited as ignored (`nohup`,
     /// a background job) stays ignored.
     ///
-    /// Spawning, registration, reaping and release are coordinated with the handler. A child is
-    /// registered before any termination signal can be handled ([`spawn_supervised`]), and its
-    /// registration is released before it is reaped ([`Registration::release`]), so the handler
-    /// never misses a running group and never signals a reaped, reusable process group ID.
+    /// Spawning, registration, cleanup and reaping are coordinated with the handler. A child is
+    /// registered before any termination signal can be handled ([`spawn_supervised`]), and the
+    /// forked child resets this process's handlers to their default action before it unblocks
+    /// the signals, so a signal pending during the spawn never runs the handler in the child.
+    /// Exactly one owner then signals and reaps each child: the handler, or the supervising call
+    /// through [`Registration::finish`], which unregisters the child, signals its group and reaps
+    /// it with the termination signals blocked on its thread while the handler waits, so the
+    /// handler never misses a running group, never signals a reaped, reusable process group ID,
+    /// and never ends this process while a child it no longer covers awaits reaping.
     pub(super) mod termination {
         use std::io;
         use std::os::unix::process::CommandExt;
@@ -400,7 +406,7 @@ mod imp {
         /// the handler has claimed. A fixed array of atomics, so the handler reads it without
         /// locking or allocating.
         static SUPERVISED: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
-        /// Spawns started but not yet registered; the handler waits for them.
+        /// Spawns not yet registered and cleanups not yet finished; the handler waits for them.
         static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
         /// Set by the handler: no child is spawned any more.
         static TERMINATING: AtomicBool = AtomicBool::new(false);
@@ -426,8 +432,7 @@ mod imp {
                     return;
                 }
                 let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction =
-                    on_termination as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_sigaction = handler_address();
                 action.sa_flags = libc::SA_RESTART;
                 libc::sigemptyset(&mut action.sa_mask);
                 for other in SIGNALS {
@@ -443,8 +448,9 @@ mod imp {
         /// atomics.
         extern "C" fn on_termination(signal: libc::c_int) {
             TERMINATING.store(true, Ordering::SeqCst);
-            // A spawn in progress on another thread registers its child before this goes on. (On
-            // the spawning thread itself these signals are blocked until it has registered.)
+            // A spawn in progress on another thread registers its child, and a cleanup in progress
+            // there reaps its child, before this goes on. (On their own thread these signals are
+            // blocked until they are done.)
             while IN_FLIGHT.load(Ordering::SeqCst) != 0 {
                 std::hint::spin_loop();
             }
@@ -482,19 +488,47 @@ mod imp {
             }
         }
 
-        /// Keeps one child's process group covered by [`on_termination`] until released.
+        /// Keeps one child's process group covered by [`on_termination`] until its cleanup.
         pub(in super::super) struct Registration {
             slot: Option<usize>,
             pid: i32,
         }
 
         impl Registration {
-            /// Stop covering the child's group; done before the child is reaped.
+            /// Become the one owner of the child's cleanup and run `reap`, which signals the
+            /// child's group as needed and reaps the child; return what `reap` returned.
             ///
-            /// If a termination handler has already claimed the group, the handler kills and
-            /// reaps the child and then ends this process: this call waits for that instead of
-            /// returning, so the child is never reaped twice and its reused ID never signalled.
-            pub(in super::super) fn release(&mut self) {
+            /// The termination signals stay blocked on this thread until `reap` has returned, and
+            /// a handler running on another thread meanwhile waits for it (as for a spawn), so no
+            /// termination signal ends this process while the child is unregistered but not yet
+            /// reaped, and the handler never signals a group this owner is reaping. A signal that
+            /// arrives meanwhile is handled right after, with the child reaped. If the handler has
+            /// already claimed the group, it kills and reaps the child and then ends this
+            /// process: this call waits for that instead of returning, so the child is never
+            /// signalled after being reaped, nor reaped twice.
+            pub(in super::super) fn finish<R>(mut self, reap: impl FnOnce() -> R) -> R {
+                // Best effort: if the mask cannot be changed, the handler still waits for `reap`.
+                let _blocked = BlockedSignals::block().ok();
+                let owning = InFlight::enter();
+                let claimed = TERMINATING.load(Ordering::SeqCst)
+                    || self.slot.take().is_some_and(|idx| {
+                        SUPERVISED[idx]
+                            .compare_exchange(self.pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                    });
+                if claimed {
+                    drop(owning);
+                    park_forever();
+                }
+                let reaped = reap();
+                drop(owning);
+                reaped
+            }
+
+            /// Stop covering the child's group without reaping it (a supervising call that ended
+            /// early): if the handler has already claimed the group, wait for it to end this
+            /// process instead.
+            fn release(&mut self) {
                 let Some(idx) = self.slot.take() else {
                     return;
                 };
@@ -502,9 +536,7 @@ mod imp {
                     .compare_exchange(self.pid, 0, Ordering::SeqCst, Ordering::SeqCst)
                     .is_err()
                 {
-                    loop {
-                        std::thread::park();
-                    }
+                    park_forever();
                 }
             }
         }
@@ -515,23 +547,64 @@ mod imp {
             }
         }
 
+        /// Wait for the termination handler, which runs on another thread, to end this process.
+        fn park_forever() -> ! {
+            loop {
+                std::thread::park();
+            }
+        }
+
+        /// The address `sigaction` reports for [`on_termination`].
+        fn handler_address() -> libc::sighandler_t {
+            on_termination as extern "C" fn(libc::c_int) as libc::sighandler_t
+        }
+
+        /// In the forked child, before `exec`: give every termination signal this process handles
+        /// with [`on_termination`] back its default action, then restore the signal mask
+        /// `previous` the spawning thread had.
+        ///
+        /// The handlers go first: a signal still pending from the spawn is delivered as soon as
+        /// the mask is restored, and the handler must never run in the child, where it would wait
+        /// forever on the parent's spawn (its copy of `IN_FLIGHT` never drops). A signal this
+        /// process ignores (inherited as ignored, so never handled here) stays ignored, as `exec`
+        /// keeps it. Only async-signal-safe calls: `sigaction`, `sigemptyset`, `pthread_sigmask`.
+        fn prepare_child(previous: &libc::sigset_t) {
+            for signal in SIGNALS {
+                // SAFETY: plain-old-data structs and valid pointers; `sigaction` and `sigemptyset`
+                // are async-signal-safe.
+                unsafe {
+                    let mut current: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, ptr::null(), &mut current) == 0
+                        && current.sa_sigaction == handler_address()
+                    {
+                        let mut default: libc::sigaction = std::mem::zeroed();
+                        default.sa_sigaction = libc::SIG_DFL;
+                        libc::sigemptyset(&mut default.sa_mask);
+                        libc::sigaction(signal, &default, ptr::null_mut());
+                    }
+                }
+            }
+            set_mask(previous);
+        }
+
         /// Spawn `cmd` and register its child before any termination signal can be handled.
         ///
         /// The termination signals are blocked on this thread from before the spawn until the
-        /// child is registered (the child restores this thread's previous signal mask before it
-        /// runs its program), and a handler running on another thread meanwhile waits for the
+        /// child is registered, and a handler running on another thread meanwhile waits for the
         /// registration. A signal that arrives in between is handled right after, with the child
-        /// covered. Past `SLOTS` concurrently supervised children a child is not covered.
+        /// covered. The child resets the handlers to their default action and then restores this
+        /// thread's previous signal mask before it runs its program (see [`prepare_child`]). Past
+        /// `SLOTS` concurrently supervised children a child is not covered.
         pub(in super::super) fn spawn_supervised(
             cmd: &mut Command,
         ) -> io::Result<(Child, Registration)> {
             let blocked = BlockedSignals::block()?;
             let previous = blocked.previous;
-            // SAFETY: the closure runs in the forked child before `exec` and only calls
-            // `pthread_sigmask`, which is async-signal-safe.
+            // SAFETY: the closure runs in the forked child before `exec` and makes only
+            // async-signal-safe calls (see `prepare_child`).
             unsafe {
                 cmd.pre_exec(move || {
-                    set_mask(&previous);
+                    prepare_child(&previous);
                     Ok(())
                 });
             }
@@ -623,6 +696,92 @@ mod imp {
                 assert_eq!(SUPERVISED[idx].load(Ordering::SeqCst), 0);
                 // Releasing twice (as `Drop` does after an explicit release) is harmless.
                 registration.release();
+            }
+
+            /// Whether this thread blocks each termination signal.
+            fn blocked_now() -> [bool; 3] {
+                // SAFETY: reads this thread's signal mask only.
+                unsafe {
+                    let mut current: libc::sigset_t = std::mem::zeroed();
+                    libc::pthread_sigmask(libc::SIG_SETMASK, ptr::null(), &mut current);
+                    SIGNALS.map(|signal| libc::sigismember(&current, signal) == 1)
+                }
+            }
+
+            #[test]
+            fn the_final_reap_runs_as_the_one_owner_with_the_signals_blocked() {
+                let before = blocked_now();
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", "exit 7"]);
+                let (mut child, registration) = spawn_supervised(&mut cmd).expect("spawn");
+                let idx = registration.slot.expect("a free slot");
+                let status = registration.finish(|| {
+                    assert_eq!(blocked_now(), [true; 3], "a signal could end the reap");
+                    assert_eq!(
+                        SUPERVISED[idx].load(Ordering::SeqCst),
+                        0,
+                        "the handler still covers a group being reaped"
+                    );
+                    assert!(
+                        IN_FLIGHT.load(Ordering::SeqCst) > 0,
+                        "the handler would not wait"
+                    );
+                    child.wait().expect("wait")
+                });
+                assert_eq!(status.code(), Some(7));
+                assert_eq!(blocked_now(), before, "the signal mask was not restored");
+            }
+
+            #[test]
+            fn a_signal_pending_during_the_spawn_never_runs_the_handler_in_the_child() {
+                // SAFETY: the forked child makes only async-signal-safe calls (signal masks and
+                // dispositions, atomics, `raise`, `_exit`); the parent waits for it.
+                let pid = unsafe { libc::fork() };
+                assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+                if pid == 0 {
+                    // The child, as a forked child of a spawn finds itself: the handler installed,
+                    // the signal blocked and pending, and its copy of `IN_FLIGHT` above zero.
+                    // SAFETY: as above.
+                    unsafe {
+                        // Whatever the test run inherited, SIGTERM starts with its default action.
+                        let mut default: libc::sigaction = std::mem::zeroed();
+                        default.sa_sigaction = libc::SIG_DFL;
+                        libc::sigaction(libc::SIGTERM, &default, ptr::null_mut());
+                        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+                        install_handler(libc::SIGTERM);
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGTERM);
+                        let mut unblocked: libc::sigset_t = std::mem::zeroed();
+                        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut unblocked);
+                        libc::sigdelset(&mut unblocked, libc::SIGTERM);
+                        libc::raise(libc::SIGTERM);
+                        prepare_child(&unblocked);
+                        // Reached only if the pending signal did not end the child.
+                        libc::_exit(0);
+                    }
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut status = 0;
+                loop {
+                    // SAFETY: `pid` is this test's own child.
+                    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                    if waited == pid {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        // SAFETY: the unreaped child `pid` is this test's own.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                        // SAFETY: reaps the child just killed.
+                        unsafe { libc::waitpid(pid, &mut status, 0) };
+                        panic!("the pending signal ran the handler in the child, which hung");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(
+                    libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM,
+                    "the child did not end with the default action of SIGTERM: {status:#x}"
+                );
             }
         }
     }
@@ -833,19 +992,25 @@ mod tests {
     }
 
     /// A test-owned liveness witness for a process the test cannot wait on (an orphaned
-    /// descendant), observed without running `ps`.
+    /// descendant), observed without running `ps`, and stopped without signalling a process ID.
     ///
     /// The process holds the write end of a FIFO that only this test reads, and announces its PID
     /// on it. Every descriptor is released when a process ends, even while it lingers as an
     /// unreaped zombie, so end-of-file on the FIFO confirms termination; `kill(pid, 0)` then
     /// cross-checks the announced PID. Anything else is an observation error, never a pass.
+    ///
+    /// The holder runs only until a second, test-owned FIFO (its standard input) reaches
+    /// end-of-file: closing the test's write end of it is the only way the test ever stops the
+    /// holder, so no numeric PID, which could have been reused since, is ever signalled.
     struct Witness {
         dir: PathBuf,
         fifo: PathBuf,
         reader: fs::File,
         announced: Vec<u8>,
-        /// Termination was confirmed: the announced PID may since name another process.
-        terminated: bool,
+        /// The FIFO the holder reads until end-of-file.
+        shutdown_fifo: PathBuf,
+        /// The only write end of `shutdown_fifo`; dropping it stops the holder.
+        shutdown: Option<fs::File>,
     }
 
     impl Witness {
@@ -858,30 +1023,50 @@ mod tests {
             ));
             fs::create_dir_all(&dir).expect("witness dir");
             let fifo = dir.join("witness");
-            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
-            // SAFETY: a valid NUL-terminated path.
-            let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-            assert_eq!(made, 0, "mkfifo: {}", io::Error::last_os_error());
+            let shutdown_fifo = dir.join("shutdown");
+            for path in [&fifo, &shutdown_fifo] {
+                let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path");
+                // SAFETY: a valid NUL-terminated path.
+                let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+                assert_eq!(made, 0, "mkfifo: {}", io::Error::last_os_error());
+            }
             // Non-blocking, so opening needs no writer and reads report "no data yet".
             let reader = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&fifo)
                 .expect("open witness");
+            // A FIFO's write end opens without blocking only while a reader exists: a reader is
+            // held just long enough. The holder's own open for reading then finds this writer.
+            let parked_reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&shutdown_fifo)
+                .expect("open shutdown for reading");
+            let shutdown = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&shutdown_fifo)
+                .expect("open shutdown for writing");
+            drop(parked_reader);
             Self {
                 dir,
                 fifo,
                 reader,
                 announced: Vec::new(),
-                terminated: false,
+                shutdown_fifo,
+                shutdown: Some(shutdown),
             }
         }
 
-        /// A shell command that runs `program` (no single quotes) holding the witness.
+        /// A shell command that runs `program` (no single quotes) holding the witness, with the
+        /// shutdown FIFO as its standard input. `program` must end at end-of-file on it (`cat`
+        /// does, writing nothing, as nothing is ever written there).
         fn hold(&self, program: &str) -> String {
             format!(
-                "sh -c 'printf \"%s\\n\" \"$$\" >&9; exec {program}' 9>'{}'",
-                self.fifo.display()
+                "sh -c 'printf \"%s\\n\" \"$$\" >&9; exec {program}' 9>'{}' <'{}'",
+                self.fifo.display(),
+                self.shutdown_fifo.display()
             )
         }
 
@@ -932,7 +1117,6 @@ mod tests {
                 ));
             };
             if closed {
-                self.terminated = true;
                 return Ok(Liveness::Terminated);
             }
             // SAFETY: signal 0 only checks that `pid` exists.
@@ -960,31 +1144,16 @@ mod tests {
             }
         }
 
-        /// Kill the holder, but only while the witness shows it alive: never once its
-        /// termination has been confirmed (the PID may have been reused since), and never when
-        /// the FIFO reports every writer gone or cannot be read.
-        fn kill_holder(&mut self) {
-            if self.terminated {
-                return;
-            }
-            match self.drain() {
-                Ok(false) => {}
-                Ok(true) => {
-                    self.terminated = true;
-                    return;
-                }
-                Err(_) => return,
-            }
-            if let Some(pid) = self.pid() {
-                // SAFETY: `pid` announced itself on the witness, which it still holds.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
+        /// Stop the holder by closing the shutdown FIFO: it reads end-of-file and exits, however
+        /// long ago it was started and whatever its PID names by now.
+        fn stop_holder(&mut self) {
+            drop(self.shutdown.take());
         }
     }
 
     impl Drop for Witness {
         fn drop(&mut self) {
-            self.kill_holder();
+            self.stop_holder();
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -1039,7 +1208,7 @@ mod tests {
         // The direct child exits at once; its background descendant keeps both streams open.
         let mut witness = Witness::new("early-exit");
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", &format!("{} & exit 0", witness.hold("sleep 30"))]);
+        cmd.args(["-c", &format!("{} & exit 0", witness.hold("cat"))]);
         let start = Instant::now();
         let out = run_command_bounded(&mut cmd, Duration::from_millis(300), 1024).expect("run");
         let elapsed = start.elapsed();
@@ -1064,7 +1233,7 @@ mod tests {
     fn deadline_kills_a_running_child_and_its_descendants() {
         let mut witness = Witness::new("running");
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", &format!("{} & wait", witness.hold("sleep 30"))]);
+        cmd.args(["-c", &format!("{} & wait", witness.hold("cat"))]);
         let out = run_command_bounded(&mut cmd, Duration::from_millis(300), 1024).expect("run");
         assert!(out.timed_out);
         assert!(!out.status.success());
@@ -1082,7 +1251,7 @@ mod tests {
         // `setsid` moves the descendant out of the killed process group while it keeps the
         // inherited streams open; the call must still return and report the open streams.
         let mut witness = Witness::new("setsid");
-        let held = witness.hold("perl -MPOSIX -e \"POSIX::setsid(); sleep 30\"");
+        let held = witness.hold("perl -MPOSIX -e \"POSIX::setsid(); exec q(cat)\"");
         let mut cmd = Command::new("sh");
         cmd.args(["-c", &format!("{held} & exit 0")]);
         let start = Instant::now();
@@ -1091,7 +1260,7 @@ mod tests {
 
         witness.wait_announced(Duration::from_secs(5));
         let escaped = witness.observe().expect("observe the descendant") == Liveness::Running;
-        witness.kill_holder();
+        witness.stop_holder();
         if !escaped {
             // No usable `perl` on this machine: the descendant never detached.
             return;
@@ -1105,8 +1274,8 @@ mod tests {
         assert!(
             witness
                 .wait_terminated(Duration::from_secs(5))
-                .expect("observe the killed descendant"),
-            "the detached descendant outlived SIGKILL"
+                .expect("observe the stopped descendant"),
+            "the detached descendant outlived the end of its shutdown channel"
         );
     }
 
@@ -1115,7 +1284,7 @@ mod tests {
         let mut witness = Witness::new("self-check");
         // `exec`, so the holder is this test's direct child and no shell reports its death.
         let mut holder = Command::new("sh")
-            .args(["-c", &format!("exec {}", witness.hold("sleep 30"))])
+            .args(["-c", &format!("exec {}", witness.hold("cat"))])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1132,9 +1301,28 @@ mod tests {
                 .expect("observe")
         );
         let _ = holder.wait();
-        // Reaped, the PID may be reused at once: dropping the witness must not signal it.
-        assert!(witness.terminated, "termination was confirmed");
-        witness.kill_holder();
+
+        // A second holder is stopped through its shutdown channel alone, never by its PID.
+        let mut witness = Witness::new("self-check-stop");
+        let mut holder = Command::new("sh")
+            .args(["-c", &format!("exec {}", witness.hold("cat"))])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn holder");
+        witness.wait_announced(Duration::from_secs(5));
+        assert_eq!(witness.observe().expect("observe"), Liveness::Running);
+        witness.stop_holder();
+        assert!(
+            witness
+                .wait_terminated(Duration::from_secs(5))
+                .expect("observe")
+        );
+        let status = holder.wait().expect("wait holder");
+        assert!(
+            status.success(),
+            "the holder was killed, not stopped: {status}"
+        );
     }
 
     #[test]
@@ -1147,7 +1335,7 @@ mod tests {
             "-c",
             &format!(
                 "{} & printf 'before the deadline\\n'; exit 0",
-                witness.hold("sleep 30")
+                witness.hold("cat")
             ),
         ])
         .stdin(Stdio::null())
@@ -1166,7 +1354,7 @@ mod tests {
         assert!(out.stdout_pipe_timed_out && out.stderr_pipe_timed_out);
         assert_eq!(out.stdout, b"before the deadline\n");
         witness.wait_announced(Duration::from_secs(5));
-        witness.kill_holder();
+        witness.stop_holder();
         assert!(
             witness
                 .wait_terminated(Duration::from_secs(5))

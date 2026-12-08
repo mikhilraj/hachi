@@ -29,10 +29,21 @@ const ALLOWED_GATES: &[&str] = &[
 /// Maximum permitted size (4 MiB) of a single JSON-RPC line read from stdin.
 pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-/// Largest text (16 MiB) one tool result carries once serialized: twice the text a query gathers
-/// (`query::MAX_QUERY_RESPONSE_BYTES`), which leaves room for JSON escaping and indentation while
-/// bounding every response line. A larger result, or error message, is refused or cut short.
+/// Largest text (16 MiB) one tool result's JSON may take before it is wrapped in its response:
+/// twice the text a query gathers (`query::MAX_QUERY_RESPONSE_BYTES`). A larger result is refused
+/// while it is built, and a longer error message cut short, so no oversized text is held.
 pub const MAX_TOOL_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest JSON-RPC response line (16 MiB, its newline excluded) this server writes, measured on
+/// the final wire bytes after all JSON escaping: the result text is escaped again when it is
+/// wrapped in its response, which can double it or more. A response that would be longer is
+/// replaced by a short error naming the limit, and a batch whose responses would together make a
+/// longer line gets such errors for the members that no longer fit.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The shortest answer a request can get, which every response line keeps room for: an error for
+/// a request whose ID cannot be echoed within the limit.
+const MINIMAL_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error: the response would exceed the JSON-RPC message size limit"}}"#;
 
 /// JSON-RPC error code for a request that needs an initialized session (as in LSP).
 const SERVER_NOT_INITIALIZED: i64 = -32002;
@@ -106,6 +117,9 @@ impl McpServer {
     ///
     /// A batch's responses are written into the one JSON array line as each message completes,
     /// so only one response is held in memory at a time however large the batch's results are.
+    /// The whole line stays within [`MAX_RESPONSE_BYTES`]: each response gets the room the line
+    /// has left after keeping room for the shortest answer to every later message, and one that
+    /// does not fit is replaced by a short error (see [`encode_response`]).
     fn respond<W: Write>(&mut self, msg: &Value, writer: &mut W) -> Result<()> {
         let Value::Array(messages) = msg else {
             return match self.handle_single(msg, false) {
@@ -117,13 +131,21 @@ impl McpServer {
             return write_response(writer, &rejection);
         }
         let mut opened = false;
-        for message in messages {
+        let mut written = 0usize;
+        for (index, message) in messages.iter().enumerate() {
             let Some(resp) = self.handle_single(message, true) else {
                 continue;
             };
+            // Kept for later: the shortest answer to every later message, each with its
+            // separator, and the closing bracket.
+            let later = messages.len() - index - 1;
+            let reserved = later * (MINIMAL_RESPONSE.len() + 1) + 1;
+            let room = MAX_RESPONSE_BYTES.saturating_sub(written + 1 + reserved);
+            let bytes = encode_response(&resp, room);
             write_bytes(writer, if opened { b"," } else { b"[" })?;
+            write_bytes(writer, &bytes)?;
+            written += 1 + bytes.len();
             opened = true;
-            serde_json::to_writer(&mut *writer, &resp).map_err(transport_error)?;
         }
         // A batch of notifications alone gets no response at all.
         if opened {
@@ -494,10 +516,7 @@ enum ToolCallError {
 /// from the result (no intermediate `Value` copy) into a buffer that refuses to grow past
 /// [`MAX_TOOL_RESULT_BYTES`].
 fn to_pretty_json<T: Serialize>(value: &T) -> std::result::Result<String, ToolCallError> {
-    let mut out = BoundedBuffer {
-        bytes: Vec::new(),
-        exceeded: false,
-    };
+    let mut out = BoundedBuffer::new(MAX_TOOL_RESULT_BYTES);
     match serde_json::to_writer_pretty(&mut out, value) {
         Ok(()) => String::from_utf8(out.bytes)
             .map_err(|err| ToolCallError::Internal(format!("internal serialization error: {err}"))),
@@ -512,17 +531,28 @@ fn to_pretty_json<T: Serialize>(value: &T) -> std::result::Result<String, ToolCa
     }
 }
 
-/// An in-memory writer that fails once it would hold more than [`MAX_TOOL_RESULT_BYTES`].
+/// An in-memory writer that fails once it would hold more than `limit` bytes.
 struct BoundedBuffer {
     bytes: Vec<u8>,
+    limit: usize,
     exceeded: bool,
+}
+
+impl BoundedBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
 }
 
 impl Write for BoundedBuffer {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.bytes.len().saturating_add(data.len()) > MAX_TOOL_RESULT_BYTES {
+        if self.bytes.len().saturating_add(data.len()) > self.limit {
             self.exceeded = true;
-            return Err(io::Error::other("tool result too large"));
+            return Err(io::Error::other("serialized JSON too large"));
         }
         self.bytes.extend_from_slice(data);
         Ok(data.len())
@@ -677,21 +707,65 @@ pub fn serve_io<R: BufRead, W: Write>(reader: R, writer: W, offline: bool) -> Re
     server.serve_io(reader, writer)
 }
 
-/// Write one response line, serialized straight into `writer`.
+/// Write one response line of at most [`MAX_RESPONSE_BYTES`] (see [`encode_response`]).
 fn write_response<W: Write>(writer: &mut W, resp: &Value) -> Result<()> {
-    serde_json::to_writer(&mut *writer, resp).map_err(transport_error)?;
+    write_bytes(writer, &encode_response(resp, MAX_RESPONSE_BYTES))?;
     write_bytes(writer, b"\n")?;
     writer.flush().map_err(|e| HachiError::io("stdout", e))
+}
+
+/// The wire bytes of `resp` when they take at most `limit` bytes once serialized.
+///
+/// Otherwise a short replacement for the same request: a tool result becomes a tool error naming
+/// the limit, an error response keeps its code but not its message. When even that does not fit
+/// (the request's own ID is too long to echo within `limit`), [`MINIMAL_RESPONSE`] answers.
+/// `limit` is at least that long wherever a response is written.
+fn encode_response(resp: &Value, limit: usize) -> Vec<u8> {
+    if let Some(bytes) = encode_within(resp, limit) {
+        return bytes;
+    }
+    let id = resp.get("id").cloned().unwrap_or(Value::Null);
+    let replacement = if resp.pointer("/result/content").is_some() {
+        jsonrpc_ok(
+            id,
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!(
+                        "the response would exceed the {MAX_RESPONSE_BYTES}-byte limit for one JSON-RPC message once serialized; narrow the request (for example with `category`, one `rule_id` or one template `path`)"
+                    )
+                }],
+                "isError": true
+            }),
+        )
+    } else {
+        let code = resp
+            .pointer("/error/code")
+            .and_then(Value::as_i64)
+            .unwrap_or(-32603);
+        jsonrpc_error(
+            id,
+            code,
+            &format!(
+                "message omitted: the response would exceed the {MAX_RESPONSE_BYTES}-byte limit for one JSON-RPC message once serialized"
+            ),
+        )
+    };
+    encode_within(&replacement, limit).unwrap_or_else(|| MINIMAL_RESPONSE.as_bytes().to_vec())
+}
+
+/// `value` serialized, if that takes at most `limit` bytes; the attempt stops at the limit.
+fn encode_within(value: &Value, limit: usize) -> Option<Vec<u8>> {
+    let mut out = BoundedBuffer::new(limit);
+    serde_json::to_writer(&mut out, value)
+        .ok()
+        .map(|()| out.bytes)
 }
 
 fn write_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<()> {
     writer
         .write_all(bytes)
         .map_err(|e| HachiError::io("stdout", e))
-}
-
-fn transport_error(err: serde_json::Error) -> HachiError {
-    HachiError::io("stdout", io::Error::other(err))
 }
 
 /// Handle one decoded JSON-RPC 2.0 frame on a fresh session; returns `None` for notifications.
@@ -937,6 +1011,48 @@ mod tests {
             text: "ok".to_string(),
         };
         assert!(to_pretty_json(&small).is_ok());
+    }
+
+    #[test]
+    fn a_response_line_never_exceeds_the_limit_after_escaping() {
+        // 6 MiB of backslashes: 12 MiB as the result text, 24 MiB once that text is escaped
+        // again inside its response.
+        let text = "\\".repeat(6 * 1024 * 1024);
+        let inner = to_pretty_json(&Text { text }).ok().expect("the text fits");
+        assert!(inner.len() <= MAX_TOOL_RESULT_BYTES);
+        let resp = jsonrpc_ok(
+            json!(7),
+            json!({ "content": [{ "type": "text", "text": inner }], "isError": false }),
+        );
+        let line = encode_response(&resp, MAX_RESPONSE_BYTES);
+        assert!(line.len() <= MAX_RESPONSE_BYTES, "{}", line.len());
+        let sent: Value = serde_json::from_slice(&line).expect("valid JSON");
+        assert_eq!(sent["id"], 7);
+        assert_eq!(sent["result"]["isError"], true);
+        assert!(
+            sent["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text")
+                .contains("byte limit")
+        );
+
+        // An error response keeps its code; an ID too long to echo gets the minimal answer.
+        let error = jsonrpc_error(json!("e"), -32601, &"\u{1}".repeat(4 * 1024 * 1024));
+        let sent: Value =
+            serde_json::from_slice(&encode_response(&error, MAX_RESPONSE_BYTES)).expect("JSON");
+        assert_eq!(
+            (sent["id"].clone(), sent["error"]["code"].clone()),
+            (json!("e"), json!(-32601))
+        );
+        let long_id = jsonrpc_error(json!("\u{1}".repeat(3 * 1024 * 1024)), -32601, "x");
+        let line = encode_response(&long_id, MAX_RESPONSE_BYTES);
+        assert_eq!(line, MINIMAL_RESPONSE.as_bytes());
+        // A small response is written as it is.
+        let small = jsonrpc_ok(json!(1), json!({}));
+        assert_eq!(
+            encode_response(&small, MAX_RESPONSE_BYTES),
+            serde_json::to_vec(&small).expect("json")
+        );
     }
 
     #[test]

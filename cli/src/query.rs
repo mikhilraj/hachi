@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 
 use crate::cache::resolve_stack;
-use crate::dir::{Dir, EntryKind};
+use crate::dir::{self, Dir, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_named_gate};
 use crate::pin::{
@@ -18,9 +18,11 @@ const ARBITER: &str = "_cross_target";
 const MAX_QUERY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Combined cap (8 MiB) on the text one tool call gathers: every file content, name, summary,
-/// identifier and diagnostic read or built for its result, charged as it is gathered. Each file
-/// is already capped at `MAX_QUERY_FILE_BYTES`; this bounds what several files, listings and
-/// warnings add up to.
+/// identifier and diagnostic read or built for its result, and every directory entry name and
+/// deduplication key held while gathering it, charged as it is gathered (a directory entry as it
+/// is listed, a key before it is stored and before any filter drops what it belongs to). Each
+/// file is already capped at `MAX_QUERY_FILE_BYTES`; this bounds what several files, listings,
+/// keys and warnings add up to.
 pub const MAX_QUERY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Summary of one `[[modules]]` row from `product/product.toml`.
@@ -202,37 +204,38 @@ impl ResponseBudget {
             .into_iter()
             .try_for_each(|text| self.charge(text.len()))
     }
+
+    /// Charge `key` and store it in `set`, unless it is there already.
+    fn insert(&mut self, set: &mut BTreeSet<String>, key: String) -> Result<()> {
+        if !set.contains(&key) {
+            self.charge(key.len())?;
+            set.insert(key);
+        }
+        Ok(())
+    }
 }
 
 /// A stack or consumer configuration root (`stack_root` / `app_root`) that query reads stay in.
 ///
-/// The root directory is opened once, from its parent and without following a symlink, and held;
-/// for a cached pin it is the very `stack/` directory whose digest was verified (see
-/// [`crate::cache::CacheLease`]). Every read walks its relative path one component at a time from
-/// that handle, and every listing enumerates each directory through its own handle (see
-/// [`Dir`]), so a directory on the path that is replaced by a symlink, or renamed, after the root
-/// was opened can never redirect a read or a listing outside the root. Off Unix the same walks
-/// go by path name (see [`crate::dir`]).
+/// The root directory is the one the stack resolution opened (from its parent and without
+/// following a symlink) and held: for a cached pin the very `stack/` directory whose digest was
+/// verified (see [`crate::cache::CacheLease`]), and for the application root the
+/// `.code-generation-config/` directory the pin itself was read through. Every read walks its
+/// relative path one validated component at a time from that handle, and every listing enumerates
+/// each directory through its own handle (see [`Dir`]), so a directory on the path that is
+/// replaced by a symlink, or renamed, after the root was opened can never redirect a read or a
+/// listing outside the root.
 struct QueryRoot {
     dir: Dir,
 }
 
 impl QueryRoot {
     /// Open `root`, refusing a symlink at the root itself.
+    #[cfg(all(test, unix))]
     fn open(root: &Path) -> Result<Self> {
         Ok(Self {
             dir: Dir::open(root)?,
         })
-    }
-
-    /// Like [`QueryRoot::open`], but `Ok(None)` when `root` does not exist (an `app_root` without
-    /// `.code-generation-config/`, as when `HACHI_LOCAL_PATH` serves a bare repository).
-    fn open_optional(root: &Path) -> Result<Option<Self>> {
-        match fs::symlink_metadata(root) {
-            Ok(_) => Self::open(root).map(Some),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(HachiError::io(root, err)),
-        }
     }
 
     /// The root's path, for diagnostics.
@@ -322,21 +325,30 @@ fn list_files_in(
 /// Collect the root-relative paths of the regular files below the opened directory `dir` (whose
 /// own root-relative path is `rel_dir`), charging each to `budget` as it is gathered.
 ///
-/// Every directory is listed through its own handle, in name order. Symlinks, special files,
-/// `.DS_Store`, `__pycache__` and names that are not UTF-8 (which a query cannot name) are
-/// skipped.
+/// Every directory is listed through its own handle, in name order, and every entry name is
+/// charged to `budget` as the listing reads it, before any is skipped, so a huge directory is
+/// refused while it is read. Symlinks, special files, `.DS_Store`, `__pycache__`, and names a
+/// query cannot name are skipped: names that are not UTF-8, and names that are not exactly one
+/// path component (see [`dir::component_problem`]), such as a Unix file named `a\b`, which a
+/// query path would read as the nested `a/b`.
 fn collect_files(
     dir: &Dir,
     rel_dir: &str,
     budget: &mut ResponseBudget,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    let mut names: Vec<String> = dir
-        .entry_names()?
-        .into_iter()
-        .filter_map(|name| name.into_string().ok())
-        .filter(|name| name != ".DS_Store" && name != "__pycache__")
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    dir.for_each_entry(&mut |name| {
+        budget.charge(name.len())?;
+        if let Ok(name) = name.into_string()
+            && name != ".DS_Store"
+            && name != "__pycache__"
+            && dir::component_problem(&name).is_none()
+        {
+            names.push(name);
+        }
+        Ok(())
+    })?;
     names.sort();
     for name in names {
         let rel = if rel_dir.is_empty() {
@@ -373,6 +385,11 @@ fn is_toml(rel: &str) -> bool {
 
 /// Validate a caller-supplied relative path string before prefixing any subdirectory.
 ///
+/// `/` and `\` both separate components; empty and `.` components name nothing and are dropped
+/// (see [`path_components`]). Every other component is validated on its own, before anything is
+/// joined to it, to be exactly one ordinary file name (see [`dir::component_problem`]): a `..`,
+/// and an interior drive prefix (`a/C:b`, `a/C:\Windows\win.ini`) or alternate data stream
+/// (`a/file.toml:stream`), which a native join on Windows would let leave the root, are refused.
 /// The path keeps its exact spelling, surrounding whitespace included: trimming would silently
 /// turn `normal ` into its sibling `normal`.
 fn normalize_relative_input(rel: &str) -> Result<String> {
@@ -380,20 +397,24 @@ fn normalize_relative_input(rel: &str) -> Result<String> {
         return Err(HachiError::PathEscape("path contains NUL byte".to_string()));
     }
     let normalized = rel.replace('\\', "/");
-    let path = Path::new(&normalized);
-    if path.is_absolute() || normalized.starts_with('/') {
+    if normalized.starts_with('/') || Path::new(&normalized).is_absolute() {
         return Err(HachiError::PathEscape(format!(
             "absolute path is not allowed: '{rel}'"
         )));
     }
-    for comp in path.components() {
-        match comp {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(HachiError::PathEscape(format!(
-                    "path traversal is not allowed: '{rel}'"
-                )));
-            }
+    for component in normalized.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            return Err(HachiError::PathEscape(format!(
+                "path traversal is not allowed: '{rel}'"
+            )));
+        }
+        if let Some(problem) = dir::component_problem(component) {
+            return Err(HachiError::PathEscape(format!(
+                "path component '{component}' of '{rel}' is {problem}"
+            )));
         }
     }
     Ok(normalized)
@@ -490,15 +511,18 @@ struct QueryContext {
 
 fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
     let resolved = resolve_repo_and_stack(repo_path, offline)?;
-    // A cached pin is read through the very `stack/` directory its digest was verified on, while
-    // the resolution keeps the entry's shared lock.
-    let stack = match &resolved.cache_lease {
-        Some(lease) => QueryRoot {
-            dir: lease.stack_dir().try_clone()?,
-        },
-        None => QueryRoot::open(&resolved.stack_root)?,
+    // Both roots are the directories the resolution opened and checked: a cached pin's very
+    // `stack/` directory its digest was verified on (while the resolution keeps the entry's shared
+    // lock), and the `.code-generation-config/` directory the pin was read through.
+    let stack = QueryRoot {
+        dir: resolved.stack_dir.try_clone()?,
     };
-    let app = QueryRoot::open_optional(&resolved.app_root)?;
+    let app = match &resolved.app_dir {
+        Some(app) => Some(QueryRoot {
+            dir: app.try_clone()?,
+        }),
+        None => None,
+    };
     Ok(QueryContext {
         resolved,
         stack,
@@ -506,15 +530,19 @@ fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
     })
 }
 
-/// Load active registry target IDs from `_cross_target/folder-structures/repo.toml [targets]`.
-fn load_registry_targets(stack: &QueryRoot) -> BTreeSet<String> {
+/// Load active registry target IDs from `_cross_target/folder-structures/repo.toml [targets]`,
+/// charging each to `budget` before it is kept.
+fn load_registry_targets(
+    stack: &QueryRoot,
+    budget: &mut ResponseBudget,
+) -> Result<BTreeSet<String>> {
     let mut registered = BTreeSet::new();
-    registered.insert(ARBITER.to_string());
+    budget.insert(&mut registered, ARBITER.to_string())?;
     let Ok(text) = stack.read(&format!("{ARBITER}/folder-structures/repo.toml")) else {
-        return registered;
+        return Ok(registered);
     };
     let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
-        return registered;
+        return Ok(registered);
     };
     if let Some(tbl) = parsed.get("targets").and_then(|v| v.as_table()) {
         for (id, row) in tbl {
@@ -523,11 +551,11 @@ fn load_registry_targets(stack: &QueryRoot) -> BTreeSet<String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("active");
             if status == "active" {
-                registered.insert(id.clone());
+                budget.insert(&mut registered, id.clone())?;
             }
         }
     }
-    registered
+    Ok(registered)
 }
 
 /// What `product/product.toml` scopes a query to.
@@ -556,7 +584,8 @@ impl Warnings {
         if self.seen.contains(&warning) {
             return Ok(());
         }
-        budget.charge(warning.len())?;
+        // Held twice: as a deduplication key and in the list.
+        budget.charge(warning.len().saturating_mul(2))?;
         self.seen.insert(warning.clone());
         self.list.push(warning);
         Ok(())
@@ -572,10 +601,10 @@ fn load_product_scope(
     budget: &mut ResponseBudget,
 ) -> Result<ProductScope> {
     let mut warnings = Warnings::new();
-    let registered = load_registry_targets(&ctx.stack);
+    let registered = load_registry_targets(&ctx.stack, budget)?;
     let mut active_set: Vec<String> = vec![ARBITER.to_string()];
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    seen.insert(ARBITER.to_string());
+    budget.insert(&mut seen, ARBITER.to_string())?;
     budget.charge(ARBITER.len())?;
     let mut modules = Vec::new();
 
@@ -658,8 +687,10 @@ fn load_product_scope(
                     )?;
                     continue;
                 }
-                if seen.insert(s.to_string()) {
-                    budget.charge(s.len())?;
+                if !seen.contains(s) {
+                    // Held twice: as a deduplication key and in the list.
+                    budget.charge(s.len().saturating_mul(2))?;
+                    seen.insert(s.to_string());
                     active_set.push(s.to_string());
                 }
             }
@@ -941,6 +972,8 @@ pub fn list_rules(
             };
             let stem = file_stem_string(&rel);
             let (_, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
+            // Kept for every rule, the ones a filter drops below included.
+            budget.charge(rel_under_target.len().saturating_add(effective_id.len()))?;
             stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
 
             let overridden = has_override(app, t, &rel_under_target)?;
@@ -1328,6 +1361,7 @@ fn select_rule(
         let rel_under_target = rel_below(&rel, target).to_string();
         let stem = file_stem_string(&rel);
         let (meta_id, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
+        budget.charge(rel_under_target.len().saturating_add(effective_id.len()))?;
         stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
 
         let candidate = RuleCandidate {
@@ -1608,13 +1642,15 @@ pub fn get_folder_structure(
 
     let mut available_set: BTreeSet<String> = BTreeSet::new();
     for rel in stack_files.iter().filter(|rel| is_toml(rel)) {
-        available_set.insert(rel_below(rel, &fs_dir).to_string());
+        budget.insert(&mut available_set, rel_below(rel, &fs_dir).to_string())?;
     }
     for rel in override_files.iter().filter(|rel| is_toml(rel)) {
-        available_set.insert(rel_below(rel, &override_fs_dir).to_string());
+        budget.insert(
+            &mut available_set,
+            rel_below(rel, &override_fs_dir).to_string(),
+        )?;
     }
     let available_files: Vec<String> = available_set.into_iter().collect();
-    budget.charge_all(available_files.iter().map(String::as_str))?;
 
     let cat_filter = category
         .map(|c| c.trim().to_ascii_lowercase())
@@ -1629,7 +1665,7 @@ pub fn get_folder_structure(
         }
         let rel_under_fs = rel_below(rel, &fs_dir);
         let rel_under_target = rel_below(rel, target).to_string();
-        seen_rels.insert(rel_under_target.clone());
+        budget.insert(&mut seen_rels, rel_under_target.clone())?;
         if !matches_category_filter(rel, rel_under_fs, cat_filter.as_deref()) {
             continue;
         }
@@ -1818,36 +1854,38 @@ pub fn get_template(
             let mut merged: BTreeSet<String> = BTreeSet::new();
             if stack_is_dir {
                 for rel in ctx.stack.list_files(&stack_rel, &mut budget)? {
-                    merged.insert(rel_below(&rel, target).to_string());
+                    budget.insert(&mut merged, rel_below(&rel, target).to_string())?;
                 }
             }
             if override_is_dir {
                 for rel in list_files_in(app, &override_rel, &mut budget)? {
-                    merged.insert(rel_below(&rel, &override_target_dir).to_string());
+                    budget.insert(
+                        &mut merged,
+                        rel_below(&rel, &override_target_dir).to_string(),
+                    )?;
                 }
             }
-            // A directory without a template in it holds nothing to list, and must not hide a
-            // template of the same name in the next search location.
-            if merged.is_empty() {
-                continue;
+            // A directory without a template in it holds nothing to list. It must not hide a
+            // product override file of the same name (looked up just below), nor a template of
+            // the same name in the next search location.
+            if !merged.is_empty() {
+                let (source, resolved_path) = if stack_is_dir {
+                    ("stack".to_string(), stack_rel)
+                } else {
+                    ("product-override".to_string(), override_rel)
+                };
+
+                return Ok(TemplateResponse {
+                    pinned_version: ctx.resolved.version,
+                    target: target.to_string(),
+                    source: Some(source),
+                    requested_path: rel_path.to_string(),
+                    resolved_path: Some(resolved_path),
+                    content: None,
+                    product_override: None,
+                    available_templates: Some(merged.into_iter().collect()),
+                });
             }
-
-            let (source, resolved_path) = if stack_is_dir {
-                ("stack".to_string(), stack_rel)
-            } else {
-                ("product-override".to_string(), override_rel)
-            };
-
-            return Ok(TemplateResponse {
-                pinned_version: ctx.resolved.version,
-                target: target.to_string(),
-                source: Some(source),
-                requested_path: rel_path.to_string(),
-                resolved_path: Some(resolved_path),
-                content: None,
-                product_override: None,
-                available_templates: Some(merged.into_iter().collect()),
-            });
         }
 
         // Product-only override template file under `product/overrides/<target>/`.
@@ -1886,14 +1924,17 @@ fn list_target_templates(
     let override_target_dir = format!("product/overrides/{target}");
     for sub in ["code-structures", "comment-structures"] {
         for rel in ctx.stack.list_files(&format!("{target}/{sub}"), budget)? {
-            listing.insert(rel_below(&rel, target).to_string());
+            budget.insert(&mut listing, rel_below(&rel, target).to_string())?;
         }
         for rel in list_files_in(
             ctx.app.as_ref(),
             &format!("{override_target_dir}/{sub}"),
             budget,
         )? {
-            listing.insert(rel_below(&rel, &override_target_dir).to_string());
+            budget.insert(
+                &mut listing,
+                rel_below(&rel, &override_target_dir).to_string(),
+            )?;
         }
     }
     Ok(listing.into_iter().collect())
@@ -2129,6 +2170,149 @@ mod tests {
         assert!(candidate.reads_as(&parse("[metadata]\nrule_id = \"rule-a\"\n")));
         assert!(!candidate.reads_as(&parse("[metadata]\nrule_id = \"rule-b\"\n")));
         assert!(!candidate.reads_as(&parse("[rule]\nname = \"no id\"\n")));
+    }
+
+    #[test]
+    fn every_component_is_validated_before_it_is_joined() {
+        // Interior drive prefixes and alternate data streams are refused wherever they appear:
+        // a native join on Windows would read `C:b` as a drive-relative path and leave the root.
+        for bad in [
+            "a/C:b",
+            "a/C:\\Windows\\win.ini",
+            "a/file.toml:stream",
+            "C:b",
+            "code-structures/../x",
+            "a/./../b",
+            "/etc/passwd",
+            "\\\\server\\share\\x",
+        ] {
+            let err = normalize_relative_input(bad).expect_err(bad);
+            assert!(matches!(err, HachiError::PathEscape(_)), "{bad}: {err}");
+        }
+        assert_eq!(
+            normalize_relative_input("a/./b//c").expect("valid"),
+            "a/./b//c"
+        );
+        assert_eq!(path_components("a/./b//c"), ["a", "b", "c"]);
+
+        let base = scratch("components");
+        write(&base.join("root/a/b.toml"), "inside");
+        let root = QueryRoot::open(&base.join("root")).expect("open");
+        for bad in ["a/C:b", "a/C:\\Windows\\win.ini", "a/b.toml:stream"] {
+            assert!(root.read_optional(bad).is_err(), "{bad}");
+            assert!(root.is_dir(bad).is_err(), "{bad}");
+            assert!(
+                root.list_files(bad, &mut ResponseBudget::new()).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(root.read("a/b.toml").expect("read"), "inside");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_listed_name_never_reads_a_nested_sibling() {
+        let base = scratch("backslash");
+        let root_path = base.join("root");
+        // A Unix file named `a\b`, the nested file `a/b`, and a name holding a colon.
+        write(&root_path.join("cs/a\\b"), "literal");
+        write(&root_path.join("cs/a/b"), "nested");
+        write(&root_path.join("cs/x:y"), "colon");
+        let root = QueryRoot::open(&root_path).expect("open");
+        let listed = root
+            .list_files("cs", &mut ResponseBudget::new())
+            .expect("list");
+        assert_eq!(
+            listed,
+            ["cs/a/b"],
+            "names a query cannot ask for are left out"
+        );
+        // A backslash separates components in a query path, so `a\b` asks for the nested file.
+        assert_eq!(root.read("cs/a\\b").expect("read"), "nested");
+        for path in &listed {
+            assert_ne!(root.read(path).expect("read"), "literal", "{path}");
+        }
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_listing_is_refused_while_its_names_pass_the_limit() {
+        // Over 8 MiB of 255-byte names, all of empty directories: none would ever be returned,
+        // so only charging each name as it is read refuses the listing before it is all held.
+        let base = scratch("huge-listing");
+        let many = base.join("many");
+        fs::create_dir_all(&many).expect("mkdir");
+        let limit = usize::try_from(MAX_QUERY_RESPONSE_BYTES).expect("fits");
+        for i in 0..(limit / 255 + 64) {
+            fs::create_dir(many.join(format!("{i:0>255}"))).expect("mkdir entry");
+        }
+        let root = QueryRoot::open(&base).expect("open");
+        let err = root
+            .list_files("many", &mut ResponseBudget::new())
+            .expect_err("over the limit");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn skipped_names_are_charged_as_they_are_listed() {
+        let base = scratch("skipped-names");
+        let dir = base.join("dir");
+        fs::create_dir_all(dir.join(format!("{:0>60}", "empty"))).expect("mkdir");
+        write(&dir.join(format!("{:0>58}:x", "colon")), "never listed");
+        let root = QueryRoot::open(&base).expect("open");
+        let mut ample = ResponseBudget::new();
+        assert!(root.list_files("dir", &mut ample).expect("list").is_empty());
+        let mut nearly_spent = ResponseBudget::new();
+        let limit = usize::try_from(MAX_QUERY_RESPONSE_BYTES).expect("fits");
+        nearly_spent.charge(limit - 100).expect("charge");
+        let err = root
+            .list_files("dir", &mut nearly_spent)
+            .expect_err("120 bytes of names past a 100-byte remainder");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_query_reads_the_configuration_and_stack_its_resolution_opened() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("held-config");
+        let repo = base.join("repo");
+        let config = repo.join(".code-generation-config");
+        let registry = "[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n";
+        write(
+            &config.join("stack/_cross_target/folder-structures/repo.toml"),
+            registry,
+        );
+        write(&config.join("stack/STACK.md"), "Stack version 0.10.0.\n");
+        write(
+            &config.join("product/product.toml"),
+            "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n",
+        );
+        let ctx = open_query(&repo, true).expect("resolve");
+        assert_eq!(ctx.resolved.mode, ResolutionMode::LegacySubtree);
+
+        // The configuration directory is replaced once the resolution has opened it.
+        fs::rename(&config, base.join("moved")).expect("move away");
+        write(&config.join("stack/STACK.md"), "Stack version 9.9.9.\n");
+        write(
+            &config.join("stack/_cross_target/folder-structures/repo.toml"),
+            "",
+        );
+        write(
+            &config.join("product/product.toml"),
+            "[targets]\nactive = [\"_cross_target\"]\n",
+        );
+        let scope = load_product_scope(&ctx, false, &mut ResponseBudget::new()).expect("scope");
+        assert_eq!(scope.active_targets, ["_cross_target", "rust-backend"]);
+        assert_eq!(
+            ctx.stack.read("STACK.md").expect("read"),
+            "Stack version 0.10.0.\n"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
