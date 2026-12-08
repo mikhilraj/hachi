@@ -26,6 +26,12 @@ const MAX_QUERY_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// keys and warnings add up to.
 pub const MAX_QUERY_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Deepest directory nesting `list_files` traverses before it refuses the listing.
+const MAX_QUERY_DIRECTORY_DEPTH: usize = 128;
+
+/// Budget charged per directory level for the relative path and traversal handle it retains.
+const QUERY_DIRECTORY_TRAVERSAL_CHARGE: usize = 64;
+
 /// Summary of one `[[modules]]` row from `product/product.toml`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ModuleSummary {
@@ -298,7 +304,7 @@ impl QueryRoot {
             return Ok(Vec::new());
         };
         let mut files = Vec::new();
-        collect_files(&dir, &parts.join("/"), budget, &mut files)?;
+        collect_files(&dir, &parts.join("/"), budget, &mut files, 0)?;
         Ok(files)
     }
 }
@@ -337,7 +343,20 @@ fn collect_files(
     rel_dir: &str,
     budget: &mut ResponseBudget,
     out: &mut Vec<String>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_QUERY_DIRECTORY_DEPTH {
+        return Err(HachiError::InvalidArgument(format!(
+            "directory nesting exceeds the {MAX_QUERY_DIRECTORY_DEPTH}-level limit under this query root"
+        )));
+    }
+    if !rel_dir.is_empty() {
+        budget.charge(
+            rel_dir
+                .len()
+                .saturating_add(QUERY_DIRECTORY_TRAVERSAL_CHARGE),
+        )?;
+    }
     let mut names: Vec<String> = Vec::new();
     dir.for_each_entry(&mut |name| {
         budget.charge(name.len())?;
@@ -360,7 +379,7 @@ fn collect_files(
         match dir.kind(&name)? {
             Some(EntryKind::Dir) => {
                 if let Some(sub) = dir.open_dir(&name)? {
-                    collect_files(&sub, &rel, budget, out)?;
+                    collect_files(&sub, &rel, budget, out, depth + 1)?;
                 }
             }
             Some(EntryKind::File) => {
@@ -840,12 +859,80 @@ fn read_override(
         .map(|content| OverrideDocument { path: rel, content }))
 }
 
-/// Whether a product override file exists for `rel_under_target`.
-fn has_override(app: Option<&QueryRoot>, target: &str, rel_under_target: &str) -> Result<bool> {
-    match app {
-        Some(app) => app.has_file(&format!("product/overrides/{target}/{rel_under_target}")),
-        None => Ok(false),
+/// Whether a product override file applies to the active targets (non-`_cross_target` overrides
+/// always apply to their active target; `_cross_target` overrides apply only when binding at least
+/// one active target).
+fn rule_applies_to_active(target: &str, parsed: &toml::Value, active_set: &BTreeSet<&str>) -> bool {
+    if target != ARBITER {
+        return true;
     }
+    match parsed
+        .get("metadata")
+        .and_then(|m| m.get("binds"))
+        .and_then(|v| v.as_array())
+    {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .any(|b| !b.is_empty() && active_set.contains(b)),
+        None => true,
+    }
+}
+
+fn active_binding_set(
+    target: &str,
+    parsed: &toml::Value,
+    active_set: &BTreeSet<&str>,
+) -> Option<BTreeSet<String>> {
+    if target != ARBITER {
+        return None;
+    }
+    parsed
+        .get("metadata")
+        .and_then(|m| m.get("binds"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|b| !b.is_empty() && active_set.contains(*b))
+                .map(ToString::to_string)
+                .collect()
+        })
+}
+
+/// Read a product override only when it applies to the currently active targets.
+fn read_applicable_override(
+    app: Option<&QueryRoot>,
+    target: &str,
+    rel_under_target: &str,
+    active_set: &BTreeSet<&str>,
+) -> Result<Option<OverrideDocument>> {
+    let Some(doc) = read_override(app, target, rel_under_target)? else {
+        return Ok(None);
+    };
+    if target == ARBITER
+        && let Ok(parsed) = toml::from_str::<toml::Value>(&doc.content)
+        && !rule_applies_to_active(target, &parsed, active_set)
+    {
+        return Ok(None);
+    }
+    Ok(Some(doc))
+}
+
+/// Whether an applicable product override file exists for `rel_under_target`.
+fn has_applicable_override(
+    app: Option<&QueryRoot>,
+    target: &str,
+    rel_under_target: &str,
+    active_set: &BTreeSet<&str>,
+) -> Result<bool> {
+    if target != ARBITER {
+        return match app {
+            Some(app) => app.has_file(&format!("product/overrides/{target}/{rel_under_target}")),
+            None => Ok(false),
+        };
+    }
+    Ok(read_applicable_override(app, target, rel_under_target, active_set)?.is_some())
 }
 
 fn file_stem_string(rel: &str) -> String {
@@ -854,6 +941,20 @@ fn file_stem_string(rel: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_string()
+}
+
+/// Whether a Check-15 override at the same relative path as a stack rule is shadowed for listing
+/// and selection: both must apply to active targets with the same active `[metadata] binds`.
+fn same_path_override_shadowed(
+    target: &str,
+    stack: &toml::Value,
+    ov: &toml::Value,
+    active_set: &BTreeSet<&str>,
+) -> bool {
+    rule_applies_to_active(target, stack, active_set)
+        && rule_applies_to_active(target, ov, active_set)
+        && active_binding_set(target, stack, active_set)
+            == active_binding_set(target, ov, active_set)
 }
 
 fn effective_rule_id_from_toml(parsed: &toml::Value, stem: &str) -> (String, String) {
@@ -977,7 +1078,7 @@ pub fn list_rules(
             budget.charge(rel_under_target.len().saturating_add(effective_id.len()))?;
             stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
 
-            let overridden = has_override(app, t, &rel_under_target)?;
+            let overridden = has_applicable_override(app, t, &rel_under_target, &active_set)?;
             if let Some(summary) = build_rule_summary(
                 &parsed,
                 &stem,
@@ -1016,13 +1117,19 @@ pub fn list_rules(
             let stem = file_stem_string(&rel);
             let (_, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
 
-            // Deduplicate ONLY when the override shares the exact same rule_id as the shadowed
-            // stack rule at the same path. Check-15 overrides with distinct rule_ids remain
-            // first-class queryable entries!
+            // Deduplicate only when the override shares the stack rule's `rule_id` and bindings at
+            // the same path. Distinct rule_ids, or the same id with different `[metadata] binds`,
+            // remain first-class queryable entries.
             if let Some(stack_id) = stack_rule_ids_by_rel.get(&rel_under_target)
                 && stack_id == &effective_id
             {
-                continue;
+                let stack_rel = format!("{t}/{rel_under_target}");
+                if let Some(stack_text) = ctx.stack.read_optional(&stack_rel)?
+                    && let Ok(stack_parsed) = toml::from_str::<toml::Value>(&stack_text)
+                    && same_path_override_shadowed(t, &stack_parsed, &parsed, &active_set)
+                {
+                    continue;
+                }
             }
 
             if let Some(summary) = build_rule_summary(
@@ -1167,6 +1274,7 @@ struct RuleCandidate {
     display_path: String,
     stem: String,
     meta_id: String,
+    active_applicable: bool,
 }
 
 impl RuleCandidate {
@@ -1227,7 +1335,7 @@ pub fn get_rule(
         attempts += 1;
         let mut budget = ResponseBudget::new();
         budget.charge_all(active_targets.iter().map(String::as_str))?;
-        let chosen = select_rule(&ctx, target, query_id, &mut budget)?;
+        let chosen = select_rule(&ctx, target, query_id, &active_set, &mut budget)?;
         let chosen_root = if chosen.source == "stack" {
             &ctx.stack
         } else {
@@ -1309,7 +1417,7 @@ pub fn get_rule(
     };
 
     let product_override = if chosen.source == "stack" {
-        read_override(app, target, &chosen.rel_under_target)?
+        read_applicable_override(app, target, &chosen.rel_under_target, &active_set)?
     } else {
         None
     };
@@ -1341,6 +1449,7 @@ fn select_rule(
     ctx: &QueryContext,
     target: &str,
     query_id: &str,
+    active_set: &BTreeSet<&str>,
     budget: &mut ResponseBudget,
 ) -> Result<RuleCandidate> {
     let app = ctx.app.as_ref();
@@ -1373,6 +1482,7 @@ fn select_rule(
             read_rel: rel,
             stem,
             meta_id,
+            active_applicable: rule_applies_to_active(target, &parsed, active_set),
         };
         budget.charge_all(candidate.texts())?;
         candidates.push(candidate);
@@ -1396,11 +1506,17 @@ fn select_rule(
         let stem = file_stem_string(&rel);
         let (meta_id, effective_id) = effective_rule_id_from_toml(&parsed, &stem);
 
-        // Deduplicate only when the override uses the same rule_id as the shadowed stack rule.
+        // Deduplicate only when the override matches the stack rule's `rule_id` and active bindings.
         if let Some(stack_id) = stack_rule_ids_by_rel.get(&rel_under_target)
             && stack_id == &effective_id
         {
-            continue;
+            let stack_rel = format!("{target}/{rel_under_target}");
+            if let Some(stack_text) = ctx.stack.read_optional(&stack_rel)?
+                && let Ok(stack_parsed) = toml::from_str::<toml::Value>(&stack_text)
+                && same_path_override_shadowed(target, &stack_parsed, &parsed, active_set)
+            {
+                continue;
+            }
         }
 
         let candidate = RuleCandidate {
@@ -1411,27 +1527,47 @@ fn select_rule(
             read_rel: rel,
             stem,
             meta_id,
+            active_applicable: rule_applies_to_active(target, &parsed, active_set),
         };
         budget.charge_all(candidate.texts())?;
         candidates.push(candidate);
     }
 
-    if let Some(idx) = candidates.iter().position(|c| c.meta_id == query_id) {
+    if let Some(idx) = candidates
+        .iter()
+        .position(|c| c.active_applicable && c.meta_id == query_id)
+        .or_else(|| candidates.iter().position(|c| c.meta_id == query_id))
+    {
         return Ok(candidates.swap_remove(idx));
     }
-    if let Some(idx) = candidates.iter().position(|c| {
+    let path_matches = |c: &RuleCandidate| {
         c.rel_under_rules == query_id
             || c.rel_under_target == query_id
             || c.display_path == query_id
-    }) {
+    };
+    if let Some(idx) = candidates
+        .iter()
+        .position(|c| c.active_applicable && path_matches(c))
+        .or_else(|| candidates.iter().position(path_matches))
+    {
         return Ok(candidates.swap_remove(idx));
     }
-    let stem_indices: Vec<usize> = candidates
+    let active_stems: Vec<usize> = candidates
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.stem == query_id)
+        .filter(|(_, c)| c.active_applicable && c.stem == query_id)
         .map(|(i, _)| i)
         .collect();
+    let stem_indices: Vec<usize> = if !active_stems.is_empty() {
+        active_stems
+    } else {
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.stem == query_id)
+            .map(|(i, _)| i)
+            .collect()
+    };
     match stem_indices.len() {
         0 => Err(HachiError::NotFound(format!(
             "rule '{query_id}' not found under active target '{target}'; call hachi_list_rules to see available rule_ids"
@@ -1590,16 +1726,21 @@ fn collect_inner_exclusions(
         if k == "metadata" || k == "excludes" {
             continue;
         }
-        let next = if prefix.is_empty() {
-            k.clone()
-        } else {
-            format!("{prefix}.{k}")
-        };
         match v {
             toml::Value::Table(_) => {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
                 collect_inner_exclusions(v, &next, target, out, budget)?;
             }
             toml::Value::Array(arr) => {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
                 for (idx, item) in arr.iter().enumerate() {
                     if let Some(item_tbl) = item.as_table() {
                         let label = item_tbl
@@ -2174,6 +2315,7 @@ mod tests {
             display_path: "t/design-rules/a.toml".to_string(),
             stem: "a".to_string(),
             meta_id: "rule-a".to_string(),
+            active_applicable: true,
         };
         let parse = |text: &str| toml::from_str::<toml::Value>(text).expect("toml");
         assert!(candidate.reads_as(&parse("[metadata]\nrule_id = \"rule-a\"\n")));
@@ -2242,6 +2384,65 @@ mod tests {
             assert_ne!(root.read(path).expect("read"), "literal", "{path}");
         }
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn same_path_override_shadowing_follows_binding_sets() {
+        let active: BTreeSet<&str> = ["_cross_target", "rust-backend"].into_iter().collect();
+        let stack: toml::Value =
+            toml::from_str("[metadata]\nrule_id = \"id\"\nbinds = [\"graphics\"]\n")
+                .expect("stack");
+        let ov: toml::Value =
+            toml::from_str("[metadata]\nrule_id = \"id\"\nbinds = [\"rust-backend\"]\n")
+                .expect("override");
+        assert!(!same_path_override_shadowed(ARBITER, &stack, &ov, &active));
+        let same: toml::Value =
+            toml::from_str("[metadata]\nrule_id = \"id\"\nbinds = [\"rust-backend\"]\n")
+                .expect("same");
+        assert!(same_path_override_shadowed(ARBITER, &ov, &same, &active));
+    }
+
+    #[test]
+    fn directory_paths_and_depth_are_charged_during_listings() {
+        let base = scratch("dir-charge");
+        let deep = base.join("deep");
+        fs::create_dir_all(deep.join("a/b")).expect("mkdir");
+        fs::write(deep.join("a/b/file.toml"), "x").expect("write");
+        let root = QueryRoot::open(&deep).expect("open");
+        let mut budget = ResponseBudget::new();
+        let limit = usize::try_from(MAX_QUERY_RESPONSE_BYTES).expect("fits");
+        budget.charge(limit - 40).expect("charge");
+        let err = root
+            .list_files("", &mut budget)
+            .expect_err("directory path bytes must be charged");
+        assert!(err.to_string().contains("byte limit"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn inner_exclusion_collection_does_not_build_paths_for_scalars() {
+        let val: toml::Value = toml::from_str(
+            r#"
+            [metadata]
+            [layer]
+            note = "ignored scalar"
+            [layer.child]
+            excludes = { rust-backend = "skip" }
+            "#,
+        )
+        .expect("toml");
+        let mut out = Vec::new();
+        collect_inner_exclusions(
+            &val,
+            "",
+            "rust-backend",
+            &mut out,
+            &mut ResponseBudget::new(),
+        )
+        .expect("collect");
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("layer.child"));
+        assert!(!out[0].contains("note"));
     }
 
     #[test]

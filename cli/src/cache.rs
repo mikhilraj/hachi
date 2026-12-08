@@ -671,7 +671,14 @@ fn publish_entry(
     let meta_tmp = staging_root.join(&meta_tmp_name);
     let meta_json = serde_json::to_string_pretty(&meta)
         .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
-    fs::write(&meta_tmp, meta_json).map_err(|e| HachiError::io(&meta_tmp, e))?;
+    {
+        let staging = Dir::open(&staging_root)?;
+        let mut file = staging.create_file(&meta_tmp_name, false)?;
+        use std::io::Write as _;
+        file.write_all(meta_json.as_bytes())
+            .and_then(|_| file.flush())
+            .map_err(|e| HachiError::io(&meta_tmp, e))?;
+    }
 
     // Replace the metadata file without a missing-file window (see `replace_file`); only a
     // corrupt directory in its place is removed first.
@@ -1636,6 +1643,7 @@ fn mask_ssh_user(out: &mut String, authority: &str) {
     else {
         return;
     };
+    mask_standalone_ssh_username(out, user);
     let mut mask = |host: &str| {
         *out = out.replace(&format!("{user}@{host}"), &format!("<redacted>@{host}"));
     };
@@ -1647,6 +1655,36 @@ fn mask_ssh_user(out: &mut String, authority: &str) {
         }
     } else if let Some((bare_host, _)) = host.rsplit_once(':') {
         mask(bare_host);
+    }
+}
+
+/// Mask SSH user names OpenSSH prints outside `user@host` spellings in auth diagnostics.
+fn mask_standalone_ssh_username(out: &mut String, user: &str) {
+    if user.is_empty() {
+        return;
+    }
+    for (before, after) in [
+        (" as '", "'"),
+        (" as \"", "\""),
+        (" user '", "'"),
+        (" user \"", "\""),
+        (" for '", "'"),
+        (" for \"", "\""),
+    ] {
+        let mut cursor = 0;
+        while let Some(rel) = out[cursor..].find(before) {
+            let at = cursor + rel;
+            let value_start = at + before.len();
+            if out[value_start..].starts_with(user) {
+                let value_end = value_start + user.len();
+                if out[value_end..].starts_with(after) {
+                    out.replace_range(value_start..value_end, "<redacted>");
+                    cursor = value_start + "<redacted>".len();
+                    continue;
+                }
+            }
+            cursor = value_start;
+        }
     }
 }
 
@@ -2660,6 +2698,15 @@ mod tests {
     }
 
     #[test]
+    fn git_diagnostics_mask_openssh_standalone_usernames() {
+        let repo = "ssh://deploy-user@example.invalid/team/hachi.git";
+        let stderr = "Authenticating to 'example.invalid' as 'deploy-user': Permission denied";
+        let shown = redact_git_diagnostic(stderr, repo);
+        assert!(shown.contains("as '<redacted>'"), "{shown}");
+        assert!(!shown.contains("deploy-user"), "{shown}");
+    }
+
+    #[test]
     fn git_diagnostics_mask_file_urls_and_the_paths_git_prints() {
         let path = "/tmp/releases/hachi.git";
         for prefix in ["file://LOCALHOST", "FILE://"] {
@@ -2830,6 +2877,54 @@ mod tests {
         assert!(fs::symlink_metadata(&version_dir).is_err());
         assert!(fs::symlink_metadata(base.join("old-entry")).is_err());
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).expect("chmod");
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_conversion_skips_hard_linked_regular_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = scratch("read-only-hardlink");
+        let outside = base.join("outside.toml");
+        fs::write(&outside, "kept = true\n").expect("write");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let tree = base.join("tree");
+        fs::create_dir_all(&tree).expect("mkdir");
+        fs::hard_link(&outside, tree.join("link.toml")).expect("hard link");
+        set_read_only_recursive(&tree).expect("read-only tree");
+        let mode = fs::metadata(&outside).expect("stat").permissions().mode() & 0o7777;
+        assert_eq!(
+            mode, 0o644,
+            "hard-linked file outside the tree changed mode"
+        );
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_metadata_is_created_exclusively_without_following_links() {
+        use std::os::unix::fs::symlink;
+
+        let base = scratch("staging-meta");
+        let staging = base.join(".staging");
+        fs::create_dir_all(&staging).expect("mkdir staging");
+        let outside = base.join("outside-sentinel");
+        fs::write(&outside, "before\n").expect("write sentinel");
+        let link_name = "meta-test-1-2.json";
+        symlink(&outside, staging.join(link_name)).expect("metadata symlink");
+        let staging_dir = Dir::open(&staging).expect("open staging");
+        let err = staging_dir
+            .create_file(link_name, false)
+            .expect_err("must not truncate through a symlink");
+        assert!(
+            matches!(err, HachiError::Io { .. }),
+            "expected exclusive creation failure, got {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside).expect("sentinel unchanged"),
+            "before\n"
+        );
         remove_read_only_tree(&base).expect("cleanup");
     }
 

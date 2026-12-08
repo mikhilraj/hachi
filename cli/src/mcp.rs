@@ -15,6 +15,10 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 /// Earlier revisions never defined batching and later ones removed it.
 const BATCH_PROTOCOL_VERSION: &str = "2025-03-26";
 
+/// Protocol revision whose `tools/call` reports known-tool argument validation failures as
+/// `result.isError: true` instead of JSON-RPC `-32602`.
+const TOOL_VALIDATION_IS_ERROR_VERSION: &str = "2025-11-25";
+
 /// Maximum number of messages accepted in one JSON-RPC batch.
 const MAX_BATCH_MESSAGES: usize = 100;
 
@@ -371,10 +375,9 @@ impl McpServer {
         // Enforce `additionalProperties: false` advertised in tool schemas.
         for key in args_obj.keys() {
             if !allowed_keys.contains(&key.as_str()) {
-                return jsonrpc_error(
+                return self.known_tool_validation_error(
                     id,
-                    -32602,
-                    &format!("tool '{name}' does not accept argument '{key}'"),
+                    format!("tool '{name}' does not accept argument '{key}'"),
                 );
             }
         }
@@ -387,7 +390,7 @@ impl McpServer {
                     "isError": false
                 }),
             ),
-            Err(ToolCallError::InvalidParams(msg)) => jsonrpc_error(id, -32602, &msg),
+            Err(ToolCallError::InvalidParams(msg)) => self.known_tool_validation_error(id, msg),
             Err(ToolCallError::Internal(msg)) => jsonrpc_error(id, -32603, &msg),
             Err(ToolCallError::ToolError(err)) => jsonrpc_ok(
                 id,
@@ -396,6 +399,20 @@ impl McpServer {
                     "isError": true
                 }),
             ),
+        }
+    }
+
+    fn known_tool_validation_error(&self, id: Value, msg: String) -> Value {
+        if self.protocol_version == Some(TOOL_VALIDATION_IS_ERROR_VERSION) {
+            jsonrpc_ok(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": bounded_text(msg) }],
+                    "isError": true
+                }),
+            )
+        } else {
+            jsonrpc_error(id, -32602, &msg)
         }
     }
 

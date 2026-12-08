@@ -24,6 +24,135 @@ pub const ENV_STACK_ROOT: &str = "HACHI_STACK_ROOT";
 /// Largest gate script (2 MiB) that is read, checked and run.
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Live sealed gate script copies registered for async-signal-safe unlink on termination.
+#[cfg(unix)]
+mod sealed_script_registry {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    const MAX_SEALED_SCRIPTS: usize = 16;
+
+    static SEALED_SCRIPT_PATHS: [AtomicPtr<libc::c_char>; MAX_SEALED_SCRIPTS] =
+        [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_SEALED_SCRIPTS];
+    static SEALED_DIR_PATHS: [AtomicPtr<libc::c_char>; MAX_SEALED_SCRIPTS] =
+        [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_SEALED_SCRIPTS];
+
+    fn register_into(slots: &[AtomicPtr<libc::c_char>], path: &Path) {
+        let c_path = match CString::new(path.as_os_str().as_bytes()) {
+            Ok(c_path) => c_path.into_raw(),
+            Err(_) => return,
+        };
+        for slot in slots {
+            if slot
+                .compare_exchange(
+                    std::ptr::null_mut(),
+                    c_path,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // SAFETY: just allocated; reclaim on overflow.
+        unsafe { drop(CString::from_raw(c_path)) };
+    }
+
+    fn unregister_from(slots: &[AtomicPtr<libc::c_char>], path: &Path) {
+        let Ok(bytes) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        for (idx, slot) in slots.iter().enumerate() {
+            let ptr = slot.swap(std::ptr::null_mut(), Ordering::SeqCst);
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: registered paths are valid C strings exclusively claimed by this swap.
+            let owned = unsafe { CString::from_raw(ptr) };
+            if owned.as_bytes_with_nul() == bytes.as_bytes_with_nul() {
+                return;
+            }
+            let raw = owned.into_raw();
+            if slot
+                .compare_exchange(
+                    std::ptr::null_mut(),
+                    raw,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                let mut restored = false;
+                for other in slots.iter().skip(idx + 1).chain(slots[..idx].iter()) {
+                    if other
+                        .compare_exchange(
+                            std::ptr::null_mut(),
+                            raw,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        restored = true;
+                        break;
+                    }
+                }
+                if !restored {
+                    // SAFETY: `raw` is not stored in any slot.
+                    unsafe { drop(CString::from_raw(raw)) };
+                }
+            }
+        }
+    }
+
+    pub(super) fn register_script(path: &Path) {
+        register_into(&SEALED_SCRIPT_PATHS, path);
+    }
+
+    pub(super) fn register_dir(path: &Path) {
+        register_into(&SEALED_DIR_PATHS, path);
+    }
+
+    pub(super) fn unregister_script(path: &Path) {
+        unregister_from(&SEALED_SCRIPT_PATHS, path);
+    }
+
+    pub(super) fn unregister_dir(path: &Path) {
+        unregister_from(&SEALED_DIR_PATHS, path);
+    }
+
+    /// Unlink every sealed script copy that is still registered (async-signal-safe).
+    pub(crate) unsafe fn unlink_all() {
+        for slot in &SEALED_SCRIPT_PATHS {
+            let ptr = slot.swap(std::ptr::null_mut(), Ordering::SeqCst);
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: `ptr` is a valid NUL-terminated path; omit `free()` in signal context since
+            // allocator calls are not async-signal-safe and fatal signal re-raise ends the process.
+            unsafe {
+                let _ = libc::unlink(ptr);
+            }
+        }
+        for slot in &SEALED_DIR_PATHS {
+            let ptr = slot.swap(std::ptr::null_mut(), Ordering::SeqCst);
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: `ptr` is a valid NUL-terminated empty dir path; omit `free()` in signal context.
+            unsafe {
+                let _ = libc::rmdir(ptr);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use sealed_script_registry::unlink_all as unlink_sealed_gate_scripts_for_termination;
+
 /// A gate script's checked bytes, sealed for one run in a private temporary directory.
 ///
 /// The script is opened once, as a regular file reached through the resolved stack's directory
@@ -92,12 +221,22 @@ impl SealedScript {
                 copy.set_permissions(permissions)
             })
             .map_err(|e| HachiError::io(&sealed.path, e))?;
+        #[cfg(unix)]
+        {
+            sealed_script_registry::register_dir(&sealed.dir);
+            sealed_script_registry::register_script(&sealed.path);
+        }
         Ok((sealed, bytes))
     }
 }
 
 impl Drop for SealedScript {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            sealed_script_registry::unregister_script(&self.path);
+            sealed_script_registry::unregister_dir(&self.dir);
+        }
         let _ = remove_read_only_tree(&self.dir);
     }
 }

@@ -196,6 +196,14 @@ impl Dir {
         imp::rename(self, from, to_dir, to)
     }
 
+    /// Rename the entry `from` of this directory to `to` in `to_dir` without replacing anything
+    /// already there (an existing destination yields `AlreadyExists`).
+    pub(crate) fn rename_new(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        check_component(from, &self.path)?;
+        check_component(to, &to_dir.path)?;
+        imp::rename_new(self, from, to_dir, to)
+    }
+
     /// Remove the file (or symlink) `name`.
     pub(crate) fn remove_file(&self, name: &str) -> Result<()> {
         check_component(name, &self.path)?;
@@ -356,6 +364,15 @@ mod imp {
             Some(libc::ENOENT | libc::ENOTDIR) => Ok(None),
             _ => Err(err),
         }
+    }
+
+    /// How many directory entries name the same file (always `1` for a directory).
+    fn nlink_of(fd: RawFd) -> io::Result<libc::nlink_t> {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(stat.st_nlink)
     }
 
     /// The permission bits of the open descriptor `fd`.
@@ -598,6 +615,9 @@ mod imp {
                 io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
             ));
         }
+        if nlink_of(file.as_raw_fd()).map_err(|e| HachiError::io(&path, e))? > 1 {
+            return Ok(true);
+        }
         make_fd_read_only(file.as_raw_fd(), &path)
     }
 
@@ -653,6 +673,30 @@ mod imp {
                 io::Error::last_os_error(),
             ))
         }
+    }
+
+    pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        let (c_from, c_to) = (c_name(from_dir, from)?, c_name(to_dir, to)?);
+        // SAFETY: both descriptors are open directories; names are NUL-terminated.
+        let linked = unsafe {
+            libc::linkat(
+                from_dir.fd.as_raw_fd(),
+                c_from.as_ptr(),
+                to_dir.fd.as_raw_fd(),
+                c_to.as_ptr(),
+                0,
+            )
+        };
+        if linked != 0 {
+            return Err(HachiError::io(
+                to_dir.path.join(to),
+                io::Error::last_os_error(),
+            ));
+        }
+        unlink_at(from_dir.fd.as_raw_fd(), &c_from, 0).map_err(|e| {
+            let _ = unlink_at(to_dir.fd.as_raw_fd(), &c_to, 0);
+            HachiError::io(from_dir.path.join(from), e)
+        })
     }
 
     /// `unlinkat(dir, name, flags)`.
@@ -1728,7 +1772,7 @@ mod imp {
     pub(super) fn make_file_read_only(dir: &Dir, name: &str) -> Result<bool> {
         let path = dir.path.join(name);
         let (_, found) = open_file_attributes(dir, name, FILE_READ_ATTRIBUTES)?;
-        if found.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        if found.links > 1 || found.attributes & FILE_ATTRIBUTE_READONLY != 0 {
             return Ok(true);
         }
         let (file, _) =
@@ -1793,11 +1837,12 @@ mod imp {
 
     pub(super) fn make_file_writable(dir: &Dir, name: &str) -> Result<()> {
         let path = dir.path.join(name);
-        let (file, found) =
-            open_file_attributes(dir, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+        let (_, found) = open_file_attributes(dir, name, FILE_READ_ATTRIBUTES)?;
         if found.links > 1 || found.attributes & FILE_ATTRIBUTE_READONLY == 0 {
             return Ok(());
         }
+        let (file, _) =
+            open_file_attributes(dir, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
         set_read_only_attribute(&file, false).map_err(|e| HachiError::io(&path, e))?;
         let after = info(&file).map_err(|e| HachiError::io(&path, e))?;
         if after.attributes & FILE_ATTRIBUTE_READONLY != 0 {
@@ -1901,6 +1946,54 @@ mod imp {
         ) {
             // `ReplaceIfExists`, a `BOOLEAN` in the first byte.
             Err(err) if unsupported(&err) => set(FILE_RENAME_INFO, 1),
+            result => result,
+        }
+        .map_err(|e| HachiError::io(&shown, e))
+    }
+
+    pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        let shown = to_dir.path.join(to);
+        let file = nt_open(&from_dir.handle, from, DELETE, FILE_OPEN, 0, 0, null())
+            .map_err(|e| HachiError::io(from_dir.path.join(from), e))?;
+        let name: Vec<u16> = to.encode_utf16().collect();
+        let name_bytes = name.len() * 2;
+        let header = offset_of!(RenameInfo, file_name);
+        let size = header + name_bytes + 2;
+        let (Ok(size_u32), Ok(name_bytes_u32)) = (u32::try_from(size), u32::try_from(name_bytes))
+        else {
+            return Err(HachiError::io(
+                &shown,
+                io::Error::new(io::ErrorKind::InvalidInput, "file name too long"),
+            ));
+        };
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let mut set = |class: i32, flags: u32| -> io::Result<()> {
+            let info = buffer.as_mut_ptr().cast::<RenameInfo>();
+            // SAFETY: `buffer` is aligned for `RenameInfo` and holds `size` bytes: the header,
+            // the name and its NUL (left zero).
+            unsafe {
+                (&raw mut (*info).flags).write(flags);
+                (&raw mut (*info).root_directory).write(to_dir.handle.as_raw_handle());
+                (&raw mut (*info).file_name_length).write(name_bytes_u32);
+                ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    (&raw mut (*info).file_name).cast::<u16>(),
+                    name.len(),
+                );
+            }
+            // SAFETY: `info` points to `size` initialized bytes.
+            if unsafe {
+                SetFileInformationByHandle(file.as_raw_handle(), class, info.cast(), size_u32)
+            } == 0
+            {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        match set(FILE_RENAME_INFO_EX, FILE_RENAME_FLAG_POSIX_SEMANTICS) {
+            // `ReplaceIfExists = 0` (`BOOLEAN` in the first byte) refuses an existing destination.
+            Err(err) if unsupported(&err) => set(FILE_RENAME_INFO, 0),
             result => result,
         }
         .map_err(|e| HachiError::io(&shown, e))
@@ -2200,6 +2293,17 @@ mod imp {
         fs::rename(from_dir.path.join(from), &dest).map_err(|e| HachiError::io(&dest, e))
     }
 
+    pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        let dest = to_dir.path.join(to);
+        if dest.exists() {
+            return Err(HachiError::AlreadyExists(format!(
+                "{} already exists",
+                dest.display()
+            )));
+        }
+        fs::rename(from_dir.path.join(from), &dest).map_err(|e| HachiError::io(&dest, e))
+    }
+
     pub(super) fn remove_file(dir: &Dir, name: &str) -> Result<()> {
         let path = dir.path.join(name);
         fs::remove_file(&path).map_err(|e| HachiError::io(&path, e))
@@ -2476,6 +2580,36 @@ mod tests {
         // Removing what is not there is not an error.
         remove_tree(&root).expect("nothing to remove");
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn making_a_hard_linked_file_read_only_leaves_its_other_name_unchanged() {
+        let base = scratch("ro-hardlink");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).expect("mkdir");
+        fs::write(outside.join("shared"), "shared").expect("write");
+        let root = base.join("root");
+        fs::create_dir_all(root.join("sub")).expect("mkdir");
+        fs::hard_link(outside.join("shared"), root.join("sub/link")).expect("hard link");
+        let before = fs::symlink_metadata(outside.join("shared"))
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        Dir::open(&root.join("sub"))
+            .expect("open")
+            .make_file_read_only("link")
+            .expect("read-only");
+        let after = fs::symlink_metadata(outside.join("shared"))
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            before, after,
+            "read-only conversion changed another hard link"
+        );
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }

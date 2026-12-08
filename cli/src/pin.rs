@@ -953,6 +953,7 @@ fn stage_and_replace(
 /// Write the new entry `name` of `dir`, with what `source` holds, through a temporary file
 /// beside it and a rename.
 fn write_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
+    let dest = dir.path().join(name);
     let tmp = temp_name("tmp");
     let written = {
         let mut file = dir.create_file(&tmp, false)?;
@@ -960,7 +961,21 @@ fn write_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
             .and_then(|_| file.flush())
             .map_err(|e| HachiError::io(dir.path().join(&tmp), e))
     };
-    let renamed = written.and_then(|()| dir.rename(&tmp, dir, name));
+    let renamed = written.and_then(|()| {
+        dir.rename_new(&tmp, dir, name).map_err(|err| match err {
+            HachiError::AlreadyExists(_) => HachiError::AlreadyExists(format!(
+                "'{}' already exists (another writer published it first)",
+                dest.display()
+            )),
+            HachiError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists => {
+                HachiError::AlreadyExists(format!(
+                    "'{}' already exists (another writer published it first)",
+                    dest.display()
+                ))
+            }
+            other => other,
+        })
+    });
     if renamed.is_err() {
         let _ = dir.remove_file(&tmp);
     }
@@ -1410,6 +1425,8 @@ pub(crate) fn stack_version_in_md(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     fn scratch(label: &str) -> PathBuf {
@@ -1656,6 +1673,31 @@ mod tests {
         fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
             Err(io::Error::other("the source failed"))
         }
+    }
+
+    #[test]
+    fn publishing_a_new_file_refuses_an_existing_destination() {
+        let dir = scratch("publish-new");
+        let held = Dir::open(&dir).expect("open");
+        let tmp = ".hachi-publish-tmp";
+        held.create_file(tmp, false)
+            .expect("stage")
+            .write_all(b"new")
+            .expect("write staged bytes");
+        fs::write(dir.join("taken.toml"), "existing").expect("write");
+        let err = held
+            .rename_new(tmp, &held, "taken.toml")
+            .expect_err("no clobber");
+        assert!(
+            matches!(err, HachiError::Io { .. }) || matches!(err, HachiError::AlreadyExists(_)),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("taken.toml")).expect("read"),
+            "existing"
+        );
+        let _ = held.remove_file(tmp);
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

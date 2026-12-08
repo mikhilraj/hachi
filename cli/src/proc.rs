@@ -477,6 +477,10 @@ mod imp {
                 {
                 }
             }
+            // SAFETY: every path was registered for this process and is a valid C string.
+            unsafe {
+                crate::gates::unlink_sealed_gate_scripts_for_termination();
+            }
             // SAFETY: restores the default action and re-raises; the signal stays blocked until
             // this handler returns, and is then delivered with that default action.
             unsafe {

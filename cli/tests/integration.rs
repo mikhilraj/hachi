@@ -714,7 +714,7 @@ fn mcp_jsonrpc_protocol_validation() {
         .expect("error response");
     assert_eq!(unknown_tool["error"]["code"], -32602);
 
-    // Disallowed extra property -> -32602 Invalid params
+    // Disallowed extra property on a known tool -> `isError: true` on protocol 2025-11-25.
     let extra_property = server
         .handle_message(&json!({
             "jsonrpc": "2.0",
@@ -723,7 +723,7 @@ fn mcp_jsonrpc_protocol_validation() {
             "params": { "name": "hachi_project_context", "arguments": { "repo_path": ".", "bogus": true } }
         }))
         .expect("error response");
-    assert_eq!(extra_property["error"]["code"], -32602);
+    assert_eq!(extra_property["result"]["isError"], true);
 
     // Unsupported client protocolVersion negotiates down to latest supported version.
     let negotiated = handle_message(
@@ -1698,6 +1698,161 @@ fn same_path_check15_product_override_with_distinct_rule_id_is_queryable() {
 }
 
 #[test]
+fn same_path_same_id_overrides_with_disjoint_bindings_stay_queryable_both_ways() {
+    let tmp = TempDir::new("same-id-disjoint-binds");
+    let stack = tmp.path().join("stack");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets.rust-backend]\nstatus = \"active\"\n[targets.graphics]\nstatus = \"active\"\n",
+    );
+    write_file(
+        &stack.join("_cross_target/design-rules/security/shared-bind.toml"),
+        "[metadata]\nrule_id = \"shared-bind\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\nbinds = [\"graphics\"]\n\n[rule]\nname = \"Stack rule binding graphics\"\n",
+    );
+    let app = tmp.path().join("app");
+    fs::create_dir_all(&app).expect("mkdir");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"rust-backend\"]\n",
+    );
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/_cross_target/design-rules/security/shared-bind.toml",
+        ),
+        "[metadata]\nrule_id = \"shared-bind\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\nbinds = [\"rust-backend\"]\n\n[rule]\nname = \"Product override binding rust-backend\"\n",
+    );
+
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_LOCAL_PATH", &stack)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                reader: &mut BufReader<std::process::ChildStdout>,
+                id: i64,
+                name: &str,
+                args: Value|
+     -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let repo_str = app.display().to_string();
+    let list = call(
+        &mut stdin,
+        &mut reader,
+        1,
+        "hachi_list_rules",
+        json!({ "repo_path": repo_str, "target": "_cross_target" }),
+    );
+    assert_eq!(list["result"]["isError"], false);
+    let list_json: Value =
+        serde_json::from_str(list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let shared_rules: Vec<_> = list_json["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["rule_id"] == "shared-bind")
+        .collect();
+    assert_eq!(shared_rules.len(), 1, "{shared_rules:?}");
+    assert_eq!(shared_rules[0]["source"], "product-override");
+    assert_eq!(
+        shared_rules[0]["binds_active_targets"],
+        json!(["rust-backend"])
+    );
+
+    let get_ov = call(
+        &mut stdin,
+        &mut reader,
+        2,
+        "hachi_get_rule",
+        json!({ "repo_path": repo_str, "target": "_cross_target", "rule_id": "shared-bind" }),
+    );
+    assert_eq!(get_ov["result"]["isError"], false);
+    let ov_detail: Value =
+        serde_json::from_str(get_ov["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ov_detail["source"], "product-override");
+    assert!(
+        ov_detail["content"]
+            .as_str()
+            .unwrap()
+            .contains("Product override binding rust-backend")
+    );
+
+    // Reverse the bindings: stack now binds active `rust-backend`, override binds inactive `graphics`.
+    write_file(
+        &stack.join("_cross_target/design-rules/security/shared-bind.toml"),
+        "[metadata]\nrule_id = \"shared-bind\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\nbinds = [\"rust-backend\"]\n\n[rule]\nname = \"Stack rule binding rust-backend\"\n",
+    );
+    write_file(
+        &app.join(
+            ".code-generation-config/product/overrides/_cross_target/design-rules/security/shared-bind.toml",
+        ),
+        "[metadata]\nrule_id = \"shared-bind\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\nbinds = [\"graphics\"]\n\n[rule]\nname = \"Product override binding graphics\"\n",
+    );
+
+    let list_rev = call(
+        &mut stdin,
+        &mut reader,
+        3,
+        "hachi_list_rules",
+        json!({ "repo_path": repo_str, "target": "_cross_target" }),
+    );
+    assert_eq!(list_rev["result"]["isError"], false);
+    let rev_list_json: Value =
+        serde_json::from_str(list_rev["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let rev_shared: Vec<_> = rev_list_json["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["rule_id"] == "shared-bind")
+        .collect();
+    assert_eq!(rev_shared.len(), 1, "{rev_shared:?}");
+    assert_eq!(rev_shared[0]["source"], "stack");
+    assert_eq!(rev_shared[0]["has_product_override"], false);
+    assert_eq!(
+        rev_shared[0]["binds_active_targets"],
+        json!(["rust-backend"])
+    );
+
+    let get_swapped = call(
+        &mut stdin,
+        &mut reader,
+        4,
+        "hachi_get_rule",
+        json!({ "repo_path": repo_str, "target": "_cross_target", "rule_id": "shared-bind" }),
+    );
+    assert_eq!(get_swapped["result"]["isError"], false);
+    let swapped: Value = serde_json::from_str(
+        get_swapped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(swapped["source"], "stack", "{swapped:?}");
+    assert!(swapped["product_override"].is_null(), "{swapped:?}");
+
+    child.stdin = Some(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+}
+
+#[test]
 fn principles_array_exclusions_and_cross_target_product_overrides() {
     let tmp = TempDir::new("principle-exclusions");
     let stack_root = real_stack_root();
@@ -2090,8 +2245,8 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         }
     }
 
-    // 6. Consistent -32602 on missing required args, wrong types, and invalid gate enum.
-    for bad_call in [
+    // 6. Known-tool argument validation: `isError: true` on 2025-11-25, `-32602` on 2025-03-26.
+    let bad_calls = [
         json!({ "name": "hachi_project_context", "arguments": {} }),
         json!({ "name": "hachi_project_context", "arguments": { "repo_path": 123 } }),
         json!({ "name": "hachi_list_rules", "arguments": { "repo_path": ".", "target": 99 } }),
@@ -2102,10 +2257,31 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         json!({ "name": "hachi_run_gates", "arguments": { "repo_path": "/", "gate": " check " } }),
         json!({ "name": "hachi_run_gates", "arguments": { "repo_path": "/", "gate": "check\n" } }),
         json!({ "name": "hachi_run_gates", "arguments": { "repo_path": "/", "gate": "Check" } }),
-    ] {
+    ];
+    for bad_call in &bad_calls {
         let r = server
             .handle_message(
                 &json!({ "jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": bad_call }),
+            )
+            .expect("invalid tool args");
+        assert_eq!(
+            r["result"]["isError"], true,
+            "expected isError for {bad_call:?}, got {r:?}"
+        );
+    }
+    let mut legacy = hachi::mcp::McpServer::new(true);
+    legacy
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": init_params("2025-03-26")
+        }))
+        .expect("initialize legacy");
+    for bad_call in &bad_calls {
+        let r = legacy
+            .handle_message(
+                &json!({ "jsonrpc": "2.0", "id": 78, "method": "tools/call", "params": bad_call }),
             )
             .expect("invalid tool args");
         assert_eq!(
@@ -4794,7 +4970,7 @@ fn repo_path_selects_the_exact_directory_given() {
     // An empty path or one holding a NUL byte is an invalid parameter.
     for bad in ["", "repo\0path"] {
         let resp = session.call("hachi_project_context", json!({ "repo_path": bad }));
-        assert_eq!(resp["error"]["code"], -32602, "repo_path {bad:?}: {resp}");
+        assert_eq!(resp["result"]["isError"], true, "repo_path {bad:?}: {resp}");
     }
     // Identifier arguments keep their trimming.
     let rules = tool_payload(&session.call(
@@ -5191,7 +5367,7 @@ fn explicit_null_optional_arguments_are_invalid_params() {
             )
             .expect("response");
         assert_eq!(
-            resp["error"]["code"], -32602,
+            resp["result"]["isError"], true,
             "explicit null must be rejected for {bad_call}: {resp}"
         );
     }
@@ -6176,6 +6352,19 @@ fn interrupting_or_terminating_hachi_kills_and_reaps_its_running_gate() {
                 .expect("observe the gate's descendant"),
             "signal {signal}: gate descendant {descendant} outlived hachi"
         );
+        let temp = std::env::temp_dir();
+        let leak = fs::read_dir(&temp).expect("read temp").any(|entry| {
+            let Ok(entry) = entry else { return false };
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("hachi-gate-{}", pid))
+        });
+        assert!(
+            !leak,
+            "signal {signal}: a sealed gate script directory was left under {}",
+            temp.display()
+        );
     }
 }
 
@@ -6335,7 +6524,7 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
                 "params": { "name": "hachi_project_context", "arguments": { "repo_path": repo_path } }
             }))
             .expect("response");
-        assert_eq!(resp["error"]["code"], -32602, "{repo_path:?}: {resp}");
+        assert_eq!(resp["result"]["isError"], true, "{repo_path:?}: {resp}");
     }
     let gate = server
         .handle_message(&json!({
@@ -6345,7 +6534,7 @@ fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
             "params": { "name": "hachi_run_gates", "arguments": { "repo_path": ".", "gate": "check" } }
         }))
         .expect("response");
-    assert_eq!(gate["error"]["code"], -32602, "{gate}");
+    assert_eq!(gate["result"]["isError"], true, "{gate}");
 
     for cursor in [json!("next"), json!(7), json!(null), json!("")] {
         let resp = server
