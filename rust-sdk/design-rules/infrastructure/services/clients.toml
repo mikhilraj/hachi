@@ -57,9 +57,11 @@ HTTP_TIMEOUT_MS alone for every non-decision call, and the re-exported DECISION_
 CONNECT_MARGIN_MS for decide_step, classify_screen and match_screen only. That deadline is
 absolute from the call's start: every send, every response-body read and every retry wait runs
 under what is left of it, so a slow body cannot outlive it, and the retry budget is under it; a
-unit test asserts the three decision calls and that no other call receives the margin.
+step whose deadline has already passed answers Unavailable without being polled, because a zero
+Tokio timeout still polls its future once; a unit test asserts the three decision calls and that
+no other call receives the margin.
 """
-headers = "HEADER_PROTOCOL_VERSION, Authorization: Bearer <device_token> (except PATH_HANDSHAKE, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY and PATH_HEALTH), HEADER_CORRELATION_ID, HEADER_DEVICE_ID (the install's DeviceId, on login and verify too), HEADER_APP_VERSION and HEADER_IDEMPOTENCY_KEY on every POST; the standard User-Agent"
+headers = "HEADER_PROTOCOL_VERSION, Authorization: Bearer <device_token> (except the seven routes of wire-contract.toml [auth] unauthenticated: PATH_HANDSHAKE, PATH_HEALTH, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY, PATH_SESSION_COMPANION, PATH_DEVICE_AUTHORIZATIONS and PATH_DEVICE_AUTHORIZATION_TOKEN, which never need, and never clear, a stored token), HEADER_CORRELATION_ID, HEADER_DEVICE_ID (the install's DeviceId, on login and verify too), HEADER_APP_VERSION and HEADER_IDEMPOTENCY_KEY on every POST; the standard User-Agent"
 retry = """
 Every idempotency-keyed call is retried with jittered backoff on 429, 503 and connection loss,
 always with the same Idempotency-Key. The retry is bounded by MAX_ATTEMPTS (3) and
@@ -71,7 +73,8 @@ never an earlier attempt's, and a final 503 or transport failure is Unavailable.
 never retried; a call without an idempotency key is not retried.
 
 Two kinds of POST are never resent under the same key (wire-contract.toml [idempotency]
-credential_responses and retries). The five credential-response routes keep no response body on
+credential_responses and retries); the client gives each an attempt limit of one, so a transport
+failure, a 503 or a 429 on such a route returns to the caller at once. The five credential-response routes keep no response body on
 the backend: PATH_SESSION_COMPANION_TOKENS and PATH_DEVICE_AUTHORIZATIONS mint a credential, and
 PATH_SESSION_VERIFY (the OTP verify), PATH_SESSION_COMPANION (the companion exchange) and the
 consuming poll of PATH_DEVICE_AUTHORIZATION_TOKEN open a session. A repeat with the same key and
@@ -85,7 +88,7 @@ lost, the next scheduled poll, no sooner than DEVICE_AUTHORIZATION_INTERVAL_SECO
 429's Retry-After), either succeeds or answers 401 UNAUTHENTICATED, and the core discards
 device_code and watch_secret and restarts the flow with a new PATH_DEVICE_AUTHORIZATIONS call.
 """
-auth = "The token is one in-memory Secret<String> owned by HttpsBackendClient, built from DeviceToken::as_str(), plus the DeviceTokenRepository port it writes and clears through. install_token(DeviceToken) writes the persisted row first and then the in-memory Secret; forget_token() clears the in-memory Secret and the persisted row. Both run under one write lock (an async Mutex held across the store await) and each advances the credential generation, so an install and a clear never interleave. Every authenticated request takes the Authorization value together with that generation from authorization(). The SessionGateway adapter calls install_token after a successful PATH_SESSION_VERIFY; only a 401 on an authenticated route calls on_unauthorized(generation), which forgets the token only while the credential that request carried is still the active one (a late 401 never clears a newer install) and returns GatewayError::Unauthenticated, while a 401 on PATH_SESSION_VERIFY is CodeRefused and the other unauthenticated routes clear nothing. HttpsBackendClient implements the gateway-domain TokenForgetter trait, so the wipe handler depends on that port, not on the concrete client. A failing forget_token during that 401 still returns Unauthenticated and logs the store failure with allow-listed fields only; it never becomes Unavailable. No adapter clears anything. PATH_SESSION_VERIFY sends no token, so a 401 is GatewayError::CodeRefused (registry code UNAUTHENTICATED) and the host asks for the code again or starts a new login, never re-runs login by itself"
+auth = "The token is one in-memory Secret<String> owned by HttpsBackendClient, built from DeviceToken::as_str(), plus the DeviceTokenRepository port it writes and clears through. install_token(DeviceToken) writes the persisted row first and then the in-memory Secret; forget_token() clears the in-memory Secret and the persisted row. Both run under one write lock (an async Mutex held across the store await) and each advances the credential generation, so an install and a clear never interleave. Every authenticated request takes the Authorization value together with that generation from authorization(), and one call is bound to the generation its first attempt carried: a retry whose credential an install or a clear has since replaced (a sign-out, a sign-in or an account switch during the backoff) answers Unauthenticated without being sent and clears nothing, so one account's body and Idempotency-Key never travel under another account's bearer. The SessionGateway adapter calls install_token after a successful PATH_SESSION_VERIFY; only a 401 on an authenticated route calls on_unauthorized(generation), which forgets the token only while the credential that request carried is still the active one (a late 401 never clears a newer install) and returns GatewayError::Unauthenticated, while a 401 on PATH_SESSION_VERIFY is CodeRefused and the other unauthenticated routes clear nothing. HttpsBackendClient implements the gateway-domain TokenForgetter trait, so the wipe handler depends on that port, not on the concrete client. A failing forget_token during that 401 still returns Unauthenticated and logs the store failure with allow-listed fields only; it never becomes Unavailable. No adapter clears anything. PATH_SESSION_VERIFY sends no token, so a 401 is GatewayError::CodeRefused (registry code UNAUTHENTICATED) and the host asks for the code again or starts a new login, never re-runs login by itself"
 update = "One 426 fallthrough everywhere: APP_UPDATE_REQUIRED -> GatewayError::UpdateRequired, anything else -> GatewayError::ProtocolMismatch; the minimum app version comes from the handshake, not from the error body"
 rejected = """
 Any other registered ErrorResponse code becomes GatewayError::Rejected { code,
@@ -117,6 +120,12 @@ check = """
    repeat being 409 IDEMPOTENCY_CONFLICT with no stored body, and recovered with a fresh key?
 ✅ Does every PATH_DEVICE_AUTHORIZATION_TOKEN poll carry a fresh key that is never resent, so a
    lost answer is followed by the next scheduled poll, which succeeds or gets 401 and restarts?
+✅ Do those six kinds of call (the five routes and every poll) make exactly one attempt, so no
+   transport failure, 503 or 429 resends them?
+✅ Do the seven unauthenticated routes of wire-contract.toml [auth] go out without a bearer, so a
+   signed-out device can sign in and their 401 never clears a stored token?
+✅ Is every retry of an authenticated call bound to the credential generation its first attempt
+   carried, ending with Unauthenticated when an install or a clear replaced it?
 ✅ Does a 429 wait at least Retry-After, and does a final 429 return RATE_LIMITED with
    retry_after_s while a final 503 or connection loss returns Unavailable?
 ✅ Does an unregistered body code, or one registered for another HTTP status, become
@@ -124,7 +133,7 @@ check = """
    Unavailable and a non-JSON error body is Unavailable?
 ✅ Does a final 429 report its own response's code, never an earlier attempt's?
 ✅ Does no attempt start once RETRY_BUDGET_MS is spent, and does the call's deadline bound every
-   body read as well as every send?
+   body read as well as every send, an already-expired deadline never polling the step?
 ✅ Are 401 and 426 never retried?
 ✅ Does install_token write the persisted row and then the in-memory Secret, and does forget_token
    clear both, each under the one write lock with a new generation, with the SessionGateway
@@ -153,9 +162,10 @@ use shared_api_domain::{ERR_APP_UPDATE_REQUIRED, ERR_RATE_LIMITED};
 use shared_kernel_domain::ErrorCode;
 use shared_api_application::constants::{
     DECISION_TIMEOUT_MS, HEADER_APP_VERSION, HEADER_CORRELATION_ID, HEADER_DEVICE_ID,
-    HEADER_IDEMPOTENCY_KEY, HEADER_PROTOCOL_VERSION, PATH_HANDSHAKE, PATH_HEALTH,
-    PATH_SHELVES_CLASSIFY, PATH_SHELVES_MATCH, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY,
-    PATH_STEPS_DECIDE, PROTOCOL_VERSION,
+    HEADER_IDEMPOTENCY_KEY, HEADER_PROTOCOL_VERSION, PATH_DEVICE_AUTHORIZATIONS,
+    PATH_DEVICE_AUTHORIZATION_TOKEN, PATH_HANDSHAKE, PATH_HEALTH, PATH_SESSION_COMPANION,
+    PATH_SESSION_COMPANION_TOKENS, PATH_SESSION_LOGIN, PATH_SESSION_VERIFY, PATH_SHELVES_CLASSIFY,
+    PATH_SHELVES_MATCH, PATH_STEPS_DECIDE, PROTOCOL_VERSION,
 };
 use shared_api_infrastructure::responses::{ApiResponse, ResponseStatus};
 use shared_async_infrastructure::tokio::sync::Mutex;
@@ -261,9 +271,10 @@ where
     /// credential is still the active one, log a store failure, and still answer Unauthenticated.
     pub async fn on_unauthorized(&self, generation: u64) -> GatewayError {
         let _writes = self.writes.lock().await;
-        if self.generation() == generation
-            && let Err(error) = self.forget_locked().await
-        {
+        if self.generation() != generation {
+            return GatewayError::Unauthenticated;
+        }
+        if let Err(error) = self.forget_locked().await {
             tracing::warn!(
                 status = 401,
                 error_code = %error.error_code(),
@@ -312,6 +323,23 @@ where
         Ok((format!("Bearer {}", token.expose()), credential.generation))
     }
 
+    /// One attempt's bearer and generation, or None for an unauthenticated route; a retry whose
+    /// credential an install or a clear replaced since the first attempt (`bound`) is not sent.
+    fn attempt_authorization(
+        &self,
+        route_template: &str,
+        bound: Option<u64>,
+    ) -> Result<Option<(String, u64)>, GatewayError> {
+        if sends_no_token(route_template) {
+            return Ok(None);
+        }
+        let (authorization, generation) = self.authorization()?;
+        if bound.is_some_and(|bound| bound != generation) {
+            return Err(GatewayError::Unauthenticated);
+        }
+        Ok(Some((authorization, generation)))
+    }
+
     /// The one 426 fallthrough: APP_UPDATE_REQUIRED, or anything else as ProtocolMismatch.
     pub fn upgrade_error(&self, body: &[u8]) -> GatewayError {
         let min_app_version = self
@@ -322,7 +350,8 @@ where
         decode_upgrade_error(body, min_app_version)
     }
 
-    /// Sends one idempotency-keyed request and returns the success body bytes.
+    /// Sends one idempotency-keyed request and returns the success body bytes, bound to the
+    /// credential its first attempt carried; a route never resent under its key tries once.
     pub async fn post(
         &self,
         route_template: &str,
@@ -331,10 +360,8 @@ where
         idempotency_key: &shared_common_domain::models::types::primitives::IdempotencyKey,
         body: RequestBody<'_>,
     ) -> Result<Vec<u8>, GatewayError> {
-        // The retry budget starts once, at the call; every wait is charged to it. The call's
-        // deadline is absolute and bounds every send, every body read and every wait. Only the
-        // three decision calls add CONNECT_MARGIN_MS to the re-exported DECISION_TIMEOUT_MS;
-        // every other call is bounded by HTTP_TIMEOUT_MS alone.
+        // Budget: one retry budget and one absolute deadline per call bound every send, read and
+        // wait; only the three decision calls add CONNECT_MARGIN_MS to DECISION_TIMEOUT_MS.
         let budget_start = std::time::Instant::now();
         let timeout_ms = if matches!(
             route_template,
@@ -347,7 +374,9 @@ where
         let deadline = budget_start
             .checked_add(std::time::Duration::from_millis(timeout_ms))
             .ok_or(GatewayError::Unavailable)?;
-        for attempt in 1..=MAX_ATTEMPTS {
+        let attempts = attempt_limit(route_template);
+        let mut bound = None;
+        for attempt in 1..=attempts {
             let mut request = self
                 .client
                 .post(format!("{}{path}", self.base_url))
@@ -362,16 +391,12 @@ where
                     HEADER_IDEMPOTENCY_KEY,
                     shared_id_infrastructure::to_hyphenated(idempotency_key.as_bytes()),
                 );
-            let unauthenticated = matches!(
-                route_template,
-                PATH_HANDSHAKE | PATH_SESSION_LOGIN | PATH_SESSION_VERIFY | PATH_HEALTH
-            );
-            // The generation of the credential this attempt carries, for its 401 clear.
-            let mut generation = None;
-            if !unauthenticated {
-                let (authorization, sent_with) = self.authorization()?;
+            // Invariant: a retry carries the credential the first attempt carried, or never leaves.
+            if let Some((authorization, generation)) =
+                self.attempt_authorization(route_template, bound)?
+            {
                 request = request.header("Authorization", authorization);
-                generation = Some(sent_with);
+                bound = Some(generation);
             }
             request = match &body {
                 RequestBody::Json(bytes) => request
@@ -396,25 +421,24 @@ where
             };
             let response = match within(deadline, request.send()).await {
                 Some(Ok(response)) => response,
-                // Connection loss or the deadline: retried only while budget and attempts last.
-                Some(Err(_)) | None => match next_attempt(attempt, budget_start.elapsed(), None) {
-                    Some(wait) if backoff(wait, budget_start).await => continue,
-                    _ => return Err(GatewayError::Unavailable),
-                },
+                // Edge case: connection loss or the deadline retries only while budget and
+                // attempts last.
+                Some(Err(_)) | None => {
+                    let elapsed = budget_start.elapsed();
+                    match next_attempt(attempt, attempts, elapsed, None) {
+                        Some(wait) if backoff(wait, budget_start).await => continue,
+                        _ => return Err(GatewayError::Unavailable),
+                    }
+                }
             };
             let status = response.status().as_u16();
             match status {
                 401 => {
-                    if unauthenticated {
-                        // These routes send no token, so there is nothing to clear. On verify a
-                        // 401 means the code was refused; the host asks for it again.
-                        return match route_template {
-                            PATH_SESSION_VERIFY => Err(GatewayError::CodeRefused),
-                            _ => Err(GatewayError::Unauthenticated),
-                        };
-                    }
-                    return Err(match generation {
+                    // Business rule: only the credential this call carried is cleared; a route
+                    // that sends no token clears nothing, and on verify the code was refused.
+                    return Err(match bound {
                         Some(generation) => self.on_unauthorized(generation).await,
+                        None if route_template == PATH_SESSION_VERIFY => GatewayError::CodeRefused,
                         None => GatewayError::Unauthenticated,
                     });
                 }
@@ -422,7 +446,7 @@ where
                     let bytes = read_body(deadline, response).await?;
                     return Err(self.upgrade_error(&bytes));
                 }
-                503 => match next_attempt(attempt, budget_start.elapsed(), None) {
+                503 => match next_attempt(attempt, attempts, budget_start.elapsed(), None) {
                     Some(wait) if backoff(wait, budget_start).await => {}
                     _ => return Err(GatewayError::Unavailable),
                 },
@@ -430,7 +454,7 @@ where
                 500..=599 => return Err(GatewayError::Unavailable),
                 _ => {
                     let retry_after_s = retry_after_seconds(&response);
-                    // An unreadable or oversized rejection body decodes as an empty one.
+                    // Edge case: an unreadable or oversized rejection body decodes as an empty one.
                     let bytes = match read_body(deadline, response).await {
                         Err(GatewayError::Unavailable) => return Err(GatewayError::Unavailable),
                         read => read.unwrap_or_default(),
@@ -439,8 +463,8 @@ where
                     if status != 429 || !matches!(error, GatewayError::Rejected { .. }) {
                         return Err(error);
                     }
-                    let Some(wait) = next_attempt(attempt, budget_start.elapsed(), retry_after_s)
-                    else {
+                    let elapsed = budget_start.elapsed();
+                    let Some(wait) = next_attempt(attempt, attempts, elapsed, retry_after_s) else {
                         return Err(error);
                     };
                     if !backoff(wait, budget_start).await {
@@ -449,7 +473,7 @@ where
                 }
             }
         }
-        // Every attempt above returns or retries; MAX_ATTEMPTS of retries ends here.
+        // Invariant: every attempt above returns or retries, so only spent retries end here.
         Err(GatewayError::Unavailable)
     }
 }
@@ -464,10 +488,44 @@ struct Credential {
 }
 
 /// Runs one step of a call, a send or a body read, under the call's absolute deadline: None
-/// once the deadline has passed, so no step outlives the call's timeout.
+/// once the deadline has passed, before the step is polled at all, so no step outlives the call's
+/// timeout and a ready step cannot slip past an expired deadline.
 async fn within<T>(deadline: Instant, step: impl std::future::Future<Output = T>) -> Option<T> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())?;
     timeout(remaining, step).await.ok()
+}
+
+/// The seven routes of wire-contract.toml [auth] unauthenticated: sent without a bearer.
+fn sends_no_token(route_template: &str) -> bool {
+    matches!(
+        route_template,
+        PATH_HANDSHAKE
+            | PATH_HEALTH
+            | PATH_SESSION_LOGIN
+            | PATH_SESSION_VERIFY
+            | PATH_SESSION_COMPANION
+            | PATH_DEVICE_AUTHORIZATIONS
+            | PATH_DEVICE_AUTHORIZATION_TOKEN
+    )
+}
+
+/// One attempt for the five credential-response routes and every token poll, which are never
+/// resent under their key (a repeat answers 409 IDEMPOTENCY_CONFLICT); MAX_ATTEMPTS otherwise.
+fn attempt_limit(route_template: &str) -> u32 {
+    if matches!(
+        route_template,
+        PATH_SESSION_COMPANION_TOKENS
+            | PATH_DEVICE_AUTHORIZATIONS
+            | PATH_SESSION_VERIFY
+            | PATH_SESSION_COMPANION
+            | PATH_DEVICE_AUTHORIZATION_TOKEN
+    ) {
+        1
+    } else {
+        MAX_ATTEMPTS
+    }
 }
 
 /// Reads one body under the deadline and MAX_RESPONSE_BYTES: a declared length over the cap is
@@ -572,18 +630,23 @@ fn retry_delay(attempt: u32, elapsed: Duration) -> Duration {
         .checked_shl(attempt.saturating_sub(1))
         .map_or(u64::MAX, |factor| RETRY_BASE_MS.saturating_mul(factor));
     let ceiling_ms = RETRY_CAP_MS.min(backoff_ms).min(remaining_ms);
-    // The monotonic clock supplies the jitter here; the shared-id-infrastructure random source
-    // is the production source and needs no extra dependency in this example.
+    // Workaround: the monotonic clock supplies this example's jitter; production draws it from
+    // the shared-id-infrastructure random source, which this file does not depend on.
     let jitter_ms = elapsed_ms.checked_rem(ceiling_ms).unwrap_or(0);
     Duration::from_millis(jitter_ms)
 }
 
 /// Decides whether another attempt starts and how long to wait first, `elapsed` into the retry
-/// budget: the larger of the jittered delay and a 429's Retry-After. None after the last
-/// attempt, once the budget is spent, or when the wait would use what is left of it: the retry
-/// must start strictly inside the budget.
-fn next_attempt(attempt: u32, elapsed: Duration, retry_after_s: Option<u32>) -> Option<Duration> {
-    if attempt >= MAX_ATTEMPTS {
+/// budget: the larger of the jittered delay and a 429's Retry-After. None after the call's last
+/// attempt (`attempts`), once the budget is spent, or when the wait would use what is left of
+/// it: the retry must start strictly inside the budget.
+fn next_attempt(
+    attempt: u32,
+    attempts: u32,
+    elapsed: Duration,
+    retry_after_s: Option<u32>,
+) -> Option<Duration> {
+    if attempt >= attempts {
         return None;
     }
     let remaining = Duration::from_millis(RETRY_BUDGET_MS).saturating_sub(elapsed);

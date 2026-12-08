@@ -4,7 +4,10 @@
 [metadata]
 category = "tests"
 layer = "test"
-description = "The root scenario program's support doubles: the fixture loader, the scripted device controller and gateway, the fixed clock and the sequence id factory, and the test core that wires them. Test code only; nothing here is compiled into the shipped library."
+description = """\
+    The root scenario program's support doubles: the fixture loader, the scripted device \
+    controller and gateway, the fixed clock and the sequence id factory, and the test core that \
+    wires them. Test code only; nothing here is compiled into the shipped library."""
 rust_type = "struct"
 
 # ============================================================
@@ -638,7 +641,7 @@ impl TestCore {
     pub fn seed_report(&self, body: Vec<u8>) -> (SeededQueue, IdempotencyKey) {
         let key = IdempotencyKey::from_bytes(self.ids.new_id());
         let row = QueuedUpload::new(self.ids.new_id(), UploadKind::StepReport, body, key, 0);
-        (SeededQueue(Arc::new(Mutex::new(Some(row)))), key)
+        (SeededQueue::holding(row), key)
     }
 
     pub fn flush_service(
@@ -652,34 +655,132 @@ impl TestCore {
     }
 }
 
-/// One eligible row shared by the flush service and its scenario.
+/// One seeded row shared by the flush service and its scenario, with the schedule the flush
+/// stored for it. A call naming another id answers NotFound and changes nothing.
 #[derive(Clone)]
-pub struct SeededQueue(Arc<Mutex<Option<QueuedUpload>>>);
+pub struct SeededQueue(Arc<Mutex<SeededRow>>);
+
+/// The seeded row and the state the flush stored for it.
+struct SeededRow {
+    /// The row, until it is sent or removed
+    upload: Option<QueuedUpload>,
+
+    /// The next-due time the last reschedule stored; None while the row is due at once
+    due_at: Option<Timestamp>,
+
+    /// Set by mark_failed: a failed row is kept and never due again
+    failed: bool,
+}
+
+impl SeededQueue {
+    /// Seeds one row that is due at once.
+    fn holding(upload: QueuedUpload) -> Self {
+        Self(Arc::new(Mutex::new(SeededRow { upload: Some(upload), due_at: None, failed: false })))
+    }
+
+    /// The next-due time the last reschedule stored, for a scenario to assert.
+    pub fn due_at(&self) -> Option<Timestamp> {
+        self.0.lock().ok().and_then(|row| row.due_at)
+    }
+
+    /// Whether the flush marked the row Failed.
+    pub fn failed(&self) -> bool {
+        self.0.lock().is_ok_and(|row| row.failed)
+    }
+
+    /// Applies `change` to the stored row only when it is the row `id` names.
+    fn update(&self, id: [u8; 16], change: impl FnOnce(&mut SeededRow))
+        -> Result<(), RepositoryError> {
+        let mut row = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
+        if row.upload.as_ref().is_none_or(|upload| upload.id() != id) {
+            return Err(RepositoryError::NotFound);
+        }
+        change(&mut row);
+        Ok(())
+    }
+}
 
 impl UploadQueueRepository for SeededQueue {
-    async fn next_due(&self, _: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
-        Ok(self.0.lock().map_err(|_| RepositoryError::Unavailable)?.clone())
+    async fn next_due(&self, now: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
+        let row = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
+        let due = !row.failed && row.due_at.is_none_or(|due_at| due_at <= now);
+        Ok(row.upload.clone().filter(|_| due))
     }
 
     async fn mark_sent(&self, id: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
-        let mut row = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
-        if row.as_ref().is_none_or(|upload| upload.id() != id) {
-            return Err(RepositoryError::NotFound);
-        }
-        *row = None;
-        Ok(())
+        self.update(id, |row| row.upload = None)
     }
 
-    async fn reschedule(&self, id: [u8; 16], attempts: u32, _: Timestamp)
+    async fn reschedule(&self, id: [u8; 16], attempts: u32, next_due_at: Timestamp)
         -> Result<(), RepositoryError> {
-        let mut row = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
-        let Some(upload) = row.take().filter(|upload| upload.id() == id) else {
-            return Err(RepositoryError::NotFound);
-        };
-        *row = Some(QueuedUpload::new(
-            upload.id(), upload.kind(), upload.body().to_vec(), *upload.idempotency_key(), attempts,
-        ));
-        Ok(())
+        self.update(id, |row| {
+            row.upload = row.upload.take().map(|upload| {
+                QueuedUpload::new(
+                    upload.id(), upload.kind(), upload.body().to_vec(),
+                    *upload.idempotency_key(), attempts,
+                )
+            });
+            row.due_at = Some(next_due_at);
+        })
+    }
+
+    async fn mark_failed(&self, id: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+        self.update(id, |row| row.failed = true)
+    }
+
+    async fn remove(&self, id: [u8; 16]) -> Result<(), RepositoryError> {
+        self.update(id, |row| row.upload = None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: u8) -> QueuedUpload {
+        let key = IdempotencyKey::from_bytes([9; 16]);
+        QueuedUpload::new([id; 16], UploadKind::StepReport, Vec::new(), key, 0)
+    }
+
+    fn ready<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_id_changes_nothing() {
+        let queue = SeededQueue::holding(row(1));
+        let later = Timestamp::from_unix_millis(5_000);
+        let other = [2; 16];
+        let refused = [
+            ready(queue.reschedule(other, 3, later)),
+            ready(queue.mark_failed(other, later)),
+            ready(queue.remove(other)),
+        ];
+        assert!(refused.iter().all(|result| matches!(result, Err(RepositoryError::NotFound))));
+        let kept = ready(queue.next_due(Timestamp::from_unix_millis(0)));
+        assert_eq!(kept.ok().flatten().map(|upload| upload.attempts()), Some(0));
+        assert_eq!(queue.due_at(), None);
+    }
+
+    #[test]
+    fn a_rescheduled_row_waits_for_its_due_time() {
+        let queue = SeededQueue::holding(row(1));
+        let due = Timestamp::from_unix_millis(5_000);
+        assert!(ready(queue.reschedule([1; 16], 1, due)).is_ok());
+        assert_eq!(queue.due_at(), Some(due));
+        let early = ready(queue.next_due(Timestamp::from_unix_millis(4_999)));
+        assert!(early.is_ok_and(|row| row.is_none()));
+        let on_time = ready(queue.next_due(due));
+        assert_eq!(on_time.ok().flatten().map(|upload| upload.attempts()), Some(1));
+        assert!(ready(queue.mark_failed([1; 16], due)).is_ok());
+        assert!(queue.failed());
+        assert!(ready(queue.next_due(due)).is_ok_and(|row| row.is_none()));
     }
 }
 """

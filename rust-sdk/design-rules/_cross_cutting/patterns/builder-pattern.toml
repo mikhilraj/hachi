@@ -213,9 +213,11 @@ impl GridSpecBuilder {
 
 backoff_policy = """
 // crates/replication/domain/src/models/value_objects/backoff_policy.rs
+use std::hash::{BuildHasher, RandomState};
+
 use crate::errors::OfflineQueueError;
 
-/// Exponential backoff for the upload flush: base, cap and jitter.
+/// Exponential backoff for the upload flush: base, cap and jitter (full jitter by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackoffPolicy {
     base_ms: u32,
@@ -231,26 +233,30 @@ impl BackoffPolicy {
         Self {
             base_ms,
             cap_ms,
-            jitter_per_mille: 250,
+            jitter_per_mille: 1_000,
             max_attempts: 8,
         }
     }
 
-    /// Returns the deterministic floor of the delay. The base doubles per attempt, up to
-    /// max_attempts, and is capped at cap_ms before applying the jitter reduction. Each
-    /// arithmetic step saturates or is checked, so a large attempt count cannot wrap.
+    /// Draws one attempt's delay. The base doubles per attempt, up to max_attempts, and is
+    /// capped at cap_ms; the delay is then drawn uniformly from the jitter band below that
+    /// ceiling, all of 0..=ceiling for the default full jitter. Each arithmetic step saturates
+    /// or is checked, so a large attempt count cannot wrap.
     pub fn delay_for(&self, attempt: u32) -> std::time::Duration {
         let shift = attempt.min(u32::from(self.max_attempts));
-        let capped = 1_u32
-            .checked_shl(shift)
-            .map_or(u32::MAX, |factor| self.base_ms.saturating_mul(factor))
-            .min(self.cap_ms);
-        let kept_per_mille = 1_000_u64.saturating_sub(u64::from(self.jitter_per_mille));
-        let floor = u64::from(capped)
-            .saturating_mul(kept_per_mille)
+        let ceiling = u64::from(
+            1_u32
+                .checked_shl(shift)
+                .map_or(u32::MAX, |factor| self.base_ms.saturating_mul(factor))
+                .min(self.cap_ms),
+        );
+        let band = ceiling
+            .saturating_mul(u64::from(self.jitter_per_mille).min(1_000))
             .checked_div(1_000)
             .unwrap_or(0);
-        std::time::Duration::from_millis(floor)
+        let draw = RandomState::new().hash_one(attempt);
+        let jitter = draw.checked_rem(band.saturating_add(1)).unwrap_or(0);
+        std::time::Duration::from_millis(ceiling.saturating_sub(jitter))
     }
 }
 
@@ -268,7 +274,7 @@ impl Default for BackoffPolicyBuilder {
         Self {
             base_ms: None,
             cap_ms: Some(crate::constants::BACKOFF_CAP_MS),
-            jitter_per_mille: Some(250),
+            jitter_per_mille: Some(1_000),
             max_attempts: Some(8),
         }
     }
@@ -306,7 +312,7 @@ impl BackoffPolicyBuilder {
     pub fn build(self) -> Result<BackoffPolicy, OfflineQueueError> {
         let base_ms = self.base_ms.ok_or(OfflineQueueError::BackoffMissingBase)?;
         let cap_ms = self.cap_ms.unwrap_or(crate::constants::BACKOFF_CAP_MS);
-        let jitter = self.jitter_per_mille.unwrap_or(250);
+        let jitter = self.jitter_per_mille.unwrap_or(1_000);
         let attempts = self.max_attempts.unwrap_or(8);
 
         if base_ms == 0 {
