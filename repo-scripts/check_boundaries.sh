@@ -4479,6 +4479,78 @@ EOF
   self_test_one_file "web/apps/portal/public/a"$'\n'"b.txt" "a tracked path with a newline stops the scan" 2 \
     "a tracked path contains a newline" <<<"text"
 
+  # C includes: repo-root angle-bracket and -I. quoted includes across all targets.
+  self_test_one_file c/tests/a.c "angle include to backend fails" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+#include <backend/crates/x.h>
+EOF
+  self_test_one_file c/tests/a.c "preprocessor-indented angle include to backend fails" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+# include <backend/crates/x.h>
+EOF
+  self_test_one_file c/tests/a.c "angle include to desktop fails" 1 \
+    "include edge c-lib -> desktop" <<'EOF'
+#include <desktop/crates/y.h>
+EOF
+  self_test_one_file c/tests/a.c "angle include to graphics fails" 1 \
+    "include edge c-lib -> graphics" <<'EOF'
+#include <graphics/shaders/g.h>
+EOF
+  self_test_one_file c/tests/a.c "angle include to web fails" 1 \
+    "include edge c-lib -> react-web" <<'EOF'
+#include <web/apps/web/src/w.h>
+EOF
+  self_test_one_file c/tests/a.c "angle include to ios/swift-sdk fails" 1 \
+    "include edge c-lib -> swift-sdk" <<'EOF'
+#include <ios/swift-sdk/Sources/s.h>
+EOF
+  self_test_one_file c/tests/a.c "angle include to macos/macos-app fails" 1 \
+    "include edge c-lib -> macos-app" <<'EOF'
+#include <macos/macos-app/Sources/m.h>
+EOF
+  self_test_one_file c/tests/a.c "angle include under config root resolves under no registry root" 1 \
+    "resolves under no registry root" <<'EOF'
+#include <.code-generation-config/config/cfg.h>
+EOF
+  self_test_one_file c/tests/a.c "quoted repo-root include to backend fails" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+#include "backend/crates/x.h"
+EOF
+  self_test_one_file c/tests/a.c "quoted repo-root include with angle comment still checks quote target" 1 \
+    "include edge c-lib -> desktop" <<'EOF'
+#include "desktop/crates/y.h" // <stdio.h>
+EOF
+  self_test_one_file c/tests/a.c "angle traversal include to backend fails" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+#include <foo/../../../backend/crates/x.h>
+EOF
+  self_test_one_file c/tests/a.c "relative include to backend fails" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+#include "../../backend/crates/x.h"
+EOF
+  self_test_one_file c/tests/a.c "angle include to permitted sdk passes" 0 \
+    "check-boundaries: OK" <<'EOF'
+#include <sdk/include/y.h>
+EOF
+  self_test_one_file c/tests/a.c "quoted repo-root include to permitted sdk passes" 0 \
+    "check-boundaries: OK" <<'EOF'
+#include "sdk/include/y.h"
+EOF
+  self_test_one_file c/tests/a.c "system and own C includes pass" 0 \
+    "check-boundaries: OK" <<'EOF'
+#include <stdio.h>
+#include <sys/stat.h>
+#include <c/include/core.h>
+#include "helper.h"
+EOF
+  self_test_new_case c-include-local-shadow
+  self_test_add_file c/tests/backend/crates/x.h <<<'/* local shadow */'
+  self_test_add_file c/tests/a.c <<'EOF'
+#include "backend/crates/x.h"
+EOF
+  self_test_seal
+  self_test_run "quoted include prefers existing local header over repo root" 0 "check-boundaries: OK"
+
   self_test_lexer_cases
 
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
@@ -7731,23 +7803,82 @@ done < "$TMP/gradle_projects"
 
 # ------------------------------------------------------------- C includes ----
 # Every tracked C source and header; the loop is empty only when the repo has none.
+is_repo_root_include() {
+  local rel="$1"
+  case "$rel" in
+    sdk/*|backend/*|contracts/*|android/*|c/*|workers/*|graphics/*|desktop/*|web/*|ios/*|macos/*|scripts/*|.code-generation-config/*)
+      return 0
+      ;;
+  esac
+  [ -n "$(target_for_path "$rel")" ]
+}
+
+re_c_angle='^[[:space:]]*#[[:space:]]*include[[:space:]]*<([^>]+)>'
+re_c_quote='^[[:space:]]*#[[:space:]]*include[[:space:]]*"([^"]+)"'
 while IFS= read -r file; do
   src_target="$(target_for_path "$file")"
   file_dir="$(dirname "$file")"
   while IFS=: read -r lineno line; do
     [ -n "$lineno" ] || continue
-    inc="$(printf '%s\n' "$line" |
-      sed -nE 's/.*#[[:space:]]*include[[:space:]]*[<"]([^>"]+)[>"].*/\1/p')"
+    delim=""
+    inc=""
+    if [[ "$line" =~ $re_c_angle ]]; then
+      delim="<"
+      inc="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ $re_c_quote ]]; then
+      delim='"'
+      inc="${BASH_REMATCH[1]}"
+    fi
     [ -n "$inc" ] || continue
-    case "$line" in
-      *'#include'*'<'*)
-        case "$inc" in
-          ../*|sdk/*|backend/*|contracts/*|android/*|c/*|workers/*|scripts/*) ;;
-          *) continue ;;
-        esac
+    resolved=""
+    case "$inc" in
+      /*)
+        resolved="$(normalize_path "$inc")"
+        ;;
+      ..|../*|.|./*)
+        resolved="$(normalize_path "$ROOT_ABS/$file_dir/$inc")"
+        ;;
+      *)
+        root_resolved="$(normalize_path "$ROOT_ABS/$inc")"
+        if [ "$delim" = "<" ]; then
+          case "$root_resolved" in
+            "$ROOT_ABS"/*)
+              root_rel="${root_resolved#"$ROOT_ABS"/}"
+              if is_repo_root_include "$root_rel"; then
+                resolved="$root_resolved"
+              fi
+              ;;
+            *)
+              case "$inc" in
+                *../*)
+                  resolved="$(normalize_path "$ROOT_ABS/$file_dir/$inc")"
+                  ;;
+              esac
+              ;;
+          esac
+          [ -n "$resolved" ] || continue
+        else
+          local_resolved="$(normalize_path "$ROOT_ABS/$file_dir/$inc")"
+          if [ -e "$local_resolved" ]; then
+            resolved="$local_resolved"
+          else
+            case "$root_resolved" in
+              "$ROOT_ABS"/*)
+                root_rel="${root_resolved#"$ROOT_ABS"/}"
+                if is_repo_root_include "$root_rel"; then
+                  resolved="$root_resolved"
+                else
+                  resolved="$local_resolved"
+                fi
+                ;;
+              *)
+                resolved="$local_resolved"
+                ;;
+            esac
+          fi
+        fi
         ;;
     esac
-    resolved="$(normalize_path "$ROOT_ABS/$file_dir/$inc")"
     case "$resolved" in
       "$ROOT_ABS"/*) rel="${resolved#"$ROOT_ABS"/}" ;;
       *) continue ;;
