@@ -207,7 +207,7 @@ description = "A bounded local read over _core_export_redacted_logs(handle, &mut
 name = "unbound_operations"
 visibility = "pub"
 signature = "list_holds, cancel_hold, get_profile and update_profile"
-description = "Unbound until the SDK exports an operation that performs them: each answers CAPABILITY_UNSUPPORTED and calls nothing"
+description = "Unbound until the SDK exports an operation that performs them: each answers CAPABILITY_UNSUPPORTED, or SHUT_DOWN once shutdown closed admission (as every bound operation and FakeCore do), and calls nothing"
 
 [[methods.common]]
 name = "shutdown"
@@ -236,8 +236,9 @@ never construct it. Tests drive a HandleAbi table or tests/support/FakeCore, nev
 # ============================================================
 # IMPORTS
 # ============================================================
-# adapter.rs names the C ABI, shared_json_infrastructure, the Tauri runtime handle and its own module types. It
-# never names tauri's app or window types, an OS crate, a TLS crate or a network client.
+# adapter.rs names the C ABI, shared_json_infrastructure, the Tauri runtime handle and its own
+# module types. It never names tauri's app or window types, an OS crate, a TLS crate or a network
+# client.
 [imports]
 std = [
     "std::panic::{AssertUnwindSafe, catch_unwind}",
@@ -484,8 +485,9 @@ const FFI_DECISION_APPROVED: &str = "approved";
 const FFI_DECISION_DENIED: &str = "denied";
 
 /// The registry code a declared operation answers while no SDK operation backs it in the linked
-/// core: place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today. A
-/// product binds one by replacing its refusal with the verb that performs the operation.
+/// core: place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today
+/// (SHUT_DOWN after shutdown). A product binds one by replacing its refusal with the verb that
+/// performs the operation.
 const UNBOUND_OPERATION_CODE: &str = "CAPABILITY_UNSUPPORTED";
 
 /// Private FFI wire records serialized via shared_json_infrastructure so shell_domain inputs stay
@@ -512,10 +514,15 @@ fn str_view(bytes: &[u8]) -> {c_prefix}_str_t {
     }
 }
 
-/// Refuses a declared operation the linked core exports no verb for; no C ABI call is made and
-/// nothing is queued.
-fn unbound<T: Send + 'static>() -> BoxFuture<'static, Result<T, CoreError>> {
-    Box::pin(async { Err(CoreError::internal(UNBOUND_OPERATION_CODE)) })
+/// Refuses a declared operation the linked core exports no verb for: SHUT_DOWN once shutdown has
+/// closed `pending`'s admission, as every bound operation answers, and CAPABILITY_UNSUPPORTED
+/// before it; no C ABI call is made and nothing is queued.
+fn unbound<T: Send + 'static>(pending: &PendingMap) -> BoxFuture<'static, Result<T, CoreError>> {
+    let pending = pending.clone();
+    Box::pin(async move {
+        pending.check_admission()?;
+        Err(CoreError::internal(UNBOUND_OPERATION_CODE))
+    })
 }
 
 /*
@@ -531,7 +538,8 @@ Responsibilities:
 - Call _new, _set_callbacks, _shutdown and _free in the contract's order
 - Map every C status to one CoreError arm on the same thread
 - Resolve one pending completion per correlation id
-- Refuse a declared operation no SDK verb backs with CAPABILITY_UNSUPPORTED, calling nothing
+- Refuse a declared operation no SDK verb backs with CAPABILITY_UNSUPPORTED, calling nothing, and
+  with SHUT_DOWN once shutdown closed admission, like every other operation
 
 Collaborators:
 - CoreHandle, which owns the pointer and runs _shutdown then _free in Drop
@@ -1023,7 +1031,8 @@ impl CabiCore {
     `call` never runs. It runs `call` with a fresh out buffer, decodes the bytes with `decode` when
     the status is OK and the pointer is non-null, and releases the buffer with _buf_free on the
     same thread, even when the decode fails. A failure status is mapped with the thread-local
-    detail before anything else runs.
+    detail before anything else runs, _buf_free included, so the cleanup can never clear the
+    registry code and field the failure carries.
 
     Returns: the decoded value, or the mapped CoreError (INTERNAL for an OK status with no bytes,
     SHUT_DOWN once admission is closed).
@@ -1052,24 +1061,21 @@ impl CabiCore {
                 len: 0,
             };
             let status = call(&mut out);
-            let decoded = if status == {C_PREFIX}_STATUS_OK && !out.ptr.is_null() {
+            let result = if status != {C_PREFIX}_STATUS_OK {
+                // The thread-local detail is read before _buf_free, the next ABI call on this
+                // thread, so the cleanup can never clear the failure's registry code and field.
+                Self::map_status(status).and(Err(CoreError::internal("INTERNAL")))
+            } else if out.ptr.is_null() {
+                Err(CoreError::internal("INTERNAL"))
+            } else {
                 // SAFETY: out.ptr was verified non-null and written by the library; the slice is
                 // valid until _buf_free.
                 let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
-                Some(decode(bytes))
-            } else {
-                None
+                decode(bytes)
             };
             // SAFETY: out came from the library and is released exactly once, zeroing first.
             unsafe { {c_prefix}_buf_free(&mut out) };
-            match (status, decoded) {
-                ({C_PREFIX}_STATUS_OK, Some(result)) => result,
-                ({C_PREFIX}_STATUS_OK, None) => Err(CoreError::internal("INTERNAL")),
-                (status, _) => {
-                    Self::map_status(status)?;
-                    Err(CoreError::internal("INTERNAL"))
-                }
-            }
+            result
         })
         .map_err(|_| CoreError::unavailable())?
         .await
@@ -1433,7 +1439,7 @@ impl CorePort for CabiCore {
         &self,
         _input: HoldListInput,
     ) -> BoxFuture<'_, Result<HoldListOutcome, CoreError>> {
-        unbound()
+        unbound(&self.pending)
     }
 
     /// Unbound: no SDK operation places a hold (create_task takes a loan kind, never a hold), so it
@@ -1442,7 +1448,7 @@ impl CorePort for CabiCore {
         &self,
         _input: PlaceHoldInput,
     ) -> BoxFuture<'_, Result<PlaceHoldOutcome, CoreError>> {
-        unbound()
+        unbound(&self.pending)
     }
 
     /// Unbound: no SDK operation cancels a hold, so it answers CAPABILITY_UNSUPPORTED.
@@ -1450,7 +1456,7 @@ impl CorePort for CabiCore {
         &self,
         _input: CancelHoldInput,
     ) -> BoxFuture<'_, Result<CancelHoldOutcome, CoreError>> {
-        unbound()
+        unbound(&self.pending)
     }
 
     /*
@@ -1495,12 +1501,12 @@ impl CorePort for CabiCore {
     /// Unbound: no SDK operation takes a fine payment (create_task takes a loan kind, never a
     /// payment), so it answers CAPABILITY_UNSUPPORTED and queues nothing.
     fn pay_fine(&self, _input: PayFineInput) -> BoxFuture<'_, Result<PayFineOutcome, CoreError>> {
-        unbound()
+        unbound(&self.pending)
     }
 
     /// Unbound: the SDK exports no profile record, so it answers CAPABILITY_UNSUPPORTED.
     fn get_profile(&self) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
-        unbound()
+        unbound(&self.pending)
     }
 
     /// Unbound: the SDK exports no profile update, so it answers CAPABILITY_UNSUPPORTED.
@@ -1508,7 +1514,7 @@ impl CorePort for CabiCore {
         &self,
         _input: UpdateProfileInput,
     ) -> BoxFuture<'_, Result<ProfileOutcome, CoreError>> {
-        unbound()
+        unbound(&self.pending)
     }
 
     /*

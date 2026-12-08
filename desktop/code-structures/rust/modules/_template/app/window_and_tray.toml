@@ -12,7 +12,9 @@ category = "window_and_tray"
 layer = "app"
 description = """
 The window and tray surface. It builds the one main window from Tauri.toml and the one
-application menu and tray icon and menu, hides the window on CloseRequested instead of exiting,
+application menu and tray icon and menu (the four tray items become the main window's application
+menu when the session has no tray host), hides the window on CloseRequested instead of exiting
+(minimizing it when there is no tray icon),
 focuses and raises the existing window on a second launch, and applies the four tray labels the UI
 sends through set_tray_labels. It builds no notification payload, makes no core call and
 never evaluates JavaScript in the webview.
@@ -44,7 +46,7 @@ private_after_public = false
 visibility = "pub"
 file = "src-tauri/src/app/window.rs and src-tauri/src/app/tray.rs"
 name_pattern = "TauriTrayAdapter"
-companion = "TauriTrayAdapter (impl TrayPort), window::build(), show_and_focus(), hide(), tray::build() and set_labels() (TrayLabels lives in shell-domain)"
+companion = "TauriTrayAdapter (impl TrayPort), window::build(), show_and_focus(), hide(), attach_menu(), tray::build() and set_labels() (TrayLabels lives in shell-domain)"
 mutability = "immutable"
 config = "src-tauri/Tauri.toml [[app.windows]] and [app.trayIcon]"
 capability = "src-tauri/capabilities/default.json"
@@ -82,7 +84,19 @@ constructor_returns = "Self"
 name = "build"
 visibility = "pub"
 signature = "pub fn build(app: &AppHandle) -> Result<WebviewWindow, PlatformError>"
-description = "Looks up the one Tauri.toml-created main window by MAIN_WINDOW_LABEL and attaches the CloseRequested hide handler (never creates a duplicate window)"
+description = "Looks up the one Tauri.toml-created main window by MAIN_WINDOW_LABEL and attaches the CloseRequested handler, which puts the window away through hide() (never creates a duplicate window)"
+
+[[methods.common]]
+name = "hide"
+visibility = "pub"
+signature = "pub fn hide(app: &AppHandle, window: &WebviewWindow)"
+description = "Puts the window away: hides it to the tray icon, or minimizes it when the session has no tray icon, so the window manager can always restore it; CloseRequested, the Hide item and an implicit exit request call it"
+
+[[methods.common]]
+name = "attach_menu"
+visibility = "pub"
+signature = "pub fn attach_menu(app: &AppHandle, menu: Menu) -> Result<(), PlatformError>"
+description = "Installs the four-item menu as the main window's application menu when the session has no tray icon; tray::build and set_labels call it"
 
 [[methods.common]]
 name = "show_and_focus"
@@ -99,14 +113,14 @@ description = "Looks up the main window by MAIN_WINDOW_LABEL and runs show_and_f
 [[methods.common]]
 name = "build"
 visibility = "pub"
-signature = "pub fn build(app: &AppHandle) -> Result<TrayIcon, PlatformError>"
-description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attaches the four-item menu from TrayLabels, registers on_menu_event and registers the primary click through shared_tauri_presentation::on_tray_primary_click(&tray, focus_main_window) (never creates a duplicate tray)"
+signature = "pub fn build(app: &AppHandle) -> Result<Option<TrayIcon>, PlatformError>"
+description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attaches the four-item menu from TrayLabels, registers on_menu_event and registers the primary click through shared_tauri_presentation::on_tray_primary_click(&tray, focus_main_window) (never creates a duplicate tray); when setup removed the icon because the session has no tray host, it installs the same four items as the main window's application menu and returns None"
 
 [[methods.common]]
 name = "set_labels"
 visibility = "pub"
-signature = "pub fn set_labels(app: &AppHandle, tray: &TrayIcon, labels: &TrayLabels) -> Result<(), TrayError>"
-description = "Validates four non-empty labels of at most MAX_TRAY_LABEL_LEN chars, builds every menu item first and installs the new menu as the last fallible step (the constant tooltip is set once by build(), never here), and emits TrayLabelsApplied; returns TrayError (mapped via ShellError -> IpcError in commands/error.rs)"
+signature = "pub fn set_labels(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError>"
+description = "Validates four non-empty labels of at most MAX_TRAY_LABEL_LEN chars, builds every menu item first and installs the new menu on the tray icon, or on the main window without a tray host, as the last fallible step (the constant tooltip is set once by build(), never here), and emits TrayLabelsApplied; returns TrayError (mapped via ShellError -> IpcError in commands/error.rs)"
 
 [[methods.common]]
 name = "TauriTrayAdapter::new"
@@ -120,15 +134,18 @@ description = "Constructs the composition-root adapter implementing shell_domain
 [dependency_injection]
 style = "the Tauri AppHandle is passed in; the window and tray are built once from the setup hook"
 note = """
-window::build() and tray::build() take &AppHandle from composition_root::setup; no window or tray is built
-in a command or a test. The tray labels come from the UI through the set_tray_labels command
+window::build() and tray::build() take &AppHandle from composition_root::setup; no window or tray is
+built in a command or a test. setup removes the Tauri.toml tray icon first when
+platform::notifications::tray_host_present reports no tray host, and tray::build then installs the
+four items as the main window's application menu. The tray labels come from the UI through the set_tray_labels command
 and are stored in the TrayLabels value; the shell owns no i18n catalog.
 """
 
 # ============================================================
 # IMPORTS
 # ============================================================
-# app/ names tauri only through shared_tauri_presentation; OS errors come from shared_platform_domain and tray ports from shell_domain (S-66).
+# app/ names tauri only through shared_tauri_presentation; OS errors come from
+# shared_platform_domain and tray ports from shell_domain (S-66).
 [imports]
 std = [
     "std::sync::{Arc, Mutex}",
@@ -181,9 +198,10 @@ must_read = [
 output_example = '''
 // src-tauri/src/app/tray.rs and src-tauri/src/app/window.rs (excerpt)
 //
-// One window, one tray, hide on close. The four labels are the only strings the shell takes from
-// the UI; the defaults are English constants and the UI replaces them on mount and on locale
-// change.
+// One window, one tray, hide on close; a session without a tray host carries the four tray items
+// in the main window's application menu and minimizes instead of hiding. The four labels are the
+// only strings the shell takes from the UI; the defaults are English constants and the UI replaces
+// them on mount and on locale change.
 
 use std::sync::{Arc, Mutex};
 
@@ -208,8 +226,9 @@ impl TauriTrayAdapter {
 
 impl TrayPort for TauriTrayAdapter {
     /// Validates all four labels synchronously, then clones AppHandle and TrayLabels and
-    /// dispatches the tray lookup and the one set_labels call onto Tauri's main thread so the tray
-    /// menu is never mutated from a Tokio async command worker.
+    /// dispatches the one set_labels call onto Tauri's main thread so the tray menu (or, without a
+    /// tray host, the window's application menu) is never mutated from a Tokio async command
+    /// worker.
     fn set_labels(&self, labels: &TrayLabels) -> Result<(), TrayError> {
         validate_labels(labels)?;
         let app = self
@@ -221,12 +240,9 @@ impl TrayPort for TauriTrayAdapter {
         let main_app = app.clone();
         let owned_labels = labels.clone();
         app.run_on_main_thread(move || {
-            let Some(tray) = main_app.tray_by_id(TRAY_ID) else {
-                return;
-            };
             // The command has already returned: set_labels applies the menu and emits
             // TrayLabelsApplied once, and a menu failure here only skips that event.
-            let _ = set_labels(&main_app, &tray, &owned_labels);
+            let _ = set_labels(&main_app, &owned_labels);
         })
         .map_err(|_| TrayError::Unavailable)
     }
@@ -240,7 +256,8 @@ on mount and on every locale change. The item ids never change; only the labels 
 Responsibilities:
 - Carry the Show, Hide, Settings and Quit labels as one value
 - Be validated once, at the command boundary
-- Be applied to the tray menu by set_labels; the tooltip stays the constant {display_name}
+- Be applied by set_labels to the tray menu, or to the main window's application menu when the
+  session has no tray host; the tooltip stays the constant {display_name}
 
 Collaborators:
 - commands::settings::set_tray_labels, the only setter
@@ -262,7 +279,8 @@ change, not per event.
 
 Platform Support:
 - Windows 11 22H2+: the tray menu is keyboard reachable and the title is the window's name
-- Linux x64: the desktop's StatusNotifier host; a session without one keeps the window
+- Linux x64: the desktop's StatusNotifier host; a session without one carries the same four items
+  in the main window's application menu
 - macOS later: the menu bar replaces the tray; the same labels and item ids
 
 Accessibility:
@@ -273,7 +291,7 @@ Accessibility:
 
 Examples:
 let labels = TrayLabels::new();
-set_labels(app, &tray, &labels)?;
+set_labels(app, &labels)?;
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -315,7 +333,8 @@ pub const TRAY_ITEM_QUIT: &str = "tray-quit";
 /*
 Purpose: build() retrieves the one main window already created from src-tauri/Tauri.toml
 ([[app.windows]] label = "main", title = "{display_name}", resizable with minWidth/minHeight) and
-attaches the CloseRequested hide handler. It never calls WebviewWindowBuilder::build() a second
+attaches the CloseRequested handler, which puts the window away through hide(): to the tray, or
+minimized when the session has no tray icon. It never calls WebviewWindowBuilder::build() a second
 time, avoiding label collision. A second window is a new ledger decision, not a local addition.
 
 Side Effects: Attaches the CloseRequested handler to the config-created main window.
@@ -332,8 +351,9 @@ pub fn build(app: &AppHandle) -> Result<WebviewWindow, PlatformError> {
     let window = app
         .get_webview_window(MAIN_WINDOW_LABEL)
         .ok_or(PlatformError::Internal)?;
+    let close_app = app.clone();
     let close_window = window.clone();
-    window.on_window_event(move |event| on_close_requested(&close_window, event));
+    window.on_window_event(move |event| on_close_requested(&close_app, &close_window, event));
     Ok(window)
 }
 
@@ -353,23 +373,43 @@ pub fn focus_main_window(app: &AppHandle) {
     }
 }
 
-/// Hides the window to the tray; Quit is the only exit path.
-pub fn hide(window: &WebviewWindow) {
-    let _ = window.hide();
+/// Puts the window away: hidden to the tray icon, or minimized when the session has no tray icon,
+/// so the window manager can always restore it and its application menu still reaches Quit, the
+/// only exit path.
+pub fn hide(app: &AppHandle, window: &WebviewWindow) {
+    let _ = if app.tray_by_id(TRAY_ID).is_some() {
+        window.hide()
+    } else {
+        window.minimize()
+    };
 }
 
-/// CloseRequested hides the window and prevents the close; the process stays in the tray.
-fn on_close_requested(window: &WebviewWindow, event: &WindowEvent) {
+/// Installs `menu` as the main window's application menu; tray::build and set_labels call it when
+/// the session has no tray icon, so the four tray actions stay reachable.
+pub fn attach_menu(app: &AppHandle, menu: Menu) -> Result<(), PlatformError> {
+    let window = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .ok_or(PlatformError::Internal)?;
+    window
+        .set_menu(menu)
+        .map(|_| ())
+        .map_err(|_| PlatformError::Internal)
+}
+
+/// CloseRequested prevents the close and puts the window away through hide(); the process stays
+/// running, in the tray or as a minimized window.
+fn on_close_requested(app: &AppHandle, window: &WebviewWindow, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event {
         api.prevent_close();
-        let _ = window.hide();
+        hide(app, window);
     }
 }
 
-/// Builds the four-item tray menu from `labels` and installs it. Installing the menu is the one and
+/// Builds the four-item tray menu from `labels` and installs it on the tray icon, or as the main
+/// window's application menu when the session has no tray icon. Installing the menu is the one and
 /// last fallible mutation: every item is built first, so a failure leaves the previous menu and
 /// labels in place.
-fn apply_menu(app: &AppHandle, tray: &TrayIcon, labels: &TrayLabels) -> Result<(), TrayError> {
+fn apply_menu(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError> {
     let menu = Menu::with_items(
         app,
         &[
@@ -390,8 +430,12 @@ fn apply_menu(app: &AppHandle, tray: &TrayIcon, labels: &TrayLabels) -> Result<(
         ],
     )
     .map_err(|_| TrayError::Unavailable)?;
-    tray.set_menu(Some(menu))
-        .map_err(|_| TrayError::Unavailable)
+    match app.tray_by_id(TRAY_ID) {
+        Some(tray) => tray
+            .set_menu(Some(menu))
+            .map_err(|_| TrayError::Unavailable),
+        None => attach_menu(app, menu).map_err(|_| TrayError::Unavailable),
+    }
 }
 
 /*
@@ -401,27 +445,33 @@ tooltip once, attaches the four-item menu using TrayLabels defaults, registers t
 menu-event handler on AppHandle and registers the
 primary click (a left-button release on the icon) through
 shared_tauri_presentation::on_tray_primary_click, which restores the main window with
-focus_main_window. It never builds a duplicate TrayIconBuilder with TRAY_ID.
+focus_main_window. It never builds a duplicate TrayIconBuilder with TRAY_ID. When the session has
+no tray host, setup has removed the icon first: build() then installs the same four items as the
+main window's application menu, so Show, Hide, Settings and Quit stay reachable, and returns None.
 
 Side Effects: Sets the tooltip and attaches the four-item menu, the menu-event listener and the
-primary-click handler to the config-created tray icon.
+primary-click handler to the config-created tray icon, or attaches the menu to the main window.
 
-Error Handling: A missing config-created tray, a tooltip failure or a menu failure maps to
-PlatformError::Internal; the process exits at startup.
+Error Handling: A tooltip failure or a menu failure maps to PlatformError::Internal; the process
+exits at startup. A missing tray icon is the application-menu fallback, never a startup error.
 
-Accessibility: Every item has a keyboard path through the tray menu on Windows; the label is its
-screen-reader name. The menu follows the system theme and high contrast.
+Accessibility: Every item has a keyboard path through the tray menu on Windows and through the
+window's menu bar in the fallback; the label is its screen-reader name. The menu follows the
+system theme and high contrast.
 */
-pub fn build(app: &AppHandle) -> Result<TrayIcon, PlatformError> {
-    let tray = app.tray_by_id(TRAY_ID).ok_or(PlatformError::Internal)?;
+pub fn build(app: &AppHandle) -> Result<Option<TrayIcon>, PlatformError> {
+    let labels = TrayLabels::new();
+    app.on_menu_event(on_menu_event);
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        apply_menu(app, &labels).map_err(|_| PlatformError::Internal)?;
+        return Ok(None);
+    };
     // The tooltip is the constant app name: it is set once here, never on a label change.
     tray.set_tooltip(Some("{display_name}"))
         .map_err(|_| PlatformError::Internal)?;
-    let labels = TrayLabels::new();
-    apply_menu(app, &tray, &labels).map_err(|_| PlatformError::Internal)?;
-    app.on_menu_event(on_menu_event);
+    apply_menu(app, &labels).map_err(|_| PlatformError::Internal)?;
     on_tray_primary_click(&tray, focus_main_window);
-    Ok(tray)
+    Ok(Some(tray))
 }
 
 /// Validates all four tray labels synchronously and returns the offending field name on error.
@@ -443,13 +493,14 @@ fn validate_labels(labels: &TrayLabels) -> Result<(), TrayError> {
 
 /*
 Purpose: set_labels() is the only setter of the four tray labels. It validates each string, builds
-the four-item tray menu and installs it as its last fallible step, and emits
-Event::TrayLabelsApplied on EVENT_NAME. A rejected label or a failed build or install leaves the
-previous labels in place; the tooltip is the constant app name build() set and never changes.
+the four-item tray menu and installs it on the tray icon (or, without a tray host, as the main
+window's application menu) as its last fallible step, and emits Event::TrayLabelsApplied on
+EVENT_NAME. A rejected label or a failed build or install leaves the previous labels in place; the
+tooltip is the constant app name build() set and never changes.
 
 Parameters:
-- `app: &AppHandle`: the Tauri application handle used to build MenuItems and emit TrayLabelsApplied
-- `tray: &TrayIcon`: the one tray icon configured at startup
+- `app: &AppHandle`: the Tauri application handle used to find the tray icon or the main window,
+  build MenuItems and emit TrayLabelsApplied
 - `labels: &TrayLabels`: the four non-empty strings the UI sent
 
 Returns: Ok(()) when all four were applied; Err(TrayError) otherwise (shell-presentation maps
@@ -458,28 +509,28 @@ TrayError -> IpcError).
 Side Effects: Rebuilds the tray menu once and emits one TrayLabelsApplied event.
 
 Thread Safety: Must run on the main thread; TauriTrayAdapter::set_labels validates synchronously
-and dispatches the tray lookup and this one call onto the main thread via
+and dispatches this one call, the tray lookup included, onto the main thread via
 AppHandle::run_on_main_thread, so the menu is applied and TrayLabelsApplied emitted in one place.
 
 Error Handling: A validation failure maps to TrayError::InvalidLabel; a missing item or a menu
 rebuild failure maps to
 TrayError::Unavailable; the previous labels stay.
 */
-pub fn set_labels(app: &AppHandle, tray: &TrayIcon, labels: &TrayLabels) -> Result<(), TrayError> {
+pub fn set_labels(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError> {
     validate_labels(labels)?;
-    apply_menu(app, tray, labels)?;
+    apply_menu(app, labels)?;
     let _ = app.emit(EVENT_NAME, Event::TrayLabelsApplied.envelope());
     Ok(())
 }
 
-/// A tray or menu item runs its action; Show and Settings focus the main window and Quit triggers
-/// shutdown.
+/// A tray or application-menu item runs its action; Show and Settings focus the main window, Hide
+/// puts it away through hide() and Quit triggers shutdown.
 fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     match event.id().as_ref() {
         TRAY_ITEM_SHOW | TRAY_ITEM_SETTINGS => focus_main_window(app),
         TRAY_ITEM_HIDE => {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-                hide(&window);
+                hide(app, &window);
             }
         }
         TRAY_ITEM_QUIT => app.exit(0),
@@ -494,7 +545,8 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 [quick_check]
 check = """
 - Is there exactly one main window and one tray, both built in the setup hook?
-- Does CloseRequested hide the window and prevent the close?
+- Does CloseRequested prevent the close and hide the window, or minimize it when the session has no tray icon?
+- Without a tray host, does the main window's application menu carry the same four items, so Show and Quit stay reachable?
 - Is Quit the only exit path, and does it run the composition root's shutdown order?
 - Are the four labels set only through set_tray_labels, with English defaults?
 - Does a second launch focus the existing window, never build one?

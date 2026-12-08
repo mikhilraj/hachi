@@ -31,8 +31,9 @@ PendingMap::close_admission refuses later verbs and local reads before the C ABI
 admitted ones to register or leave the C ABI, and PendingMap::close resolves every outstanding
 waiter with SHUT_DOWN. The
 composition root maps CoreEvent to ipc::events::Event on ipc::events::EVENT_NAME. The task also
-hands log lines to LogSink and, after close, flushes it once behind the last accepted line; close
-reports the DrainOutcome.
+hands log lines to LogSink and, after close, waits until the EventSink has received every mapped
+event, a batch a dispatch worker still emits included, and flushes LogSink once behind the last
+accepted line; close reports the DrainOutcome.
 """
 rust_type = "struct"
 
@@ -132,7 +133,7 @@ description = "Queues one copied on_log line for the pump task, which hands it t
 name = "close"
 visibility = "pub(super)"
 signature = "pub(super) fn close(&self) -> DrainOutcome"
-description = "Closes admission to the queues, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT for it to hand on what is queued and flush the LogSink; returns Drained or DeadlineExpired instead of discarding the wait, and a second call waits no longer"
+description = "Closes admission to the queues, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT for it to hand on what is queued, for the EventSink to receive every mapped event (a batch a dispatch worker still emits included) and for the LogSink flush; returns Drained or DeadlineExpired instead of discarding the wait, and a second call waits no longer"
 
 [[methods.common]]
 name = "run"
@@ -163,6 +164,12 @@ name = "begin_read"
 visibility = "pub"
 signature = "PendingMap::begin_read(&self) -> Result<ReadGuard, CoreError>"
 description = "Admits one bounded local read before it reaches the C ABI; the ReadGuard lives across the blocking call, so close_admission() waits for the read to leave the C ABI, and once close_admission() has run it answers SHUT_DOWN and the read makes no C call"
+
+[[methods.common]]
+name = "check_admission"
+visibility = "pub"
+signature = "PendingMap::check_admission(&self) -> Result<(), CoreError>"
+description = "Answers SHUT_DOWN once close_admission() has run; an unbound operation, which makes no C ABI call, checks it so it refuses after shutdown exactly like a bound one"
 
 [[methods.common]]
 name = "close_admission"
@@ -200,8 +207,8 @@ tauri runtime is needed.
 # ============================================================
 # IMPORTS
 # ============================================================
-# events.rs names the pump, the ports and shared_tauri_infrastructure's runtime and channel primitives. It never
-# names a tauri app or window type and never emits an untyped event.
+# events.rs names the pump, the ports and shared_tauri_infrastructure's runtime and channel
+# primitives. It never names a tauri app or window type and never emits an untyped event.
 [imports]
 std = [
     "std::collections::{HashMap, HashSet, VecDeque}",
@@ -285,9 +292,10 @@ pub const EVENT_QUEUE_CAPACITY: usize = 256;
 /// the file I/O and a full queue drops the incoming line.
 pub const LOG_QUEUE_CAPACITY: usize = 256;
 
-/// The longest close() waits for the pump task to hand on what is queued, so shutdown flushes a
-/// complete log without hanging on a stalled sink; PendingMap::close_admission() waits as long at
-/// most for the dispatches and local reads still inside the C ABI.
+/// The longest close() waits for the pump task to hand on what is queued and for the EventSink to
+/// receive it, so shutdown flushes a complete log without hanging on a stalled sink;
+/// PendingMap::close_admission() waits as long at most for the dispatches and local reads still
+/// inside the C ABI.
 const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounded history of recently completed/cancelled correlation ids so duplicate completions are
@@ -310,12 +318,16 @@ const SHUT_DOWN_CODE: &str = "SHUT_DOWN";
 /// resolves it or the last dispatch ends without it. Duplicate completions for already completed
 /// or timed-out ids are rejected. The returned Registration removes its waiter when the verb's
 /// future ends or is dropped. The map also counts the progress records and notices the pump holds
-/// against EVENT_QUEUE_CAPACITY until they leave. At shutdown close_admission() refuses every
-/// later dispatch and local read before it reaches the C ABI and waits for the admitted ones to
-/// register or leave the C ABI, and close() resolves every outstanding waiter with SHUT_DOWN.
+/// against EVENT_QUEUE_CAPACITY until the EventSink has received them, the ones a thread is still
+/// emitting included. At shutdown close_admission() refuses every later dispatch and local read
+/// before it reaches the C ABI and waits for the admitted ones to register or leave the C ABI, and
+/// close() resolves every outstanding waiter with SHUT_DOWN.
 #[derive(Clone)]
 pub struct PendingMap {
     inner: Arc<Mutex<PendingState>>,
+
+    /// Signalled when the last dispatch or local read ends and when an emitting thread finishes,
+    /// for close_admission() and the pump's final delivery wait.
     idle: Arc<Condvar>,
     sink: Arc<dyn EventSink>,
 }
@@ -353,9 +365,12 @@ struct PendingState {
     /// The admitted local reads still inside the C ABI; close_admission() waits for them too.
     reading: usize,
 
-    /// The progress records and notices admitted by EventPump::submit that have not left through
-    /// the EventSink, queued in the pump or held in `outbound`; at most EVENT_QUEUE_CAPACITY.
+    /// The progress records and notices admitted by EventPump::submit that the EventSink has not
+    /// received: queued in the pump, held in `outbound` or in a batch a thread is still emitting;
+    /// at most EVENT_QUEUE_CAPACITY.
     ui_held: usize,
+
+    /// Set while one thread emits a taken batch outside the lock.
     emitting: bool,
     admission_closed: bool,
     closed: bool,
@@ -419,21 +434,23 @@ impl PendingState {
         }
     }
 
-    /// Takes the ready events at the front of the order, stopping at the first held entry; each
-    /// progress record or notice taken frees its place in the UI bound.
-    fn take_ready(&mut self) -> Vec<CoreEvent> {
+    /// Takes the ready events at the front of the order, stopping at the first held entry, with
+    /// the number of progress records and notices among them; those keep their places in the UI
+    /// bound until drain() has emitted the batch.
+    fn take_ready(&mut self) -> (Vec<CoreEvent>, usize) {
         let mut ready = Vec::new();
+        let mut ui = 0;
         while matches!(self.outbound.front(), Some(Outbound::Ready(_) | Outbound::Ui(_))) {
             match self.outbound.pop_front() {
                 Some(Outbound::Ready(event)) => ready.push(event),
                 Some(Outbound::Ui(event)) => {
-                    self.ui_held = self.ui_held.saturating_sub(1);
+                    ui += 1;
                     ready.push(event);
                 }
                 _ => {}
             }
         }
-        ready
+        (ready, ui)
     }
 
     /// Ends one admitted dispatch; the last one drops the early completions no waiter claimed and
@@ -531,6 +548,17 @@ impl PendingMap {
             pending: self.clone(),
             armed: true,
         })
+    }
+
+    /// Answers SHUT_DOWN once close_admission() has run, as begin_dispatch() and begin_read() do;
+    /// an operation that makes no C ABI call checks it, so after shutdown it refuses like every
+    /// other operation.
+    pub fn check_admission(&self) -> Result<(), CoreError> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.admission_closed {
+            return Err(CoreError::internal(SHUT_DOWN_CODE));
+        }
+        Ok(())
     }
 
     /// Admits one bounded local read; the returned ReadGuard must live across the blocking C call.
@@ -784,16 +812,19 @@ impl PendingMap {
 
     /// Emits the ready events at the front of the order outside the lock. One thread emits at a
     /// time, so events leave in dequeue order even when the pump and a dispatch worker release
-    /// events at once; a thread that finds another one emitting leaves its events to it.
+    /// events at once; a thread that finds another one emitting leaves its events to it. The
+    /// progress records and notices of a batch free their places only once the EventSink has
+    /// received the whole batch, and the end of emitting wakes the pump's delivery wait.
     fn drain(&self) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.emitting {
             return;
         }
         loop {
-            let ready = state.take_ready();
+            let (ready, ui) = state.take_ready();
             if ready.is_empty() {
                 state.emitting = false;
+                self.idle.notify_all();
                 return;
             }
             state.emitting = true;
@@ -802,7 +833,17 @@ impl PendingMap {
                 self.sink.emit(event);
             }
             state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.ui_held = state.ui_held.saturating_sub(ui);
         }
+    }
+
+    /// Waits until the EventSink has received every event the order took: nothing is held or
+    /// ready and no thread is emitting a batch. PumpTask::run calls it after its last record, so
+    /// close() reports Drained only once the events a dispatch worker is still emitting have left.
+    fn wait_delivered(&self) {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let undelivered = |state: &mut PendingState| state.emitting || !state.outbound.is_empty();
+        drop(self.idle.wait_while(state, undelivered));
     }
 }
 
@@ -894,7 +935,8 @@ struct PumpQueues {
     /// Set on close so PumpTask drains queued records and exits even when the sink is retained.
     closed: bool,
 
-    /// Set by PumpTask once it has handed on every queued item after close and flushed LogSink.
+    /// Set by PumpTask once, after close, every queued item has been handed on, the EventSink has
+    /// received every mapped event and LogSink is flushed.
     drained: bool,
 }
 
@@ -906,9 +948,10 @@ EVENT_QUEUE_CAPACITY counts each of them from submit() until it leaves through t
 record held behind a buffered completion keeps its place. submit_log() enqueues ShellLogLine in
 the log FIFO, bounded by
 LOG_QUEUE_CAPACITY. PumpTask::run drains priority records first, then UI records, then log lines;
-every mapped event leaves through the pending map in the order it took them. After close it flushes
-LogSink once behind the last accepted line, and close() returns whether that happened before
-PUMP_DRAIN_TIMEOUT.
+every mapped event leaves through the pending map in the order it took them. After close it waits
+until the EventSink has received every mapped event, a batch another thread still emits included,
+flushes LogSink once behind the last accepted line, and close() returns whether that happened
+before PUMP_DRAIN_TIMEOUT.
 
 Responsibilities:
 - Decode and map raw AgentEventRecord values after dequeue on the Tokio blocking pool
@@ -918,7 +961,8 @@ Responsibilities:
 - Bound the progress records and notices from admission until delivery, and the log queue;
   reject incoming Notice, Progress or log lines when full, never an OPERATION_COMPLETED, terminal
   failure or UPDATE_REQUIRED record
-- Flush LogSink once after the last accepted line at shutdown and report the DrainOutcome
+- At shutdown, wait until the EventSink has received every mapped event, flush LogSink once
+  after the last accepted line and report the DrainOutcome
 - Resolve one completion per correlation id via PendingMap::complete
 - Hand every mapped CoreEvent to the pending map's one outbound order, so queued progress and
   notices never overtake a held completion
@@ -1099,8 +1143,9 @@ impl EventPump {
     }
 
     /// Rejects new submissions, wakes the consumer and waits at most PUMP_DRAIN_TIMEOUT until it
-    /// has handed every queued record and log line on and flushed LogSink. Returns Drained, or
-    /// DeadlineExpired when a stalled sink outlasted the bound; a second call waits no longer.
+    /// has handed every queued record and log line on, the EventSink has received every mapped
+    /// event and LogSink is flushed. Returns Drained, or DeadlineExpired when a stalled sink
+    /// outlasted the bound; a second call waits no longer.
     pub(super) fn close(&self) -> DrainOutcome {
         let (lock, cvar) = &*self.queues;
         let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1141,8 +1186,9 @@ impl PumpTask {
     before emitting the result, maps failures and UPDATE_REQUIRED into PendingMap::emit_in_order
     and UI progress and notices into PendingMap::emit_ui_in_order, so nothing overtakes a held
     completion; a dropped UI record frees its place in the bound. Invalid records and
-    queued on_log lines go to LogSink. Once closed and empty, it flushes LogSink after the last
-    accepted line and only then reports drained to close().
+    queued on_log lines go to LogSink. Once closed and empty, it waits until the EventSink has
+    received every mapped event, flushes LogSink after the last accepted line and only then
+    reports drained to close().
 
     Ordering: FIFO within each queue; completions and terminal failures overtake queued UI events,
     every event leaves in dequeue order (a buffered completion holds the ones behind it, UI events
@@ -1183,8 +1229,10 @@ impl PumpTask {
                 }
             };
             let Some(event) = next else {
-                // Every accepted record and line has been handed on: flush the log behind the
-                // last one, then let close() report Drained.
+                // Every accepted record and line has been handed on. Once the EventSink has
+                // received every mapped event, a batch a dispatch worker still emits included,
+                // flush the log behind the last line, then let close() report Drained.
+                self.pending.wait_delivered();
                 self.log.flush();
                 let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
                 queues.drained = true;

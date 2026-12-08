@@ -1,7 +1,8 @@
 # ============================================================
 # DESIGN RULE: Port and adapter
 # ============================================================
-# Applies to: crates/shell/domain/src/port.rs and crates/shell/infrastructure/src/core/{adapter,handle,json}.rs.
+# Applies to: crates/shell/domain/src/port.rs and crates/shell/infrastructure/src/core/ (adapter.rs,
+# handle.rs and json.rs).
 # Source: desktop.md section 3 rules 2, 5, 8-10, section 4 rows 5-7, section 7.2; section 9a item 9.
 
 [metadata]
@@ -54,9 +55,9 @@ extern = "the one extern \"C\" block declares every used {c_prefix}_* function; 
 lifecycle = "new -> set_callbacks -> first verb; clear_callbacks(NULL) -> shutdown -> drop the handle -> _free (Drop also detaches callbacks)"
 new = "compare {c_prefix}_abi_version() with EXPECTED_ABI_VERSION; a mismatch is CORE_INCOMPATIBLE and _core_new is not called; after a successful _core_new the handle is adopted once, inside an unsafe block with a SAFETY comment, and an OK status with a null handle is CoreError::Internal (propagated with ?, never remapped)"
 set_callbacks = "install the five trampolines; a replacement keeps the previous Arc alive across _core_set_callbacks and drops it only after draining; shutdown() and Drop both call _core_set_callbacks(NULL) before dropping the Arc; a failed clear hands the installed user_data to CoreHandle, which releases it once _core_free has returned"
-verb = "encode the request (a record as UTF-8 JSON in a by-value {c_prefix}_str_t whose bytes the call owns until it returns, ids, scalars and text views typed, per the C ABI header), call the symbol on spawn_blocking, NULL-check out.ptr before decoding, release out with _buf_free, map the status"
+verb = "encode the request (a record as UTF-8 JSON in a by-value {c_prefix}_str_t whose bytes the call owns until it returns, ids, scalars and text views typed, per the C ABI header), call the symbol on spawn_blocking, map a failure status with the thread-local detail before any other ABI call (_buf_free included, so the cleanup never clears the code and field), NULL-check out.ptr before decoding and release out with _buf_free"
 records = "approve_step and deny_step take DecideApprovalRecord as JSON `{\"approval_id\":\"...\"}` in a {c_prefix}_str_t (never a const {c_prefix}_id_t *); the approval id's shape is checked first and re-rendered as the canonical hyphenated text"
-unbound = "a declared operation the linked core exports no verb for (place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today) answers CAPABILITY_UNSUPPORTED and calls nothing; it is never mapped onto another verb such as create_task, whose kind is a loan kind"
+unbound = "a declared operation the linked core exports no verb for (place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today) answers CAPABILITY_UNSUPPORTED and calls nothing, and once shutdown closed admission it answers SHUT_DOWN like every bound operation (FakeCore answers the same); it is never mapped onto another verb such as create_task, whose kind is a loan kind"
 pending = "arm PendingMap::begin_dispatch() before a network-backed FFI call and PendingMap::begin_read() before a bounded local read, holding the read's guard across its C call (once shutdown closed admission either answers SHUT_DOWN and the C call never happens) and register id -> (CompletionKind, oneshot) inside spawn_blocking; the completion is decoded once, strictly, into the verb's declared return record (SessionRecord for verify_otp, LoginRecord with its string correlation_id for login, an approval with a decision that is one exact lowercase name, an empty result for sign_out) from result bytes copied unchanged, and the same result reaches the waiter and then the UI event, a shape mismatch (bytes that are not UTF-8, a positional array where a record is due) being INTERNAL for both; an early completion is buffered unemitted in its place, holding every later event, progress and notices included, until registration and dropped if no waiter registers before the last dispatch ends; a failed OPERATION_COMPLETED preserves its registry error code; the verb's future holds the returned Registration, so a dropped future removes its waiter, and shutdown first closes dispatch admission and waits for the admitted dispatches to register, then closes the map, resolving every outstanding waiter with SHUT_DOWN"
 timeout = "await the oneshot with COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25); on timeout the Registration removes the entry and the verb returns Unavailable"
 error_detail = "read {c_prefix}_last_error_detail once, on the same spawn_blocking thread, before it returns; INVALID_ARGUMENT keeps both its registry code (for example INVALID_CONFIG) and its field"
@@ -124,8 +125,9 @@ fn list_loans(&self, input: LoanListInput) -> BoxFuture<'_, Result<LoanListOutco
             })
             .map_err(|_| CoreError::invalid_argument("request"))?;
             let handle = Arc::clone(&self.handle);
-            // read_buffer runs the call on spawn_blocking, NULL-checks out.ptr, decodes and
-            // releases the buffer with _buf_free on the same thread, then maps the status.
+            // read_buffer runs the call on spawn_blocking, maps a failure status with the
+            // thread-local detail first, NULL-checks out.ptr, decodes and releases the buffer
+            // with _buf_free on the same thread.
             Self::read_buffer(
                 move |out| {
                     // SAFETY: handle is live, the view borrows request for the call and out is a

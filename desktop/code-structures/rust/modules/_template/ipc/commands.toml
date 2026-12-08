@@ -16,7 +16,9 @@ the declared surface the handler list is checked against), one PascalCase reques
 type per command, and the generic Envelope<T> { v: u32, data: T } used by
 every event (Envelope<Event>) and the hello handshake response (Envelope<HelloPayload>), while
 operational commands return bare Result<{Command}Response, IpcError> (or Result<(), IpcError>).
-A request's validate() checks a length, a range or an enum membership only; the types derive
+A request's validate() checks its optional declared version v (a version other than
+DESKTOP_IPC_VERSION is IPC_VERSION_MISMATCH) and a length, a range or an enum membership only;
+the types derive
 Serialize and Deserialize through shared_json_presentation with
 #[serde(crate = "shared_json_presentation::__serde")] and name no tauri, core or OS type.
 """
@@ -47,7 +49,7 @@ private_after_public = false
 visibility = "pub"
 file = "crates/shell/presentation/src/ipc/commands.rs"
 name_pattern = "{Command}Request | {Command}Response | CorrelationId | ValidationError"
-companion = "the SCREAMING_SNAKE command constants, ALL_COMMANDS, Envelope<T>, CorrelationId and ValidationError"
+companion = "the SCREAMING_SNAKE command constants, ALL_COMMANDS, Envelope<T>, CorrelationId, ValidationError and check_version"
 mutability = "immutable"
 mod_file = "crates/shell/presentation/src/ipc/mod.rs"
 mod_rule = "mod.rs declares commands, events, errors and version and re-exports the public names"
@@ -81,7 +83,12 @@ description = "The versioned payload; Envelope<T> wraps every event (Envelope<Ev
 [[fields.common]]
 name = "field"
 type = "&'static str"
-description = "ValidationError's rejected field name, never its value"
+description = "ValidationError::Field's rejected field name, never its value"
+
+[[fields.common]]
+name = "v"
+type = "Option<u32>"
+description = "Every request's optional declared DESKTOP_IPC_VERSION: absent when the UI sends none, and any other version than the shell's fails validate() with IPC_VERSION_MISMATCH"
 
 [[fields.common]]
 name = "limit"
@@ -105,13 +112,19 @@ constructor_returns = "Self"
 name = "validate"
 visibility = "pub"
 signature = "pub fn validate(&self) -> Result<(), ValidationError>"
-description = "Checks a length, a range or an enum membership only; never a policy or a business rule"
+description = "Checks the declared version through check_version, then a length, a range or an enum membership only; never a policy or a business rule"
+
+[[methods.common]]
+name = "check_version"
+visibility = "pub"
+signature = "pub fn check_version(declared: Option<u32>) -> Result<(), ValidationError>"
+description = "Passes a request that declares no version or DESKTOP_IPC_VERSION and returns ValidationError::VersionMismatch for any other, which a command maps to IPC_VERSION_MISMATCH"
 
 [[methods.common]]
 name = "new"
 visibility = "pub"
 signature = "pub fn new(field: &'static str) -> ValidationError"
-description = "Builds the one ipc-local validation error; a command maps it to the registry code VALIDATION_FAILED"
+description = "Builds ValidationError::Field for one field that failed shape validation; a command maps it to the registry code VALIDATION_FAILED"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -127,8 +140,9 @@ constructs the types directly and asserts the JSON keys and the envelope version
 # ============================================================
 # IMPORTS
 # ============================================================
-# ipc/ is pure data. It imports shared_json_presentation for the derives and owns the local ValidationError a
-# command maps; it never imports tauri, the C ABI, commands, the core, an OS crate or a runtime.
+# ipc/ is pure data. It imports shared_json_presentation for the derives and owns the local
+# ValidationError a command maps; it never imports tauri, the C ABI, commands, the core, an OS crate
+# or a runtime.
 [imports]
 std = [
     "std::fmt",
@@ -186,23 +200,48 @@ use std::fmt;
 
 use shared_json_presentation::{Deserialize, Serialize};
 
-/// The one ipc-local validation error; a command maps it to the registry code VALIDATION_FAILED.
+/// The one ipc-local validation error. A command maps a field that failed its shape check to the
+/// registry code VALIDATION_FAILED and a request that declares another DESKTOP_IPC_VERSION to
+/// IPC_VERSION_MISMATCH.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidationError {
+pub enum ValidationError {
     /// The rejected field's name, never its value.
-    pub field: &'static str,
+    Field(&'static str),
+
+    /// The request's `v` declared a DESKTOP_IPC_VERSION other than the shell's.
+    VersionMismatch {
+        /// The version the request declared.
+        declared: u32,
+    },
 }
 
 impl ValidationError {
     /// Names the one field that failed shape validation.
     pub fn new(field: &'static str) -> Self {
-        Self { field }
+        Self::Field(field)
     }
 }
 
 impl fmt::Display for ValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "invalid field {}", self.field)
+        match self {
+            Self::Field(field) => write!(formatter, "invalid field {field}"),
+            Self::VersionMismatch { declared } => {
+                write!(formatter, "ipc version {declared} is not the shell's")
+            }
+        }
+    }
+}
+
+/// Checks the DESKTOP_IPC_VERSION a request declares in its optional `v`: none (a UI that sends no
+/// version) or the shell's own passes, and any other is ValidationError::VersionMismatch, which a
+/// command maps to IPC_VERSION_MISMATCH before the request reaches AppState.
+pub fn check_version(declared: Option<u32>) -> Result<(), ValidationError> {
+    match declared {
+        Some(declared) if declared != crate::ipc::version::DESKTOP_IPC_VERSION => {
+            Err(ValidationError::VersionMismatch { declared })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -357,12 +396,14 @@ impl<T> Envelope<T> {
 }
 
 /*
-Purpose: LoanListRequest is the request of the list_loans command. validate() checks the page bound
-only: a zero limit and a limit above MAX_PAGE_SIZE are rejected with the field name, never with a
-policy decision.
+Purpose: LoanListRequest is the request of the list_loans command. validate() checks the declared
+version and the page bound only: a declared v other than DESKTOP_IPC_VERSION is
+IPC_VERSION_MISMATCH, and a zero limit and a limit above MAX_PAGE_SIZE are rejected with the field
+name, never with a policy decision.
 
 Fields:
 - limit: the page size the UI asks for, 1..=MAX_PAGE_SIZE
+- v: the DESKTOP_IPC_VERSION the UI declares, if it sends one
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -378,11 +419,17 @@ Related_tickets: N/A
 pub struct LoanListRequest {
     /// The page size the UI asks for, 1..=MAX_PAGE_SIZE.
     pub limit: u16,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl LoanListRequest {
     /// Checks the page bound; a zero or oversized limit names the field.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.limit == 0 || self.limit > MAX_PAGE_SIZE {
             return Err(ValidationError::new("limit"));
         }
@@ -473,11 +520,17 @@ impl fmt::Display for CorrelationId {
 pub struct LoginRequest {
     /// The member's phone number, validated for shape only.
     pub phone_number: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl LoginRequest {
     /// Checks the phone number is non-empty; the core decides whether it is known.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.phone_number.is_empty() {
             return Err(ValidationError::new("phone_number"));
         }
@@ -508,11 +561,17 @@ pub struct VerifyOtpRequest {
 
     /// The one-time code the member entered.
     pub otp: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl VerifyOtpRequest {
     /// Checks both fields are non-empty; the core decides whether the code is valid.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.phone_number.is_empty() {
             return Err(ValidationError::new("phone_number"));
         }
@@ -540,11 +599,17 @@ pub struct DecideApprovalRequest {
 
     /// The user's decision: DECISION_APPROVED or DECISION_DENIED, never a policy choice.
     pub decision: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl DecideApprovalRequest {
     /// Checks the id is non-empty and the decision is one of the two the core accepts.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.approval_id.is_empty() {
             return Err(ValidationError::new("approval_id"));
         }
@@ -623,11 +688,17 @@ pub struct DecideApprovalResponse {
 pub struct GetLoanRequest {
     /// The loan's id, validated for shape only.
     pub loan_id: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl GetLoanRequest {
     /// Checks the id is non-empty; the core decides whether the loan exists.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.loan_id.is_empty() {
             return Err(ValidationError::new("loan_id"));
         }
@@ -649,11 +720,17 @@ pub struct GetLoanResponse {
 pub struct PlaceHoldRequest {
     /// The loan's id, validated for shape only.
     pub loan_id: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl PlaceHoldRequest {
     /// Checks the id is non-empty; the core decides whether a hold is allowed.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.loan_id.is_empty() {
             return Err(ValidationError::new("loan_id"));
         }
@@ -675,11 +752,17 @@ pub struct PlaceHoldResponse {
 pub struct PayFineRequest {
     /// The fine's id, validated for shape only.
     pub fine_id: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl PayFineRequest {
     /// Checks the id is non-empty; the core decides whether the fine can be paid.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.fine_id.is_empty() {
             return Err(ValidationError::new("fine_id"));
         }
@@ -709,11 +792,17 @@ pub struct SignOutResponse {
 pub struct HoldListRequest {
     /// The page size the UI asks for, 1..=MAX_PAGE_SIZE.
     pub limit: u16,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl HoldListRequest {
     /// Checks the page bound; a zero or oversized limit names the field.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.limit == 0 || self.limit > MAX_PAGE_SIZE {
             return Err(ValidationError::new("limit"));
         }
@@ -752,11 +841,17 @@ pub struct HoldListResponse {
 pub struct CancelHoldRequest {
     /// The hold's id, validated for shape only.
     pub hold_id: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl CancelHoldRequest {
     /// Checks the id is non-empty; the core decides whether the hold can be cancelled.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.hold_id.is_empty() {
             return Err(ValidationError::new("hold_id"));
         }
@@ -814,11 +909,17 @@ pub struct ProfileResponse {
 pub struct UpdateProfileRequest {
     /// The new display name, 1..=MAX_DISPLAY_NAME_CHARS characters.
     pub display_name: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl UpdateProfileRequest {
     /// Checks the name is non-blank and within MAX_DISPLAY_NAME_CHARS; the core decides the rest.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.display_name.trim().is_empty()
             || self.display_name.chars().count() > MAX_DISPLAY_NAME_CHARS
         {
@@ -842,12 +943,18 @@ pub struct SettingsResponse {
 pub struct SetSettingsRequest {
     /// Whether the app should start at login; the entry stays off until the user asks.
     pub launch_at_login: bool,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl SetSettingsRequest {
-    /// A boolean has no shape to check; validate() exists so every request is checked the same way.
+    /// A boolean has no shape to check; validate() checks the declared version, so every request
+    /// is checked the same way.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        Ok(())
+        check_version(self.v)
     }
 }
 
@@ -899,11 +1006,17 @@ pub struct SetTrayLabelsRequest {
 
     /// The Quit item label.
     pub quit: String,
+
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
 }
 
 impl SetTrayLabelsRequest {
     /// Checks all four labels are non-empty; the app keeps the previous set on failure.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)?;
         if self.show.is_empty() {
             return Err(ValidationError::new("show"));
         }
@@ -930,7 +1043,7 @@ check = """
 - Does every command have one request and one response type?
 - Is every event and the hello handshake wrapped in Envelope<T> { v, data }, while operational commands return bare Response structs?
 - Does every Serialize/Deserialize derive carry #[serde(crate = "shared_json_presentation::__serde")]?
-- Does validate() check only a length, a range or an enum membership?
+- Does validate() check only the declared version v (IPC_VERSION_MISMATCH when it differs), a length, a range or an enum membership?
 - Does the folder name no tauri, core or OS type?
 - Is the command name never written literally in a command module or the UI?
 """
