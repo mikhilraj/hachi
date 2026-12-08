@@ -75,17 +75,21 @@ use crate::models::entities::RouteStep;
 use crate::models::types::collections::RouteSteps;
 
 impl Route {
-    /// Creates a route from its key and steps.
-    pub fn new(
-        key: RouteKey,
-        steps: Vec<RouteStep>,
-        recorded_at: Timestamp,
-    ) -> Result<Self, RouteError> {
-        if steps.is_empty() {
-            return Err(RouteError::NoSteps);
+    /// Creates a route from its key and first step.
+    pub fn new(key: RouteKey, first_step: RouteStep, now: Timestamp) -> Result<Self, RouteError> {
+        if first_step.index() != 0 {
+            return Err(RouteError::NonContiguousStepIndex {
+                index: first_step.index(),
+            });
         }
-        let steps = RouteSteps::new(steps)?;      // the cap lives in the collection
-        Ok(Self { key, steps, recorded_at })
+        let steps = RouteSteps::new(vec![first_step])?; // the cap lives in the collection
+        Ok(Self {
+            key,
+            steps,
+            recorded_at: now,
+            last_used_at: now,
+            version: 0,
+        })
     }
 }
 
@@ -97,25 +101,26 @@ impl Route {
 in_aggregate_methods = """
 impl CirculationRun {
     /// Records one completed step and advances the loop.
-    pub fn record_step(&mut self, step: Step, now: Timestamp) -> Result<(), CirculationRunError> {
+    pub fn record_step(
+        &mut self,
+        step_index: StepIndex,
+        outcome: StepOutcome,
+        now: Timestamp,
+    ) -> Result<StepOutcome, CirculationRunError> {
         if self.status != RunStatus::Running {
             return Err(CirculationRunError::NotRunning { status: self.status });
         }
-        if self.budget.remaining_steps() == 0 {
+        if !self.budget.consume() {
             return Err(CirculationRunError::BudgetExhausted);
         }
-        if step.index() != self.next_step_index() {
-            return Err(CirculationRunError::OutOfSequence {
-                expected: self.next_step_index(),
-                actual: step.index(),
-            });
-        }
-        self.steps.push(step);
-        self.budget = self.budget.consume_one()?;
+        self.grant = None;
+        self.current_step = Some(step_index);
         self.updated_at = now;
-        Ok(())
+        Ok(outcome)
     }
 }
+
+// StepBudget::remaining() reports the units left; exhausted() is remaining() == 0.
 
 ✅ State transitions checked.
 ✅ Budget checked on every mutation.
@@ -123,12 +128,10 @@ impl CirculationRun {
 """
 
 invariant_maintenance = """
-An invariant that must always hold is re-checked after every mutation, and a failed check
-rolls the mutation back:
+An invariant is checked before mutation, and a failed check leaves the aggregate unchanged:
 
-if self.calculate_remaining().is_negative() {
-    self.steps.pop();
-    return Err(CirculationRunError::NegativeRemaining);
+if self.budget.exhausted() {
+    return Err(CirculationRunError::BudgetExhausted);
 }
 
 ✅ The public API cannot leave the aggregate invalid.
@@ -240,7 +243,7 @@ sdk/. A code the sdk needs is added to the registry in contracts/ first.
 no_generic_error = """
 ❌ pub enum DomainError { Invalid(String) }
 ❌ return Err(anyhow!("..."))
-✅ pub enum RouteError { NoSteps, TooManySteps { max: usize } }
+✅ pub enum RouteError { Empty, TooManySteps { max: usize } }
 """
 
 # ============================================================
@@ -255,7 +258,7 @@ if cmd.steps.is_empty() {
 }
 let route = Route::new_unchecked(cmd.key, cmd.steps, now);                    // ❌
 
-✅ Route::new returns RouteError::NoSteps; the handler propagates it.
+✅ Route::new returns RouteError::Empty; the handler propagates it.
 """
 
 public_mutable_state = """

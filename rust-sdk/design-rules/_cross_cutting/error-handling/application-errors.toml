@@ -48,8 +48,8 @@ No handler, service or facade method panics: no unwrap, expect, panic!, unreacha
 slice indexing. A failure is a variant.
 """
 no_anyhow = """
-anyhow is not used; an error that cannot be classified is Internal, and Internal is the last
-resort, not the default.
+anyhow is not used; a failure is classified into an existing variant or wrapped with its source,
+never flattened into a string.
 """
 validation_is_one_type = """
 There is exactly one ValidationError { field, message }, shared by every module, in the module
@@ -155,7 +155,7 @@ module is the aggregate wrap and any module-specific outcome that is not one of
 the ten:
 
   catalogue-application   Route(#[from] RouteError)
-  circulation-application    Run(#[from] CirculationRunError), plus PolicyBlocked { reason }
+  circulation-application    Run(#[from] CirculationRunError), plus Policy { reason }
   receipts-application    Utterance(#[from] UtteranceError), plus Codec { .. }
   replication-application     Queue(#[from] OfflineQueueError)
   lending-application    Loan(#[from] LoanViewError), Lending(#[from] LendingItemError)
@@ -359,16 +359,30 @@ code = """
 pub async fn handle(
     &self,
     command: DecideApprovalCommand,
+    request: ApprovalRequest,
 ) -> Result<ApprovalDto, ApplicationError> {
-    let key = IdempotencyKey::from_bytes(self.ids.new_id());
+    if request.approval_id() != command.approval_id() {
+        return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+            "approval_id", "must match the pending approval")]));
+    }
+    let key = shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id());
     let response = self
         .gateway
-        .decide_approval(command.approval_id(), command.decision(), key)
+        .decide_approval(command.approval_id(), command.decision(), &key)
         .await?; // GatewayError
-    let mut run = self.runs.find_waiting_approval(command.approval_id()).await?; // RepositoryError
-    run.transition(RunStatus::Running, self.clock.now())?; // CirculationRunError
-    self.runs.save(&run).await?; // RepositoryError
-    Ok(ApprovalDto::from(response))
+
+    let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
+
+    if let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? {
+        match command.decision() {
+            ApprovalDecision::Approved =>
+                run.acknowledge_approval(command.approval_id(), self.clock.now())?,
+            ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
+        }
+        self.runs.save(&run).await?; // RepositoryError
+    }
+
+    Ok(dto)
 }
 
 ✅ Two wraps, no map_err, the source chain intact
@@ -439,11 +453,11 @@ adding_a_field = """
 When the caller needs a value the source does not carry, add it to the
 application variant, not to a message:
 
-PolicyBlocked { reason: PolicyReason },     ✅ the reason is typed and mapped
+Policy { reason: PolicyReason },            ✅ the reason is typed and mapped
 """
 no_string_context = """
 ❌ Internal { detail: String } with a formatted message as the only context
-✅ Internal, plus a redacted log line that names the operation and the
+✅ Unavailable, plus a redacted log line that names the operation and the
    correlation id (observability-correlation), never the user content
 """
 
@@ -460,7 +474,7 @@ error type is used on both sides of the await. No async fn in the facade trait
 """
 join_error = """
 A spawned task that panics surfaces as JoinError. The service maps it to
-ApplicationError::Internal and logs INTERNAL_PANIC with the correlation id; it
+ApplicationError::Unavailable and logs INTERNAL_PANIC with the correlation id; it
 never panics the caller and never unwraps the join result.
 """
 cancellation = """
@@ -523,8 +537,8 @@ specific_checks = """
 ❌ `let Some(x) = opt else { unreachable!() }`
 ❌ `items[0]` on a Vec the caller supplied
 ❌ `u32::try_from(n).expect("fits")`
-✅ `let Some(x) = opt else { return Err(ApplicationError::Internal) };`
-✅ `items.first().ok_or(ApplicationError::Internal)?`
+✅ `let Some(x) = opt else { return Err(ApplicationError::RunNotFound) };`
+✅ `items.first().ok_or(ApplicationError::RunNotFound)?`
 ✅ `u32::try_from(n).map_err(|_| ValidationError { field: ..., message: ... })?`
 """
 why = """
@@ -639,7 +653,7 @@ internals to force a failure.
 
 map_err_is_the_exception = """
 ✅ #[from] and ? at the boundary:
-let route = Route::record(key, steps, now)?;
+let route = Route::new(key, first_step, now)?;
 self.routes.save(&route)?;
 
 ❌ map_err(|e| ApplicationError::Internal(e.to_string())) at every call

@@ -352,7 +352,7 @@ GatewayError carries no reqwest type, no status code and no header map: those ar
 adapter's, and it logs them redacted.
 """
 
-[contract_errors.decision_error_scope] 
+[contract_errors.decision_error_scope]
 rule = """
 DecisionError never crosses the FFI seam. A run that cannot decide falls
 through the cascade or retries, and reports DECISION_UNAVAILABLE in its events;
@@ -447,18 +447,20 @@ needs a variant.
 
 // sdk/crates/catalogue/domain/src/models/aggregates/route.rs
 impl Route {
-    pub fn record(
-        key: RouteKey,
-        steps: Vec<RouteStep>,
-        recorded_at: Timestamp,
-    ) -> Result<Self, RouteError> {
-        if steps.is_empty() {
-            return Err(RouteError::Empty);
+    pub fn new(key: RouteKey, first_step: RouteStep, now: Timestamp) -> Result<Self, RouteError> {
+        if first_step.index() != 0 {
+            return Err(RouteError::NonContiguousStepIndex {
+                index: first_step.index(),
+            });
         }
-        if steps.len() > MAX_ROUTE_STEPS as usize {
-            return Err(RouteError::TooManySteps { max: MAX_ROUTE_STEPS });
-        }
-        Ok(Self { key, steps, recorded_at })
+        let steps = RouteSteps::new(vec![first_step])?;
+        Ok(Self {
+            key,
+            steps,
+            recorded_at: now,
+            last_used_at: now,
+            version: 0,
+        })
     }
 }
 """
@@ -466,17 +468,17 @@ impl Route {
 question_mark = """
 ? propagates, and #[from] converts a value object error automatically:
 
-impl CirculationRun {
-    pub fn start(
-        id: RunId,
-        goal: &str,
-        ids: &dyn IdFactory,
-        now: Timestamp,
-    ) -> Result<Self, CirculationRunError> {
-        let goal = GoalText::new(goal)?;        // GoalTextError -> InvalidGoal
-        let budget = StepBudget::new(DEVICE_MAX_STEPS_PER_RUN)?;
-        Ok(Self { id, goal, budget, started_at: now, status: RunStatus::Running })
-    }
+fn prepare_run(
+    run_id: RunId,
+    loan_id: LoanId,
+    goal: String,
+    budget: StepBudget,
+    placeholders: PlaceholderMap,
+    now: Timestamp,
+) -> Result<(GoalText, CirculationRun), CirculationRunError> {
+    let goal = GoalText::new(goal)?; // GoalTextError -> InvalidGoal
+    let run = CirculationRun::new(run_id, loan_id, budget, placeholders, now);
+    Ok((goal, run))
 }
 
 ✅ Concise, early return, no panic
@@ -517,19 +519,38 @@ error-propagation.toml owns the boundary tables.
 test_error_conditions = """
 #[cfg(test)]
 mod tests {
+    use shared_api_domain::{
+        AppPackage, AppVersionCode, Bounds, ElementId, ElementRole, FieldClass, ScreenFingerprint,
+    };
     use shared_kernel_domain::Timestamp;
 
     use super::*;
 
-    fn route_key() -> RouteKey {
-        RouteKey::test_value()
+    fn route_key() -> Result<RouteKey, Box<dyn std::error::Error>> {
+        let app_package = AppPackage::new("library.example".to_owned())?;
+        Ok(RouteKey::from_parts(
+            app_package,
+            AppVersionCode::new(1),
+            ScreenFingerprint::from_bytes([0; 32]),
+        ))
+    }
+
+    fn first_step(index: u32) -> RouteStep {
+        RouteStep::rehydrate(
+            index,
+            ElementId::new(1),
+            ElementRole::Button,
+            FieldClass::Unknown,
+            Bounds { left: 0, top: 0, right: 1, bottom: 1 },
+        )
     }
 
     #[test]
-    fn a_route_needs_one_step() {
-        let result = Route::record(route_key(), vec![], Timestamp::from_unix_millis(0));
+    fn a_route_starts_with_one_step() -> Result<(), Box<dyn std::error::Error>> {
+        let route = Route::new(route_key()?, first_step(0), Timestamp::from_unix_millis(0))?;
 
-        assert_eq!(result.unwrap_err(), RouteError::Empty);
+        assert_eq!(route.steps().len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -567,14 +588,16 @@ document_errors = """
 Document when and why each error occurs, on the method that returns it:
 
 impl Route {
-    /// Records a route for a screen fingerprint.
+    /// Builds a route from its key and first step.
     ///
     /// # Errors
     ///
-    /// Returns [`RouteError::Empty`] when `steps` is empty.
-    /// Returns [`RouteError::TooManySteps`] when it holds more than
-    /// `MAX_ROUTE_STEPS` steps; its `max` field carries the limit.
-    pub fn record(...) -> Result<Self, RouteError> { /* ... */ }
+    /// Returns [`RouteError::NonContiguousStepIndex`] when the first step's index is not zero.
+    pub fn new(
+        key: RouteKey,
+        first_step: RouteStep,
+        now: Timestamp,
+    ) -> Result<Self, RouteError> { /* ... */ }
 }
 
 ✅ Every variant documented on the operation that can return it
