@@ -191,10 +191,11 @@ cross_target = [
 output_example = '''
 /*
 # Capture Send Request
-One member of the extension's typed protocol: the request a content script sends after a
-deliberate capture, with the validated plain text (which background redacts through the WASM host
-before it leaves the browser), the branded loan id and the idempotency key. The operation table
-row names the one validator and the content context allowlist.
+One member of the extension's typed protocol: the request a content script sends after a deliberate
+capture, with the validated plain text (which background redacts through the WASM host before it
+leaves the browser), the branded loan id and the idempotency key. The operation table row names the
+one validator and the content context allowlist, and the router answers with the capture receipt or
+a typed error.
 ## Provides
 - `CaptureSendRequest`: the request type the router validates
 - the `capture.send` row in operations.ts
@@ -255,8 +256,13 @@ export type CaptureSendRequest = {
 union_example = '''
 /*
 # Extension Request
-The one discriminated request union every operation member joins; the router parses the envelope
-and switches on the tag. A type outside the union is rejected with UNKNOWN_OPERATION.
+The one discriminated request union every operation member joins; the router parses the envelope and
+switches on the tag. A type outside the union is rejected with UNKNOWN_OPERATION. The matching
+response union lists every operation's reply, so a caller narrows the data by the operation it sent
+and no context ever receives an untyped success value from the router or a raw wire record.
+## Provides
+- `ExtensionRequest`: the tagged union of every operation's request the router accepts
+- `ExtensionResponse`: the tagged union of every operation's success data a caller narrows
 ## Architecture Layer: shared
 ## Extension Context: shared
 ## Bounded Context: protocol
@@ -310,7 +316,8 @@ import type {
 /**
  * Purpose:
  * The one tagged request vocabulary: every operation's request joins this union, and the router
- * switches on its `type` tag before it looks up the operation table.
+ * switches on its `type` tag before it looks up the operation table. Each member carries its
+ * request id and a payload its one validator parses.
  *
  * Variants:
  * - `SessionStatusRequest`: any trusted context and content
@@ -364,7 +371,8 @@ export type ExtensionRequest =
 /**
  * Purpose:
  * The one tagged response vocabulary: every operation's response joins this union, and the caller
- * switches on the operation it asked for.
+ * switches on the operation it asked for. A success reply's data is one member of this union, never
+ * a raw wire record or the token.
  *
  * Variants:
  * - `SessionStatusResponse`: the signed-in or signed-out state
@@ -418,10 +426,14 @@ export type ExtensionResponse =
 operations_example = '''
 /*
 # Operations
-The one closed declarative operation table: every operation maps to its request, response,
-validator and per-context allowlist with zero background handler imports. The router pairs this
-table with background/router/dispatchRoute.ts so shared/ stays inward-only and never pulls
-background internals into UI or content bundles.
+The one closed declarative operation table: every operation maps to its request, response, validator
+and per-context allowlist with zero background handler imports. The router pairs this table with
+background/router/dispatchRoute.ts so shared/ stays inward-only and never pulls background internals
+into UI or content bundles. Adding an operation edits this table, both unions, the validator and the
+dispatcher together, and the compiler rejects a dispatcher that misses one.
+## Provides
+- `operations`: the closed table of all 16 operations with validators and allowlists
+- `OperationName`: the union of the table's operation names the router and dispatcher narrow
 ## Architecture Layer: shared
 ## Extension Context: shared
 ## Bounded Context: protocol
@@ -585,10 +597,13 @@ export type OperationName = keyof typeof operations;
 capture_start_validator_example = '''
 /*
 # validateCaptureStart
-The one validator of the popup's capture.start payload: a loan id parsed by the loans.get
-validator, so the branded id keeps one parser, and a supported locale; nothing else is accepted.
+The one validator of the popup's capture.start payload: a loan id parsed by the loans.get validator,
+so the branded id keeps one parser, and a supported locale; nothing else is accepted. dispatchRoute
+runs it before routeCaptureStart, so the route only ever sees a branded id and a locale the injected
+panel can render, and an extra or missing field becomes VALIDATION_FAILED.
 ## Provides
-- `validateCaptureStart`: the capture.start payload validator the operations table names
+- `validateCaptureStart`: the capture.start payload validator the operations table names for the
+  popup
 ## Architecture Layer: shared
 ## Extension Context: shared
 ## Bounded Context: protocol
@@ -615,7 +630,8 @@ import type { CaptureStartRequest } from "../types";
 /**
  * Purpose:
  * Validates an untrusted capture.start payload: exactly a loanId, parsed through the one loans.get
- * validator, and a locale from the supported locale list.
+ * validator, and a locale from the supported locale list. Any other key, an unparsable id or an
+ * unknown locale returns the invalid result.
  *
  * Parameters:
  * - `value`: the envelope payload the router received from the popup
@@ -674,6 +690,10 @@ host_patterns_validator_example = '''
 /*
 # Validate Host Patterns
 Validates the exact product-allowlisted origins in a permission verification or revocation payload.
+permissions.request and permissions.remove share it: the payload must hold only a non-empty patterns
+list, no longer than OPTIONAL_HOST_PATTERNS, whose every entry is one of those product patterns, so
+a wildcard, a suffix match or an unknown origin never reaches the browser permission calls, and an
+invalid payload returns VALIDATION_FAILED.
 ## Provides
 - `validateHostPatterns`: the shared validator for the two optional host operations
 ## Architecture Layer: shared
@@ -700,10 +720,12 @@ import type { PermissionsRequest } from "../types";
 
 /**
  * Purpose:
- * Checks that the payload contains a non-empty list of distinct exact optional host patterns.
+ * Checks that the payload contains a non-empty list of distinct exact optional host patterns. Every
+ * entry must be one of the product's OPTIONAL_HOST_PATTERNS, and the valid result lists them in
+ * that constant's order.
  *
  * Parameters:
- * - `value`: the untrusted permission verification or revocation payload
+ * - `value`: the untrusted permission verification or revocation payload from the options page
  *
  * Returns:
  * The validated patterns or a typed VALIDATION_FAILED result.
@@ -766,10 +788,14 @@ export function validateHostPatterns(
 preferences_set_validator_example = '''
 /*
 # validatePreferencesSet
-The one validator of the options page's preferences.set payload: at least one of a supported
-locale and a boolean notification opt-in, and no other field.
+The one validator of the options page's preferences.set payload: at least one of a supported locale
+and a boolean notification opt-in, and no other field. dispatchRoute runs it before
+routePreferencesSet, so the route stores only fields the member changed, an empty or unknown-key
+payload becomes VALIDATION_FAILED, and the typed value never carries a field set to undefined, even
+when the sender wrote one.
 ## Provides
-- `validatePreferencesSet`: the preferences.set payload validator the operations table names
+- `validatePreferencesSet`: the preferences.set payload validator the operations table names for
+  options
 ## Architecture Layer: shared
 ## Extension Context: shared
 ## Bounded Context: protocol
@@ -794,8 +820,9 @@ import type { PreferencesSetRequest } from "../types";
 
 /**
  * Purpose:
- * Validates an untrusted preferences.set payload: one or both of `locale` (a supported locale)
- * and `notificationsEnabled` (a boolean), with no other key.
+ * Validates an untrusted preferences.set payload: one or both of `locale` (a supported locale) and
+ * `notificationsEnabled` (a boolean), with no other key. The valid result copies only the fields
+ * that were sent.
  *
  * Parameters:
  * - `value`: the envelope payload the router received from the options page
@@ -859,9 +886,13 @@ session_status_validator_example = '''
 /*
 # validateSessionStatus
 The one validator of the session.status payload: the empty object every caller sends, so the
-envelope keeps one shape for every operation.
+envelope keeps one shape for every operation. dispatchRoute runs it before routeSessionStatus for
+the popup, the options page and content; an absent payload, an array or any own key becomes
+VALIDATION_FAILED, and the route then answers with the signed-in or signed-out state of this wake's
+live session.
 ## Provides
-- `validateSessionStatus`: the session.status payload validator the operations table names
+- `validateSessionStatus`: the session.status payload validator the operations table names for every
+  caller
 ## Architecture Layer: shared
 ## Extension Context: shared
 ## Bounded Context: protocol
@@ -885,7 +916,8 @@ import type { SessionStatusRequest } from "../types";
 /**
  * Purpose:
  * Validates an untrusted session.status payload: an object with no own key, the empty payload
- * SessionStatusRequest declares; an absent payload or any field is refused.
+ * SessionStatusRequest declares; an absent payload or any field is refused. A null-prototype empty
+ * object is accepted as well.
  *
  * Parameters:
  * - `value`: the envelope payload the router received from popup, options or content
@@ -933,14 +965,111 @@ export function validateSessionStatus(
 }
 '''
 
+capture_send_response_validator_example = '''
+/*
+# validateCaptureSendResponse
+The one validator of the capture.send success data a content script receives: the
+CaptureSendResponse receipt the background returns once the redacted capture is accepted, with
+exactly a non-empty captureId and a non-empty correlationId. Null, a missing or non-string field and
+any extra field are invalid, so sendRequest refuses that reply instead of reporting a capture the
+backend never confirmed, and the panel shows the refusal.
+## Provides
+- `validateCaptureSendResponse`: the capture receipt validator sendRequest selects for every
+  capture.send reply
+## Architecture Layer: shared
+## Extension Context: shared
+## Bounded Context: protocol
+## Team: AI Developer
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { toExtensionError } from "../../errors/toExtensionError";
+
+import type { ExtensionError } from "../../errors/ExtensionError";
+import type { CaptureSendResponse } from "../types";
+
+/**
+ * Purpose:
+ * Validates the untrusted data of a capture.send success reply: an object with exactly the
+ * captureId and correlationId receipt fields, each a non-empty string, so only a receipt the
+ * background really built is treated as an accepted capture.
+ *
+ * Parameters:
+ * - `value`: the `data` field of a router reply whose request id matched the capture.send request
+ *
+ * Returns:
+ * The typed receipt, or the VALIDATION_FAILED error that sendRequest turns into a refusal.
+ *
+ * Errors:
+ * None thrown - a malformed receipt is the `invalid` result.
+ *
+ * Side Effects:
+ * None - a pure check.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * shared; sendRequest calls it in the content script's isolated world once per capture.send
+ * success reply, after the envelope check, and it reads no storage, no token and no browser API.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function validateCaptureSendResponse(
+  value: unknown,
+):
+  | { readonly kind: "valid"; readonly value: CaptureSendResponse }
+  | { readonly kind: "invalid"; readonly error: ExtensionError } {
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Reflect.ownKeys(value).length === 2 &&
+    Object.hasOwn(value, "captureId") &&
+    Object.hasOwn(value, "correlationId")
+  ) {
+    const receipt = value as Readonly<Record<string, unknown>>;
+    const captureId = receipt["captureId"];
+    const correlationId = receipt["correlationId"];
+    if (
+      typeof captureId === "string" &&
+      captureId.length > 0 &&
+      typeof correlationId === "string" &&
+      correlationId.length > 0
+    ) {
+      return { kind: "valid", value: { captureId, correlationId } };
+    }
+  }
+  return { kind: "invalid", error: toExtensionError({ code: "VALIDATION_FAILED" }) };
+}
+'''
+
 send_request_example = '''
 /*
 # sendRequest
-The content script's one router call: it sends one typed ExtensionRequest through runtime
+The content script's one router call: it sends one typed capture.send request through runtime
 messaging and returns a validated RouterResponse for that request id, never a raw reply and never
-a rejection, so the injected panel can render any failure from its message id.
+a rejection, so the injected panel can render any failure from its message id. A success reply's
+data must pass the response validator of the operation that was sent; a receipt without string
+captureId and correlationId fields is refused rather than reported as an accepted capture.
 ## Provides
 - `sendRequest`: the validated runtime.sendMessage round trip content uses for capture.send
+- `RESPONSE_VALIDATORS`: the success-data validator of each operation sendRequest may send
 ## Architecture Layer: shared
 ## Extension Context: shared
 ## Bounded Context: protocol
@@ -959,24 +1088,36 @@ Related_tickets: N/A
 import { {Project}ExtensionApi } from "../browser/{Project}ExtensionApi";
 import { isExtensionError } from "../errors/isExtensionError";
 import { untrustedSender } from "./responses";
+import { validateCaptureSendResponse } from "./validators/validateCaptureSendResponse";
 
-import type { ExtensionRequest } from "./requests";
+import type { CaptureSendRequest } from "./CaptureSendRequest";
 import type { RouterResponse } from "./types";
+
+/**
+ * The success-data validator of each operation content sends here, keyed by the operation name
+ * Used by: sendRequest; a content operation sendRequest gains must add its validator here
+ */
+const RESPONSE_VALIDATORS = {
+  "capture.send": validateCaptureSendResponse,
+} as const;
 
 /**
  * Purpose:
  * Sends one typed request to the background router and returns its RouterResponse after checking
- * the envelope: the same request id, the ok flag and, on failure, an error from the closed
+ * the envelope: the same request id, the ok flag, on success the data accepted by the response
+ * validator selected by the request's operation and, on failure, an error from the closed
  * registry. A transport failure or a malformed reply becomes EXTENSION_MESSAGE_REFUSED.
  *
  * Parameters:
- * - `request`: the typed request, built by the caller with a fresh request id
+ * - `request`: the typed capture.send request, built by the caller with a fresh request id
  *
  * Returns:
- * The validated RouterResponse for this request id; it never rejects.
+ * The validated RouterResponse for this request id, with the validator's typed data on success;
+ * it never rejects.
  *
  * Errors:
- * None thrown - every failure is the `ok: false` branch with a registry ExtensionError.
+ * None thrown - every failure, including a success reply whose data fails its operation's
+ * validator, is the `ok: false` branch with a registry ExtensionError.
  *
  * Side Effects:
  * Sends one runtime message; it opens no port and keeps no state.
@@ -997,10 +1138,14 @@ import type { RouterResponse } from "./types";
  * Domain_expert: Tech Lead
  * Related_tickets: N/A
  */
-export async function sendRequest(request: ExtensionRequest): Promise<RouterResponse> {
+export async function sendRequest(request: CaptureSendRequest): Promise<RouterResponse> {
   try {
     const reply = await {Project}ExtensionApi.runtime.sendMessage<unknown>(request);
-    if (isRouterResponse(reply, request.requestId)) return reply;
+    if (isRouterResponse(reply, request.requestId)) {
+      if (!reply.ok) return reply;
+      const data = RESPONSE_VALIDATORS[request.type](reply.data);
+      if (data.kind === "valid") return { ok: true, requestId: reply.requestId, data: data.value };
+    }
   } catch {
     // An invalidated extension context or a closed port is a refusal, never a raw throw.
   }
@@ -1026,8 +1171,10 @@ capture_mount_listener_example = '''
 /*
 # onCaptureMount
 The content script's one runtime listener: it accepts capture.mount messages from its own
-extension's background, never from a tab, and answers with the mount outcome. Each injection of
-the classic bundle supplies the handler before the background sends its one mount message.
+extension's background, never from a tab, and answers with the mount outcome. Each injection of the
+classic bundle supplies the handler before the background sends its one mount message. A repeated
+injection reuses the registered listener and only swaps its handler, so one tab never runs two
+capture mounts.
 ## Provides
 - `onCaptureMount`: registers one capture.mount listener and updates its handler on reinjection
 ## Architecture Layer: shared
@@ -1141,8 +1288,9 @@ redact_example = '''
 # Redact Messages
 The typed private protocol between src/background/offscreen/ and the Chromium offscreen host in
 src/offscreen/: redaction, detokenisation and map teardown requests, their replies and the host's
-idle notice. Keeping the unions in shared/protocol/ lets offscreen import them without crossing
-the forbidden offscreen -> background edge.
+idle notice. Keeping the unions in shared/protocol/ lets offscreen import them without crossing the
+forbidden offscreen -> background edge. Every reply echoes its request id, none carries the token,
+and the background validates each reply with isRedactResponse before reading it.
 ## Provides
 - `RedactRequest`: the redact, detokenise and dropMap messages background sends to the host
 - `RedactResponse`: the redacted, detokenised or dropped reply, or the typed failure, it returns
@@ -1246,7 +1394,7 @@ export type RedactResponse =
  * message wakes a suspended worker, so the close never depends on a worker timer.
  *
  * Properties:
- * - `kind`: always `hostIdle`
+ * - `kind`: always `hostIdle`, the only field the background checks before closing
  *
  * Invariants:
  * The background accepts it only from its own extension at the exact offscreen document URL and
@@ -1267,8 +1415,10 @@ export type HostIdleNotice = { readonly kind: "hostIdle" };
 redact_guard_example = '''
 /*
 # isRedactResponse
-The one shape check for an offscreen host reply: every variant's fields and types, so the
-background never reads a field of an unvalidated reply.
+The one shape check for an offscreen host reply: every variant's fields and types, so the background
+never reads a field of an unvalidated reply. The offscreen client runs it on every reply before it
+compares the request id and the expected kind, and a reply that fails it becomes REDACTION_FAILED,
+so a malformed host answer never lets unredacted text leave.
 ## Provides
 - `isRedactResponse`: the RedactResponse guard the offscreen client runs on every reply
 ## Architecture Layer: shared
@@ -1292,9 +1442,10 @@ import type { RedactResponse } from "./RedactMessages";
  * Purpose:
  * Checks that an untrusted reply is exactly one RedactResponse variant: a string request id, a
  * known kind and that kind's fields with their types, including a non-negative integer count.
+ * Fields are read only when they are own properties.
  *
  * Parameters:
- * - `value`: the reply runtime.sendMessage resolved with
+ * - `value`: the reply runtime.sendMessage resolved with, still untrusted until this check passes
  *
  * Returns:
  * True only for a well-formed RedactResponse; false for every other value.

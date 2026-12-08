@@ -160,8 +160,9 @@ function contextOf(sender: MessageSender): SenderContext | null {
 
 /**
  * Purpose:
- * The three contexts the allowlist names, so contextOf's result is exhaustive and a handler
- * switch cannot silently accept a fourth sender.
+ * The three contexts the allowlist names, so contextOf's result is exhaustive and a handler switch
+ * cannot silently accept a fourth sender. contextOf returns null for any other sender, and
+ * messageRouter refuses that message before it parses the envelope.
  *
  * Variants:
  * - `"popup"`: the trusted extension popup page
@@ -185,8 +186,9 @@ export type SenderContext = "popup" | "options" | "content";
 
 /**
  * Purpose:
- * The one route handler shape: a validated request and the sender's context in, the scoped
- * response type out. Every route{Name}.ts exports this shape and handles one operation.
+ * The one route handler shape: a validated request and the sender's context in, the scoped response
+ * type out. Every route{Name}.ts exports this shape and handles one operation, and dispatchRoute
+ * wraps the resolved value in the success envelope.
  *
  * Properties:
  * - `request`: the validated request, never the raw envelope
@@ -320,11 +322,11 @@ cross_target = [
 output_example = '''
 /*
 # Message Router
-Declares the background's one message entry: it authenticates sender.id and classifies the
-sender's context first, parses the envelope, checks the operation's allowlist and delegates to
+Declares the background's one message entry: it authenticates sender.id and classifies the sender's
+context first, parses the envelope, checks the operation's allowlist and delegates to
 background/router/dispatchRoute.ts to validate with the operation's one validator and dispatch to
-exactly one handler. It never fetches a caller-supplied URL, method or header and never returns
-the token.
+exactly one handler. It never fetches a caller-supplied URL, method or header and never returns the
+token. Before it dispatches, the expiry gate signs out a session past its local deadline.
 ## Provides
 - `messageRouter`: the router entry the onMessage listener calls
 - `RouterResponse`: the scoped result or the typed ExtensionError
@@ -464,8 +466,9 @@ function contextOf(sender: MessageSender): SenderContext | null {
 
 /**
  * Purpose:
- * The three contexts the allowlist names, so contextOf's result is exhaustive and a handler
- * switch cannot silently accept a fourth sender.
+ * The three contexts the allowlist names, so contextOf's result is exhaustive and a handler switch
+ * cannot silently accept a fourth sender. contextOf returns null for any other sender, and
+ * messageRouter refuses that message before it parses the envelope.
  *
  * Variants:
  * - `"popup"`: the trusted extension popup page
@@ -489,8 +492,9 @@ export type SenderContext = "popup" | "options" | "content";
 
 /**
  * Purpose:
- * The one route handler shape: a validated request and the sender's context in, the scoped
- * response type out. Every route{Name}.ts exports this shape and handles one operation.
+ * The one route handler shape: a validated request and the sender's context in, the scoped response
+ * type out. Every route{Name}.ts exports this shape and handles one operation, and dispatchRoute
+ * wraps the resolved value in the success envelope.
  *
  * Properties:
  * - `request`: the validated request, never the raw envelope
@@ -521,9 +525,11 @@ dispatch_route_example = '''
 The background-only exhaustive dispatcher pairing each closed OperationName from
 shared/protocol/operations.ts with its validator and route{Name}.ts handler. Switching on
 operationName preserves full static type narrowing without casts or RouteHandler<never, unknown>
-widening, while keeping shared/ inward-only with zero background imports.
+widening, while keeping shared/ inward-only with zero background imports. A payload its validator
+rejects returns that typed error without calling the handler, and every handler result is wrapped
+in the success branch.
 ## Provides
-- `dispatchRoute`: the exhaustive OperationName validator and route dispatcher
+- `dispatchRoute`: the exhaustive OperationName validator and route dispatcher for messageRouter
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: router
@@ -531,7 +537,7 @@ widening, while keeping shared/ inward-only with zero background imports.
 Lifecycle: The module-level dispatch function holds no state across worker wakes. On each wake,
 it uses the operation from the current message to select one validator and one route handler.
 Registrations:
-- None - imported only by messageRouter.ts
+- None - it registers no listener; messageRouter.ts is its only importer and caller
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -568,7 +574,8 @@ import type { SenderContext } from "./messageRouter";
 /**
  * Purpose:
  * Exhaustively narrows every OperationName from operations.ts, runs its single declared validator
- * on the untrusted payload and dispatches the typed value to its one route{Name}.ts handler.
+ * on the untrusted payload and dispatches the typed value to its one route{Name}.ts handler. A
+ * rejected payload returns the validator's typed error without calling any handler.
  *
  * Parameters:
  * - `operationName`: the allow-listed OperationName verified by messageRouter
@@ -870,9 +877,10 @@ capture_start_route_example = '''
 The popup-only capture.start handler: it resolves the active tab, injects the packaged classic
 content bundle with scripting.executeScript under the activeTab grant the popup's action gave, and
 sends that bundle its one capture.mount message. Submission stays content-only: this route never
-reads the page and never sends capture.send.
+reads the page and never sends capture.send. A missing tab, a refused injection or a malformed
+reply returns a typed error to the popup instead of a mount.
 ## Provides
-- `routeCaptureStart`: the one capture.start handler
+- `routeCaptureStart`: the one capture.start handler, answering mounted or the bridge's rejection
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: capture
@@ -999,9 +1007,12 @@ host_permissions_example = '''
 /*
 # Reconcile Host Permissions
 Checks current browser access with permissions.contains for every selected origin. The
-browser owns grants; background serializes updates to the install-local denial preference.
+browser owns grants; background serializes updates to the install-local denial preference. One
+module-level queue orders each read, recorded prompt and revocation, so two options actions never
+interleave their read-modify-write of the remembered denials, and every call reports the verified
+grants and remembered denials among the origins it was given.
 ## Provides
-- `reconcileHostPermissions`: the common background host state operation
+- `reconcileHostPermissions`: the common background host state operation behind the options routes
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: permissions
@@ -1010,7 +1021,8 @@ Lifecycle: Runs in the background worker or event page on a validated options me
 checks current grants and reads persisted denials. The queue orders these checks and preference
 updates within a single wake.
 Registrations:
-- None - called through the options route handlers.
+- None - routePermissionsRequest, routePermissionsRemove and routePreferencesGet call it; it adds no
+  listener
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1033,7 +1045,9 @@ let permissionQueue: Promise<void> = Promise.resolve();
 
 /**
  * Purpose:
- * Reconciles the selected origins with the browser and the install-local denial preference.
+ * Reconciles the selected origins with the browser and the install-local denial preference. It
+ * reads, records or revokes behind one queue, then reports which of the selected origins the
+ * browser grants and which denials are remembered.
  *
  * Parameters:
  * - `patterns`: product-allowlisted origins
@@ -1114,9 +1128,12 @@ permissions_request_route_example = '''
 /*
 # Route Permissions Request
 Records the outcome of an Options click using verified browser access. The options page
-opens the permission prompt before sending the message.
+opens the permission prompt before sending the message, so this route never prompts; it checks each
+selected origin with permissions.contains, remembers a refused origin as an install-local denial
+and clears the denial of a granted one, then answers with the verified grants and the remembered
+denials.
 ## Provides
-- `routePermissionsRequest`: the options-only verification route
+- `routePermissionsRequest`: the options-only verification route for a completed host prompt
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: permissions
@@ -1124,7 +1141,7 @@ opens the permission prompt before sending the message.
 Lifecycle: Runs in the background worker or event page on a validated options message after the
 permission prompt settles. It checks current browser grants before recording any denied origins.
 Registrations:
-- None - called through the options route handlers.
+- None - dispatchRoute calls it for permissions.request from the options page only
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1143,7 +1160,9 @@ import type { SenderContext } from "./messageRouter";
 
 /**
  * Purpose:
- * Records the result of an Options click after checking each selected origin in the browser.
+ * Records the result of an Options click after checking each selected origin in the browser. A
+ * granted origin clears its remembered denial, and a refused one is remembered so the options page
+ * shows it beside its row.
  *
  * Parameters:
  * - `payload`: the validated optional host patterns for the completed prompt
@@ -1156,7 +1175,8 @@ import type { SenderContext } from "./messageRouter";
  * PERMISSION_UNSUPPORTED for a missing permissions API; verification errors are mapped.
  *
  * Side Effects:
- * Updates the install-local denial preference.
+ * Updates the install-local denial preference through the serialized permission queue, adding
+ * refused origins and clearing granted ones.
  *
  * Type Parameters:
  * None
@@ -1186,9 +1206,13 @@ export function routePermissionsRequest(
 permissions_remove_route_example = '''
 /*
 # Route Permissions Remove
-Removes optional host access and returns only origins the browser confirms are absent.
+Removes optional host access and returns only origins the browser confirms are absent. The
+options page sends the patterns the member chose to revoke; the route removes them through the
+serialized permission queue, which also clears their remembered denials, then checks each pattern
+again and reports only those the browser no longer grants, so the panel never shows a revocation
+that did not happen.
 ## Provides
-- `routePermissionsRemove`: the options-only revocation route
+- `routePermissionsRemove`: the options-only revocation route for the member's chosen host patterns
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: permissions
@@ -1196,7 +1220,7 @@ Removes optional host access and returns only origins the browser confirms are a
 Lifecycle: Runs in the background worker or event page on a validated options message. Each call
 awaits the queued removal and returns only selected origins the browser now reports as absent.
 Registrations:
-- None - called through the options route handlers.
+- None - dispatchRoute calls it for permissions.remove from the options page only
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1216,7 +1240,9 @@ import type { SenderContext } from "./messageRouter";
 
 /**
  * Purpose:
- * Revokes access to the selected optional hosts and verifies what access remains.
+ * Revokes access to the selected optional hosts and verifies what access remains. It reports only
+ * the selected origins the browser no longer grants and clears their remembered denials in the same
+ * queued step.
  *
  * Parameters:
  * - `payload`: the validated optional host patterns to revoke
@@ -1262,9 +1288,12 @@ preferences_get_route_example = '''
 /*
 # Route Preferences Get
 Returns the current browser host grants and remembered denials with the other options
-preferences. A browser-side revocation is reflected on the next read.
+preferences. A browser-side revocation is reflected on the next read. It reads the host state
+through the serialized permission queue, the stored locale and the stored notification opt-in
+together, and reports the opt-in as enabled only while the browser still grants notifications.
+A browser without the notifications API reports the opt-in as unavailable.
 ## Provides
-- `routePreferencesGet`: the options-only preference read route
+- `routePreferencesGet`: the options-only preference read route behind the preferences.get message
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: preferences
@@ -1273,7 +1302,7 @@ Lifecycle: Runs in the background worker or event page on a validated options me
 reads the stored locale and notification opt-in and checks current browser grants, so the options
 page reflects any revocation on its next read.
 Registrations:
-- None - called through the options route handlers.
+- None - dispatchRoute calls it for preferences.get from the options page only
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1299,7 +1328,9 @@ import type { SenderContext } from "./messageRouter";
 
 /**
  * Purpose:
- * Reads the options preferences and uses current browser grants to report site access.
+ * Reads the options preferences and uses current browser grants to report site access. It runs the
+ * host reconciliation, the stored locale and the stored opt-in together, and reports the opt-in
+ * only while the notifications grant still holds.
  *
  * Parameters:
  * - `_payload`: the validated empty preferences.get payload
@@ -1365,9 +1396,11 @@ preferences_set_route_example = '''
 # Route Preferences Set
 The options-only preferences.set handler: it stores a validated locale and handles notification
 consent, storing an opt-in only while the notifications permission the options page requested is
-granted and keeping the due-date alarm in step with the opt-in.
+granted and keeping the due-date alarm in step with the opt-in. A refused opt-in stores nothing and
+returns PERMISSION_DENIED or PERMISSION_UNSUPPORTED, and the options page refetches preferences.get
+after every successful save to show the stored values.
 ## Provides
-- `routePreferencesSet`: the one preferences.set handler
+- `routePreferencesSet`: the one preferences.set handler for the locale and the notification opt-in
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: preferences
@@ -1399,8 +1432,9 @@ import type { SenderContext } from "./messageRouter";
 
 /**
  * Purpose:
- * Applies one validated options write: the notification opt-in first, behind the permission
- * check, then the locale, so a refused opt-in stores nothing.
+ * Applies one validated options write: the notification opt-in first, behind the permission check,
+ * then the locale, so a refused opt-in stores nothing. An opt-out clears the due-date alarm, and an
+ * opt-in creates it with the daily period.
  *
  * Parameters:
  * - `payload`: the validated locale and notification opt-in, at least one present

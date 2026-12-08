@@ -54,7 +54,7 @@ body = '''
  * None - the cursor comes from storage.session.
  *
  * Returns:
- * Nothing when the reconcile finishes.
+ * Resolves without a value after reconciliation finishes or its failure has been logged.
  *
  * Errors:
  * A typed ExtensionError is logged with the allow-listed fields and the alarm retries next period.
@@ -187,8 +187,9 @@ output_example = '''
 /*
 # Capture Reconcile Alarm
 Declares the capture-reconcile handler: the named alarm wakes it every minute while a capture is
-pending and every fifteen minutes otherwise, and it refetches from the stored cursor. The handler
-is idempotent: a missed period costs a refetch, never a second capture.
+pending and every fifteen minutes otherwise, and it refetches from the stored cursor. The handler is
+idempotent: a missed period costs a refetch, never a second capture. A rejected cursor read or
+refetch is logged as a typed ExtensionError, and the next period simply tries again.
 ## Provides
 - `captureReconcileAlarm`: the one bounded handler the onAlarm listener calls
 - the cursor read and refetch through reconcileFromCursor
@@ -228,7 +229,7 @@ import { reconcileCursorStore } from "../session/reconcileCursorStore";
  * None - the cursor comes from storage.session.
  *
  * Returns:
- * Nothing when the reconcile finishes.
+ * Resolves without a value after reconciliation finishes or its failure has been logged.
  *
  * Errors:
  * A typed ExtensionError is logged with the allow-listed fields and the alarm retries next period.
@@ -265,20 +266,23 @@ export async function captureReconcileAlarm(): Promise<void> {
 schedule_example = '''
 /*
 # Ensure Scheduled Alarms
-Recreates the named recurring alarms on install and startup using named period constants from
-alarmConstants.ts and awaits each creation (L-148: the file is its primary export,
-src/background/alarms/ensureScheduledAlarms.ts). Never adds event listeners;
-registerAlarmListeners owns alarms.onAlarm.
+Reconciles the named recurring alarms on install, on startup and after every successful sign-in,
+using the period constants from alarmConstants.ts (L-148: the file is its primary export,
+src/background/alarms/ensureScheduledAlarms.ts). A surviving alarm whose period already matches
+keeps its next run, capture-reconcile keeps its one-minute period while a capture is pending, and
+due-date follows the synchronized opt-in. It never adds event listeners; registerAlarmListeners
+owns alarms.onAlarm.
 ## Provides
-- `ensureScheduledAlarms`: creates capture-reconcile and (when opted in) due-date alarms
+- `ensureScheduledAlarms`: keeps or creates capture-reconcile and creates, keeps or clears due-date
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: scheduling
 ## Team: AI Developer
-Lifecycle: Called from onInstalled and onStartup to restore alarms a browser restart may drop.
-Each wake reads the stored notification preference before deciding whether to recreate due-date.
+Lifecycle: Called from onInstalled, onStartup and the successful verify path to restore alarms a
+browser restart or a sign-out may have removed. Each call reads the browser's surviving alarms and
+the stored notification preference again, so nothing is cached between wakes.
 Registrations:
-- None - creates named alarms only; registerAlarmListeners owns alarms.onAlarm
+- None - it creates, reads and clears named alarms only; registerAlarmListeners owns alarms.onAlarm
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -296,28 +300,33 @@ import { preferenceStore } from "../../shared/storage/preferenceStore";
 
 /**
  * Purpose:
- * Ensures the named capture-reconcile alarm and (when notifications are opted in) the daily
- * due-date alarm are scheduled using alarmPeriodsMinutes constants.
+ * Reconciles the two recurring alarms with their alarmPeriodsMinutes constants: capture-reconcile
+ * keeps a surviving one-minute period, which marks a pending capture, and otherwise runs every
+ * fifteen minutes; due-date runs daily only while notifications are opted in. An alarm that
+ * already has the selected period is left alone, so a restart never postpones its next run.
  *
  * Parameters:
- * None - reads opt-in state from preferenceStore.
+ * None - it reads the surviving alarms through the facade and the opt-in from preferenceStore.
  *
  * Returns:
- * Resolves only after the browser has created or refreshed every required named alarm.
+ * Resolves only after every required alarm is kept or created and an opted-out due-date alarm is
+ * cleared.
  *
  * Errors:
- * Propagates storage errors from preferenceStore.notificationsEnabled() and a rejected
- * alarms.create, so onInstalled and onStartup log a scheduling failure instead of missing it.
+ * Propagates a rejected alarms.get, alarms.create or alarms.clear and a storage error from
+ * preferenceStore.notificationsEnabled(), so each caller logs a scheduling failure instead of
+ * missing it.
  *
  * Side Effects:
- * Creates named browser alarms without adding any listeners.
+ * Creates capture-reconcile or due-date only when it is missing or has another period, and clears
+ * due-date when the synchronized opt-in is off; it adds no listener.
  *
  * Type Parameters:
  * None
  *
  * Execution Context:
- * background; invoked by onInstalled and onStartup in the service worker or the event page, after
- * the session access level is set, so a browser restart gets its named alarms back.
+ * background; invoked by onInstalled and onStartup in the service worker or the event page after
+ * the session access level is set, and by the successful verify path before it returns signedIn.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -331,13 +340,21 @@ import { preferenceStore } from "../../shared/storage/preferenceStore";
 export async function ensureScheduledAlarms(): Promise<void> {
   const alarms = {Project}ExtensionApi.alarms;
   if (alarms === undefined) throw new Error("Required alarms API unavailable");
-  await alarms.create(alarmNames.captureReconcile, {
-    periodInMinutes: alarmPeriodsMinutes.captureReconcileIdle,
-  });
-  if (await preferenceStore.notificationsEnabled()) {
-    await alarms.create(alarmNames.dueDate, {
-      periodInMinutes: alarmPeriodsMinutes.dueDateDaily,
-    });
+  const capture = await alarms.get(alarmNames.captureReconcile);
+  const capturePeriod =
+    capture?.periodInMinutes === alarmPeriodsMinutes.captureReconcilePending
+      ? alarmPeriodsMinutes.captureReconcilePending
+      : alarmPeriodsMinutes.captureReconcileIdle;
+  if (capture?.periodInMinutes !== capturePeriod) {
+    await alarms.create(alarmNames.captureReconcile, { periodInMinutes: capturePeriod });
+  }
+  if (!(await preferenceStore.notificationsEnabled())) {
+    await alarms.clear(alarmNames.dueDate);
+    return;
+  }
+  const dueDate = await alarms.get(alarmNames.dueDate);
+  if (dueDate?.periodInMinutes !== alarmPeriodsMinutes.dueDateDaily) {
+    await alarms.create(alarmNames.dueDate, { periodInMinutes: alarmPeriodsMinutes.dueDateDaily });
   }
 }
 '''
@@ -346,8 +363,10 @@ session_expiry_example = '''
 /*
 # Session Expiry Alarm
 Declares the session-expiry handler: the one-shot alarm backgroundSession.startSession schedules at
-the persisted local deadline wakes it, and it signs the live Session out through the same owner
-that authorizes requests, so the bearer, the redactor map and every alarm go together.
+the persisted local deadline wakes it, and it signs the live Session out through the same owner that
+authorizes requests, so the bearer, the redactor map and every alarm go together. An early or stale
+alarm finds the deadline ahead or already cleared and changes nothing, and a teardown failure is
+logged rather than thrown.
 ## Provides
 - `sessionExpiryAlarm`: the one bounded handler the onAlarm listener calls for session-expiry
 ## Architecture Layer: background
@@ -377,7 +396,8 @@ import { backgroundSession } from "../api/backgroundSession";
 /**
  * Purpose:
  * The one bounded handler for the session-expiry alarm: it asks the session owner to discard the
- * session whose persisted deadline has passed, clearing the live Session with it.
+ * session whose persisted deadline has passed, clearing the live Session with it. An alarm that
+ * fires before the deadline changes nothing.
  *
  * Parameters:
  * None - the deadline comes from storage.session.

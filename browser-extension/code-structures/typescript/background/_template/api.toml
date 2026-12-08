@@ -56,7 +56,7 @@ body = '''
  * HEADER_DEVICE_ID plus credentials: omit.
  *
  * Parameters:
- * - `session`: the one live Session backgroundSession restored from storage.session
+ * - `session`: the one live Session backgroundSession restored from storage.session for this wake
  *
  * Returns:
  * The one ApiClient; backgroundSession is its only caller, once per wake.
@@ -221,8 +221,9 @@ output_example = '''
 Declares the extension's one transport construction: it reads the base URL from
 VITE_{PROJECT}_EXTENSION_API_BASE_URL, wraps the live Session backgroundSession owns, reads the
 DeviceId per request, sends credentials: omit through the fetch implementation and lets api-client
-build the wire headers. api-client owns retries, the envelope and the idempotency key; no other
-file constructs it.
+build the wire headers. api-client owns retries, the envelope and the idempotency key; no other file
+constructs it. A 401 clears the live Session through onUnauthorized, and its token store then runs
+the full sign-out teardown.
 ## Provides
 - `createApiClient`: the one ApiClient construction backgroundSession calls once per wake
 - `readBaseUrl`: the environment read that fails closed when the value is missing
@@ -263,7 +264,7 @@ import type { Session } from "@{project}/api-client";
  * HEADER_DEVICE_ID plus credentials: omit.
  *
  * Parameters:
- * - `session`: the one live Session backgroundSession restored from storage.session
+ * - `session`: the one live Session backgroundSession restored from storage.session for this wake
  *
  * Returns:
  * The one ApiClient; backgroundSession is its only caller, once per wake.
@@ -327,7 +328,9 @@ session_owner_example = '''
 Declares the background's one live Session and ApiClient owner. Every wake opens it once from
 storage.session; session.verify, session.signOut, the expiry gate, the session-expiry alarm and
 every wire request use this same Session, so a sign-in authorizes the next request at once and a
-sign-out or expiry leaves no restored client holding a cleared bearer.
+sign-out or expiry leaves no restored client holding a cleared bearer. Sign-in, sign-out and
+expiry run one at a time, so overlapping transitions never interleave their storage or alarm
+writes.
 ## Provides
 - `backgroundSession`: apiClient, startSession, signOut and discardExpiredSession over one Session
 - `BackgroundSession`: the owner's type, which verifyLogin receives
@@ -335,10 +338,11 @@ sign-out or expiry leaves no restored client holding a cleared bearer.
 ## Extension Context: background
 ## Bounded Context: session
 ## Team: AI Developer
-Lifecycle: The owner is rebuilt on every wake from storage.session: restore() loads the bearer, the
-persisted deadline gates the first session-dependent dispatch and nothing outlives the worker.
-startSession persists the deadline before the bearer and then schedules session-expiry, so a
-worker that dies mid-sign-in still meets the deadline on its next wake.
+Lifecycle: The owner is rebuilt on every wake from storage.session: restore() loads the bearer, a
+bearer stored without its deadline is cleared, the persisted deadline gates the first
+session-dependent dispatch and nothing outlives the worker. startSession persists the deadline
+before the bearer and then schedules session-expiry, so a worker that dies mid-sign-in still
+meets the deadline on its next wake; a failure after the bearer is set clears it again.
 Registrations:
 - None - the router, the runtime listeners and the session-expiry alarm call it by name
 
@@ -366,9 +370,14 @@ import type { ApiClient } from "@{project}/api-client";
 /** This wake's one live session, opened once from storage.session and shared by every caller. */
 let live: Promise<LiveSession> | null = null;
 
+/** The settled tail of this wake's session transitions; the next transition starts after it. */
+let transitions: Promise<void> = Promise.resolve();
+
 /**
  * Purpose:
- * Holds this wake's live Session and the ApiClient built around it.
+ * Holds this wake's live Session and the ApiClient built around it. restoreLiveSession creates
+ * both once per wake after the stored bearer is restored, and every apiClient call, session
+ * transition and alarm handler receives this same pair.
  *
  * Properties:
  * - `session`: the api-client Session over the sessionStore token store
@@ -394,20 +403,24 @@ type LiveSession = {
 /**
  * Purpose:
  * The background's one session owner: it hands out the one ApiClient and keeps its live Session
- * synchronized with storage.session and the persisted deadline on sign-in, sign-out and expiry.
+ * synchronized with storage.session and the persisted deadline on sign-in, sign-out and expiry,
+ * running those transitions one at a time in call order.
  *
  * Properties:
  * - `apiClient`: resolves this wake's one ApiClient after the stored bearer is restored
- * - `startSession`: after a successful verify, persists the local deadline, sets the bearer on the
- *   live Session, awaits its queued save, and schedules the session-expiry alarm
- * - `signOut`: clears the live Session and awaits its queued teardown (storage,
- *   redactor map and all three alarms), surfacing that teardown's aggregate failure
+ * - `startSession`: after a successful verify and every earlier transition, persists the local
+ *   deadline, sets the bearer on the live Session, awaits its queued save and schedules the
+ *   session-expiry alarm; a failure after the bearer is set clears it, awaits that teardown and
+ *   rethrows the original failure
+ * - `signOut`: after every earlier transition, clears the live Session and awaits its queued
+ *   teardown (storage, redactor map and all three alarms), surfacing that teardown's failure
  * - `discardExpiredSession`: signs out when the persisted deadline has passed and reports whether
  *   it did, so every cold wake gates session-dependent work on the same bound
  *
  * Invariants:
  * No caller builds a second Session or ApiClient, and no caller writes the bearer behind the live
- * Session; the bearer never leaves the background.
+ * Session; the bearer never leaves the background. A transition starts only after the previous
+ * one settled, so a sign-out's teardown never erases the next sign-in's deadline or alarm.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -423,39 +436,49 @@ export const backgroundSession = {
     return (await openLiveSession()).apiClient;
   },
 
-  async startSession(token: string, nowMs: number = Date.now()): Promise<void> {
-    const { session } = await openLiveSession();
-    const expiresAtMs = nowMs + SESSION_LIFETIME_MS;
-    await sessionStore.setExpiresAtMs(expiresAtMs);
-    session.setToken(token, expiresAtMs);
-    await session.persisted();
-    await requireAlarms().create(alarmNames.sessionExpiry, { when: expiresAtMs });
+  startSession(token: string, nowMs: number = Date.now()): Promise<void> {
+    return serialize(async () => {
+      const { session } = await openLiveSession();
+      const expiresAtMs = nowMs + SESSION_LIFETIME_MS;
+      await sessionStore.setExpiresAtMs(expiresAtMs);
+      session.setToken(token, expiresAtMs);
+      try {
+        await session.persisted();
+        await requireAlarms().create(alarmNames.sessionExpiry, { when: expiresAtMs });
+      } catch (error: unknown) {
+        // The token store logged any failed teardown; the caller still gets the original failure.
+        await clearSession(session).catch(() => undefined);
+        throw error;
+      }
+    });
   },
 
-  async signOut(): Promise<void> {
-    const { session } = await openLiveSession();
-    session.clear();
-    await session.persisted();
+  signOut(): Promise<void> {
+    return serialize(async () => clearSession((await openLiveSession()).session));
   },
 
-  async discardExpiredSession(nowMs: number = Date.now()): Promise<boolean> {
-    const expiresAtMs = await sessionStore.getExpiresAtMs();
-    if (expiresAtMs === undefined || nowMs < expiresAtMs) return false;
-    await backgroundSession.signOut();
-    return true;
+  discardExpiredSession(nowMs: number = Date.now()): Promise<boolean> {
+    return serialize(async () => {
+      const expiresAtMs = await sessionStore.getExpiresAtMs();
+      if (expiresAtMs === undefined || nowMs < expiresAtMs) return false;
+      await clearSession((await openLiveSession()).session);
+      return true;
+    });
   },
 } as const;
 
 /**
  * Purpose:
  * Names the owner's shape for a flow that receives it as a parameter, such as verifyLogin, so a
- * background/session file never constructs or imports a second owner.
+ * background/session file never constructs, imports or replaces the one owner it was given.
  *
  * Properties:
- * - The four members of backgroundSession, with their exact signatures.
+ * - The four members of backgroundSession (apiClient, startSession, signOut and
+ *   discardExpiredSession), with their exact signatures.
  *
  * Invariants:
- * The type follows the one owner object; there is no second implementation.
+ * The type follows the one owner object; there is no second implementation and no test-only
+ * variant.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -467,6 +490,13 @@ export const backgroundSession = {
  * Related_tickets: N/A
  */
 export type BackgroundSession = typeof backgroundSession;
+
+/** Runs one session transition after every earlier one settles, so no two of them interleave. */
+function serialize<T>(transition: () => Promise<T>): Promise<T> {
+  const run = transitions.then(transition);
+  transitions = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 /** Opens this wake's live session once; a failed open is retried by the next caller. */
 function openLiveSession(): Promise<LiveSession> {
@@ -493,7 +523,17 @@ async function restoreLiveSession(): Promise<LiveSession> {
     },
   });
   await session.restore();
+  if (session.state.kind === "signedIn" && (await sessionStore.getExpiresAtMs()) === undefined) {
+    // A bearer without its local deadline could outlive the session bound, so it is dropped.
+    await clearSession(session);
+  }
   return { session, apiClient: createApiClient(session) };
+}
+
+/** Clears the live Session and awaits its token store's teardown, rejecting when it failed. */
+async function clearSession(session: Session): Promise<void> {
+  session.clear();
+  await session.persisted();
 }
 
 /** Returns the alarms API session-expiry needs; every manifest requests the alarms permission. */

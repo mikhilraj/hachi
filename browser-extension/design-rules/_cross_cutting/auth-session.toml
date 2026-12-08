@@ -50,7 +50,8 @@ one-time code, never the identity API. Sign-out clears the session, the redactor
 [sign_in]
 default = "the wire's phone-OTP flow: PATH_SESSION_LOGIN and PATH_SESSION_VERIFY, run by the background"
 collect = "the popup collects the number and the code; it never sees the response's bearer"
-otp_window = "the login response's otp_expires_at_ms and resend_after_ms drive the popup's resend timer; no challenge id is on the wire"
+otp_window = "the login response's otp_expires_at_ms (epoch milliseconds) and resend_after_ms (a delay in milliseconds) drive the popup's resend timer: the popup keeps the expiry, sets its resend deadline to Date.now() + resendAfterMs and enables the localized resend action once that deadline or the expiry passes; no challenge id is on the wire"
+recurring_alarms = "a successful verify awaits ensureScheduledAlarms after backgroundSession.startSession and before it returns signedIn, because sign-out cleared capture-reconcile and due-date; a scheduling failure is logged as at startup and does not undo the stored sign-in"
 wrong_code = "a wrong code spends the challenge (L-137); the popup starts a new login rather than retrying silently"
 oidc = "when the product uses OIDC: a first-party web tab, a one-time code returned to the background, an exchange on the product's existing session route; no cookie is set or read and the bearer is never in a URL"
 oidc_gap = "if the product has no existing exchange route, the OIDC path is later work and needs its own wire-contract row  # [confirm] (S-24)"
@@ -59,9 +60,9 @@ identity_api = "the identity API is never used; Safari has none"
 [token]
 store = "storage.session, written by the background only"
 access_level = "TRUSTED_CONTEXTS where setAccessLevel exists (Chrome 102+, Safari 17.1+); Firefox has none, so the adapter is not exposed and the router never returns the token"
-transport = "background/api/backgroundSession.ts owns the one live Session and ApiClient per wake: the Session's SessionTokenStore is backed by sessionStore's storage.session values and restores the bearer before the first call (RE-2), and verifyLogin, sign-out, the expiry gate and every request use that same Session, so a sign-in authorizes the next request at once"
+transport = "background/api/backgroundSession.ts owns the one live Session and ApiClient per wake: the Session's SessionTokenStore is backed by sessionStore's storage.session values and restores the bearer before the first call (RE-2), and verifyLogin, sign-out, the expiry gate and every request use that same Session, so a sign-in authorizes the next request at once; startSession, signOut and discardExpiredSession run one at a time in call order, a failure after setToken clears the live Session before it is rethrown, and a restored bearer without its persisted deadline is cleared"
 fetch = "credentials: 'omit'; Authorization: Bearer; the token never appears in a URL, a log or a store listing"
-lifetime = "until sign-out or a browser restart; a restart signs the member in again"
+lifetime = "until sign-out or a browser restart; after browser restart, the member must sign in again"
 x_device_id = "a separate per-install X-Device-Id from storage.local, never derived from the member or the page"
 
 [expiry]
@@ -96,6 +97,7 @@ check = """
 - Is the bearer only in storage.session and never in a URL, cookie or log?
 - Does a 401 clear the session and a 426 render update-required?
 - Does sign-out clear the session, the redactor map and the alarms?
+- Does a successful verify restore the recurring alarms before it returns signedIn?
 """
 
 [example]
@@ -115,6 +117,11 @@ export async function verifyLogin(
       body: { phone_number: phoneNumber, otp } satisfies VerifyOtpRequest,
     });
     await owner.startSession(result.device_token);
+    // Sign-out cleared the recurring alarms; restore them before reporting the sign-in, logging a
+    // scheduling failure as startup does instead of failing a sign-in that is already stored.
+    await ensureScheduledAlarms().catch((error: unknown) => {
+      logExtensionError(toExtensionError(error));
+    });
     return { kind: "signedIn", member: { userId: result.user_id } };
   } catch (error: unknown) {
     if (isApiError(error) && error.code === "UNAUTHENTICATED") {
@@ -134,6 +141,7 @@ read_first = [
 do = [
   "run the login and verify flow in the background",
   "store the device_token through backgroundSession.startSession, never behind the live Session",
+  "await ensureScheduledAlarms on a successful verify before returning signedIn",
   "start a new login after a wrong code",
 ]
 never = [
