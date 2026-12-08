@@ -58,8 +58,9 @@ public actor {swift_module_prefix} {
     public nonisolated let diagnostics: any Diagnostics
 
     private nonisolated let snapshots = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
+    private nonisolated let keyProvider: KeychainKeyProvider?
 
-    package init() {
+    package init(keyProvider: KeychainKeyProvider? = nil) {
         let gates = SurfaceGates.makeInitial(snapshots)
         self.loans = gates.loans
         self.holds = gates.holds
@@ -86,7 +87,7 @@ The app binds its product facade accessors from the emitted public properties. F
 
 One actor, one `static let shared`, one `nonisolated let` per surface and two lifecycle methods. `initialize` is `async throws` and awaits every phase; a second call throws `conflict(code: ErrorCodes.coreAlreadyCreated)`. The surfaces are created by `SurfaceGates` before `initialize` returns.
 
-`shared` is the only global the SDK allows. It is a `let`, so a test cannot swap it; a test builds its own `{swift_module_prefix}()` and injects an `SdkConfig` with a temporary Application Support directory.
+`shared` is the only global the SDK allows. It is a `let`, so a test cannot swap it; a test builds its own `{swift_module_prefix}(keyProvider:)` with a real `KeychainKeyProvider` over a `test.loans` item and `useDataProtectionKeychain: false`, because an unsigned test host has no Keychain entitlement on macOS. The app never passes the parameter: `nil` makes `KeychainPhase` build the SDK's own provider over the data-protection Keychain. The parameter is `package`, so a host never sees it.
 
 The surfaces are `nonisolated let` because they are `Sendable` values with their own locks. Reading `sdk.loans` does not hop to the actor; only `initialize` and `shutdown` are isolated; the five read-only members are `nonisolated` so a host can read them outside the actor.
 
@@ -142,7 +143,7 @@ phases = "Config reads `SdkConfig` first; Observability opens the log; Scope cre
 [rules]
 no_business = "no business condition and no switch over domain state"
 no_adapter = "the only adapter is `SettingsOpener`"
-no_task = "no `Task` outside `ScopePhase`'s tree"
+no_task = "two unstructured `Task`s and no other: the start-up task `initialize` keeps in `startup`, bounded because `shutdown()` cancels it and awaits its rollback, and one forwarding task per `state` reader, cancelled when that reader's stream terminates; every service task is a child of `ScopePhase`'s tree"
 storage = "no `UIApplication`, no `UIViewController`; only the Application Support URL"
 no_global = "`shared` is the only `static`; every other member is an instance member"
 no_forwarding = "a surface is returned as built; the actor never wraps or re-implements a surface call"
@@ -202,9 +203,9 @@ signature = "public func shutdown() async"
 returns = "Void"
 throws = "never; a failed close is logged with its correlation id"
 description = '''
-Cancels the tree and closes the core; a second call is a no-op. The order is the reverse of start: stop capture, remove observers, cancel `ScopePhase`'s task tree, close the native library, then publish `.shutDown`.
+Publishes `.shutDown` first, before it awaits anything, so every surface answers `shutDown` from that moment; then it cancels an in-flight start and awaits the start task's own rollback, and stops the started tree in the reverse of start: close the core, zeroise the key, cancel `ScopePhase`'s task tree, detach the sinks. A second call while one runs returns at once, and a call after one finished changes nothing.
 
-`shutdown` is safe before `initialize`, where it is a no-op, and after a failed start, where it publishes `.shutDown` and releases the lifecycle for a retry. While a phase runs it cancels the start, waits until the start has stopped what it built, transitions to `.shutDown`, and returns (`CancellationError` propagates untouched to the cancelled `initialize` caller). It never throws: a close that fails is logged and the surface is dropped anyway.
+`shutdown` is safe before `initialize`: it publishes `.shutDown`, so a surface called afterwards answers `shutDown` rather than `notInitialised`, and a later `initialize` starts a new generation. After a failed start it publishes `.shutDown` and releases the lifecycle for a retry. While a phase runs it cancels the start, waits until the start has stopped what it built, transitions to `.shutDown`, and returns (`CancellationError` propagates untouched to the cancelled `initialize` caller). It never throws: a close that fails is logged and the surface is dropped anyway.
 
 A host calls it from the teardown task, not from `deinit`; an actor's `deinit` cannot await. A test calls it in `tearDown`, so the next test starts from `.idle` in a fresh instance.
 '''
@@ -295,6 +296,7 @@ import {swift_module_prefix}Kernel
 import {swift_module_prefix}KioskApi
 import {swift_module_prefix}LendingApi
 import {swift_module_prefix}MembersApi
+import {swift_module_prefix}SharedKeychainInfrastructure
 
 /// The face the host app holds.
 ///
@@ -306,30 +308,34 @@ import {swift_module_prefix}MembersApi
 /// Responsibilities:
 /// - Publishes `.starting`, `.ready`, `.failed` and `.shutDown` on `state`
 /// - Opens `SurfaceGates` after `CorePhase`, so a surface read after `.ready` is present
-/// - Stops the tree in reverse order; a second `shutdown` is a no-op
+/// - Publishes `.shutDown` first, then stops the tree in reverse order; a second `shutdown`
+///   is a no-op
 ///
 /// Isolation:
 /// An actor; every surface is `Sendable` and `nonisolated`, so a call does not hop first.
+///
+/// Since: 1.0.0
 public actor {swift_module_prefix} {
-    /// The loan ledger; usable once `state` is `.ready`.
+    /// The loan ledger; usable once `state` is `.ready`; Since: 1.0.0.
     public nonisolated let loans: Loans
 
-    /// The hold queue; a ready hold becomes a loan at the desk.
+    /// The hold queue; a ready hold becomes a loan at the desk; Since: 1.0.0.
     public nonisolated let holds: Holds
 
-    /// The fine ledger; every amount is in minor units.
+    /// The fine ledger; every amount is in minor units; Since: 1.0.0.
     public nonisolated let fines: Fines
 
-    /// The receipt store; one receipt per settled loan.
+    /// The receipt store; one receipt per settled loan; Since: 1.0.0.
     public nonisolated let receipts: Receipts
 
     /// The agent's pending approvals and their two decisions; usable once `state` is `.ready`.
+    /// Since: 1.0.0
     public nonisolated let approvals: Approvals
 
-    /// The product's account operations.
+    /// The product's account operations; Since: 1.0.0.
     public nonisolated let members: any Members
 
-    /// The product's redacted diagnostic log.
+    /// The product's redacted diagnostic log; Since: 1.0.0.
     public nonisolated let diagnostics: any Diagnostics
 
     private nonisolated let snapshots = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
@@ -352,7 +358,7 @@ public actor {swift_module_prefix} {
     /// The SDK package version `version` reports; named once, never spelled at a use site.
     private nonisolated let packageVersion = SdkVersion(major: 1, minor: 0, patch: 0)
 
-    /// The lifecycle; a new reader gets the current value first, then every change.
+    /// The lifecycle; a new reader gets the current value first, then every change; Since: 1.0.0.
     public nonisolated var state: SdkStateStream<SdkState> {
         SdkStateStream(value: { self.snapshots.value.phase }, changes: SdkEventStream {
             let updates = await self.snapshots.stream.changes().subscribe()
@@ -367,24 +373,29 @@ public actor {swift_module_prefix} {
     }
 
     /// True once `state` is `.ready`; a convenience over `state`, never a second flag.
+    /// Since: 1.0.0
     public nonisolated var isInitialized: Bool {
         snapshots.value.phase == .ready
     }
 
-    /// The SDK package version; the same value in every state.
+    /// The SDK package version; the same value in every state; Since: 1.0.0.
     public nonisolated var version: SdkVersion {
         packageVersion
     }
 
-    /// The native core's version string; empty until `state` is `.ready`.
+    /// The native core's version string; empty until `state` is `.ready`; Since: 1.0.0.
     public nonisolated var coreVersion: String {
         snapshots.value.graph?.coreVersion ?? ""
     }
 
     /// The capabilities read once at start-up; empty until `state` is `.ready`, frozen after.
+    /// Since: 1.0.0
     public nonisolated var capabilities: Set<Capability> {
         snapshots.value.graph?.capabilities ?? []
     }
+
+    /// The Keychain provider a test passes; `nil` in the app, so `KeychainPhase` builds its own.
+    private nonisolated let keyProvider: KeychainKeyProvider?
 
     private var startup: Task<BootstrapContext, Error>?
     private var isStopping = false
@@ -392,7 +403,11 @@ public actor {swift_module_prefix} {
 
     /// Creates an isolated facade instance with gated surfaces ready to bind on
     /// `initialize(config:)`.
-    package init() {
+    ///
+    /// Parameters:
+    /// - `keyProvider`: the app leaves it `nil`; an unsigned test host passes a provider over a
+    ///   `test.loans` item with `useDataProtectionKeychain: false`.
+    package init(keyProvider: KeychainKeyProvider? = nil) {
         let gates = SurfaceGates.makeInitial(snapshots)
         self.loans = gates.loans
         self.holds = gates.holds
@@ -401,9 +416,12 @@ public actor {swift_module_prefix} {
         self.approvals = gates.approvals
         self.members = gates.members
         self.diagnostics = gates.diagnostics
+        self.keyProvider = keyProvider
     }
 
     /// Starts the SDK; a second call throws `coreAlreadyCreated`.
+    ///
+    /// Since: 1.0.0
     public func initialize(config: SdkConfig) async throws {
         guard !isStopping, startup == nil, activeContext == nil else {
             throw SdkError.conflict(code: ErrorCodes.coreAlreadyCreated)
@@ -416,7 +434,8 @@ public actor {swift_module_prefix} {
         lifecycle = .starting
         let id = UUID()
         startID = id
-        let task = Task { try await Bootstrap().run(config: config) }
+        let keyProvider = self.keyProvider
+        let task = Task { try await Bootstrap().run(config: config, keyProvider: keyProvider) }
         startup = task
         do {
             let context = try await withTaskCancellationHandler {
@@ -460,6 +479,8 @@ public actor {swift_module_prefix} {
     }
 
     /// Stops the SDK and waits for in-flight bootstrap rollback; safe to call twice.
+    ///
+    /// Since: 1.0.0
     public func shutdown() async {
         guard !isStopping else { return }
         isStopping = true
@@ -478,25 +499,36 @@ public actor {swift_module_prefix} {
         startID = nil
     }
 
-    /// The one sanctioned global of the SDK.
+    /// The one sanctioned global of the SDK; Since: 1.0.0.
     public static let shared = {swift_module_prefix}()
 }
 
 // Tests/{swift_module_prefix}Tests/FacadeTests.swift
 //
 // ## Provides
-// The second-start expectation and the shutdown teardown.
+// The second-start expectation, the shutdown teardown and the corrupt-key start.
 
+import Foundation
 import {swift_module_prefix}Kernel
+import Security
 import Testing
 @testable import {swift_module_prefix}
+@testable import {swift_module_prefix}SharedKeychainInfrastructure
+
+/// A real provider over one `test.loans` item in the login Keychain: an unsigned test host has
+/// no Keychain entitlement on macOS, so a test never touches the app's own item.
+func testKeys(_ account: String) -> KeychainKeyProvider {
+    KeychainKeyProvider(service: "test.loans", account: account, useDataProtectionKeychain: false)
+}
 
 @Suite("Facade lifecycle")
 struct FacadeTests {
     /// A second start on the same instance is a conflict, not a restart.
     @Test
     func secondInitializeThrowsConflict() async throws {
-        let sdk = {swift_module_prefix}()
+        let keys = testKeys("facade-second-start")
+        defer { _ = SecItemDelete(keys.itemQuery() as CFDictionary) }
+        let sdk = {swift_module_prefix}(keyProvider: keys)
         try await sdk.initialize(config: deskConfig())
         defer { Task { await sdk.shutdown() } }
 
@@ -517,7 +549,9 @@ struct FacadeTests {
     /// The read-only members are neutral before `.ready` and again after `shutdown()`.
     @Test
     func readOnlyMembersFollowTheLifecycle() async throws {
-        let sdk = {swift_module_prefix}()
+        let keys = testKeys("facade-read-only")
+        defer { _ = SecItemDelete(keys.itemQuery() as CFDictionary) }
+        let sdk = {swift_module_prefix}(keyProvider: keys)
         #expect(!sdk.isInitialized)
         #expect(sdk.coreVersion.isEmpty)
         #expect(sdk.capabilities.isEmpty)
@@ -531,6 +565,26 @@ struct FacadeTests {
         #expect(!sdk.isInitialized)
         #expect(sdk.coreVersion.isEmpty)
         #expect(sdk.capabilities.isEmpty)
+    }
+
+    /// A 16-byte stored key fails the start with the non-retryable `STORE_LOCKED`, and `state`
+    /// reports the same public error; the item is never replaced by a fresh key.
+    @Test
+    func shortStoredKeyFailsTheStartAsStoreLocked() async throws {
+        let keys = testKeys("facade-short-key")
+        _ = SecItemDelete(keys.itemQuery() as CFDictionary)
+        let planted = keys.addAttributes(value: Data(repeating: 7, count: 16))
+        try #require(SecItemAdd(planted as CFDictionary, nil) == errSecSuccess)
+        defer { _ = SecItemDelete(keys.itemQuery() as CFDictionary) }
+        let sdk = {swift_module_prefix}(keyProvider: keys)
+
+        let refused = SdkError.codeRefused(code: ErrorCodes.storeLocked)
+        await #expect(throws: refused) {
+            try await sdk.initialize(config: deskConfig())
+        }
+        #expect(sdk.state.value == .failed(refused))
+        #expect(!refused.retryable)
+        await sdk.shutdown()
     }
 }
 

@@ -6,11 +6,11 @@
 category = "capability_owner"
 layer = "dependency_owner"
 description = '''
-The capability infrastructure owner `{swift_module_prefix}SharedKeychainInfrastructure` (S-68): the only target that imports `Security`. `KeychainKeyProvider: KeyProvider` generates the 32-byte database key once with `SecRandomCopyBytes`, stores it as a generic-password item with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (S-5), reads it once per process and returns it as `SecureBytes`. There is no key pair, no public key and no signing.
+The capability infrastructure owner `{swift_module_prefix}SharedKeychainInfrastructure` (S-68): the only target that imports `Security`. `KeychainKeyProvider: KeyProvider` generates the 32-byte database key once with `SecRandomCopyBytes`, stores it as a generic-password item with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (S-5), in the data-protection Keychain on macOS, reads it once per process and returns it as `SecureBytes`. There is no key pair, no public key and no signing.
 
-The target is deliberately small: one class, one method, two strings and one Keychain query is the whole surface a reviewer audits before trusting the store behind the loan ledger. The key is returned as `SecureBytes`; the caller zeroises it after `create`, and the owner keeps no copy, no cache and no default.
+The target is deliberately small: one class, one method, two strings, one Keychain flag and one Keychain query builder is the whole surface a reviewer audits before trusting the store behind the loan ledger. The key is returned as `SecureBytes`; the caller zeroises it after `create`, and the owner keeps no copy, no cache and no default.
 
-Edge cases the owner owns. First run: no item, so it generates and adds. Later runs: the item exists, so it reads and never regenerates, because a second key would orphan every loan, renewal and fine already written under the first. Device locked since boot: the S-5 item is unreadable, the status is not `errSecItemNotFound`, and the call answers `.unavailable`; the desk keeps the old store closed rather than opening an empty one beside it. An item written by an older build with a wider accessibility class is still readable, and the next add keeps the S-5 class because the owner never updates in place.
+Edge cases the owner owns. First run: no item, so it generates and adds. Later runs: the item exists, so it reads and never regenerates, because a second key would orphan every loan, renewal and fine already written under the first. Device locked since boot: the S-5 item is unreadable, the status is not `errSecItemNotFound`, and the call answers `.unavailable`; the desk keeps the old store closed rather than opening an empty one beside it. A stored item that is not 32 bytes answers `.corrupt(code: ErrorCodes.storeLocked)`: it can never open the store, a retry reads it again, and the owner never pads, truncates or overwrites it. An item written by an older build with a wider accessibility class is still readable, and the next add keeps the S-5 class because the owner never updates in place.
 
 A generation or add failure is reported once and is never retried in a loop. A retry that succeeded on the second attempt would hide the first failure in the log while leaving a partially written item behind.
 '''
@@ -38,10 +38,15 @@ body = '''
 package final class KeychainKeyProvider: KeyProvider, Sendable {
     private let service: String
     private let account: String
+    private let useDataProtectionKeychain: Bool
 
-    package init(service: String, account: String) { ... }
+    package init(service: String, account: String, useDataProtectionKeychain: Bool = true) { ... }
 
     package func databaseKey(createIfMissing: Bool) -> Result<SecureBytes, PortError> { ... }
+
+    func itemQuery() -> [String: Any] { ... }
+
+    func addAttributes(value: Data) -> [String: Any] { ... }
 
     private func read() -> Result<SecureBytes?, PortError> { ... }
 
@@ -49,7 +54,9 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
 }
 '''
 notes = '''
-One `final class: Sendable` with one public method and two private helpers. The initializer takes the service and account from the constants target, so no string literal is written here. `read()` builds the query from those two strings and returns `nil` only for `errSecItemNotFound`; any other status is `.unavailable`, which is how a locked device is kept apart from a fresh install. `write()` adds the item with the S-5 accessibility class and never calls `SecItemUpdate`, so an older item cannot be widened by this code.
+One `final class: Sendable` with one public method, two internal query builders and two private helpers. The initializer takes the service and account from the constants target, so no string literal is written here. `itemQuery()` is the one place the item's identity is built; on macOS it adds `kSecUseDataProtectionKeychain`, because only the data-protection Keychain enforces the S-5 accessibility class there (the file-based login Keychain ignores it). `read()` starts from `itemQuery()` and returns `nil` only for `errSecItemNotFound`; any other status is `.unavailable`, which is how a locked device is kept apart from a fresh install, and an item that is not 32 bytes is `.corrupt(code: ErrorCodes.storeLocked)`, because a retry reads the same item. `write()` adds `addAttributes(value:)`, the item query with the S-5 accessibility class, and never calls `SecItemUpdate`, so an older item cannot be widened by this code.
+
+`useDataProtectionKeychain` defaults to `true` and the app never passes it. An unsigned `swift test` host has no Keychain entitlement on macOS, so the data-protection Keychain refuses its add with `errSecMissingEntitlement`; a test passes `false` through this `package` seam and uses a `test.loans` item in the login Keychain. There is no fake key and no `#if DEBUG` branch: the test runs the same read, generation and add code. The two query builders are internal so the owner's test reads the built dictionary through `@testable import`.
 
 The key is generated into a local `[UInt8]`, copied into `Data` for the one add call, and the local buffer is zeroised before the method returns. The key is never logged, never written to a file and never placed in `UserDefaults`. One process-wide lock serialises first reads and creation. A duplicate add reads back the winning item.
 '''
@@ -57,7 +64,7 @@ The key is generated into a local `[UInt8]`, copied into `Data` for the one add 
 [conformances]
 required = ["Sendable"]
 notes = '''
-`Sendable` because the class stores only the service and account strings, both immutable `let`s. A static Foundation `NSLock` serialises the read-or-create transaction across providers. The class is not an actor because the Keychain call is synchronous and the phase calls it once; making it an actor would force `await` into a startup path that has no other suspension point. `KeyProvider` is the only protocol it implements, and the method returns a kernel `Result` instead of throwing, so the phase keeps one error vocabulary.
+`Sendable` because the class stores only the service and account strings and the Keychain choice, all immutable `let`s. A static Foundation `NSLock` serialises the read-or-create transaction across providers. The class is not an actor because the Keychain call is synchronous and the phase calls it once; making it an actor would force `await` into a startup path that has no other suspension point. `KeyProvider` is the only protocol it implements, and the method returns a kernel `Result` instead of throwing, so the phase keeps one error vocabulary.
 '''
 
 [owner]
@@ -65,25 +72,26 @@ target = "{swift_module_prefix}SharedKeychainInfrastructure"
 kind = "capability (strict DDD infrastructure target, S-68)"
 wraps = "Security: SecRandomCopyBytes, SecItemAdd, SecItemCopyMatching, SecItemDelete"
 facade = "KeychainKeyProvider: KeyProvider (consumed strictly by {swift_module_prefix} KeychainPhase)"
-accessibility = "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly (S-5)"
+accessibility = "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly (S-5), in the data-protection Keychain on macOS (kSecUseDataProtectionKeychain)"
 
 [only_importer]
-rule = "No other target imports `Security` or names `SecItemAdd`, `SecItemCopyMatching` or `SecRandomCopyBytes`; KeychainPhase calls `databaseKey(createIfMissing:)` with the database existence check."
+rule = "No other source target imports `Security` or names `SecItemAdd`, `SecItemCopyMatching` or `SecRandomCopyBytes`; KeychainPhase calls `databaseKey(createIfMissing:)` with the database existence check. A test target may import `Security` only to plant or remove a fixture item under the `test.loans` service, through the owner's own `itemQuery()` and `addAttributes(value:)`."
 why = "the database key has one owner and one path; a second import site is a second place key material can reach a log, a public type or a backup."
 
 [rules]
 generate = "once per process install; a second call reads the existing item and never regenerates"
 zeroise = "the caller zeroises the bytes after `create`; the owner keeps no copy"
 never = "no key pair, no `publicKey()`, no `sign()` and no handshake signature"
-failure = "a locked device, a refused add or a corrupt item is `PortError.unavailable`; no store is opened"
-accessibility = "`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` on every add (S-5)"
+failure = "a locked device or a refused add is `PortError.unavailable`; an item that is not 32 bytes is `PortError.corrupt(code: ErrorCodes.storeLocked)`, which is never retryable; no store is opened"
+accessibility = "`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` on every add (S-5); on macOS every query also sets `kSecUseDataProtectionKeychain`, the only Keychain that enforces the class there"
+test_seam = "`useDataProtectionKeychain: false` is the one `package` seam, for an unsigned macOS test host without a Keychain entitlement; the app keeps the default `true`, and there is no fake key and no `#if DEBUG`"
 update = "never `SecItemUpdate`; an existing item is read as it is, so an older class cannot be widened here"
 
 [properties]
 default_visibility = "private"
 val_only = "true"
 notes = '''
-Both stored properties are private `let`s set by the initializer; no property is exposed, so a caller cannot read the account or swap the service after init. The Kotlin reference keeps its constants in a `companion object`; Swift has no companion object, so the same values live in a public caseless `enum` of `static let`s in `KeychainConstants.swift`, and the note is made once here. `static_let_last` orders that enum's members after the instance members it shares a file with.
+The three stored properties are private `let`s set by the initializer; no property is exposed, so a caller cannot read the account, swap the service or leave the data-protection Keychain after init. The Kotlin reference keeps its constants in a `companion object`; Swift has no companion object, so the same values live in a public caseless `enum` of `static let`s in `KeychainConstants.swift`, and the note is made once here. `static_let_last` orders that enum's members after the instance members it shares a file with.
 '''
 
 [methods]
@@ -103,7 +111,7 @@ parameters = '''
 `createIfMissing` permits creation only for a new store. A missing key for an existing store returns `.unavailable`.
 '''
 error_path = '''
-`.unavailable` for a generation failure, a refused add, a locked device or an item the Keychain will not return. No other error is invented; an `OSStatus` never escapes the target.
+`.unavailable` for a generation failure, a refused add, a locked device or an item the Keychain will not return; `.corrupt(code: ErrorCodes.storeLocked)` for a stored item that is not 32 bytes, on both values of `createIfMissing`, because it can never open the store and a retry reads it again. No other error is invented; an `OSStatus` never escapes the target.
 '''
 threading = '''
 Called once by `KeychainPhase` on the SDK's startup task, never on the main actor. The call is blocking and short; a process-wide lock covers lookup, generation and add.
@@ -134,7 +142,7 @@ use_comment_structure = true
 file_header_role = "the role table of comment-structures/composition_root/file.toml"
 elements = ["file", "class", "method", "property"]
 notes = '''
-`class.toml` carries the `Implements:` line for `KeyProvider` and the `Platform Constraint:` line for the S-5 accessibility class; `method.toml` carries `Returns:` and the `.unavailable` path; `property.toml` covers the two `let`s. The file header states the owner role, the target and the one dependency, so a reviewer sees why `Security` appears here and nowhere else. An inline comment is allowed only on the zeroise step, because that line is the one a future edit could remove without a test failing.
+`class.toml` carries the `Implements:` line for `KeyProvider` and the `Platform Constraint:` line for the S-5 accessibility class; `method.toml` carries `Returns:` and the `.unavailable` and `.corrupt` paths; `property.toml` covers the three `let`s. The file header states the owner role, the target and the one dependency, so a reviewer sees why `Security` appears here and nowhere else. An inline comment is allowed only on the zeroise step, because that line is the one a future edit could remove without a test failing.
 '''
 
 [examples]
@@ -173,10 +181,18 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     /// The account; one per install, so a copied item is not read by a second install.
     private let account: String
 
+    /// On macOS, keeps the item in the data-protection Keychain, where the S-5 class holds.
+    private let useDataProtectionKeychain: Bool
+
     /// Creates the provider over the service and account names the constants own.
-    package init(service: String, account: String) {
+    ///
+    /// Parameters:
+    /// - `useDataProtectionKeychain`: the app keeps the default; only an unsigned macOS test
+    ///   host, which has no Keychain entitlement, passes `false` for a `test.loans` item.
+    package init(service: String, account: String, useDataProtectionKeychain: Bool = true) {
         self.service = service
         self.account = account
+        self.useDataProtectionKeychain = useDataProtectionKeychain
     }
 
     /// Returns the database key.
@@ -185,10 +201,36 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     /// `createIfMissing` permits creation when the store does not yet exist.
     ///
     /// Returns:
-    /// Exactly 32 bytes. `.unavailable` when the device has not been unlocked since boot or the
-    /// Keychain refuses the add; the desk keeps the old store closed and prints no receipt.
+    /// Exactly 32 bytes. `.corrupt(code: ErrorCodes.storeLocked)` when the stored item is not
+    /// 32 bytes: it can never open the store and a retry reads it again. `.unavailable` when the
+    /// device has not been unlocked since boot or the Keychain refuses the add; the desk keeps
+    /// the old store closed and prints no receipt.
     package func databaseKey(createIfMissing: Bool) -> Result<SecureBytes, PortError> {
         Self.itemLock.withLock { readOrCreate(createIfMissing: createIfMissing) }
+    }
+
+    /// The query `read()` and `write()` both start from: class, service and account, and on
+    /// macOS the data-protection Keychain, the one that enforces the S-5 class there.
+    func itemQuery() -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        #if os(macOS)
+        if useDataProtectionKeychain {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        #endif
+        return query
+    }
+
+    /// The add attributes: `itemQuery()`, the S-5 accessibility class and the value.
+    func addAttributes(value: Data) -> [String: Any] {
+        var attributes = itemQuery()
+        attributes[kSecValueData as String] = value
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return attributes
     }
 
     private func readOrCreate(createIfMissing: Bool) -> Result<SecureBytes, PortError> {
@@ -214,15 +256,12 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
         return write(bytes)
     }
 
-    /// Reads the item; `nil` only for a first run, `.unavailable` for a locked device.
+    /// Reads the item; `nil` only for a first run, `.unavailable` for a locked device and
+    /// `.corrupt` for an item that is not 32 bytes.
     private func read() -> Result<SecureBytes?, PortError> {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        var query = itemQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return .success(nil) }
@@ -232,7 +271,9 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
         // Release the Keychain object's alias before wiping the local `Data` buffer.
         item = nil
         defer { data.resetBytes(in: 0..<data.count) }
-        guard data.count == Self.databaseKeyByteCount else { return .failure(.unavailable) }
+        guard data.count == Self.databaseKeyByteCount else {
+            return .failure(.corrupt(code: ErrorCodes.storeLocked))
+        }
         return .success(SecureBytes(data))
     }
 
@@ -240,13 +281,7 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     private func write(_ bytes: [UInt8]) -> Result<SecureBytes, PortError> {
         var data = Data(bytes)
         defer { data.resetBytes(in: 0..<data.count) }
-        var attributes: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
+        var attributes = addAttributes(value: data)
         let status = SecItemAdd(attributes as CFDictionary, nil)
         // Drop the dictionary's `Data` alias before the deferred in-place wipe.
         attributes.removeValue(forKey: kSecValueData as String)
@@ -293,16 +328,24 @@ package enum KeychainOpen {
 }
 
 // Tests/{swift_module_prefix}SharedKeychainInfrastructureTests/KeychainKeyProviderTests.swift
+import Foundation
+import Security
 import Testing
 import {swift_module_prefix}Kernel
 @testable import {swift_module_prefix}SharedKeychainInfrastructure
 
+/// The live tests run in an unsigned `swift test` host, which has no Keychain entitlement on
+/// macOS, so they pass `useDataProtectionKeychain: false`, use `test.loans` items in the login
+/// Keychain and remove every item they write. The production query is asserted on its value.
 @Suite("KeychainKeyProvider")
 struct KeychainKeyProviderTests {
     /// A second call reads the item the first call wrote: loan LN-1042 stays readable when the
     /// desk renews it, and the 4,500-pence fine on the same loan survives the restart.
     @Test func secondCallReadsTheSameKey() async throws {
-        let provider = KeychainKeyProvider(service: "test.loans", account: "desk")
+        let provider = KeychainKeyProvider(
+            service: "test.loans", account: "desk", useDataProtectionKeychain: false
+        )
+        defer { _ = SecItemDelete(provider.itemQuery() as CFDictionary) }
         guard case .success(let first) = provider.databaseKey(),
               case .success(let second) = provider.databaseKey() else {
             Issue.record("expected key reads to succeed")
@@ -318,6 +361,51 @@ struct KeychainKeyProviderTests {
         await second.zeroise()
         #expect(await first.count == 0)
         #expect(await second.count == 0)
+    }
+
+    /// A 16-byte item can never open the store: a read and a create both answer the terminal
+    /// `.corrupt(code: STORE_LOCKED)`, and the item is neither padded nor replaced.
+    @Test(arguments: [false, true])
+    func shortStoredItemIsCorrupt(createIfMissing: Bool) throws {
+        let provider = KeychainKeyProvider(
+            service: "test.loans", account: "short-key-\(createIfMissing)",
+            useDataProtectionKeychain: false
+        )
+        _ = SecItemDelete(provider.itemQuery() as CFDictionary)
+        let planted = provider.addAttributes(value: Data(repeating: 7, count: 16))
+        try #require(SecItemAdd(planted as CFDictionary, nil) == errSecSuccess)
+        defer { _ = SecItemDelete(provider.itemQuery() as CFDictionary) }
+
+        guard case .failure(let error) = provider.databaseKey(createIfMissing: createIfMissing)
+        else {
+            Issue.record("a 16-byte item must never be returned as a key")
+            return
+        }
+        #expect(error == .corrupt(code: ErrorCodes.storeLocked))
+        #expect(!error.retryable)
+        var query = provider.itemQuery()
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        #expect(SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess)
+        #expect((item as? Data)?.count == 16)
+    }
+
+    /// The app's default query keeps the S-5 class and, on macOS, the data-protection Keychain,
+    /// the only one that enforces it; the test seam alone drops the data-protection flag.
+    @Test func defaultQueryUsesTheDataProtectionKeychain() {
+        let app = KeychainKeyProvider(service: "test.loans", account: "desk")
+            .addAttributes(value: Data())
+        #expect(app[kSecAttrAccessible as String] as? String
+            == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
+        #if os(macOS)
+        #expect(app[kSecUseDataProtectionKeychain as String] as? Bool == true)
+        #endif
+        let unsigned = KeychainKeyProvider(
+            service: "test.loans", account: "desk", useDataProtectionKeychain: false
+        ).addAttributes(value: Data())
+        #expect(unsigned[kSecUseDataProtectionKeychain as String] == nil)
+        #expect(unsigned[kSecAttrAccessible as String] as? String
+            == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
     }
 
     /// The error path: a read that is neither "found" nor "not found" is `.unavailable`, so the

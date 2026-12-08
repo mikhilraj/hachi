@@ -148,11 +148,14 @@ import {swift_module_prefix}Kernel
 /// Platform Constraint:
 /// Exclusive owner of `import Security`. Stores items with
 /// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and `kSecAttrSynchronizable = false` (S-5),
-/// returning `PortError.unavailable` on any OSStatus failure without falling back to plaintext.
+/// in the data-protection Keychain on macOS (`kSecUseDataProtectionKeychain`), returning
+/// `PortError.unavailable` on any OSStatus failure and `PortError.corrupt(code:
+/// ErrorCodes.storeLocked)` for an item that is not 32 bytes, without falling back to plaintext.
 ///
 /// Dependencies:
 /// - `service: String`: Keychain service name from `KeychainConstants.service`
 /// - `account: String`: Keychain account name from `KeychainConstants.account`
+/// - `useDataProtectionKeychain: Bool`: `true` in the app; `false` only on an unsigned test host
 ///
 /// Isolation:
 /// `Sendable` without `@unchecked`: every stored property is an immutable `let` value, and
@@ -161,14 +164,16 @@ import {swift_module_prefix}Kernel
 /// Since: N/A (package-private in SharedKeychainInfrastructure)
 ///
 /// ```swift
+/// import Security
 /// import Testing
 /// @testable import {swift_module_prefix}SharedKeychainInfrastructure
 ///
 /// @Test func keyProviderReturns32BytesForLoanDeskDatabase() async throws {
 ///     let provider = KeychainKeyProvider(
-///         service: KeychainConstants.service,
-///         account: "test-desk-LN-1042"
+///         service: "test.loans", account: "test-desk-LN-1042",
+///         useDataProtectionKeychain: false
 ///     )
+///     defer { _ = SecItemDelete(provider.itemQuery() as CFDictionary) }
 ///     let result = provider.databaseKey(createIfMissing: true)
 ///     guard case .success(let key) = result else {
 ///         Issue.record("Expected 32-byte SecureBytes key")
@@ -193,10 +198,15 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     /// The account; one per install, so a copied item is not read by a second install.
     private let account: String
 
-    /// Creates the provider over the service and account names the constants own.
-    package init(service: String, account: String) {
+    /// On macOS, keeps the item in the data-protection Keychain, where the S-5 class holds.
+    private let useDataProtectionKeychain: Bool
+
+    /// Creates the provider over the service and account names the constants own; only an
+    /// unsigned macOS test host passes `useDataProtectionKeychain: false`.
+    package init(service: String, account: String, useDataProtectionKeychain: Bool = true) {
         self.service = service
         self.account = account
+        self.useDataProtectionKeychain = useDataProtectionKeychain
     }
 
     /// Returns the database key.
@@ -204,10 +214,35 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     /// - `createIfMissing`: Permit creation when the store does not yet exist.
     ///
     /// Returns:
-    /// Exactly 32 bytes. `.unavailable` when the device has not been unlocked since boot or the
+    /// Exactly 32 bytes. `.corrupt(code: ErrorCodes.storeLocked)` when the stored item is not
+    /// 32 bytes. `.unavailable` when the device has not been unlocked since boot or the
     /// Keychain refuses the add; the desk keeps the old store closed and prints no receipt.
     package func databaseKey(createIfMissing: Bool) -> Result<SecureBytes, PortError> {
         Self.itemLock.withLock { readOrCreate(createIfMissing: createIfMissing) }
+    }
+
+    /// The query `read()` and `write()` both start from: class, service and account, and on
+    /// macOS the data-protection Keychain, the one that enforces the S-5 class there.
+    func itemQuery() -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        #if os(macOS)
+        if useDataProtectionKeychain {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        #endif
+        return query
+    }
+
+    /// The add attributes: `itemQuery()`, the S-5 accessibility class and the value.
+    func addAttributes(value: Data) -> [String: Any] {
+        var attributes = itemQuery()
+        attributes[kSecValueData as String] = value
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return attributes
     }
 
     private func readOrCreate(createIfMissing: Bool) -> Result<SecureBytes, PortError> {
@@ -233,15 +268,12 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
         return write(bytes)
     }
 
-    /// Reads the item; `nil` only for a first run, `.unavailable` for a locked device.
+    /// Reads the item; `nil` only for a first run, `.unavailable` for a locked device and
+    /// `.corrupt` for an item that is not 32 bytes.
     private func read() -> Result<SecureBytes?, PortError> {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        var query = itemQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return .success(nil) }
@@ -251,7 +283,9 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
         // Release the Keychain object's alias before wiping the local `Data` buffer.
         item = nil
         defer { data.resetBytes(in: 0..<data.count) }
-        guard data.count == Self.databaseKeyByteCount else { return .failure(.unavailable) }
+        guard data.count == Self.databaseKeyByteCount else {
+            return .failure(.corrupt(code: ErrorCodes.storeLocked))
+        }
         return .success(SecureBytes(data))
     }
 
@@ -259,13 +293,7 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     private func write(_ bytes: [UInt8]) -> Result<SecureBytes, PortError> {
         var data = Data(bytes)
         defer { data.resetBytes(in: 0..<data.count) }
-        var attributes: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
+        var attributes = addAttributes(value: data)
         let status = SecItemAdd(attributes as CFDictionary, nil)
         // Drop the dictionary's `Data` alias before the deferred in-place wipe.
         attributes.removeValue(forKey: kSecValueData as String)

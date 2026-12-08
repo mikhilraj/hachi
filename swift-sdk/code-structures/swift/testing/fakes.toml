@@ -1100,7 +1100,7 @@ func refusedCodeFailsOnlyTheNextVerify() async throws {
     let fake = FakeMembers()
     let phone = try PhoneNumber(e164: "+447700900123")
     let welsh = try LanguageTag(validating: "cy")
-    let code = OtpCode(value: "123456")
+    let code = try OtpCode(validating: "123456")
     await fake.failNextVerifyWithCodeRefused()
 
     let challenge = try await fake.signIn(phone: phone)
@@ -1155,10 +1155,9 @@ func challengesScriptedFromPublicValuesAreFifo() async throws {
     let answered = try await fake.signIn(phone: phone)
     #expect(answered.correlationId == first)
     #expect(try await fake.signIn(phone: phone).correlationId == second)
-    try await fake.verifyOtp(challenge: answered, code: OtpCode(value: "123456"))
-    #expect(await fake.verifyOtpCalls == [
-        FakeMembers.Verify(challenge: answered, code: OtpCode(value: "123456")),
-    ])
+    let code = try OtpCode(validating: "123456")
+    try await fake.verifyOtp(challenge: answered, code: code)
+    #expect(await fake.verifyOtpCalls == [FakeMembers.Verify(challenge: answered, code: code)])
 }
 '''
 
@@ -1265,16 +1264,21 @@ package actor FakeReceiptPrinter: ReceiptPrinterContract {
 import {swift_module_prefix}Kernel
 import {swift_module_prefix}SharedGateDomain
 
-/// The consent-gate fake: answers one scripted decision for every purpose.
+/// The consent-gate fake: answers one scripted decision for every purpose and the notice
+/// version each scripted grant was made against.
 package struct FakeConsentGate: ConsentGateContract {
     /// The one answer every consent question receives.
     package enum Answer: Sendable { case granted, refused }
 
     private let answer: Answer
 
-    /// Creates the fake with the one answer it returns.
-    package init(_ answer: Answer) {
+    /// The notice version each scripted grant was made against; an absent purpose has none.
+    private let noticeVersions: [SharingPurpose: NoticeVersion]
+
+    /// Creates the fake with the one answer it returns and the grants' notice versions.
+    package init(_ answer: Answer, noticeVersions: [SharingPurpose: NoticeVersion] = [:]) {
         self.answer = answer
+        self.noticeVersions = noticeVersions
     }
 
     /// Answers the scripted decision.
@@ -1287,10 +1291,26 @@ package struct FakeConsentGate: ConsentGateContract {
         .success(answer == .granted)
     }
 
-    /// Answers the notice version the scripted grant was made against.
+    /// Answers the notice version the scripted grant was made against; `.unavailable` when the
+    /// test scripted none for the purpose.
     package func noticeVersion(for purpose: SharingPurpose) -> Result<NoticeVersion, PortError> {
-        .failure(.unavailable)
+        guard let version = noticeVersions[purpose] else { return .failure(.unavailable) }
+        return .success(version)
     }
+}
+
+// Tests/{swift_module_prefix}TestingTests/FakeConsentGateTests.swift
+import {swift_module_prefix}Kernel
+import Testing
+@testable import {swift_module_prefix}Testing
+
+@Test("A scripted grant answers its notice version; an unscripted purpose answers unavailable")
+func noticeVersionFollowsTheScriptedGrant() {
+    let served = NoticeVersion("2026-10-31")
+    let gate = FakeConsentGate(.granted, noticeVersions: [.loanHistory: served])
+    #expect(gate.noticeVersion(for: .loanHistory) == .success(served))
+    #expect(gate.noticeVersion(for: .memberCardScan) == .failure(.unavailable))
+    #expect(FakeConsentGate(.granted).noticeVersion(for: .loanHistory) == .failure(.unavailable))
 }
 
 // Sources/{swift_module_prefix}Testing/Fakes/FakeDeskQueue.swift

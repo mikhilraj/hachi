@@ -6,7 +6,7 @@
 category = "graph"
 layer = "composition_root"
 description = '''
-`SdkGraph` is the composed graph every wiring and every surface gate reads: the core handle the FFI factory returned, the clock, the isolation value, the logging facade and one field per module wiring. `CorePhase` builds it once, after the core exists and before any state becomes ready; nothing mutates it afterwards and no host ever holds it. The graph is the root's whole state: it constructs no object itself, it only carries what the phases and the module factories already built. Adding a module adds one field and one wiring type, never a second graph. A missing field is a start-up failure, not a runtime nil, so every property is non-optional. A surface reads the graph through its gate; a wiring reads it to build its module's objects. The graph has no lifecycle of its own: `CorePhase.shutdown` drops it with the rest of the root, and a half-built graph is never published.
+`SdkGraph` is the composed graph every surface gate and concern wiring reads: the core handle the FFI factory returned, the clock, the isolation value, the logging facade, the consent gate, the relay, notification and overlay services, one field per module wiring, the surfaces built outside a module wiring and the two start-up facts the facade reports. `CorePhase` builds it once, through the `compose` closure `ComponentsPhase` installed, after the core exists and before any state becomes ready; nothing mutates it afterwards and no host ever holds it. The graph constructs no object itself: it only carries what the phases and the wirings already built, and its one computed member forwards to a field. Adding a module adds one field and one wiring type, never a second graph. A missing field is a start-up failure, not a runtime nil, so every stored property is non-optional. A surface reads the graph through its gate. The graph has no lifecycle of its own: the facade's `shutdown()` drops it with the rest of the root, and a half-built graph is never published.
 '''
 swift_type = "struct"
 file_pattern = "SdkGraph.swift"
@@ -58,7 +58,7 @@ struct SdkGraph: Sendable {
 }
 '''
 notes = '''
-A `struct` with `let` fields, one per module wiring, plus the four cross-module values and the two start-up facts the facade reports once the state is `.ready` (`coreVersion` and `capabilities`), so the facade's read-only members read the one graph it publishes and keep no second copy. It is built by `CorePhase` and captured by the surface gates. No field is optional; a missing object is a start-up failure, not a runtime nil. Every field is already constructed, so the graph has no factory, no lazy accessor and no owned task. A test builds it with fakes for all fields and can compare two graphs only by their individual fields, because a struct with closures or metatypes is not `Equatable`. Kotlin's `data class` and companion `build` have no direct Swift equivalent: the struct is built by `CorePhase` and has no companion object.
+A `struct` with `let` fields, one per module wiring, plus the eight cross-module values (`core`, `clock`, `isolation`, `log`, `consent`, `relay`, `notifications`, `overlay`), the four surface existentials `SurfaceGates` reads (`holds`, `approvals`, `members`, `diagnostics`), the forwarding `receipts` accessor and the two start-up facts the facade reports once the state is `.ready` (`coreVersion` and `capabilities`), so the facade's read-only members read the one graph it publishes and keep no second copy. It is built by `CorePhase` and captured by the surface gates. No field is optional; a missing object is a start-up failure, not a runtime nil. Every field is already constructed, so the graph has no factory, no lazy accessor and no owned task; `var receipts: any Receipts { desk.receipts }` only forwards to the desk wiring's surface and builds nothing. A test builds it with fakes for all fields and can compare two graphs only by their individual fields, because a struct with closures or metatypes is not `Equatable`. Kotlin's `data class` and companion `build` have no direct Swift equivalent: the struct is built by `CorePhase` and has no companion object.
 '''
 
 # ============================================================
@@ -77,12 +77,14 @@ Every field is `Sendable`, so the compiler checks `Sendable` for the whole struc
 
 [fields]
 core = "the `AgentCoreContract` the FFI factory built and the process holds until shutdown"
+services = "the cross-module values: `consent` (the one consent gate every consent-bound handler receives), `relay`, `notifications` and `overlay`, built in the composition root before the graph"
+surfaces = "`holds`, `approvals`, `members` and `diagnostics`: the surface existentials built outside a module wiring, which `SurfaceGates` reads; `receipts` forwards to `desk.receipts`"
 clock = "the `Clock` adapter every layer reads; a test injects a scripted clock"
 isolation = "the task tree, the callback executor and the main-actor hook `ScopePhase` created"
 log = "the `SdkLog` facade, stored as a metatype so no logger instance leaks"
 module_wiring = "one `{Module}Wiring` per module, each holding what that module's factories built"
 reported_facts = "`coreVersion` and `capabilities`, read once at start-up and frozen in the graph; the facade reports them while the state is `.ready` and a neutral value otherwise"
-builder = "`CorePhase`, the one type that constructs the graph after the core exists"
+builder = "`CorePhase`, the one type that constructs the graph after the core exists, by calling the `compose` closure `ComponentsPhase` installed"
 lifetime = "one per SDK instance; dropped by shutdown and never rebuilt after a failed start"
 
 # ============================================================
@@ -93,10 +95,10 @@ lifetime = "one per SDK instance; dropped by shutdown and never rebuilt after a 
 built_once = "`CorePhase` builds it after the core exists, before the state becomes `.ready`"
 immutable = "all `let`; no later mutation, no `var` field and no mutating method"
 never = "the graph is never exposed to a host and never stored by a surface"
-read_after_ready = "a gate reads it only while the state is `.ready`; `.notInitialised` and `.shutDown` have no graph"
+read_after_ready = "a gate reads it only while the state is `.ready`; `.idle`, `.starting`, `.failed(_)` and `.shutDown` have no graph"
 one_field_per_module = "adding a module adds one wiring field and one wiring file, never a second graph"
 no_optionals = "every field is present at construction; a nil field is not a representable state"
-no_construction = "the graph constructs nothing; `CorePhase` calls the module factories before it builds the value"
+no_construction = "the graph constructs nothing, not even in an extension; the `compose` closure builds the services and the wirings, and `SdkSurfaces.init(inputs:notifications:)` builds the lending wirings, before `CorePhase` builds the value"
 test_seam = "a test constructs the struct directly with fakes, so no phase or host is needed"
 
 # ============================================================
@@ -109,7 +111,7 @@ val_only = "true"
 constructor_properties = "true"
 mutable_state = "none"
 notes = '''
-`let` only, all set by the memberwise initializer: the core, clock, isolation, log and one `{Module}Wiring` per module. No adapter, service or surface is stored directly; those live inside the wiring that built them, so the graph stays one line per module. The memberwise initializer is internal, which is enough for `CorePhase` and for a test in the same module. There is no `public init`, no default value and no builder closure, so a caller cannot assemble a partial graph.
+Stored `let`s only, all set by the memberwise initializer: the core, clock, isolation and log; the `consent` gate and the `relay`, `notifications` and `overlay` services the composition root built before the graph; one `{Module}Wiring` per module (`fines`, `loans`, `desk`); the four surface existentials `SurfaceGates` reads (`holds`, `approvals`, `members`, `diagnostics`); and `coreVersion` and `capabilities`. No adapter is stored: an adapter lives inside the wiring that built it. The one computed member, `receipts`, forwards to `desk.receipts`. The memberwise initializer is internal, which is enough for `CorePhase` and for a test in the same module. There is no `public init`, no default value and no builder closure, so a caller cannot assemble a partial graph.
 '''
 
 # ============================================================
@@ -118,7 +120,7 @@ notes = '''
 
 [methods]
 notes = '''
-None; the graph is a value the wiring reads. It has no `build`, no `start`, no `shutdown` and no accessor. `CorePhase` owns the one construction site, and the module factories own construction of everything the fields point at. A computed property or a convenience initialiser would move construction back into the graph, so neither is added.
+None; the graph is a value the gates read. It has no `build`, no `start`, no `shutdown` and no static factory, and no extension adds one. The one computed member, `var receipts: any Receipts { desk.receipts }`, forwards to a field and constructs nothing. `CorePhase` owns the one construction site, and the `compose` closure and the wirings own construction of everything the fields point at. A computed property that built a value, or a convenience initialiser, would move construction back into the graph, so neither is added.
 '''
 
 # ============================================================
@@ -127,17 +129,18 @@ None; the graph is a value the wiring reads. It has no `build`, no `start`, no `
 
 [imports]
 foundation = ["Foundation"]
-first_party = ["{swift_module_prefix}Kernel", "{swift_module_prefix}SharedCoreDomain", "the wiring targets"]
+first_party = ["{swift_module_prefix}Kernel", "{swift_module_prefix}SharedCoreDomain", "{swift_module_prefix}SharedGateDomain", "the application and api targets whose types a field names"]
 
 [imports.rules]
 foundation_only = "The clock contract belongs to Kernel; Foundation is the only platform import"
 first_party_root = "{swift_module_prefix}"
-wiring_targets = "each `{Module}Wiring` comes from its own module target, never from a surface target"
-never_import = "an adapter, a service, a repository or an api surface; the wiring is the boundary"
+wiring_targets = "every `{Module}Wiring` lives in the composition-root target `{swift_module_prefix}`, beside `SdkGraph`, never in a module target; the graph needs no import for a wiring"
+api_targets = "a module api target (`{swift_module_prefix}LendingApi`, `{swift_module_prefix}KioskApi`, `{swift_module_prefix}MembersApi`) is imported only for the surface protocol a field names, and an application target only for the service or port type a field names"
+never_import = "an adapter or a repository target; the wiring is the boundary"
 no_wildcards = true
-no_type_erasure = "no `Any`, no `AnyObject` field and no existential for a wiring"
+no_type_erasure = "no `Any` or `AnyObject` field; a wiring is held by its concrete type, and a surface built outside a wiring by its protocol existential (`any Holds`)"
 notes = '''
-The graph imports the module wirings, the kernel contract and the core-domain value types. It never imports an adapter, a service or an api surface; the wiring is the boundary, and a graph that named an adapter would put construction in two places. The import list grows with the module list: one wiring import per module, and no umbrella import that would hide an edge. Foundation is the only platform import, which keeps the graph usable from a test target with no host application.
+The graph imports the kernel, the core and gate domain contracts, the application targets whose services and ports its fields name, and the api targets whose surface protocols its fields name. The wirings need no import because they live in the same composition-root target. It never imports an adapter or a repository; the wiring is the boundary, and a graph that named an adapter would put construction in two places. The import list grows with the field list, and no umbrella import hides an edge. Foundation is the only platform import, which keeps the graph usable from a test target with no host application.
 '''
 
 [imports.ordering]
@@ -164,7 +167,7 @@ The FFI contract fixes the core handle's type and lifetime, naming translation f
 comment_structure_ref = "comment-structures/composition_root/"
 use_comment_structure = true
 file_header_role = "the role table of comment-structures/composition_root/file.toml"
-elements = ["file", "actor", "enum", "extension", "protocol", "method", "function", "property", "case", "static-let"]
+elements = ["file", "struct", "actor", "enum", "extension", "protocol", "method", "function", "property", "case", "static-let"]
 notes = '''
 `struct.toml` and `property.toml` for the fields; the file header names the one builder, `CorePhase`, and the one lifetime, the SDK instance. Each field gets a one-line DocC summary naming the wiring it holds and whether a test may fake it. The type comment carries Purpose, Fields, Usage Context and Since 1.0.0; a field has no Parameters or Returns because there is no method. The file header role is `graph`, so the header states that the graph is internal state and never a host-facing type. Kotlin-only `companion.toml` is not used: the Swift graph has no companion object.
 '''
@@ -210,17 +213,19 @@ import {swift_module_prefix}SharedObservabilityApplication
 ///
 /// Purpose:
 /// Gives `CorePhase` and every surface gate one value that holds what the SDK
-/// already built: the core, the clock, the isolation value, the log facade and
-/// one wiring per module. `CorePhase` builds it once, after the core exists and
-/// before the state becomes `.ready`; shutdown drops it. A test builds the same
-/// struct with fakes, so no phase or host is needed.
+/// already built: the core, the clock, the isolation value, the log facade, the
+/// consent gate, the three services, one wiring per module and the surfaces
+/// built outside a wiring. `CorePhase` builds it once, after the core exists and
+/// before the state becomes `.ready`; shutdown drops it. It constructs nothing.
+/// A test builds the same struct with fakes, so no phase or host is needed.
 ///
 /// Fields:
 /// - `core`: the core handle the FFI factory returned
 /// - `clock`: the clock every layer reads
 /// - `isolation`: the task tree and the two executors
-/// - `fines`, `loans`, `holds`, `desk`, `receipts`: one wiring per module
-/// - `approvals`, `members`, `diagnostics`: the three surfaces built outside a module wiring
+/// - `log`, `consent`, `relay`, `notifications`, `overlay`: the shared facade, gate and services
+/// - `fines`, `loans`, `desk`: one wiring per module; `receipts` forwards to `desk.receipts`
+/// - `holds`, `approvals`, `members`, `diagnostics`: surfaces built outside a module wiring
 /// - `coreVersion`, `capabilities`: what the facade reports once the state is `.ready`
 ///
 /// Usage Context:
@@ -259,13 +264,13 @@ struct SdkGraph: Sendable {
     /// The loans wiring: issues, renewals and returns.
     let loans: LoansWiring
 
-    /// The holds wiring: reservations and the pick-up queue.
+    /// The holds surface: reservations and the pick-up queue, read by `SurfaceGates`.
     let holds: any Holds
 
     /// The desk wiring: the staff desk queue and overrides.
     let desk: DeskWiring
 
-    /// The receipts wiring: receipt lookup and reprints.
+    /// The receipts surface, forwarded from the desk wiring; it constructs nothing.
     var receipts: any Receipts { desk.receipts }
 
     /// The approvals surface: the pending approvals and their two decisions.
@@ -284,10 +289,10 @@ struct SdkGraph: Sendable {
     let capabilities: Set<Capability>
 }
 
-// Construct `SdkGraph` only after ComponentsPhase has built the consent port, the relay,
+// Construct `SdkGraph` only after the `compose` closure has built the consent port, the relay,
 // the notification and overlay services, and each module wiring. Its memberwise initializer
-// requires every field above; a missing dependency is a bootstrap failure. Lending handlers
-// and the core own quotes, eligibility, fees and due dates. Wiring only constructs objects.
+// requires every stored field above; a missing dependency is a bootstrap failure. Lending
+// handlers and the core own quotes, eligibility, fees and due dates. Wiring only constructs.
 
 '''
 

@@ -154,43 +154,44 @@ import {swift_module_prefix}Kernel
 ///
 /// Since: 1.0.0
 public enum SdkError: Error, Sendable, Equatable {
-    /// A field or a command the SDK refused before any work.
+    /// A field or a command the SDK refused before any work; Since: 1.0.0.
     case invalidInput(code: ErrorCode)
 
-    /// The SDK was never initialised.
+    /// The SDK was never initialised; Since: 1.0.0.
     case notInitialised
 
-    /// The SDK has shut down.
+    /// The SDK has shut down; Since: 1.0.0.
     case shutDown
 
-    /// The resource the operation names does not exist.
+    /// The resource the operation names does not exist; Since: 1.0.0.
     case notFound(code: ErrorCode)
 
-    /// The operation conflicts with the current state.
+    /// The operation conflicts with the current state; Since: 1.0.0.
     case conflict(code: ErrorCode)
 
-    /// Offline, rate limited, backend, decision or device unavailable.
+    /// Offline, rate limited, backend, decision or device unavailable; Since: 1.0.0.
     case unavailable(code: ErrorCode)
 
-    /// A plan or policy refuses the operation.
+    /// A plan or policy refuses the operation; Since: 1.0.0.
     case policyBlocked(code: ErrorCode, reason: String)
 
-    /// A consent purpose the operation needs is not granted.
+    /// A consent purpose the operation needs is not granted; Since: 1.0.0.
     case consentRequired(code: ErrorCode, scope: String)
 
-    /// The host must update before the operation can proceed.
+    /// The host must update before the operation can proceed; Since: 1.0.0.
     case updateRequired(code: ErrorCode, minAppVersion: String)
 
-    /// The device lacks a capability the operation needs.
+    /// The device lacks a capability the operation needs; Since: 1.0.0.
     case capabilityUnsupported(Capability)   // (S-5)
 
     /// The core reported an unexpected API version before `create` (`SDK_API_MISMATCH`).
+    /// Since: 1.0.0
     case coreIncompatible
 
-    /// A refusal with no closer case; the code is kept.
+    /// A refusal with no closer case; the code is kept; Since: 1.0.0.
     case codeRefused(code: ErrorCode)
 
-    /// The registry code of this failure.
+    /// The registry code of this failure; Since: 1.0.0.
     public var code: ErrorCode {
         switch self {
         case .invalidInput(let code), .conflict(let code), .unavailable(let code),
@@ -206,19 +207,27 @@ public enum SdkError: Error, Sendable, Equatable {
         }
     }
 
-    /// True only for a failure a host may retry.
+    /// True only for a failure a host may retry; Since: 1.0.0.
     public var retryable: Bool {
         if case .unavailable = self { return true }
         return false
     }
 
-    /// True when the failure ends the session and the host must sign in again.
+    /// True when the failure ends the session: the host initialises or signs in again.
+    ///
+    /// The lifecycle cases end it, and so does a refused `UNAUTHENTICATED` or `TOKEN_EXPIRED`
+    /// code, because the core has dropped the device token. A consent refusal does not: the
+    /// member stays signed in and the recovery is `grantConsent(scope:)`.
+    ///
+    /// Since: 1.0.0
     public var endsSession: Bool {
         switch self {
-        case .notInitialised, .shutDown, .consentRequired:
+        case .notInitialised, .shutDown:
             return true
+        case .codeRefused(let code):
+            return code == ErrorCodes.unauthenticated || code == ErrorCodes.tokenExpired
         case .invalidInput, .conflict, .notFound, .unavailable, .policyBlocked,
-             .updateRequired, .capabilityUnsupported, .coreIncompatible, .codeRefused:
+             .consentRequired, .updateRequired, .capabilityUnsupported, .coreIncompatible:
             return false
         }
     }
@@ -332,7 +341,8 @@ package enum LendingErrorMapper {
         case ErrorCodes.validationFailed, ErrorCodes.payloadTooLarge:
             return .invalidInput(code: code)
         case ErrorCodes.consentRequired:
-            return .consentRequired(code: code, scope: "lending")
+            // A bare rejection names no purpose; the lending module gates on loan history only.
+            return .consentRequired(code: code, scope: SharingPurpose.loanHistory.rawValue)
         case ErrorCodes.loanLimitReached:
             return .policyBlocked(code: code, reason: "plan")
         case ErrorCodes.appUpdateRequired, ErrorCodes.protocolUnsupported:
@@ -353,15 +363,21 @@ package enum LendingErrorMapper {
 /// Purpose: Turns the typed `GateReason` into the matching `SdkError` subtype, so a missing
 /// consent, a missing permission and a conflicting host stay distinguishable to the host without
 /// parsing text. The registry code comes from the reason, never from a literal here.
+///
+/// Host-visible text is a stable vocabulary token, never a Swift type or case dump: a consent
+/// `scope` is the missing purposes' raw values joined by commas in the gate's order
+/// (`loan_history,member_card_scan`), and a permission `reason` is the `PermissionKind` raw
+/// value (`microphone`), so renaming a Swift case never changes what the host reads.
 package enum GateMapper {
     package static func map(_ reason: GateReason) -> SdkError {
         switch reason {
         case .missingConsent(let purposes):
-            return .consentRequired(code: reason.code, scope: String(describing: purposes))
+            let scope = purposes.map(\.rawValue).joined(separator: ",")
+            return .consentRequired(code: reason.code, scope: scope)
         case .missingPermission(let kind):
-            return .policyBlocked(code: reason.code, reason: String(describing: kind))
+            return .policyBlocked(code: reason.code, reason: kind.rawValue)
         case .conflictingDesk:
-            return .policyBlocked(code: reason.code, reason: "conflictingDesk")
+            return .policyBlocked(code: reason.code, reason: "conflicting_desk")
         }
     }
 }
@@ -375,14 +391,17 @@ import {swift_module_prefix}Kernel
 package extension LendingErrorMapper {
     /// Maps a port error without collapsing a refusal into a retryable failure.
     ///
-    /// Denied access maps to policyBlocked. An unsupported capability is terminal.
-    /// Unavailable, interrupted and timed-out operations can be retried.
+    /// Denied access maps to policyBlocked. An unsupported capability is terminal, and so is a
+    /// corrupt stored value, which keeps its code. Unavailable, interrupted and timed-out
+    /// operations can be retried.
     static func map(_ error: PortError) -> SdkError {
         switch error {
         case .notFound(let code):
             return .notFound(code: code)
         case .conflict(let code):
             return .conflict(code: code)
+        case .corrupt(let code):
+            return .codeRefused(code: code)
         case .denied:
             return .policyBlocked(code: PortErrorCodes.of(error), reason: "denied")
         case .unsupported:
@@ -455,6 +474,50 @@ struct LendingErrorMapperTests {
         #expect(!error.retryable)
     }
 
+    /// A corrupt stored value keeps its code and is never offered as a retry.
+    @Test
+    func corruptPortValueIsTerminal() {
+        let error = LendingErrorMapper.map(PortError.corrupt(code: ErrorCodes.storeLocked))
+        #expect(error == .codeRefused(code: ErrorCodes.storeLocked))
+        #expect(!error.retryable)
+    }
+
+    /// A consent scope is the purposes' raw values joined by commas, with no Swift type dump.
+    @Test
+    func consentScopeIsTheVocabularyRawValues() {
+        let error = GateMapper.map(.missingConsent(purposes: [.loanHistory, .memberCardScan]))
+        #expect(error == .consentRequired(
+            code: ErrorCodes.consentRequired, scope: "loan_history,member_card_scan"
+        ))
+        #expect(error.recoveryAction == .grantConsent(scope: "loan_history,member_card_scan"))
+        let single = GateMapper.map(.missingConsent(purposes: [.loanHistory]))
+        #expect(single == .consentRequired(code: ErrorCodes.consentRequired, scope: "loan_history"))
+    }
+
+    /// A permission or desk refusal carries a stable snake_case token, never a case name.
+    @Test
+    func refusalReasonsAreStableTokens() throws {
+        let microphone = GateMapper.map(.missingPermission(kind: .microphone))
+        #expect(microphone == .policyBlocked(
+            code: ErrorCodes.permissionRequired, reason: "microphone"
+        ))
+        let notices = GateMapper.map(.missingPermission(kind: .localNotifications))
+        #expect(notices == .policyBlocked(
+            code: ErrorCodes.permissionRequired, reason: "local_notifications"
+        ))
+        let desk = GateMapper.map(.conflictingDesk(deskId: try DeskId(validating: "desk-3")))
+        #expect(desk == .policyBlocked(
+            code: ErrorCodes.conflictingHost, reason: "conflicting_desk"
+        ))
+    }
+
+    /// A bare core consent rejection names the lending module's one purpose by its raw value.
+    @Test
+    func rejectedConsentNamesTheLendingPurpose() {
+        let error = LendingErrorMapper.map(CoreFailure.rejected(code: ErrorCodes.consentRequired))
+        #expect(error == .consentRequired(code: ErrorCodes.consentRequired, scope: "loan_history"))
+    }
+
     /// The desk being offline is the one retryable class.
     @Test
     func offlineIsRetryable() {
@@ -496,6 +559,8 @@ public extension SdkError {
     /// The host never switches on a message and never re-derives retryability from a code.
     /// A capability gap and an update are terminal for this attempt; only `unavailable`
     /// offers Retry.
+    ///
+    /// Since: 1.0.0
     var recoveryAction: RecoveryAction {
         switch self {
         case .unavailable:
@@ -514,41 +579,27 @@ public extension SdkError {
 }
 
 /// What the host should offer after an `SdkError`.
+///
+/// Since: 1.0.0
 public enum RecoveryAction: Sendable, Equatable {
-    /// Offer Retry.
+    /// Offer Retry; Since: 1.0.0.
     case retry
 
-    /// Send the member to the App Store minimum version.
+    /// Send the member to the App Store minimum version; Since: 1.0.0.
     case update(minAppVersion: String)
 
-    /// Open the consent notice for one scope.
+    /// Open the consent notice for one scope; Since: 1.0.0.
     case grantConsent(scope: String)
 
-    /// Call `initialize` again.
+    /// Call `initialize` again; Since: 1.0.0.
     case reinitialise
 
-    /// Offer nothing; show the code and a report reference.
+    /// Offer nothing; show the code and a report reference; Since: 1.0.0.
     case none
 }
 
-// Sources/{swift_module_prefix}CommonApi/Errors/SdkError+Session.swift
+// Sources/{swift_module_prefix}CommonApi/Errors/SdkError+Report.swift
 public extension SdkError {
-    /// True when the member must sign in or initialise again before another call.
-    ///
-    /// A consent refusal is included because the surface cannot proceed until the scope is
-    /// granted; a policy refusal is not, because the member may still read the desk.
-    ///
-    /// Since: 1.0.0
-    var requiresSignIn: Bool {
-        switch self {
-        case .notInitialised, .shutDown, .consentRequired:
-            return true
-        case .invalidInput, .conflict, .notFound, .unavailable, .policyBlocked,
-             .updateRequired, .capabilityUnsupported, .coreIncompatible, .codeRefused:
-            return false
-        }
-    }
-
     /// The short code the host puts in a "Report a problem" reference.
     ///
     /// The value is the registry code's raw value, never a message, never user content and
@@ -592,16 +643,31 @@ struct SdkErrorTests {
         #expect(!error.retryable)
     }
 
-    /// A consent refusal ends the session path but keeps its scope.
+    /// A consent refusal keeps its vocabulary scope and leaves the member signed in.
     @Test
     func consentCarriesScope() {
-        let error = SdkError.consentRequired(code: ErrorCodes.consentRequired, scope: "lending")
+        let error = SdkError.consentRequired(
+            code: ErrorCodes.consentRequired, scope: SharingPurpose.loanHistory.rawValue
+        )
         guard case .consentRequired(_, let scope) = error else {
             Issue.record("expected a consent requirement")
             return
         }
-        #expect(scope == "lending")
-        #expect(error.requiresSignIn)
+        #expect(scope == "loan_history")
+        #expect(error.recoveryAction == .grantConsent(scope: "loan_history"))
+        #expect(!error.endsSession)
+    }
+
+    /// Only the lifecycle cases and the two sign-in codes end the session.
+    @Test
+    func endsSessionOnlyForLifecycleAndSignInCodes() {
+        #expect(SdkError.notInitialised.endsSession)
+        #expect(SdkError.shutDown.endsSession)
+        #expect(SdkError.codeRefused(code: ErrorCodes.unauthenticated).endsSession)
+        #expect(SdkError.codeRefused(code: ErrorCodes.tokenExpired).endsSession)
+        #expect(!SdkError.codeRefused(code: ErrorCodes.storeLocked).endsSession)
+        #expect(!SdkError.unavailable(code: ErrorCodes.offline).endsSession)
+        #expect(!SdkError.policyBlocked(code: ErrorCodes.policyBlocked, reason: "plan").endsSession)
     }
 
     /// A capability gap is terminal and is not retryable.
@@ -609,7 +675,7 @@ struct SdkErrorTests {
     func capabilityGapIsTerminal() {
         let error = SdkError.capabilityUnsupported(.microphone)
         #expect(!error.retryable)
-        #expect(!error.requiresSignIn)
+        #expect(!error.endsSession)
     }
 
     /// The report reference is the registry code's raw value, never the wrapper's debug form.

@@ -8,7 +8,7 @@ layer = "composition_root"
 description = '''
 `Bootstrap.swift` holds the ordered phase list, `BootstrapContext`, `BootstrapOutcome`, `BootstrapError` and its one `toSdkError()` mapping. It is the only place the order is written: `ConfigPhase`, `ObservabilityPhase`, `ScopePhase`, `ComponentsPhase`, `KeychainPhase`, `NativeLibraryPhase`, `CorePhase`.
 
-`Bootstrap` is a `Sendable` value with one `run(config:)` and one `stop()`. Each phase is a small `Sendable` type with one `run(_:)` that receives the context and returns it enriched. The order lives in one static array, never in a task group, a set of detached tasks or a dispatch group, so a reader can see the start-up sequence without following call sites.
+`Bootstrap` is a `Sendable` value with one `run(config:keyProvider:)` and one `stop()`; the key provider is `nil` in the app and a test's own Keychain item in a test. Each phase is a small `Sendable` type with one `run(_:)` that receives the context and returns it enriched. The order lives in one static array, never in a task group, a set of detached tasks or a dispatch group, so a reader can see the start-up sequence without following call sites.
 
 `BootstrapError` is the composition root's own failure vocabulary. A phase is the only producer of a case; no other file builds one. `toSdkError()` is the only place a case becomes a public `SdkError`, so no surface maps a start-up failure itself and every surface reports the same public error for the same failed phase.
 
@@ -46,8 +46,11 @@ name_pattern = "Bootstrap"
 body = '''
 struct Bootstrap: Sendable {
     /// Runs every phase in order and returns the enriched context.
-    func run(config: SdkConfig) async throws -> BootstrapContext {
+    func run(
+        config: SdkConfig, keyProvider: KeychainKeyProvider? = nil
+    ) async throws -> BootstrapContext {
         var context = BootstrapContext.initial(config: config)
+        context.keyProvider = keyProvider
         do {
             for phase in Self.phases {
                 try Task.checkCancellation()
@@ -92,6 +95,7 @@ struct BootstrapContext: Sendable {
     var device: (any KioskControllerContract)?
     var events: (any AgentEventSinkContract)?
     var logs: (any LogSinkContract)?
+    var keyProvider: KeychainKeyProvider?
     var databaseKey: SecureBytes?
     var consent: (any ConsentGateContract)?
     var relay: CoreEventRelayService?
@@ -111,6 +115,7 @@ enum BootstrapError: Error, Equatable, Sendable {
     case invalidConfig(field: String)
     case alreadyInitialised
     case keychainUnavailable
+    case storeLocked
     case coreIncompatible
     case coreStartFailed(code: ErrorCode)
 
@@ -158,7 +163,7 @@ A `struct` with one `run` and one `stop`; each phase takes the context and retur
 
 The Swift shape differs from a Kotlin object graph: Kotlin's `object` and `sealed class` have no Swift equivalent, so Swift uses a `struct` with `static` members and an `enum` conforming to `Error`. No companion object, no Hilt module and no Gradle wiring is generated here.
 
-`BootstrapContext` is internal and `Sendable`; it grows by one field per phase and never reaches back into a previous phase. `config` is copied in with the one `clock` the graph reads, `configuredChannels` comes from the config, and `databaseKey` starts empty and is replaced by the Keychain read.
+`BootstrapContext` is internal and `Sendable`; it grows by one field per phase and never reaches back into a previous phase. `config` is copied in with the one `clock` the graph reads, `configuredChannels` comes from the config, `keyProvider` is the Keychain provider a test passes through `run(config:keyProvider:)` (`nil` in the app, so `KeychainPhase` builds the SDK's own provider over the data-protection Keychain), and `databaseKey` starts empty and is replaced by the Keychain read.
 
 `BootstrapOutcome<Value>` is a `Result` alias, so a phase can return a value without throwing; `run` still throws because `Result.failure` is unwrapped at the phase boundary and turned into a thrown `BootstrapError`. A test can call one phase and inspect its `Result` without starting the whole list.
 
@@ -194,7 +199,7 @@ ConfigPhase = "public config to `CoreConfigInput`; the desk, the locale, the dat
 ObservabilityPhase = "install the sinks into `SdkLog`; the host owns crash reporting; never throws after the config phase, so a logging failure cannot stop the core"
 ScopePhase = "the task tree and the one `SdkIsolation`; every later service is a child and is cancelled with it"
 ComponentsPhase = "product graph assembly, the notification router and the three core-callback ports; builds no service that needs the core"
-KeychainPhase = "`databaseKey(createIfMissing:)`; a refusal becomes `keychainUnavailable`, never a retry loop"
+KeychainPhase = "`databaseKey(createIfMissing:)` on the SDK's own provider, or the test's `keyProvider`; a stored key that is not 32 bytes becomes `storeLocked`, any other refusal `keychainUnavailable`, never a retry loop"
 NativeLibraryPhase = "`NativeCore.load()` checks the core API version before `create`. An API-version mismatch becomes `coreIncompatible`."
 CorePhase = "`UniffiCoreFactory.create(config:key:device:events:logs:)`, the key zeroised, the graph built, state ready; a refused create becomes `coreStartFailed(code:)`"
 notes = '''
@@ -213,12 +218,13 @@ Each phase validates only its own input and returns the context; it does not cal
 "invalidConfig(field:)" = "a public config value is missing or inconsistent; the field is the public key, never a secret value, and it is safe to log"
 alreadyInitialised = "a second initialize; the first call owns the lifecycle and the second builds no scope and no core"
 keychainUnavailable = "the Keychain refused the item; the item is missing, locked or the access group is wrong, and the message does not include the key"
+storeLocked = "the stored key is not 32 bytes, so it can never open the store; a retry reads the same item, so the case is terminal and keeps `STORE_LOCKED`"
 coreIncompatible = "the API version check failed; the loaded library is not the one this SDK was built against"
 "coreStartFailed(code:)" = "the core refused to start; the registry code is kept unchanged so the surface can report it"
 notes = '''
-The five cases are the whole start-up vocabulary; a phase may add no sixth case without a decision. `invalidConfig` carries the public field name so a developer sees which key to fix, and it never carries a value.
+The six cases are the whole start-up vocabulary; a phase may add no seventh case without a decision. `invalidConfig` carries the public field name so a developer sees which key to fix, and it never carries a value.
 
-`alreadyInitialised` is produced before any phase runs, so it costs nothing and leaves the first run untouched. `keychainUnavailable` folds every Keychain status into one case; the OS status is logged as a number but not mapped to a public code because the registry has no keychain-specific code.
+`alreadyInitialised` is produced before any phase runs, so it costs nothing and leaves the first run untouched. `keychainUnavailable` folds every Keychain status that may pass into one case; the OS status is logged as a number but not mapped to a public code because the registry has no keychain-specific code. `storeLocked` is the one Keychain answer no retry can fix, a stored key of the wrong length, so it maps to the registry's `STORE_LOCKED` and is never retryable.
 
 `coreIncompatible` reports a recoverable API-version mismatch. A checksum mismatch traps inside
 generated Swift initialization. `just check-drift` checks the bindings before build.
@@ -257,7 +263,7 @@ notes = '''
 
 [[methods.common]]
 name = "run"
-signature = "func run(config: SdkConfig) async throws -> BootstrapContext"
+signature = "func run(config: SdkConfig, keyProvider: KeychainKeyProvider? = nil) async throws -> BootstrapContext"
 returns = "BootstrapContext"
 description = '''
 Awaits the seven phases in order. `ConfigPhase` runs first because every later phase reads the public config and the configured channels; `ObservabilityPhase` runs before any phase that can log; `ScopePhase` creates the isolation every service uses; `ComponentsPhase` binds graph assembly and the three core-callback ports before the first surface asks for one; `KeychainPhase`, `NativeLibraryPhase` and `CorePhase` run last because they are slow and may fail on the device.
@@ -284,7 +290,7 @@ returns = "SdkError"
 description = '''
 The one mapping from a start-up failure to the public error. It switches over every case with no `default`, so a new case fails to compile until the mapping is written.
 
-`invalidConfig(field:)` becomes `invalidInput(code: ErrorCodes.validationFailed)`, `alreadyInitialised` becomes `conflict(code: ErrorCodes.coreAlreadyCreated)`, `keychainUnavailable` becomes `unavailable(code: ErrorCodes.deviceUnavailable)`, `coreIncompatible` becomes `coreIncompatible`, and `coreStartFailed(code:)` becomes `codeRefused(code:)` with the code unchanged.
+`invalidConfig(field:)` becomes `invalidInput(code: ErrorCodes.validationFailed)`, `alreadyInitialised` becomes `conflict(code: ErrorCodes.coreAlreadyCreated)`, `keychainUnavailable` becomes `unavailable(code: ErrorCodes.deviceUnavailable)`, `storeLocked` becomes the non-retryable `codeRefused(code: ErrorCodes.storeLocked)`, `coreIncompatible` becomes `coreIncompatible`, and `coreStartFailed(code:)` becomes `codeRefused(code:)` with the code unchanged.
 
 The mapping is pure and has no side effect. The facade calls it once at the failure boundary, stores the `SdkError` and reports it to every surface.
 '''
@@ -322,7 +328,7 @@ starting = "a phase is running; the facade reports `.starting`"
 ready = "every phase returned; the surfaces delegate"
 failed = "a phase threw; the facade reports `.failed(error)` and `shutdown` is still safe"
 shutDown = "`shutdown` ran; every surface answers `shutDown`"
-transition = "only `Bootstrap` moves the state; a phase never writes it directly"
+transition = "only the facade actor moves the state; `Bootstrap` runs the phases and hands the composed context, or the thrown error, back to the facade, and a phase never writes the state"
 notes = '''
 `idle -> starting` happens once, before the first phase. `starting -> ready` happens after `CorePhase` stored the graph. `starting -> failed` happens on the first throw, and no later phase runs.
 
@@ -373,11 +379,12 @@ The context is not stored on `Bootstrap`; it is returned to the facade, which ke
 [failure_mapping]
 invalid_config = "`BootstrapError.invalidConfig(field:)` -> `SdkError.invalidInput(code: ErrorCodes.validationFailed)`"
 keychain = "`BootstrapError.keychainUnavailable` -> `SdkError.unavailable(code: ErrorCodes.deviceUnavailable)`"
+store_locked = "`BootstrapError.storeLocked` -> `SdkError.codeRefused(code: ErrorCodes.storeLocked)`, never retryable"
 incompatible = "`BootstrapError.coreIncompatible` -> `SdkError.coreIncompatible`"
 start_failed = "`BootstrapError.coreStartFailed(code:)` -> `SdkError.codeRefused(code:)`, the code kept"
 already = "`BootstrapError.alreadyInitialised` -> `SdkError.conflict(code: ErrorCodes.coreAlreadyCreated)`"
 notes = '''
-The mapping is total and pure. It keeps the registry code for the two cases that carry one and chooses the subtype for the rest, so a surface never branches on a `BootstrapError` case.
+The mapping is total and pure. It keeps the registry code for the cases that carry one and chooses the subtype for the rest, so a surface never branches on a `BootstrapError` case.
 
 `CancellationError` is not a `BootstrapError`; it propagates untouched to the caller and is never mapped to `SdkError`. A programmer error such as a force-unwrap trap is not mapped at all.
 '''
@@ -394,9 +401,9 @@ no_core = "a unit test never loads the generated bindings; the fixture test cove
 notes = '''
 A unit test starts from `BootstrapContext.initial(config:)` with a synthetic S-1 config: desk `desk-4`, currency pence, locale `en-GB`. It calls one phase and asserts the added field, not the whole context.
 
-The order test asserts the seven type names in order and fails on an inserted, removed or swapped phase. A mapping test asserts all five cases and the exact `SdkError` payload.
+The order test asserts the seven type names in order and fails on an inserted, removed or swapped phase. A mapping test asserts all six cases and the exact `SdkError` payload.
 
-A fixture test with the real core covers `CorePhase`; it skips when the dynamic library is absent. The test never asserts a Keychain success, because CI has no Keychain; it injects a fake key provider instead.
+A fixture test with the real core covers `CorePhase`; it skips when the dynamic library is absent. A Keychain test never relies on the app's item: it passes a real provider over a `test.loans` item with `useDataProtectionKeychain: false`, because an unsigned test host has no Keychain entitlement, and it removes the item it wrote; no fake key stands in for the provider.
 '''
 
 # ============================================================
@@ -436,7 +443,7 @@ output_example = '''
 //
 // Provides:
 // - The seven phases, each returning the context it enriched
-// - BootstrapContext, BootstrapOutcome and the five-case BootstrapError
+// - BootstrapContext, BootstrapOutcome and the six-case BootstrapError
 // - The one toSdkError() mapping used by the facade
 //
 // Architecture Layer: composition root
@@ -493,8 +500,14 @@ import {swift_module_prefix}SharedObservabilityInfrastructure
 /// Since: 1.0.0
 struct Bootstrap: Sendable {
     /// Runs every phase in order and returns the enriched context.
-    func run(config: SdkConfig) async throws -> BootstrapContext {
+    ///
+    /// Parameters:
+    /// - `keyProvider`: `nil` in the app; a test passes a provider over its own Keychain item.
+    func run(
+        config: SdkConfig, keyProvider: KeychainKeyProvider? = nil
+    ) async throws -> BootstrapContext {
         var context = BootstrapContext.initial(config: config)
+        context.keyProvider = keyProvider
         do {
             for phase in Self.phases {
                 try Task.checkCancellation()
@@ -544,6 +557,9 @@ enum BootstrapError: Error, Equatable, Sendable {
     /// The Keychain refused the item; the message never contains the key.
     case keychainUnavailable
 
+    /// The stored key is not 32 bytes, so it can never open the store; a retry cannot help.
+    case storeLocked
+
     /// The loaded core does not match the SDK's API version.
     case coreIncompatible
 
@@ -556,6 +572,7 @@ enum BootstrapError: Error, Equatable, Sendable {
     /// - `invalidConfig` -> `invalidInput(code: ErrorCodes.validationFailed)`
     /// - `alreadyInitialised` -> `conflict(code: ErrorCodes.coreAlreadyCreated)`
     /// - `keychainUnavailable` -> `unavailable(code: ErrorCodes.deviceUnavailable)`
+    /// - `storeLocked` -> `codeRefused(code: ErrorCodes.storeLocked)`, never retryable
     /// - `coreIncompatible` -> `coreIncompatible`
     /// - `coreStartFailed(code)` -> `codeRefused(code:)`
     func toSdkError() -> SdkError {
@@ -566,6 +583,8 @@ enum BootstrapError: Error, Equatable, Sendable {
             return .conflict(code: ErrorCodes.coreAlreadyCreated)
         case .keychainUnavailable:
             return .unavailable(code: ErrorCodes.deviceUnavailable)
+        case .storeLocked:
+            return .codeRefused(code: ErrorCodes.storeLocked)
         case .coreIncompatible:
             return .coreIncompatible
         case let .coreStartFailed(code):
@@ -583,6 +602,7 @@ import {swift_module_prefix}LendingInfrastructure
 import {swift_module_prefix}SharedCoreApplication
 import {swift_module_prefix}SharedCoreDomain
 import {swift_module_prefix}SharedGateDomain
+import {swift_module_prefix}SharedKeychainInfrastructure
 import {swift_module_prefix}SharedObservabilityDomain
 
 
@@ -602,6 +622,9 @@ struct BootstrapContext: Sendable {
     var device: (any KioskControllerContract)?
     var events: (any AgentEventSinkContract)?
     var logs: (any LogSinkContract)?
+    /// The Keychain provider a test passes; `nil` in the app, where `KeychainPhase` builds the
+    /// SDK's own provider over the data-protection Keychain.
+    var keyProvider: KeychainKeyProvider?
     var databaseKey: SecureBytes?
     var consent: (any ConsentGateContract)?
     var relay: CoreEventRelayService?
@@ -668,6 +691,13 @@ func blankDeskIdIsRefused() async throws {
     await #expect(throws: BootstrapError.invalidConfig(field: "deskId")) {
         _ = try await ConfigPhase().run(BootstrapContext.initial(config: config))
     }
+}
+
+@Test("A corrupt stored key fails the start as a non-retryable STORE_LOCKED")
+func aCorruptStoredKeyIsStoreLocked() {
+    let error = BootstrapError.storeLocked.toSdkError()
+    #expect(error == .codeRefused(code: ErrorCodes.storeLocked))
+    #expect(!error.retryable)
 }
 
 @Test("A locked receipt batch reports the core's code unchanged")
