@@ -145,10 +145,12 @@ returns = "Result<ReminderReceipt, PortError>"
 description = '''
 The notification adapter's one scheduling member. The body names no hardcoded English string and no
 fine amounts: the localized keys come from `LendingInfrastructureConstants`, the `userInfo` keys
-and the surface name from the injected `NotificationChannelConfig`. The identifier joins the
-infrastructure request prefix, `renewal-` and `loanId.rawValue`, so a second call replaces the first
-reminder instead of posting two. The `add` is bounded by the injected timeout even when the center
-ignores cancellation, and `CancellationError` is rethrown untouched.
+and the surface name from the injected `NotificationChannelConfig`. The identifier comes from
+`NotificationRequestFactory.identifier(kind:id:)` with `.renewal` and `loanId.rawValue`, the one
+builder the lending factories share, so a second call replaces the first reminder instead of posting
+two, and a fine or hold with the same raw id keeps its own request. The `add` is bounded by the
+injected timeout even when the center ignores cancellation, and `CancellationError` is rethrown
+untouched.
 '''
 
 [[methods.common]]
@@ -347,11 +349,12 @@ private func withTimeout(
 /// Wraps authorization, category registration and request scheduling behind
 /// `RenewalReminderContract` inside `{swift_module_prefix}LendingInfrastructure` (zero
 /// cross-module imports), so the application layer never imports `UserNotifications`. A renewal
-/// reminder for loan `LN-1042` joins the request prefix, `renewal-` and the raw loan id for its
-/// identifier, so a second call replaces the first reminder instead of posting two. Localized keys
-/// come from
-/// `LendingInfrastructureConstants`, and the `userInfo` keys and the surface name from the
-/// injected `NotificationChannelConfig`; no English prose or fine amounts enter the payload.
+/// reminder for loan `LN-1042` takes its identifier from the builder the lending factories share,
+/// `NotificationRequestFactory.identifier(kind:id:)` with `.renewal`, so a second call replaces the
+/// first reminder instead of posting two, and a fine with the same raw id never replaces it.
+/// Localized keys come from `LendingInfrastructureConstants`, and the `userInfo` keys and the
+/// surface name from the injected `NotificationChannelConfig`; no English prose or fine amounts
+/// enter the payload.
 ///
 /// Implements:
 /// `RenewalReminderContract`; propagates `CancellationError` and maps platform errors to
@@ -366,9 +369,9 @@ private func withTimeout(
 /// in its own task, which the adapter abandons at the timeout if the center has not answered.
 ///
 /// Platform Constraint:
-/// Request authorization before scheduling. A declined request returns `.success(false)`.
-/// The renewal category must be registered before the first
-/// request, or the reminder arrives without its actions.
+/// Request authorization before scheduling. A declined request returns `.success(false)`. The
+/// renewal category must be registered before the first request, or the reminder arrives without
+/// its actions.
 ///
 /// Availability:
 /// iOS 17.0 and macOS 14.0 (S-19); `UNUserNotificationCenter` and `UNNotificationRequest` exist on
@@ -440,8 +443,7 @@ package final class UnUserNotificationAdapter: RenewalReminderContract, Sendable
         }
 
         let request = ReminderNotification(
-            identifier: LendingInfrastructureConstants.requestIdentifierPrefix
-                + "renewal-\(loanId.rawValue)",
+            identifier: NotificationRequestFactory.identifier(kind: .renewal, id: loanId.rawValue),
             titleKey: LendingInfrastructureConstants.renewalTitleKey,
             bodyKey: LendingInfrastructureConstants.renewalBodyKey,
             bodyArguments: [loanId.rawValue],
@@ -498,6 +500,64 @@ struct UnUserNotificationAdapterTests {
         #expect(request.category == LendingInfrastructureConstants.renewalCategory)
         #expect(request.userInfo[config.extraLoanId] == loanId.rawValue)
         #expect(request.userInfo[config.extraSurface] == config.surfaceLoans)
+    }
+
+    /// The adapter, the renewal factory and the generic factory name one loan's reminder alike,
+    /// so a reminder built by any of them replaces the others instead of stacking.
+    @Test func scheduledReminderSharesTheFactoryIdentifier() async throws {
+        let center = RecordingNotificationCenter(outcome: .success(()))
+        let config = notificationFixtureConfig()
+        let adapter = UnUserNotificationAdapter(center: center, config: config)
+        let loanId = try LoanId(validating: "LN-1042")
+        let dueOn = CalendarDay(2026, 10, 31)
+
+        let result = try await adapter.scheduleRenewalReminder(for: loanId, dueOn: dueOn)
+
+        guard case .success = result else {
+            Issue.record("expected .success, got \(result)")
+            return
+        }
+        let requests = await center.requests
+        let scheduled = try #require(requests.first)
+        let renewal = try LoanNotificationFactory.makeRenewal(
+            loanId: loanId, dueOn: dueOn, surface: config.surfaceLoans, config: config
+        )
+        let generic = NotificationRequestFactory.make(
+            kind: .renewal, id: loanId.rawValue, idKey: config.extraLoanId,
+            surface: config.surfaceLoans, category: config.renewalCategory, config: config
+        )
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        #expect(scheduled.identifier == "\(prefix)renewal-LN-1042")
+        #expect(renewal.identifier == scheduled.identifier)
+        #expect(generic.identifier == scheduled.identifier)
+    }
+
+    /// A reminder for loan `42` and an alert for fine `42` keep two identifiers, so the system
+    /// never replaces the reminder with the fine alert.
+    @Test func reminderAndFineWithEqualRawIdsStayDistinct() async throws {
+        let center = RecordingNotificationCenter(outcome: .success(()))
+        let config = notificationFixtureConfig()
+        let adapter = UnUserNotificationAdapter(center: center, config: config)
+        let loanId = try LoanId(validating: "42")
+        let fineId = try FineId(validating: "42")
+
+        let result = try await adapter.scheduleRenewalReminder(
+            for: loanId, dueOn: CalendarDay(2026, 10, 31)
+        )
+
+        guard case .success = result else {
+            Issue.record("expected .success, got \(result)")
+            return
+        }
+        let requests = await center.requests
+        let reminder = try #require(requests.first)
+        let fine = LoanNotificationFactory.makeFine(
+            fineId: fineId, surface: "fixture.fines", config: config
+        )
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        #expect(reminder.identifier == "\(prefix)renewal-42")
+        #expect(fine.identifier == "\(prefix)fine-42")
+        #expect(reminder.identifier != fine.identifier)
     }
 
     /// The error path: the center refuses, and the caller sees a kernel error, not an `NSError`.

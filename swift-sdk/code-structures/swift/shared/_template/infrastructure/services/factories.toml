@@ -275,7 +275,8 @@ package enum LoanNotificationFactoryError: Error, Equatable {
 /// The one place a lending request is assembled, so the channel, the category and the extras
 /// keys stay consistent across the renewal, hold and fine families. The factory reads
 /// `NotificationChannelConfig` for the ids and the keys, so infrastructure never imports the
-/// composition root's extras type.
+/// composition root's extras type. Every request identifier comes from
+/// `NotificationRequestFactory.identifier(kind:id:)`, so the three families never collide.
 ///
 /// Platform Policy:
 /// The SDK is the poster of every local notification. A request carries ids and surface names
@@ -324,8 +325,7 @@ package enum LoanNotificationFactory {
             config.extraSurface: surface,
         ]
         return UNNotificationRequest(
-            identifier: LendingInfrastructureConstants.requestIdentifierPrefix
-                + "renewal-\(loanId.rawValue)",
+            identifier: NotificationRequestFactory.identifier(kind: .renewal, id: loanId.rawValue),
             content: content,
             trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
         )
@@ -362,8 +362,7 @@ package enum LoanNotificationFactory {
             config.extraSurface: config.holdsSurface,
         ]
         return UNNotificationRequest(
-            identifier: LendingInfrastructureConstants.requestIdentifierPrefix
-                + "hold-\(holdId.rawValue)",
+            identifier: NotificationRequestFactory.identifier(kind: .hold, id: holdId.rawValue),
             content: content,
             trigger: nil
         )
@@ -381,6 +380,7 @@ package enum LoanNotificationFactory {
         config: NotificationChannelConfig
     ) -> UNNotificationRequest {
         NotificationRequestFactory.make(
+            kind: .fine,
             id: fineId.rawValue,
             idKey: config.extraFineId,
             surface: surface,
@@ -495,8 +495,7 @@ import {swift_module_prefix}SharedFFIInfrastructure
 /// Purpose: Loads the generated FFI umbrella once, checks the API version and constructs the core
 /// from the application config, the borrowed key and the three callback ports. The generated config
 /// record is constructed only inside this infrastructure target. No other target imports the
-/// generated
-/// bindings directly.
+/// generated bindings directly.
 package enum UniffiCoreFactory {
     /// Keeps the generated binary owner behind its only consuming target.
     package static func loadNativeCore() -> Result<Void, CoreError> {
@@ -517,13 +516,37 @@ package enum UniffiCoreFactory {
 // Sources/{swift_module_prefix}LendingInfrastructure/Services/Factories/NotificationRequestFactory.swift
 import UserNotifications
 
+/// The closed set of request families a lending notification identifier names.
+///
+/// Each raw value is written out, so renaming a case never renames a pending request.
+package enum NotificationRequestKind: String, Sendable {
+    /// A loan-renewal reminder; its id is the loan id.
+    case renewal = "renewal"
+
+    /// A hold-ready alert; its id is the hold id.
+    case hold = "hold"
+
+    /// A fine alert; its id is the fine id.
+    case fine = "fine"
+}
+
 /// Builds one local notification request from identifiers only.
 ///
-/// Purpose: Keeps the identifier prefix, the category and the two `userInfo` strings in one place;
-/// the payload carries ids and a surface name, never a title, a member name or a money value.
-/// The caller supplies the ID key for its surface; loans, holds and fines route by their own ids.
+/// Purpose: Keeps the request identifier, the category and the two `userInfo` strings in one
+/// place; the payload carries ids and a surface name, never a title, a member name or a money
+/// value. The caller supplies the kind and the ID key for its surface; loans, holds and fines
+/// route by their own ids.
 package enum NotificationRequestFactory {
+    /// The one request identifier builder: the prefix, the kind, `-` and the raw id. No kind
+    /// contains `-`, so equal raw ids on two surfaces, such as loan `42` and fine `42`, never
+    /// name the same pending request, and the system never replaces one with the other.
+    package static func identifier(kind: NotificationRequestKind, id: String) -> String {
+        "\(LendingInfrastructureConstants.requestIdentifierPrefix)\(kind.rawValue)-\(id)"
+    }
+
+    /// Builds an untriggered request: `kind` names it, `idKey` keys the raw id in `userInfo`.
     package static func make(
+        kind: NotificationRequestKind,
         id: String,
         idKey: String,
         surface: String,
@@ -533,8 +556,9 @@ package enum NotificationRequestFactory {
         let content = UNMutableNotificationContent()
         content.categoryIdentifier = category
         content.userInfo = [idKey: id, config.extraSurface: surface]
-        let identifier = LendingInfrastructureConstants.requestIdentifierPrefix + id
-        return UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        return UNNotificationRequest(
+            identifier: Self.identifier(kind: kind, id: id), content: content, trigger: nil
+        )
     }
 }
 
@@ -562,24 +586,26 @@ struct FactoriesTests {
         #expect(request.identifier == "\(prefix)renewal-LN-1042")
     }
 
-    /// The generic factory prefixes every request and writes the caller's surface-specific ID key.
+    /// The generic factory names every request by its kind and writes the caller's surface ID key.
     @Test func requestFactoryKeepsSurfaceIdsAndPrefixesRequests() {
         let config = NotificationChannelConfig.testLending
         let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
         let loan = NotificationRequestFactory.make(
-            id: "LN-1042", idKey: config.extraLoanId, surface: config.surfaceLoans,
-            category: config.renewalCategory, config: config
+            kind: .renewal, id: "LN-1042", idKey: config.extraLoanId,
+            surface: config.surfaceLoans, category: config.renewalCategory, config: config
         )
         let hold = NotificationRequestFactory.make(
-            id: "HD-42", idKey: config.extraHoldId, surface: config.holdsSurface,
-            category: config.holdCategory, config: config
+            kind: .hold, id: "HD-42", idKey: config.extraHoldId,
+            surface: config.holdsSurface, category: config.holdCategory, config: config
         )
         let fine = NotificationRequestFactory.make(
-            id: "FN-77", idKey: config.extraFineId, surface: "fixture.fines",
+            kind: .fine, id: "FN-77", idKey: config.extraFineId, surface: "fixture.fines",
             category: LendingInfrastructureConstants.fineCategory, config: config
         )
 
-        #expect([loan, hold, fine].allSatisfy { $0.identifier.hasPrefix(prefix) })
+        #expect(loan.identifier == "\(prefix)renewal-LN-1042")
+        #expect(hold.identifier == "\(prefix)hold-HD-42")
+        #expect(fine.identifier == "\(prefix)fine-FN-77")
         #expect(loan.content.userInfo[config.extraLoanId] as? String == "LN-1042")
         #expect(hold.content.userInfo[config.extraHoldId] as? String == "HD-42")
         #expect(fine.content.userInfo[config.extraFineId] as? String == "FN-77")
@@ -601,9 +627,64 @@ struct FactoriesTests {
         )
 
         #expect(hold.identifier == "\(prefix)hold-HD-42")
-        #expect(fine.identifier == "\(prefix)FN-77")
+        #expect(fine.identifier == "\(prefix)fine-FN-77")
         #expect(hold.content.userInfo[config.extraHoldId] as? String == "HD-42")
         #expect(fine.content.userInfo[config.extraFineId] as? String == "FN-77")
+    }
+
+    /// Equal raw ids on two surfaces never share an identifier, so the system never replaces one
+    /// pending request with the other: loan `42` against fine `42`, and a fine whose raw id
+    /// reads like a hold identifier against that hold.
+    @Test func equalRawIdsOnTwoSurfacesNeverCollide() throws {
+        let config = NotificationChannelConfig.testLending
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        let loanId = try LoanId(validating: "42")
+        let fineId = try FineId(validating: "42")
+        let holdId = try HoldId(validating: "HD-42")
+        let lookalikeId = try FineId(validating: "hold-HD-42")
+        let renewal = try LoanNotificationFactory.makeRenewal(
+            loanId: loanId, dueOn: CalendarDay(2026, 10, 31),
+            surface: config.surfaceLoans, config: config
+        )
+        let fine = LoanNotificationFactory.makeFine(
+            fineId: fineId, surface: "fixture.fines", config: config
+        )
+        let hold = try #require(
+            LoanNotificationFactory.makeHoldReady(holdId: holdId, count: 1, config: config)
+        )
+        let lookalike = LoanNotificationFactory.makeFine(
+            fineId: lookalikeId, surface: "fixture.fines", config: config
+        )
+
+        #expect(renewal.identifier == "\(prefix)renewal-42")
+        #expect(fine.identifier == "\(prefix)fine-42")
+        #expect(renewal.identifier != fine.identifier)
+        #expect(hold.identifier == "\(prefix)hold-HD-42")
+        #expect(lookalike.identifier == "\(prefix)fine-hold-HD-42")
+        #expect(lookalike.identifier != hold.identifier)
+    }
+
+    /// The renewal factory, the generic factory and the builder name one loan's reminder alike,
+    /// so a second reminder for the loan replaces the first whichever factory built it.
+    @Test func renewalIdentifierIsTheSameOnEveryFactory() throws {
+        let config = NotificationChannelConfig.testLending
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        let loanId = try LoanId(validating: "LN-1042")
+        let renewal = try LoanNotificationFactory.makeRenewal(
+            loanId: loanId, dueOn: CalendarDay(2026, 10, 31),
+            surface: config.surfaceLoans, config: config
+        )
+        let generic = NotificationRequestFactory.make(
+            kind: .renewal, id: loanId.rawValue, idKey: config.extraLoanId,
+            surface: config.surfaceLoans, category: config.renewalCategory, config: config
+        )
+
+        #expect(renewal.identifier == "\(prefix)renewal-LN-1042")
+        #expect(generic.identifier == renewal.identifier)
+        #expect(
+            NotificationRequestFactory.identifier(kind: .renewal, id: "LN-1042")
+                == renewal.identifier
+        )
     }
 
     /// A zero amount never reaches a receipt.
