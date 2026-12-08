@@ -402,33 +402,79 @@ impl AllocationTable {
     }
 }
 
-// vk/memory.rs: the allocator's pending queue holds (Option<vk::Fence>, StagedReadback) in
-// submission order. ReadbackBuffer owns its allocation, buffer and declared size; bytes() reads
-// the mapped range after invalidating non-coherent memory, and Drop releases the allocation.
+// vk/memory.rs: the allocator's pending queue holds ReadbackBatch in submission order.
+// ReadbackBuffer owns its allocation, buffer and declared size; bytes() reads the mapped range
+// after invalidating non-coherent memory, and Drop releases the allocation.
+struct ReadbackBatch {
+    // Identity survives fence latching and reuse, including during swapchain recreation.
+    id: Arc<()>,
+    fence: Option<vk::Fence>,
+    withdrawn: bool,
+    entries: Vec<StagedReadback>,
+}
+
 impl Allocator {
-    pub(crate) fn publish(&mut self, prepared: PreparedWork<'_>, fence: vk::Fence) {
-        self.pending.extend(prepared.readbacks.into_iter().map(|entry| (Some(fence), entry)));
+    /// Registers the copies after a successful submit and returns their batch identity.
+    pub(crate) fn publish(
+        &mut self,
+        prepared: PreparedWork<'_>,
+        fence: vk::Fence,
+    ) -> Option<Arc<()>> {
+        if prepared.readbacks.is_empty() {
+            return None;
+        }
+        let id = Arc::new(());
+        self.pending.push(ReadbackBatch {
+            id: Arc::clone(&id),
+            fence: Some(fence),
+            withdrawn: false,
+            entries: prepared.readbacks,
+        });
+        Some(id)
+    }
+
+    /// Withdraws one submitted frame's batch before returning a result other than Presented.
+    /// Its staging stays live until the submission fence is latched.
+    pub(crate) fn withdraw_readbacks(&mut self, id: &Arc<()>) {
+        self.pending.retain_mut(|batch| {
+            if Arc::ptr_eq(&batch.id, id) {
+                batch.withdrawn = true;
+                return batch.fence.is_some();
+            }
+            true
+        });
     }
 
     /// Called after a successful fence wait, before that frame or headless fence is reused.
     pub(crate) fn complete_readbacks(&mut self, fence: vk::Fence) {
-        for (pending, _) in &mut self.pending {
-            if *pending == Some(fence) {
-                *pending = None;
+        self.pending.retain_mut(|batch| {
+            if batch.fence == Some(fence) {
+                batch.fence = None;
+                return !batch.withdrawn;
             }
-        }
+            true
+        });
     }
 
     pub(crate) fn poll(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, VulkanError> {
-        let index = self.pending.iter().position(|(_, entry)| entry.id == id)
+        let (batch_index, entry_index) = self.pending.iter().enumerate()
+            .filter(|(_, batch)| !batch.withdrawn)
+            .find_map(|(index, batch)| {
+                batch.entries.iter().position(|entry| entry.id == id)
+                    .map(|entry| (index, entry))
+            })
             .ok_or(VulkanError::StaleResource)?;
-        if let Some(fence) = self.pending[index].0 {
+        let batch = &mut self.pending[batch_index];
+        if let Some(fence) = batch.fence {
             // SAFETY: the submitting slot owns the fence until completion is latched.
             if !unsafe { self.device.get_fence_status(fence) }? {
                 return Ok(None);
             }
         }
-        let (_, entry) = self.pending.remove(index);
+        let entry = batch.entries.remove(entry_index);
+        if batch.entries.is_empty() {
+            self.pending.remove(batch_index);
+        }
         match entry.copy {
             Some((_, staging)) => staging.bytes().map(Some),
             None => Ok(Some(Vec::new())),
