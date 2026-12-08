@@ -19,9 +19,9 @@ provider and no secret. A test that needs the outside world is a contract test, 
 it still never reaches a real speech or telephony provider.
 
 Five suites, mirroring the layers and the log path: tests/api/, tests/application/,
-tests/infrastructure/, tests/contract/ and tests/observability/. The contract suite is where the two
-facts that bind the worker to the backend are proved: WORKER_PROTOCOL_VERSION parity, and the HMAC
-test vector.
+tests/infrastructure/, tests/contract/ and tests/observability/. The contract suite always proves
+the HMAC test vector and product log fields; with rust-backend active it also proves protocol and
+tool-path parity against the backend's constants.
 """
 
 # ============================================================
@@ -33,7 +33,7 @@ layout = "workers/{worker_package}/tests/{api,application,infrastructure,contrac
 api_tests = "Drive the ASGI app in-process with its test client: a start, a stop, a health call, a malformed body, RFC 5646 language tags, a malformed correlation id, a version mismatch, and a start after a terminal session. They assert the status, the code in the body, that the correlation id is echoed, and that no second leg is attached. No socket is opened."
 application_tests = "Drive MediaSessionService with fakes for every port: a normal session, a speech refusal, a media leg that dies mid-session, a stop that arrives twice, a start racing a stop, a retried start after a terminal session, the bounded transcript relay, shutdown, and a limit reached. Fast, deterministic, no I/O."
 infrastructure_tests = "Drive each adapter against the http owner's mock transport: the request the adapter builds, the mapping of a provider failure to the application's port error, the retry and backoff count. HTTP shutdown and post-close refusal tests in tests/infrastructure/http/test_http_client.py use httpcore with unnamed local socket pairs and test-owned 127.0.0.1 listeners to exercise late connects, TLS cleanup, and refusal after close. The signing adapter is tested against a fixed vector. The render adapter is driven through a fake browser module; its per-render egress proxy is the layer's only socket server, and its tests open loopback sockets: the proxy's own 127.0.0.1 listener, the fake browser's connection to it, and a test-owned 127.0.0.1 listener standing in for the checked upstream (organization/server-tools.toml [egress_proxy]). The render adapter's supervisor is driven with stand-in helper processes of the test interpreter (fixed scripts, the adapter's own minimal environment), so a page or launch that never finishes, a helper that lingers after its answer, each reply shape and the child's environment are proved without a browser. A child-process double whose exit the test controls proves that a cancellation landing during a reap is held until the child has exited. The one exception to the fake browser is the content expression, which only a JavaScript engine can run: one test runs the production expression in a real headless Chromium launched with the production flags (so it reaches no network), beside a page whose own world replaces Array.from, String.prototype.slice and Array.prototype.join, and asserts the raw capped values before any clip in Python; it is skipped only where the render runtime is not importable (ModuleNotFoundError) or its Chromium build is not installed (Playwright's \"Executable doesn't exist\" launch error), and any other launch failure, an invalid launch option or a sandbox refusal included, fails it; a browser-type double proves that an invalid launch option fails rather than skips. The OCR adapter is driven the same way, with a stand-in CLI of the test interpreter in TESSERACT_ARGV's place: its environment, its stdin, its bounded stdout and discarded stderr, its timeout, a cancelled call and the reap; a CLI that cannot start is a double raising OSError. A hung stand-in blocks on an event, never on a sleep."
-contract_tests = "The tests that bind the worker to the backend and the product: WORKER_PROTOCOL_VERSION parity with the backend's constant (test_protocol_version_parity.py), the three CONTROL_PATH_TOOL_* paths against the same backend constants file (test_tool_paths_parity.py), the HMAC signature over the canonical vector in security/redaction-handoff.toml [signed_handoff.canonical_vector] (secret, method, full path, timestamp, delivery id and body -> the one fixed hex), matching the vector the backend's verifier accepts (test_signing_vector.py), and LOG_FIELD_ALLOW_LIST as a subset of the product's product/contracts/observability.toml [log_field_allowlist] fields (test_log_field_allowlist.py). All run in the CI job with the coverage floor (--cov in addopts); none may be skipped, and a missing contract file fails."
+contract_tests = "Worker-only modules always present: the HMAC signature over the canonical vector in security/redaction-handoff.toml [signed_handoff.canonical_vector] (test_signing_vector.py), LOG_FIELD_ALLOW_LIST as a subset of the product's product/contracts/observability.toml [log_field_allowlist] fields (test_log_field_allowlist.py), and backend_string_constants parser units fed inline Rust source (test_backend_string_constants.py). Only when rust-backend is active in product/product.toml [targets] active, backend-paired modules also prove WORKER_PROTOCOL_VERSION parity (test_protocol_version_parity.py) and the three CONTROL_PATH_TOOL_* paths against the backend constants file (test_tool_paths_parity.py); without rust-backend those two modules and --backend-constant are omitted. Every emitted contract test runs with the coverage floor (--cov in addopts), none may be skipped, and a fixture that requests a missing contract option, file or required value fails."
 
 [fixtures]
 conftest = "tests/conftest.py builds Settings from an explicit dict of test values, a fixed clock, a fixed id sequence, a capture logger and the api test client. No fixture reads the ambient environment, a real secret or the network."
@@ -46,7 +46,7 @@ unit = "Each unit's behaviour, its error paths, and the invariant that a failure
 boundary = "The api layer's status-and-code mapping for every error family (error-handling/errors.toml [error_mapping]), and that no response body carries audio or a transcript."
 log_safety = "One test captures every record for a whole session and asserts that each key is on the allow-list and that no value contains a transcript, an audio buffer or a phone number; another asserts an httpx record never reaches the root JSON handler (observability/logging.toml)."
 no_model_call = "One test asserts that no outbound request leaves the http owner towards any host other than the three configured ones — a guard for the relay duty (L-111)."
-parity = "The protocol-version parity test and the signing vector, both required to fail on a difference (organization/worker-contract.toml [protocol_version])."
+parity = "With rust-backend active, the protocol-version and tool-path parity tests fail on a difference or any missing backend input; without rust-backend those modules are absent. The signing vector always fails on a difference (organization/worker-contract.toml [protocol_version])."
 
 [forbidden]
 real_network = "A live call to the speech or telephony provider, a real backend, a real DNS lookup, or a socket to any address but 127.0.0.1. Use unnamed local socket pairs and test-owned 127.0.0.1 listeners for HTTP shutdown and post-close refusal tests in tests/infrastructure/http/test_http_client.py; render egress-proxy tests in tests/infrastructure/browser/ may also use 127.0.0.1 listeners and connections."
@@ -68,8 +68,11 @@ scan = """
    A socket is a finding unless it is an unnamed local socket pair or a 127.0.0.1 socket of the
    render egress-proxy tests in tests/infrastructure/browser/ or the HTTP shutdown and post-close
    refusal tests in tests/infrastructure/http/test_http_client.py.
-3. Grep the contract suite: the parity test and the signing-vector test exist, are not marked skip,
-   and assert equality rather than truthiness.
+3. Grep the contract suite: the signing-vector, log-field and inline-source parser tests always
+   exist. With rust-backend active, both parity modules also exist, are not marked skip and assert
+   equality rather than truthiness; without rust-backend both parity modules and --backend-constant
+   are absent. Confirm conftest.py always registers the option and its lazy fixtures fail only when
+   a requesting test cannot read it.
 4. Grep for a test asserting on a log record whose field is not on the allow-list; and for a fixture
    holding audio, a transcript with a phone number, or a captured provider body.
 5. Check coverage configuration: the floor is declared and the application layer is measured.
@@ -88,8 +91,9 @@ check = """
 ✅ the two HMAC test secrets differ, so swapping the webhook and control keys fails a test
 ✅ tests/api/routes/test_media_session_routes.py asserts the protocol version is in the body
 ✅ tests/contract/test_signing_vector.py checks [signed_handoff.canonical_vector] against its fixed hex, the same values the backend signing-vector test uses
-✅ tests/contract/test_protocol_version_parity.py fails on a mismatch
-✅ tests/contract/test_tool_paths_parity.py compares the three CONTROL_PATH_TOOL_* paths with the backend's constants and fails on a mismatch
+✅ with rust-backend, tests/contract/test_protocol_version_parity.py fails on a mismatch or missing backend input; without it, the module is absent
+✅ with rust-backend, tests/contract/test_tool_paths_parity.py compares the three CONTROL_PATH_TOOL_* paths and fails on a mismatch or missing input; without it, the module is absent
+✅ tests/contract/test_backend_string_constants.py always tests the parser with inline Rust source and no backend fixture
 ✅ tests/contract/test_log_field_allowlist.py fails when a worker log field is missing from the product's [log_field_allowlist] fields
 ✅ the render supervisor and OCR tests use stand-in processes that block on an event, never a sleep, and prove a hung or cancelled child is killed and reaped
 ✅ a capture-logger test asserts every key is on the allow-list and that httpx records are not emitted
@@ -177,7 +181,7 @@ async def test_session_fails_when_speech_is_unavailable(
 
     assert recording_sink.lifecycle_events[-1][2] == "failed"
 
-# tests/contract/test_protocol_version_parity.py
+# tests/contract/test_protocol_version_parity.py (only with rust-backend)
 def test_worker_protocol_version_matches_backend(backend_constant: str) -> None:
     """A mismatch means the two sides cannot talk; fail, do not skip."""
     assert WORKER_PROTOCOL_VERSION == backend_constant
