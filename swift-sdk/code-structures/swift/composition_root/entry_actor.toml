@@ -6,7 +6,7 @@
 category = "entry_actor"
 layer = "composition_root"
 description = '''
-The public entry: a `public actor {swift_module_prefix}` in `Sources/{swift_module_prefix}/`, the only global the SDK allows (`public static let shared`). `initialize(config:) async throws` awaits the seven phases, `state` is read through `SdkStateStream`, `shutdown()` is idempotent, and one `nonisolated let` per public surface exposes a `Sendable` surface object. It stores no `UIApplication`; the only platform object is the Application Support directory URL.
+The public entry: a `public actor {swift_module_prefix}` in `Sources/{swift_module_prefix}/`, the only global the SDK allows (`public static let shared`). `initialize(config:) async throws` awaits the seven phases, `state` is read through `SdkStateStream`, `shutdown()` is idempotent, and one `nonisolated let` per public surface exposes a `Sendable` surface object. It stores no `UIApplication`; the only platform object is the data directory URL.
 
 The actor is the one type a host names. It owns no domain rule: it starts the tree, hands out the surfaces the tree built and stops the tree. A surface call never re-enters the actor, because each surface is `nonisolated` and holds its own dependencies; that keeps a loan read off the actor's executor and off the main thread.
 
@@ -14,7 +14,7 @@ A second `initialize` while the SDK is running, starting, failed or shutting dow
 
 `state` is a stream, not a stored enum, so a host that starts late still reads the current value first. The actor writes `.starting` before phase one, `.ready` after `SurfaceGates` opens, `.failed` with the mapped error and `.shutDown` once; no other type writes it.
 
-The actor stores no `UIApplication` and no view. The only platform object it holds is the Application Support directory URL, which `CorePhase` passes to the core for the store; a test can replace it with a temporary directory.
+The actor stores no `UIApplication` and no view. The only platform object it holds is the data directory URL, which `CorePhase` passes to the core for the store; a test replaces it with a temporary directory through the package initialiser.
 '''
 swift_type = "actor"
 file_pattern = "{swift_module_prefix}.swift"
@@ -59,8 +59,11 @@ public actor {swift_module_prefix} {
 
     private nonisolated let snapshots = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
     private nonisolated let keyProvider: KeychainKeyProvider?
+    private nonisolated let dataDirectory: URL?
 
-    package init(keyProvider: KeychainKeyProvider? = nil) {
+    package init(
+        keyProvider: KeychainKeyProvider? = nil, dataDirectory: URL? = nil
+    ) {
         let gates = SurfaceGates.makeInitial(snapshots)
         self.loans = gates.loans
         self.holds = gates.holds
@@ -70,6 +73,7 @@ public actor {swift_module_prefix} {
         self.members = gates.members
         self.diagnostics = gates.diagnostics
         self.keyProvider = keyProvider
+        self.dataDirectory = dataDirectory
     }
 
     public nonisolated var state: SdkStateStream<SdkState> { ... }
@@ -88,7 +92,7 @@ The app binds its product facade accessors from the emitted public properties. F
 
 One actor, one `static let shared`, one `nonisolated let` per surface and two lifecycle methods. `initialize` is `async throws` and awaits every phase; a second call throws `conflict(code: ErrorCodes.coreAlreadyCreated)`. The surfaces are created by `SurfaceGates` before `initialize` returns.
 
-`shared` is the only global the SDK allows. It is a `let`, so a test cannot swap it; a test builds its own `{swift_module_prefix}(keyProvider:)` with a real `KeychainKeyProvider` over a `test.loans` item and `useDataProtectionKeychain: false`, because an unsigned test host has no Keychain entitlement on macOS. The app never passes the parameter: `nil` makes `KeychainPhase` build the SDK's own provider over the data-protection Keychain. The parameter is `package`, so a host never sees it.
+`shared` is the only global the SDK allows. It is a `let`, so a test cannot swap it; a test builds its own `{swift_module_prefix}(keyProvider:dataDirectory:)` with a real `KeychainKeyProvider` over a `test.loans` item and `useDataProtectionKeychain: false`, plus a temporary data directory it removes afterwards. An unsigned test host has no Keychain entitlement on macOS. The app never passes either parameter: `nil` makes `KeychainPhase` build the SDK's own provider over the data-protection Keychain and `ConfigPhase` select Application Support. Both parameters are `package`, so a host never sees them.
 
 The surfaces are `nonisolated let` because they are `Sendable` values with their own locks. Reading `sdk.loans` does not hop to the actor; only `initialize` and `shutdown` are isolated; the five read-only members are `nonisolated` so a host can read them outside the actor.
 
@@ -145,7 +149,7 @@ phases = "Config reads `SdkConfig` first; Observability opens the log; Scope cre
 no_business = "no business condition and no switch over domain state"
 no_adapter = "the only adapter is `SettingsOpener`"
 no_task = "two unstructured `Task`s and no other: the start-up task `initialize` keeps in `startup`, bounded because `shutdown()` cancels it and awaits its rollback, and one forwarding task per `state` reader, cancelled when that reader's stream terminates; every service task is a child of `ScopePhase`'s tree"
-storage = "no `UIApplication`, no `UIViewController`; only the Application Support URL"
+storage = "no `UIApplication`, no `UIViewController`; only the data directory URL"
 no_global = "`shared` is the only `static`; every other member is an instance member"
 no_forwarding = "a surface is returned as built; the actor never wraps or re-implements a surface call"
 
@@ -398,6 +402,9 @@ public actor {swift_module_prefix} {
     /// The Keychain provider a test passes; `nil` in the app, so `KeychainPhase` builds its own.
     private nonisolated let keyProvider: KeychainKeyProvider?
 
+    /// The data directory a test passes; `nil` selects Application Support in `ConfigPhase`.
+    private nonisolated let dataDirectory: URL?
+
     private var startup: Task<BootstrapContext, Error>?
     private var isStopping = false
     private var startID: UUID?
@@ -408,7 +415,10 @@ public actor {swift_module_prefix} {
     /// Parameters:
     /// - `keyProvider`: the app leaves it `nil`; an unsigned test host passes a provider over a
     ///   `test.loans` item with `useDataProtectionKeychain: false`.
-    package init(keyProvider: KeychainKeyProvider? = nil) {
+    /// - `dataDirectory`: a test's temporary directory; `nil` selects Application Support.
+    package init(
+        keyProvider: KeychainKeyProvider? = nil, dataDirectory: URL? = nil
+    ) {
         let gates = SurfaceGates.makeInitial(snapshots)
         self.loans = gates.loans
         self.holds = gates.holds
@@ -418,6 +428,7 @@ public actor {swift_module_prefix} {
         self.members = gates.members
         self.diagnostics = gates.diagnostics
         self.keyProvider = keyProvider
+        self.dataDirectory = dataDirectory
     }
 
     /// Starts the SDK; a second call throws `coreAlreadyCreated`.
@@ -436,7 +447,12 @@ public actor {swift_module_prefix} {
         let id = UUID()
         startID = id
         let keyProvider = self.keyProvider
-        let task = Task { try await Bootstrap().run(config: config, keyProvider: keyProvider) }
+        let dataDirectory = self.dataDirectory
+        let task = Task {
+            try await Bootstrap().run(
+                config: config, keyProvider: keyProvider, dataDirectory: dataDirectory
+            )
+        }
         startup = task
         do {
             let context = try await withTaskCancellationHandler {
@@ -529,7 +545,10 @@ struct FacadeTests {
     func secondInitializeThrowsConflict() async throws {
         let keys = testKeys("facade-second-start")
         defer { _ = SecItemDelete(keys.itemQuery() as CFDictionary) }
-        let sdk = {swift_module_prefix}(keyProvider: keys)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let sdk = {swift_module_prefix}(keyProvider: keys, dataDirectory: tempDir)
         try await sdk.initialize(config: deskConfig())
         defer { Task { await sdk.shutdown() } }
 
@@ -552,7 +571,10 @@ struct FacadeTests {
     func readOnlyMembersFollowTheLifecycle() async throws {
         let keys = testKeys("facade-read-only")
         defer { _ = SecItemDelete(keys.itemQuery() as CFDictionary) }
-        let sdk = {swift_module_prefix}(keyProvider: keys)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let sdk = {swift_module_prefix}(keyProvider: keys, dataDirectory: tempDir)
         #expect(!sdk.isInitialized)
         #expect(sdk.coreVersion.isEmpty)
         #expect(sdk.capabilities.isEmpty)
@@ -577,7 +599,10 @@ struct FacadeTests {
         let planted = keys.addAttributes(value: Data(repeating: 7, count: 16))
         try #require(SecItemAdd(planted as CFDictionary, nil) == errSecSuccess)
         defer { _ = SecItemDelete(keys.itemQuery() as CFDictionary) }
-        let sdk = {swift_module_prefix}(keyProvider: keys)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let sdk = {swift_module_prefix}(keyProvider: keys, dataDirectory: tempDir)
 
         let refused = SdkError.codeRefused(code: ErrorCodes.storeLocked)
         await #expect(throws: refused) {

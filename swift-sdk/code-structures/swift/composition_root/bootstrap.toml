@@ -8,7 +8,7 @@ layer = "composition_root"
 description = '''
 `Bootstrap.swift` holds the ordered phase list, `BootstrapContext`, `BootstrapOutcome`, `BootstrapError` and its one `toSdkError()` mapping. It is the only place the order is written: `ConfigPhase`, `ObservabilityPhase`, `ScopePhase`, `ComponentsPhase`, `KeychainPhase`, `NativeLibraryPhase`, `CorePhase`.
 
-`Bootstrap` is a `Sendable` value with one `run(config:keyProvider:)` and one `stop()`; the key provider is `nil` in the app and a test's own Keychain item in a test. Each phase is a small `Sendable` type with one `run(_:)` that receives the context and returns it enriched. The order lives in one static array, never in a task group, a set of detached tasks or a dispatch group, so a reader can see the start-up sequence without following call sites.
+`Bootstrap` is a `Sendable` value with one `run(config:keyProvider:dataDirectory:)` and one `stop()`; the key provider and data directory are `nil` in the app and test-owned values in a test. Each phase is a small `Sendable` type with one `run(_:)` that receives the context and returns it enriched. The order lives in one static array, never in a task group, a set of detached tasks or a dispatch group, so a reader can see the start-up sequence without following call sites.
 
 `BootstrapError` is the composition root's own failure vocabulary. A phase is the only producer of a case; no other file builds one. `toSdkError()` is the only place a case becomes a public `SdkError`, so no surface maps a start-up failure itself and every surface reports the same public error for the same failed phase.
 
@@ -47,10 +47,12 @@ body = '''
 struct Bootstrap: Sendable {
     /// Runs every phase in order and returns the enriched context.
     func run(
-        config: SdkConfig, keyProvider: KeychainKeyProvider? = nil
+        config: SdkConfig, keyProvider: KeychainKeyProvider? = nil,
+        dataDirectory: URL? = nil
     ) async throws -> BootstrapContext {
         var context = BootstrapContext.initial(config: config)
         context.keyProvider = keyProvider
+        context.dataDirectory = dataDirectory
         do {
             for phase in Self.phases {
                 try Task.checkCancellation()
@@ -163,7 +165,7 @@ A `struct` with one `run` and one `stop`; each phase takes the context and retur
 
 The Swift shape differs from a Kotlin object graph: Kotlin's `object` and `sealed class` have no Swift equivalent, so Swift uses a `struct` with `static` members and an `enum` conforming to `Error`. No companion object, no Hilt module and no Gradle wiring is generated here.
 
-`BootstrapContext` is internal and `Sendable`; it grows by one field per phase and never reaches back into a previous phase. `config` is copied in with the one `clock` the graph reads, `configuredChannels` comes from the config, `keyProvider` is the Keychain provider a test passes through `run(config:keyProvider:)` (`nil` in the app, so `KeychainPhase` builds the SDK's own provider over the data-protection Keychain), and `databaseKey` starts empty and is replaced by the Keychain read.
+`BootstrapContext` is internal and `Sendable`; it grows by one field per phase and never reaches back into a previous phase. `config` is copied in with the one `clock` the graph reads, `configuredChannels` comes from the config, and `keyProvider` and `dataDirectory` are the test overrides passed through `run(config:keyProvider:dataDirectory:)`. Their `nil` app values make `KeychainPhase` build the SDK's own provider and `ConfigPhase` select Application Support; `databaseKey` starts empty and is replaced by the Keychain read.
 
 `BootstrapOutcome<Value>` is a `Result` alias, so a phase can return a value without throwing; `run` still throws because `Result.failure` is unwrapped at the phase boundary and turned into a thrown `BootstrapError`. A test can call one phase and inspect its `Result` without starting the whole list.
 
@@ -263,7 +265,7 @@ notes = '''
 
 [[methods.common]]
 name = "run"
-signature = "func run(config: SdkConfig, keyProvider: KeychainKeyProvider? = nil) async throws -> BootstrapContext"
+signature = "func run(config: SdkConfig, keyProvider: KeychainKeyProvider? = nil, dataDirectory: URL? = nil) async throws -> BootstrapContext"
 returns = "BootstrapContext"
 description = '''
 Awaits the seven phases in order. `ConfigPhase` runs first because every later phase reads the public config and the configured channels; `ObservabilityPhase` runs before any phase that can log; `ScopePhase` creates the isolation every service uses; `ComponentsPhase` binds graph assembly and the three core-callback ports before the first surface asks for one; `KeychainPhase`, `NativeLibraryPhase` and `CorePhase` run last because they are slow and may fail on the device.
@@ -503,11 +505,14 @@ struct Bootstrap: Sendable {
     ///
     /// Parameters:
     /// - `keyProvider`: `nil` in the app; a test passes a provider over its own Keychain item.
+    /// - `dataDirectory`: a test's temporary directory; `nil` selects Application Support.
     func run(
-        config: SdkConfig, keyProvider: KeychainKeyProvider? = nil
+        config: SdkConfig, keyProvider: KeychainKeyProvider? = nil,
+        dataDirectory: URL? = nil
     ) async throws -> BootstrapContext {
         var context = BootstrapContext.initial(config: config)
         context.keyProvider = keyProvider
+        context.dataDirectory = dataDirectory
         do {
             for phase in Self.phases {
                 try Task.checkCancellation()
@@ -639,6 +644,7 @@ struct BootstrapContext: Sendable {
 }
 
 // Tests/{swift_module_prefix}Tests/BootstrapTests.swift
+import Foundation
 import Testing
 import {swift_module_prefix}Kernel
 @testable import {swift_module_prefix}
@@ -672,7 +678,7 @@ func aHoldExpiresAtItsDeadline() throws {
     let placed = try Timestamp(unixMillis: 1_790_000_000_000)
     let expires = try Timestamp(unixMillis: 1_791_000_000_000)
     let hold = DeskHold(
-        holdId: try LoanId(validating: "hold-1"), loanId: try LoanId(validating: "loan-91"),
+        holdId: try HoldId(validating: "hold-1"), loanId: try LoanId(validating: "loan-91"),
         placedAt: placed, expiresAt: expires, deskNote: nil
     )
     #expect(hold.isActive(at: placed))
@@ -688,8 +694,13 @@ func blankDeskIdIsRefused() async throws {
         deskId: "",
         receiptFooter: testReceiptFooter
     )
+    let tempDir = FileManager.default.temporaryDirectory
+        .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    var initial = BootstrapContext.initial(config: config)
+    initial.dataDirectory = tempDir
     await #expect(throws: BootstrapError.invalidConfig(field: "deskId")) {
-        _ = try await ConfigPhase().run(BootstrapContext.initial(config: config))
+        _ = try await ConfigPhase().run(initial)
     }
 }
 
